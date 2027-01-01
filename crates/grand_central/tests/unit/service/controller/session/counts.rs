@@ -810,14 +810,20 @@ async fn serving_window_publishes_single_model_and_clears_on_multi_model_or_hold
         .registry()
         .get_by_url("grpc://127.0.0.1:29002")
         .expect("decode worker object");
-    dec_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 60,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    dec_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 60,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
     assert_eq!(pass(&bed), 0);
     assert_eq!(bed.shared.gateways.current_window(), 160);
 
@@ -830,14 +836,20 @@ async fn serving_window_publishes_single_model_and_clears_on_multi_model_or_hold
     );
 
     // Live load-record move updates serving_window on next sweep.
-    dec_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 100,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    dec_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
     let _second = seated(&bed, 2);
     assert_eq!(pass(&bed), 0);
     let moved = first.frame().await;
@@ -1118,22 +1130,27 @@ async fn reelected_leader_clears_load_derived_window_while_preserving_fixed_labe
         .get_by_url("grpc://127.0.0.1:29122")
         .expect("fixed object");
     bed.leads(1);
-    unlabelled_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 120,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 120,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
     assert_eq!(pass(&bed), 0);
     assert_eq!(bed.shared.gateways.current_window(), 200);
 
-    // Leadership loss invalidates report-derived windows while keeping fixed labels intact.
+    // Leadership loss + re-election ignores term-1 reports while keeping fixed labels intact.
     assert!(bed.elector.release().expect("release"));
     bed.step("", 1);
     bed.shared.objects.reset_overload(&bed.store, None);
-    assert_eq!(unlabelled_obj.max_running_requests(), None);
     assert_eq!(fixed_obj.max_running_requests(), Some(80));
 
     // Re-election with no fresh term-2 scrape uses fixed label (80) + peer mean (80) = 160, not stale 200.
@@ -1146,15 +1163,21 @@ async fn reelected_leader_clears_load_derived_window_while_preserving_fixed_labe
         (1, 2, Some(160))
     );
 
-    // A direct term jump without reset_overload also clears term-2 load reports on re-election.
-    unlabelled_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 140,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    // A direct term jump without reset_overload also ignores term-2 load reports in term 3.
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 140,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            2,
+        );
     assert_eq!(pass(&bed), 0);
     assert_eq!(bed.shared.gateways.current_window(), 220);
     assert!(bed.elector.release().expect("release 2"));
@@ -1163,7 +1186,6 @@ async fn reelected_leader_clears_load_derived_window_while_preserving_fixed_labe
     let mut s3 = open_as(bed.addr, "gateway-c").await;
     s3.send(reading("gateway-c")).await;
     assert_eq!(s3.frame().await.serving_window, Some(160));
-    assert_eq!(unlabelled_obj.max_running_requests(), None);
     assert_eq!(fixed_obj.max_running_requests(), Some(80));
 }
 
@@ -1263,14 +1285,20 @@ async fn direct_term_jump_before_first_refresh_clears_stale_load_derived_window(
         .expect("fixed object");
 
     bed.leads(1);
-    unlabelled_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 120,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 120,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
     assert!(bed.elector.release().expect("release term 1"));
     bed.step("", 1);
     bed.leads(2);
@@ -1282,7 +1310,6 @@ async fn direct_term_jump_before_first_refresh_clears_stale_load_derived_window(
         (welcome.seq, welcome.term, welcome.serving_window),
         (1, 2, Some(160))
     );
-    assert_eq!(unlabelled_obj.max_running_requests(), None);
     assert_eq!(fixed_obj.max_running_requests(), Some(80));
 }
 
@@ -1332,14 +1359,20 @@ async fn fresh_new_term_report_before_first_refresh_survives_reelection() {
         .expect("unlabelled object");
 
     bed.leads(1);
-    unlabelled_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 120,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 120,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
     assert_eq!(pass(&bed), 0);
     assert_eq!(bed.shared.gateways.current_window(), 200);
 
@@ -1348,14 +1381,20 @@ async fn fresh_new_term_report_before_first_refresh_survives_reelection() {
     bed.shared.objects.reset_overload(&bed.store, None);
     bed.leads(2);
 
-    unlabelled_obj.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            max_running_requests: 140,
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 140,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            2,
+        );
 
     let mut session = open_as(bed.addr, GATEWAY).await;
     session.send(reading(GATEWAY)).await;
@@ -1606,13 +1645,17 @@ async fn elect_before_stamp_clears_reported_windows_without_sent_trees() {
     assert_eq!(obj.max_running_requests(), Some(120));
 
     let running = shared.elect(elector, standing).expect("election runs");
-    timeout(Duration::from_secs(5), async {
-        while shared.leading(Instant::now()).is_none() {
+    let term = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(t) = shared.leading(Instant::now()) {
+                return t;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("elector leads");
-    assert_eq!(obj.max_running_requests(), None);
+    shared.gateways.refresh_window_for_term(term);
+    assert_eq!(shared.gateways.current_window(), 0);
     running.stop();
 }

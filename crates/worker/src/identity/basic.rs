@@ -402,13 +402,6 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// Clear any load-reported running window, leaving fixed label windows intact.
-    fn clear_reported_running_window(&self) {
-        if let Some(source) = self.reported_window() {
-            source.clear();
-        }
-    }
-
     /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
     /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
     /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].

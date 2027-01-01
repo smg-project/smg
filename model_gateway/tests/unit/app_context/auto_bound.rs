@@ -125,14 +125,20 @@ fn controller_auto_bound_tracks_windows_multi_model_reloads_and_hold_room() {
                     .registry()
                     .get_by_url("grpc://127.0.0.1:19202")
                     .expect("decode object");
-                dec_obj.record_running_window(&WorkerLoadResponse {
-                    dp_rank_count: 1,
-                    loads: vec![SchedulerLoadSnapshot {
-                        max_running_requests: 60,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                });
+                dec_obj
+                    .reported_window()
+                    .expect("reported window")
+                    .record_for_term(
+                        &WorkerLoadResponse {
+                            dp_rank_count: 1,
+                            loads: vec![SchedulerLoadSnapshot {
+                                max_running_requests: 60,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        store.term(),
+                    );
 
                 // Prefill window must not count toward serving auto-bound.
                 let pref_id = holder
@@ -173,14 +179,20 @@ fn controller_auto_bound_tracks_windows_multi_model_reloads_and_hold_room() {
                 assert_hold_room(&app.policy_registry, 143);
 
                 // Updating the decode worker's load-reported window to 100 moves bound to 180.
-                dec_obj.record_running_window(&WorkerLoadResponse {
-                    dp_rank_count: 1,
-                    loads: vec![SchedulerLoadSnapshot {
-                        max_running_requests: 100,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                });
+                dec_obj
+                    .reported_window()
+                    .expect("reported window")
+                    .record_for_term(
+                        &WorkerLoadResponse {
+                            dp_rank_count: 1,
+                            loads: vec![SchedulerLoadSnapshot {
+                                max_running_requests: 100,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                        store.term(),
+                    );
                 wait_for("load-record move to 180", || {
                     limiter.available_tokens() == 180.0
                 })

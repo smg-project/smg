@@ -510,6 +510,99 @@ async fn new_welcome_invalidates_prior_grace_timer_before_start() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn veto_overflow_before_start_still_schedules_grace_alone() {
+    use crate::service::proto::gateway_veto;
+
+    let link = Link::idle();
+    let mut bounds = link.serving_bounds();
+    let (c1, d1) = welcomed_with_bounds(&link, WELCOME_TERM, (Some(0), Some(100)));
+    within(bounds.changed()).await.expect("first welcome");
+    assert_eq!(*bounds.borrow_and_update(), (0, Some(100)));
+    drop((c1, d1));
+
+    tokio::time::sleep(GRACE / 2).await;
+    let (report, _reports) = mpsc::channel(FRAME_QUEUE);
+    let (request, _requests) = mpsc::unbounded_channel();
+    let (seat2, _) = link.shared.seat(
+        stub(Endpoint::from_static(NOWHERE)),
+        LEADER_TERM,
+        report,
+        request,
+    );
+    let w2 = welcome_with(Vec::new());
+    link.shared
+        .welcomed(seat2.session(), WELCOME_TERM + 1, (Some(0), Some(200)), &w2);
+    within(bounds.changed()).await.expect("second welcome");
+    assert_eq!(*bounds.borrow_and_update(), (0, Some(200)));
+
+    for _ in 0..=(FRAME_QUEUE + 4) {
+        link.veto(
+            WorkerId(1),
+            gateway_veto::Kind::Liveness,
+            Duration::from_secs(10),
+        )
+        .expect("veto accepted");
+        if link.shared.state().seated.is_none() {
+            break;
+        }
+    }
+    assert!(
+        link.shared.state().seated.is_none(),
+        "overflow takes seated"
+    );
+
+    let (_, s2) = mpsc::unbounded_channel();
+    let (_, dec2) = mpsc::unbounded_channel();
+    assert!(link
+        .shared
+        .start(
+            seat2.session(),
+            w2,
+            WELCOME_TERM + 1,
+            UnboundedReceiverStream::new(s2),
+            UnboundedReceiverStream::new(dec2),
+        )
+        .is_none());
+    drop(seat2);
+
+    tokio::time::sleep(GRACE * 2).await;
+    assert_eq!(
+        *bounds.borrow(),
+        (1, None),
+        "veto overflow before start must still schedule grace recovery"
+    );
+}
+
+#[test]
+fn dropping_welcomed_seat_outside_runtime_schedules_grace_without_panic() {
+    use tokio::runtime::{Builder, Handle};
+
+    let rt = Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("runtime");
+    let link = Link::idle();
+    let bounds = link.serving_bounds();
+    let seat = rt.block_on(async {
+        let seat = seated(&link);
+        link.shared.welcomed(
+            seat.session(),
+            WELCOME_TERM,
+            (Some(0), Some(200)),
+            &welcome_with(Vec::new()),
+        );
+        seat
+    });
+    assert!(Handle::try_current().is_err());
+    drop(seat);
+    rt.block_on(async {
+        tokio::time::sleep(GRACE * 2).await;
+        assert_eq!(*bounds.borrow(), (1, None));
+    });
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
     let link = Link::idle();
     let (controller, decide) = welcomed_under(&link, WELCOME_TERM, Some(0));

@@ -300,8 +300,16 @@ impl<'a> WindowSource<'a> {
         self.0.record(load);
     }
 
-    pub(crate) fn clear(self) {
-        self.0.set(0);
+    /// Originating term of the latest term-fenced window write (`0` if unfenced).
+    pub fn term(self) -> u64 {
+        self.0.term.load(Ordering::Acquire)
+    }
+
+    /// Keep `load`'s running window under `term`, rejecting writes older than the latest term.
+    pub fn record_for_term(self, load: &WorkerLoadResponse, term: u64) {
+        if let Some(w) = stated_window(load).filter(|_| term > 0) {
+            self.0.set_term(w, term);
+        }
     }
 
     pub(crate) fn attach(self, bucket: &Arc<DecodeWindowBucket>) {
@@ -317,6 +325,7 @@ impl<'a> WindowSource<'a> {
 /// Requests read the atomic, which takes no lock.
 pub struct ReportedWindow {
     window: AtomicU16,
+    term: AtomicU64,
     moves: watch::Sender<u16>,
     // Lock order: `observers` before any `DecodeWindowBucket::state`.
     observers: Mutex<Vec<Weak<DecodeWindowBucket>>>,
@@ -335,6 +344,7 @@ impl ReportedWindow {
     fn new(window: u16) -> Self {
         Self {
             window: AtomicU16::new(window),
+            term: AtomicU64::new(0),
             moves: watch::Sender::new(window),
             observers: Mutex::new(Vec::new()),
             pending_observers: PendingStack::default(),
@@ -385,14 +395,23 @@ impl ReportedWindow {
 
     /// Set the reported running window (`0` marks it unreported) and notify observers.
     pub fn set(&self, window: u16) {
-        if self.window.load(Ordering::Acquire) == window {
+        self.set_term(window, 0);
+    }
+
+    fn set_term(&self, window: u16, term: u64) {
+        if self.window.load(Ordering::Acquire) == window
+            && term <= self.term.load(Ordering::Acquire)
+        {
             return;
         }
         let mut observers = self.observers.lock();
+        if term > 0 && term < self.term.load(Ordering::Acquire) {
+            return self.unlock_and_drain(observers);
+        }
         let prev = self.window.load(Ordering::Relaxed);
         if prev == window {
-            self.unlock_and_drain(observers);
-            return;
+            self.term.fetch_max(term, Ordering::Release);
+            return self.unlock_and_drain(observers);
         }
         let mut live = Vec::new();
         observers.retain(|weak| match weak.upgrade() {
@@ -409,13 +428,15 @@ impl ReportedWindow {
             bucket.seq.fetch_sub(1, Ordering::Release);
         }
         self.moves.send_replace(window);
+        self.term.fetch_max(term, Ordering::Release);
         self.unlock_and_drain(observers);
     }
 
     /// Keep the window `load` states; a record that states none leaves the
     /// window kept before.
     pub fn record(&self, load: &WorkerLoadResponse) {
-        if let Some(window) = stated_window(load) {
+        if let Some(window) = stated_window(load).filter(|_| self.term.load(Ordering::Acquire) == 0)
+        {
             self.set(window);
         }
     }

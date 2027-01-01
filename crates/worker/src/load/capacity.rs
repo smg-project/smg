@@ -245,8 +245,15 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
-fn worker_window(w: &dyn Worker) -> Option<u64> {
-    let window = u64::from(w.max_running_requests().filter(|&n| n > 0)?);
+fn worker_window(w: &dyn Worker, min_term: u64) -> Option<u64> {
+    let raw = if min_term == 0 {
+        w.max_running_requests()
+    } else {
+        w.metadata()
+            .running_window
+            .or_else(|| w.reported_window().filter(|s| s.term() >= min_term)?.get())
+    };
+    let window = u64::from(raw.filter(|&n| n > 0)?);
     let meta = w.metadata();
     let labels = &meta.spec.labels;
     let parse = |k| labels.get(k).and_then(|v| v.parse::<usize>().ok());
@@ -269,6 +276,10 @@ fn worker_window(w: &dyn Worker) -> Option<u64> {
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
+    reported_window_sum_at(workers, 0)
+}
+
+fn reported_window_sum_at(workers: &[Arc<dyn Worker>], min_term: u64) -> Option<u64> {
     let (mut sum, mut reported, mut unreported, mut model) = (0u64, 0u64, 0u64, None::<String>);
     for w in workers {
         if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
@@ -280,7 +291,7 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
             return None;
         }
         if w.is_healthy() {
-            match worker_window(w.as_ref()) {
+            match worker_window(w.as_ref(), min_term) {
                 Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
                 None => unreported += 1,
             }
@@ -290,8 +301,8 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
 }
 
 /// Healthy single-model Regular/Decode running-window sum, or `None` when auto-bounding is off.
-pub fn serving_window_sum<G: Generation>(registry: &WorkerRegistry<G>) -> Option<u64> {
-    reported_window_sum(&live_workers(registry))
+pub fn serving_window_sum<G: Generation>(reg: &WorkerRegistry<G>, min_term: u64) -> Option<u64> {
+    reported_window_sum_at(&live_workers(reg), min_term)
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.

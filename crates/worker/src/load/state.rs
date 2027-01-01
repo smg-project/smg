@@ -2262,7 +2262,15 @@ impl<G: Generation> LoadState<G> {
     /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
     /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
     /// it left unpublished.
-    pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
+    pub(super) fn publish(&self, outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
+        self.publish_at(outcomes, &[])
+    }
+
+    pub(super) fn publish_at(
+        &self,
+        mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
+        terms: &[u64],
+    ) -> usize {
         if outcomes.is_empty() {
             return 0;
         }
@@ -2270,7 +2278,7 @@ impl<G: Generation> LoadState<G> {
         let mut gauges = self.gauges.lock();
         let mut touched = Vec::new();
         let mut skipped = 0;
-        self.rebuild(|s, changed| skipped = self.apply(s, outcomes, &mut touched, changed));
+        self.rebuild(|s, changed| skipped = self.apply(s, outcomes, terms, &mut touched, changed));
         if !touched.is_empty() {
             // Every writer holds `gauges` across its rebuild: this is the snapshot it published.
             let mut updates = Vec::new();
@@ -2307,13 +2315,15 @@ impl<G: Generation> LoadState<G> {
         &self,
         snapshot: &mut LoadSnapshot,
         outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
+        terms: &[u64],
         touched: &mut Vec<Arc<str>>,
         changed: &mut ChangedBuilder,
     ) -> usize {
         let now = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut skipped = 0;
-        for (worker, outcome) in outcomes {
+        for (idx, (worker, outcome)) in outcomes.into_iter().enumerate() {
+            let term = terms.get(idx).copied().unwrap_or(0);
             // The current registration withdraws its own sample even while not Ready: its queued
             // eviction skips it once it is Ready again (`apply_pending_evictions`).
             if !self.is_current_incarnation(&worker)
@@ -2370,7 +2380,13 @@ impl<G: Generation> LoadState<G> {
                         }
                     }
                     if !report.window_transient {
-                        worker.record_running_window(&report.load);
+                        if term == 0 {
+                            worker.record_running_window(&report.load);
+                        } else if worker.metadata().running_window.is_none() {
+                            if let Some(s) = worker.reported_window() {
+                                s.record_for_term(&report.load, term);
+                            }
+                        }
                     }
                     if let Some(old) = earlier {
                         report.inherit_window(old.retained_window_origin());
@@ -2652,7 +2668,16 @@ impl<G: Generation> LoadState<G> {
 
     /// The registry read can precede a replacement's first publication.
     /// Use that list only for starts. Check ownership again under the writer lock.
-    pub(super) fn recover(&self, mut starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) {
+    #[cfg(test)]
+    pub(super) fn recover(&self, starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) {
+        self.recover_at(starts, &[]);
+    }
+
+    pub(super) fn recover_at(
+        &self,
+        mut starts: Vec<(Arc<dyn Worker>, LoadOutcome)>,
+        terms: &[u64],
+    ) {
         Self::read_baselines(&mut starts);
         let mut gauges = self.gauges.lock();
         let mut touched = Vec::new();
@@ -2695,7 +2720,7 @@ impl<G: Generation> LoadState<G> {
                 }
                 current
             });
-            self.apply(snapshot, starts, &mut touched, changed);
+            self.apply(snapshot, starts, terms, &mut touched, changed);
         });
         if !touched.is_empty() {
             let mut updates = Vec::new();

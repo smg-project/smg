@@ -20,6 +20,7 @@ use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
+    runtime::Handle,
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
     time::{error::Elapsed, sleep, timeout_at, Instant},
@@ -71,7 +72,7 @@ pub(super) struct Shared {
     current_session: Arc<AtomicU64>,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
-    // Mirrors `State::gateways` outside the state lock (`Self::publish_gateways`).
+    // Mirrors `(State::gateways, State::serving_window)` outside the state lock (`Self::publish_gateways`).
     gateways: watch::Sender<(u32, Option<u64>)>,
     hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
@@ -84,6 +85,7 @@ pub(super) struct Shared {
 pub(super) struct SessionPlace<'a> {
     shared: &'a Arc<Shared>,
     session: u64,
+    runtime: Option<Handle>,
 }
 
 impl SessionPlace<'_> {
@@ -94,7 +96,7 @@ impl SessionPlace<'_> {
 
 impl Drop for SessionPlace<'_> {
     fn drop(&mut self) {
-        self.shared.unseat(self.session);
+        self.shared.unseat(self.session, self.runtime.as_ref());
     }
 }
 
@@ -298,8 +300,8 @@ impl Shared {
         Arc::clone(&self.hashing)
     }
 
-    /// Mirrors `State::gateways` to watchers once `Shared::state` is released. `State` is read
-    /// under the watch's write lock, so the last publisher stores the latest count. Lock order:
+    /// Mirrors `(State::gateways, State::serving_window)` once `Shared::state` is released; read
+    /// under the watch's write lock so the last publisher stores the latest bounds. Lock order:
     /// watch, then `Shared::state`; never borrow `gateways` or `spec` while holding
     /// `Shared::state`.
     fn publish_gateways(&self) {
@@ -366,14 +368,11 @@ impl Shared {
         }
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the grace timer holds only a weak link and exits after grace_period_ms"
-    )]
-    fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>) {
+    fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>, rt: Option<&Handle>) {
         if self.awaits_alone(&welcome) {
-            let shared = Arc::downgrade(self);
-            drop(tokio::spawn(Self::sleep_alone(shared, welcome)));
+            if let Some(h) = rt.cloned().or_else(|| Handle::try_current().ok()) {
+                drop(h.spawn(Self::sleep_alone(Arc::downgrade(self), welcome)));
+            }
         }
     }
 
@@ -385,7 +384,7 @@ impl Shared {
     ) -> ! {
         contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
         if let Some(welcome) = welcome {
-            contained(|| self.schedule_alone(welcome));
+            contained(|| self.schedule_alone(welcome, None));
         }
         contained(move || drop(self));
         resume_unwind(panic);
@@ -451,27 +450,30 @@ impl Shared {
         let seat = SessionPlace {
             shared: self,
             session,
+            runtime: Handle::try_current().ok(),
         };
         Open::drop_pair(before);
         (seat, floor)
     }
 
-    fn unseat(self: &Arc<Self>, session: u64) {
+    fn unseat(self: &Arc<Self>, session: u64, runtime: Option<&Handle>) {
         let mut state = self.state.lock();
         let seated = if state.session == session {
             state.seated.take()
         } else {
             None
         };
-        let alone = (seated.is_some() && state.gateways == 0 && state.alone.0 == session)
-            .then(|| Arc::clone(&state.alone.1));
+        let alone = (state.alone.0 == session).then(|| {
+            state.alone.0 = 0;
+            (state.gateways == 0).then(|| Arc::clone(&state.alone.1))
+        });
         state.sync_current();
         drop(state);
         if let Some(seated) = seated {
             seated.drop_contained();
         }
-        if let Some(welcome) = alone {
-            self.schedule_alone(welcome);
+        if let Some(welcome) = alone.flatten() {
+            self.schedule_alone(welcome, runtime);
         }
     }
 
@@ -581,7 +583,7 @@ impl Shared {
             }
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
-            state.alone = (session, Arc::clone(&welcome));
+            state.alone = (0, Arc::clone(&welcome));
             state.open = Some(open);
             state.sync_current();
             state.ended = None;

@@ -237,7 +237,7 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
 
 type Hashing = Vec<proto::ModelHashing>;
 
-/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`, `window = 0`)
+/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`)
 /// so each session can only trim, never grow, the list.
 #[derive(Clone, Default)]
 pub(crate) struct HashingSnapshot {
@@ -599,8 +599,11 @@ async fn session(
     let mut kept = 0;
     if let Err(why) = seat.send_welcome(term, |gateways| {
         let win = answers.gateways.current_window();
-        let cap = max_member(1, term, gateways, win);
-        trim_hashing(&mut welcome.hashing, bytes, cap);
+        trim_hashing(
+            &mut welcome.hashing,
+            bytes,
+            max_member(1, term, gateways, win),
+        );
         kept = welcome.hashing.len();
         answers.welcome(term, gateways, win, welcome);
     }) {

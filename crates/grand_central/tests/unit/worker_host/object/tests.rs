@@ -576,7 +576,7 @@ fn grouped_dp_discovered_window_scales_while_operator_override_stays_unscaled() 
     let sum_of = |w: Arc<dyn Worker>| {
         let reg = WorkerRegistry::<crate::worker_host::Members>::new();
         reg.register(w);
-        serving_window_sum(&reg)
+        serving_window_sum(&reg, 0)
     };
 
     // Grouped HTTP DP worker discovered with dp_size=2 and per-replica max_num_seqs=64 -> 128.
@@ -649,7 +649,7 @@ fn grouped_dp_discovered_window_survives_128_label_and_16kib_row_limits() {
     let sum_of = |w: Arc<dyn Worker>| {
         let reg = WorkerRegistry::<crate::worker_host::Members>::new();
         reg.register(w);
-        serving_window_sum(&reg)
+        serving_window_sum(&reg, 0)
     };
     let build_grouped = |url: &str, extra: Vec<(String, String)>| {
         let mut spec = WorkerSpec::new(url.to_owned());
@@ -686,6 +686,16 @@ fn grouped_dp_discovered_window_survives_128_label_and_16kib_row_limits() {
     );
     let mut row_128 = row(facts_128);
     row_128.status = WorkerStatus::Ready;
+    #[cfg(feature = "controller")]
+    {
+        use prost::Message as _;
+
+        use crate::service::controller::workers::worker_wire;
+
+        let wire = worker_wire::row(&row_128);
+        assert_eq!(wire.labels.len(), WorkerFacts::LABELS);
+        assert!(wire.encoded_len() <= WorkerFacts::ROW_BYTES);
+    }
     let rebuilt_128 = object(&row_128);
     assert_eq!(
         rebuilt_128.metadata().spec.labels.len(),
@@ -722,6 +732,18 @@ fn grouped_dp_discovered_window_survives_128_label_and_16kib_row_limits() {
     );
     let mut row_16k = row(facts_16k);
     row_16k.status = WorkerStatus::Ready;
+    #[cfg(feature = "controller")]
+    {
+        use prost::Message as _;
+
+        use crate::service::controller::workers::worker_wire;
+
+        let mut with_maker = row_16k.clone();
+        with_maker.maker = maker_16k.clone();
+        let wire = worker_wire::row(&with_maker);
+        assert!(wire.labels.len() <= WorkerFacts::LABELS);
+        assert!(wire.encoded_len() <= WorkerFacts::ROW_BYTES);
+    }
     assert_eq!(sum_of(object(&row_16k)), Some(128));
 
     let facts_over = crate::worker_host::facts(&build_grouped(url_16k, filler(last + 1)), None);

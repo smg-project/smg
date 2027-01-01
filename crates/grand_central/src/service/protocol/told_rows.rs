@@ -7,6 +7,7 @@ use crate::{
     },
     service::proto::{self, worker_event::Event},
     store::{
+        workers::{restore_discovered, DISCOVERED_WINDOW_LABEL},
         EncodeHandoff, EncodeOffer, GatewayId, HealthPolicy, HttpVersion, MembershipChange,
         Overload, ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerRow,
         WorkerStatus,
@@ -160,7 +161,7 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         return Err(unknown("row.pairing"));
     }
     let bootstrap_port = narrow(port, "row.pairing.bootstrap_port")?;
-    let facts = WorkerFacts {
+    let mut facts = WorkerFacts {
         key: told.registration_key.clone(),
         engine: told.engine.clone(),
         incarnation: told.incarnation,
@@ -173,6 +174,7 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         labels: told
             .labels
             .iter()
+            .filter(|(name, _)| name.as_str() != DISCOVERED_WINDOW_LABEL)
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
         zone: (!told.zone.is_empty()).then(|| told.zone.clone()),
@@ -221,6 +223,7 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         },
         ..WorkerFacts::default()
     };
+    restore_discovered(&mut facts.labels, told.discovered_window);
     let maker = match &told.maker {
         None => Registrant::Control,
         Some(by) => match Registrant::provider(by.provider.clone(), by.key.clone()) {

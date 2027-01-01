@@ -135,13 +135,59 @@ pub struct WorkerFacts {
 
 const URL_BYTES: usize = 2_048;
 const LABEL_KEY_BYTES: usize = 128;
-#[cfg(feature = "controller")]
-pub(crate) const INTERNAL_LABEL_PREFIX: &str = "smg.internal/";
 pub(crate) const DISCOVERED_WINDOW_LABEL: &str = "smg.internal/discovered_window";
+#[cfg(any(feature = "worker-host", feature = "controller"))]
+pub(crate) const WINDOW_LABEL_KEYS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
-pub(crate) fn internal_window_bytes(labels: &BTreeMap<String, String>) -> Option<usize> {
-    let v = labels.get(DISCOVERED_WINDOW_LABEL)?;
-    (v.len() <= 64).then_some(DISCOVERED_WINDOW_LABEL.len() + v.len())
+#[cfg(feature = "controller")]
+pub(crate) fn discovered_window_code(l: &BTreeMap<String, String>) -> u32 {
+    let p = l
+        .get(DISCOVERED_WINDOW_LABEL)
+        .and_then(|s| s.split_once('='));
+    match p.filter(|(k, v)| l.get(*k).map(String::as_str) == Some(*v)) {
+        Some(("max_num_seqs", _)) => 1,
+        Some(("max_running_requests", _)) => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn restore_discovered(l: &mut BTreeMap<String, String>, code: u32) {
+    let k = match code {
+        1 => "max_num_seqs",
+        2 => "max_running_requests",
+        _ => return,
+    };
+    if let Some(v) = l.get(k).filter(|v| !v.is_empty()) {
+        l.insert(DISCOVERED_WINDOW_LABEL.to_owned(), format!("{k}={v}"));
+    }
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn clear_stale_discovered(
+    before: &BTreeMap<String, String>,
+    after: &mut BTreeMap<String, String>,
+    set: &std::collections::HashMap<String, String>,
+    removed: &[String],
+) {
+    let Some((k, _)) = before
+        .get(DISCOVERED_WINDOW_LABEL)
+        .and_then(|s| s.split_once('='))
+    else {
+        return;
+    };
+    fn win(m: &BTreeMap<String, String>) -> Option<(&'static str, &str)> {
+        WINDOW_LABEL_KEYS.into_iter().find_map(|key| {
+            let v = m.get(key)?;
+            v.parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|_| (key, v.as_str()))
+        })
+    }
+    if set.contains_key(k) || removed.iter().any(|r| r == k) || win(before) != win(after) {
+        after.remove(DISCOVERED_WINDOW_LABEL);
+    }
 }
 
 impl WorkerFacts {

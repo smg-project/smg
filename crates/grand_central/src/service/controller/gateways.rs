@@ -123,9 +123,8 @@ pub(crate) struct Gateways {
     stated: AtomicU32,
     window: AtomicU64,
     window_term: AtomicU64,
-    /// Serializes serving-window refreshes: `(term, (raw, effective, policy_generation))`.
-    window_refresh: Mutex<(u64, (u64, u64, u64))>,
-    /// Counts passes that found the count or window changed. Sessions whose gateway reads counts
+    window_refresh: Mutex<(u64, u64, u64, u64)>,
+    /// Counts sweep passes that found the count changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
     /// The shared `HashingPush` snapshot from the sweep's last pass ([`Self::resized`]).
@@ -383,8 +382,12 @@ impl Gateways {
         self.store.with_snapshot(|w| {
             let e = w.spec().engine();
             let off = e.holds_labels() || e.admitted().is_some_and(|a| a.enforces());
-            let win = self.window.load(Ordering::Acquire);
-            (if off { 0 } else { win }, w.spec().generation())
+            let win = if off {
+                0
+            } else {
+                self.window.load(Ordering::Acquire)
+            };
+            (win, w.spec().generation())
         })
     }
 
@@ -393,29 +396,29 @@ impl Gateways {
     }
 
     pub(crate) fn refresh_window_for_term(&self, term: u64) {
-        let need = term != 0 && self.window_term.load(Ordering::Acquire) < term;
-        if need && self.refresh_window(term, false) {
+        if term > self.window_term.load(Ordering::Acquire) && self.refresh_window(term, false) {
             self.passes.send_modify(|passes| *passes += 1);
         }
     }
 
     pub(crate) fn refresh_window(&self, term: u64, always: bool) -> bool {
-        let mut state = self.window_refresh.lock();
+        let mut s = self.window_refresh.lock();
         let leads = || self.fence.leader_term(Instant::now()) == Some(term);
-        if term == 0 || term < state.0 || (!always && term == state.0) || !leads() {
+        if term == 0 || term < s.0 || (!always && term == s.0) || !leads() {
             return false;
         }
-        let raw = self.workers.as_deref().and_then(serving_window_sum);
-        let raw = raw.unwrap_or(0);
+        let raw = self
+            .workers
+            .as_deref()
+            .map_or(0, |r| serving_window_sum(r, term).unwrap_or(0));
         if !leads() {
             return false;
         }
         self.window.store(raw, Ordering::Release);
-        state.0 = term;
         self.window_term.store(term, Ordering::Release);
         let (eff, rev) = self.window_state();
-        let next = (raw, eff, rev);
-        std::mem::replace(&mut state.1, next) != next
+        let prev = std::mem::replace(&mut *s, (term, raw, eff, rev));
+        (prev.1, prev.2, prev.3) != (raw, eff, rev)
     }
 
     pub(crate) fn grace(&self) -> Duration {

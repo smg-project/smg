@@ -4,7 +4,6 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use prost::Message as _;
-use smg_worker::identity::running_window::WINDOW_LABELS;
 
 pub(crate) use crate::service::protocol::told_rows::{
     demand_facts, narrow, offer, refused, told_change, told_row, Refused,
@@ -22,7 +21,7 @@ use crate::{
     },
     store::{
         membership::blank,
-        workers::{internal_window_bytes, DISCOVERED_WINDOW_LABEL, INTERNAL_LABEL_PREFIX},
+        workers::{clear_stale_discovered, discovered_window_code, DISCOVERED_WINDOW_LABEL},
         EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange, Overload,
         Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
@@ -150,6 +149,7 @@ fn told(
         labels: facts
             .labels
             .iter()
+            .filter(|(name, _)| name.as_str() != DISCOVERED_WINDOW_LABEL)
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
         zone: facts.zone.clone().unwrap_or_default(),
@@ -210,6 +210,7 @@ fn numbers(
         drain_settle_secs: facts.drain_settle_secs,
         http_version: http_version(facts.http_version) as i32,
         wire_number: wire_number(&facts.engine_kind, facts.wire_modes),
+        discovered_window: discovered_window_code(&facts.labels),
         ..Default::default()
     }
 }
@@ -368,6 +369,7 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
         u64::MAX,
     );
     row.incarnation = u64::MAX;
+    row.discovered_window = discovered_window_code(labels);
     row.overload = Some(proto::OverloadThresholds {
         queue_limit: Some(u32::MAX),
         kv_usage_permille: Some(1_000),
@@ -393,6 +395,10 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
             + contract.map_or(0, |contract| text(6, contract));
         key_len(30) + length(block) + block
     };
+    let skip = labels.get(DISCOVERED_WINDOW_LABEL).map_or(0, |v| {
+        let e = 2 + DISCOVERED_WINDOW_LABEL.len() + text(2, v);
+        key_len(10) + length(e) + e
+    });
     row.encoded_len()
         + (family + length(signals + family) - length(signals))
         + reachable
@@ -405,6 +411,7 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
         + labels.get("policy").map_or(0, |policy| text(20, policy))
         + string::encoded_len_repeated(8, &facts.models)
         + btree_map::encoded_len(string::encoded_len, string::encoded_len, 10, labels)
+        - skip
 }
 
 fn fits(
@@ -412,8 +419,7 @@ fn fits(
     labels: &BTreeMap<String, String>,
     path: &'static str,
 ) -> Result<(), Refused> {
-    let extra = internal_window_bytes(labels).map_or(0, |n| n + 6);
-    if weight(facts, labels).saturating_sub(extra) > ROW_BYTES {
+    if weight(facts, labels) > ROW_BYTES {
         return Err(refused(path, "a row is at most 16384 bytes on the wire"));
     }
     Ok(())
@@ -484,15 +490,14 @@ pub(crate) fn room(
     path: &'static str,
 ) -> Result<(), Refused> {
     let bytes = maker_weight(maker);
-    let extra = internal_window_bytes(labels).map_or(0, |n| n + 6);
-    if bytes > 0 && weight(facts, labels).saturating_sub(extra) + bytes > ROW_BYTES {
+    if bytes > 0 && weight(facts, labels) + bytes > ROW_BYTES {
         return Err(refused(path, "a row is at most 16384 bytes on the wire"));
     }
     Ok(())
 }
 
 fn label(name: &str, value: &str, path: &'static str) -> Result<(), Refused> {
-    if name.starts_with(INTERNAL_LABEL_PREFIX) {
+    if name.starts_with("smg.internal/") {
         return Err(refused(path, "smg.internal/ labels are reserved"));
     }
     if name.len() > KEY_BYTES {
@@ -956,16 +961,16 @@ pub(crate) fn patch(
     for name in &request.remove_labels {
         labels.remove(name);
     }
-    let touches_win = |k: &str| WINDOW_LABELS.contains(&k);
-    if request.labels.keys().any(|k| touches_win(k))
-        || request.remove_labels.iter().any(|k| touches_win(k))
-    {
-        labels.remove(DISCOVERED_WINDOW_LABEL);
-    }
+    clear_stale_discovered(
+        &standing.labels,
+        &mut labels,
+        &request.labels,
+        &request.remove_labels,
+    );
     let labels = if labels == standing.labels {
         None
     } else {
-        if labels.len() - usize::from(internal_window_bytes(&labels).is_some()) > LABELS {
+        if labels.len() - usize::from(labels.contains_key(DISCOVERED_WINDOW_LABEL)) > LABELS {
             return Err(refused("labels", "a row holds at most 128 labels"));
         }
         fits(standing, &labels, "labels")?;

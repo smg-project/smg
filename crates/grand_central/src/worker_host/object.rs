@@ -19,7 +19,7 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
-pub(super) use crate::store::workers::DISCOVERED_WINDOW_LABEL;
+pub(super) use crate::store::workers::{DISCOVERED_WINDOW_LABEL, WINDOW_LABEL_KEYS};
 
 /// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
@@ -118,13 +118,13 @@ pub(super) fn builder(
         spec.dp_rank = (!whole).then(|| usize::from(*dp_rank));
         spec.dp_size = Some(usize::from(*dp_size));
     }
-    use smg_worker::identity::running_window::WINDOW_LABELS;
-    let mut discovered = HashMap::new();
-    if let Some((k, v)) = discovered_window.as_deref().and_then(|s| s.split_once('=')) {
-        if !v.is_empty() && WINDOW_LABELS.contains(&k) {
-            discovered.insert(k.to_owned(), v.to_owned());
-        }
-    }
+    let discovered = discovered_window
+        .as_deref()
+        .and_then(|s| s.split_once('='))
+        .filter(|(k, v)| !v.is_empty() && WINDOW_LABEL_KEYS.contains(k))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into_iter()
+        .collect();
     <BasicWorkerBuilder>::from_spec(spec)
         .discovered_labels(discovered)
         .health_config(checks(health, *drain_settle_secs))

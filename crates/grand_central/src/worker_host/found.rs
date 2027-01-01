@@ -138,7 +138,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         }
         WorkerType::Regular | WorkerType::Decode => standing.encode.clone(),
     };
-    let mut facts = WorkerFacts {
+    let facts = WorkerFacts {
         key: spec.url.clone(),
         engine: engine_of(worker).to_owned(),
         incarnation: standing.incarnation,
@@ -152,7 +152,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         models,
         dp_rank: u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX),
         dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
-        labels: labels(spec, worker.kv_engine_id()),
+        labels: with_discovered(labels(spec, worker.kv_engine_id()), metadata),
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
         encode,
@@ -193,25 +193,30 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         http_version: standing.http_version,
         wire_number: standing.wire_number,
     };
-    add_discovered(&mut facts.labels, metadata);
     (facts, context_window)
 }
 
-fn add_discovered(out: &mut BTreeMap<String, String>, m: &WorkerMetadata) {
-    let (s, d) = (&m.spec, &m.discovered_labels);
-    let num = |k| s.labels.get(k)?.parse::<usize>().ok();
-    let wide = s.dp_size.is_some_and(|n| n > 1) || num("dp_size").is_some_and(|n| n > 1);
-    if s.dp_rank.is_some() || !wide {
-        return;
-    }
-    if let Some(k) = WINDOW_LABELS
-        .into_iter()
-        .find(|&k| num(k).is_some_and(|n| n > 0))
-    {
-        if let Some(v) = d.get(k).filter(|v| s.labels.get(k) == Some(*v)) {
-            out.insert(DISCOVERED_WINDOW_LABEL.to_owned(), format!("{k}={v}"));
+fn with_discovered(
+    mut out: BTreeMap<String, String>,
+    m: &WorkerMetadata,
+) -> BTreeMap<String, String> {
+    let num = |k| m.spec.labels.get(k)?.parse::<usize>().ok();
+    let wide = m.spec.dp_size.is_some_and(|n| n > 1) || num("dp_size").is_some_and(|n| n > 1);
+    if m.spec.dp_rank.is_none() && wide {
+        if let Some(k) = WINDOW_LABELS
+            .into_iter()
+            .find(|&k| num(k).is_some_and(|n| n > 0))
+        {
+            if let Some(v) = m
+                .discovered_labels
+                .get(k)
+                .filter(|v| m.spec.labels.get(k) == Some(*v))
+            {
+                out.insert(DISCOVERED_WINDOW_LABEL.to_owned(), format!("{k}={v}"));
+            }
         }
     }
+    out
 }
 
 /// A blank protocol removes the label.
@@ -253,8 +258,7 @@ pub(super) fn untold_engine_id(worker: &dyn Worker) -> Option<String> {
 pub(super) fn as_built(row: &WorkerRow, worker: &dyn Worker) -> WorkerRow {
     let spec = &worker.metadata().spec;
     let mut row = row.clone();
-    row.facts.labels = labels(spec, spec.kv_engine_id.clone());
-    add_discovered(&mut row.facts.labels, worker.metadata());
+    row.facts.labels = with_discovered(labels(spec, spec.kv_engine_id.clone()), worker.metadata());
     row
 }
 

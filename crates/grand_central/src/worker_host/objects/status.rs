@@ -116,19 +116,11 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn clear_reported_running_windows(&self) {
-        for worker in self.registry.get_all() {
-            worker.clear_reported_running_window();
-        }
-    }
-
-    #[cfg(feature = "controller")]
     /// A snapshot may already have landed while the old monitor was stopping.
     pub(crate) fn reset_overload(&self, store: &MemoryStore, leader: Option<&dyn Lead>) {
         let _turn = self.turn.lock();
         let Some(leader) = leader else {
             self.registry.clear_all_overload_flags();
-            self.clear_reported_running_windows();
             return;
         };
         let term = leader.term();

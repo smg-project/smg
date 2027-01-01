@@ -324,24 +324,274 @@ fn patch_rejects_reserved_internal_label_and_preserves_provenance_at_limits() {
         "explicit window patch must clear discovery provenance"
     );
 
-    // Exact 16 KiB wire row + internal discovery provenance passes room() and unrelated patch().
-    let brim_spec = weighing(ROW_BYTES);
+    // Exact 16 KiB wire row + discovered_window (3 wire bytes) fits room()/patch() and stays <= ROW_BYTES.
+    let brim_spec = weighing(ROW_BYTES - 3);
     let mut brim = facts(&brim_spec, None).expect("brim row");
+    brim.labels
+        .insert("max_num_seqs".to_owned(), "64".to_owned());
+    let over = super::super::weight(&brim, &brim.labels) + 3 - ROW_BYTES;
+    if let Some(val) = brim.labels.get_mut("a") {
+        val.truncate(val.len() - over);
+    }
     brim.labels.insert(
         "smg.internal/discovered_window".to_owned(),
         "max_num_seqs=64".to_owned(),
     );
+    assert_eq!(super::super::weight(&brim, &brim.labels), ROW_BYTES);
     assert!(carried(&brim).is_ok());
     let same_size = proto::PatchWorkerRequest {
-        labels: [("a".to_owned(), "b".repeat(VALUE_BYTES))].into(),
+        labels: [("a".to_owned(), "b".repeat(brim.labels["a"].len()))].into(),
         ..Default::default()
     };
-    assert!(patch(&same_size, &brim).is_ok_and(|made| made.is_some()));
-    let provider_brim = weighing(ROW_BYTES - maker_weight(&maker));
+    let made = patch(&same_size, &brim)
+        .expect("exact 16 KiB grouped patch fits")
+        .expect("label changed");
+    let mut patched_brim = brim.clone();
+    patched_brim.labels = made.labels.expect("labels");
+    let mut widest_brim = row(&WorkerRow {
+        id: WorkerId(u64::MAX),
+        facts: patched_brim,
+        status: WorkerStatus::Ready,
+        revision: u64::MAX,
+        ..full()
+    });
+    widest_brim.incarnation = u64::MAX;
+    widest_brim.overload = Some(proto::OverloadThresholds {
+        queue_limit: Some(u32::MAX),
+        kv_usage_permille: Some(1_000),
+    });
+    assert_eq!(widest_brim.encoded_len(), ROW_BYTES);
+
+    let provider_brim = weighing(ROW_BYTES - maker_weight(&maker) - 3);
     let mut pfacts = facts(&provider_brim, None).expect("provider brim");
+    pfacts
+        .labels
+        .insert("max_num_seqs".to_owned(), "64".to_owned());
+    let pover =
+        super::super::weight(&pfacts, &pfacts.labels) + maker_weight(&maker) + 3 - ROW_BYTES;
+    if let Some(val) = pfacts.labels.get_mut("a") {
+        val.truncate(val.len() - pover);
+    }
     pfacts.labels.insert(
         "smg.internal/discovered_window".to_owned(),
         "max_num_seqs=64".to_owned(),
     );
     assert!(room(&pfacts, &pfacts.labels, &maker, "row").is_ok());
+    let pwidest = row(&WorkerRow {
+        id: WorkerId(u64::MAX),
+        facts: pfacts,
+        status: WorkerStatus::Ready,
+        revision: u64::MAX,
+        maker,
+        ..full()
+    });
+    assert!(pwidest.encoded_len() <= ROW_BYTES);
+}
+
+#[test]
+fn discovered_window_provenance_keeps_emitted_row_within_wire_limits() {
+    use std::{collections::HashMap, sync::Arc};
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        load::capacity::serving_window_sum,
+        registry::WorkerRegistry,
+        worker::{ConnectionMode, WorkerSpec, WorkerStatus as ObjectStatus, WorkerType},
+    };
+
+    let sum_of = |w: Arc<dyn Worker>| {
+        let reg = WorkerRegistry::<crate::worker_host::Members>::new();
+        reg.register(w);
+        serving_window_sum(&reg, 0)
+    };
+    let build_grouped = |url: &str, extra: Vec<(String, String)>| {
+        let mut s = WorkerSpec::new(url.to_owned());
+        s.worker_type = WorkerType::Regular;
+        s.connection_mode = ConnectionMode::Http;
+        s.dp_size = Some(2);
+        s.models = vec![ModelCard::new("model-a")].into();
+        s.labels.insert("dp_size".to_owned(), "2".to_owned());
+        s.labels.insert("max_num_seqs".to_owned(), "64".to_owned());
+        for (k, v) in extra {
+            s.labels.insert(k, v);
+        }
+        <BasicWorkerBuilder>::from_spec(s)
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_owned(), "2".to_owned()),
+                ("max_num_seqs".to_owned(), "64".to_owned()),
+            ]))
+            .status(ObjectStatus::Ready)
+            .build()
+    };
+
+    // 128 user labels + provenance must emit <= 128 wire labels and <= 16 KiB on the wire.
+    let extra_126: Vec<_> = (0..126)
+        .map(|i| (format!("u{i}"), "v".to_owned()))
+        .collect();
+    let f128 =
+        crate::worker_host::facts(&build_grouped("http://dp-wire-128:8000", extra_126), None);
+    let stored_128 = WorkerRow {
+        id: WorkerId(u64::MAX),
+        facts: f128,
+        status: WorkerStatus::Ready,
+        revision: u64::MAX,
+        ..full()
+    };
+    let emitted_128 = row(&stored_128);
+    assert_eq!(emitted_128.labels.len(), LABELS);
+    assert!(!emitted_128
+        .labels
+        .contains_key("smg.internal/discovered_window"));
+    assert_eq!(emitted_128.discovered_window, 1);
+    assert!(emitted_128.encoded_len() <= ROW_BYTES);
+    let decoded = proto::WorkerRow::decode(emitted_128.encode_to_vec().as_slice()).expect("decode");
+    let replicated = told_row(&decoded, Instant::now()).expect("told_row");
+    assert_eq!(sum_of(crate::worker_host::object(&replicated)), Some(128));
+
+    // Exact 16 KiB wire row with provenance fits, 1 byte past is refused, emitted size == ROW_BYTES.
+    let brim_spec = weighing(ROW_BYTES - 3);
+    let mut brim = facts(&brim_spec, None).expect("brim row");
+    brim.dp_size = 2;
+    brim.labels.insert("dp_size".to_owned(), "2".to_owned());
+    brim.labels
+        .insert("max_num_seqs".to_owned(), "64".to_owned());
+    let trim = super::super::weight(&brim, &brim.labels) + 3 - ROW_BYTES;
+    if let Some(val) = brim.labels.get_mut("a") {
+        val.truncate(val.len() - trim);
+    }
+    brim.labels.insert(
+        "smg.internal/discovered_window".to_owned(),
+        "max_num_seqs=64".to_owned(),
+    );
+    let same_size = proto::PatchWorkerRequest {
+        labels: [("a".to_owned(), "b".repeat(brim.labels["a"].len()))].into(),
+        ..Default::default()
+    };
+    let made = patch(&same_size, &brim)
+        .expect("exact bound fits")
+        .expect("changed");
+    let mut patched = brim.clone();
+    patched.labels = made.labels.expect("labels");
+    let mut widest = row(&WorkerRow {
+        id: WorkerId(u64::MAX),
+        facts: patched,
+        status: WorkerStatus::Ready,
+        revision: u64::MAX,
+        ..full()
+    });
+    widest.incarnation = u64::MAX;
+    widest.overload = Some(proto::OverloadThresholds {
+        queue_limit: Some(u32::MAX),
+        kv_usage_permille: Some(1_000),
+    });
+    assert_eq!(widest.encoded_len(), ROW_BYTES);
+    assert!(widest.labels.len() <= LABELS);
+    let decoded_brim = proto::WorkerRow::decode(widest.encode_to_vec().as_slice()).expect("decode");
+    let rep_brim = told_row(&decoded_brim, Instant::now()).expect("told_row");
+    assert_eq!(sum_of(crate::worker_host::object(&rep_brim)), Some(128));
+
+    let one_over = proto::PatchWorkerRequest {
+        labels: [("a".to_owned(), "b".repeat(brim.labels["a"].len() + 1))].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        patch(&one_over, &brim).map(|_| ()),
+        Err(refused(
+            "labels",
+            "a row is at most 16384 bytes on the wire"
+        ))
+    );
+}
+
+#[test]
+fn removing_absent_window_alias_preserves_discovered_window_provenance() {
+    use std::collections::HashMap;
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        load::capacity::serving_window_sum,
+        registry::WorkerRegistry,
+        worker::{ConnectionMode, WorkerSpec, WorkerStatus as ObjectStatus, WorkerType},
+    };
+
+    let sum_of = |f: WorkerFacts| {
+        let reg = WorkerRegistry::<crate::worker_host::Members>::new();
+        let ready = WorkerRow {
+            facts: f,
+            status: WorkerStatus::Ready,
+            ..full()
+        };
+        reg.register(crate::worker_host::object(&ready));
+        serving_window_sum(&reg, 0)
+    };
+    let build_with = |key: &str, val: &str| {
+        let mut s = WorkerSpec::new("http://dp-alias:8000".to_owned());
+        s.worker_type = WorkerType::Regular;
+        s.connection_mode = ConnectionMode::Http;
+        s.dp_size = Some(2);
+        s.models = vec![ModelCard::new("model-a")].into();
+        s.labels.insert("dp_size".to_owned(), "2".to_owned());
+        s.labels.insert(key.to_owned(), val.to_owned());
+        let built = <BasicWorkerBuilder>::from_spec(s)
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_owned(), "2".to_owned()),
+                (key.to_owned(), val.to_owned()),
+            ]))
+            .status(ObjectStatus::Ready)
+            .build();
+        crate::worker_host::facts(&built, None)
+    };
+
+    let standing = build_with("max_num_seqs", "64");
+    let remove_absent = proto::PatchWorkerRequest {
+        remove_labels: vec!["max_running_requests".to_owned()],
+        ..Default::default()
+    };
+    assert!(
+        patch(&remove_absent, &standing)
+            .expect("valid patch")
+            .is_none(),
+        "removing absent window alias must be a no-op and preserve provenance"
+    );
+    assert_eq!(sum_of(standing.clone()), Some(128));
+
+    // Adding a lower-precedence alias keeps discovered max_num_seqs; removing max_num_seqs clears it.
+    let add_lower = proto::PatchWorkerRequest {
+        labels: [("max_running_requests".to_owned(), "32".to_owned())].into(),
+        ..Default::default()
+    };
+    let mut with_lower = standing;
+    with_lower.labels = patch(&add_lower, &with_lower)
+        .expect("ok")
+        .expect("changed")
+        .labels
+        .expect("labels");
+    assert_eq!(sum_of(with_lower.clone()), Some(128));
+    let drop_recorded = proto::PatchWorkerRequest {
+        remove_labels: vec!["max_num_seqs".to_owned()],
+        ..Default::default()
+    };
+    let mut after_drop = with_lower;
+    after_drop.labels = patch(&drop_recorded, &after_drop)
+        .expect("ok")
+        .expect("changed")
+        .labels
+        .expect("labels");
+    assert_eq!(sum_of(after_drop), Some(32));
+
+    // Adding a higher-precedence alias changes the selected window and clears provenance.
+    let lower_disc = build_with("max_running_requests", "64");
+    let add_higher = proto::PatchWorkerRequest {
+        labels: [("max_num_seqs".to_owned(), "64".to_owned())].into(),
+        ..Default::default()
+    };
+    let mut overridden = lower_disc;
+    overridden.labels = patch(&add_higher, &overridden)
+        .expect("ok")
+        .expect("changed")
+        .labels
+        .expect("labels");
+    assert_eq!(sum_of(overridden), Some(64));
 }

@@ -49,6 +49,7 @@ struct Engine {
     asked: Notify,
     fail: AtomicBool,
     waiting: AtomicI32,
+    max_running: AtomicI32,
     /// How long a poll's answer takes, in milliseconds.
     late: AtomicU64,
     at_cut: parking_lot::Mutex<Option<AtCut>>,
@@ -115,6 +116,7 @@ impl EngineConnection for Engine {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
                 num_waiting_reqs: self.waiting.load(SeqCst),
+                max_running_requests: self.max_running.load(SeqCst),
                 ..Default::default()
             }],
             ..Default::default()
@@ -676,6 +678,89 @@ async fn a_clear_push_belongs_to_the_term_and_policy_that_received_it() {
         assert!(!published());
         assert!(replica.stopped().await);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_term_jump_fences_stale_poll_and_push_running_windows() {
+    use smg_worker::load::capacity::serving_window_sum;
+
+    // Case 1: in-flight term-1 poll completes after direct term 1 -> 2 takeover.
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    let mut fixed = facts(B);
+    fixed
+        .labels
+        .insert("max_running_requests".to_owned(), "80".to_owned());
+    replica.register(fixed);
+    replica.engine.late.store(100, SeqCst);
+    replica.engine.max_running.store(120, SeqCst);
+    replica.role.send_replace(Some(1));
+    time::timeout(EVERY, replica.engine.asked.notified())
+        .await
+        .expect("term-1 poll started");
+
+    // Direct term jump 1 -> 2 while monitor stays running.
+    let holder = replica.workers.holder();
+    replica.store.set_term(2);
+    replica.role.send_replace(Some(2));
+    time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        serving_window_sum(holder.registry(), 2),
+        Some(160),
+        "old term-1 poll must not restore stale window after direct term jump"
+    );
+
+    // Fresh term-2 poll updates window, and same-value term-3 poll advances term.
+    replica.engine.late.store(0, SeqCst);
+    replica.engine.max_running.store(140, SeqCst);
+    replica.poll_queue(Some(1)).await;
+    assert_eq!(serving_window_sum(holder.registry(), 2), Some(220));
+    replica.store.set_term(3);
+    replica.role.send_replace(Some(3));
+    assert_eq!(serving_window_sum(holder.registry(), 3), Some(160));
+    replica.poll_queue(Some(2)).await;
+    assert_eq!(serving_window_sum(holder.registry(), 3), Some(220));
+    assert!(replica.stopped().await);
+
+    // Case 2: queued term-1 push flushes after direct term 1 -> 2 takeover.
+    let mut replica2 = Replica::new();
+    replica2.register(facts(A));
+    let mut fixed2 = facts(B);
+    fixed2
+        .labels
+        .insert("max_running_requests".to_owned(), "80".to_owned());
+    replica2.register(fixed2);
+    replica2.role.send_replace(Some(1));
+    replica2.poll_queue(Some(0)).await;
+    let holder2 = replica2.workers.holder();
+    let worker2 = holder2.registry().get_by_url(A).expect("worker A");
+    let term1_push = EngineLoad {
+        max_running_requests: 120,
+        ..Default::default()
+    };
+    let now = time::Instant::now().into_std();
+    Arc::clone(&replica2.pushed).push_load(&worker2, 0, &term1_push, now);
+    replica2.store.set_term(2);
+    replica2.role.send_replace(Some(2));
+    replica2.pushed.monitor.flush_pushed_for_test();
+    assert_eq!(
+        serving_window_sum(holder2.registry(), 2),
+        Some(160),
+        "queued term-1 push must not restore stale window after direct term jump"
+    );
+    let term2_push = EngineLoad {
+        max_running_requests: 140,
+        ..Default::default()
+    };
+    Arc::clone(&replica2.pushed).push_load(
+        &worker2,
+        0,
+        &term2_push,
+        time::Instant::now().into_std(),
+    );
+    replica2.pushed.monitor.flush_pushed_for_test();
+    assert_eq!(serving_window_sum(holder2.registry(), 2), Some(220));
+    assert!(replica2.stopped().await);
 }
 
 fn group() -> WorkerGroupKey {

@@ -712,6 +712,7 @@ struct PollMerge {
     freshness: Option<Arc<[Option<Instant>]>>,
     report_fresh: Option<Instant>,
     transient_window: bool,
+    window_term: u64,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -1021,7 +1022,7 @@ impl PushedFile {
                 .all(|filed| load.loads.iter().any(|row| row.dp_rank == filed.dp_rank))
     }
 
-    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
+    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<(LoadOutcome, u64)> {
         self.queued = false;
         if self.report.loads.is_empty() {
             return None;
@@ -1062,16 +1063,37 @@ impl PushedFile {
                 );
             }
         }
+        let term = self.window_term(&load.loads, None);
         let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
             self.revision,
             freshness,
             report_fresh,
         );
-        Some(if transient {
-            outcome.transient_window()
-        } else {
-            outcome
-        })
+        Some((
+            if transient {
+                outcome.transient_window()
+            } else {
+                outcome
+            },
+            term,
+        ))
+    }
+
+    fn window_term(&self, loads: &[SchedulerLoadSnapshot], fallback: Option<(u64, u64)>) -> u64 {
+        let rank = |r: &SchedulerLoadSnapshot| {
+            let s = self
+                .samples
+                .iter()
+                .zip(&self.report.loads)
+                .find(|(_, s)| s.dp_rank == r.dp_rank);
+            s.map_or(fallback, |(s, _)| s.version).map_or(0, |(t, _)| t)
+        };
+        loads
+            .iter()
+            .filter(|r| !r.verdict_excluded)
+            .map(rank)
+            .min()
+            .unwrap_or(0)
     }
 
     fn freshness_for(&self, load: &WorkerLoadResponse) -> Option<Arc<[Option<Instant>]>> {
@@ -2330,6 +2352,7 @@ impl<G: Generation> WorkerMonitor<G> {
             });
         }
         let mut outcomes = Vec::with_capacity(engines.len());
+        let mut terms = Vec::with_capacity(engines.len());
         let mut group_loads = Vec::new();
         let mut timestamp = None;
         for answer in engines {
@@ -2361,12 +2384,16 @@ impl<G: Generation> WorkerMonitor<G> {
             for ((worker, response), merge) in engine.into_iter().zip(merged) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
-                    let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
+                    let (outcome, term) = push.map_or((LoadOutcome::Failed, 0), |(o, t)| {
+                        (LoadOutcome::retired(o), t)
+                    });
                     outcomes.push((worker, outcome));
+                    terms.push(term);
                     continue;
                 };
                 if load.current_ranks().next().is_none() {
                     outcomes.push((worker, LoadOutcome::Empty));
+                    terms.push(0);
                     continue;
                 }
                 let load = Arc::new(load);
@@ -2385,6 +2412,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     report = report.replayed();
                 }
                 outcomes.push((Arc::clone(&worker), report));
+                terms.push(merge.window_term);
                 group_loads.push((worker, load, merge.carries_capacity));
             }
         }
@@ -2393,7 +2421,7 @@ impl<G: Generation> WorkerMonitor<G> {
             group_loads.len(),
             outcomes.len()
         );
-        let skipped = self.load_state.publish(outcomes);
+        let skipped = self.load_state.publish_at(outcomes, &terms);
         // Kept under `pushed_reports`: a retirement either fences this poll above or forgets
         // these ranks after the write, so the classic sink's tick below gets no reports.
         if let Some(classic) = &self.classic {
@@ -2604,6 +2632,10 @@ impl<G: Generation> WorkerMonitor<G> {
                             });
                     (f.revision, freshness, report_fresh)
                 });
+            let window_term = match (file.as_deref(), response.as_ref()) {
+                (Some(f), Some(l)) if l.ranks_are_dp_ranks() => f.window_term(&l.loads, version),
+                _ => version.map_or(0, |(t, _)| t),
+            };
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
@@ -2611,6 +2643,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 freshness,
                 report_fresh,
                 transient_window,
+                window_term,
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
             });
@@ -2677,7 +2710,7 @@ impl<G: Generation> WorkerMonitor<G> {
         reports: &mut FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
         timestamp: &mut Option<String>,
-    ) -> Option<LoadOutcome> {
+    ) -> Option<(LoadOutcome, u64)> {
         let file = reports
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
@@ -2689,18 +2722,21 @@ impl<G: Generation> WorkerMonitor<G> {
     fn publish_ready(&self, workers: impl IntoIterator<Item = Arc<dyn Worker>>, rebuild: bool) {
         let mut reports = self.pushed_reports.lock();
         let mut timestamp = None;
-        let starts = workers
+        let (mut starts, mut terms) = (Vec::new(), Vec::new());
+        for worker in workers
             .into_iter()
             .filter(|worker| self.load_state.is_current_incarnation(worker))
-            .map(|worker| {
-                let report = self.queued_report(&mut reports, &worker, &mut timestamp);
-                (worker, report.unwrap_or(LoadOutcome::Start))
-            })
-            .collect();
+        {
+            let (report, term) = self
+                .queued_report(&mut reports, &worker, &mut timestamp)
+                .unwrap_or((LoadOutcome::Start, 0));
+            starts.push((worker, report));
+            terms.push(term);
+        }
         if rebuild {
-            self.load_state.recover(starts);
+            self.load_state.recover_at(starts, &terms);
         } else {
-            self.load_state.publish(starts);
+            self.load_state.publish_at(starts, &terms);
         }
     }
 
@@ -2712,6 +2748,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let mut timestamp = None;
         let mut fresh = Vec::with_capacity(pending.len());
+        let mut terms = Vec::with_capacity(pending.len());
         pending.retain(|_, worker| {
             let Some(file) = reports
                 .get_mut(worker.url())
@@ -2726,14 +2763,15 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.queued = false;
                 return false;
             }
-            if let Some(report) = file.take_queued(&mut timestamp) {
+            if let Some((report, term)) = file.take_queued(&mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
+                terms.push(term);
             }
             false
         });
         drop(pending);
         if !fresh.is_empty() {
-            self.load_state.publish(fresh);
+            self.load_state.publish_at(fresh, &terms);
         }
     }
 

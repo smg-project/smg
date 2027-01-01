@@ -13,7 +13,7 @@ use std::{sync::Arc, time::Instant};
 pub use super::workers::WorkerFactsChange;
 #[cfg(any(test, feature = "worker-host"))]
 use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
-use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
+use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus, DISCOVERED_WINDOW_LABEL};
 use crate::tracking::LeaseId;
 
 /// The refusal of a write to a row by a caller that did not register the row.
@@ -232,7 +232,11 @@ impl WorkerFacts {
         for model in &self.models {
             bytes += text(model);
         }
-        for (name, value) in &self.labels {
+        for (name, value) in self
+            .labels
+            .iter()
+            .filter(|(k, _)| k.as_str() != DISCOVERED_WINDOW_LABEL)
+        {
             bytes += text(name) + text(value);
             if name == "policy" {
                 bytes += text(value);
@@ -295,8 +299,8 @@ impl WorkerFacts {
         {
             return past("zone", "a zone is at most 256 bytes");
         }
-        let internal = super::workers::internal_window_bytes(&self.labels);
-        if self.labels.len() - usize::from(internal.is_some()) > Self::LABELS {
+        let internal = usize::from(self.labels.contains_key(DISCOVERED_WINDOW_LABEL));
+        if self.labels.len() - internal > Self::LABELS {
             return past("labels", "a row holds at most 128 labels");
         }
         for (name, value) in &self.labels {
@@ -307,8 +311,7 @@ impl WorkerFacts {
                 return past("labels", "a label's value is at most 4096 bytes");
             }
         }
-        let extra = internal.map_or(0, |n| n + 2 * Self::FRAME);
-        if self.weight(maker).saturating_sub(extra) > Self::ROW_BYTES {
+        if self.weight(maker) > Self::ROW_BYTES {
             return past("row", "a row is at most 16384 bytes on the wire");
         }
         Ok(())
