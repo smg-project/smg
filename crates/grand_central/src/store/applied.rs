@@ -219,6 +219,10 @@ impl Applied {
     )]
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         self.engine.reported(loads, now);
+        #[cfg(feature = "controller")]
+        if let Some(copies) = &self.copies {
+            copies.engine.preconvert_loads(loads, now);
+        }
     }
 
     #[cfg(feature = "in-process")]

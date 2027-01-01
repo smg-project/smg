@@ -340,7 +340,7 @@ fn a_cell_of_many_values_falls_on_a_small_stack() {
     let (engine, list): (_, Arc<[Arc<dyn Worker>]>) = (engine(), Arc::new([]));
     let mut cell = ListCell::default();
     for under in 0..20_000 {
-        let made = Box::new(Made {
+        let made = Arc::new(Made {
             under,
             warned: false,
             members: engine.pool_members(&list),

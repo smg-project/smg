@@ -114,6 +114,7 @@ pub struct Controller {
     kv_feed: KvFeed<Members>,
     prober: worker_objects::Prober,
     monitor: worker_objects::LoadMonitor,
+    decider_loads_tx: frame_loads::Publish,
     #[cfg(feature = "discovery")]
     discovery: Option<Box<discovery::Discovery>>,
 }
@@ -408,6 +409,7 @@ impl Controller {
         let prober =
             worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
         let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
+        let (decider_loads_tx, decider_rx) = watch::channel(Arc::clone(&monitor.loads().borrow()));
         // Under a shared lease, install the fence even without a spec source. Source writes
         // and the spec hook's worker status updates require this replica to lead.
         let shared = Shared::new(
@@ -420,7 +422,7 @@ impl Controller {
                 journal.1,
                 journal.2,
                 workers.holder(),
-                monitor.loads(),
+                decider_rx,
             ),
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
@@ -474,6 +476,7 @@ impl Controller {
             kv_feed,
             prober,
             monitor,
+            decider_loads_tx,
             #[cfg(feature = "discovery")]
             discovery,
         })
@@ -641,7 +644,7 @@ impl Controller {
     /// The receiver of the load monitor's snapshots, held by the deciding threads from bind
     /// through [`Self::serve`].
     pub fn loads(&self) -> LoadReceiver {
-        self.monitor.loads()
+        self.shared.loads.clone()
     }
 
     /// On `shutdown`, the election thread closes the fence before it tries to release the lease.
@@ -679,6 +682,7 @@ impl Controller {
             kv_feed,
             prober,
             monitor,
+            decider_loads_tx,
             #[cfg(feature = "discovery")]
             discovery,
             ..
@@ -728,6 +732,7 @@ impl Controller {
                 totals
             })
         };
+        let raw_loads = monitor.loads();
         metrics.worker_loads(
             Arc::clone(workers.holder().registry()),
             shared.loads.clone(),
@@ -789,9 +794,9 @@ impl Controller {
             Ok(())
         });
         // The store's engine has no task of its own to update admission load limits.
-        let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
+        let feed = frame_loads::LoadFeed(raw_loads, Some(decider_loads_tx));
         let told =
-            frame_loads::tell_engine(Arc::clone(&store), workers.holder(), published, told_stop);
+            frame_loads::tell_engine(Arc::clone(&store), workers.holder(), feed, stop.subscribe());
         tasks.spawn(async move {
             told.await;
             Ok(())

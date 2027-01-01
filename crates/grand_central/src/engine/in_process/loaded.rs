@@ -191,9 +191,9 @@ impl Loaded<'_, '_> {
             facts,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, self.document.thread_keeps_under, workers, |live| {
-            self.object.made_of(spec, lent, live)
-        })
+        let (base, obj) = (self.document.thread_keeps_under, self.object);
+        let track = spec.engine().preconvert_loads.then_some(obj);
+        cell.found_or_made(number, base, workers, track, |l| obj.made_of(spec, lent, l))
     }
 }
 
@@ -250,9 +250,10 @@ impl InProcess {
             return None;
         }
         let make = |live: Option<&OnceLock<Arc<()>>>| self.made_of(spec, lent, live);
+        let track = spec.engine().preconvert_loads.then_some(self);
         Some(
             lent.cell
-                .found_or_made(number, spec.held_base(), lent.workers, make),
+                .found_or_made(number, spec.held_base(), lent.workers, track, make),
         )
     }
 }

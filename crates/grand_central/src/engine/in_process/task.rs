@@ -276,6 +276,7 @@ impl InProcess {
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
+        self.preconvert_loads(loads, now);
     }
 
     pub(crate) fn ticket_wake(&self) -> Arc<Notify> {
@@ -335,6 +336,7 @@ impl InProcess {
         let uses = self.uses_loads();
         let tell = |newest: &Arc<LoadSnapshot>| {
             if uses {
+                self.preconvert_loads(newest, time::Instant::now().into_std());
                 self.tell_loads(members, told, newest);
             }
             if let Some(at) = newest.latest_complete_at() {
@@ -368,6 +370,7 @@ impl InProcess {
             self.keep_loads(members, told, *feed_gen, feed.as_mut());
         } else if again && self.uses_loads() {
             if let Some(newest) = self.loads.kept() {
+                self.preconvert_loads(&newest, now);
                 self.tell_loads(members, told, &newest);
             }
         }

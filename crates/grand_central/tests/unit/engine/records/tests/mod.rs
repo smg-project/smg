@@ -8,6 +8,10 @@ use smg_worker::{
 };
 
 use super::*;
+
+fn take_on_path_conversions() -> (usize, usize) {
+    ON_PATH_WORK.replace((0, 0))
+}
 use crate::{
     document::spec::{
         Assignment, BoundedLoadParams, Capacity, ConsistentHashParams, FilterSpec, FilterStage,

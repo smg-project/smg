@@ -276,6 +276,11 @@ impl InForce {
         document
     }
 
+    pub(super) fn wants_preconvert(&self) -> bool {
+        let mut named = self.named.iter().filter_map(|n| n.document.as_ref());
+        self.spec.engine().preconvert_loads || named.any(Self::wants_preconvert)
+    }
+
     fn build(mut spec: AppliedSpec, base: Option<u64>, collapses: &mut ProfileCollapses) -> Self {
         let applied = next_applied();
         let thread_keeps_under = base.unwrap_or(applied);

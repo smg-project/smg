@@ -68,6 +68,14 @@ async fn next_event(
     }
 }
 
+pub(crate) type Publish = watch::Sender<Arc<LoadSnapshot>>;
+pub(crate) struct LoadFeed(pub(crate) LoadReceiver, pub(crate) Option<Publish>);
+impl From<LoadReceiver> for LoadFeed {
+    fn from(rx: LoadReceiver) -> Self {
+        Self(rx, None)
+    }
+}
+
 /// Run one task per replica because the controller's engine lacks the gateway's channel reader.
 /// On each observed change, [`Applied::reported`](crate::store::applied::Applied::reported)
 /// lets active admission load limits reassess workers, and stages declaring
@@ -76,16 +84,20 @@ async fn next_event(
 pub(crate) async fn tell_engine(
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
-    mut channel: LoadReceiver,
+    channel: impl Into<LoadFeed>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let LoadFeed(mut channel, publish) = channel.into();
     let (mut told, mut gens) = (ToldLoads::default(), store.generations());
     let _ = *gens.borrow_and_update();
     let initial = Arc::clone(&channel.borrow_and_update());
     let mut retry = false;
+    let send =
+        |s: &Arc<LoadSnapshot>| _ = publish.as_ref().map(|tx| tx.send_replace(Arc::clone(s)));
     if !initial.is_empty() {
         store.deciding(|w| tell(w, &objects, &initial, Instant::now()));
         retry = !told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
+        send(&initial);
     }
     let mut open = [true; 2];
     loop {
@@ -94,13 +106,16 @@ pub(crate) async fn tell_engine(
                 let newest = Arc::clone(&channel.borrow_and_update());
                 store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
+                send(&newest);
             } else {
                 open[0] = false;
             },
             ok = gens.changed(), if open[1] => if ok.is_ok() {
                 let _ = *gens.borrow_and_update();
                 let newest = Arc::clone(&channel.borrow());
+                store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
+                send(&newest);
             } else {
                 open[1] = false;
             },

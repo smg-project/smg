@@ -25,9 +25,8 @@ enum ListMeta {
 /// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 indexes its workers.
 #[derive(Default)]
 pub struct ListCell(
-    /// Boxed: a value is aligned to cache lines of its own for the word a
-    /// pick writes, which would otherwise pad every list's cell.
-    OnceLock<Box<Made>>,
+    /// Reference-counted so upkeep pre-converts live lists off-path with one heap indirection.
+    OnceLock<Arc<Made>>,
     Option<ListMeta>,
     #[cfg(feature = "follower")] OnceLock<Arc<PoolMemberIndex>>,
 );
@@ -50,8 +49,11 @@ impl Drop for ListCell {
     /// The values fall one behind the other, not nested, so a long chain takes no deeper a stack.
     fn drop(&mut self) {
         let mut next = self.0.take();
-        while let Some(mut made) = next {
-            next = made.next.0.take();
+        while let Some(made) = next {
+            if made.next.0.get().is_none() {
+                break;
+            }
+            next = Arc::into_inner(made).and_then(|mut m| m.next.0.take());
         }
     }
 }
@@ -124,6 +126,7 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
+        track: Option<&InProcess>,
         make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
@@ -135,7 +138,7 @@ impl ListCell {
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let made = cell.0.get_or_init(|| {
                 filled = true;
-                Box::new(Made {
+                Arc::new(Made {
                     under: number,
                     warned: warn,
                     members: make(live),
@@ -144,6 +147,9 @@ impl ListCell {
             });
             if filled && warn {
                 warn_chain_growth(older);
+            }
+            if let Some(engine) = track.filter(|_| filled) {
+                engine.track_list(made);
             }
             if made.under == number {
                 return &made.members;
@@ -236,10 +242,10 @@ impl ListCell {
     }
 }
 
-struct Made {
-    under: u64,
+pub(super) struct Made {
+    pub(super) under: u64,
     warned: bool,
-    members: PoolMembers,
+    pub(super) members: PoolMembers,
     next: ListCell,
 }
 

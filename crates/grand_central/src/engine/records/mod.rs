@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
+    load::state::{load_clock_packed, LoadCursor, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -207,6 +207,7 @@ impl RowWords {
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
     static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static ON_PATH_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 macro_rules! with_unread {
@@ -454,6 +455,8 @@ impl<'a> Live<'a> {
 
     #[inline(always)]
     fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        #[cfg(test)]
+        ON_PATH_WORK.update(|(c, f)| (c, f + 1));
         let window = self.row.window();
         let reported = self
             .loads
@@ -766,6 +769,7 @@ struct Reported {
     /// Named and not held, so the snapshot's place in memory is never taken by a later snapshot and
     /// the rows are never taken for another snapshot's.
     snapshot: Weak<LoadSnapshot>,
+    cursor: LoadCursor,
     since_micros: u64,
     rows: Box<[Candidate]>,
     all: bool,
@@ -783,11 +787,12 @@ impl Reported {
         ptr::eq(self.snapshot.as_ptr(), Arc::as_ptr(loads))
     }
 
-    /// A decision that began no later than the conversion holds a snapshot no newer than these
-    /// rows.
+    /// Whether these rows outlast `loads` at `now_micros` by `LoadCursor` then clock (or `force`).
     #[inline]
-    fn outlasts(&self, now_micros: u64) -> bool {
-        now_micros <= self.since_micros
+    fn outlasts(&self, loads: &LoadSnapshot, now_micros: u64, force: bool) -> bool {
+        let c = loads.cursor();
+        self.cursor.is_after(c)
+            || (!force && !c.is_after(self.cursor) && now_micros <= self.since_micros)
     }
 }
 
@@ -842,6 +847,7 @@ type Held = Guard<Option<Arc<Reported>>>;
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     regular: bool,
+    window: bool,
     ids: Box<[WorkerId]>,
     demand_facts: Option<Box<[DemandFacts]>>,
     least: LeastStated,
@@ -854,9 +860,11 @@ pub struct PoolRecords {
     generation: u64,
     signals: Arc<[SignalColumn]>,
     reported: ArcSwapOption<Reported>,
+    previous_reported: OnceLock<ArcSwapOption<Reported>>,
     /// Pointer of the snapshot stored in `reported`, so unconverted draws skip `ArcSwap::load`.
     reported_snapshot: AtomicUsize,
     converting: Mutex<()>,
+    publishing: Mutex<()>,
     conversions: AtomicU64,
     serial: NonZeroU64,
     summary: Option<Arc<PoolRoutingSummary>>,
@@ -981,6 +989,7 @@ impl PoolRecords {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
+            window: spec.engine().front_rows().window(),
             fixed,
             ids,
             demand_facts,
@@ -998,8 +1007,10 @@ impl PoolRecords {
                 Arc::default()
             },
             reported: ArcSwapOption::empty(),
+            previous_reported: OnceLock::new(),
             reported_snapshot: AtomicUsize::new(0),
             converting: Mutex::new(()),
+            publishing: Mutex::new(()),
             conversions: AtomicU64::new(0),
             serial: serial(),
             summary: None,
@@ -1323,8 +1334,7 @@ impl PoolRecords {
         self.generation
     }
 
-    /// How many times the list's reports were converted so far: once for each load snapshot a
-    /// decision wrote every record under ([`Self::write`], a widened draw, or signal cells).
+    /// How many times the list's reports were converted, off-path or on a decision.
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.conversions.load(Ordering::Relaxed)
@@ -1761,6 +1771,21 @@ impl PoolRecords {
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 
+    pub(crate) fn preconvert(
+        &self,
+        pair: (&[Arc<dyn Worker>], &Arc<LoadSnapshot>),
+        (clock, now): (&DecisionClock, u64),
+    ) {
+        let held = self.reported.load();
+        let cur = held.as_deref();
+        if !self.fixed.is_empty()
+            && !cur.is_some_and(|r| r.is_of(pair.1) || r.outlasts(pair.1, now, true))
+        {
+            let since = cur.map_or(now, |r| now.max(r.since_micros));
+            let _ = self.convert_rows(pair, (clock, since, true));
+        }
+    }
+
     /// The claim is never waited for: a decision that finds it taken converts nothing and writes
     /// its own records from its own snapshot. A decision the rows outlast converts nothing.
     #[inline(never)]
@@ -1771,9 +1796,16 @@ impl PoolRecords {
         live: &Live<'_>,
         held: &Held,
     ) -> Option<Arc<Reported>> {
+        let prev = self
+            .previous_reported
+            .get()
+            .and_then(ArcSwapOption::load_full);
+        if let Some(r) = prev.filter(|r| r.is_of(loads)) {
+            return Some(r);
+        }
         if held
             .as_deref()
-            .is_some_and(|reported| reported.outlasts(live.now_micros))
+            .is_some_and(|reported| reported.outlasts(loads, live.now_micros, false))
         {
             return None;
         }
@@ -1785,10 +1817,22 @@ impl PoolRecords {
         // The same rule again, for rows another decision left since `held` was read.
         if again
             .as_deref()
-            .is_some_and(|reported| reported.outlasts(live.now_micros))
+            .is_some_and(|reported| reported.outlasts(loads, live.now_micros, false))
         {
             return None;
         }
+        #[cfg(test)]
+        ON_PATH_WORK.update(|(c, f)| (c + 1, f));
+        let out = self.convert_rows((workers, loads), (live.clock, live.now_micros, false));
+        drop(claim);
+        out
+    }
+
+    fn convert_rows(
+        &self,
+        (workers, loads): (&[Arc<dyn Worker>], &Arc<LoadSnapshot>),
+        (clock, since_micros, force): (&DecisionClock, u64, bool),
+    ) -> Option<Arc<Reported>> {
         let mut all = true;
         let scored_table = loads.scored_rows();
         let check_unread = self.regular && loads.has_unread() && !self.states.is_empty();
@@ -1803,7 +1847,7 @@ impl PoolRecords {
             .map(|(at, (fixed, worker))| {
                 let mut row = *fixed;
                 let scored = match self.states.get(at) {
-                    state if live.row.window() => windowed_row(state, worker, loads, &mut row),
+                    state if self.window => windowed_row(state, worker, loads, &mut row),
                     Some(state) if state.load_key().slot().is_some() => {
                         scored_table.get_arc(state.load_key(), worker)
                     }
@@ -1816,12 +1860,11 @@ impl PoolRecords {
                         any_unread |= hit.is_some();
                         unread_covered &= hit.is_some();
                     }
-                    if let Some(sampled_at_micros) =
-                        live.clock.micros_from_anchor(scored.oldest_packed)
+                    if let Some(sampled_at_micros) = clock.micros_from_anchor(scored.oldest_packed)
                     {
                         apply_scored_row(scored, sampled_at_micros, &mut row);
                     } else {
-                        all &= report_into_slow(worker, loads, live.clock, &mut row);
+                        all &= report_into_slow(worker, loads, clock, &mut row);
                     }
                 } else {
                     all = false;
@@ -1831,12 +1874,13 @@ impl PoolRecords {
             .collect();
         let mut cells = SignalCells::default();
         if !self.signals.is_empty() {
-            self.write_cells(workers, loads, live.clock, &mut cells);
+            self.write_cells(workers, loads, clock, &mut cells);
         }
         unread.truncate(usize::from(any_unread) * unread.len());
         let converted = Arc::new(Reported {
             snapshot: Arc::downgrade(loads),
-            since_micros: live.now_micros,
+            cursor: loads.cursor(),
+            since_micros,
             rows,
             all,
             unread: unread.into_boxed_slice(),
@@ -1844,12 +1888,27 @@ impl PoolRecords {
             cells,
             serial: serial(),
         });
-        self.reported.store(Some(Arc::clone(&converted)));
-        self.reported_snapshot
-            .store(Arc::as_ptr(loads) as usize, Ordering::Release);
-        self.conversions.fetch_add(1, Ordering::Relaxed);
-        drop(claim);
-        Some(converted)
+        let mut drops = (None, None);
+        let out = {
+            let _g = self.publishing.lock();
+            let cur = self.reported.load();
+            let old = cur.as_ref();
+            if let Some(e) = old.filter(|e| e.is_of(loads)) {
+                Some(Arc::clone(e))
+            } else if old.is_some_and(|e| e.outlasts(loads, since_micros, force)) {
+                (!force).then(|| Arc::clone(&converted))
+            } else {
+                let slot = || self.previous_reported.get_or_init(ArcSwapOption::empty);
+                drops.0 = old.and_then(|e| slot().swap(Some(Arc::clone(e))));
+                drops.1 = self.reported.swap(Some(Arc::clone(&converted)));
+                let ptr = Arc::as_ptr(loads) as usize;
+                self.reported_snapshot.store(ptr, Ordering::Release);
+                self.conversions.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::clone(&converted))
+            }
+        };
+        drop((converted, drops));
+        out
     }
 
     /// The record [`Self::write`] would write at `position` for one decision, `None` past the end
@@ -1988,6 +2047,8 @@ impl PoolRecords {
         if let Some(converted) = self.convert(workers, loads, live, &held) {
             return Some(HeldCells(Cells::Converted(converted)));
         }
+        #[cfg(test)]
+        ON_PATH_WORK.update(|(c, f)| (c, f + 1));
         let mut own = CELLS.with(Cell::take);
         self.write_cells(workers, loads, live.clock, &mut own);
         Some(HeldCells(Cells::Own(own)))

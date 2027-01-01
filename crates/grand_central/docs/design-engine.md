@@ -1029,7 +1029,7 @@ What one decision writes:
 
 - the record of sent prefixes, where a cache-affinity profile decides;
 
-- once for each new load snapshot and list, the converted load reports, which allocates.
+- once for each new load snapshot and list, the converted load reports, which allocates (pre-converted off the decision path for whole-list load profiles, with lazy fallback when a list has not been pre-converted yet).
 
 On the short path a decision allocates only for what is kept for later decisions, among it:
 
@@ -1094,8 +1094,8 @@ The types the two engines shared stay where they were moved ahead of the deletio
 
 `signal_cells` stays, and it is built for a single request: where the request's profile or its binding's shadow reads a named signal, the engine fills the field itself, whatever cells its caller put there: from the reports of the load snapshot the decision holds, and with none under no snapshot.
 The cells are the list's own where the list holds the cells of the decision's snapshot.
-Where it does not, the decision converts the list's reports, ahead of a routing key's short answer too, and the decisions behind it read what it left.
-A decision that is not the one to convert writes cells of its own and waits for nothing: another holds the list's claim, or it began no later than the one whose cells the list holds.
+Upkeep pre-converts these cells off the decision path ahead of publishing a new snapshot; where a list does not hold them yet, the decision converts the list's reports, ahead of a routing key's short answer too, and the decisions behind it read what it left.
+A decision that is not the one to convert writes cells of its own and waits for nothing: another holds the list's claim, or the held rows outlast its snapshot.
 A row that is one rank of a data-parallel worker reads its own rank's values.
 A worker object that stands for several ranks reads one value a name: its ranks' values made one as the signal's `across_ranks` says, under the oldest sample among them.
 The worker crate's report states each rank's own sample instant, so a rank that stopped reporting ends the worker's value at the signal's `max_age_ms`.

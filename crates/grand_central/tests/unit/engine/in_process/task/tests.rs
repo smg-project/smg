@@ -896,3 +896,218 @@ fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn in_process_concurrent_deciders_on_fresh_snapshot_pay_zero_on_path_conversions() {
+    use std::sync::Barrier;
+
+    use crate::engine::records::ON_PATH_WORK;
+
+    let engine = preset("least_load");
+    let list = pool(16);
+    let members = Arc::new(PublishedList::new(Arc::clone(&list)));
+    let (feed, channel) = monitor(&reports(16, 3));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(picked(&engine, &asks(1, &members, None)), 3);
+
+    feed.publish(&reports(16, 11));
+    settle().await;
+    let kept = engine.loads.kept().expect("new snapshot kept");
+    assert_eq!(
+        kept.report(&url(11))
+            .map(|(r, _)| r.total_waiting_uncached_tokens()),
+        Some(0)
+    );
+
+    let barrier = Arc::new(Barrier::new(4));
+    let on_path = Arc::new(AtomicUsize::new(0));
+    let fallbacks = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for caller in 0..4u64 {
+            let (engine, members, barrier, on_path, fallbacks) = (
+                Arc::clone(&engine),
+                Arc::clone(&members),
+                Arc::clone(&barrier),
+                Arc::clone(&on_path),
+                Arc::clone(&fallbacks),
+            );
+            scope.spawn(move || {
+                let _ = ON_PATH_WORK.replace((0, 0));
+                barrier.wait();
+                for turn in 0..8u64 {
+                    assert_eq!(
+                        picked(&engine, &asks(caller * 16 + turn, &members, None)),
+                        11
+                    );
+                }
+                let (c, f) = ON_PATH_WORK.replace((0, 0));
+                on_path.fetch_add(c, Ordering::Relaxed);
+                fallbacks.fetch_add(f, Ordering::Relaxed);
+            });
+        }
+    });
+    assert_eq!(
+        (
+            on_path.load(Ordering::Relaxed),
+            fallbacks.load(Ordering::Relaxed)
+        ),
+        (0, 0),
+        "concurrent deciders on a fresh kept LoadSnapshot must pay zero on-path conversions"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_worker_during_preconvert_is_isolated_and_counted_as_upkeep_fault() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::test_support::{panicking_reads, PANIC_URL};
+
+    use crate::engine::records::ON_PATH_WORK;
+
+    let engine = preset("least_load");
+    let mask = Arc::new(AtomicU8::new(0));
+    let bad_list: Arc<[Arc<dyn Worker>]> = vec![panicking_reads(
+        ready_worker("http://panic-worker:8000", MODEL),
+        Arc::clone(&mask),
+    )]
+    .into();
+    let good_list = pool(4);
+    let bad_members = PublishedList::new(Arc::clone(&bad_list));
+    let good_members = PublishedList::new(Arc::clone(&good_list));
+
+    let (feed, channel) = monitor(&reports(4, 1));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert_eq!(picked(&engine, &asks(1, &bad_members, None)), 0);
+    assert_eq!(picked(&engine, &asks(1, &good_members, None)), 1);
+
+    mask.store(PANIC_URL, Ordering::Release);
+    let before_faults = engine.upkeep_faults();
+    feed.publish(&reports(4, 3));
+    settle().await;
+    assert!(
+        engine.upkeep_faults() > before_faults,
+        "preconvert panic must be isolated and counted as an upkeep fault"
+    );
+    assert!(
+        !task.is_finished(),
+        "upkeep task must survive preconvert panic"
+    );
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(picked(&engine, &asks(2, &good_members, None)), 3);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "healthy list must still be pre-converted after sibling list panicked"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn preconvert_loads_covers_named_override_documents_and_drops_retired_outside_tracked_lock() {
+    use crate::{engine::records::ON_PATH_WORK, stages::StageRegistry};
+
+    let doc_json = |gen_num: u64| {
+        format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "generation": {gen_num},
+                "profiles": {{
+                    "rr": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                    "ll": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }}
+                }},
+                "bindings": [
+                    {{ "profile": "rr", "override": "allowed" }}
+                ]
+            }}"#
+        )
+    };
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec1 = AppliedSpec::validate_in(
+        &serde_json::from_str::<PolicySpec>(&doc_json(1)).expect("valid named override spec"),
+        &catalog,
+        &[],
+    )
+    .expect("spec validates");
+    let engine = Arc::new(InProcess::new(spec1));
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&reports(8, 2));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+
+    let pick_ll = |seed: u64, m: &PublishedList| {
+        let doc = engine.in_force();
+        let named = doc
+            .named(0, b"ll")
+            .expect("named")
+            .expect("named entry")
+            .0
+            .expect("named doc");
+        assert!(named.applied > doc.applied);
+        let req = asks(seed, m, None);
+        let mut whole = None;
+        let _ = engine
+            .under(named)
+            .decide_into(&req, None, || None, Instant::now, &mut whole)
+            .expect("named override decides");
+        let (outcome, _) = whole.expect("whole decision");
+        outcome
+            .decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .position
+    };
+    assert_eq!(pick_ll(1, &members), 2);
+
+    feed.publish(&reports(8, 5));
+    settle().await;
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(pick_ll(2, &members), 5);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "named override sub-documents must be pre-converted off-path"
+    );
+
+    // Reloading retires prior Made entries; `collect_tracked` returns retired Arcs so their
+    // final Drop always runs strictly outside `InProcess::tracked.lock()`.
+    let spec2 = AppliedSpec::validate_in(
+        &serde_json::from_str::<PolicySpec>(&doc_json(2)).expect("valid gen 2 spec"),
+        &catalog,
+        &[],
+    )
+    .expect("spec 2 validates");
+    engine.apply(spec2).expect("apply gen 2");
+    let doc2 = engine.in_force();
+    let snap = engine.loads.kept().expect("kept snapshot");
+    let [live, retired] = engine.collect_tracked(&snap, doc2.applied);
+    assert!(engine.tracked.try_lock().is_some());
+    assert!(
+        live.is_empty(),
+        "gen 1 named override must be retired after gen 2 apply"
+    );
+    assert_eq!(
+        retired.len(),
+        1,
+        "retired Made must be returned for drop outside tracked lock"
+    );
+    assert!(
+        engine.tracked.lock().0.is_empty(),
+        "retired entry must be pruned"
+    );
+    drop(members);
+    assert_eq!(
+        Arc::strong_count(&retired[0]),
+        1,
+        "caller owns the sole remaining strong ref so dropping retired runs final Drop unlocked"
+    );
+    drop(retired);
+    task.abort();
+}

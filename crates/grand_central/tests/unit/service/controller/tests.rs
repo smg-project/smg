@@ -1551,3 +1551,26 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     writer.applied(first + bound - Duration::from_millis(1));
     told(&mut teller, &service, Word::Serving).await;
 }
+
+#[tokio::test]
+async fn controller_loads_returns_the_gated_decider_channel_not_raw_monitor() {
+    use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+
+    let controller = Controller::bind(valid()).await.expect("the listeners bind");
+    let mut loads = controller.loads();
+    assert!(
+        loads.same_channel(&controller.shared.loads),
+        "Controller::loads() must return the gated decider channel shared with DecisionSlots"
+    );
+    assert!(
+        !loads.same_channel(&controller.monitor.loads()),
+        "Controller::loads() must not expose the raw monitor channel ahead of tell_engine"
+    );
+    let snap = LoadSnapshot::from_loads_for_test(vec![(
+        "http://gated-load-0:8000".into(),
+        one_rank_load(7, 0.1, 1_000.0),
+    )]);
+    controller.decider_loads_tx.send_replace(Arc::clone(&snap));
+    assert_eq!(loads.has_changed().ok(), Some(true));
+    assert!(Arc::ptr_eq(&loads.borrow_and_update(), &snap));
+}

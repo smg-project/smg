@@ -66,7 +66,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
@@ -229,6 +229,7 @@ pub struct InProcess {
     loads: task::Loads,
     members: membership::Handed,
     lists: HandedLists,
+    tracked: Mutex<(Vec<Weak<lists::Made>>, Weak<LoadSnapshot>)>,
     tickets: Arc<tickets::Tickets>,
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
@@ -720,6 +721,7 @@ impl InProcess {
             loads: task::Loads::default(),
             members: membership::Handed::default(),
             lists: HandedLists::default(),
+            tracked: Mutex::default(),
             #[cfg(feature = "follower")]
             placed_by_host: series::PlacedByHost::default(),
             #[cfg(feature = "follower")]
@@ -1426,6 +1428,52 @@ impl InProcess {
 }
 
 impl InProcess {
+    fn track_list(&self, made: &Arc<lists::Made>) {
+        if made.members.workers().is_empty() {
+            return;
+        }
+        let mut t = self.tracked.lock();
+        if t.0.len() == t.0.capacity() {
+            t.0.retain(|w| w.strong_count() > 0);
+        }
+        t.0.push(Arc::downgrade(made));
+        let last = t.1.upgrade();
+        drop(t);
+        if let (Some(loads), Some(r)) = (last, made.members.records.get()) {
+            let at = (&self.clock, self.clock.micros(Instant::now()));
+            let _ = self.held(|| r.preconvert((made.members.workers(), &loads), at));
+        }
+    }
+
+    fn collect_tracked(&self, s: &Arc<LoadSnapshot>, at: u64) -> [Vec<Arc<lists::Made>>; 2] {
+        let (mut live, mut retired) = (Vec::new(), Vec::new());
+        let mut t = self.tracked.lock();
+        t.1 = Arc::downgrade(s);
+        t.0.retain(|w| {
+            w.upgrade().is_some_and(|m| {
+                let keep = m.under >= at;
+                (if keep { &mut live } else { &mut retired }).push(m);
+                keep
+            })
+        });
+        [live, retired]
+    }
+
+    pub(crate) fn preconvert_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+        let doc = self.document.load();
+        if !doc.wants_preconvert() {
+            return;
+        }
+        let [live, retired] = self.collect_tracked(loads, doc.applied);
+        drop(retired);
+        let at = (&self.clock, self.clock.micros(now));
+        for m in &live {
+            if let Some(r) = m.members.records.get() {
+                let _ = self.held(|| r.preconvert((m.members.workers(), loads), at));
+            }
+        }
+    }
+
     #[must_use]
     pub(crate) fn pool_members_with_fixed_facts(
         &self,
