@@ -3535,6 +3535,79 @@ async fn a_delete_of_a_queued_plain_worker_post_whose_entry_another_job_took_sti
 }
 
 #[tokio::test]
+async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::{
+        app_context::testing::live_app_context, workflow::steps::shared::registration_hold,
+    };
+
+    for (case, info_body, hold_suffix) in [
+        ("single worker", json!({}), ""),
+        ("dp group", json!({ "dp_size": 2 }), "@0"),
+    ] {
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue is set");
+        let info = || (StatusCode::OK, info_body.clone());
+        let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+
+        let post_hold = registration_hold::place(&format!("{base}{hold_suffix}"));
+        let service = &context.worker_service;
+        let posted = service.create_worker(WorkerSpec::new(base.as_str())).await;
+        let id = posted.expect("the POST is accepted").worker_id;
+        tokio::time::timeout(Duration::from_secs(30), post_hold.reached.notified())
+            .await
+            .expect("the POST reaches its registry step");
+        assert!(
+            queue.has_registration_in_flight(&base),
+            "{case}: POST is in flight before DELETE starts"
+        );
+        assert!(
+            context.worker_registry.get(&id).is_none(),
+            "{case}: POST has not published its worker yet"
+        );
+
+        let delete_hold = registration_hold::place(&format!("cancel:{}", id.as_str()));
+        let complete_post_mid_delete = async {
+            tokio::time::timeout(Duration::from_secs(30), delete_hold.reached.notified())
+                .await
+                .expect("the DELETE passes its initial worker read before cancellation");
+            post_hold.release.notify_one();
+            wait_for_the_jobs_at(&context, &base).await;
+            assert!(
+                !queue.has_registration_in_flight(&base),
+                "{case}: POST completed before cancellation ran"
+            );
+            assert!(
+                !standing_at(&context, &base).is_empty(),
+                "{case}: POST published its worker(s) before cancellation ran"
+            );
+            delete_hold.release.notify_one();
+        };
+        let (deleted, ()) =
+            tokio::join!(service.delete_worker(id.as_str()), complete_post_mid_delete);
+        assert!(deleted.is_ok(), "{case}: {deleted:?}");
+
+        wait_for_the_jobs_at(&context, &base).await;
+        assert_eq!(
+            standing_at(&context, &base),
+            Vec::<String>::new(),
+            "{case}: DELETE must remove the worker(s) published by its in-flight POST"
+        );
+        assert!(
+            context.worker_registry.get(&id).is_none(),
+            "{case}: worker under the deleted id must be removed"
+        );
+        assert_eq!(
+            context.worker_registry.get_url_by_id(&id),
+            None,
+            "{case}: deleted id must be unbound"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_delete_before_the_job_reads_its_runs_end_removes_the_ranks_of_that_run_alone() {
     use crate::app_context::testing::live_app_context;
 

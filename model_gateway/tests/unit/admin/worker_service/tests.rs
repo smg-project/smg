@@ -2727,40 +2727,42 @@ async fn a_reservation_only_delete_keeps_a_worker_that_adopts_its_id_during_admi
     use std::time::Duration;
 
     let url = "http://10.0.0.11:8000";
-    for ranks in [0, 2] {
-        let case = format!("standing ranks={ranks}");
-        let (context, queue, registry, service) = service_that_runs_no_job(10);
-        let id = registry.reserve_id_for_url(url);
-        register_ranks(&registry, url, ranks);
-        QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
-        let hold = registration_hold::place(id.as_str());
-        let adopt_during_admission = async {
-            tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
-                .await
-                .expect("the DELETE reaches registration_hold before scanning the URL");
-            let adopted = registry
-                .register(Arc::new(BasicWorkerBuilder::new(url).build()))
-                .expect("single worker adopts reserved id during admission");
-            assert_eq!(adopted, id, "{case}");
-            hold.release.notify_one();
-        };
-        let (deleted, ()) =
-            tokio::join!(service.delete_worker(id.as_str()), adopt_during_admission);
-        deleted.expect("the DELETE is admitted");
+    for hold_prefix in ["", "cancel:"] {
+        for ranks in [0, 2] {
+            let case = format!("hold_prefix={hold_prefix:?}, standing ranks={ranks}");
+            let (context, queue, registry, service) = service_that_runs_no_job(10);
+            let id = registry.reserve_id_for_url(url);
+            register_ranks(&registry, url, ranks);
+            QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+            let hold = registration_hold::place(&format!("{hold_prefix}{}", id.as_str()));
+            let adopt_during_admission = async {
+                tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+                    .await
+                    .expect("the DELETE reaches registration_hold before scanning the URL");
+                let adopted = registry
+                    .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+                    .expect("single worker adopts reserved id during admission");
+                assert_eq!(adopted, id, "{case}");
+                hold.release.notify_one();
+            };
+            let (deleted, ()) =
+                tokio::join!(service.delete_worker(id.as_str()), adopt_during_admission);
+            deleted.expect("the DELETE is admitted");
 
-        let state = QueueTest::state(&queue);
-        state.status_map.remove(url);
-        let marks = state.cancelled_before_start;
-        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
-        assert!(
-            registry.get(&id).is_some(),
-            "{case}: worker adopting reserved id during admission must stay alive"
-        );
-        assert_eq!(
-            find_workers_by_url(&registry, url).len(),
-            1,
-            "{case}: standing ranks are removed while the adopting worker stays"
-        );
-        assert_eq!(registry.get_id_by_url(url), Some(id), "{case}");
+            let state = QueueTest::state(&queue);
+            state.status_map.remove(url);
+            let marks = state.cancelled_before_start;
+            QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+            assert!(
+                registry.get(&id).is_some(),
+                "{case}: worker adopting reserved id during admission must stay alive"
+            );
+            assert_eq!(
+                find_workers_by_url(&registry, url).len(),
+                1,
+                "{case}: standing ranks are removed while the adopting worker stays"
+            );
+            assert_eq!(registry.get_id_by_url(url), Some(id), "{case}");
+        }
     }
 }

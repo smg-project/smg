@@ -963,8 +963,12 @@ impl WorkerService {
         // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
         // job, which releases the id and the URL when it ends.
         let mut in_flight = false;
-        let has_worker = self.worker_registry.get(&worker_id).is_some();
+        // Read before the worker lookup so a POST publishing and ending mid-read is not missed.
+        let was_in_flight = job_queue.has_registration_in_flight(&url);
+        let mut has_worker = self.worker_registry.get(&worker_id).is_some();
         if !has_worker {
+            #[cfg(test)]
+            registration_hold::honour(&format!("cancel:{}", worker_id.as_str())).await;
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
@@ -974,6 +978,9 @@ impl WorkerService {
                 });
             }
             in_flight = job_queue.has_registration_in_flight(&url);
+            if !in_flight && was_in_flight {
+                has_worker = self.worker_registry.get(&worker_id).is_some();
+            }
         }
 
         #[cfg(test)]
