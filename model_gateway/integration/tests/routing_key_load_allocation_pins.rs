@@ -1,7 +1,7 @@
-//! For sticky keys from the routing header or derived from `rid`, count both acquisition
-//! and release of `WorkerLoadGuard`. Benchmark noise can hide an extra map key.
-//! A separate executable lets the test own the global allocator and install the gateway's
-//! metrics recorder under Tokio.
+//! Run `cargo test -p smg-gateway-tests --test routing_key_load_allocation_pins`.
+//! Count allocations on `WorkerLoadGuard` acquisition and release for sticky keys from the routing
+//! header or `rid`. Benchmark noise can hide an extra map key. A separate executable lets the test
+//! own the global allocator and install the gateway's metrics recorder under Tokio.
 
 #![expect(
     clippy::print_stderr,
@@ -89,7 +89,7 @@ fn keyed_request(worker: &Arc<dyn Worker>) {
 async fn a_keyed_request_with_its_key_in_flight_allocates_the_guards_copy_alone() {
     install_recorder();
     let worker = worker();
-    // Warm the shard table, intern the gauge label, register the series and cache its handle.
+    // Warm the shard table, register the series and cache its handle.
     keyed_request(&worker);
     let handles = WorkerHandles::new(WORKER_URL);
     Metrics::set_worker_routing_keys_active(&handles, 1);
