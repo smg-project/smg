@@ -922,12 +922,15 @@ async fn a_newly_staffed_model_between_snapshot_and_sweep_survives_upkeep_and_re
             }
             staffer.join().expect("staffer thread");
         });
+        assert_eq!(bed.engine.upkeep_faults(), 0, "early: {early}");
+        assert!(bed.host.behind.0.lock().is_none(), "early: {early}");
         assert_eq!(
             admitted.retained_rooms(),
             (2, 2, 2),
             "early: {early}: newly staffed model must survive sweep"
         );
         let said = logged(|| bed.upkeep());
+        assert_eq!(bed.engine.upkeep_faults(), 0, "early: {early}");
         assert_eq!(said, "", "early: {early}: no false stale warning");
         assert_eq!(
             bed.workers(OTHER),
@@ -966,12 +969,15 @@ fn an_unstaffed_room_or_second_admission_staffed_after_pools_of_survives_sweep()
         staff_and_drop_gen(engine, &registry, OTHER, 2);
     }));
     bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert!(bed.host.behind.0.lock().is_none());
     assert_eq!(
         admitted.retained_rooms(),
         (1, 1, 1),
         "unstaffed room newly staffed after pools_of must survive sweep"
     );
     let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
     assert_eq!(said, "");
     assert_eq!(bed.workers(OTHER), [1]);
 
@@ -1012,12 +1018,15 @@ fn an_unstaffed_room_or_second_admission_staffed_after_pools_of_survives_sweep()
         registry.remove_by_url(&url(3)).expect("d3 leaves");
     }));
     pair_bed.upkeep();
+    assert_eq!(pair_bed.engine.upkeep_faults(), 0);
+    assert!(pair_bed.host.behind.0.lock().is_none());
     assert_eq!(
         pair_admitted.retained_rooms(),
         (2, 2, 2),
         "second admission newly staffed for known model must survive sweep"
     );
     let said = logged(|| pair_bed.upkeep());
+    assert_eq!(pair_bed.engine.upkeep_faults(), 0);
     assert_eq!(said, "");
     assert_eq!(pair_bed.workers(MODEL), [1, 1, 1]);
 }
@@ -1037,17 +1046,33 @@ fn a_newly_staffed_model_unstaffed_before_sweep_retires_cleanly() {
             .admitted()
             .expect("admission active"),
     );
-    let (engine, registry) = (bed.engine, Arc::clone(&bed.host.registry));
+    let observed = Arc::new(Mutex::new(None));
+    let (engine, registry, adm_hook, obs_hook) = (
+        bed.engine,
+        Arc::clone(&bed.host.registry),
+        Arc::clone(&admitted),
+        Arc::clone(&observed),
+    );
     *bed.host.behind.0.lock() = Some(Box::new(move || {
         staff_and_drop_gen(engine, &registry, OTHER, 1);
+        let after_staff = adm_hook.retained_rooms();
         let empty = PublishedList::new(Arc::from([]));
         let asked = PlaceRequest {
             model: OTHER,
             ..request(-100, 0, None, WorkerLists::Single(empty.lent()))
         };
-        assert!(matches!(engine.place(&asked), Err(Unplaced::Shed { .. })));
+        let shed = matches!(engine.place(&asked), Err(Unplaced::Shed { .. }));
+        drop(empty);
+        let after_empty = adm_hook.retained_rooms();
+        *obs_hook.lock() = Some((after_staff, shed, after_empty));
     }));
     bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(
+        observed.lock().take(),
+        Some(((2, 2, 2), true, (2, 2, 2))),
+        "hook must staff OTHER then unstaff it with an empty list before sweep"
+    );
     assert_eq!(
         admitted.retained_rooms(),
         (1, 1, 1),
@@ -1062,6 +1087,8 @@ fn a_newly_staffed_model_unstaffed_before_sweep_retires_cleanly() {
         staff_and_drop_gen(engine, &registry, OTHER, 2);
     }));
     let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert!(bed.host.behind.0.lock().is_none());
     assert_eq!(said, "");
     assert_eq!(
         admitted.retained_rooms(),
@@ -1069,6 +1096,7 @@ fn a_newly_staffed_model_unstaffed_before_sweep_retires_cleanly() {
         "dropped sole worker survives one sweep until pools_of checks it"
     );
     let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
     assert_eq!(said, "");
     assert_eq!(
         admitted.retained_rooms(),
@@ -1078,13 +1106,25 @@ fn a_newly_staffed_model_unstaffed_before_sweep_retires_cleanly() {
     assert!(bed.workers(OTHER).is_empty());
 
     bed.leaves(0);
-    let engine = bed.engine;
+    let unknown_obs = Arc::new(Mutex::new(None));
+    let (engine, adm_hook, obs_hook) =
+        (bed.engine, Arc::clone(&admitted), Arc::clone(&unknown_obs));
     *bed.host.behind.0.lock() = Some(Box::new(move || {
         let empty = PublishedList::new(Arc::from([]));
         let asked = PlaceRequest::of("unknown-mid-sweep", WorkerLists::Single(empty.lent()));
-        assert!(matches!(engine.place(&asked), Err(Unplaced::Shed { .. })));
+        let shed = matches!(engine.place(&asked), Err(Unplaced::Shed { .. }));
+        drop(empty);
+        let rooms = adm_hook.retained_rooms();
+        let present = adm_hook.published_room(0, "unknown-mid-sweep").is_some();
+        *obs_hook.lock() = Some((shed, rooms, present));
     }));
     bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(
+        unknown_obs.lock().take(),
+        Some((true, (2, 2, 2), true)),
+        "unknown-mid-sweep room must exist before sweep retires it"
+    );
     assert_eq!(
         admitted.retained_rooms(),
         (0, 0, 0),
@@ -1115,6 +1155,8 @@ async fn a_newly_staffed_model_after_reload_survives_sweep() {
         staff_and_drop_gen(engine, &registry, OTHER, 2);
     }));
     bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert!(bed.host.behind.0.lock().is_none());
     assert_eq!(waits.turned(), []);
     assert_eq!(
         admitted.retained_rooms(),
@@ -1122,6 +1164,7 @@ async fn a_newly_staffed_model_after_reload_survives_sweep() {
         "newly staffed model after reload must survive sweep"
     );
     let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
     assert_eq!(said, "");
     assert_eq!(bed.workers(OTHER), [1]);
 
@@ -1153,12 +1196,15 @@ async fn a_newly_staffed_model_after_reload_survives_sweep() {
         staff_and_drop_gen(engine, &registry, MODEL, 2);
     }));
     bed2.upkeep();
+    assert_eq!(bed2.engine.upkeep_faults(), 0);
+    assert!(bed2.host.behind.0.lock().is_none());
     assert_eq!(
         admitted2.retained_rooms(),
         (1, 1, 1),
         "reloaded unstaffed room newly staffed after pools_of must survive sweep"
     );
     let said = logged(|| bed2.upkeep());
+    assert_eq!(bed2.engine.upkeep_faults(), 0);
     assert_eq!(said, "");
     assert_eq!(bed2.workers(MODEL), [1]);
 }
@@ -1185,12 +1231,29 @@ fn hands_pools_controls_sweep_deferral_for_newly_staffed_models() {
                 .admitted()
                 .expect("admission active"),
         );
-        let (engine, host) = (bed.engine, Arc::clone(&bed.host));
+        let before_sweep = Arc::new(Mutex::new(None));
+        let (engine, host, adm_hook, obs_hook) = (
+            bed.engine,
+            Arc::clone(&bed.host),
+            Arc::clone(&admitted),
+            Arc::clone(&before_sweep),
+        );
         *bed.host.behind.0.lock() = Some(Box::new(move || {
             host.hands.store(after, Relaxed);
             staff_and_drop_gen(engine, &host.registry, OTHER, 2);
+            *obs_hook.lock() = Some(adm_hook.retained_rooms());
         }));
         bed.upkeep();
+        assert_eq!(
+            bed.engine.upkeep_faults(),
+            0,
+            "hands_pools {before} -> {after}"
+        );
+        assert_eq!(
+            before_sweep.lock().take(),
+            Some((2, 2, 2)),
+            "hands_pools {before} -> {after}: hook must staff OTHER before sweep"
+        );
         let expected = 1 + usize::from(survives);
         assert_eq!(
             admitted.retained_rooms(),
@@ -1199,6 +1262,11 @@ fn hands_pools_controls_sweep_deferral_for_newly_staffed_models() {
         );
         if survives {
             bed.upkeep();
+            assert_eq!(
+                bed.engine.upkeep_faults(),
+                0,
+                "hands_pools {before} -> {after}"
+            );
             assert_eq!(bed.workers(OTHER), [1], "hands_pools {before} -> {after}");
         }
     }
@@ -1228,6 +1296,7 @@ fn hands_pools_controls_sweep_deferral_for_newly_staffed_models() {
     let faults_before = bed.engine.upkeep_faults();
     bed.upkeep();
     assert_eq!(bed.engine.upkeep_faults(), faults_before + 1);
+    assert!(bed.host.behind.0.lock().is_none());
     assert_eq!(
         admitted.retained_rooms(),
         (2, 2, 2),

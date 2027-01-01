@@ -2998,7 +2998,7 @@ pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
 
 enum RetireStaffed<'a> {
     All,
-    None,
+    Keep,
     Asked(&'a FxHashSet<u64>),
 }
 
@@ -3957,6 +3957,8 @@ impl Admitted {
 
     /// Refresh health and list membership and sweep ended eviction entries after restating.
     /// `early` leaves to the upkeep the turn that asks a pool's next list, with nothing booked.
+    /// `asked` holds rooms [`Self::models`] found staffed ahead of `pools_of`: rooms outside it
+    /// wait one sweep (`Some(&empty)` keeps every staffed room), while `None` retires them all.
     pub(crate) fn swept_as(
         &self,
         early: bool,
@@ -4135,7 +4137,7 @@ impl Admitted {
         );
         let upkeep = matches!(update, Update::Sweep(false, _));
         let retire_staffed = match update {
-            Update::Join(.., true) => RetireStaffed::None,
+            Update::Join(.., true) => RetireStaffed::Keep,
             Update::Sweep(_, Some(asked)) => RetireStaffed::Asked(asked),
             _ => RetireStaffed::All,
         };
@@ -4493,7 +4495,7 @@ impl Admitted {
             }
             let defer = match retire_staffed {
                 RetireStaffed::All => false,
-                RetireStaffed::None => true,
+                RetireStaffed::Keep => true,
                 RetireStaffed::Asked(asked) => !asked.contains(&entry.load_limits.number()),
             };
             if defer && entry.load_limits.was_staffed() {
