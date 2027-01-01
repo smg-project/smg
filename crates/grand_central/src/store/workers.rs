@@ -81,7 +81,7 @@ pub struct Signals {
 }
 
 /// From where a worker is reachable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Reachability {
     #[default]
     Any,

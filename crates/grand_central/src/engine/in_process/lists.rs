@@ -191,7 +191,7 @@ impl ListCell {
     }
 
     #[inline]
-    pub(super) fn place_of(
+    pub(crate) fn place_of(
         &self,
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,

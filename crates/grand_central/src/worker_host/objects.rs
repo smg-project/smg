@@ -1,6 +1,8 @@
 //! The holder of a replica's worker objects: every writer of a row writes through it, and it writes
 //! the registry.
 
+#[cfg(feature = "follower")]
+use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "controller")]
 use std::{any::Any, sync::atomic::Ordering::SeqCst};
 #[cfg(feature = "in-process")]
@@ -57,6 +59,8 @@ use super::members::{CarriedRings, StagedCut};
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
 use super::object::{runtime, wire_number};
+#[cfg(feature = "follower")]
+use super::reach::WIRE_SETS;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 #[cfg(feature = "controller")]
@@ -226,6 +230,69 @@ struct Held {
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
+    #[cfg(feature = "follower")]
+    peers: PeerIndex,
+}
+
+#[cfg(feature = "follower")]
+type PeerBucket = (Vec<WorkerId>, FxHashMap<WorkerId, usize>, AtomicUsize);
+#[cfg(feature = "follower")]
+type PeerIndex = FxHashMap<String, FxHashMap<(Role, Reachability, u8), PeerBucket>>;
+
+#[cfg(feature = "follower")]
+fn peer_key(l: &Laid) -> (Role, Reachability, u8) {
+    let (r, w) = (&l.remainder, Role::from(*l.object.worker_type()));
+    (w, r.reachable_from, r.wire_modes.bits())
+}
+
+#[cfg(feature = "follower")]
+fn peer_same(a: &Laid, b: &Laid) -> bool {
+    if peer_key(a) != peer_key(b) {
+        return false;
+    }
+    let (ma, mb) = (
+        a.object.metadata().spec.models.all(),
+        b.object.metadata().spec.models.all(),
+    );
+    Arc::ptr_eq(&a.object, &b.object)
+        || (a.object.model_id() == b.object.model_id()
+            && ma.len() == mb.len()
+            && ma.iter().zip(mb).all(|(x, y)| x.id == y.id))
+}
+
+#[cfg(feature = "follower")]
+fn peer_edit(peers: &mut PeerIndex, row: WorkerId, l: &Laid, add: bool) {
+    let key = peer_key(l);
+    let cards = l.object.metadata().spec.models.all();
+    for i in 0..cards.len().max(1) {
+        let m = cards.get(i).map_or_else(|| l.object.model_id(), |c| &c.id);
+        if add {
+            let by_m = match peers.get_mut(m) {
+                Some(b) => b,
+                None => peers.entry(m.to_owned()).or_default(),
+            };
+            let (rows, pos, _) = by_m.entry(key).or_default();
+            pos.entry(row).or_insert_with(|| {
+                rows.push(row);
+                rows.len() - 1
+            });
+        } else if let Some(b) = peers.get_mut(m) {
+            if let Some((rows, pos, _)) = b.get_mut(&key) {
+                if let Some(at) = pos.remove(&row) {
+                    rows.swap_remove(at);
+                    if let Some(&moved) = rows.get(at) {
+                        pos.insert(moved, at);
+                    }
+                }
+                if rows.is_empty() {
+                    b.remove(&key);
+                }
+            }
+            if b.is_empty() {
+                peers.remove(m);
+            }
+        }
+    }
 }
 
 impl Held {
@@ -351,6 +418,8 @@ impl Held {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "follower")]
+            peer_edit(&mut self.peers, row, &stood, false);
             #[cfg(feature = "in-process")]
             self.retain_outgoing(&stood);
             #[cfg(feature = "discovery")]
@@ -382,6 +451,13 @@ impl Held {
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
+        #[cfg(feature = "follower")]
+        if !stood.as_ref().is_some_and(|(_, o)| peer_same(o, &laid)) {
+            if let Some((_, o)) = &stood {
+                peer_edit(&mut self.peers, row, o, false);
+            }
+            peer_edit(&mut self.peers, row, &laid, true);
+        }
         self.rows.insert(id, laid)
     }
 }
@@ -1093,10 +1169,7 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(any(test, feature = "follower")),
-        expect(dead_code, reason = "a host under a controller reads it")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "verified by unit tests"))]
     pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
         let held = self.held.read();
         held.objects
@@ -1110,10 +1183,88 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a host under a controller reads it")
     )]
     pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
+        #[cfg(all(test, feature = "follower"))]
+        PEER_PROBES.set(PEER_PROBES.get() + 1);
         let held = self.held.read();
         let row = *held.by_object.get(&place_of(object))?;
         let (_, laid) = held.objects.get(&row)?;
         Some((row, Reach::of(&laid.remainder)))
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn peer_candidates(
+        &self,
+        (row, worker, list): (WorkerId, &dyn Worker, LentList<'_>),
+        (gateway, limit): (GatewayId, usize),
+    ) -> Option<(Vec<Vec<WorkerId>>, bool)> {
+        if list.workers.len() <= 1 {
+            return None;
+        }
+        let (this, mut groups, mut more) = (std::ptr::from_ref(worker), vec![Vec::new()], false);
+        let refused = {
+            let held = self.held.read();
+            let same = |(_, l): &&(_, Laid)| std::ptr::addr_eq(Arc::as_ptr(&l.object), this);
+            let (_, laid) = held.objects.get(&row).filter(same)?;
+            let refused = Reach::of(&laid.remainder);
+            let (role, need) = (Role::from(*worker.worker_type()), refused.wires.bits());
+            let scan = |m: &str, ls: Option<LentList<'_>>, out: &mut Vec<_>, more: &mut bool| {
+                let Some(buckets) = held.peers.get(m) else {
+                    return;
+                };
+                let fits = |id| {
+                    #[cfg(test)]
+                    PEER_PROBES.set(PEER_PROBES.get() + 1);
+                    held.objects.get(&id).is_some_and(|(_, l)| {
+                        l.object.is_healthy()
+                            && ls.is_none_or(|ls| ls.cell.place_of(ls.workers, &l.object).is_some())
+                    })
+                };
+                for from in [Reachability::Any, Reachability::Gateway(gateway)] {
+                    let matched = (need..WIRE_SETS)
+                        .filter(|&w| (w & need) == need)
+                        .filter_map(|w| buckets.get(&(role, from, w)));
+                    for (rows, _, cur) in matched {
+                        let (len, wide) = (rows.len(), rows.len() > 2);
+                        *more |= wide;
+                        let start = if wide { cur.load(Relaxed) % len } else { 0 };
+                        let (before, mut repaired, n) = (out.len(), None, limit.min(len));
+                        for i in 0..n {
+                            let (at, id) = ((start + i) % len, rows[(start + i) % len]);
+                            if id != row && !out.contains(&id) && fits(id) {
+                                out.push(id);
+                                repaired = if i >= 2 { Some(at) } else { repaired };
+                            }
+                        }
+                        if wide && (limit > 2 || out.len() == before) {
+                            cur.store(repaired.unwrap_or((start + n) % len), Relaxed);
+                        }
+                    }
+                }
+            };
+            let cards = worker.metadata().spec.models.all();
+            for i in 0..cards.len().max(1) {
+                let m = cards.get(i).map_or_else(|| worker.model_id(), |c| &c.id);
+                scan(m, Some(list), &mut groups[0], &mut more);
+                if cards.len() > 1 {
+                    let mut f = Vec::new();
+                    scan(m, None, &mut f, &mut more);
+                    if f.is_empty() && (!more || limit > 2) {
+                        return None;
+                    }
+                    groups.push(f);
+                }
+            }
+            refused
+        };
+        if groups[0].is_empty() && (!more || limit > 2) {
+            groups[0].extend(list.workers.iter().take(16).filter_map(|o| {
+                (!std::ptr::addr_eq(Arc::as_ptr(o), this) && o.is_healthy())
+                    .then(|| self.reach_standing(o))
+                    .flatten()
+                    .and_then(|(id, r)| r.stands_in_for(refused, gateway).then_some(id))
+            }));
+        }
+        (!groups[0].is_empty() || (limit == 2 && more)).then_some((groups, more))
     }
 
     #[cfg(feature = "follower")]
@@ -2332,6 +2483,8 @@ pub(crate) fn take_row_lent_reads() -> usize {
 
 #[cfg(all(test, feature = "follower"))]
 thread_local!(pub(crate) static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(crate) static PEER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_remainders_calls() -> usize {
