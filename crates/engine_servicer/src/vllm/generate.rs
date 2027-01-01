@@ -11,7 +11,7 @@ use tonic::Status;
 use super::{encoder_cache, media::process_media_refs, trace::RequestTrace, State};
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, Submission},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, QueuedTokens},
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
@@ -87,14 +87,14 @@ fn queued_tokens(
     has_flag: bool,
     prompt: u32,
     model: &super::VllmModelInfo,
-) -> u32 {
+) -> QueuedTokens {
     if has_flag
         && engine_zmq_adapter::may_pull_remote_prefill(&model.kv_connector, &model.kv_role)
         && engine_zmq_adapter::allows_remote_prefill(req)
     {
-        prompt.min(model.pd_local_tail.max(1))
+        QueuedTokens::Uncached(prompt.min(model.pd_local_tail.max(1)))
     } else {
-        prompt
+        QueuedTokens::Prompt(prompt)
     }
 }
 
@@ -318,15 +318,13 @@ async fn submit(
         .map_or(0, |sub| {
             state.shared.engine.rank_for_engine(sub.engine_id())
         });
+    state
+        .shared
+        .loads
+        .submitted_queued(rank, &request_id, queued);
     let probe = if state.model.log_stats == Some(false) {
-        state.shared.loads.submit(Submission {
-            request_id: &request_id,
-            rank,
-            prompt_tokens: queued,
-            at: Instant::now(),
-        })
+        PrefillProbe::armed(Instant::now())
     } else {
-        state.shared.loads.submitted(rank, &request_id, queued);
         PrefillProbe::default()
     };
     let loads = PendingGuard::new(Arc::clone(state), &request_id);

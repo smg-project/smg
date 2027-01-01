@@ -37,9 +37,25 @@ pub(crate) struct LoadEstimate {
     pub cache_hit_rate: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueuedTokens {
+    Prompt(u32),
+    /// Already local uncached work (e.g. a PD decode tail): not discounted by `hit_rate`.
+    Uncached(u32),
+}
+
+impl QueuedTokens {
+    fn expected_uncached(self, hit_rate: f64) -> f64 {
+        match self {
+            Self::Prompt(tokens) => f64::from(tokens) * (1.0 - hit_rate),
+            Self::Uncached(tokens) => f64::from(tokens),
+        }
+    }
+}
+
 struct Pending {
     request_id: Arc<str>,
-    prompt_tokens: u32,
+    tokens: QueuedTokens,
     rank: i32,
     active: bool,
 }
@@ -160,12 +176,16 @@ impl LoadTracker {
     }
 
     pub(crate) fn submitted(&self, rank: i32, request_id: &Arc<str>, prompt_tokens: u32) {
+        self.submitted_queued(rank, request_id, QueuedTokens::Prompt(prompt_tokens));
+    }
+
+    pub(crate) fn submitted_queued(&self, rank: i32, request_id: &Arc<str>, tokens: QueuedTokens) {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let seq = inner.pending_head + inner.pending.len() as u64;
         inner.pending.push_back(Pending {
             request_id: Arc::clone(request_id),
-            prompt_tokens,
+            tokens,
             rank,
             active: true,
         });
@@ -334,7 +354,7 @@ impl LoadTracker {
             .rev()
             .filter(|pending| pending.active && pending.rank == rank)
             .take(waiting)
-            .map(|pending| f64::from(pending.prompt_tokens) * (1.0 - hit_rate))
+            .map(|pending| pending.tokens.expected_uncached(hit_rate))
             .sum();
         LoadEstimate {
             queued_token_work: queued.round().clamp(0.0, f64::from(i32::MAX)) as i32,

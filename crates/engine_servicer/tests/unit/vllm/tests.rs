@@ -8258,6 +8258,144 @@ async fn log_stats_false_pd_decode_still_bounds_queued_tokens() {
 }
 
 #[tokio::test]
+async fn pd_decode_local_tail_is_not_double_discounted_by_remote_prefill_hit_rate() {
+    let pd_req = |id: &str| vllm::GenerateRequest {
+        request_id: id.to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![5; 600],
+            },
+        )),
+        kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
+        sampling_params: Some(vllm::SamplingParams {
+            n: 1,
+            max_tokens: Some(4),
+            temperature: Some(0.0),
+            ..Default::default()
+        }),
+        stream: true,
+        ..Default::default()
+    };
+
+    for log_stats in [Some(false), None] {
+        let mut model = decode_side_on("NixlConnector");
+        model.pd_local_tail = 3;
+        model.log_stats = log_stats;
+        let mut h = harness(model, None).await;
+        let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+        let empty_stats = || (log_stats != Some(false)).then(SchedulerStats::default);
+
+        let mut first = h
+            .client
+            .generate(pd_req("pd-dec-1"))
+            .await
+            .expect("first pd decode")
+            .into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-dec-1");
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: "pd-dec-1".into(),
+                    new_token_ids: Vec::new(),
+                    ..Default::default()
+                }],
+                scheduler_stats: empty_stats(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.1,
+                outputs: vec![EngineCoreOutput {
+                    request_id: "pd-dec-1".into(),
+                    new_token_ids: vec![10],
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    prefill_stats: Some(PrefillStats {
+                        num_prompt_tokens: 600,
+                        num_cached_tokens: 597,
+                        num_computed_tokens: 3,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                scheduler_stats: empty_stats(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        while first.message().bounded().await.unwrap().is_some() {}
+        wait_until(|| h.server.active_requests() == 0).await;
+
+        let second = h
+            .client
+            .generate(pd_req("pd-dec-2"))
+            .await
+            .expect("second pd decode")
+            .into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-dec-2");
+        if log_stats != Some(false) {
+            h.engine_out
+                .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                    engine_index: 0,
+                    timestamp: 10.2,
+                    scheduler_stats: Some(SchedulerStats {
+                        num_waiting_reqs: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let client = h.server.state.shared.engine().expect("connected");
+            wait_until(|| {
+                client
+                    .get_loads()
+                    .loads
+                    .iter()
+                    .any(|load| load.num_waiting_reqs == 1)
+            })
+            .await;
+        }
+        let loads = h
+            .client
+            .get_loads(vllm::GetLoadsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            (loads.loads[0].cache_hit_rate - 597.0 / 600.0).abs() < 1e-9,
+            "log_stats={log_stats:?}: {:?}",
+            loads.loads[0]
+        );
+        assert_eq!(
+            loads.loads[0].num_waiting_uncached_tokens, 3,
+            "log_stats={log_stats:?}"
+        );
+        let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed load");
+        assert_eq!(
+            pushed.waiting_uncached_tokens,
+            Some(3),
+            "log_stats={log_stats:?}"
+        );
+        assert_eq!(
+            pushed.prefill_pending_tokens,
+            Some(3),
+            "log_stats={log_stats:?}"
+        );
+
+        drop(second);
+        assert_eq!(recv_abort(&mut h.engine_in).await, vec!["pd-dec-2"]);
+        wait_until(|| h.server.active_requests() == 0).await;
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
+#[tokio::test]
 async fn pd_decode_and_fan_out_bound_queued_and_pending_tokens_while_metrics_keep_true_prompt() {
     let mut model = decode_side_on("NixlConnector");
     model.pd_local_tail = 3;
