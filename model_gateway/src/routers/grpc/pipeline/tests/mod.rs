@@ -143,6 +143,8 @@ struct GatedScheduler {
     abort_closes_stream: bool,
     abort_notify: Arc<tokio::sync::Notify>,
     gate_after_first: Option<Arc<AtomicBool>>,
+    pause_after: Option<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    scripted_frames: Option<Vec<ts::GenerateResponse>>,
     abort_gate: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
@@ -379,6 +381,8 @@ impl TokenSpeedScheduler for GatedScheduler {
         let abort_closes_stream = self.abort_closes_stream;
         let abort_notify = Arc::clone(&self.abort_notify);
         let gate_after_first = self.gate_after_first.clone();
+        let pause_after = self.pause_after.clone();
+        let scripted_frames = self.scripted_frames.clone();
         let first_sent = Arc::clone(&self.first_sent);
         let first_sent_count = Arc::clone(&self.first_sent_count);
         let cached = self.cached;
@@ -386,10 +390,11 @@ impl TokenSpeedScheduler for GatedScheduler {
             if let Some(probe) = probe {
                 Self::await_probe(&probe, &released).await;
             }
-            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached)
-                .into_iter()
-                .enumerate()
-            {
+            let frames: Vec<Result<ts::GenerateResponse, Status>> = match scripted_frames {
+                Some(frames) => frames.into_iter().map(Ok).collect(),
+                None => generate_frames(&request_id, prompt_tokens, cached),
+            };
+            for (index, frame) in frames.into_iter().enumerate() {
                 if let Some(gap) = frame_gap {
                     tokio::time::sleep(gap).await;
                 }
@@ -407,6 +412,22 @@ impl TokenSpeedScheduler for GatedScheduler {
                 if index == 0 {
                     first_sent.store(true, Ordering::SeqCst);
                     first_sent_count.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some((_, arrived, release)) =
+                    pause_after.as_ref().filter(|(i, _, _)| *i == index)
+                {
+                    arrived.notify_one();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                        if abort_closes_stream {
+                            tokio::select! {
+                                () = release.notified() => {}
+                                () = abort_notify.notified() => {}
+                            }
+                        } else {
+                            release.notified().await;
+                        }
+                    })
+                    .await;
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.

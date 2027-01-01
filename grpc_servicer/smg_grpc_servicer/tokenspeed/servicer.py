@@ -52,7 +52,7 @@ from smg_grpc_servicer.load_record import (
 from smg_grpc_servicer.mm_rdma import RdmaPixelPuller
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
-from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
+from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView, advertise_running_window
 from smg_grpc_servicer.tokenspeed.health_servicer import TokenSpeedHealthServicer
 from smg_grpc_servicer.tokenspeed.kv_events import (
     dp_rank_count,
@@ -679,6 +679,7 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             # single-rank engines simply stay label-free.
             if dp_size is not None and dp_size > 1:
                 server_args_dict["dp_size"] = dp_size
+        advertise_running_window(server_args_dict, self._config.server_args)
 
         # The operator's PD pairing protocol rides with the server args, so
         # the gateway reads it as the worker's `pairing_protocol` label.

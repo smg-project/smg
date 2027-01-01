@@ -165,8 +165,11 @@ def _scheduler_load_from_stats(rank, stats, *, capacity, max_running, trackers=N
     skipped = getattr(stats, "num_skipped_waiting_reqs", 0)
     if skipped is None:
         skipped = 0
+    raw_usage = getattr(stats, "kv_cache_usage", None)
+    if isinstance(raw_usage, bool):
+        return None
     try:
-        usage = float(getattr(stats, "kv_cache_usage", None))
+        usage = float(raw_usage)
     except (TypeError, ValueError, OverflowError):
         return None
     if (

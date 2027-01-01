@@ -132,7 +132,7 @@ impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load
                 .num_resident_tokens
-                .map(|tokens| u64::try_from(tokens).unwrap_or(0)),
+                .and_then(|tokens| u64::try_from(tokens).ok()),
             cache_hit_rate: Some(load.cache_hit_rate),
             num_used_tokens: Some(load.num_used_tokens),
             max_total_num_tokens: Some(load.max_total_num_tokens),
@@ -553,6 +553,55 @@ mod tests {
             format!("{polled:?}"),
             format!("{:?}", pushed(&record, rank.dp_rank))
         );
+    }
+
+    #[test]
+    fn tokenspeed_push_omits_negative_resident_tokens_and_preserves_zero() {
+        use openai_protocol::worker::{RuntimeType, WorkerLoadResponse, WorkerSpec};
+
+        let mut spec = WorkerSpec::new("grpc://decode:50051");
+        spec.runtime_type = RuntimeType::TokenSpeed;
+
+        for (raw, expected) in [
+            (Some(-1), None),
+            (Some(i64::MIN), None),
+            (None, None),
+            (Some(0), Some(0)),
+            (Some(12_345), Some(12_345)),
+        ] {
+            let load = tokenspeed_proto::SchedulerLoad {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_resident_tokens: raw,
+                ..Default::default()
+            };
+            let record = common::EngineLoad::from(&load);
+            assert_eq!(
+                record.num_resident_tokens,
+                expected.map(u64::from),
+                "push wire encoding for raw={raw:?}"
+            );
+            let pushed_report = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![pushed(&record, 0)],
+                ..Default::default()
+            };
+            let polled_report = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot::from(load)],
+                ..Default::default()
+            };
+            assert_eq!(
+                pushed_report.decode_active_kv_tokens(&spec),
+                expected,
+                "push decode KV for raw={raw:?}"
+            );
+            assert_eq!(
+                polled_report.decode_active_kv_tokens(&spec),
+                expected,
+                "poll decode KV for raw={raw:?}"
+            );
+        }
     }
 
     #[test]

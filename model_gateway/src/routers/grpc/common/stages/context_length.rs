@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::response::Response;
-use openai_protocol::common::GenerationRequest;
+use openai_protocol::{common::GenerationRequest, worker::WorkerSpec};
 use smg_grand_central::engine::Demands;
 use smg_worker::identity::basic::{ConnectionMode, Worker, WorkerType};
 use tracing::debug;
@@ -102,6 +102,22 @@ impl ContextRequirements {
         self.binds_nobody()
             || bound_window(worker, model_id)
                 .is_none_or(|(window, holds_the_budget)| self.holds(window, holds_the_budget))
+    }
+
+    /// Matches [`Self::admits`] while returning the window read on gRPC so callers avoid a second
+    /// lookup; non-gRPC workers pass without calling `window`.
+    pub(crate) fn admits_window(
+        self,
+        spec: &WorkerSpec,
+        window: impl FnOnce() -> Option<u32>,
+    ) -> (bool, Option<Option<u32>>) {
+        if !matches!(spec.connection_mode, ConnectionMode::Grpc) {
+            return (true, None);
+        }
+        let read = window();
+        let holds_the_budget = !matches!(spec.worker_type, WorkerType::Prefill);
+        let ok = self.binds_nobody() || read.is_none_or(|w| self.holds(w, holds_the_budget));
+        (ok, Some(read))
     }
 
     /// Unlike `admits`, this requires a known window even for an empty demand.
