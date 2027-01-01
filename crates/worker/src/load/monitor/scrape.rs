@@ -141,21 +141,25 @@ fn labels_clash(a: &[(&str, &str)], b: &[(&str, &str)]) -> bool {
             Ordering::Equal => (i, j) = (i + 1, j + 1),
         }
     }
-    let models = |l| [label(l, "model_name"), label(l, "model")];
-    models(a)
-        .into_iter()
-        .flatten()
-        .any(|x| models(b).into_iter().flatten().any(|y| x != y))
+    matches!((canonical_model(a), canonical_model(b)), (Some(x), Some(y)) if x != y)
 }
 
 fn label<'a>(l: &[(&'a str, &'a str)], k: &str) -> Option<&'a str> {
     l.binary_search_by_key(&k, |&(x, _)| x).ok().map(|i| l[i].1)
 }
 
-fn unpaired_side(row: &KvRow<'_>) -> Option<usize> {
+fn canonical_model<'a>(l: &[(&'a str, &'a str)]) -> Option<&'a str> {
+    label(l, "model_name").or_else(|| label(l, "model"))
+}
+
+fn usable_side(row: &KvRow<'_>, side: usize) -> bool {
+    finite_mean((row.1[side].0, row.1[side].1)).is_some_and(|u| u >= 0.0)
+}
+
+fn unpaired_side(row: &KvRow<'_>, usable_only: bool) -> Option<usize> {
     match (row.1[0].1 > 0, row.1[1].1 > 0) {
-        (true, false) => Some(0),
-        (false, true) => Some(1),
+        (true, false) if !usable_only || usable_side(row, 0) => Some(0),
+        (false, true) if !usable_only || usable_side(row, 1) => Some(1),
         _ => None,
     }
 }
@@ -177,18 +181,22 @@ fn fold_bucket(cand: &mut [Option<usize>], rows: &[KvRow<'_>], [[v0, v1], [g0, g
     record(g1, v0);
 }
 
-fn commit_pairs(rows: &mut [KvRow<'_>], cand: &[Option<usize>]) {
+fn commit_pairs(rows: &mut [KvRow<'_>], cand: &[Option<usize>]) -> bool {
+    let mut committed = false;
     for vi in 0..rows.len() {
         let Some(gi) = cand[vi].filter(|&g| g != usize::MAX && rows[vi].1[0].1 > 0) else {
             continue;
         };
         if cand[gi] == Some(vi) {
             (rows[vi].1[1], rows[gi].1[1]) = (rows[gi].1[1], (0.0, 0, 0));
+            committed = true;
         }
     }
+    committed
 }
 
 fn pair_kv_rows(rows: &mut [KvRow<'_>]) {
+    let usable_only = rows.iter().any(|r| usable_side(r, 0) || usable_side(r, 1));
     let mut by_mask: [[Vec<usize>; RANK_MASKS]; 2] = Default::default();
     let meta: Vec<_> = rows
         .iter()
@@ -198,77 +206,97 @@ fn pair_kv_rows(rows: &mut [KvRow<'_>]) {
             let mask = (0..RANK_KEYS.len())
                 .fold(0usize, |m, b| m | (usize::from(ranks[b].is_some()) << b));
             if mask != 0 {
-                if let Some(side) = unpaired_side(row) {
+                if let Some(side) = unpaired_side(row, usable_only) {
                     by_mask[side][mask].push(i);
                 }
             }
-            let model = label(&row.0, "model_name").or_else(|| label(&row.0, "model"));
-            (ranks, mask, model)
+            (ranks, mask, canonical_model(&row.0))
         })
         .collect();
 
-    for size in (1..=RANK_KEYS.len() as u32).rev() {
-        for with_model in [true, false] {
+    loop {
+        let mut ambiguous = vec![false; rows.len()];
+        let mut committed = false;
+        'ranked: for size in (1..=RANK_KEYS.len() as u32).rev() {
             let mut cand = Vec::new();
-            for (pv, v_ids) in by_mask[0].iter().enumerate().skip(1) {
-                if v_ids.is_empty() {
-                    continue;
-                }
-                for (pg, g_ids) in by_mask[1].iter().enumerate().skip(1) {
-                    let inter = pv & pg;
-                    if g_ids.is_empty() || inter.count_ones() != size {
+            for with_model in [true, false] {
+                for (pv, v_ids) in by_mask[0].iter().enumerate().skip(1) {
+                    if v_ids.is_empty() {
                         continue;
                     }
-                    let mut map: HashMap<(RankTuple<'_>, Option<&str>), PairBucket> =
-                        HashMap::new();
-                    for (side, ids) in [(0, v_ids), (1, g_ids)] {
-                        for &i in ids {
-                            let (ranks, _, model) = meta[i];
-                            if unpaired_side(&rows[i]) != Some(side)
-                                || (with_model && model.is_none())
-                            {
-                                continue;
+                    for (pg, g_ids) in by_mask[1].iter().enumerate().skip(1) {
+                        let inter = pv & pg;
+                        if g_ids.is_empty() || inter.count_ones() != size {
+                            continue;
+                        }
+                        let mut map: HashMap<(RankTuple<'_>, Option<&str>), PairBucket> =
+                            HashMap::new();
+                        for (side, ids) in [(0, v_ids), (1, g_ids)] {
+                            for &i in ids {
+                                let (ranks, _, model) = meta[i];
+                                if unpaired_side(&rows[i], usable_only) != Some(side)
+                                    || (with_model && model.is_none())
+                                {
+                                    continue;
+                                }
+                                let key_ranks = [0, 1, 2, 3, 4]
+                                    .map(|b| ((inter >> b) & 1 != 0).then_some(ranks[b]).flatten());
+                                let flag = usize::from(!with_model && model.is_some());
+                                let key = (key_ranks, with_model.then_some(model).flatten());
+                                add_match(&mut map.entry(key).or_default()[side][flag], Some(i));
                             }
-                            let key_ranks = [0, 1, 2, 3, 4]
-                                .map(|b| ((inter >> b) & 1 != 0).then_some(ranks[b]).flatten());
-                            let flag = usize::from(!with_model && model.is_some());
-                            let key = (key_ranks, with_model.then_some(model).flatten());
-                            add_match(&mut map.entry(key).or_default()[side][flag], Some(i));
                         }
-                    }
-                    if !map.is_empty() {
-                        if cand.is_empty() {
-                            cand.resize(rows.len(), None);
-                        }
-                        for bucket in map.into_values() {
-                            fold_bucket(&mut cand, rows, bucket);
+                        if !map.is_empty() {
+                            if cand.is_empty() {
+                                cand = ambiguous.iter().map(|&a| a.then_some(usize::MAX)).collect();
+                            }
+                            for bucket in map.into_values() {
+                                fold_bucket(&mut cand, rows, bucket);
+                            }
                         }
                     }
                 }
+                if !cand.is_empty() {
+                    if commit_pairs(rows, &cand) {
+                        committed = true;
+                        break 'ranked;
+                    }
+                    for (a, &c) in ambiguous.iter_mut().zip(&cand) {
+                        *a |= c == Some(usize::MAX);
+                    }
+                }
             }
-            if !cand.is_empty() {
-                commit_pairs(rows, &cand);
+        }
+
+        if !committed {
+            let mut by_model: HashMap<&str, PairBucket> = HashMap::new();
+            for (i, row) in rows.iter().enumerate() {
+                if let (Some(side), Some(m)) = (unpaired_side(row, usable_only), meta[i].2) {
+                    let flag = usize::from(meta[i].1 != 0);
+                    add_match(&mut by_model.entry(m).or_default()[side][flag], Some(i));
+                }
+            }
+            if !by_model.is_empty() {
+                let mut cand: Vec<_> = ambiguous.iter().map(|&a| a.then_some(usize::MAX)).collect();
+                for bucket in by_model.into_values() {
+                    fold_bucket(&mut cand, rows, bucket);
+                }
+                committed = commit_pairs(rows, &cand);
+            }
+        }
+
+        if !committed {
+            break;
+        }
+        for (side, masks) in by_mask.iter_mut().enumerate() {
+            for ids in masks.iter_mut().skip(1) {
+                ids.retain(|&i| unpaired_side(&rows[i], usable_only) == Some(side));
             }
         }
     }
 
-    let mut by_model: HashMap<&str, PairBucket> = HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        if let (Some(side), Some(m)) = (unpaired_side(row), meta[i].2) {
-            let flag = usize::from(meta[i].1 != 0);
-            add_match(&mut by_model.entry(m).or_default()[side][flag], Some(i));
-        }
-    }
-    if !by_model.is_empty() {
-        let mut cand = vec![None; rows.len()];
-        for bucket in by_model.into_values() {
-            fold_bucket(&mut cand, rows, bucket);
-        }
-        commit_pairs(rows, &cand);
-    }
-
-    let mut fv = (0..rows.len()).filter(|&i| unpaired_side(&rows[i]) == Some(0));
-    let mut fg = (0..rows.len()).filter(|&i| unpaired_side(&rows[i]) == Some(1));
+    let mut fv = (0..rows.len()).filter(|&i| unpaired_side(&rows[i], usable_only) == Some(0));
+    let mut fg = (0..rows.len()).filter(|&i| unpaired_side(&rows[i], usable_only) == Some(1));
     if let (Some(vi), None, Some(gi), None) = (fv.next(), fv.next(), fg.next(), fg.next()) {
         if (meta[vi].1 == 0 || meta[gi].1 == 0) && !labels_clash(&rows[vi].0, &rows[gi].0) {
             (rows[vi].1[1], rows[gi].1[1]) = (rows[gi].1[1], (0.0, 0, 0));
@@ -277,8 +305,8 @@ fn pair_kv_rows(rows: &mut [KvRow<'_>]) {
 }
 
 fn kv_usage(mut rows: Vec<KvRow<'_>>) -> Option<(f64, Option<f64>)> {
-    if rows.iter().any(|r| unpaired_side(r) == Some(0))
-        && rows.iter().any(|r| unpaired_side(r) == Some(1))
+    if rows.iter().any(|r| unpaired_side(r, false) == Some(0))
+        && rows.iter().any(|r| unpaired_side(r, false) == Some(1))
     {
         pair_kv_rows(&mut rows);
     }
@@ -1153,6 +1181,120 @@ vllm:gpu_cache_usage_perc{engine=\"0\",model=\"c\"} 1.0
             assert_eq!(snap.active_token_usage, None);
             assert!(thresholds.is_overloaded(&single_rank(snap)));
         }
+    }
+
+    #[test]
+    fn vllm_dual_model_labels_pair_when_canonical_models_agree() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let extra_rank = "\
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"served\",model=\"base\"} 0.875
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"served\",model=\"base\"} 0.125
+";
+        let extra_rank_snap = vllm(extra_rank).expect("same model_name and model pair");
+        assert_eq!(extra_rank_snap.token_usage, 0.875);
+        assert_eq!(extra_rank_snap.active_token_usage, Some(0.875));
+        assert!(thresholds.is_overloaded(&single_rank(extra_rank_snap)));
+
+        let extra_pid = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\",model_name=\"m\",model=\"x\"} 0.95
+vllm:gpu_cache_usage_perc{dp_rank=\"0\",model_name=\"m\",model=\"x\",pid=\"1\"} 0.05
+";
+        let extra_pid_snap = vllm(extra_pid).expect("dual model labels pair across extra pid");
+        assert_eq!(extra_pid_snap.token_usage, 0.95);
+        assert_eq!(extra_pid_snap.active_token_usage, Some(0.95));
+        assert!(thresholds.is_overloaded(&single_rank(extra_pid_snap)));
+
+        let high_v1 = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"m\",model=\"x\"} 1.5
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"m\",model=\"x\"} 0.3
+";
+        let high_v1_snap = vllm(high_v1).expect("dual model labels pair high v1 with legacy");
+        assert_eq!(high_v1_snap.token_usage, 0.3);
+        assert_eq!(high_v1_snap.active_token_usage, None);
+        assert!(!thresholds.is_overloaded(&single_rank(high_v1_snap)));
+    }
+
+    #[test]
+    fn vllm_disambiguating_coarser_pair_revisits_composite_rank_buckets() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let body = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"a\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"b\"} 0.75
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"a\"} 0.875
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"0\"} 0.75
+";
+        let snap = vllm(body).expect("coarser model pair disambiguates composite rank");
+        assert_eq!(snap.token_usage, 0.8125);
+        assert_eq!(snap.active_token_usage, Some(0.8125));
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+    }
+
+    #[test]
+    fn vllm_unresolved_same_model_ambiguity_does_not_pair_model_less_rank() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let ranked_modelless = "\
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.75
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"m\"} 0.75
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"1\",model_name=\"m\"} 0.75
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"2\"} 1.0
+";
+        let snap = vllm(ranked_modelless).expect("ambiguous modeled v1 keeps rank 2 separate");
+        assert_eq!(snap.token_usage, 0.8125);
+        assert_eq!(snap.active_token_usage, None);
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+
+        let rankless_fallback = "\
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.75
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"m\"} 0.75
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"1\",model_name=\"m\"} 0.75
+vllm:gpu_cache_usage_perc{model_name=\"m\"} 1.0
+";
+        let fb_snap = vllm(rankless_fallback).expect("ambiguous modeled v1 keeps rankless row");
+        assert_eq!(fb_snap.token_usage, 0.8125);
+        assert_eq!(fb_snap.active_token_usage, None);
+        assert!(thresholds.is_overloaded(&single_rank(fb_snap)));
+    }
+
+    #[test]
+    fn vllm_negative_legacy_gauge_does_not_claim_v1_before_valid_match() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let swapped = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"m\"} 0.875
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"0\"} -0.1
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.125
+";
+        let snap = vllm(swapped).expect("negative legacy gauge excluded before valid match");
+        assert_eq!(snap.token_usage, 0.875);
+        assert_eq!(snap.active_token_usage, Some(0.875));
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+
+        let all_negative = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model_name=\"m\"} -0.1
+vllm:gpu_cache_usage_perc{engine=\"0\",dp_rank=\"0\"} -0.3
+";
+        let neg_snap = vllm(all_negative).expect("all-invalid fallback still pairs");
+        assert_eq!(neg_snap.token_usage, -0.1);
+        assert_eq!(neg_snap.active_token_usage, None);
     }
 
     #[test]
