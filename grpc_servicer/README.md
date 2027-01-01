@@ -1320,11 +1320,11 @@ spells whole turns; otherwise it constrains the calls a tool request allows unde
 
 #### Start settings for TokenSpeed
 
-When the operator leaves it unstated, the TokenSpeed servicer sets this engine start default on aggregated generation launches (`--disaggregation-mode` unset or `null`) and logs one `INFO` line naming the chosen setting:
+When the operator omits it on the CLI, the TokenSpeed servicer sets this engine start default on single-node aggregated generation launches (`--disaggregation-mode` unset or `null`, `--nnodes 1`) and logs one `INFO` line naming the chosen setting:
 
-- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit `--prefill-decode-interval` values, disaggregated `prefill`/`decode`/`encode` roles, and TokenSpeed builds without the field are left untouched).
+- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit `--prefill-decode-interval` values, direct programmatic `ServerArgs` with `0`, disaggregated `prefill`/`decode`/`encode` roles, the prefill-delay gate `--prefill-attempt-interval`/`--prefill-any-attempt-interval`, multi-node launches, and TokenSpeed builds without the field are left untouched).
 
-Pass an explicit `--prefill-decode-interval` flag to override, or set `SMG_TOKENSPEED_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave servicer start defaults off. On a multi-node launch, set it the same way on every pod (or pass `--prefill-decode-interval` explicitly on every pod if worker pods do not launch through this servicer).
+Pass an explicit `--prefill-decode-interval` flag to override, or set `SMG_TOKENSPEED_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave servicer start defaults off. Multi-node launches (`--nnodes > 1`) keep the engine default (`0`) so leader and headless worker rank schedulers agree, unless `--prefill-decode-interval` is passed explicitly on every pod.
 
 #### Metrics (`--servicer-metrics-port`)
 

@@ -53,7 +53,21 @@ class _ServerArgs:
     disaggregation_mode: object = "null"
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
+    nnodes: int | None = 1
+    node_rank: int = 0
+    prefill_attempt_interval: int | None = None
+    prefill_any_attempt_interval: int | None = None
+    prefill_single_round: bool = False
     prefill_decode_interval: object = 0
+
+
+@dataclasses.dataclass(slots=True)
+class _SlottedServerArgs:
+    """Stand-in for a mutable slotted ``ServerArgs`` refusing private attributes."""
+
+    model: str = "org/m"
+    disaggregation_mode: str = "null"
+    prefill_decode_interval: int = 0
 
 
 @dataclasses.dataclass
@@ -287,7 +301,10 @@ async def _run_python_serve_grpc(monkeypatch, args: object) -> list:
 def test_plain_tokenspeed_applies_interval_2_advertises_launches_and_logs_once(
     monkeypatch, tmp_path, caplog
 ):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
     args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     with caplog.at_level(logging.INFO):
         recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
         # Re-running prepare on the same args is idempotent and logs no duplicate line.
@@ -310,23 +327,26 @@ def test_plain_tokenspeed_applies_interval_2_advertises_launches_and_logs_once(
 
 
 @pytest.mark.parametrize(
-    ("mode", "args_cls", "init_kwargs"),
+    ("mode", "args_cls", "init_kwargs", "cli_argv"),
     [
-        ("null", _ServerArgs, {}),
-        ("NULL", _ServerArgs, {}),
-        (None, _ServerArgs, {}),
-        ("", _ServerArgs, {}),
-        (_DisaggMode.NULL, _ServerArgs, {}),
-        ("null", _NullableIntervalArgs, {}),
-        ("null", _ServerArgs, {"prefill_decode_interval": None}),
+        ("null", _ServerArgs, {}, ["--model", "org/m"]),
+        ("NULL", _ServerArgs, {}, ["--model", "org/m"]),
+        (None, _ServerArgs, {}, ["--model", "org/m"]),
+        ("", _ServerArgs, {}, ["--model", "org/m"]),
+        (_DisaggMode.NULL, _ServerArgs, {}, ["--model", "org/m"]),
+        ("null", _NullableIntervalArgs, {}, ["--model", "org/m"]),
+        ("null", _NullableIntervalArgs, {}, None),
+        ("null", _ServerArgs, {"prefill_decode_interval": None}, None),
     ],
 )
 def test_plain_variants_and_none_default_get_interval_2(
-    monkeypatch, mode, args_cls, init_kwargs, caplog
+    mode, args_cls, init_kwargs, cli_argv, caplog
 ):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     args = args_cls(disaggregation_mode=mode, **init_kwargs)
+    if cli_argv is not None:
+        start_defaults.remember_cli_argv(args, cli_argv)
     with caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
 
@@ -366,6 +386,58 @@ def test_cli_explicit_interval_never_overridden_and_secrets_not_stored(
     assert "secret" not in repr(vars(args))
 
 
+def test_direct_serve_rust_and_apply_preserve_zero_without_cli_omission_proof(
+    monkeypatch, tmp_path, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(prefill_decode_interval=0)
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
+
+    assert args.prefill_decode_interval == 0
+    assert json.loads(recorded["server_kwargs"]["server_args_json"])["prefill_decode_interval"] == 0
+    assert recorded["headless"].prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+    py_args = _ServerArgs(prefill_decode_interval=0)
+    assert asyncio.run(_run_python_serve_grpc(monkeypatch, py_args)) == [0]
+    assert py_args.prefill_decode_interval == 0
+
+    direct = _ServerArgs(prefill_decode_interval=0)
+    assert start_defaults.apply_start_defaults(direct) == {}
+    assert direct.prefill_decode_interval == 0
+
+
+@pytest.mark.parametrize(
+    ("argv", "want"),
+    [
+        (["--model", "org/m", "--prefill-decode-interval", "0"], 0),
+        (["--model", "org/m", "--prefill-decode-interval=0"], 0),
+        (["--model", "org/m"], 2),
+    ],
+)
+def test_slotted_dataclass_cli_provenance_preserves_explicit_zero_and_defaults_omitted(
+    monkeypatch, argv, want
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _SlottedServerArgs(prefill_decode_interval=0)
+
+    async def fake_serve_rust(parsed):
+        rust.TokenSpeedLauncher().prepare(parsed)
+        return 0
+
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, argv, args, serve_rust_cb=fake_serve_rust)
+    assert exc.value.code == 0
+    assert args.prefill_decode_interval == want
+
+    direct = _SlottedServerArgs(prefill_decode_interval=0)
+    assert start_defaults.apply_start_defaults(direct) == {}
+    assert direct.prefill_decode_interval == 0
+
+
 @pytest.mark.parametrize(
     ("args_factory", "want"),
     [
@@ -375,29 +447,13 @@ def test_cli_explicit_interval_never_overridden_and_secrets_not_stored(
         # Explicit 0 on a dataclass whose own field default is None or non-zero.
         (lambda: _NullableIntervalArgs(prefill_decode_interval=0), 0),
         (lambda: _NonZeroDefaultIntervalArgs(prefill_decode_interval=0), 0),
-        # Explicit 0 recorded in _launch_command (e.g. expanded config file).
-        (
-            lambda: SimpleNamespace(
-                disaggregation_mode="null",
-                prefill_decode_interval=0,
-                _launch_command="--model org/m --prefill_decode_interval 0",
-            ),
-            0,
-        ),
-        (
-            lambda: SimpleNamespace(
-                disaggregation_mode="null",
-                prefill_decode_interval=0,
-                _launch_command=["--model", "org/m", "--prefill-decode-interval=0"],
-            ),
-            0,
-        ),
     ],
 )
 def test_server_args_explicit_values_never_overridden(args_factory, want, caplog):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     args = args_factory()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     with caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
 
@@ -428,6 +484,7 @@ def test_disaggregated_pd_and_non_generation_modes_skip_default(overrides, caplo
     args = SimpleNamespace(
         **{"disaggregation_mode": "null", "prefill_decode_interval": 0, **overrides}
     )
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     with caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
 
@@ -436,9 +493,103 @@ def test_disaggregated_pd_and_non_generation_modes_skip_default(overrides, caplo
     assert not any("Start default:" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"prefill_attempt_interval": 4, "prefill_any_attempt_interval": 8},
+        {"prefill_attempt_interval": 4},
+        {"prefill_any_attempt_interval": 8},
+        {"prefill_single_round": True},
+    ],
+)
+def test_prefill_delay_gate_skips_default(overrides, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(**overrides)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("initial", [0, None])
+def test_validate_prefill_delay_rejection_rolls_back_default(initial, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    @dataclasses.dataclass
+    class _ValidatingArgs(_ServerArgs):
+        def validate_prefill_delay(self) -> None:
+            if self.prefill_decode_interval:
+                raise ValueError("--prefill-decode-interval cannot be combined with gate")
+
+    args = _ValidatingArgs(prefill_decode_interval=initial)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == initial
+    assert not any("Start default:" in r.message for r in caplog.records)
+    assert any(
+        "Skipping start default --prefill-decode-interval 2" in r.message for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"nnodes": 2},
+        {
+            "nnodes": None,
+            "mapping": SimpleNamespace(attn=SimpleNamespace(dp_size=1, has_dp=False), nnodes=2),
+        },
+        {"nnodes": 1, "node_rank": 1},
+    ],
+)
+def test_multi_node_skips_default_for_rank_scheduler_parity(overrides, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(**overrides)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+def test_multi_node_leader_keeps_engine_default_matching_worker_pods(monkeypatch, tmp_path, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    leader = _ServerArgs(nnodes=2, node_rank=0)
+    start_defaults.remember_cli_argv(
+        leader, ["--model", "org/m", "--nnodes", "2", "--node-rank", "0"]
+    )
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, leader)
+
+    # Worker pods launch via TokenSpeed's own headless CLI at engine default 0; leader must agree.
+    assert leader.prefill_decode_interval == 0
+    assert json.loads(recorded["server_kwargs"]["server_args_json"])["prefill_decode_interval"] == 0
+    assert recorded["headless"].prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+    single = _ServerArgs(nnodes=1, node_rank=0)
+    start_defaults.remember_cli_argv(single, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(single) == {"prefill_decode_interval": 2}
+    assert single.prefill_decode_interval == 2
+
+
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_serve_rust_disaggregated_pd_does_not_inject_interval(monkeypatch, tmp_path, role, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
     args = _ServerArgs(disaggregation_mode=role)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m", "--disaggregation-mode", role])
     with caplog.at_level(logging.INFO):
         recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
 
@@ -453,6 +604,7 @@ def test_opt_out_env_disables_default_cleanly(monkeypatch, off, caplog):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", off)
     with caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
@@ -462,11 +614,40 @@ def test_opt_out_env_disables_default_cleanly(monkeypatch, off, caplog):
     assert not any("Start default:" in r.message for r in caplog.records)
 
 
+def test_relaunch_validates_env_before_idempotency_guard():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+        == {}
+    )
+    # Second call with a valid env remains idempotent and does not mutate.
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval == 0
+    # Invalid env is still rejected on the already-decided args object.
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="SMG_TOKENSPEED_SERVICER_DEFAULTS"
+    ):
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "bogus"}
+        )
+
+
 @pytest.mark.parametrize("on", ["", "auto", "on", "1", "true", "yes", " AUTO "])
 def test_opt_in_env_values_enable_default(monkeypatch, on):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", on)
     assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
     assert args.prefill_decode_interval == 2
@@ -527,6 +708,7 @@ def test_missing_prefill_decode_interval_degrades_gracefully(caplog):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     for legacy in (_LegacyServerArgs(), SimpleNamespace(model="org/m", disaggregation_mode="null")):
+        start_defaults.remember_cli_argv(legacy, ["--model", "org/m"])
         with caplog.at_level(logging.INFO):
             applied = start_defaults.apply_start_defaults(legacy)
         assert applied == {}
@@ -539,14 +721,19 @@ def test_frozen_server_args_and_bool_interval_degrade_without_error(caplog):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     frozen = _FrozenServerArgs()
+    start_defaults.remember_cli_argv(frozen, ["--model", "org/m"])
     with caplog.at_level(logging.WARNING):
+        assert start_defaults.apply_start_defaults(frozen) == {}
+        # Repeated call stays idempotent without emitting a second warning.
         assert start_defaults.apply_start_defaults(frozen) == {}
     assert frozen.prefill_decode_interval == 0
     warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("--prefill-decode-interval 2" in w and "keeping 0" in w for w in warnings)
+    assert len(warnings) == 1
+    assert "--prefill-decode-interval 2" in warnings[0] and "keeping 0" in warnings[0]
 
     caplog.clear()
     bool_args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=False)
+    start_defaults.remember_cli_argv(bool_args, ["--model", "org/m"])
     with caplog.at_level(logging.INFO):
         assert start_defaults.apply_start_defaults(bool_args) == {}
     assert bool_args.prefill_decode_interval is False

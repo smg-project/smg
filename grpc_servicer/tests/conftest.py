@@ -70,6 +70,7 @@ def nothing_of_the_launchers_in_the_environment():
         sglang.METRICS_PORT_ENV,
         sglang_start_defaults.START_DEFAULTS_ENV,
         tokenspeed.SERVICER_IMPL_ENV,
+        tokenspeed.METRICS_PORT_ENV,
         tokenspeed_start_defaults.START_DEFAULTS_ENV,
         sglang.HANDSHAKE_ENV,
         sglang.ENGINE_INDEX_ENV,
