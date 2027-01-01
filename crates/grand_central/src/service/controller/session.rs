@@ -534,6 +534,7 @@ async fn session(
             (WorkerId(veto.worker_id), veto.kind, now + remaining)
         })
         .collect();
+    let vetoes_restored = seat.restore(&vetoes, now);
     let mut hand = shared.hand(gateway);
     let restored = restore_hello(&seat, &hand, term, now, &hello, protocol, pages.as_mut()).await;
     let (leases_restored, pins_restored) = match restored {
@@ -578,7 +579,7 @@ async fn session(
         leader_poll_ms: millis(LEADER_POLL),
         leases_restored,
         pins_restored,
-        vetoes_restored: 0,
+        vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
         supports_tried_engines: false,
     };
     let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
@@ -587,17 +588,9 @@ async fn session(
         (sizes_told, total) = (moves, sizes.len());
         (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0));
     }
-    let (mut kept, mut vetoes_restored) = (0, 0);
-    if let Err(why) = seat.send_welcome(term, &vetoes, Instant::now(), |gateways, restored| {
-        vetoes_restored = restored;
-        let count = u32::try_from(restored).unwrap_or(u32::MAX);
-        welcome.vetoes_restored = count;
-        let used = if count == 0 {
-            bytes
-        } else {
-            welcome.encoded_len()
-        };
-        trim_hashing(&mut welcome.hashing, used, max_member(1, term, gateways));
+    let mut kept = 0;
+    if let Err(why) = seat.send_welcome(term, Instant::now(), |gateways| {
+        trim_hashing(&mut welcome.hashing, bytes, max_member(1, term, gateways));
         kept = welcome.hashing.len();
         answers.welcome(term, gateways, welcome);
     }) {

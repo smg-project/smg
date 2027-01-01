@@ -92,11 +92,19 @@ impl VetoBed {
         spec: AppliedSpec,
         build_workers: impl FnOnce(&MemoryStore, &Objects<Members>) -> Vec<WorkerId>,
     ) -> Self {
+        Self::with_spec_at(spec, None, build_workers)
+    }
+
+    fn with_spec_at(
+        spec: AppliedSpec,
+        t0: Option<Instant>,
+        build_workers: impl FnOnce(&MemoryStore, &Objects<Members>) -> Vec<WorkerId>,
+    ) -> Self {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
         store.apply(spec).expect("spec applies");
         let workers = build_workers(&store, &objects);
-        let t0 = Instant::now();
+        let t0 = t0.unwrap_or_else(Instant::now);
         let mut elector = Elector::alone("controller-0@10.0.0.7:30100", PATIENT).expect("elector");
         assert_eq!(
             elector.tick(t0).expect("take"),
@@ -423,21 +431,26 @@ fn multi_gateway_single_veto_keeps_room_open_while_all_veto_closes_and_recovery_
     assert_eq!(placed_a.booked, w0);
     bed.finish(&hand_a, &placed_a, Class::Ok);
 
-    // Re-veto by both with 5s vs 15s: earliest expiry reopens via Admitted::refresh without sweep.
+    // Re-veto by both with 5s vs 15s: earliest expiry stays out of valid_through and reopens on sync.
     assert_eq!(
         seat_a.veto(w0, BREAKER, Some(bed.t0 + FIVE_S), bed.t0 + MS),
         Vetoed::Shown
     );
     assert_eq!(bed.counted_workers(), 1);
+    bed.store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admitted");
+        assert_eq!(admitted.valid_through_for_test(), u64::MAX);
+    });
     let ticket_wait = ticket_of(&bed.decide_single(5, GATEWAY, None, bed.t0 + MS));
     let at_expiry = bed.t0 + FIVE_S + MS;
+    assert_eq!(bed.gateways.sweep(at_expiry), 0);
+    assert_eq!(bed.counted_workers(), 2);
     let reopened = bed.decide_single(5, GATEWAY, Some(ticket_wait), at_expiry);
     assert_eq!(
         first_picked(&reopened),
         Some(w0),
-        "earliest gateway veto expiry reopens w0 without waiting for sweep"
+        "earliest gateway veto expiry reopens w0 on sync"
     );
-    assert_eq!(bed.counted_workers(), 2);
 
     // Sweep expiry also clears all-vetoed state cleanly.
     assert_eq!(
@@ -701,7 +714,7 @@ fn snapshot_restore_clears_all_vetoed_and_reopens_controller_room_immediately() 
 
 #[test]
 fn restate_vetoed_during_spec_reload_behind_document_store_marks_new_generation() {
-    use rustc_hash::FxHashMap;
+    use rustc_hash::FxHashSet;
 
     use crate::engine::InProcess;
 
@@ -743,10 +756,9 @@ fn restate_vetoed_during_spec_reload_behind_document_store_marks_new_generation(
             assert_eq!(gen2_workers, 2, "both workers staffed open in gen 2");
 
             // Publish all_vetoed and call restate_vetoed while self.applied is still gen 1.
-            let end_us = world.micros(t0 + MINUTE).max(2);
-            let mut map = FxHashMap::default();
-            map.insert(w0, end_us);
-            world.front().all_vetoed().store(Arc::new(map));
+            let mut set = FxHashSet::default();
+            set.insert(w0);
+            world.front().all_vetoed().store(Arc::new(set));
             world.front().restate_vetoed(&[w0], t0);
         });
     });
@@ -805,10 +817,10 @@ fn sweep_drop_and_sub_microsecond_veto_respect_caller_clock_and_valid_through_se
     assert_eq!(bed2.counted_workers(), 1);
     bed2.store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted().expect("admitted");
-        assert_ne!(
+        assert_eq!(
             admitted.valid_through_for_test(),
-            0,
-            "sub-microsecond veto must not store valid_through == 0 sentinel"
+            u64::MAX,
+            "sub-microsecond veto must leave valid_through at u64::MAX"
         );
     });
 }
@@ -908,4 +920,84 @@ fn expiring_last_non_vetoing_gateway_closes_all_vetoed_worker_before_releasing_l
             .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
         "expiring last non-vetoing gateway must close dead worker before releasing its lease"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn veto_expiry_stays_out_of_valid_through_and_wakes_gateways_run_at_earliest_deadline() {
+    use tokio::{sync::watch, task::JoinSet};
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let t0 = tokio::time::Instant::now().into_std();
+    let bed = VetoBed::with_spec_at(single_limit(1, 1), Some(t0), |store, objects| {
+        (0..2).map(|i| member(store, objects, i)).collect()
+    });
+    let hand = open(&bed.store, GATEWAY);
+    let seat_a = bed.welcome(GATEWAY, "gw-a", t0);
+    let seat_b = bed.welcome(OTHER, "gw-b", t0);
+
+    let busy = bed.dispatch_single(&hand, 1, GATEWAY, None, t0);
+    let w0 = bed
+        .workers
+        .iter()
+        .copied()
+        .find(|&w| w != busy.booked)
+        .expect("second worker");
+
+    assert_eq!(
+        seat_a.veto(w0, BREAKER, Some(t0 + Duration::from_millis(200)), t0),
+        Vetoed::Shown
+    );
+    assert_eq!(
+        seat_b.veto(w0, LIVENESS, Some(t0 + FIVE_S), t0),
+        Vetoed::Shown
+    );
+    assert_eq!(bed.counted_workers(), 1);
+    let _ticket = ticket_of(&bed.decide_single(2, GATEWAY, None, t0));
+
+    bed.store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admitted");
+        assert_eq!(
+            admitted.valid_through_for_test(),
+            u64::MAX,
+            "veto deadlines must stay out of Admitted::valid_through"
+        );
+    });
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let gateways = Arc::clone(&bed.gateways);
+    let mut runner = JoinSet::new();
+    runner.spawn(async move { gateways.run(stop_rx).await });
+
+    tokio::time::advance(Duration::from_millis(199)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        bed.counted_workers(),
+        1,
+        "w0 stays closed before earliest veto expiry"
+    );
+
+    tokio::time::advance(Duration::from_millis(2)).await;
+    for _ in 0..8 {
+        if bed.counted_workers() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        bed.counted_workers(),
+        2,
+        "Gateways::run must wake at earliest veto expiry well before sweep tick"
+    );
+    assert!(
+        !bed.store
+            .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
+        "Gateways::run wake at veto expiry must wake waiting ticket"
+    );
+
+    let _ = stop_tx.send(true);
+    runner
+        .join_next()
+        .await
+        .expect("one task")
+        .expect("runner stops cleanly");
 }

@@ -1969,3 +1969,9 @@ async fn an_early_check_and_a_sweep_due_together_behind_a_reload_give_one_turn()
         .expect("one task")
         .expect("clean stop");
 }
+
+impl Gateways {
+    pub(crate) fn table_locked(&self) -> bool {
+        self.table.is_locked()
+    }
+}

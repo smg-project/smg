@@ -400,7 +400,14 @@ async fn second_gateway_hello_veto_keeps_all_vetoed_worker_closed_and_ticket_que
     );
 }
 
-async fn all_vetoed_session_bed() -> (Bed, Opened, crate::store::GatewayId, WorkerId, Instant) {
+async fn all_vetoed_session_bed() -> (
+    Bed,
+    Opened,
+    crate::store::GatewayId,
+    WorkerId,
+    WorkerId,
+    Instant,
+) {
     use smg_worker::load::state::LoadSnapshot;
 
     use crate::{
@@ -525,7 +532,7 @@ async fn all_vetoed_session_bed() -> (Bed, Opened, crate::store::GatewayId, Work
     assert!(bed
         .store
         .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()));
-    (bed, gw_a, id_a, dead, now)
+    (bed, gw_a, id_a, dead, second.booked, now)
 }
 
 fn counted_in(bed: &Bed) -> u32 {
@@ -541,7 +548,7 @@ async fn concurrent_sync_during_second_gateway_hello_does_not_reopen_all_vetoed_
 
     use crate::store::memory::seam;
 
-    let (bed, _gw_a, id_a, dead, now) = all_vetoed_session_bed().await;
+    let (bed, _gw_a, id_a, dead, _other, now) = all_vetoed_session_bed().await;
     let sync_fired = Arc::new(AtomicBool::new(false));
     let store = Arc::clone(&bed.store);
     let fired = Arc::clone(&sync_fired);
@@ -592,7 +599,7 @@ async fn concurrent_sync_during_second_gateway_hello_does_not_reopen_all_vetoed_
 
 #[tokio::test]
 async fn cancelled_hello_during_restore_leaves_no_ghost_gateway_through_grace() {
-    let (bed, _gw_a, id_a, dead, _now) = all_vetoed_session_bed().await;
+    let (bed, _gw_a, id_a, dead, _other, _now) = all_vetoed_session_bed().await;
     let id_b = told("gw-b").gateway();
     let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
     gw_b.begins(0);
@@ -618,9 +625,14 @@ async fn cancelled_hello_during_restore_leaves_no_ghost_gateway_through_grace() 
         gw_b.poll().is_pending(),
         "session paused inside restore_hello before Welcome"
     );
-    assert!(
-        bed.shared.gateways.presence(id_b, Instant::now()).is_some(),
+    assert_eq!(
+        bed.shared.gateways.subject(id_b).as_deref(),
+        Some("gw-b"),
         "gw-b seated in table and paused inside restore_hello"
+    );
+    assert!(
+        bed.shared.gateways.presence(id_b, Instant::now()).is_none(),
+        "unwelcomed newcomer must not be eligible for Decide before Welcome"
     );
     assert_eq!(
         counted_in(&bed),
@@ -637,6 +649,10 @@ async fn cancelled_hello_during_restore_leaves_no_ghost_gateway_through_grace() 
     let grace = bed.shared.gateways.grace();
     let mid_grace = Instant::now() + grace / 2;
     assert_eq!(bed.shared.gateways.sweep(mid_grace), 0);
+    assert!(
+        bed.shared.gateways.presence(id_b, mid_grace).is_none(),
+        "cancelled newcomer must stay ineligible for Decide through grace"
+    );
     assert_eq!(
         counted_in(&bed),
         1,
@@ -649,4 +665,309 @@ async fn cancelled_hello_during_restore_leaves_no_ghost_gateway_through_grace() 
     );
     assert_eq!(bed.shared.gateways.sweep(mid_grace + grace), 1);
     assert_eq!(counted_in(&bed), 1);
+}
+
+#[tokio::test]
+async fn reconnecting_gateway_hello_veto_closes_worker_before_releasing_its_leases() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        engine::decision::Decision,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holding_under, taken_at},
+                Part,
+            },
+            frame_decision::{self, filing::issue, FrameBuffers},
+            service::LeaseHand,
+            wire::Checked,
+        },
+        store::GatewayId,
+    };
+
+    const MODEL: &str = "model-http";
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    bed.store
+        .apply(holding_under("round_robin", 1))
+        .expect("enforced load_limits spec applies");
+    for name in ["h0", "h1"] {
+        ready(
+            &bed.store,
+            &bed.shared.objects,
+            name,
+            MODEL,
+            Role::Single,
+            WireModes::HTTP,
+        );
+    }
+
+    let mut gw_a = open_as(bed.addr, "gw-a").await;
+    gw_a.welcomed_as("gw-a", 1).await;
+    let mut gw_b = open_as(bed.addr, "gw-b").await;
+    gw_b.welcomed_as("gw-b", 1).await;
+    let id_a = told("gw-a").gateway();
+    let id_b = told("gw-b").gateway();
+    let hand_a = bed.shared.hand(id_a);
+    let hand_b = bed.shared.hand(id_b);
+    let now = Instant::now();
+
+    let dispatch = |hand: &LeaseHand, gw: GatewayId, n: u8| {
+        let mut req = frame_for(MODEL, n, u64::from(n));
+        req.facts.as_mut().expect("facts").priority = -100;
+        req.holds_requests = true;
+        let checked = Checked::new(req).expect("checked");
+        let taken = taken_at(&checked, gw, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let lease = bed
+            .store
+            .deciding(|world| {
+                let (decision, booked) = frame_decision::decide(
+                    &bed.store,
+                    world,
+                    &bed.shared.objects,
+                    &taken,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+                .expect("decide");
+                issue(
+                    &bed.store,
+                    world,
+                    &bed.shared.objects,
+                    &taken,
+                    1,
+                    &decision,
+                    booked,
+                )
+            })
+            .expect("issue")
+            .expect("pick");
+        hand.dispatched(&a_dispatched(lease.id.0), now)
+            .expect("dispatched");
+        lease
+    };
+
+    let on_a = dispatch(&hand_a, id_a, 1);
+    let on_b = dispatch(&hand_b, id_b, 2);
+    assert_ne!(on_a.booked, on_b.booked);
+    let dead = on_b.booked;
+
+    let mut ask3 = frame_for(MODEL, 3, 3);
+    ask3.facts.as_mut().expect("facts").priority = -100;
+    ask3.holds_requests = true;
+    let checked3 = Checked::new(ask3).expect("checked");
+    let taken3 = taken_at(&checked3, id_a, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let queued = bed
+        .store
+        .deciding(|world| {
+            frame_decision::decide(
+                &bed.store,
+                world,
+                &bed.shared.objects,
+                &taken3,
+                &mut frames,
+                &loads,
+                &own,
+            )
+        })
+        .expect("decide")
+        .0;
+    assert!(matches!(queued, Decision::Queue(_)));
+
+    gw_a.send(veto(dead, 1, MINUTE, false)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !bed.store.vetoed(id_a, dead, Instant::now()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counted_in(&bed), 2);
+
+    drop(gw_b);
+    let mut gw_b_re = open_as(bed.addr, "gw-b").await;
+    gw_b_re
+        .send(frame(
+            0,
+            Some(Frame::Hello(proto::Hello {
+                gateway_id: "gw-b".to_owned(),
+                protocol_min: PROTOCOL_VERSION,
+                protocol_max: PROTOCOL_VERSION,
+                resume: true,
+                veto_count: 1,
+                vetoes: vec![proto::VetoAssertion {
+                    worker_id: dead.0,
+                    kind: 1,
+                    remaining_micros: MINUTE,
+                }],
+                ..proto::Hello::default()
+            })),
+        ))
+        .await;
+    let welcome = match gw_b_re.frame().await.frame {
+        Some(controller_frame::Frame::Welcome(w)) => w,
+        other => panic!("expected Welcome for reconnecting gw-b: {other:?}"),
+    };
+    assert_eq!(welcome.vetoes_restored, 1);
+    assert_eq!(counted_in(&bed), 1);
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()),
+        "reconnect Hello veto must close dead worker before restore_hello releases its lease"
+    );
+}
+
+#[tokio::test]
+async fn newcomer_stays_ineligible_for_decide_until_welcome_while_reconnect_keeps_presence() {
+    let (bed, _gw_a, _id_a, dead, _other, _now) = all_vetoed_session_bed().await;
+    let id_b = told("gw-b").gateway();
+
+    let mut newcomer = Driven::over_as(&bed.shared, "gw-b");
+    newcomer.begins(0);
+    newcomer.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            pin_count: 1,
+            veto_count: 1,
+            vetoes: vec![proto::VetoAssertion {
+                worker_id: dead.0,
+                kind: 1,
+                remaining_micros: MINUTE,
+            }],
+            ..proto::Hello::default()
+        })),
+    ));
+    assert!(newcomer.poll().is_pending());
+    newcomer.hand(&frame(
+        0,
+        Some(Frame::HelloPage(proto::HelloPage {
+            pins: vec![pin(41, dead.0, 30)],
+            ..page(Vec::new(), true)
+        })),
+    ));
+    assert!(newcomer.poll().is_pending());
+    assert!(
+        bed.shared.present(id_b, Instant::now()).is_err(),
+        "unwelcomed newcomer must not be eligible for Decide before Welcome"
+    );
+    drop(newcomer);
+    assert!(
+        bed.shared.present(id_b, Instant::now()).is_err(),
+        "cancelled first Hello must stay ineligible for Decide through grace"
+    );
+
+    let mut gw_b = open_as(bed.addr, "gw-b").await;
+    gw_b.welcomed_as("gw-b", 1).await;
+    assert!(bed.shared.present(id_b, Instant::now()).is_ok());
+    drop(gw_b);
+
+    let mut reconnect = Driven::over_as(&bed.shared, "gw-b");
+    reconnect.begins(0);
+    reconnect.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            pin_count: 1,
+            ..proto::Hello::default()
+        })),
+    ));
+    assert!(reconnect.poll().is_pending());
+    reconnect.hand(&frame(
+        0,
+        Some(Frame::HelloPage(proto::HelloPage {
+            pins: vec![pin(42, dead.0, 30)],
+            ..page(Vec::new(), true)
+        })),
+    ));
+    assert!(reconnect.poll().is_pending());
+    assert!(
+        bed.shared.present(id_b, Instant::now()).is_ok(),
+        "previously committed presence must remain eligible for Decide during reconnect restore"
+    );
+}
+
+#[tokio::test]
+async fn losing_leadership_during_welcome_veto_sync_sends_no_welcome_and_commits_no_seat() {
+    use std::{sync::mpsc, thread};
+
+    use crate::store::memory::seam;
+
+    let (mut bed, _gw_a, id_a, _dead, other, now) = all_vetoed_session_bed().await;
+    let id_b = told("gw-b").gateway();
+    bed.store
+        .gateway_veto(id_a, other, Some(now + Duration::from_secs(60)));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let gateways_bg = Arc::clone(&bed.shared.gateways);
+    let sweeper = thread::spawn(move || {
+        seam::on_vetoes_published(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        assert_eq!(gateways_bg.sweep(now), 0);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweeper holds veto_sync");
+
+    let shared_b = Arc::clone(&bed.shared);
+    let handle = tokio::runtime::Handle::current();
+    let hello_thread = thread::spawn(move || {
+        let _enter = handle.enter();
+        let mut gw_b = Driven::over_as(&shared_b, "gw-b");
+        gw_b.begins(0);
+        gw_b.hand(&frame(
+            0,
+            Some(Frame::Hello(proto::Hello {
+                gateway_id: "gw-b".to_owned(),
+                protocol_min: PROTOCOL_VERSION,
+                protocol_max: PROTOCOL_VERSION,
+                ..proto::Hello::default()
+            })),
+        ));
+        loop {
+            match gw_b.poll() {
+                Poll::Ready(Some(Ok(ans))) => return ans.frame,
+                Poll::Ready(other) => panic!("unexpected stream end for gw-b: {other:?}"),
+                Poll::Pending => thread::yield_now(),
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if bed.shared.gateways.table_locked() {
+            thread::sleep(Duration::from_millis(20));
+            if bed.shared.gateways.table_locked() {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "gw-b never blocked inside send_welcome"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(bed.elector.release().expect("release fence"));
+    let _ = release_tx.send(());
+    sweeper.join().expect("sweeper finished");
+
+    match hello_thread.join().expect("hello thread finished") {
+        Some(controller_frame::Frame::NotLeader(_)) => {}
+        other => panic!("expected NotLeader after leadership loss during send_welcome: {other:?}"),
+    }
+    assert!(
+        bed.shared.present(id_b, Instant::now()).is_err(),
+        "leadership loss during send_welcome must not commit gw-b seat"
+    );
 }

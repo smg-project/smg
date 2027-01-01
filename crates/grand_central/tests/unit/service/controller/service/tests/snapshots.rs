@@ -1300,9 +1300,11 @@ async fn the_leader_serves_the_gateways_it_holds() {
     let _seat = shared
         .welcome_hello(zoned, "gateway-a", (3, Some(&locality)), 1, now)
         .expect("the table takes the Hello");
+    _seat.send_welcome(1, now, |_| {}).expect("welcomed");
     let _other = shared
         .welcome_hello(plain, "gateway-b", (2, None), 1, now)
         .expect("the table takes the Hello");
+    _other.send_welcome(1, now, |_| {}).expect("welcomed");
     let _open = shared.streams.opened(zoned);
     let answer = service
         .get_snapshot(snapshot(&[Slice::Gateways]))

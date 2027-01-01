@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeSet,
+    future::pending,
     num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -15,7 +16,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{watch, Mutex as AsyncMutex, Notify},
-    time::MissedTickBehavior,
+    time::{sleep_until, Instant as TokioInstant, MissedTickBehavior},
 };
 use tracing::{info, warn};
 
@@ -28,7 +29,6 @@ use crate::{
 };
 
 type Ends = Vec<(i32, Instant)>;
-type Veto = (WorkerId, i32, Instant);
 
 fn latest(ends: &[(i32, Instant)]) -> Option<Instant> {
     ends.iter().map(|&(_, end)| end).max()
@@ -143,6 +143,7 @@ struct Row {
     /// The number of the gateway's latest session, `0` before the first. A stream's end counts
     /// for the row only while this is still that stream's number.
     session: u64,
+    welcomed: bool,
     gone: Option<Instant>,
     superseded: Arc<Replaced>,
     /// A reconnect waits for the last batch that passed the previous session's seat check.
@@ -247,7 +248,6 @@ impl SessionPlace {
             .say(self.gateway, self.session, protocol, zone);
     }
 
-    #[cfg(test)]
     pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
         self.gateways
             .restore(self.gateway, self.session, vetoes, now)
@@ -301,21 +301,44 @@ impl SessionPlace {
     pub(super) fn send_welcome(
         &self,
         term: u64,
-        vetoes: &[Veto],
         now: Instant,
-        send: impl FnOnce(u32, usize),
+        send: impl FnOnce(u32),
     ) -> Result<(), Refused> {
         let mut table = self.gateways.table.lock();
-        self.if_current(term, || {
-            let mut restored = 0;
-            if let Some(row) = Gateways::standing(&mut table, self.gateway, self.session) {
-                restored = self.gateways.commit_vetoes(self.gateway, row, vetoes, now);
-                let deadline = self.gateways.deadline(row, now);
-                Gateways::set_deadline(&mut table, self.gateway, deadline);
-            }
-            self.gateways.store.sync_vetoes(None, now);
-            send(self.gateways.stated(), restored);
-        })
+        let Some(_r) = self.gateways.store.try_restore_leases() else {
+            return Err(Refused::Stepped {
+                read: term,
+                shown: None,
+            });
+        };
+        if self.replaced() {
+            return Err(Refused::Replaced);
+        }
+        let check = || check_hello_term(term, self.gateways.fence.leader_term(Instant::now()));
+        self.commit_locked(&mut table, now, check, send)
+    }
+
+    fn commit_locked<E>(
+        &self,
+        table: &mut Table,
+        now: Instant,
+        check: impl Fn() -> Result<(), E>,
+        send: impl FnOnce(u32),
+    ) -> Result<(), E> {
+        if Gateways::standing(table, self.gateway, self.session).is_none_or(|r| r.welcomed) {
+            check()?;
+            send(self.gateways.stated());
+            return Ok(());
+        }
+        self.gateways
+            .store
+            .commit_newcomer(self.gateway, now, check, || {
+                if let Some(row) = Gateways::standing(table, self.gateway, self.session) {
+                    row.welcomed = true;
+                    self.gateways.restate(table, now);
+                }
+                send(self.gateways.stated());
+            })
     }
 }
 
@@ -406,7 +429,7 @@ impl Gateways {
         if table.led.is_none() || table.took.is_some_and(fills) {
             return 0;
         }
-        u32::try_from(table.rows.len()).unwrap_or(u32::MAX)
+        u32::try_from(table.rows.values().filter(|row| row.welcomed).count()).unwrap_or(u32::MAX)
     }
 
     fn restate(&self, table: &mut Table, now: Instant) {
@@ -456,8 +479,8 @@ impl Gateways {
         now: Instant,
     ) -> Result<SessionPlace, Refused> {
         let seat = self.welcome_staged(gateway, subject, term, now)?;
-        self.store.seat_gateway(gateway, &[], &mut Vec::new());
-        self.store.sync_vetoes(None, now);
+        let mut table = self.table.lock();
+        let _ = seat.commit_locked(&mut table, now, || Ok::<(), ()>(()), |_| {});
         Ok(seat)
     }
 
@@ -511,6 +534,7 @@ impl Gateways {
         let row = table.rows.entry(gateway).or_insert_with(|| Row {
             subject: subject.to_owned(),
             session: 0,
+            welcomed: false,
             gone: None,
             superseded: Arc::new(Replaced::default()),
             restoring: Arc::default(),
@@ -557,7 +581,7 @@ impl Gateways {
         let mut table = self.table.lock();
         self.observe(&mut table, now);
         let row = table.rows.get(&gateway)?;
-        (!self.over(row, now)).then(|| Presence {
+        (row.welcomed && !self.over(row, now)).then(|| Presence {
             end: row.ended.subscribe(),
             speaks: Arc::clone(&row.protocol),
         })
@@ -711,7 +735,15 @@ impl Gateways {
         let wake_orders = self
             .store
             .with_snapshot(|world| world.applied().ticket_wake());
+        let mut veto_expiry = self.store.veto_expiry();
         loop {
+            let next_veto = *veto_expiry.borrow_and_update();
+            let veto_due = async {
+                match next_veto {
+                    Some(at) => sleep_until(TokioInstant::from_std(at)).await,
+                    None => pending().await,
+                }
+            };
             tokio::select! {
                 _ = tick.tick() => {
                     let now = Instant::now();
@@ -728,9 +760,14 @@ impl Gateways {
                         drop(tokio::task::spawn_blocking(move || pass.run()));
                     }
                 }
+                () = veto_due => {
+                    let now = TokioInstant::now().into_std();
+                    self.store.sync_vetoes(None, next_veto.map_or(now, |at| now.max(at)));
+                }
+                _ = veto_expiry.changed() => {}
                 _ = recheck.tick() => self.store.deciding(|world| world.front().recheck()),
                 () = wake_orders.notified() => {
-                    let now = tokio::time::Instant::now().into_std();
+                    let now = TokioInstant::now().into_std();
                     self.store.deciding(|world| {
                         world.applied().wake_tickets(now);
                     });
@@ -861,7 +898,10 @@ impl Gateways {
     pub(crate) fn seen(&self, now: Instant) -> Vec<Seen> {
         let mut table = self.table.lock();
         self.observe(&mut table, now);
-        let held = table.rows.iter().filter(|(_, row)| !self.over(row, now));
+        let held = table
+            .rows
+            .iter()
+            .filter(|(_, r)| r.welcomed && !self.over(r, now));
         held.map(|(&gateway, row)| Seen {
             gateway,
             subject: row.subject.clone(),
@@ -884,7 +924,6 @@ impl Gateways {
         answers
     }
 
-    #[cfg(test)]
     fn restore(
         &self,
         gateway: GatewayId,
@@ -896,21 +935,6 @@ impl Gateways {
         let Some(row) = Self::standing(&mut table, gateway, session) else {
             return 0;
         };
-        let held = self.commit_vetoes(gateway, row, vetoes, now);
-        let deadline = self.deadline(row, now);
-        Self::set_deadline(&mut table, gateway, deadline);
-        drop(table);
-        self.store.sync_vetoes(None, now);
-        held
-    }
-
-    fn commit_vetoes(
-        &self,
-        gateway: GatewayId,
-        row: &mut Row,
-        vetoes: &[Veto],
-        now: Instant,
-    ) -> usize {
         let mut listed: FxHashMap<WorkerId, Ends> = FxHashMap::default();
         for &(worker, kind, end) in vetoes {
             if end <= now {
@@ -922,27 +946,35 @@ impl Gateways {
                 None => ends.push((kind, end)),
             }
         }
-        let cleared: Vec<_> = row
-            .vetoes
-            .keys()
-            .copied()
-            .filter(|w| !listed.contains_key(w))
-            .collect();
-        let mut writes: Vec<_> = listed
-            .iter()
-            .filter_map(|(&w, ends)| Some((w, latest(ends)?, hold_of(ends))))
-            .collect();
-        self.store.seat_gateway(gateway, &cleared, &mut writes);
-        if writes.len() != listed.len() {
-            writes.sort_unstable_by_key(|&(w, _, _)| w);
-            listed.retain(|w, _| writes.binary_search_by_key(w, |&(id, _, _)| id).is_ok());
+        for worker in row.vetoes.keys() {
+            if !listed.contains_key(worker) {
+                self.store.gateway_veto(gateway, *worker, None);
+            }
         }
+        listed.retain(|worker, ends| {
+            let written = self.store.gateway_veto_noted(
+                gateway,
+                *worker,
+                latest(ends),
+                hold_of(ends),
+                false,
+                now,
+            );
+            written == VetoWrite::Written
+        });
         row.vetoes = listed;
         // The list replaced the record, so the next capped frame asks the store whatever the epoch.
         row.left_at = None;
         row.held = row.vetoes.values().map(Vec::len).sum();
         row.next_end = row.vetoes.values().flatten().map(|&(_, end)| end).min();
-        row.held
+        let (held, sync) = (row.held, row.welcomed);
+        let deadline = self.deadline(row, now);
+        Self::set_deadline(&mut table, gateway, deadline);
+        drop(table);
+        if sync {
+            self.store.sync_vetoes(None, now);
+        }
+        held
     }
 
     /// Returns the active leader term if leading. At the first read under a higher term, or after
@@ -1011,6 +1043,9 @@ impl Gateways {
             }
         });
         for ((_, row), leases) in gone.iter().zip(leases) {
+            if !row.welcomed {
+                continue;
+            }
             info!(
                 gateway = %row.subject,
                 leases,

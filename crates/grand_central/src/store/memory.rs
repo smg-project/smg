@@ -13,6 +13,8 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "controller")]
+use rustc_hash::FxHashSet;
+#[cfg(feature = "controller")]
 use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
@@ -81,8 +83,12 @@ pub struct StoreStats {
 pub struct MemoryStore {
     workers: Mutex<Workers>,
     health: Mutex<HealthTables>,
+    /// Held by a veto sync from its read of health through its restate, so a sync that finds
+    /// nothing changed returns after the one that changed it restated. Taken before health.
     #[cfg(feature = "controller")]
     veto_sync: Mutex<()>,
+    #[cfg(feature = "controller")]
+    veto_expiry: watch::Sender<Option<Instant>>,
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
     loads: Mutex<Loads>,
@@ -157,6 +163,8 @@ impl MemoryStore {
             health: Mutex::default(),
             #[cfg(feature = "controller")]
             veto_sync: Mutex::default(),
+            #[cfg(feature = "controller")]
+            veto_expiry: watch::Sender::new(None),
             loads: Mutex::new(Loads { writer }),
             files: turn::Files::one(leases),
             notifier: OnceLock::new(),
@@ -1705,7 +1713,7 @@ struct HealthTables {
     #[cfg(feature = "controller")]
     present: Vec<GatewayId>,
     #[cfg(feature = "controller")]
-    all_vetoed: FxHashMap<WorkerId, u64>,
+    all_vetoed: FxHashMap<WorkerId, Instant>,
 }
 
 impl HealthTables {
@@ -1756,6 +1764,8 @@ impl MemoryStore {
         stands: bool,
         now: Instant,
     ) -> VetoWrite {
+        #[cfg(all(test, feature = "controller"))]
+        seam::before_veto_write();
         // The workers lock first, held to the end: a row leaves and comes back under it, so the
         // note's check and the write read one membership.
         let workers = self.workers.lock();
@@ -1796,40 +1806,50 @@ impl MemoryStore {
 
 #[cfg(feature = "controller")]
 impl MemoryStore {
-    pub(crate) fn seat_gateway(
+    pub(crate) fn veto_expiry(&self) -> watch::Receiver<Option<Instant>> {
+        self.veto_expiry.subscribe()
+    }
+
+    fn note_veto_expiry(&self, h: &HealthTables) {
+        let earliest = h.all_vetoed.values().copied().min();
+        self.veto_expiry
+            .send_if_modified(|cur| (*cur != earliest).then(|| *cur = earliest).is_some());
+    }
+
+    fn publish_vetoed(&self, h: &HealthTables) {
+        let next: FxHashSet<_> = h.all_vetoed.keys().copied().collect();
+        self.world.load().front().all_vetoed().store(Arc::new(next));
+    }
+
+    pub(crate) fn commit_newcomer<E>(
         &self,
         gateway: GatewayId,
-        cleared: &[WorkerId],
-        listed: &mut Vec<(WorkerId, Instant, Option<Instant>)>,
-    ) {
-        #[cfg(test)]
-        seam::before_veto_write();
-        let workers = (!cleared.is_empty() || !listed.is_empty()).then(|| self.workers.lock());
+        now: Instant,
+        check: impl Fn() -> Result<(), E>,
+        commit: impl FnOnce(),
+    ) -> Result<(), E> {
+        let _sync = self.veto_sync.lock();
         let mut h = self.health.lock();
-        if let Some(workers) = workers {
-            let mut loads = self.loads.lock();
-            for &id in cleared {
-                h.vetoes.remove(&(gateway, id));
-                let world = loads.writer.veto(gateway, id, None, None);
-                self.show(&mut loads.writer, world);
-            }
-            listed.retain(|&(id, until, hold)| {
-                if !workers.rows.contains_key(&id) {
-                    return false;
-                }
-                h.vetoes.insert((gateway, id), until);
-                let world = loads.writer.veto(gateway, id, Some(until), hold);
-                self.show(&mut loads.writer, world);
-                true
-            });
+        check()?;
+        let added = !h.present.contains(&gateway);
+        if added {
+            h.present.push(gateway);
         }
-        (!h.present.contains(&gateway)).then(|| h.present.push(gateway));
+        if self.restate_health(h, None, now) {
+            if let Err(why) = check() {
+                if added {
+                    let mut h = self.health.lock();
+                    h.present.retain(|g| *g != gateway);
+                    self.restate_health(h, None, now);
+                }
+                return Err(why);
+            }
+        }
+        commit();
+        Ok(())
     }
 
     pub(crate) fn forget_present(&self, gone: &[GatewayId], now: Instant) {
-        if gone.is_empty() {
-            return;
-        }
         let mut sorted = gone.to_vec();
         sorted.sort_unstable();
         let _sync = self.veto_sync.lock();
@@ -1837,7 +1857,7 @@ impl MemoryStore {
         let n = h.present.len();
         h.present.retain(|g| sorted.binary_search(g).is_err());
         if h.present.len() != n {
-            self.sync_vetoes_locked(h, None, now);
+            self.restate_health(h, None, now);
         }
     }
 
@@ -1845,52 +1865,67 @@ impl MemoryStore {
         let n = h.all_vetoed.len();
         h.all_vetoed.retain(|id, _| keep(id));
         if h.all_vetoed.len() != n {
-            let next = Arc::new(h.all_vetoed.clone());
-            self.world.load().front().all_vetoed().store(next);
+            self.publish_vetoed(h);
+            self.note_veto_expiry(h);
         }
     }
 
     pub(crate) fn sync_vetoes(&self, id: Option<WorkerId>, now: Instant) {
         let _sync = self.veto_sync.lock();
         let h = self.health.lock();
-        self.sync_vetoes_locked(h, id, now);
+        self.restate_health(h, id, now);
     }
 
-    fn sync_vetoes_locked(
+    fn restate_health(
         &self,
         mut h: MutexGuard<'_, HealthTables>,
         id: Option<WorkerId>,
         now: Instant,
-    ) {
+    ) -> bool {
         if h.all_vetoed.is_empty() && (h.present.is_empty() || h.vetoes.is_empty()) {
-            return;
+            return false;
         }
-        let floor = micros(self.origin, now).saturating_add(1).max(2);
         let mut ids: Vec<_> = id.into_iter().collect();
         if id.is_none() {
             ids.extend(h.all_vetoed.keys().copied());
             let g0 = h.present.first().copied();
             ids.extend(h.vetoes.keys().filter(|k| Some(k.0) == g0).map(|k| k.1));
         }
-        ids.retain(|&id| {
+        let (mut moved, mut restate) = (false, Vec::new());
+        for id in ids {
             let min = h.present.iter().try_fold(None::<Instant>, |m, &g| {
                 let &u = h.vetoes.get(&(g, id)).filter(|&&u| u > now)?;
                 Some(Some(m.map_or(u, |m| m.min(u))))
             });
-            match min.flatten().map(|u| micros(self.origin, u).max(floor)) {
-                Some(end) => h.all_vetoed.insert(id, end) != Some(end),
-                None => h.all_vetoed.remove(&id).is_some(),
+            let hit = match min.flatten() {
+                Some(end) => {
+                    let prev = h.all_vetoed.insert(id, end);
+                    moved |= prev != Some(end);
+                    prev.is_none()
+                }
+                None => {
+                    let gone = h.all_vetoed.remove(&id).is_some();
+                    moved |= gone;
+                    gone
+                }
+            };
+            if hit {
+                restate.push(id);
             }
-        });
-        if !ids.is_empty() {
-            ids.sort_unstable();
-            let next = Arc::new(h.all_vetoed.clone());
-            self.world.load().front().all_vetoed().store(next);
-            drop(h);
-            #[cfg(test)]
-            seam::vetoes_published();
-            self.world.load().front().restate_vetoed(&ids, now);
         }
+        if moved {
+            self.note_veto_expiry(&h);
+        }
+        if restate.is_empty() {
+            return false;
+        }
+        restate.sort_unstable();
+        self.publish_vetoed(&h);
+        drop(h);
+        #[cfg(test)]
+        seam::vetoes_published();
+        self.world.load().front().restate_vetoed(&restate, now);
+        true
     }
 }
 

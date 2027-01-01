@@ -790,11 +790,9 @@ impl InProcess {
         fence(Ordering::SeqCst);
         let doc = self.document.load_full();
         if let Some(a) = doc.spec.engine().admitted() {
-            if a.mark_vetoed(workers) {
-                let (reopened, faults) = a.refresh(&self.clock, now);
-                self.note_upkeep(faults);
-                reopened.then(|| self.word_caught(|| self.tickets.reported(&*doc, now)));
-            }
+            let (reopened, faults) = a.restate_vetoed(workers, &self.clock, now);
+            self.note_upkeep(faults);
+            reopened.then(|| self.word_caught(|| self.tickets.reported(&*doc, now)));
         }
     }
 

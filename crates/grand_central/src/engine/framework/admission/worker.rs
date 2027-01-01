@@ -148,8 +148,7 @@ impl Held {
                     .saturating_add(column.max_age_micros()?),
             )
         });
-        let valid = ends.chain(self.veto_end).filter(|&end| end >= now).min();
-        self.valid_through = valid.unwrap_or(u64::MAX);
+        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
         Some((self.valid_through, reopened))
     }
 }
