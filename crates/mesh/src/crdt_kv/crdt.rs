@@ -4,7 +4,7 @@ use parking_lot::RwLock;
 use tracing::{debug, info};
 
 use super::{
-    engine::{EngineHandle, LwwEngine, RateLimitEngine},
+    engine::{EngineHandle, LwwEngine, NamespaceCrdtEngine, RateLimitEngine},
     merge_strategy::MergeStrategy,
     operation::{CrdtChange, Operation, OperationLog},
     replica::{LamportClock, ReplicaId},
@@ -82,14 +82,12 @@ impl CrdtOrMap {
         Arc::clone(&self.default_engine)
     }
 
-    fn all_engines(&self) -> Vec<EngineHandle> {
+    fn visit_engines(&self, mut f: impl FnMut(&dyn NamespaceCrdtEngine)) {
         let engines = self.engines_snapshot();
-        let mut out = Vec::with_capacity(engines.len() + 1);
         for (_, engine) in engines.iter() {
-            out.push(Arc::clone(engine));
+            f(engine.as_ref());
         }
-        out.push(Arc::clone(&self.default_engine));
-        out
+        f(self.default_engine.as_ref());
     }
 
     // Keep local writes crate-private so external callers must use CrdtNamespace::put
@@ -112,35 +110,41 @@ impl CrdtOrMap {
 
     /// Monotone counter for detecting state changes across all engines.
     pub fn generation(&self) -> u64 {
-        self.all_engines().iter().map(|e| e.generation()).sum()
+        let mut total = 0_u64;
+        self.visit_engines(|e| total = total.wrapping_add(e.generation()));
+        total
     }
 
     pub fn keys(&self) -> Vec<String> {
         let mut all = Vec::new();
-        for engine in self.all_engines() {
-            all.extend(engine.keys());
-        }
+        self.visit_engines(|e| all.extend(e.keys()));
         all
     }
 
     pub fn all(&self) -> BTreeMap<String, Vec<u8>> {
         let mut all = BTreeMap::new();
-        for engine in self.all_engines() {
+        self.visit_engines(|engine| {
             for key in engine.keys() {
                 if let Some(value) = engine.get(&key) {
                     all.insert(key, value);
                 }
             }
-        }
+        });
         all
     }
 
     pub fn len(&self) -> usize {
-        self.all_engines().iter().map(|e| e.len()).sum()
+        let mut total = 0;
+        self.visit_engines(|e| total += e.len());
+        total
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.default_engine.len() == 0
+            && self
+                .engines_snapshot()
+                .iter()
+                .all(|(_, engine)| engine.len() == 0)
     }
 
     pub fn replica_id(&self) -> ReplicaId {
@@ -153,18 +157,15 @@ impl CrdtOrMap {
     }
 
     pub fn gc_tombstones_with_grace(&self, grace: Duration) -> usize {
-        self.all_engines()
-            .iter()
-            .map(|e| e.gc_tombstones(grace))
-            .sum()
+        let mut removed = 0;
+        self.visit_engines(|e| removed += e.gc_tombstones(grace));
+        removed
     }
 
     /// Combines all engines' retained operations into one gossip log.
     pub fn get_operation_log(&self) -> OperationLog {
         let mut ops = Vec::new();
-        for engine in self.all_engines() {
-            ops.extend(engine.export_ops());
-        }
+        self.visit_engines(|e| ops.extend(e.export_ops()));
         OperationLog::from_operations(ops)
     }
 
@@ -229,3 +230,7 @@ impl Default for CrdtOrMap {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/crdt_kv/crdt/tests.rs"]
+mod tests;
