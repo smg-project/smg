@@ -2631,14 +2631,25 @@ impl WorkerManager {
         let mut rep = None;
         let out = c.flush_cache_ranks(0.0, &mut rep).await;
         let (all_ok, rs) = (matches!(out, Ok(ref a) if a.success), rep.as_deref());
-        let (unranked, mut ok, mut rest) = (rs.is_some_and(|r| r.contains(&None)), vec![], vec![]);
-        let hit = |r| rs.map_or(all_ok, |rs| rs.contains(&Some(r)) || (all_ok && unranked));
+        let unattributed = rs.map_or(0, |rs| rs.iter().filter(|r| r.is_none()).count());
+        let unmatched = ranks
+            .iter()
+            .filter(|(_, dp)| rs.zip(*dp).is_some_and(|(rs, r)| !rs.contains(&Some(r))))
+            .count();
+        let (covers, mut ok, mut rest) = (all_ok && unattributed >= unmatched, vec![], vec![]);
         for (pair, dp) in ranks {
-            if dp.map_or(all_ok, hit) {
+            // (flushed, clear key anyway): unranked/unattributed entries clear conservatively.
+            let (flushed, clear) = match (dp, rs) {
+                (None, rs) => (all_ok, rs.is_some_and(|rs| !rs.is_empty())),
+                (Some(_), None) => (all_ok, false),
+                (Some(r), Some(rs)) if rs.contains(&Some(r)) => (true, false),
+                (Some(_), Some(_)) => (covers, unattributed > 0),
+            };
+            if flushed {
                 ok.push(pair);
                 continue;
             }
-            if rs.is_some_and(|rs| dp.map_or(!rs.is_empty(), |_| unranked)) {
+            if clear {
                 ex.lock().push(pair.1.clone());
             }
             rest.push(pair);

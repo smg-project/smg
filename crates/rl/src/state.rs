@@ -75,7 +75,7 @@ impl RlState {
 /// Collects flush keys from dispatched calls and spawns cleanup on drop if cancelled mid-flight.
 pub(crate) struct FlushCollector<'a> {
     state: &'a RlState,
-    pub(crate) keys: Mutex<Vec<FlushKey>>,
+    keys: Mutex<Vec<FlushKey>>,
     handle: Option<Handle>,
 }
 
@@ -89,6 +89,11 @@ impl<'a> FlushCollector<'a> {
             keys: Mutex::new(Vec::new()),
             handle: Handle::try_current().ok(),
         }
+    }
+
+    pub(crate) fn push_keys(&self, keys: impl IntoIterator<Item = FlushKey>) {
+        let mut locked = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        locked.extend(keys);
     }
 
     fn take_keys(&mut self) -> Vec<FlushKey> {

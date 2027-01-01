@@ -411,12 +411,15 @@ impl EngineConnection for BackendClient {
         Ok(AdminAnswer { success, message })
     }
 
-    async fn flush_cache_ranks(&self, t: f32, ok: &mut RankSet) -> AdminResult {
-        let Self::Zmq(c) = self else {
-            return self.flush_cache(t).await;
-        };
-        let (success, message) = c.flush_cache_ranks(t, flush_reply_wait(t), ok).await?;
-        Ok(AdminAnswer { success, message })
+    async fn flush_cache_ranks(&self, timeout_s: f32, ok: &mut RankSet) -> AdminResult {
+        match self {
+            Self::Grpc(_) => self.flush_cache(timeout_s).await,
+            Self::Zmq(c) => {
+                let wait = flush_reply_wait(timeout_s);
+                let (success, message) = c.flush_cache_ranks(timeout_s, wait, ok).await?;
+                Ok(AdminAnswer { success, message })
+            }
+        }
     }
 
     async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
@@ -849,8 +852,8 @@ impl EngineConnection for Fronted {
         self.front.flush_cache(timeout_s).await
     }
 
-    async fn flush_cache_ranks(&self, t: f32, ok: &mut RankSet) -> AdminResult {
-        self.front.flush_cache_ranks(t, ok).await
+    async fn flush_cache_ranks(&self, timeout_s: f32, ok: &mut RankSet) -> AdminResult {
+        self.front.flush_cache_ranks(timeout_s, ok).await
     }
 
     async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {

@@ -35,8 +35,10 @@ pub(crate) type ConnectionSlot = Weak<ArcSwap<ConnectionCell>>;
 /// cached reports.
 pub type LoadRecordStream =
     Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
-/// Confirmed DP ranks (`None` entry for an unattributed rank) and admin RPC outcome aliases.
+/// Confirmed DP ranks: `None` when no per-rank report exists (use aggregate); `Some` when every
+/// rank's outcome is known, with `None` entries for unattributed confirmations.
 pub type RankSet = Option<Vec<Option<usize>>>;
+/// The outcome of one admin RPC.
 pub type AdminResult = Result<AdminAnswer, tonic::Status>;
 
 /// Compatible replacements adopt the slot so a probe from either worker can retire its observed
@@ -159,8 +161,8 @@ pub trait EngineConnection: Any + Send + Sync {
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status>;
 
     /// Like [`Self::flush_cache`], recording confirmed DP ranks into `ok` when supported.
-    async fn flush_cache_ranks(&self, t: f32, _ok: &mut RankSet) -> AdminResult {
-        self.flush_cache(t).await
+    async fn flush_cache_ranks(&self, timeout_s: f32, _ok: &mut RankSet) -> AdminResult {
+        self.flush_cache(timeout_s).await
     }
 
     /// Start a profiling run on the engine with the worker's `options`.

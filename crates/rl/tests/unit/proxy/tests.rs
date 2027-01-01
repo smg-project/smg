@@ -657,6 +657,194 @@ async fn multi_rank_engine_connection_partial_flush_clears_only_succeeded_dp_ran
         "timeout conservatively clears both confirmed and timed-out ranks"
     );
     assert_eq!(lists, 0);
+
+    // Unattributed confirmation on a DP-aware worker keeps the guard armed to clear all ranks.
+    let unattributed = Arc::new(RankCalls {
+        answer: Ok(vec![
+            RankReply {
+                success: true,
+                message: String::new(),
+            },
+            RankReply {
+                success: false,
+                message: "busy".to_string(),
+            },
+        ]),
+        ok_ranks: vec![None],
+    });
+    let (status, flushed, lists) = run(
+        make_dp(unattributed),
+        "/workers/r0/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ts.ipc@0", "ipc:///tmp/ts.ipc@1"]],
+        "unattributed confirmation must conservatively clear all DP ranks"
+    );
+    assert_eq!(lists, 0);
+
+    // Default RlControlCalls::call_ranks (call-only impl) must still conservatively clear partial
+    // flushes for both DP-aware and unranked workers.
+    let default_partial = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "busy".to_string(),
+        },
+    ]));
+    let (status, flushed, _) = run(
+        make_dp(default_partial.clone()),
+        "/workers/r0/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ts.ipc@0", "ipc:///tmp/ts.ipc@1"]],
+        "default call_ranks must preserve partial flush cleanup on DP group"
+    );
+    let mut unranked_default = worker("ud0", "ipc:///tmp/ud.ipc", RuntimeType::TokenSpeed);
+    unranked_default.connection_mode = ConnectionMode::Zmq;
+    unranked_default.control_url = None;
+    unranked_default.control_calls = Some(default_partial);
+    let (status, flushed, _) = run(
+        vec![unranked_default],
+        "/workers/ud0/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ud.ipc"]],
+        "default call_ranks must preserve partial flush cleanup on unranked worker"
+    );
+}
+
+#[test]
+fn partial_flush_cleanup_warning_names_confirmed_dp_rank() {
+    use std::{fmt, sync::Mutex};
+
+    use async_trait::async_trait;
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        Event, Metadata, Subscriber,
+    };
+
+    use crate::calls::RlControlCalls;
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Msg(String);
+    impl Visit for Msg {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0.lock().unwrap().push(m.0);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[derive(Debug)]
+    struct Rank0Ok;
+    #[async_trait]
+    impl RlControlCalls for Rank0Ok {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            Ok(vec![
+                RankReply {
+                    success: true,
+                    message: String::new(),
+                },
+                RankReply {
+                    success: false,
+                    message: "busy".to_string(),
+                },
+            ])
+        }
+
+        async fn call_ranks(
+            &self,
+            m: &str,
+            b: Option<Value>,
+            t: Duration,
+            ok: &mut Option<Vec<Option<usize>>>,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            *ok = Some(vec![Some(0)]);
+            self.call(m, b, t).await
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let calls: Arc<dyn RlControlCalls> = Arc::new(Rank0Ok);
+    let workers: Vec<RlWorkerInfo> = ["0", "1"]
+        .into_iter()
+        .map(|r| {
+            let mut w = worker(
+                &format!("r{r}"),
+                &format!("ipc:///tmp/ts.ipc@{r}"),
+                RuntimeType::TokenSpeed,
+            );
+            w.connection_mode = ConnectionMode::Zmq;
+            w.control_url = None;
+            w.control_calls = Some(Arc::clone(&calls));
+            w
+        })
+        .collect();
+    let st = state(workers, 5);
+    st.set_cache_flush_hook(Arc::new(|_| {
+        Box::pin(async { Err("cleanup boom".to_string()) })
+    }));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    static BESIDE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    tracing::subscriber::with_default(Capture(Arc::clone(&logs)), || {
+        rt.block_on(async {
+            let resp = router::<()>(st)
+                .oneshot(
+                    Request::post("/workers/r1/engine/flush_cache")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        });
+    });
+    let joined = logs.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("r1@rank0") && !joined.contains("ipc://"),
+        "cleanup failure warning must identify confirmed rank without leaking URL: {joined}"
+    );
 }
 
 #[tokio::test]

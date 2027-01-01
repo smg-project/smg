@@ -1,7 +1,7 @@
 //! Verbatim proxy of one engine-native route to one worker.
 
 use std::{
-    sync::{Arc, PoisonError},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -442,17 +442,23 @@ async fn call_over_engine_connection(
         body_truncated: false,
     };
     if !outcome.is_success() || outcome.body["success"] == false {
-        let rs = ok.as_deref().unwrap_or(&[]);
-        if rs.is_empty() || (worker.is_dp_aware && !rs.contains(&None)) {
-            if let Some(c) = collector.filter(|_| !rs.is_empty()) {
+        let confirmed = ok.as_deref().unwrap_or_default();
+        if confirmed.is_empty() {
+            flush.disarm();
+        } else if worker.is_dp_aware && !confirmed.contains(&None) {
+            if let Some(c) = collector {
                 let mut urls = state.view.dp_rank_urls(&worker.base_url);
                 urls.extend((!urls.contains(&worker.url)).then(|| worker.url.clone()));
-                urls.retain(|u| rs.contains(&u.rsplit_once('@').and_then(|p| p.1.parse().ok())));
-                let mut keys = c.keys.lock().unwrap_or_else(PoisonError::into_inner);
-                keys.extend(urls.into_iter().map(|u| (worker.id.clone(), u, None)));
+                let id = &worker.id;
+                c.push_keys(urls.into_iter().filter_map(|u| {
+                    let rank = u.rsplit_once('@').and_then(|(_, s)| s.parse().ok())?;
+                    confirmed.contains(&Some(rank)).then_some(())?;
+                    Some((format!("{id}@rank{rank}"), u, None))
+                }));
             }
             flush.disarm();
         }
+        // Otherwise an unranked worker or unattributed success keeps the guard armed to clear all.
     }
     record_control_call(
         op,
