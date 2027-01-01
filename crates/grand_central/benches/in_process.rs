@@ -2280,7 +2280,8 @@ fn unread_reports(
         let report = loads.get_mut(worker.url()).expect("a report a worker");
         report.source = LoadReportSource::Events;
         report.sampled_at = Some(sampled_at);
-        // Keep spread below RANK_CREDIT_KEPT at 8 workers over 60k turns while exceeding queued tokens.
+        // Twice the queued range, so most rows are priced by this count, yet within 16 sends of
+        // 1,024 tokens: the 8-worker long run (64,360 sends) stays under RANK_CREDIT_KEPT a row.
         report.loads[0].prefill_pending_tokens = Some((mix(at as u64 * 16 + 6) % 16_384) as u32);
     }
 }
@@ -2629,12 +2630,11 @@ fn main() {
     let mut loads = signals::stated(&document, &workers, reports(&document, &workers));
     let receiver = receiver.expect("the feed's channel");
     if run.cell.unread {
-        // Place `origin < sampled_at < seed_at <= hi < now` even on a host with < 1h uptime.
+        // `origin < sampled_at < seed <= hi < now` on a host up under an hour too, whatever lead
+        // the rows state: a lead is a whole millisecond or more; the wait ends past the longest.
         thread::sleep(Duration::from_millis(1));
         let sampled_at = Instant::now();
-        let seed_at = sampled_at + Duration::from_millis(5);
-        thread::sleep(Duration::from_millis(25));
-        seed_unread_sends(engine, &workers, seed_at);
+        seed_unread_sends(engine, &workers, sampled_at + Duration::from_millis(1));
         unread_reports(&workers, &mut loads, sampled_at);
         feed.publish_with_workers(&workers, &loads);
         let snap = receiver.borrow();
@@ -2652,11 +2652,9 @@ fn main() {
             assert!(lead > 0, "gRPC pushed unread row must carry positive lead");
             max_lead = max_lead.max(lead);
         }
+        drop(snap);
         let hi = sampled_at + Duration::from_millis(u64::from(max_lead));
-        assert!(
-            seed_at > sampled_at && seed_at <= hi && Instant::now() > hi,
-            "seeded unread send must sit inside the arrival window before warm-up"
-        );
+        thread::sleep((hi + Duration::from_millis(1)).saturating_duration_since(Instant::now()));
     } else {
         feed.publish(&loads);
     }
