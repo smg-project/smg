@@ -1383,6 +1383,14 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
         (0.0, Some(0.0)),
         "zero KV occupancy clears kv_pinned_by_transfer and restores idle active KV"
     );
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            !rank.kv_pinned_by_transfer && rank.idle == Idle::Confirmed,
+            "zero KV occupancy clears kv_pinned_by_transfer and restores idle"
+        );
+    }
 
     for (id, dropped) in [("pd-live", false), ("pd-dropped", true)] {
         let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();

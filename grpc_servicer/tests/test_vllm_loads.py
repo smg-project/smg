@@ -154,20 +154,22 @@ def test_the_tracker_tells_the_rank_it_learned_for_a_queued_request(loads_mod):
 
 
 def test_scheduler_load_fields_carry_vllms_counts_and_the_estimate(loads_mod):
+    from smg_grpc_proto.generated import vllm_engine_pb2
+
+    has_active = "active_token_usage" in vllm_engine_pb2.SchedulerLoad.DESCRIPTOR.fields_by_name
     estimate = loads_mod.LoadEstimate(
         queued_token_work=640, gen_throughput=1234.5, cache_hit_rate=0.25
     )
     fields = loads_mod.scheduler_load_fields(
         3, 2, 0.4, estimate, max_total_num_tokens=10_000, max_running_requests=64
     )
-    assert fields == {
+    expected = {
         "dp_rank": 0,
         "num_running_reqs": 3,
         "num_waiting_reqs": 2,
         "num_waiting_uncached_tokens": 640,
         "num_total_reqs": 5,
         "token_usage": 0.4,
-        "active_token_usage": 0.4,
         "utilization": 0.4,
         "gen_throughput": 1234.5,
         "cache_hit_rate": 0.25,
@@ -175,6 +177,9 @@ def test_scheduler_load_fields_carry_vllms_counts_and_the_estimate(loads_mod):
         "num_used_tokens": 4_000,
         "max_running_requests": 64,
     }
+    if has_active:
+        expected["active_token_usage"] = 0.4
+    assert fields == expected
     # Unknown capacity figures stay unset rather than zero-filled; a negative
     # KV usage (a stats race) reads as empty.
     bare = loads_mod.scheduler_load_fields(0, 0, -0.1, loads_mod.LoadEstimate())
@@ -182,14 +187,16 @@ def test_scheduler_load_fields_carry_vllms_counts_and_the_estimate(loads_mod):
     assert "active_token_usage" not in bare
     assert bare["token_usage"] == 0.0
 
-    from smg_grpc_proto.generated import vllm_engine_pb2
-
     load = vllm_engine_pb2.SchedulerLoad(**fields)
     assert (load.num_waiting_uncached_tokens, load.gen_throughput) == (640, 1234.5)
-    assert load.HasField("active_token_usage") and load.active_token_usage == 0.4
+    if has_active:
+        assert load.HasField("active_token_usage") and load.active_token_usage == 0.4
 
 
 def test_the_load_record_agrees_with_the_get_loads_fields(loads_mod):
+    from smg_grpc_proto.generated import vllm_engine_pb2
+
+    has_active = "active_token_usage" in vllm_engine_pb2.SchedulerLoad.DESCRIPTOR.fields_by_name
     estimate = loads_mod.LoadEstimate(
         queued_token_work=1_200, gen_throughput=333.0, cache_hit_rate=0.4
     )
@@ -202,10 +209,15 @@ def test_the_load_record_agrees_with_the_get_loads_fields(loads_mod):
     assert record.running_requests == fields["num_running_reqs"] == 3
     assert record.waiting_requests == fields["num_waiting_reqs"] == 2
     assert record.token_usage == fields["token_usage"] == 0.125
-    assert (
-        record.HasField("active_token_usage")
-        and record.active_token_usage == fields["active_token_usage"] == 0.125
-    )
+    if has_active:
+        assert (
+            record.HasField("active_token_usage")
+            and record.active_token_usage == fields["active_token_usage"] == 0.125
+        )
+    else:
+        assert "active_token_usage" not in fields
+        if "active_token_usage" in record.DESCRIPTOR.fields_by_name:
+            assert not record.HasField("active_token_usage")
     assert record.gen_throughput == fields["gen_throughput"] == 333.0
     assert record.cache_hit_rate == fields["cache_hit_rate"] == 0.4
     assert record.waiting_uncached_tokens == fields["num_waiting_uncached_tokens"] == 1_200
@@ -344,15 +356,21 @@ def test_active_token_usage_populates_valid_ratios_and_omits_invalid(loads_mod, 
 
     from smg_grpc_proto import vllm_engine_pb2
 
+    has_active = "active_token_usage" in vllm_engine_pb2.SchedulerLoad.DESCRIPTOR.fields_by_name
     for raw, expected in ((0.0, 0.0), (-0.0, 0.0), (0.25, 0.25), (1.0, 1.0)):
         fields = loads_mod.scheduler_load_fields(1, 0, raw, None, max_total_num_tokens=1_000)
-        assert fields["active_token_usage"] == expected
-        if expected == 0.0:
-            assert math.copysign(1.0, fields["active_token_usage"]) == 1.0
         load = vllm_engine_pb2.SchedulerLoad(**fields)
-        assert load.HasField("active_token_usage") and load.active_token_usage == expected
         record = loads_mod.load_record(1, 0, raw, None, max_total_num_tokens=1_000)
-        assert record.HasField("active_token_usage") and record.active_token_usage == expected
+        if has_active:
+            assert fields["active_token_usage"] == expected
+            if expected == 0.0:
+                assert math.copysign(1.0, fields["active_token_usage"]) == 1.0
+            assert load.HasField("active_token_usage") and load.active_token_usage == expected
+            assert record.HasField("active_token_usage") and record.active_token_usage == expected
+        else:
+            assert "active_token_usage" not in fields
+            if "active_token_usage" in record.DESCRIPTOR.fields_by_name:
+                assert not record.HasField("active_token_usage")
 
     for invalid in (
         None,
@@ -367,9 +385,11 @@ def test_active_token_usage_populates_valid_ratios_and_omits_invalid(loads_mod, 
         fields = loads_mod.scheduler_load_fields(1, 0, invalid, None)
         assert "active_token_usage" not in fields
         load = vllm_engine_pb2.SchedulerLoad(**fields)
-        assert not load.HasField("active_token_usage")
+        if has_active:
+            assert not load.HasField("active_token_usage")
         record = loads_mod.load_record(1, 0, invalid, None)
-        assert not record.HasField("active_token_usage")
+        if "active_token_usage" in record.DESCRIPTOR.fields_by_name:
+            assert not record.HasField("active_token_usage")
 
     older_desc = SimpleNamespace(
         fields_by_name={
@@ -378,9 +398,28 @@ def test_active_token_usage_populates_valid_ratios_and_omits_invalid(loads_mod, 
             if k != "active_token_usage"
         }
     )
+
+    class _OlderSchedulerLoad:
+        DESCRIPTOR = older_desc
+
+        def __init__(self, **kwargs):
+            assert "active_token_usage" not in kwargs
+            self._msg = vllm_engine_pb2.SchedulerLoad(**kwargs)
+
+        def HasField(self, name):
+            if name not in older_desc.fields_by_name:
+                raise ValueError(f"unknown field {name}")
+            return self._msg.HasField(name)
+
+        def __getattr__(self, name):
+            return getattr(self._msg, name)
+
     monkeypatch.setattr(
         loads_mod,
         "vllm_engine_pb2",
-        SimpleNamespace(SchedulerLoad=SimpleNamespace(DESCRIPTOR=older_desc)),
+        SimpleNamespace(SchedulerLoad=_OlderSchedulerLoad),
     )
     assert "active_token_usage" not in loads_mod.scheduler_load_fields(1, 0, 0.25, None)
+    older_record = loads_mod.load_record(1, 0, 0.25, None)
+    if "active_token_usage" in older_record.DESCRIPTOR.fields_by_name:
+        assert not older_record.HasField("active_token_usage")

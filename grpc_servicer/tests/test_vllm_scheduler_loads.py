@@ -156,11 +156,13 @@ def test_capacity_int32_boundary_is_representable():
     assert result.loads[0].num_used_tokens == 2**31 - 1
 
 
-@pytest.mark.parametrize("usage", [None, float("nan"), float("inf"), -0.1, 1.1])
+@pytest.mark.parametrize("usage", [None, False, True, float("nan"), float("inf"), -0.1, 1.1])
 def test_invalid_usage_is_omitted(usage):
-    """Nonfinite and out-of-range utilization omit the snapshot."""
-    logger = NS(last_scheduler_stats=stats(usage=usage), aggregated=False)
-    assert not loads.build_loads_response(engine([logger], (0,)), pb.GetLoadsRequest()).loads
+    """Nonfinite, boolean, and out-of-range utilization omit the snapshot."""
+    logger = NS(last_scheduler_stats=stats(running=1, usage=usage), aggregated=False)
+    eng = engine([logger], (0,))
+    assert not loads.build_loads_response(eng, pb.GetLoadsRequest()).loads
+    assert loads.load_record_lookup(eng)(0) is None
 
 
 @pytest.mark.parametrize(
@@ -697,6 +699,7 @@ def test_single_rank_get_loads_looks_up_only_the_requested_rank_capacity():
 
 def test_scheduler_loads_and_push_records_populate_active_token_usage():
     """Valid vLLM V1 kv_cache_usage populates active_token_usage on GetLoads and pushed records."""
+    has_active = "active_token_usage" in pb.SchedulerLoad.DESCRIPTOR.fields_by_name
     raw_stats = {
         0: stats(running=0, waiting=0, usage=0.0),
         1: stats(running=0, waiting=1, usage=0.25),
@@ -709,9 +712,12 @@ def test_scheduler_loads_and_push_records_populate_active_token_usage():
     lookup = loads.load_record_lookup(eng)
     for rank, expected in ((0, 0.0), (1, 0.25), (2, 0.5), (3, 1.0)):
         item = response.loads[rank]
-        assert item.HasField("active_token_usage")
-        assert item.active_token_usage == expected
         record = lookup(rank)
         assert record is not None
-        assert record.HasField("active_token_usage")
-        assert record.active_token_usage == expected
+        if has_active:
+            assert item.HasField("active_token_usage")
+            assert item.active_token_usage == expected
+            assert record.HasField("active_token_usage")
+            assert record.active_token_usage == expected
+        elif "active_token_usage" in record.DESCRIPTOR.fields_by_name:
+            assert not record.HasField("active_token_usage")

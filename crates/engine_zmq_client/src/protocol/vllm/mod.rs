@@ -35,6 +35,8 @@ use crate::{
     },
 };
 
+/// vLLM V1 counts only referenced blocks in `kv_cache_usage` (unreferenced prefix-cache blocks sit
+/// in the free queue), so a valid ratio is already the active one.
 fn active_kv_ratio(usage: f64) -> Option<f64> {
     (0.0..=1.0)
         .contains(&usage)
