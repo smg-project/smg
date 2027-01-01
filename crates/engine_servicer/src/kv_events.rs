@@ -757,7 +757,7 @@ pub(crate) trait RankLoads: Send + Sync {
     }
 
     /// Worker-wide realtime session accounting, when a realtime backend is mounted; `None` on
-    /// unary-only servicers so `EngineLoad.values` remains empty.
+    /// unary-only servicers so no realtime entries are appended to `EngineLoad.values`.
     fn realtime_load(&self) -> Option<crate::realtime::RealtimeAccountingSnapshot> {
         None
     }

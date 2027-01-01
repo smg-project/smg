@@ -45,7 +45,10 @@ use axum::{
     routing::get,
     Router,
 };
-use engine_zmq_client::protocol::cache_hits::{CacheHitSource, CacheHits};
+use engine_zmq_client::protocol::{
+    cache_hits::{CacheHitSource, CacheHits},
+    StepTelemetry,
+};
 use futures::FutureExt;
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
@@ -223,7 +226,7 @@ pub(crate) struct Identity {
     /// path): the three media families are registered only then, so a wire
     /// that measures no media exports no media series.
     pub(crate) processes_media: bool,
-    /// Whether the engine reports cached prompt tokens by source, which registers that family.
+    /// Whether the engine reports vLLM step stats (cache hits, preemptions, eager steps, KV transfers).
     pub(crate) reports_cache_hits: bool,
     /// Whether a native realtime session backend is mounted: realtime families are registered only
     /// then so unary-only servicers export no realtime series.
@@ -237,6 +240,7 @@ struct RankHandles {
     prompt_tokens_cached: Counter,
     /// Indexed by [`CacheHitSource`] discriminant.
     prompt_tokens_cached_by_source: Option<[Counter; CacheHitSource::ALL.len()]>,
+    step_telemetry: Option<([Counter; STEP_COUNTERS.len()], Histogram)>,
     generation_tokens: Counter,
     string_stops: Option<Counter>,
     time_to_first_token: Histogram,
@@ -347,6 +351,12 @@ impl Registrar {
                     )
                 })
             }),
+            step_telemetry: cache_hits.then(|| {
+                (
+                    STEP_COUNTERS.map(|(name, _)| self.counter(name, labels)),
+                    self.histogram(names::KV_TRANSFER_DURATION_SECONDS, labels),
+                )
+            }),
             generation_tokens: self.counter(names::GENERATION_TOKENS_TOTAL, labels),
             string_stops: string_stops.then(|| self.counter(names::STRING_STOPS_TOTAL, labels)),
             time_to_first_token: self.histogram(names::TIME_TO_FIRST_TOKEN_SECONDS, labels),
@@ -362,6 +372,14 @@ impl Registrar {
     }
 }
 
+const STEP_COUNTERS: [(&str, &str); 5] = [
+    (names::PREEMPTIONS_TOTAL, "Engine request preemptions."),
+    (names::EAGER_STEPS_TOTAL, "Steps run without CUDA graphs."),
+    (names::KV_TRANSFER_BYTES_TOTAL, "KV transfer bytes moved."),
+    (names::KV_TRANSFER_FAILURES_TOTAL, "Failed KV transfers."),
+    (names::KV_TRANSFER_EXPIRED_TOTAL, "KV-expired requests."),
+];
+
 pub(crate) mod names {
     pub(crate) const REQUESTS_TOTAL: &str = "smg_servicer_requests_total";
     pub(crate) const REQUESTS_REFUSED_TOTAL: &str = "smg_servicer_requests_refused_total";
@@ -371,6 +389,13 @@ pub(crate) mod names {
     pub(crate) const PROMPT_TOKENS_CACHED_TOTAL: &str = "smg_servicer_prompt_tokens_cached_total";
     pub(crate) const PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL: &str =
         "smg_servicer_prompt_tokens_cached_by_source_total";
+    pub(crate) const PREEMPTIONS_TOTAL: &str = "smg_servicer_preemptions_total";
+    pub(crate) const EAGER_STEPS_TOTAL: &str = "smg_servicer_eager_steps_total";
+    pub(crate) const KV_TRANSFER_DURATION_SECONDS: &str =
+        "smg_servicer_kv_transfer_duration_seconds";
+    pub(crate) const KV_TRANSFER_BYTES_TOTAL: &str = "smg_servicer_kv_transfer_bytes_total";
+    pub(crate) const KV_TRANSFER_FAILURES_TOTAL: &str = "smg_servicer_kv_transfer_failures_total";
+    pub(crate) const KV_TRANSFER_EXPIRED_TOTAL: &str = "smg_servicer_kv_transfer_expired_total";
     pub(crate) const GENERATION_TOKENS_TOTAL: &str = "smg_servicer_generation_tokens_total";
     pub(crate) const STRING_STOPS_TOTAL: &str = "smg_servicer_string_stops_total";
     pub(crate) const TIME_TO_FIRST_TOKEN_SECONDS: &str = "smg_servicer_time_to_first_token_seconds";
@@ -844,6 +869,21 @@ impl ServicerMetrics {
         }
     }
 
+    pub(crate) fn step_metrics(&self, engine_index: u32, delta: &StepTelemetry, durations: &[f64]) {
+        let Some((counters, duration)) = self
+            .rank_handles(self.slot(Some(engine_index)))
+            .and_then(|handles| handles.step_telemetry.as_ref())
+        else {
+            return;
+        };
+        for (counter, value) in counters.iter().zip(delta.counters) {
+            counter.increment(value);
+        }
+        for &seconds in durations {
+            duration.record(seconds);
+        }
+    }
+
     /// SGLang PD media preprocessing/reuse attempts, on this servicer's
     /// recorder (never the gateway's process-global recorder).
     pub(crate) fn media_identity(&self, outcome: &'static str) {
@@ -1054,9 +1094,10 @@ impl Recorded {
             identity.max_model_len
         };
         let token_buckets = one_two_five_buckets(max_model_len);
-        let buckets: [(&str, &[f64]); 13] = [
+        let buckets: [(&str, &[f64]); 14] = [
             (names::MEDIA_ITEMS_PER_REQUEST, MEDIA_ITEMS_BUCKETS),
             (names::MEDIA_PROCESSING_SECONDS, TTFT_BUCKETS),
+            (names::KV_TRANSFER_DURATION_SECONDS, TTFT_BUCKETS),
             (names::TIME_TO_FIRST_TOKEN_SECONDS, TTFT_BUCKETS),
             (names::E2E_REQUEST_LATENCY_SECONDS, REQUEST_LATENCY_BUCKETS),
             (
@@ -1224,6 +1265,13 @@ fn describe(registrar: &Registrar) {
          vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or \
          external_unspecified (no tier named, one this servicer does not know, or a vLLM \
          before 0.32).",
+    );
+    for (name, help) in STEP_COUNTERS {
+        registrar.describe_counter(name, help);
+    }
+    registrar.describe_histogram(
+        names::KV_TRANSFER_DURATION_SECONDS,
+        "Seconds per completed KV connector transfer.",
     );
     registrar.describe_counter(
         names::GENERATION_TOKENS_TOTAL,

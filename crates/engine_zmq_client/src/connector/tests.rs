@@ -655,6 +655,115 @@ async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
         client.take_cache_hits(),
         [(0, CacheHits::default().with(CacheHitSource::Device, 3))]
     );
+    assert!(client.step_telemetry(1).is_none());
+    let metrics = client.take_step_metrics();
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].0, 0);
+    assert_eq!(metrics[0].2, vec![0.1]);
+}
+
+#[tokio::test]
+async fn step_telemetry_and_metrics_track_preemptions_eager_steps_and_kv_transfers_per_rank() {
+    use crate::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+
+    async fn send(engine: &mut MockEngine, batch: RequestBatchOutputs) {
+        let bytes = Bytes::from(encode_msgpack(&EngineCoreOutputs::RequestBatch(batch)).unwrap());
+        engine.send_output(vec![bytes]).await.unwrap();
+    }
+
+    let seen = signal.version();
+    send(
+        &mut engine,
+        RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "r1".into(),
+                events: Some(vec![
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Preempted,
+                        timestamp: 1.0,
+                    },
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Preempted,
+                        timestamp: 2.0,
+                    },
+                ]),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                ..Default::default()
+            }),
+            eager_step: Some(true),
+            kv_transfer: Some(Box::new(
+                KvTransferStats::default()
+                    .with_samples("transfer_duration", vec![0.02])
+                    .with_samples("bytes_transferred", vec![2048.0])
+                    .with_samples("num_failed_transfers", vec![1.0]),
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, signal.changed(seen))
+        .await
+        .expect("step 1 routed");
+    assert!(client.take_step_metrics().is_empty());
+    let snap1 = client.step_telemetry(0).expect("telemetry recorded");
+    assert_eq!(snap1.counters, [2, 1, 2048, 1, 0]);
+    assert_eq!(snap1.last_step_eager, Some(true));
+    assert!((snap1.last_kv_transfer_latency_ms.unwrap() - 20.0).abs() < 1e-9);
+
+    client.keep_cache_hits();
+    client.keep_kv_transfer();
+    let seen = signal.version();
+    send(
+        &mut engine,
+        RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "r2".into(),
+                events: Some(vec![EngineCoreEvent {
+                    r#type: EngineCoreEventType::Preempted,
+                    timestamp: 3.0,
+                }]),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 2,
+                ..Default::default()
+            }),
+            eager_step: Some(false),
+            kv_transfer: Some(Box::new(
+                KvTransferStats::default()
+                    .with_samples("transfer_duration", vec![0.04])
+                    .with_samples("bytes_transferred", vec![1024.0])
+                    .with_samples("num_kv_expired_reqs", vec![1.0]),
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, signal.changed(seen))
+        .await
+        .expect("step 2 routed");
+
+    let drained = client.take_step_metrics();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, 0);
+    assert_eq!(drained[0].1.counters, [1, 0, 1024, 0, 1]);
+    assert_eq!(drained[0].2, vec![0.04]);
+    assert!(client.take_step_metrics().is_empty());
+
+    let snap2 = client.step_telemetry(0).expect("cumulative intact");
+    assert_eq!(snap2.counters, [3, 1, 3072, 1, 1]);
+    assert_eq!(snap2.last_step_eager, Some(false));
+    assert!((snap2.last_kv_transfer_latency_ms.unwrap() - 40.0).abs() < 1e-9);
+    assert_eq!(client.take_kv_transfer().len(), 1);
 }
 
 /// A load reader that handed the client a signal is told of every write it

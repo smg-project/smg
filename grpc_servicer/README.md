@@ -430,6 +430,19 @@ so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
 each request's first output. Each scrape adds what the engine reported since
 the one before.
 
+Under the same statistics guard, the vLLM Rust servicer also exports per-rank
+`smg_servicer_preemptions_total` (from `EngineCoreEventType::Preempted`),
+`smg_servicer_eager_steps_total` (from `cudagraph_stats.runtime_mode` `NONE` /
+eager fallback), and the KV-connector transfer families
+`smg_servicer_kv_transfer_duration_seconds`,
+`smg_servicer_kv_transfer_bytes_total`,
+`smg_servicer_kv_transfer_failures_total`, and
+`smg_servicer_kv_transfer_expired_total`, and publishes matching numeric
+signals on `SchedulerLoad.values` / `EngineLoad.values` (`preemptions_total`,
+and once reported by the engine, `eager_steps_total`, `eager_step`,
+`kv_transfer_latency_ms`, `kv_transfer_bytes_total`,
+`kv_transfer_failures_total`, and `kv_transfer_expired_total`).
+
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
 curl -s http://127.0.0.1:29100/metrics | grep smg_servicer_requests_total

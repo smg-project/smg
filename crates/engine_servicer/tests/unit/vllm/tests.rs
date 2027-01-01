@@ -6511,11 +6511,17 @@ fn batch_with_prefill(
 
 const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
+# HELP smg_servicer_eager_steps_total Steps run without CUDA graphs.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
 # HELP smg_servicer_inter_token_latency_seconds Seconds between consecutive output chunks of a choice, per token when a chunk carries several (servicer clock; sampled above a pending-observation bound).
+# HELP smg_servicer_kv_transfer_bytes_total KV transfer bytes moved.
+# HELP smg_servicer_kv_transfer_duration_seconds Seconds per completed KV connector transfer.
+# HELP smg_servicer_kv_transfer_expired_total KV-expired requests.
+# HELP smg_servicer_kv_transfer_failures_total Failed KV transfers.
 # HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
+# HELP smg_servicer_preemptions_total Engine request preemptions.
 # HELP smg_servicer_prompt_tokens_cached_by_source_total Prompt tokens found cached at admission, by the cache tier that supplied them, as vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or external_unspecified (no tier named, one this servicer does not know, or a vLLM before 0.32).
 # HELP smg_servicer_prompt_tokens_cached_total Prompt tokens the engine served from its prefix cache.
 # HELP smg_servicer_prompt_tokens_total Prompt tokens as the engine reported them at each request's first output.
@@ -6533,11 +6539,17 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_string_stops_total Requests this servicer ended on a stop string it matched itself.
 # HELP smg_servicer_time_to_first_token_seconds Seconds from a request's arrival at the servicer to its first output.
 # TYPE smg_servicer_e2e_request_latency_seconds histogram
+# TYPE smg_servicer_eager_steps_total counter
 # TYPE smg_servicer_generation_tokens_total counter
 # TYPE smg_servicer_inter_token_latency_seconds histogram
+# TYPE smg_servicer_kv_transfer_bytes_total counter
+# TYPE smg_servicer_kv_transfer_duration_seconds histogram
+# TYPE smg_servicer_kv_transfer_expired_total counter
+# TYPE smg_servicer_kv_transfer_failures_total counter
 # TYPE smg_servicer_metrics_dropped_total counter
 # TYPE smg_servicer_metrics_scrape_seconds gauge
 # TYPE smg_servicer_metrics_scrapes_total counter
+# TYPE smg_servicer_preemptions_total counter
 # TYPE smg_servicer_prompt_tokens_cached_by_source_total counter
 # TYPE smg_servicer_prompt_tokens_cached_total counter
 # TYPE smg_servicer_prompt_tokens_total counter
@@ -6556,13 +6568,20 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_time_to_first_token_seconds histogram
 smg_servicer_e2e_request_latency_seconds_count{model="served",wire="vllm",rank="0"} 5
 smg_servicer_e2e_request_latency_seconds_sum{model="served",wire="vllm",rank="0"} <v>
+smg_servicer_eager_steps_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_generation_tokens_total{model="served",wire="vllm",rank="0"} 8
 smg_servicer_inter_token_latency_seconds_count{model="served",wire="vllm",rank="0"} 2
 smg_servicer_inter_token_latency_seconds_sum{model="served",wire="vllm",rank="0"} <v>
+smg_servicer_kv_transfer_bytes_total{model="served",wire="vllm",rank="0"} 0
+smg_servicer_kv_transfer_duration_seconds_count{model="served",wire="vllm",rank="0"} 0
+smg_servicer_kv_transfer_duration_seconds_sum{model="served",wire="vllm",rank="0"} <v>
+smg_servicer_kv_transfer_expired_total{model="served",wire="vllm",rank="0"} 0
+smg_servicer_kv_transfer_failures_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="inter_token_latency"} 0
 smg_servicer_metrics_scrape_seconds{model="served",wire="vllm"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="200"} 0
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="500"} 0
+smg_servicer_preemptions_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="device"} 0
 smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="host"} 0
 smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="p2p"} 0
@@ -6817,6 +6836,334 @@ async fn without_a_metrics_endpoint_the_cached_prompt_tokens_are_not_kept() {
     })
     .await;
     assert!(client.take_cache_hits().is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+fn wire_step_with_cudagraph_and_kv(
+    outputs: Vec<EngineCoreOutput>,
+    running: u64,
+    runtime_mode: Option<&str>,
+    kv_connector_stats: Option<rmpv::Value>,
+) -> Vec<Bytes> {
+    use engine_zmq_client::codec::encode_msgpack;
+    use rmpv::Value;
+
+    let base = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: running,
+            num_waiting_reqs: 0,
+            num_skipped_waiting_reqs: 0,
+            kv_cache_usage: 0.25,
+        }),
+        ..Default::default()
+    });
+    let encoded = encode_msgpack(&base).expect("encode base step");
+    let mut envelope = rmpv::decode::read_value(&mut encoded.as_slice()).expect("decode value");
+    let Value::Array(fields) = &mut envelope else {
+        panic!("batch envelope is an array");
+    };
+    let Value::Map(stats) = &mut fields[2] else {
+        panic!("scheduler_stats is a map");
+    };
+    if let Some(mode) = runtime_mode {
+        stats.push((
+            Value::from("cudagraph_stats"),
+            Value::Map(vec![
+                (Value::from("num_unpadded_tokens"), Value::from(16u64)),
+                (Value::from("num_padded_tokens"), Value::from(16u64)),
+                (Value::from("num_paddings"), Value::from(0u64)),
+                (Value::from("runtime_mode"), Value::from(mode)),
+            ]),
+        ));
+    }
+    if let Some(kv) = kv_connector_stats {
+        stats.push((Value::from("kv_connector_stats"), kv));
+    }
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &envelope).expect("re-encode step");
+    vec![Bytes::from(bytes)]
+}
+
+#[tokio::test]
+async fn the_scrape_and_loads_expose_preemptions_eager_steps_and_kv_transfers() {
+    use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+    use rmpv::Value;
+
+    let mut h = metrics_harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+
+    // Step 1: graphed step ("FULL"), 2 preemptions across outputs, KV transfer batch.
+    let kv_report = Value::Map(vec![
+        (
+            Value::from("transfer_duration"),
+            Value::Array(vec![Value::from(0.01f64), Value::from(0.03f64)]),
+        ),
+        (
+            Value::from("bytes_transferred"),
+            Value::Array(vec![Value::from(1024u64), Value::from(3072u64)]),
+        ),
+        (
+            Value::from("num_failed_transfers"),
+            Value::Array(vec![Value::from(1u64)]),
+        ),
+        (
+            Value::from("num_kv_expired_reqs"),
+            Value::Array(vec![Value::from(1u64), Value::from(1u64)]),
+        ),
+    ]);
+    let step1 = wire_step_with_cudagraph_and_kv(
+        vec![
+            EngineCoreOutput {
+                request_id: "p1".into(),
+                new_token_ids: vec![1],
+                events: Some(vec![
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Queued,
+                        timestamp: 1.0,
+                    },
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Preempted,
+                        timestamp: 2.0,
+                    },
+                ]),
+                ..Default::default()
+            },
+            EngineCoreOutput {
+                request_id: "p2".into(),
+                new_token_ids: vec![2],
+                events: Some(vec![EngineCoreEvent {
+                    r#type: EngineCoreEventType::Preempted,
+                    timestamp: 2.5,
+                }]),
+                ..Default::default()
+            },
+        ],
+        2,
+        Some("FULL"),
+        Some(kv_report),
+    );
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+
+    // Step 2: eager fallback step ("NONE"), 1 preemption, no KV transfer.
+    let step2 = wire_step_with_cudagraph_and_kv(
+        vec![EngineCoreOutput {
+            request_id: "p3".into(),
+            new_token_ids: vec![3],
+            events: Some(vec![EngineCoreEvent {
+                r#type: EngineCoreEventType::Preempted,
+                timestamp: 3.0,
+            }]),
+            ..Default::default()
+        }],
+        3,
+        Some("NONE"),
+        None,
+    );
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 3)
+    })
+    .await;
+
+    // Repeated scrapes stay monotonic without double-counting or stealing take_kv_transfer().
+    for body in [scrape(&h.server), scrape(&h.server)] {
+        assert_eq!(
+            sample(&body, "smg_servicer_preemptions_total", "rank=\"0\""),
+            3.0
+        );
+        assert_eq!(
+            sample(&body, "smg_servicer_eager_steps_total", "rank=\"0\""),
+            1.0
+        );
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_kv_transfer_duration_seconds_count",
+                "rank=\"0\""
+            ),
+            2.0
+        );
+        let dur_sum = sample(
+            &body,
+            "smg_servicer_kv_transfer_duration_seconds_sum",
+            "rank=\"0\"",
+        );
+        assert!((dur_sum - 0.04).abs() < 1e-9, "dur_sum={dur_sum}");
+        assert_eq!(
+            sample(&body, "smg_servicer_kv_transfer_bytes_total", "rank=\"0\""),
+            4096.0
+        );
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_kv_transfer_failures_total",
+                "rank=\"0\""
+            ),
+            1.0
+        );
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_kv_transfer_expired_total",
+                "rank=\"0\""
+            ),
+            2.0
+        );
+    }
+
+    // log_engine_stats's take_kv_transfer() still holds the raw transfer samples.
+    let taken = client.take_kv_transfer();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].1.samples("transfer_duration"),
+        Some(&[0.01, 0.03][..])
+    );
+
+    // Both GetLoads and pushed EngineLoad.values carry identical NamedValue signals.
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let pushed = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed EngineLoad");
+    assert_eq!(polled.loads[0].values, pushed.values);
+    let named: BTreeMap<&str, (&str, f64)> = pushed
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), (entry.unit.as_str(), entry.value)))
+        .collect();
+    assert_eq!(named.get("preemptions_total"), Some(&("requests", 3.0)));
+    assert_eq!(named.get("eager_steps_total"), Some(&("steps", 1.0)));
+    assert_eq!(named.get("eager_step"), Some(&("flag", 1.0)));
+    assert_eq!(
+        named.get("kv_transfer_bytes_total"),
+        Some(&("bytes", 4096.0))
+    );
+    assert_eq!(
+        named.get("kv_transfer_failures_total"),
+        Some(&("transfers", 1.0))
+    );
+    assert_eq!(
+        named.get("kv_transfer_expired_total"),
+        Some(&("requests", 2.0))
+    );
+    let (unit, latency_ms) = *named
+        .get("kv_transfer_latency_ms")
+        .expect("kv_transfer_latency_ms");
+    assert_eq!(unit, "ms");
+    assert!((latency_ms - 20.0).abs() < 1e-9, "latency_ms={latency_ms}");
+
+    // Step 3: back to CUDA graph ("PIECEWISE"): eager_step flips to 0.0 while total stays 1.0.
+    let step3 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("PIECEWISE"), None);
+    h.engine_out.send_frames(step3).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    let pushed_after = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed after step 3");
+    let named_after: BTreeMap<&str, f64> = pushed_after
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value))
+        .collect();
+    assert_eq!(named_after.get("eager_step"), Some(&0.0));
+    assert_eq!(named_after.get("eager_steps_total"), Some(&1.0));
+    assert_eq!(named_after.get("preemptions_total"), Some(&3.0));
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_the_engines_statistics_step_telemetry_is_absent_from_scrape_and_loads() {
+    let mut model = model_info();
+    model.log_stats = Some(false);
+    let mut h = metrics_harness(model, None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("NONE"), None);
+    h.engine_out.send_frames(step).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    let body = scrape(&h.server);
+    for family in [
+        "smg_servicer_preemptions_total",
+        "smg_servicer_eager_steps_total",
+        "smg_servicer_kv_transfer_duration_seconds",
+        "smg_servicer_kv_transfer_bytes_total",
+        "smg_servicer_kv_transfer_failures_total",
+        "smg_servicer_kv_transfer_expired_total",
+    ] {
+        assert!(!body.contains(family), "{family} must be absent");
+    }
+    assert!(client.take_step_metrics().is_empty());
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert!(polled.loads[0].values.is_empty());
+    assert!(h.server.state.rank_load(Some(0)).unwrap().values.is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_a_metrics_endpoint_step_metrics_are_not_buffered_while_load_values_emit() {
+    let mut h = harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step = wire_step_with_cudagraph_and_kv(Vec::new(), 2, Some("NONE"), None);
+    h.engine_out.send_frames(step).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+    assert!(client.take_step_metrics().is_empty());
+    let pushed = h.server.state.rank_load(Some(0)).expect("pushed");
+    let named: BTreeMap<&str, f64> = pushed
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value))
+        .collect();
+    assert_eq!(named.get("preemptions_total"), Some(&0.0));
+    assert_eq!(named.get("eager_steps_total"), Some(&1.0));
+    assert_eq!(named.get("eager_step"), Some(&1.0));
+    assert!(!named.contains_key("kv_transfer_latency_ms"));
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

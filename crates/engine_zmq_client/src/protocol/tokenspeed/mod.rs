@@ -227,6 +227,8 @@ impl EngineProtocol for TokenSpeedProtocol {
             load,
             kv_transfer: None,
             cache_hits: None,
+            preemptions: 0,
+            eager_step: None,
             wave: None,
             utility: None,
         })

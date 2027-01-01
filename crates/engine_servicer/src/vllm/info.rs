@@ -1,9 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use engine_zmq_adapter::{pulls_on_do_remote_prefill, PoolerDefaults, ZmqDialect, ZmqEngineClient};
+use engine_zmq_client::protocol::StepTelemetry;
 use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
-use smg_grpc_client::vllm_proto as vllm;
+use smg_grpc_client::{common_proto as common, vllm_proto as vllm};
 use tonic::Status;
 use tracing::info;
 
@@ -34,6 +35,7 @@ pub(super) async fn log_engine_stats(state: Arc<State>) {
         for (engine_index, transfers) in client.take_kv_transfer() {
             info!(engine_index, "KV Transfer metrics: {}", transfers.summary());
         }
+        state.shared.take_step_metrics();
         let prompt = state.shared.metrics.prompt_tokens_total();
         let generation = state.shared.metrics.generation_tokens_total();
         let prompt_delta = prompt.saturating_sub(last_prompt);
@@ -251,6 +253,33 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
     }
 }
 
+fn append_step_telemetry_values(out: &mut Vec<common::NamedValue>, t: StepTelemetry, has_kv: bool) {
+    let mut add = |name: &str, unit: &str, value: f64| {
+        if value.is_finite() {
+            out.push(common::NamedValue {
+                name: name.into(),
+                unit: unit.into(),
+                value,
+                age_ms: None,
+            });
+        }
+    };
+    let [preempts, eager_steps, bytes, failures, expired] = t.counters;
+    add("preemptions_total", "requests", preempts as f64);
+    if let Some(eager) = t.last_step_eager {
+        add("eager_steps_total", "steps", eager_steps as f64);
+        add("eager_step", "flag", f64::from(u8::from(eager)));
+    }
+    if t.saw_kv_transfer || has_kv {
+        if let Some(ms) = t.last_kv_transfer_latency_ms {
+            add("kv_transfer_latency_ms", "ms", ms);
+        }
+        add("kv_transfer_bytes_total", "bytes", bytes as f64);
+        add("kv_transfer_failures_total", "transfers", failures as f64);
+        add("kv_transfer_expired_total", "requests", expired as f64);
+    }
+}
+
 fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
@@ -261,6 +290,14 @@ fn reported_entry(
         .shared
         .loads
         .estimate(load.dp_rank, load.num_waiting_reqs);
+    let mut values = Vec::new();
+    if state.model.log_stats != Some(false) {
+        let t = u32::try_from(load.dp_rank)
+            .ok()
+            .and_then(|r| state.shared.engine.client.get()?.step_telemetry(r))
+            .unwrap_or_default();
+        append_step_telemetry_values(&mut values, t, !state.model.kv_connector.is_empty());
+    }
     vllm::SchedulerLoad {
         dp_rank: figures.dp_rank,
         is_placeholder: false,
@@ -277,7 +314,7 @@ fn reported_entry(
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
         cache_hit_rate: estimate.cache_hit_rate,
-        values: Vec::new(),
+        values,
     }
 }
 

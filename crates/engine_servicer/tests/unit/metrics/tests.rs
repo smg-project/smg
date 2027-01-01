@@ -404,6 +404,72 @@ fn cached_prompt_tokens_count_by_source_on_a_wire_that_reports_them() {
 }
 
 #[test]
+fn step_telemetry_families_count_preemptions_eager_steps_and_kv_transfers() {
+    use engine_zmq_client::protocol::StepTelemetry;
+
+    let metrics = ServicerMetrics::new(&identity(2), true).unwrap();
+    let d1 = StepTelemetry {
+        counters: [2, 1, 4096, 1, 3],
+        ..Default::default()
+    };
+    let d2 = StepTelemetry {
+        counters: [1, 2, 1024, 0, 1],
+        ..Default::default()
+    };
+    metrics.step_metrics(1, &d1, &[0.01, 0.03]);
+    metrics.step_metrics(7, &d1, &[0.05]);
+    metrics.step_metrics(8, &d2, &[0.07]);
+    let body = metrics.render(snapshot());
+    let at =
+        |name: &str, rank: &str| sample(&body, name, &format!("model=\"served\",rank=\"{rank}\""));
+
+    assert_eq!(at(names::PREEMPTIONS_TOTAL, "0"), Some(0.0));
+    assert_eq!(at(names::PREEMPTIONS_TOTAL, "1"), Some(2.0));
+    assert_eq!(at(names::EAGER_STEPS_TOTAL, "1"), Some(1.0));
+    assert_eq!(at(names::KV_TRANSFER_BYTES_TOTAL, "1"), Some(4096.0));
+    assert_eq!(at(names::KV_TRANSFER_FAILURES_TOTAL, "1"), Some(1.0));
+    assert_eq!(at(names::KV_TRANSFER_EXPIRED_TOTAL, "1"), Some(3.0));
+    assert_eq!(
+        at(
+            &format!("{}_count", names::KV_TRANSFER_DURATION_SECONDS),
+            "1"
+        ),
+        Some(2.0)
+    );
+    assert_eq!(at(names::PREEMPTIONS_TOTAL, "other"), Some(3.0));
+    assert_eq!(at(names::EAGER_STEPS_TOTAL, "other"), Some(3.0));
+    assert_eq!(at(names::KV_TRANSFER_BYTES_TOTAL, "other"), Some(5120.0));
+    assert_eq!(
+        at(
+            &format!("{}_count", names::KV_TRANSFER_DURATION_SECONDS),
+            "other"
+        ),
+        Some(2.0)
+    );
+
+    let without = ServicerMetrics::new(
+        &Identity {
+            reports_cache_hits: false,
+            ..identity(1)
+        },
+        true,
+    )
+    .unwrap();
+    without.step_metrics(0, &d1, &[0.01]);
+    let rendered = without.render(snapshot());
+    for family in [
+        names::PREEMPTIONS_TOTAL,
+        names::EAGER_STEPS_TOTAL,
+        names::KV_TRANSFER_DURATION_SECONDS,
+        names::KV_TRANSFER_BYTES_TOTAL,
+        names::KV_TRANSFER_FAILURES_TOTAL,
+        names::KV_TRANSFER_EXPIRED_TOTAL,
+    ] {
+        assert!(!rendered.contains(family), "{family} must be absent");
+    }
+}
+
+#[test]
 fn the_inter_token_sampler_drops_and_counts_above_the_bound() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
     for _ in 0..(ITL_PENDING_BOUND + 10) {
