@@ -3563,7 +3563,7 @@ async fn per_model_auto_bound_fallback_traffic_charges_resolved_model_not_prior_
         .expect("register a1");
     wait_for_tokens(outer, 1.0).await;
 
-    bound.set_spec(true, false);
+    bound.set_spec(false, true);
     ctx.worker_registry
         .register(named_window_worker("http://b1:8000", "model-b", Some(2)))
         .expect("register b1");
@@ -3922,4 +3922,434 @@ async fn per_model_auto_bound_retired_gate_return_to_outer_preserves_rate_budget
     assert_eq!(got_a3, "model-a");
     let _ = reply_a3.send(Response::new(Body::from("ok")));
     assert_eq!(a3.await.unwrap().unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test pauses request between gate_for and outer-permit registration across threads"
+)]
+async fn per_model_auto_bound_no_gate_race_retries_against_newly_published_gate() {
+    use std::sync::mpsc as std_mpsc;
+
+    let mut config = RouterConfig {
+        queue_size: 0,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    let outer = ctx.rate_limiter.as_ref().expect("rate limiter");
+
+    ctx.worker_registry
+        .register(named_window_worker("http://a1:8000", "model-a", Some(2)))
+        .expect("register a1");
+    wait_for_tokens(outer, 1.0).await;
+
+    let (app, mut entered) = gated_app(Arc::clone(&ctx), None);
+
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = std_mpsc::channel::<()>();
+    bound.set_before_tag_ungated(move || {
+        let _ = reached_tx.send(());
+        let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let a1 = tokio::spawn(app.clone().oneshot(chat_request("model-a")));
+    tokio::time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("a1 reaches pause after seeing no model gate")
+        .expect("channel open");
+
+    ctx.worker_registry
+        .register(named_window_worker("http://b1:8000", "model-b", Some(2)))
+        .expect("register b1");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+
+    let (tx_a2, body_a2) = open_streaming_chat(&app, &mut entered, "model-a").await;
+    let _ = resume_tx.send(());
+
+    let resp_a1 = tokio::time::timeout(Duration::from_secs(5), a1)
+        .await
+        .expect("a1 finishes without hanging")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp_a1.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a1 must retry against model-a's newly published full gate instead of dispatching"
+    );
+    assert!(
+        entered.try_recv().is_err(),
+        "shed a1 must not dispatch to the router while a2 holds the sole slot"
+    );
+
+    close_stream(tx_a2, body_a2).await;
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+}
+
+#[tokio::test]
+async fn per_model_auto_bound_holding_spec_retains_retired_gate_outer_carry() {
+    let mut config = RouterConfig {
+        queue_size: 0,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    let outer = ctx.rate_limiter.as_ref().expect("rate limiter");
+    let fallback = outer.available_tokens();
+
+    ctx.worker_registry
+        .register(named_window_worker("http://a1:8000", "model-a", Some(4)))
+        .expect("register a1");
+    let id_b = ctx
+        .worker_registry
+        .register(named_window_worker("http://b1:8000", "model-b", Some(2)))
+        .expect("register b1");
+    wait_for_model_gate(bound, "model-a", Some(3.0)).await;
+    wait_for_model_gate(bound, "model-b", Some(1.0)).await;
+
+    let (app, mut entered) = gated_app(Arc::clone(&ctx), None);
+    let (tx_a1, body_a1) = open_streaming_chat(&app, &mut entered, "model-a").await;
+    let (tx_a2, body_a2) = open_streaming_chat(&app, &mut entered, "model-a").await;
+
+    ctx.worker_registry.remove(&id_b);
+    wait_for_model_gate(bound, "model-a", None).await;
+    assert_eq!(outer.available_tokens(), 1.0);
+
+    // Enabling a holding spec bypasses the outer gate while retaining retired carry so
+    // switching to fallback (`labeled_pools`) or lifting the hold never forgets live streams.
+    bound.set_spec(true, false);
+    assert!(outer.is_fully_bypassed());
+    assert_eq!(
+        outer.available_tokens(),
+        fallback - 2.0,
+        "enabling a holding spec must retain retired model-a streams' outer carry"
+    );
+
+    bound.set_spec(false, true);
+    assert!(!outer.is_fully_bypassed());
+    assert_eq!(
+        outer.available_tokens(),
+        fallback - 2.0,
+        "labeled-pool fallback must retain retired model-a streams' outer carry"
+    );
+
+    let fill = TokenPermit::try_acquire(Arc::clone(outer), fallback - 2.0)
+        .expect("remaining fallback capacity stays available");
+    let extra = send_expect_immediate(&app, chat_request("model-a"), &mut entered).await;
+    assert_eq!(
+        extra.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "fallback bound must not admit past fallback alongside retired live streams"
+    );
+    drop(fill);
+
+    close_stream(tx_a1, body_a1).await;
+    assert_eq!(outer.available_tokens(), fallback - 1.0);
+    close_stream(tx_a2, body_a2).await;
+    assert_eq!(outer.available_tokens(), fallback);
+}
+
+#[tokio::test]
+async fn per_model_auto_bound_http_pd_model_less_generate_enforces_named_gate_when_untagged_worker_incompatible(
+) {
+    use openai_protocol::{model_card::ModelCard, worker::WorkerType, UNKNOWN_MODEL_ID};
+    use smg_worker::worker::ConnectionMode;
+
+    use crate::{config::RoutingMode, routers::grpc::backend_client::BasicWorkerBuilder};
+
+    let mut config = RouterConfig {
+        enable_igw: false,
+        connection_mode: ConnectionMode::Http,
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        queue_size: 0,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+
+    let mk_pd = |url: &str,
+                 wt: WorkerType,
+                 model: &str,
+                 protocol: &str,
+                 window: Option<u16>|
+     -> Arc<dyn Worker> {
+        let mut b = BasicWorkerBuilder::new(url)
+            .status(WorkerStatus::Ready)
+            .worker_type(wt)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(model))
+            .label("pairing_protocol", protocol);
+        if let Some(n) = window {
+            b = b.label("max_running_requests", n.to_string());
+        }
+        Arc::new(b.build())
+    };
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://pa:8000",
+            WorkerType::Prefill,
+            "model-a",
+            "proto-x",
+            None,
+        ))
+        .expect("register prefill a");
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://da:8000",
+            WorkerType::Decode,
+            "model-a",
+            "proto-x",
+            Some(2),
+        ))
+        .expect("register decode a");
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://du:8000",
+            WorkerType::Decode,
+            UNKNOWN_MODEL_ID,
+            "proto-y",
+            Some(2),
+        ))
+        .expect("register incompatible untagged decode");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+
+    let (app, mut entered) = gated_app(Arc::clone(&ctx), None);
+    let (tx_a1, body_a1) = open_streaming_chat(&app, &mut entered, "model-a").await;
+
+    let gen = send_expect_immediate(&app, model_less_generate_request(), &mut entered).await;
+    assert_eq!(
+        gen.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "model-less /generate must charge model-a's gate when the untagged decode cannot pair"
+    );
+
+    close_stream(tx_a1, body_a1).await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test drives a real HTTP buffered /v1/rerank across single-to-multi transition"
+)]
+async fn per_model_auto_bound_buffered_wildcard_rerank_preserves_inflight_across_single_to_multi() {
+    use crate::routers::{http::router::Router as HttpRouter, RouterTrait};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (hit_tx, hit_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let hit_tx = Arc::new(Mutex::new(Some(hit_tx)));
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let backend = Router::new()
+        .route(
+            "/v1/rerank",
+            post(move || {
+                let hit_tx = Arc::clone(&hit_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    if let Some(tx) = hit_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"results":[{"index":0,"relevance_score":0.9}]}"#,
+                        ))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":"ok","choices":[]}"#))
+                    .unwrap()
+            }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, backend).await;
+    });
+
+    let mut config = RouterConfig {
+        queue_size: 0,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    let outer = ctx.rate_limiter.as_ref().expect("rate limiter");
+
+    ctx.worker_registry
+        .register(named_window_worker(
+            &format!("http://{addr}"),
+            "model-a",
+            Some(2),
+        ))
+        .expect("register a1");
+    wait_for_tokens(outer, 1.0).await;
+
+    let router: Arc<dyn RouterTrait> = Arc::new(HttpRouter::new(&ctx).await.expect("http router"));
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router,
+        probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+        context: Arc::clone(&ctx),
+        admission_queue: None,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = crate::server::build_app(
+        state,
+        crate::middleware::AuthConfig::new(None),
+        crate::middleware::AuthConfig::new(None),
+        None,
+        1024 * 64,
+        vec![],
+        vec![],
+    )
+    .expect("build app");
+
+    let rerank_req = Request::builder()
+        .method("POST")
+        .uri("/v1/rerank")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"query":"q","documents":["d1"]}"#))
+        .unwrap();
+    let rerank = tokio::spawn(app.clone().oneshot(rerank_req));
+    tokio::time::timeout(Duration::from_secs(5), hit_rx)
+        .await
+        .expect("mock backend receives buffered model-less /v1/rerank")
+        .expect("channel open");
+
+    ctx.worker_registry
+        .register(named_window_worker("http://b1:8000", "model-b", Some(2)))
+        .expect("register b1");
+    wait_for_model_gate(bound, "model-b", Some(1.0)).await;
+
+    let a2 = app.clone().oneshot(chat_request("model-a")).await.unwrap();
+    assert_eq!(
+        a2.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "in-flight model-less /v1/rerank must count against model-a's new gate"
+    );
+
+    let _ = release_tx.send(());
+    let rerank_resp = tokio::time::timeout(Duration::from_secs(5), rerank)
+        .await
+        .expect("rerank finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rerank_resp.status(), StatusCode::OK);
+    drop(rerank_resp);
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+    let a3 = app.clone().oneshot(chat_request("model-a")).await.unwrap();
+    assert_eq!(a3.status(), StatusCode::OK);
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test verifies single-model request path does not acquire AutoAdmissionBound::state"
+)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "test intentionally holds AutoAdmissionBound::state across the request to prove it never locks state"
+)]
+async fn single_model_outer_tagging_does_not_lock_bound_state_or_evict_served_model_slot() {
+    let mut config = RouterConfig {
+        queue_size: 0,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    let outer = ctx.rate_limiter.as_ref().expect("rate limiter");
+
+    ctx.worker_registry
+        .register(named_window_worker("http://a1:8000", "model-a", Some(4)))
+        .expect("register a1");
+    wait_for_tokens(outer, 3.0).await;
+
+    let slot_before = Arc::clone(
+        bound
+            .outer_slots
+            .load()
+            .get("model-a")
+            .expect("served model slot pre-populated by update"),
+    );
+
+    let (app, mut entered) = gated_app(Arc::clone(&ctx), None);
+
+    let state_guard = bound.state.lock();
+    for _ in 0..2 {
+        let req = tokio::spawn(app.clone().oneshot(chat_request("model-a")));
+        let got = tokio::time::timeout(Duration::from_millis(500), entered.recv()).await;
+        assert!(
+            got.is_ok(),
+            "single-model admission must not lock AutoAdmissionBound::state"
+        );
+        let (m, _, reply) = got.unwrap().expect("channel open");
+        assert_eq!(m, "model-a");
+        let _ = reply.send(Response::new(Body::from("ok")));
+        let resp = tokio::time::timeout(Duration::from_millis(500), req).await;
+        assert!(
+            resp.is_ok(),
+            "single-model permit release must not lock AutoAdmissionBound::state"
+        );
+        assert_eq!(resp.unwrap().unwrap().unwrap().status(), StatusCode::OK);
+    }
+    drop(state_guard);
+
+    let slot_after = Arc::clone(
+        bound
+            .outer_slots
+            .load()
+            .get("model-a")
+            .expect("served model slot retained at count 0"),
+    );
+    assert!(
+        Arc::ptr_eq(&slot_before, &slot_after),
+        "non-overlapping single-model requests must reuse the pre-populated slot without reallocation"
+    );
+    assert_eq!(slot_after.state.load(Ordering::Acquire), 0);
 }

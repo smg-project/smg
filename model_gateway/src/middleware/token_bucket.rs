@@ -70,7 +70,7 @@ struct Waiter {
 /// waiter contend for it; earlier distinct waiters wake under the lock. `notify_one` stores a
 /// permit, so a wake between a waiter's check and its await is not lost.
 #[derive(Default)]
-struct Wakes(Option<Arc<Notify>>);
+pub(super) struct Wakes(Option<Arc<Notify>>);
 
 impl Wakes {
     fn push(&mut self, notify: Arc<Notify>) {
@@ -82,7 +82,7 @@ impl Wakes {
         }
     }
 
-    fn notify(self) {
+    pub(super) fn notify(self) {
         if let Some(notify) = self.0 {
             notify.notify_one();
         }
@@ -489,14 +489,17 @@ impl TokenBucket {
     }
 
     pub(super) fn carry_inflight_to(&self, target: &Arc<TokenBucket>) {
-        let mut inner = self.inner.lock();
-        if inner.carried_out.is_some() || inner.inflight <= 0.0 {
-            return;
-        }
-        let n = inner.inflight;
-        inner.carried_out = Some((Arc::clone(target), n));
         let mut wakes = Wakes::default();
-        target.adjust_carried_into(n, &mut wakes);
+        {
+            let mut inner = self.inner.lock();
+            if inner.carried_out.is_some() || inner.inflight <= 0.0 {
+                return;
+            }
+            let n = inner.inflight;
+            inner.carried_out = Some((Arc::clone(target), n));
+            target.adjust_carried_into(n, &mut wakes);
+        }
+        wakes.notify();
     }
 
     pub(super) fn uncarry_inflight(&self) {
@@ -518,7 +521,7 @@ impl TokenBucket {
         wakes.notify();
     }
 
-    fn adjust_carried_into(&self, delta: f64, wakes: &mut Wakes) {
+    pub(super) fn adjust_carried_into(&self, delta: f64, wakes: &mut Wakes) {
         let mut inner = self.inner.lock();
         inner.carried += delta;
         if self.refill_rate == 0.0 {

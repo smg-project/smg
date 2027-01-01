@@ -41,7 +41,10 @@ use openai_protocol::{
 };
 use smg_external_router::spec_for_provider;
 use smg_grand_central::engine::{LentList, ModelLists, Phase};
-use smg_worker::{identity::basic::ConnectionMode, inference_pool::InferencePoolKey};
+use smg_worker::{
+    identity::basic::ConnectionMode, inference_pool::InferencePoolKey,
+    registry::IndexedModelsSummary,
+};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -54,7 +57,7 @@ use crate::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
             lora,
-            pair_index::PdWire,
+            pair_index::{resolve_http_pd_pairs, PdWire},
             placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
@@ -142,50 +145,41 @@ fn no_router() -> Response {
     route_error::not_found("no_router", "No router available for this request")
 }
 
-fn sole_named_model_scan(registry: &WorkerRegistry) -> (bool, Option<String>, bool) {
-    if registry.indexed_model_count() > 2 {
-        return (false, None, false);
-    }
-    let models = registry.get_models();
-    let indexed_none = models.is_empty();
-    let mut sole: Option<String> = None;
-    let at_most_one = models.iter().all(|model| {
-        model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.clone()) == model
-    });
-    (at_most_one, sole, indexed_none)
-}
-
-pub(crate) fn sole_named_model(registry: &WorkerRegistry) -> Option<String> {
-    let (at_most_one, sole, _) = sole_named_model_scan(registry);
-    at_most_one.then_some(sole).flatten()
-}
-
 pub(crate) fn effective_generate_model(
-    registry: &WorkerRegistry,
-    enable_igw: bool,
-    connection_mode: ConnectionMode,
+    ctx: &AppContext,
     pool: Option<&InferencePoolKey>,
     model: &str,
-) -> Option<String> {
+) -> Option<Arc<str>> {
+    let reg = &ctx.worker_registry;
+    let enable_igw = ctx.router_config.enable_igw;
     let missing = model == UNKNOWN_MODEL_ID || (enable_igw && model.trim().is_empty());
     if !missing {
         return None;
     }
     if let Some(key) = pool.filter(|_| enable_igw) {
-        return registry
+        return reg
             .global_generation()
             .routing()
             .inference_pool(key)
-            .and_then(|counts| counts.sole_model().map(str::to_owned));
+            .and_then(|counts| counts.sole_model().map(Arc::from));
     }
     if enable_igw
-        || matches!(connection_mode, ConnectionMode::Grpc | ConnectionMode::Zmq)
-        || !registry.global_generation().routing().several_models()
+        || matches!(
+            ctx.router_config.connection_mode,
+            ConnectionMode::Grpc | ConnectionMode::Zmq
+        )
     {
-        sole_named_model(registry)
-    } else {
-        None
+        return reg.sole_named_model();
     }
+    if matches!(ctx.router_config.mode, RoutingMode::PrefillDecode { .. }) {
+        let mode = ctx.policy_registry.pd_pairing_mode();
+        return resolve_http_pd_pairs(reg, mode, UNKNOWN_MODEL_ID)
+            .sole_decode_model()
+            .cloned();
+    }
+    (!reg.global_generation().routing().several_models())
+        .then(|| reg.sole_named_model())
+        .flatten()
 }
 
 impl Gateway {
@@ -643,9 +637,12 @@ impl Gateway {
     ) -> Result<String, Response> {
         let registry = &self.worker_registry;
         let (at_most_one, sole, indexed_none) = match scope {
-            // One read of the index decides, so a worker it does not list yet
-            // reads as none rather than as an untagged fleet.
-            None => sole_named_model_scan(registry),
+            None => match registry.indexed_models_summary().as_ref() {
+                IndexedModelsSummary::Empty => (true, None, true),
+                IndexedModelsSummary::OnlyUntagged => (true, None, false),
+                IndexedModelsSummary::One(model) => (true, Some(model.to_string()), false),
+                IndexedModelsSummary::Multiple => (false, None, false),
+            },
             Some(scope) => {
                 let fleet = registry.global_generation();
                 let counts = fleet.routing().inference_pool(scope.key());

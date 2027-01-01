@@ -55,7 +55,9 @@ use super::{
 use crate::{
     app_context::AppContext,
     config::{policy_document::extend_refusal_headers, types::RetryConfig},
-    middleware::{sse_keepalive::names_event_stream, TenantRequestMeta},
+    middleware::{
+        concurrency::tag_outer_model, sse_keepalive::names_event_stream, TenantRequestMeta,
+    },
     observability::{
         events::{self, Event},
         metrics::{bool_to_static_str, metrics_labels, Metrics},
@@ -81,7 +83,7 @@ use crate::{
                 NIXL_PREFILL_KV_PARAMS,
             },
             overload,
-            pair_index::{PdPairIndex, PdWire},
+            pair_index::{resolve_http_pd_pairs, PdPairIndex},
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
@@ -1025,6 +1027,8 @@ impl PDRouter {
                 shed,
             );
         }
+
+        tag_outer_model(decode.model_id());
 
         let raw_body_len = header_utils::content_length(headers);
         let callers = self.policy_registry.callers();
@@ -2800,20 +2804,11 @@ impl PDRouter {
     /// Both pools derive from one snapshot's pair index; separate lookups could pair workers that
     /// never coexisted. A gRPC or ZMQ worker must never be selectable.
     fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
-        let is_unknown_model = model_id == UNKNOWN_MODEL_ID;
-        let mode = self.policy_registry.pd_pairing_mode();
-        let by_model = self
-            .worker_registry
-            .model_routing_snapshot(model_id)
-            .map(|snapshot| snapshot.pd_pairs(PdWire::Http, mode));
-        match by_model {
-            Some(index) if !is_unknown_model || index.can_pair() => index,
-            _ if is_unknown_model => self
-                .worker_registry
-                .get_routing_snapshot(UNKNOWN_MODEL_ID)
-                .pd_pairs(PdWire::Http, mode),
-            _ => Arc::new(PdPairIndex::empty(PdWire::Http)),
-        }
+        resolve_http_pd_pairs(
+            &self.worker_registry,
+            self.policy_registry.pd_pairing_mode(),
+            model_id,
+        )
     }
 
     #[cold]

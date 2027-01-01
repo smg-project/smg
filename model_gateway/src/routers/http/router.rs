@@ -65,7 +65,7 @@ use crate::{
         body_timeout::{
             request_body_stalled_response, REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE,
         },
-        concurrency::tag_outer_model,
+        concurrency::{tag_outer_model, try_tag_outer_model},
         scheduler::PreemptionGuard,
         sse_keepalive::names_event_stream,
         AuthenticatedTenantId, TenantRequestMeta,
@@ -983,6 +983,8 @@ impl Router {
                 Ok(adapter) => adapter,
                 Err(response) => return response,
             };
+
+        tag_outer_model(worker.model_id());
 
         // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
         let mut g = None;
@@ -3653,8 +3655,13 @@ impl Router {
             let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));
         }
+        if !try_tag_outer_model(worker.model_id()) {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
+            drop(placed);
+            HandedBack::carry_paid(&mut req, served, paid);
+            return Err(req);
+        }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
-        tag_outer_model(worker.model_id());
 
         let start = Instant::now();
         let endpoint = route_to_endpoint(route);

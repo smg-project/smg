@@ -64,7 +64,6 @@ use crate::{
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
-        gateway::sole_named_model,
         grpc::regular::symphony::template::Templates,
         inference_pool::scope_of_meta,
         RouterTrait,
@@ -355,15 +354,15 @@ impl GrpcRouter {
         debug!("Processing generate request for model: {}", model_id);
 
         // Native RL clients never send `model` on `/generate`; with exactly one served model,
-        // default to it, sharing the gateway's sole-named-model lookup.
+        // default to it using the registry's published sole-named-model summary.
         let resolved_model_id: Cow<'_, str> = if model_id == UNKNOWN_MODEL_ID {
-            match sole_named_model(&self.worker_registry) {
+            match self.worker_registry.sole_named_model() {
                 Some(only) => {
                     debug!(
                         "Defaulting model-less generate request to the single served model: {}",
                         only
                     );
-                    Cow::Owned(only)
+                    Cow::Owned(only.to_string())
                 }
                 None => Cow::Borrowed(model_id),
             }
