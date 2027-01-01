@@ -1626,6 +1626,13 @@ impl BasicWorker {
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
         let _liveness = shared_runtime.liveness_lock();
+        if !same_engine
+            || !self
+                .engine_connection
+                .slot_ptr_eq(&other.engine_connection.slot_weak())
+        {
+            shared_runtime.set_deferred_wedged_clear(false);
+        }
         if !same_engine {
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);

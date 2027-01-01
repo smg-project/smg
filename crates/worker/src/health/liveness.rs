@@ -719,6 +719,15 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     }
 }
 
+fn clear_deferred_wedged(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
+    if state.liveness_veto() == Some(StallReason::Wedged)
+        && (!state.contact_failure_active() || state.contact_age() < thresholds().0)
+        && state.take_deferred_wedged_clear()
+    {
+        set(worker, Some(state), None, "progress");
+    }
+}
+
 fn clear_unreachable_on_contact(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
@@ -726,22 +735,26 @@ fn clear_unreachable_on_contact(
 ) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
-        WorkerRuntime::unreachable_or_provisional,
+        |s| s.unreachable_or_provisional() || s.has_deferred_wedged_clear(),
     ) {
         return;
     }
     #[cfg(test)]
     tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
     let liveness = state.map(WorkerRuntime::liveness_lock);
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
-        || state.is_some_and(|state| !is_of_same_engine(worker, state) || !still_live())
-        || state.is_some_and(WorkerRuntime::contact_failure_active)
-    {
+    if state.is_some_and(|state| !is_of_same_engine(worker, state) || !still_live()) {
         return;
     }
-    set(worker, state, None, "contact");
-    drop(liveness);
-    signal_if_demoted(worker);
+    if stall_reason_of(worker, state) == Some(StallReason::Unreachable) {
+        if state.is_some_and(WorkerRuntime::contact_failure_active) {
+            return;
+        }
+        set(worker, state, None, "contact");
+        drop(liveness);
+        signal_if_demoted(worker);
+    } else if let Some(state) = state {
+        clear_deferred_wedged(worker, state);
+    }
 }
 
 /// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
@@ -844,17 +857,23 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
     }
     if state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
-        WorkerRuntime::unreachable_or_provisional,
+        |s| s.unreachable_or_provisional() || s.has_deferred_wedged_clear(),
     ) {
         #[cfg(test)]
         tests::fire_liveness_hook(tests::LivenessHook::ProbeBeforeLivenessLock);
         let _liveness = state.map(WorkerRuntime::liveness_lock);
-        if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
-            || state.is_some_and(WorkerRuntime::contact_failure_active)
+        if state
+            .is_some_and(|s| !is_of_same_engine(worker, s) || !BasicWorker::slot_live(worker, s))
         {
             return;
         }
-        set(worker, state, None, "probe");
+        if stall_reason_of(worker, state) == Some(StallReason::Unreachable) {
+            if !state.is_some_and(WorkerRuntime::contact_failure_active) {
+                set(worker, state, None, "probe");
+            }
+        } else if let Some(state) = state {
+            clear_deferred_wedged(worker, state);
+        }
     }
 }
 
@@ -899,6 +918,8 @@ fn on_contact_failed_on(
         if let Some(prev) = state.note_contact_failure(stall, observed) {
             let u = Some(StallReason::Unreachable);
             finish_stall(worker, Some(state), (prev, u), what, true);
+        } else {
+            clear_deferred_wedged(worker, state);
         }
         return;
     }
@@ -1042,6 +1063,8 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
                 );
             } else if load == 0 && !state.is_some_and(WorkerRuntime::engine_stalled) {
                 set(worker, state, None, "drained");
+            } else if let Some(s) = state {
+                clear_deferred_wedged(worker, s);
             }
             return;
         }
@@ -1140,7 +1163,8 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
             {
                 set(target, Some(runtime), None, "progress");
             }
-            Some(StallReason::Unreachable | StallReason::Wedged) | None => {}
+            Some(StallReason::Wedged) => runtime.set_deferred_wedged_clear(true),
+            Some(StallReason::Unreachable) | None => {}
         }
     });
 }
@@ -1301,6 +1325,9 @@ fn on_load_report_on(
             state.note_pushed_load_report();
             if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
                 state.note_engine_stall(engine_stalled);
+                if engine_stalled {
+                    state.set_deferred_wedged_clear(false);
+                }
             }
         }
     }
@@ -7158,7 +7185,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_token_does_not_readmit_wedged_worker_while_stale_disconnect_is_queued() {
+    fn rejected_token_keeps_wedged_while_own_disconnect_behind_stale_contact_is_queued() {
         use std::sync::mpsc as std_mpsc;
 
         use crate::identity::basic::tests::LIVENESS_GUARD_HOOK;
@@ -7223,15 +7250,15 @@ mod tests {
         assert_eq!(
             w.stall_reason(),
             Some(StallReason::Wedged),
-            "rejected token must retain Wedged while stale disconnect is queued"
+            "rejected token must retain Wedged while the worker's own disconnect is queued"
         );
         assert!(
             !w.is_available(),
-            "rejected token must not readmit worker while stale disconnect is queued"
+            "rejected token must not readmit worker while the worker's own disconnect is queued"
         );
         assert!(
             !w.published_available(),
-            "rejected token must not publish availability while stale disconnect is queued"
+            "rejected token must not publish availability while the worker's own disconnect is queued"
         );
         assert!(!w.routing_state().eligible());
 
@@ -7242,5 +7269,139 @@ mod tests {
         assert!(!w.is_available());
         assert!(!w.published_available());
         assert!(rt.transport_failure_pending());
+    }
+
+    #[test]
+    fn reconnect_superseding_queued_disconnect_applies_deferred_token_wedged_clear() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{identity::basic::tests::LIVENESS_GUARD_HOOK, worker::RuntimeType};
+
+        let build = |url: &str, engine: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let defer_token_behind_queued_disconnect = |w: &Arc<dyn Worker>| {
+            let rt = w.runtime_state().unwrap();
+            rt.set_last_contact_for_test(1);
+            rt.note_engine_stall(true);
+            w.set_stall(Some(StallReason::Wedged));
+
+            let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+            let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+            let (w_tok, rt_tok) = (Arc::clone(w), Arc::clone(&rt));
+            let token_thread = thread::spawn(move || {
+                LIVENESS_GUARD_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        tok_paused_tx.send(()).unwrap();
+                        tok_resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("token resumed");
+                    }));
+                });
+                on_token_progress_on(&rt_tok, &w_tok, now_ms());
+                LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            tok_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("token paused");
+
+            let (fail_paused_tx, fail_paused_rx) = std_mpsc::channel();
+            let (fail_resume_tx, fail_resume_rx) = std_mpsc::channel();
+            let w_fail = Arc::clone(w);
+            let fail_thread = thread::spawn(move || {
+                LIVENESS_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |at| {
+                        if at == LivenessHook::FailureBeforeLivenessLock {
+                            fail_paused_tx.send(()).unwrap();
+                            fail_resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("disconnect resumed");
+                        }
+                    }));
+                });
+                on_contact_failed(&w_fail, "primary transport");
+                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            fail_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("disconnect queued");
+
+            tok_resume_tx.send(()).unwrap();
+            token_thread.join().unwrap();
+            assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+            assert!(!w.is_available());
+            (fail_resume_tx, fail_thread)
+        };
+
+        let w = build(
+            "grpc://w-deferred-wedged-reconnect:8000",
+            "grpc://eng-a:8000",
+        );
+        let rt = w.runtime_state().unwrap();
+        let (fail_resume_tx, fail_thread) = defer_token_behind_queued_disconnect(&w);
+
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "reconnect superseding queued disconnect must apply deferred token progress clear"
+        );
+        assert!(!rt.engine_stalled());
+        assert!(w.is_available());
+        assert!(w.published_available());
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.transport_failure_pending());
+        assert!(!rt.engine_stalled());
+
+        let old = build("grpc://w-deferred-wedged-replace:8000", "grpc://eng-a:8000");
+        let new = build("grpc://w-deferred-wedged-replace:8000", "grpc://eng-b:8000");
+        let (fail_resume_tx, fail_thread) = defer_token_behind_queued_disconnect(&old);
+        assert!(new.inherit_shared_state_from(old.as_ref()));
+        old.abort_background_tasks();
+        assert_eq!(new.stall_reason(), Some(StallReason::Wedged));
+        on_contact(&new);
+        assert_eq!(
+            new.stall_reason(),
+            Some(StallReason::Wedged),
+            "incompatible replacement must not inherit prior slot's deferred token progress"
+        );
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(new.stall_reason(), Some(StallReason::Wedged));
+
+        let probed = build("grpc://w-deferred-wedged-probe:8000", "grpc://eng-a:8000");
+        let probed_rt = probed.runtime_state().unwrap();
+        let (fail_resume_tx, fail_thread) = defer_token_behind_queued_disconnect(&probed);
+        on_probe_passed(&probed);
+        assert_eq!(probed.stall_reason(), None);
+        assert!(!probed_rt.engine_stalled());
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(probed.stall_reason(), None);
+
+        let plain = build("grpc://w-wedged-contact-only:8000", "grpc://eng-a:8000");
+        let plain_rt = plain.runtime_state().unwrap();
+        plain_rt.note_engine_stall(true);
+        plain.set_stall(Some(StallReason::Wedged));
+        on_contact(&plain);
+        assert_eq!(
+            plain.stall_reason(),
+            Some(StallReason::Wedged),
+            "reconnect without deferred token progress must leave Wedged standing"
+        );
     }
 }

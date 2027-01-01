@@ -1017,6 +1017,7 @@ pub struct WorkerRuntime {
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
+    deferred_wedged_clear: AtomicBool,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
     warmup_base_admitted_ms: AtomicU64,
@@ -1717,6 +1718,7 @@ impl WorkerRuntime {
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
+            deferred_wedged_clear: AtomicBool::new(false),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
@@ -1927,11 +1929,24 @@ impl WorkerRuntime {
         (self.facts.load(Ordering::Acquire) >> STALL) as u8 != 0
     }
 
+    pub(crate) fn has_deferred_wedged_clear(&self) -> bool {
+        self.deferred_wedged_clear.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_deferred_wedged_clear(&self, pending: bool) {
+        self.deferred_wedged_clear.store(pending, Ordering::Release);
+    }
+
+    pub(crate) fn take_deferred_wedged_clear(&self) -> bool {
+        self.deferred_wedged_clear.swap(false, Ordering::AcqRel)
+    }
+
     fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |r| r as u8);
         if self.move_fact(STALL, next) & STALL_REASON_MASK == next {
             return false;
         }
+        self.deferred_wedged_clear.store(false, Ordering::Release);
         *since = (reason == Some(StallReason::Unreachable))
             .then(super::health::liveness::now_ms)
             .unwrap_or(u64::MAX);
