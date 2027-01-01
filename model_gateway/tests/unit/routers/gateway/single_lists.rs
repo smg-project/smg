@@ -106,6 +106,7 @@ fn ask(
 ) -> Option<placement::Placed> {
     let inputs = PlacementInputs {
         hold,
+        prefill_only: pool == RoutingPool::HttpPrefill,
         ..Default::default()
     };
     placement::select_single(
@@ -599,6 +600,7 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
         None,
         PlacementInputs {
             hold: Some(&hold),
+            prefill_only: true,
             ..Default::default()
         },
         Stated::nothing,
