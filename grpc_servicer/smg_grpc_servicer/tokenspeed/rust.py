@@ -466,70 +466,100 @@ def cache_layer_labels(model_config: Any) -> tuple[str, ...]:
     return ()
 
 
+def _import_optional_module(module_name: str) -> Any | None:
+    """Import ``module_name``, returning ``None`` only when it or a parent is
+    absent; broken transitive or native imports raise with its name."""
+    try:
+        return importlib.import_module(module_name)
+    except ImportError as error:
+        parts = module_name.split(".")
+        if isinstance(error, ModuleNotFoundError) and error.name in {
+            ".".join(parts[: i + 1]) for i in range(len(parts))
+        }:
+            return None
+        raise ImportError(f"failed to import {module_name}: {error}", name=error.name) from error
+
+
+def kv_events_publish_full_history() -> bool:
+    """Whether the installed engine publishes hybrid KV events from its
+    continuous full-history cache group (marked by ``tokenspeed_engine.scheduler``)."""
+    return _import_optional_module("tokenspeed_engine.scheduler") is not None
+
+
 def kv_events_name_their_group() -> bool:
     """Whether the installed engine's scheduler publishes its KV events per
     cache group: its ``KVEvent.BlockStored`` carries ``group_idx``.
 
-    Such an engine publishes a hybrid model's History chain, its State
-    checkpoints and its sliding windows each under its own group, the layout
-    the relay reads from the reference engine, so the publisher serves a
-    hybrid model. An engine whose events carry no group publishes one event
-    per boundary, and only while every group holds it: on a hybrid model
-    that is the checkpoint boundaries alone, no chain a router can follow."""
-    try:
-        from tokenspeed_scheduler import tokenspeed_scheduler_ext as scheduler_ext
-    except ImportError:
-        return False
-    stored = getattr(getattr(scheduler_ext, "KVEvent", None), "BlockStored", None)
-    return hasattr(stored, "group_idx")
+    Checks ``tokenspeed_engine.scheduler`` first and falls back to
+    ``tokenspeed_scheduler.tokenspeed_scheduler_ext`` for older wheels."""
+    for mod in ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext"):
+        scheduler_ext = _import_optional_module(mod)
+        if scheduler_ext is None:
+            continue
+        stored = getattr(getattr(scheduler_ext, "KVEvent", None), "BlockStored", None)
+        if stored is not None:
+            return hasattr(stored, "group_idx")
+    return False
 
 
 def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str | None:
     """Why TokenSpeed's KV event publisher cannot serve the model this process
     loads, or ``None`` when it can.
 
-    TokenSpeed keeps a hybrid model's recurrent state (its Gated DeltaNet,
-    Mamba or KDA layers) in State groups of its cache: blocks that hold one
-    checkpoint each and span no tokens. An engine whose KV events name their
-    cache group (:func:`kv_events_name_their_group`) publishes such a model's
-    History chain beside its checkpoints, and is served without reading the
-    model. On an engine whose events carry no group, a boundary is published
-    only while every group holds it, so a hybrid model's history chain never
-    reaches the router: the publisher stays off for such a model. Which layer
-    labels get a State group is the engine's own vocabulary (the recipes'
-    ``STATE_LAYER_TYPES``, over :func:`cache_layer_labels`), so the answer
-    follows the engine installed: one without that vocabulary has no State
-    groups, and a model whose labels are all history (full, sliding or sparse
-    attention) is served. ``model_config`` is TokenSpeed's ``ModelConfig``
-    for the served model, built here when not given (:func:`_model_config`),
-    after the vocabulary was found."""
-    if kv_events_name_their_group():
-        return None
-    try:
-        from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import STATE_LAYER_TYPES
-    except ImportError as error:
-        # An engine that does not spell its State-group vocabulary there (an
-        # older one, with no State groups, or one that moved the module), or
-        # no engine at all (the launcher's unit tests): the default is not
-        # guarded, and the log says so.
+    TokenSpeed requires a continuous full-history cache group (State-only,
+    SWA-only, and State + SWA stay off on every engine). Full + State hybrids
+    stay enabled only when the engine publishes full-history or per-group
+    events (:func:`kv_events_publish_full_history` or
+    :func:`kv_events_name_their_group`); older engines keep them off."""
+    supports_hybrid = kv_events_publish_full_history() or kv_events_name_their_group()
+    spec = _import_optional_module("tokenspeed.runtime.layers.attention.kv_cache.recipes.spec")
+    if spec is None:
         logger.info(
-            "TokenSpeed's State-group vocabulary could not be read (%s): the KV-events default "
-            "is not guarded against State groups on this engine",
-            error,
+            "TokenSpeed's cache-group vocabulary could not be read: the KV-events default "
+            "is not guarded against layouts without a full-history cache group on this engine"
         )
         return None
+    raw_kinds = getattr(spec, "_LAYER_TYPE_ATTN_KIND", None)
+    kinds = raw_kinds if isinstance(raw_kinds, Mapping) else {}
+    raw_state = getattr(spec, "STATE_LAYER_TYPES", None)
+    state_types = frozenset(
+        raw_state if raw_state is not None else (k for k, v in kinds.items() if v == "state")
+    )
     if model_config is None:
         model_config = _model_config(server_args)
     labels = cache_layer_labels(model_config)
-    state = [label for label in labels if label in STATE_LAYER_TYPES]
-    if not state:
+    if not labels:
+        return None
+    full_types = {
+        "full_attention",
+        "deepseek_sparse_attention",
+        "indexed_attention",
+        *(k for k, v in kinds.items() if v == "full_history"),
+    }
+    sliding_types = {"sliding_attention", *(k for k, v in kinds.items() if v == "sliding_window")}
+    sliding_prefix = "sliding_attention_"
+    non_full = [
+        label
+        for label in labels
+        if label in state_types
+        or label in sliding_types
+        or (label.startswith(sliding_prefix) and label.removeprefix(sliding_prefix).isdigit())
+    ]
+    if non_full and not any(label in full_types for label in labels):
+        return (
+            f"{EngineConfigView(server_args).server_args.model} has no full-history cache group "
+            f"({len(non_full)} of its {len(labels)} layers are {', '.join(sorted(set(non_full)))}): "
+            "TokenSpeed's KV-event publisher requires a continuous full-history cache group"
+        )
+    state = [label for label in labels if label in state_types]
+    if not state or supports_hybrid:
         return None
     return (
         f"{EngineConfigView(server_args).server_args.model} keeps recurrent state in "
         f"{len(state)} of its {len(labels)} layers ({', '.join(sorted(set(state)))}): State "
         "groups of TokenSpeed's cache, and this engine's KV-event feed publishes a boundary "
         "only while every group holds it, so the model's history chain would never reach the "
-        "router (an engine whose KV events name their cache group publishes it)"
+        "router (a TokenSpeed that ships tokenspeed_engine.scheduler publishes it)"
     )
 
 
