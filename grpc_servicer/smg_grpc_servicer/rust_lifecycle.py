@@ -1070,6 +1070,9 @@ class EngineProcessGroup:
             # the cleanup after the shutdown must reach.
             self.track()
             self._shutdown()
+        elif self._exit_code is not None and not self._shut_down:
+            if getattr(self._manager, "holding", None):
+                self._shutdown()
         return self._exit_code
 
     def fault(self, code: int = 1) -> None:
