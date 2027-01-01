@@ -53,8 +53,13 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
         let disagg = record.disaggregation.as_ref();
         let token_usage = usage(record.token_usage);
         Self {
-            is_placeholder: record.dp_rank_count == Some(0) || !active_usage_is_finite(record),
+            is_placeholder: record.dp_rank_count == Some(0),
             active_token_usage: record.active_token_usage.map(usage),
+            kept: if active_usage_is_finite(record) {
+                LoadTelemetry::empty()
+            } else {
+                LoadTelemetry::UNVERIFIED_ACTIVE_USAGE
+            },
             num_resident_tokens: record
                 .num_resident_tokens
                 .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
@@ -504,7 +509,8 @@ mod tests {
         assert_eq!(snapshot.kv_transfer_speed_gb_s, None);
         assert_eq!(snapshot.prefill_queue_reqs, Some(2));
         assert_eq!(snapshot.decode_queue_reqs, Some(1));
-        assert!(snapshot.is_placeholder);
+        assert!(!snapshot.is_placeholder);
+        assert_eq!(snapshot.active_kv_tokens(), None);
         assert_eq!(LoadRecord::dp_rank_count(&record), Some(2));
 
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -554,7 +560,12 @@ mod tests {
             };
             let snap = bad_rank.snapshot();
             assert_eq!((snap.token_usage, snap.utilization), (1.0, 1.0));
-            assert!(snap.is_placeholder);
+            assert_eq!(snap.active_kv_tokens(), None);
+            assert_eq!(
+                SchedulerLoadSnapshot::from(&bad_rank).active_kv_tokens(),
+                None
+            );
+            assert!(!snap.is_placeholder);
             assert_eq!(LoadRecord::dp_rank_count(&bad_rank), Some(1));
             let resp = WorkerLoadResponse {
                 dp_rank_count: 1,
@@ -565,8 +576,18 @@ mod tests {
             assert_eq!(resp.total_active_kv_tokens(), None);
         }
 
+        let full_finite = common::EngineLoad {
+            running_requests: 2,
+            max_total_num_tokens: Some(1_000),
+            token_usage: 1.0,
+            dp_rank_count: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(full_finite.snapshot().active_kv_tokens(), Some(1_000));
+
         for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
             let rec = common::EngineLoad {
+                max_total_num_tokens: Some(1_000),
                 token_usage: 0.5,
                 active_token_usage: Some(bad),
                 dp_rank_count: Some(1),
@@ -575,7 +596,8 @@ mod tests {
             let snap = rec.snapshot();
             assert_eq!(snap.active_token_usage, Some(1.0));
             assert_eq!(snap.token_usage, 0.5);
-            assert!(snap.is_placeholder);
+            assert_eq!(snap.active_kv_tokens(), None);
+            assert!(!snap.is_placeholder);
             assert_eq!(LoadRecord::dp_rank_count(&rec), Some(1));
         }
 
@@ -591,6 +613,7 @@ mod tests {
             let snap = explicit_active.snapshot();
             assert_eq!((snap.token_usage, snap.utilization), (1.0, 1.0));
             assert_eq!(snap.active_token_usage, Some(0.0));
+            assert_eq!(snap.active_kv_tokens(), Some(0));
             assert!(!snap.is_placeholder);
             assert_eq!(LoadRecord::dp_rank_count(&explicit_active), Some(1));
             let resp = WorkerLoadResponse {
@@ -601,12 +624,14 @@ mod tests {
             assert_eq!(resp.total_active_kv_tokens(), Some(0));
         }
         let legacy = common::EngineLoad {
+            max_total_num_tokens: Some(1_000),
             token_usage: f64::NEG_INFINITY,
             dp_rank_count: None,
             ..Default::default()
         };
         assert_eq!(legacy.snapshot().token_usage, 1.0);
-        assert!(legacy.snapshot().is_placeholder);
+        assert_eq!(legacy.snapshot().active_kv_tokens(), None);
+        assert!(!legacy.snapshot().is_placeholder);
         assert_eq!(LoadRecord::dp_rank_count(&legacy), None);
 
         // Genuine finite values pass through unchanged with intact telemetry and rank count.

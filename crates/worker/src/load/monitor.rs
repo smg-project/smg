@@ -1627,17 +1627,15 @@ impl<G: Generation> WorkerMonitor<G> {
             stated.seq = seq;
             let stamps = (sampled_at, received_at, fresh_at);
             stated.date(&mut report.loads[at], stamps, version);
-            let placeholder = report.loads[at].is_placeholder || advertised == Some(0);
-            report.loads[at].is_placeholder = placeholder;
-            stated.observe_at = placeholder
+            if let Some(width) = advertised {
+                report.loads[at].is_placeholder = width == 0;
+            }
+            stated.observe_at = report.loads[at]
+                .is_placeholder
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
-            stated.verification = if placeholder {
-                RankVerification::Unattested
-            } else {
-                RankVerification::from_push(advertised)
-            };
+            stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
                 if let Some(width) = advertised.filter(|&width| width > 0) {

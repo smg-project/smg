@@ -1940,7 +1940,7 @@ pub struct SchedulerLoadSnapshot {
     /// `regular`, `prefill`, `decode`, or `encode`. Set alongside `worker`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_type: Option<String>,
-    /// Filled before the rank reported its first snapshot, or when pushed active usage was non-finite.
+    /// The servicer filled this row before the rank reported its first snapshot.
     /// A legacy response without a marker keeps its original row count.
     #[serde(skip)]
     #[schemars(skip)]
@@ -2171,7 +2171,9 @@ impl SchedulerLoadSnapshot {
     /// (including PD decode transfer allocations), and exclude reclaimable
     /// prefix cache on engines that distinguish it.
     pub fn active_kv_tokens(&self) -> Option<u64> {
-        if self.max_total_num_tokens <= 0 {
+        if self.max_total_num_tokens <= 0
+            || self.kept.contains(LoadTelemetry::UNVERIFIED_ACTIVE_USAGE)
+        {
             return None;
         }
         let ratio = self.active_token_usage.unwrap_or(self.token_usage);
@@ -2206,6 +2208,12 @@ bitflags! {
     }
 }
 
+impl LoadTelemetry {
+    /// Internal `kept` mark for a row whose pushed active KV ratio was non-finite and failed
+    /// closed to `1.0`, kept outside `bitflags!` so `all()` stays on the six carried bits.
+    pub(crate) const UNVERIFIED_ACTIVE_USAGE: Self = Self::from_bits_retain(1 << 6);
+}
+
 /// A load record pushed on a worker's stream, as the worker's load report
 /// and its liveness read it. The wire's message implements this where it is
 /// declared, so the code that keeps the report names no wire type.
@@ -2229,7 +2237,12 @@ pub trait LoadRecord {
     /// caller's to set.
     fn snapshot(&self) -> SchedulerLoadSnapshot {
         let mut snapshot = self.fields();
-        snapshot.kept = LoadTelemetry::all().difference(self.telemetry());
+        let unverified = snapshot
+            .kept
+            .intersection(LoadTelemetry::UNVERIFIED_ACTIVE_USAGE);
+        snapshot.kept = LoadTelemetry::all()
+            .difference(self.telemetry())
+            .union(unverified);
         snapshot
     }
 

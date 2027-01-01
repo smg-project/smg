@@ -2809,7 +2809,7 @@ async fn unread_index_scopes_shadow_workers_label_only_workers_and_duplicate_tes
 }
 
 #[tokio::test]
-async fn unpinned_single_rank_nonfinite_usage_push_republishes_as_unverified_one_of_two() {
+async fn unpinned_single_rank_nonfinite_usage_push_keeps_rank_count_and_blocks_active_kv() {
     let (registry, monitor) = build_monitor();
     let worker = worker_with_mode(
         "grpc://nonfinite-unpinned.invalid:50051",
@@ -2832,11 +2832,16 @@ async fn unpinned_single_rank_nonfinite_usage_push_republishes_as_unverified_one
     let snap = monitor.load_snapshot();
     let (report, _) = snap.report(worker.url()).expect("report published");
     assert_eq!(report.loads.len(), 1);
-    assert_eq!(report.dp_rank_count, 2);
-    assert!(report.dp_rank_count_unverified);
-    assert!(report.loads[0].is_placeholder);
+    assert_eq!(report.dp_rank_count, 1);
+    assert!(!report.dp_rank_count_unverified);
+    assert!(!report.loads[0].is_placeholder);
     assert_eq!(report.loads[0].token_usage, 1.0);
+    assert_eq!(report.loads[0].active_kv_tokens(), None);
     assert_eq!(report.total_active_kv_tokens(), None);
+    assert_eq!(
+        report.decode_active_kv_tokens(&worker.metadata().spec),
+        None
+    );
 
     let good = common::EngineLoad {
         running_requests: 2,
@@ -2853,7 +2858,12 @@ async fn unpinned_single_rank_nonfinite_usage_push_republishes_as_unverified_one
     assert_eq!(report.dp_rank_count, 1);
     assert!(!report.dp_rank_count_unverified);
     assert!(!report.loads[0].is_placeholder);
+    assert_eq!(report.loads[0].active_kv_tokens(), Some(400));
     assert_eq!(report.total_active_kv_tokens(), Some(400));
+    assert_eq!(
+        report.decode_active_kv_tokens(&worker.metadata().spec),
+        Some(400)
+    );
 }
 
 #[tokio::test]
@@ -2951,14 +2961,140 @@ async fn nonfinite_push_with_inconsistent_rank_mask_preserves_peer_rank_and_over
     let snap = monitor.load_snapshot();
     let (report, _) = snap.report(worker.url()).expect("report published");
     assert_eq!(report.loads.len(), 2, "rank 1 must not be discarded");
-    assert!(report.loads[0].is_placeholder);
+    assert!(!report.loads[0].is_placeholder);
     assert_eq!(report.loads[0].token_usage, 1.0);
+    assert_eq!(report.loads[0].active_kv_tokens(), None);
     assert!(!report.loads[1].is_placeholder);
     assert_eq!(report.loads[1].num_waiting_reqs, 12);
-    assert!(report.dp_rank_count_unverified);
     assert_eq!(report.total_active_kv_tokens(), None);
     assert!(
         worker.is_overloaded(),
         "rank 1 waiting-request overload veto must remain active"
     );
+}
+
+#[tokio::test]
+async fn nonfinite_kv_ratio_preserves_complete_rank_count_and_pd_running_window() {
+    use crate::identity::running_window::{stated_running_window, StatedWindow};
+
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://nonfinite-pd-window.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = test_origin();
+    let rank0 = common::EngineLoad {
+        running_requests: 1,
+        max_running_requests: 4,
+        max_total_num_tokens: Some(1_000),
+        token_usage: 0.2,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let rank1 = common::EngineLoad {
+        running_requests: 1,
+        max_running_requests: 4,
+        max_total_num_tokens: Some(1_000),
+        token_usage: f64::NAN,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &rank0, t0);
+    monitor.apply_pushed_load(&worker, 1, &rank1, t0);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("report published");
+    assert_eq!(report.loads.len(), 2);
+    assert_eq!(report.dp_rank_count, 2);
+    assert!(!report.dp_rank_count_unverified);
+    assert!(report.lists_every_rank());
+    assert!(!report.loads[1].is_placeholder);
+    assert_eq!(stated_running_window(report), StatedWindow::Known(8));
+    assert_eq!(report.loads[1].token_usage, 1.0);
+    assert_eq!(report.loads[1].active_kv_tokens(), None);
+    assert_eq!(report.total_active_kv_tokens(), None);
+    assert!((report.effective_kv_pressure() - 0.6).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn healthy_poll_recovers_quiet_rank_after_nonfinite_push_and_sibling_push() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://nonfinite-poll-recovery.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = test_origin();
+    let bad0 = common::EngineLoad {
+        running_requests: 1,
+        max_total_num_tokens: Some(1_000),
+        token_usage: f64::NAN,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    let good1 = common::EngineLoad {
+        running_requests: 1,
+        max_total_num_tokens: Some(1_000),
+        token_usage: 0.4,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &bad0, t0);
+    monitor.apply_pushed_load(&worker, 1, &good1, t0);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("report published");
+    assert_eq!(report.loads[0].active_kv_tokens(), None);
+    assert_eq!(report.total_active_kv_tokens(), None);
+
+    let t_poll = t0 + Duration::from_millis(100);
+    let polled = WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: false,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                max_total_num_tokens: 1_000,
+                token_usage: 0.2,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 1,
+                max_total_num_tokens: 1_000,
+                token_usage: 0.4,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(&monitor, &worker, t_poll, polled);
+
+    let next1 = common::EngineLoad {
+        running_requests: 1,
+        max_total_num_tokens: Some(1_000),
+        token_usage: 0.5,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 1, &next1, t_poll + Duration::from_millis(50));
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("recovered report");
+    assert_eq!(report.dp_rank_count, 2);
+    assert!(!report.dp_rank_count_unverified);
+    assert_eq!(report.loads[0].active_kv_tokens(), Some(200));
+    assert_eq!(report.total_active_kv_tokens(), Some(700));
 }
