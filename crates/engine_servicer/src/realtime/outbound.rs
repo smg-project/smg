@@ -97,6 +97,7 @@ pub(super) struct OutboundQueue {
     terminal_slack_used: usize,
     max_terminal_slack: usize,
     terminal_queued: bool,
+    terminal_emitted: bool,
 }
 
 impl Drop for OutboundQueue {
@@ -112,7 +113,7 @@ impl OutboundQueue {
         control_capacity: usize,
         max_terminal_slack: usize,
     ) -> (Self, RealtimeSessionStream, oneshot::Receiver<()>) {
-        let (tx, rx) = mpsc::channel(capacity);
+        let (tx, rx) = mpsc::channel(capacity.max(1));
         let (disconnect_tx, disconnect_rx) = oneshot::channel();
         let terminal_tail = Arc::new(Mutex::new(VecDeque::new()));
         let queue = Self {
@@ -125,6 +126,7 @@ impl OutboundQueue {
             terminal_slack_used: 0,
             max_terminal_slack,
             terminal_queued: false,
+            terminal_emitted: false,
         };
         let stream = RealtimeSessionStream {
             rx,
@@ -227,6 +229,9 @@ impl OutboundQueue {
         if self.peer_closed {
             return PushOutcome::PeerClosed;
         }
+        if self.terminal_emitted || self.terminal_queued {
+            return PushOutcome::SeqOverflow;
+        }
         if !self.pending.is_empty() {
             let outcome = self.try_flush_pending();
             if !matches!(outcome, PushOutcome::Ok) {
@@ -238,6 +243,9 @@ impl OutboundQueue {
                 Ok(permit) => {
                     let (outcome, item) = encode_payload(&mut self.next_seq, payload);
                     permit.send(item);
+                    if matches!(outcome, PushOutcome::SeqOverflow) {
+                        (self.terminal_emitted, self.terminal_queued) = (true, true);
+                    }
                     return outcome;
                 }
                 Err(TrySendError::Closed(())) => {
@@ -292,8 +300,11 @@ impl OutboundQueue {
                     let Some(item) = self.pending.pop_front() else {
                         break;
                     };
+                    let is_status = matches!(item, QueuedItem::Status(_));
                     let outcome = Self::send_item(&mut self.next_seq, permit, item);
-                    if !matches!(outcome, PushOutcome::Ok) {
+                    if is_status || !matches!(outcome, PushOutcome::Ok) {
+                        (self.terminal_emitted, self.terminal_queued) = (true, true);
+                        self.pending.clear();
                         return outcome;
                     }
                 }
@@ -322,10 +333,16 @@ impl OutboundQueue {
             QueuedItem::Payload { payload, .. } => {
                 let (outcome, encoded) = encode_payload(&mut self.next_seq, payload);
                 permit.send(encoded);
+                if matches!(outcome, PushOutcome::SeqOverflow) {
+                    (self.terminal_emitted, self.terminal_queued) = (true, true);
+                    self.pending.clear();
+                }
                 outcome
             }
             QueuedItem::Status(status) => {
                 permit.send(Err(status));
+                self.terminal_emitted = true;
+                self.pending.clear();
                 PushOutcome::Ok
             }
         }
@@ -372,6 +389,7 @@ impl OutboundQueue {
                         let (outcome, item) = encode_payload(&mut self.next_seq, payload.clone());
                         permit.send(item);
                         if !matches!(outcome, PushOutcome::Ok) {
+                            self.terminal_emitted = true;
                             break;
                         }
                         continue;
@@ -404,6 +422,7 @@ impl OutboundQueue {
             match self.tx.try_reserve() {
                 Ok(permit) => {
                     permit.send(Err(status));
+                    self.terminal_emitted = true;
                     return;
                 }
                 Err(TrySendError::Closed(())) => {
@@ -417,6 +436,10 @@ impl OutboundQueue {
     }
 
     fn move_pending_to_tail(&mut self) {
+        if self.terminal_emitted {
+            self.pending.clear();
+            return;
+        }
         if self.peer_closed || self.pending.is_empty() {
             return;
         }
@@ -427,12 +450,14 @@ impl OutboundQueue {
                     let (outcome, encoded) = encode_payload(&mut self.next_seq, payload);
                     tail.push_back(encoded);
                     if !matches!(outcome, PushOutcome::Ok) {
+                        (self.terminal_emitted, self.terminal_queued) = (true, true);
                         self.pending.clear();
                         break;
                     }
                 }
                 QueuedItem::Status(status) => {
                     tail.push_back(Err(status));
+                    self.terminal_emitted = true;
                     self.pending.clear();
                     break;
                 }
@@ -484,7 +509,6 @@ impl OutboundQueue {
                 }
                 permit = reserve => {
                     if !matches!(self.flush_one_owned(permit), PushOutcome::Ok) {
-                        self.move_pending_to_tail();
                         return;
                     }
                 }
@@ -512,3 +536,7 @@ fn encode_payload(
         }),
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/realtime/outbound/tests.rs"]
+mod tests;

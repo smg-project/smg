@@ -918,3 +918,107 @@ fn an_address_bound_again_keeps_its_first_entry_a_name_in_linear_work() {
         );
     }
 }
+
+#[test]
+fn sanitize_tool_token_matches_expected_edge_cases() {
+    let cases = [
+        ("", "tool"),
+        ("_", "tool"),
+        ("___", "tool"),
+        ("---", "tool"),
+        ("!@#$%^&*()", "tool"),
+        (" \t\r\n ", "tool"),
+        ("é🚀中", "tool"),
+        ("search", "search"),
+        ("tool123", "tool123"),
+        ("FooBar9", "foobar9"),
+        ("A", "a"),
+        ("0", "0"),
+        ("___A___", "a"),
+        ("!0?", "0"),
+        ("éZ🚀", "z"),
+        ("__Foo-Bar__", "foo_bar"),
+        ("-_A.B/C_-", "a_b_c"),
+        ("éFooé", "foo"),
+        ("café", "caf"),
+        ("Ü_1-2_ß", "1_2"),
+        ("a__b", "a__b"),
+        ("a--b", "a__b"),
+        ("a_-_b", "a___b"),
+        ("a   b", "a___b"),
+        ("🚀aé🚀b中", "a__b"),
+        ("a\u{200B}b", "a_b"),
+        ("\0A\0B\0", "a_b"),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(sanitize_tool_token(input), expected, "input={input:?}");
+    }
+}
+
+#[test]
+fn sanitize_tool_token_matches_ascii_and_unicode_char_classification() {
+    let unicode_chars = ['é', 'Ü', 'ß', 'İ', '中', '🚀', '\u{200B}'];
+    for ch in (0u8..=127).map(char::from).chain(unicode_chars) {
+        let solo = ch.to_string();
+        let leading = format!("{ch}A");
+        let trailing = format!("A{ch}");
+        let internal = format!("A{ch}B");
+
+        if ch.is_ascii_alphanumeric() {
+            let lower = ch.to_ascii_lowercase();
+            assert_eq!(sanitize_tool_token(&solo), lower.to_string());
+            assert_eq!(sanitize_tool_token(&leading), format!("{lower}a"));
+            assert_eq!(sanitize_tool_token(&trailing), format!("a{lower}"));
+            assert_eq!(sanitize_tool_token(&internal), format!("a{lower}b"));
+        } else {
+            assert_eq!(sanitize_tool_token(&solo), "tool");
+            assert_eq!(sanitize_tool_token(&leading), "a");
+            assert_eq!(sanitize_tool_token(&trailing), "a");
+            assert_eq!(sanitize_tool_token(&internal), "a_b");
+        }
+    }
+}
+
+#[test]
+fn colliding_tool_names_expose_sanitized_server_and_tool_tokens() {
+    let orchestrator = McpOrchestrator::new_test();
+    insert_test_tool(&orchestrator, "s1", "!Run/Task!");
+    insert_test_tool(&orchestrator, "s2", "!Run/Task!");
+
+    let session = McpToolSession::new(
+        &orchestrator,
+        vec![
+            McpServerBinding {
+                label: "__My-Server__".to_string(),
+                server_key: "s1".to_string(),
+                allowed_tools: None,
+                list_error: None,
+                pool_key: None,
+            },
+            McpServerBinding {
+                label: "___".to_string(),
+                server_key: "s2".to_string(),
+                allowed_tools: None,
+                list_error: None,
+                pool_key: None,
+            },
+        ],
+        "test-request",
+    );
+
+    assert_eq!(
+        session
+            .exposed_name_by_qualified()
+            .get(&QualifiedToolName::new("s1", "!Run/Task!"))
+            .map(String::as_str),
+        Some("mcp_my_server_run_task")
+    );
+    assert_eq!(
+        session
+            .exposed_name_by_qualified()
+            .get(&QualifiedToolName::new("s2", "!Run/Task!"))
+            .map(String::as_str),
+        Some("mcp_tool_run_task")
+    );
+}

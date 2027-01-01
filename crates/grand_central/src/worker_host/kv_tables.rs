@@ -851,6 +851,38 @@ impl KvTables {
             .map_or(0, |held| held.index.chain.worker_block_count(held.worker))
     }
 
+    /// Leading matching blocks per worker row for `model` against `hashes`.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {
+        let (index, rows) = {
+            let table = self.table.lock();
+            let Some(ModelIndex { index, .. }) = table.indexes.get(model) else {
+                return Vec::new();
+            };
+            let rows: FxHashMap<u32, WorkerId> = table
+                .lanes
+                .iter()
+                .filter(|(_, entry)| &*entry.model == model)
+                .filter_map(|(id, entry)| Some((entry.lane.lock().held.as_ref()?.worker, *id)))
+                .collect();
+            (Arc::clone(index), rows)
+        };
+        let mut held = Vec::new();
+        index.chain.score_into(
+            hashes,
+            |hash| *hash,
+            false,
+            |worker, blocks| {
+                if let Some(id) = rows.get(&worker) {
+                    held.push((*id, blocks));
+                }
+            },
+        );
+        held.sort_unstable();
+        held
+    }
+
     #[cfg(feature = "controller")]
     pub(crate) fn index_entries(&self) -> Vec<(Box<str>, usize)> {
         let indexes: Vec<(Box<str>, Arc<Index>)> = {

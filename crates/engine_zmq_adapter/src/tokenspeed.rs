@@ -632,10 +632,20 @@ impl RankIndices {
                 .collect();
             return Self::from_slots(slots, decode);
         }
-        let mut indices: Vec<u32> = engines
+        let Some(mut indices) = engines
             .iter()
-            .filter_map(|engine| engine.engine_id.engine_index())
-            .collect();
+            .map(|engine| engine.engine_id.engine_index())
+            .collect::<Option<Vec<u32>>>()
+        else {
+            let declared_ranks: Vec<u32> = declared.iter().map(|&(rank, _)| rank).collect();
+            warn!(
+                peers = engines.len(),
+                ?declared_ranks,
+                "TokenSpeed peers have an opaque identity without declared ranks 0..n-1; \
+                 omitting rank loads"
+            );
+            return Self::from_slots(Vec::new(), decode);
+        };
         indices.sort_unstable();
         Self::from_indices(indices, decode)
     }
@@ -2268,21 +2278,20 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn rank_indices_and_loads_follow_declared_ranks_with_opaque_identities() {
-        use engine_zmq_client::EngineId;
+    fn encode_peer(engine_id: EngineId, rank: u32) -> ConnectedEngine {
+        let mut ready_response = default_ready_response();
+        ready_response.data_parallel_rank = rank;
+        ready_response.request_types = vec![REQUEST_KIND_ENCODE.to_string()];
+        ConnectedEngine {
+            engine_id,
+            ready_response,
+        }
+    }
+
+    fn running_by_rank(ranks: &RankIndices) -> Vec<(i32, i32)> {
         use openai_protocol::worker::SchedulerLoadSnapshot;
 
-        let peer = |engine_id: EngineId, rank: u32| {
-            let mut ready_response = default_ready_response();
-            ready_response.data_parallel_rank = rank;
-            ready_response.request_types = vec![REQUEST_KIND_ENCODE.to_string()];
-            ConnectedEngine {
-                engine_id,
-                ready_response,
-            }
-        };
-        let load_of = |index: u32| {
+        loads_by_rank(ranks, |index| {
             Some(ObservedRankLoad {
                 snapshot: SchedulerLoadSnapshot {
                     dp_rank: i32::try_from(index).unwrap(),
@@ -2291,17 +2300,64 @@ pub(crate) mod tests {
                 },
                 waiting_uncached_tokens: None,
             })
-        };
-        let running = |ranks: &RankIndices| -> Vec<(i32, i32)> {
-            loads_by_rank(ranks, load_of)
-                .into_iter()
-                .map(|row| (row.snapshot.dp_rank, row.snapshot.num_running_reqs))
-                .collect()
+        })
+        .into_iter()
+        .map(|row| (row.snapshot.dp_rank, row.snapshot.num_running_reqs))
+        .collect()
+    }
+
+    fn capture_tokenspeed_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::{
+            fmt::Write as _,
+            sync::{Arc, Mutex},
         };
 
+        use tracing::{
+            field::{Field, Visit},
+            span,
+            subscriber::{self, NoSubscriber},
+            Dispatch, Event, Metadata, Subscriber,
+        };
+
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, " {}={value:?}", field.name()).unwrap();
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "engine_zmq_adapter::tokenspeed"
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        // Keep a second live dispatcher so tracing-core cannot cache the warn!
+        // callsite as disabled on another parallel test thread.
+        let _second = Dispatch::new(NoSubscriber::new());
+        let out = subscriber::with_default(Capture(Arc::clone(&events)), f);
+        let logged = events.lock().unwrap().clone();
+        (out, logged)
+    }
+
+    #[test]
+    fn rank_indices_and_loads_follow_declared_ranks_with_opaque_identities() {
         let mixed = TokenSpeedHandshakes::declared(&[
-            peer(EngineId::from_engine_index(4), 1),
-            peer(EngineId::from(b"enc-b"), 0),
+            encode_peer(EngineId::from_engine_index(4), 1),
+            encode_peer(EngineId::from(b"enc-b"), 0),
         ]);
         assert_eq!(
             mixed.encoders,
@@ -2320,14 +2376,14 @@ pub(crate) mod tests {
             "mixed group rank mapping"
         );
         assert_eq!(
-            running(&mixed.ranks),
+            running_by_rank(&mixed.ranks),
             vec![(0, 1), (1, 41)],
             "mixed group rank loads"
         );
 
         let opaque = TokenSpeedHandshakes::declared(&[
-            peer(EngineId::from(b"enc-a"), 1),
-            peer(EngineId::from(b"enc-b"), 0),
+            encode_peer(EngineId::from(b"enc-a"), 1),
+            encode_peer(EngineId::from(b"enc-b"), 0),
         ]);
         assert_eq!(
             opaque.encoders,
@@ -2344,56 +2400,18 @@ pub(crate) mod tests {
             "all-opaque group rank mapping"
         );
         assert_eq!(
-            running(&opaque.ranks),
+            running_by_rank(&opaque.ranks),
             vec![(0, 1), (1, 11)],
             "all-opaque group rank loads"
         );
 
         // Colliding wire key: indexed(0) at rank 1 and opaque enc-b at rank 0 both map to 0.
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let colliding = {
-            use std::fmt::Write as _;
-
-            use tracing::{
-                field::{Field, Visit},
-                span, Event, Metadata, Subscriber,
-            };
-
-            struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-            struct Fields(String);
-            impl Visit for Fields {
-                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                    write!(self.0, " {}={value:?}", field.name()).unwrap();
-                }
-            }
-            impl Subscriber for Capture {
-                fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                    metadata.target() == "engine_zmq_adapter::tokenspeed"
-                }
-                fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-                    span::Id::from_u64(1)
-                }
-                fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-                fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-                fn event(&self, event: &Event<'_>) {
-                    let mut fields = Fields(String::new());
-                    event.record(&mut fields);
-                    self.0.lock().unwrap().push(fields.0);
-                }
-                fn enter(&self, _: &span::Id) {}
-                fn exit(&self, _: &span::Id) {}
-            }
-
-            // Keep a second live dispatcher so tracing-core cannot cache the warn!
-            // callsite as disabled on another parallel test thread.
-            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-            tracing::subscriber::with_default(Capture(std::sync::Arc::clone(&events)), || {
-                RankIndices::of(&[
-                    peer(EngineId::from_engine_index(0), 1),
-                    peer(EngineId::from(b"enc-b"), 0),
-                ])
-            })
-        };
+        let (colliding, logged) = capture_tokenspeed_warnings(|| {
+            RankIndices::of(&[
+                encode_peer(EngineId::from_engine_index(0), 1),
+                encode_peer(EngineId::from(b"enc-b"), 0),
+            ])
+        });
         assert_eq!(
             (
                 colliding.len(),
@@ -2403,8 +2421,7 @@ pub(crate) mod tests {
             ),
             (2, None, None, None)
         );
-        assert!(running(&colliding).is_empty());
-        let logged = events.lock().unwrap();
+        assert!(running_by_rank(&colliding).is_empty());
         assert_eq!(
             logged.len(),
             1,
@@ -2416,11 +2433,182 @@ pub(crate) mod tests {
             logged[0]
         );
 
-        let invalid = RankIndices::of(&[
-            peer(EngineId::from(b"enc-a"), 0),
-            peer(EngineId::from(b"enc-b"), 0),
-        ]);
+        let (invalid, invalid_logged) = capture_tokenspeed_warnings(|| {
+            RankIndices::of(&[
+                encode_peer(EngineId::from(b"enc-a"), 0),
+                encode_peer(EngineId::from(b"enc-b"), 0),
+            ])
+        });
         assert_eq!(invalid.len(), 0, "non-permutation opaque group");
+        assert!(
+            invalid.load_keys().is_empty(),
+            "non-permutation opaque group"
+        );
+        assert_eq!(
+            invalid_logged.len(),
+            1,
+            "expected one non-permutation warning: {invalid_logged:?}"
+        );
+        assert!(
+            invalid_logged[0].contains("peers=2")
+                && invalid_logged[0].contains("declared_ranks=[0, 0]"),
+            "warning must name peers and declared_ranks: {:?}",
+            invalid_logged[0]
+        );
+    }
+
+    #[test]
+    fn non_permutation_rank_fallback_omits_mixed_opaque_loads_and_keeps_indexed_order() {
+        let enc_a = || EngineId::from(b"enc-a");
+        let enc_b = || EngineId::from(b"enc-b");
+        let idx = EngineId::from_engine_index;
+
+        let exact_indexed =
+            TokenSpeedHandshakes::declared(&[encode_peer(idx(4), 1), encode_peer(idx(3), 0)]);
+        assert_eq!(
+            exact_indexed.encoders,
+            [idx(3), idx(4)],
+            "exact all-indexed permutation encoders"
+        );
+        assert_eq!(
+            running_by_rank(&exact_indexed.ranks),
+            vec![(0, 31), (1, 41)],
+            "exact all-indexed permutation loads"
+        );
+
+        let single_opaque = TokenSpeedHandshakes::declared(&[encode_peer(enc_a(), 0)]);
+        assert_eq!(
+            single_opaque.encoders,
+            [enc_a()],
+            "single opaque rank-0 encoder"
+        );
+        assert_eq!(
+            running_by_rank(&single_opaque.ranks),
+            vec![(0, 1)],
+            "single opaque rank-0 load"
+        );
+
+        let mixed_non_perm_cases = [
+            (
+                "duplicate rank 0 opaque first",
+                vec![(enc_a(), 0), (idx(120), 0)],
+                "declared_ranks=[0, 0]",
+            ),
+            (
+                "duplicate rank 0 indexed first",
+                vec![(idx(4), 0), (enc_a(), 0)],
+                "declared_ranks=[0, 0]",
+            ),
+            (
+                "duplicate rank 0 three peers",
+                vec![(enc_a(), 0), (idx(120), 0), (idx(121), 1)],
+                "declared_ranks=[0, 0, 1]",
+            ),
+            (
+                "partial missing rank 1",
+                vec![(enc_a(), 0), (idx(120), 2)],
+                "declared_ranks=[0, 2]",
+            ),
+            (
+                "partial missing rank 0",
+                vec![(idx(4), 1), (enc_a(), 2)],
+                "declared_ranks=[1, 2]",
+            ),
+            (
+                "out-of-range rank 2",
+                vec![(enc_a(), 2), (idx(120), 0)],
+                "declared_ranks=[0, 2]",
+            ),
+            (
+                "out-of-range u32::MAX",
+                vec![(enc_a(), u32::MAX), (idx(120), 0)],
+                "declared_ranks=[0, 4294967295]",
+            ),
+            (
+                "all-opaque missing rank 1",
+                vec![(enc_a(), 0), (enc_b(), 2)],
+                "declared_ranks=[0, 2]",
+            ),
+            (
+                "single opaque out-of-range rank 2",
+                vec![(enc_a(), 2)],
+                "declared_ranks=[2]",
+            ),
+        ];
+
+        for (label, specs, expected_ranks_field) in &mixed_non_perm_cases {
+            let engines: Vec<_> = specs
+                .iter()
+                .map(|(id, rank)| encode_peer(id.clone(), *rank))
+                .collect();
+            let expected_encoders: Vec<_> = specs.iter().map(|(id, _)| id.clone()).collect();
+            let declared = TokenSpeedHandshakes::declared(&engines);
+            assert_eq!(declared.encoders, expected_encoders, "{label}: encoders");
+            assert_eq!(declared.ranks.len(), 0, "{label}: ranks must be empty");
+            assert_eq!(declared.ranks.index_of(0), None, "{label}: index_of(0)");
+            assert!(
+                declared.ranks.load_keys().is_empty(),
+                "{label}: load_keys must be empty"
+            );
+            assert!(
+                running_by_rank(&declared.ranks).is_empty(),
+                "{label}: loads_by_rank must be empty"
+            );
+            for (id, _) in specs {
+                if let Some(engine_index) = id.engine_index() {
+                    assert_eq!(
+                        declared.ranks.rank_of_index(engine_index),
+                        None,
+                        "{label}: rank_of_index({engine_index})"
+                    );
+                }
+            }
+            let (ranks, logged) = capture_tokenspeed_warnings(|| RankIndices::of(&engines));
+            assert_eq!(ranks.len(), 0, "{label}: captured ranks len");
+            assert_eq!(logged.len(), 1, "{label}: expected one warning: {logged:?}");
+            let expected_peers_field = format!("peers={}", engines.len());
+            assert!(
+                logged[0].contains(&expected_peers_field)
+                    && logged[0].contains(expected_ranks_field),
+                "{label}: warning must name peers and declared_ranks: {:?}",
+                logged[0]
+            );
+        }
+
+        let indexed_non_perm_cases = [
+            (
+                "all-indexed duplicate",
+                vec![(4u32, 0u32), (3, 0)],
+                vec![3, 4],
+            ),
+            ("all-indexed gap", vec![(4, 0), (3, 2)], vec![3, 4]),
+            ("all-indexed out-of-range", vec![(4, 2), (3, 3)], vec![3, 4]),
+            ("single indexed out-of-range", vec![(5, 2)], vec![5]),
+        ];
+        for (label, specs, expected_order) in indexed_non_perm_cases {
+            let engines: Vec<_> = specs
+                .iter()
+                .map(|&(index, rank)| encode_peer(idx(index), rank))
+                .collect();
+            let declared = TokenSpeedHandshakes::declared(&engines);
+            let expected_encoders: Vec<_> = expected_order.iter().copied().map(idx).collect();
+            let expected_loads: Vec<_> = expected_order
+                .iter()
+                .enumerate()
+                .map(|(rank, &index)| (rank as i32, index as i32 * 10 + 1))
+                .collect();
+            assert_eq!(declared.encoders, expected_encoders, "{label}: encoders");
+            assert_eq!(
+                declared.ranks,
+                RankIndices::new(expected_order),
+                "{label}: ranks"
+            );
+            assert_eq!(
+                running_by_rank(&declared.ranks),
+                expected_loads,
+                "{label}: loads_by_rank"
+            );
+        }
     }
 
     #[test]
