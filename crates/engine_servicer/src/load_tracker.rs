@@ -12,6 +12,8 @@ use std::{
 
 use engine_zmq_client::LoadSignal;
 use rustc_hash::FxHashMap;
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::servicer::WireState;
@@ -44,9 +46,25 @@ pub(crate) struct LoadEstimate {
     pub cache_hit_rate: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueuedTokens {
+    Prompt(u32),
+    /// Already local uncached work (e.g. a PD decode tail): not discounted by `hit_rate`.
+    Uncached(u32),
+}
+
+impl QueuedTokens {
+    fn expected_uncached(self, hit_rate: f64) -> f64 {
+        match self {
+            Self::Prompt(tokens) => f64::from(tokens) * (1.0 - hit_rate),
+            Self::Uncached(tokens) => f64::from(tokens),
+        }
+    }
+}
+
 struct Pending {
     request_id: Arc<str>,
-    prompt_tokens: u32,
+    tokens: QueuedTokens,
     rank: i32,
     active: bool,
 }
@@ -143,6 +161,8 @@ pub(crate) struct LoadTracker {
     epoch: Instant,
     /// Bumped after every write here: a stream reads when figures may have moved.
     signal: LoadSignal,
+    #[cfg(test)]
+    before_submitted_lock: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 #[cfg(test)]
@@ -159,6 +179,8 @@ impl LoadTracker {
             pending_count: AtomicUsize::new(0),
             epoch: Instant::now(),
             signal,
+            #[cfg(test)]
+            before_submitted_lock: Mutex::default(),
         }
     }
 
@@ -167,12 +189,27 @@ impl LoadTracker {
     }
 
     pub(crate) fn submitted(&self, rank: i32, request_id: &Arc<str>, prompt_tokens: u32) {
+        self.submitted_queued(rank, request_id, QueuedTokens::Prompt(prompt_tokens));
+    }
+
+    pub(crate) fn submitted_queued(&self, rank: i32, request_id: &Arc<str>, tokens: QueuedTokens) {
+        #[cfg(test)]
+        {
+            let tx = self
+                .before_submitted_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+        }
         let mut guard = self.lock();
         let inner = &mut *guard;
         let seq = inner.pending_head + inner.pending.len() as u64;
         inner.pending.push_back(Pending {
             request_id: Arc::clone(request_id),
-            prompt_tokens,
+            tokens,
             rank,
             active: true,
         });
@@ -373,7 +410,7 @@ impl LoadTracker {
             .rev()
             .filter(|pending| pending.active && pending.rank == rank)
             .take(waiting)
-            .map(|pending| f64::from(pending.prompt_tokens) * (1.0 - hit_rate))
+            .map(|pending| pending.tokens.expected_uncached(hit_rate))
             .sum();
         LoadEstimate {
             queued_token_work: queued.round().clamp(0.0, f64::from(i32::MAX)) as i32,
@@ -416,6 +453,39 @@ impl LoadTracker {
             .get(&rank)
             .map_or(0, |figures| figures.prefills.len())
     }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> impl Drop + '_ {
+        self.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_submitted_lock_for_test(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self
+            .before_submitted_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_intervals(&self, rank: i32) -> Vec<(f64, f64)> {
+        self.lock().ranks.get(&rank).map_or_default(|figures| {
+            figures
+                .prefills
+                .iter()
+                .map(|entry| (entry.start, entry.end))
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn now_secs(&self) -> f64 {
+        Instant::now()
+            .saturating_duration_since(self.epoch)
+            .as_secs_f64()
+    }
 }
 
 /// The interval holds more than the prefill (wire hops, queue, bootstrap, KV transfer), so the
@@ -441,6 +511,10 @@ impl PrefillProbe {
     pub(crate) fn defer(mut self) -> Self {
         self.deferred = self.started.is_some();
         self
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.started = None;
     }
 
     pub(crate) fn first_output(
@@ -545,6 +619,10 @@ impl ChoiceLoad {
         if let Some((tokens, start, end)) = self.probe.provisional.take().filter(|_| self.counted) {
             self.probe.fired = loads.prefill_observed(self.rank, tokens, start, end);
         }
+    }
+
+    pub(crate) fn disarm_prefill_probe(&mut self) {
+        self.probe.disarm();
     }
 
     pub(crate) fn count_prompt(

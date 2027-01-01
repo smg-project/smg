@@ -579,7 +579,7 @@ def _stats(running, waiting, usage):
 
 @pytest.mark.parametrize("shape", ["aggregated_logger", "per_engine_loggers"])
 def test_pushed_loads_match_polled_loads_for_each_global_rank(shape):
-    """Push and poll share global ranks, skipped queues and rank-local estimates."""
+    """Push and poll share global ranks, runnable queues and rank-local estimates."""
     from types import SimpleNamespace
 
     from smg_grpc_proto import vllm_engine_pb2
@@ -611,6 +611,8 @@ def test_pushed_loads_match_polled_loads_for_each_global_rank(shape):
             expected.dp_rank_mask = (1 << 4) | (1 << 5)
         assert servicer._load_record(load.dp_rank) == expected
         assert lookup(load.dp_rank) == expected
+    assert servicer._load_record(4).waiting_requests == 2
+    assert servicer._load_record(5).waiting_requests == 1
     assert servicer._load_record(4).waiting_uncached_tokens == 100
     assert servicer._load_record(5).waiting_uncached_tokens == 300
     assert servicer._load_record(None) is None

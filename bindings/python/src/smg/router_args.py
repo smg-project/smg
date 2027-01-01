@@ -2682,8 +2682,9 @@ class RouterArgs:
                 " responses. -1 (default) bounds single-model standalone fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
                 " (unstated peers take the reporting mean; fallback 1024/core,"
-                " min 4096, when none reports, multi-model, labeled pools,"
-                " holding spec, or controller); 0 disables it."
+                " min 4096, when none reports, multi-model, labeled pools, or"
+                " controller; disabled process-wide while any bound scheduler"
+                " holds); 0 disables it."
             ),
         )
         rate_limit_group.add_argument(
@@ -2708,7 +2709,8 @@ class RouterArgs:
             help=(
                 "Sustained admission rate in requests per second, bursting up"
                 " to --max-concurrent-requests, which keeps bounding standing"
-                " concurrency. Unset or 0 = no rate limit."
+                " concurrency (except -1 beside a policy spec scheduler)."
+                " Unset or 0 = no rate limit."
             ),
         )
         rate_limit_group.add_argument(
