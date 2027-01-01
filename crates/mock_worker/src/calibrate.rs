@@ -1656,7 +1656,7 @@ where
                     } {
                         batched_prefill.clear();
                         let reason = format!(
-                            "batched prefill sweep fell by {drop_ms:.4} ms over {span_x:.0} tokens (raw slope {raw_slope:.6} ms/token, exceeding {FLAT_REL:.0e} * mean {mean_y:.2} ms); rerun with more --repeats or burst sizes further apart"
+                            "batched prefill sweep fell by {drop_ms:.3e} ms over {span_x:.1} tokens (raw slope {raw_slope:.3e} ms/token, exceeding {FLAT_REL:.0e} * mean {mean_y:.2} ms); rerun with more --repeats or burst sizes further apart"
                         );
                         let _ = writeln!(log, "note: {reason}: omitted prefill_pass_ms");
                         batched_prefill_failure = Some(reason);
@@ -6460,7 +6460,7 @@ note: no decode points: wrote default decode polynomial
         .await
         .expect("falling batched sweep returns FitOutput");
         assert!(falling.json.get("prefill_pass_ms").is_none());
-        let want_neg_msg = "batched prefill sweep fell by 10.0000 ms over 2048 tokens (raw slope -0.004883 ms/token, exceeding 1e-9 * mean 55.00 ms); rerun with more --repeats or burst sizes further apart";
+        let want_neg_msg = "batched prefill sweep fell by 1.000e1 ms over 2048.0 tokens (raw slope -4.883e-3 ms/token, exceeding 1e-9 * mean 55.00 ms); rerun with more --repeats or burst sizes further apart";
         assert_eq!(
             falling.batched_prefill_failure.as_deref(),
             Some(want_neg_msg)
@@ -6641,8 +6641,105 @@ note: no decode points: wrote default decode polynomial
         assert_eq!(
             small_fall.batched_prefill_failure.as_deref(),
             Some(
-                "batched prefill sweep fell by 0.0001 ms over 2048 tokens (raw slope -0.000000 ms/token, exceeding 1e-9 * mean 100.00 ms); rerun with more --repeats or burst sizes further apart"
+                "batched prefill sweep fell by 1.000e-4 ms over 2048.0 tokens (raw slope -4.883e-8 ms/token, exceeding 1e-9 * mean 100.00 ms); rerun with more --repeats or burst sizes further apart"
             )
+        );
+
+        // (e) drop just above FLAT_REL * mean (2e-7 ms vs 1e-7 ms bound) -> neither drop nor slope prints as zero.
+        let mut edge_log = Vec::new();
+        let edge_fall = run_with_sweeps(
+            &two_pt_cfg,
+            7,
+            &mut edge_log,
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = match k {
+                    1 => 40.0,
+                    2 => 100.0,
+                    _ => 100.0 - 2e-7,
+                };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 1024))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("just-above-bound fall returns FitOutput");
+        assert!(edge_fall.json.get("prefill_pass_ms").is_none());
+        let want_edge_msg = "batched prefill sweep fell by 2.000e-7 ms over 2048.0 tokens (raw slope -9.766e-11 ms/token, exceeding 1e-9 * mean 100.00 ms); rerun with more --repeats or burst sizes further apart";
+        assert_eq!(
+            edge_fall.batched_prefill_failure.as_deref(),
+            Some(want_edge_msg)
+        );
+        let edge_text = String::from_utf8(edge_log).expect("utf8");
+        assert!(
+            edge_text.contains(&format!("note: {want_edge_msg}: omitted prefill_pass_ms")),
+            "{edge_text}"
+        );
+
+        // (f) fractional 0.5-token median span -> span preserves its decimal place instead of printing 0.
+        let mut frac_cfg = fixed_cfg(vec![128, 1024], 2, None);
+        frac_cfg.batched_prefill_batches = Some(vec![2, 4]);
+        frac_cfg.batched_prefill_length = 1024;
+        let seen_k4 = Arc::new(AtomicUsize::new(0));
+        let seen_k4_cb = Arc::clone(&seen_k4);
+        let mut frac_log = Vec::new();
+        let frac_fall = run_with_sweeps(
+            &frac_cfg,
+            7,
+            &mut frac_log,
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| {
+                let k = burst.len();
+                let rep = if k == 4 {
+                    seen_k4_cb.fetch_add(1, AtomicOrdering::SeqCst)
+                } else {
+                    0
+                };
+                async move {
+                    let (pass_ms, tokens): (f64, Vec<u32>) = match k {
+                        1 => (40.0, vec![1024]),
+                        2 => (100.0, vec![1024, 1024]),
+                        _ => (
+                            100.0 - 2e-7,
+                            if rep == 0 {
+                                vec![512, 512, 512, 512]
+                            } else {
+                                vec![512, 512, 512, 513]
+                            },
+                        ),
+                    };
+                    Ok(BatchedPrefillWave {
+                        opener_first_ms: 60.0,
+                        opener_finished_before_burst: false,
+                        burst: tokens
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, n)| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, n))
+                            .collect(),
+                    })
+                }
+            },
+        )
+        .await
+        .expect("fractional-span fall returns FitOutput");
+        assert!(frac_fall.json.get("prefill_pass_ms").is_none());
+        let want_frac_msg = "batched prefill sweep fell by 2.000e-7 ms over 0.5 tokens (raw slope -4.000e-7 ms/token, exceeding 1e-9 * mean 100.00 ms); rerun with more --repeats or burst sizes further apart";
+        assert_eq!(
+            frac_fall.batched_prefill_failure.as_deref(),
+            Some(want_frac_msg)
+        );
+        let frac_text = String::from_utf8(frac_log).expect("utf8");
+        assert!(
+            frac_text.contains(&format!("note: {want_frac_msg}: omitted prefill_pass_ms")),
+            "{frac_text}"
         );
     }
 
