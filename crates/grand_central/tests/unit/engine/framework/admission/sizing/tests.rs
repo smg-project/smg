@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst},
     Arc,
 };
 
@@ -27,6 +27,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         worker: (WorkerId(id), 0, 1),
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
+        prov_levels: AtomicU8::new(0),
         judging: ReentrantMutex::new(()),
     })
 }

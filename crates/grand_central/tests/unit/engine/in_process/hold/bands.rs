@@ -1507,3 +1507,115 @@ fn two_limit_deeper_veto_never_admits_lower_band_when_higher_band_closes() {
         "both 54% and 50% close monotonically at (49, 44)"
     );
 }
+
+#[test]
+fn peer_recovering_missing_signal_arms_narrow_cap_in_both_visit_orders() {
+    use smg_worker::{
+        load::state::one_rank_load_reqs_only,
+        worker::{NamedValue, WorkerLoadResponse},
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "signal.x" }, { "name": "sent.requests" }],
+        }],
+    });
+    let mut doc = narrow_reopen_doc(load_limits);
+    doc.signals.insert(
+        "x".to_owned(),
+        serde_json::from_value(json!({ "unit": "reqs", "max_age_ms": 60_000 })).expect("signal"),
+    );
+    let engine = hosted(&doc);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 2-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |vals: [Option<f64>; 2]| {
+        now += Duration::from_secs(1);
+        let entries = list
+            .iter()
+            .zip(vals)
+            .map(|(w, val)| {
+                let mut load = WorkerLoadResponse {
+                    sampled_at: Some(now),
+                    ..one_rank_load_reqs_only(0, 0.0, 0.0)
+                };
+                if let Some(value) = val {
+                    load.loads[0].values.push(NamedValue {
+                        name: "x".into(),
+                        unit: "reqs".into(),
+                        value,
+                        age_ms: None,
+                    });
+                }
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+
+    // Cover both visit orders: [50, missing] -> [45, 50] and [missing, 50] -> [50, 45].
+    for (before, after, open_idx) in [
+        ([Some(50.0), None], [Some(45.0), Some(50.0)], 0),
+        ([None, Some(50.0)], [Some(50.0), Some(45.0)], 1),
+    ] {
+        report(before);
+        report(after);
+        let first = place(-100).expect("reopened worker takes first lower-band arrival");
+        assert_eq!(first.worker.url(), list[open_idx].url());
+        let Err(Unplaced::Held(t)) = place(-100) else {
+            panic!("W{open_idx} must keep narrow cap when peer recovers missing signal");
+        };
+        engine.give_up(t, ReleaseReason::ClientGone);
+        drop(first);
+    }
+}
+
+#[test]
+fn earlier_narrow_reopen_closed_by_wide_publication_reconciles_to_full_ceiling() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 112,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    });
+    let engine = hosted(&narrow_reopen_doc(load_limits));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 16-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |loads: &[i32; 16]| {
+        now += Duration::from_secs(1);
+        let rows: Vec<_> = list.iter().zip(loads).map(|(w, &r)| (w, r)).collect();
+        engine.admitted_loads(&running_snapshot(&rows, now), now);
+    };
+
+    // Pub 1: W0 reopens alone (1 of 16, narrow).
+    report(&[56; 16]);
+    let mut one_open = [52; 16];
+    one_open[0] = 50;
+    report(&one_open);
+
+    // Pub 2: W0 rises to 51 while W1..W8 reopen to 50 (wide: 9 of 16 below ceiling 56).
+    let mut wide = [52; 16];
+    wide[0] = 51;
+    wide[1..=8].fill(50);
+    report(&wide);
+
+    let mut placed = Vec::new();
+    while let Ok(p) = place(-100) {
+        placed.push(p);
+        assert!(placed.len() <= 60, "bounded capacity");
+    }
+    assert_eq!(
+        placed.len(),
+        53,
+        "W0 at 51 must reconcile open under wide settlement (5 + 8*6 = 53 placements)"
+    );
+    drop(placed);
+}

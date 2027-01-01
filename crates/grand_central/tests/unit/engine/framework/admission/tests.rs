@@ -1264,6 +1264,43 @@ thread_local! {
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_SETTLE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_FLUSH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_REOPEN_CAS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_MOVED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_FREE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_reopen_cas_step(reopened: bool) {
+    if reopened {
+        if let Some(step) = AT_THE_REOPEN_CAS.try_with(RefCell::take).ok().flatten() {
+            step();
+        }
+    }
+}
+
+pub(super) fn at_the_reopen_cas(step: impl FnOnce() + 'static) {
+    AT_THE_REOPEN_CAS.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_moved_step() {
+    if let Some(step) = AT_THE_MOVED.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+pub(super) fn at_the_moved(step: impl FnOnce() + 'static) {
+    AT_THE_MOVED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_free_step(positive: bool) {
+    if positive {
+        if let Some(step) = AT_THE_FREE.try_with(RefCell::take).ok().flatten() {
+            step();
+        }
+    }
+}
+
+pub(super) fn at_the_free(step: impl FnOnce() + 'static) {
+    AT_THE_FREE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn run_the_settle_step() {

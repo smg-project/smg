@@ -516,9 +516,8 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
-    /// Ready, counted workers participating in `queue_rules` on this pool (matches `free`).
-    counted: AtomicI32,
-    /// Bumped when a lowered level (`level - 1`) reaches wide-open capacity, expiring narrow reopens.
+    /// Packed `[counted | free | prov]` per lowered level and wide-open generation.
+    narrow: [AtomicU64; BandEntries::MOST],
     wide_gen: [AtomicU64; BandEntries::MOST],
     /// `free` without the workers that only a request limit refuses, where such a limit stands.
     usable: [AtomicI32; BandEntries::LEVELS],
@@ -527,6 +526,30 @@ struct PoolRoom {
     turns_out: AtomicU32,
     /// Only sized ticket orders consult the members; `Since::gone` or `Member::drop` unregisters.
     sizing: Option<Box<Sizing>>,
+}
+
+struct WideScope<'a>(&'a [Known]);
+
+impl Drop for WideScope<'_> {
+    fn drop(&mut self) {
+        for k in self.0 {
+            k.load_limits.end_wide(None);
+        }
+    }
+}
+
+fn begin_wide(known: &[Known]) -> WideScope<'_> {
+    for k in known.iter().filter(|k| k.load_limits.hold.entries.lowers()) {
+        k.load_limits.reconcile.lock().0 = true;
+    }
+    WideScope(known)
+}
+
+fn finish_wide(s: WideScope<'_>, w: &FxHashMap<Key, Held>) -> bool {
+    let k = s.0;
+    std::mem::forget(s);
+    k.iter()
+        .fold(false, |a, k| a | k.load_limits.end_wide(Some(w)))
 }
 
 #[derive(Debug)]
@@ -675,6 +698,7 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    reconcile: Mutex<(bool, Vec<Key>)>,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
 }
@@ -780,6 +804,7 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            reconcile: Mutex::default(),
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
         }
@@ -1219,14 +1244,12 @@ pub(super) struct Since {
     load: Arc<WorkerLoad>,
     unobservable: bool,
     sizing_slot: AtomicU32,
-    /// Lower-band (`level > 0`) `over_bit` mask reopened from hysteresis while pool may be narrow.
+    /// Lowered-level narrow-reopen mask, provisional closures, and captured `wide_gen`.
     reopened: AtomicU64,
-    /// Marks closed solely by the narrow reopen cap while strictly below ceiling.
     narrow_closed: AtomicU64,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
-    /// `PoolRoom::wide_gen[level - 1]` captured when `reopened` recorded a bit at `level`.
     reopen_gen: [AtomicU64; BandEntries::MOST],
 }
 
@@ -1261,6 +1284,8 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+    /// Lowered levels (`1 << (level - 1)`) where this worker holds `+1` in `PoolRoom::narrow` prov.
+    prov_levels: AtomicU8,
     /// Leaf lock held across each judgment of marks and room, taken after a booking shard, `kept`,
     /// sizing, or preemption shard. Reentrant: `Held::restate` holds it across `Since::restated`.
     judging: ReentrantMutex<()>,
@@ -1797,7 +1822,6 @@ type Key = (WorkerId, u16);
 pub(crate) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
-    pub(super) reopens: Vec<(Arc<Since>, u64, [u64; BandEntries::MOST])>,
 }
 
 impl Drop for DeferredPayloads {
@@ -2192,7 +2216,7 @@ impl Held {
                 if rule.reads_report() && report.is_none() {
                     is |= UNREPORTED;
                 }
-                let Some((_, cap, _, _)) = *part else {
+                let Some((used, cap, sends, _)) = *part else {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
@@ -2205,12 +2229,14 @@ impl Held {
                 {
                     to_warn |= 1 << at;
                 }
+                if rule.reads_sends() {
+                    let lowest = rule.marks(entries, entries.levels() - 1, cap).0;
+                    rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
+                }
             }
             let judging = load.judging.lock();
-            let (reopened, mut rtrack) = (since.reopened.load(SeqCst), (0, 0, 0));
-            for (at, ((rule, stated), part)) in
-                load_limits.readings(load).zip(&member.parts).enumerate()
-            {
+            let mut rtrack = (0, 0, 0, 0);
+            for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
                 if rule.pool != pool {
                     continue;
                 }
@@ -2221,16 +2247,16 @@ impl Held {
                     stated.sends.store(sends.to_bits(), SeqCst);
                     stated.cap.store(cap.to_bits(), SeqCst);
                     stated.reported.store(reported.to_bits(), SeqCst);
-                    if rule.reads_sends() {
-                        let lowest = since.lowest_mark(at, rule, cap, reopened);
-                        rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
-                    }
                 } else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                 }
             }
             // Publish only the minimum over all rules, before rechecking the tally.
-            load.near.state(near);
+            if since.reopened.load(Relaxed) != 0 {
+                since.refresh_near(0, true);
+            } else {
+                load.near.state(near);
+            }
             let mut freed_sized_room = false;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
@@ -2291,7 +2317,7 @@ impl Held {
                         freed_sized_room = true;
                     }
                 }
-                let mut rule_over = false;
+                let mut rule_over = 0_u8;
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -2300,9 +2326,8 @@ impl Held {
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
-                    let judge = (was, at, level, reopened);
-                    let out = (&mut rule_over, &mut rtrack);
-                    if since.judge_level(judge, (rule, (over, back), held, added), 0, out) {
+                    let m = (rule, (over, back), held, added);
+                    if since.judge_level((was, at, level), m, 0, (&mut rule_over, &mut rtrack)) {
                         is |= bit;
                     }
                 }
@@ -2325,7 +2350,8 @@ impl Held {
                     load_limits.readings(load).zip(&member.parts).enumerate()
                 {
                     if finite_in_flight(rule, part) {
-                        is |= entries.every_level() * over_bit(at, 0);
+                        let bits = entries.every_level() * over_bit(at, 0);
+                        (is, rtrack.3) = (is | bits, rtrack.3 | bits);
                         if at < rooms.len() {
                             rooms[at].fill(f64::NEG_INFINITY);
                         }
@@ -2343,12 +2369,7 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained, armed) = since.restated(was, is, rtrack);
-            if armed.0 != 0 {
-                payloads
-                    .reopens
-                    .push((Arc::clone(&member.since), armed.0, armed.1));
-            }
+            let (mut cleared, mut gained) = since.restated(was, is, rtrack);
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2412,9 +2433,8 @@ impl Held {
             let was = m.since.mark(NOT_READY);
             m.since.mark_sizing_dirty();
             if was & NOT_READY == 0 {
-                m.since.reopened.store(0, SeqCst);
-                m.since.narrow_closed.store(0, SeqCst);
-                m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                let p = (m.since.clear_narrow(), 0);
+                m.since.load_limits.moved(m.pool, was, was | NOT_READY, p);
             }
         }
     }
@@ -2516,6 +2536,7 @@ impl Held {
                         worker: (id, first, self.ranks),
                         report_at: AtomicU64::new(0),
                         load_panicked: AtomicBool::new(false),
+                        prov_levels: AtomicU8::new(0),
                         judging: ReentrantMutex::new(()),
                     });
                     load.near.state((i64::MAX, i64::MAX, i64::MAX));
@@ -2530,7 +2551,7 @@ impl Held {
                         last_unobservable_in_flight: AtomicI64::new(0),
                         reopened: AtomicU64::new(0),
                         narrow_closed: AtomicU64::new(0),
-                        reopen_gen: Default::default(),
+                        reopen_gen: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
                     });
                     (since, None)
                 }
@@ -4358,6 +4379,7 @@ impl Admitted {
             published.and_then(|loads| loads.changed_since(*last_cursor))
         };
         let ctx = (clock, now_micros, &*self.columns);
+        let wide_scope = begin_wide(known);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
         // With more workers due than rooms, a request latches every room for less than it marks each.
@@ -4492,17 +4514,10 @@ impl Admitted {
                 entry.load_limits.sweep_put_out(listings, true);
             }
         }
+        reopened |= finish_wide(wide_scope, workers);
         if scoped_latch && !forced {
             pending_latches.sort_unstable();
             pending_latches.dedup();
-            for &num in &*pending_latches {
-                if let Some(&idx) = known_by_number.get(&num) {
-                    known[idx].load_limits.settle_wide(&payloads.reopens);
-                }
-            }
-            for (since, mask, gens) in payloads.reopens.drain(..) {
-                since.reconcile_wide(mask, gens);
-            }
             for num in pending_latches.drain(..) {
                 if let Some(&idx) = known_by_number.get(&num) {
                     self.latched(&mut known[idx..=idx], payloads);
@@ -4692,14 +4707,6 @@ impl Admitted {
     /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
         for known in &*known {
-            known.load_limits.settle_wide(&payloads.reopens);
-        }
-        #[cfg(test)]
-        tests::run_the_settle_step();
-        for (since, mask, gens) in payloads.reopens.drain(..) {
-            since.reconcile_wide(mask, gens);
-        }
-        for known in &*known {
             known.load_limits.latched();
         }
         for known in known {
@@ -4756,6 +4763,7 @@ impl Admitted {
         } = &mut *kept;
         *latch_all = true;
         pending_latches.clear();
+        let wide_scope = begin_wide(known);
         let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
@@ -4775,6 +4783,7 @@ impl Admitted {
                 }
             }
         }
+        reopened_for_waiters |= finish_wide(wide_scope, workers);
         self.latched(known, defer.sink());
         *latch_all = false;
         let faults = defer.sink().faults;

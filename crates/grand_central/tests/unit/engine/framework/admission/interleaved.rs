@@ -205,7 +205,7 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark and kept it, and a clear ran before its exchange.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark, (0, 0, 0));
+    member.restated(mark, mark, (0, 0, 0, 0));
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -226,7 +226,7 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark, (0, 0, 0));
+    member.restated(mark, mark, (0, 0, 0, 0));
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -975,9 +975,9 @@ fn ceiling_reopen_marks_do_not_arm_narrow_reopen_tracking() {
     assert_ne!(was & bit, 0, "worker 0 stays closed at 55 above 50.4");
 
     let rule = make_rule();
-    let (mut ro, mut ceiling_track) = (false, (0, 0, 0));
+    let (mut ro, mut ceiling_track) = (0_u8, (0, 0, 0, 0));
     let still = member.judge_level(
-        (was, 0, 1, 0),
+        (was, 0, 1),
         (&rule, (56.0, 56.0), (55.0, 0.0), 0.0),
         0,
         (&mut ro, &mut ceiling_track),
@@ -994,9 +994,9 @@ fn ceiling_reopen_marks_do_not_arm_narrow_reopen_tracking() {
         "ceiling-reopened worker stays open at 55 without immediate re-close"
     );
 
-    let (mut ro_h, mut hyst_track) = (false, (0, 0, 0));
+    let (mut ro_h, mut hyst_track) = (0_u8, (0, 0, 0, 0));
     let still_hyst = member.judge_level(
-        (was, 0, 1, 0),
+        (was, 0, 1),
         (&rule, (56.0, 50.4), (50.0, 0.0), 0.0),
         0,
         (&mut ro_h, &mut hyst_track),
@@ -1623,6 +1623,730 @@ fn unbooking_during_uncommitted_peer_close_retains_narrow_cap() {
         "W0 must retain narrow cap and close at 46 (> 45) when published free went 1 -> 0 -> 1"
     );
     for seed in [1, 3, 4, 5] {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+}
+
+#[test]
+fn picks_between_reopen_cas_and_sync_wait_on_lowered_near() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 5)));
+    let start = Instant::now();
+    room.staffed(
+        &room.loads(&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], start),
+        start,
+    );
+    let members: Vec<Arc<Since>> = (0..5)
+        .map(|i| {
+            room.admitted
+                .member_of(&room.load_limits, 0, (room.ids[i], 0))
+                .expect("counted worker")
+        })
+        .collect();
+
+    let first_idx = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&first_idx);
+    let probe = members.clone();
+    at_the_stated(move || {
+        let idx = probe
+            .iter()
+            .position(|m| m.load.judging.is_owned_by_current_thread())
+            .expect("one member holds judging");
+        seen.set(Some(idx));
+    });
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &room.loads(&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], t1),
+        &room.clock,
+        t1,
+    );
+    let w_open = first_idx.get().expect("first worker observed");
+    let w_prev = (w_open + 1) % 5;
+
+    let mut before = [(0, 50), (1, 50), (2, 50), (3, 50), (4, 50)];
+    before[w_prev].1 = 49;
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&before, t2), &room.clock, t2);
+    let bit = over_bit(0, 1);
+    assert_ne!(members[w_open].load.over.load(SeqCst) & bit, 0);
+
+    let other_slot: Rc<RefCell<Option<Other>>> = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&other_slot);
+    let closed_after_first = Arc::new(AtomicBool::new(false));
+    let closed_cb = Arc::clone(&closed_after_first);
+    let target = Arc::clone(&members[w_open]);
+    super::at_the_reopen_cas(move || {
+        let other = beside(move || {
+            assert!(room.pick(71, w_open, Part::default()));
+            let closed = target.load.over.load(SeqCst) & bit != 0;
+            closed_cb.store(closed, SeqCst);
+            if !closed {
+                assert!(room.pick(72, w_open, Part::default()));
+            }
+        });
+        *slot.borrow_mut() = Some(other);
+    });
+    let mut after = [(0, 50), (1, 50), (2, 50), (3, 50), (4, 50)];
+    after[w_open].1 = 45;
+    let t3 = t2 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&after, t3), &room.clock, t3);
+
+    let (waited, handle) = other_slot
+        .borrow_mut()
+        .take()
+        .expect("reopen CAS hook fired");
+    handle.join().expect("picker thread finished");
+    assert!(
+        waited,
+        "pick after reopen CAS must see lowered near and block on judging before sync_reopened"
+    );
+    assert!(
+        closed_after_first.load(SeqCst),
+        "first pick after reopen CAS must close W0 at 46 rather than letting a second pick land"
+    );
+    room.admitted.unbook(Key::Seed(71), FIRST);
+    room.admitted.unbook(Key::Seed(72), FIRST);
+}
+
+#[test]
+fn provisional_narrow_close_cannot_double_count_worker_in_settle_wide() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 5)));
+    let start = Instant::now();
+    room.staffed(
+        &room.loads(&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], start),
+        start,
+    );
+    let members: Vec<Arc<Since>> = (0..5)
+        .map(|i| {
+            room.admitted
+                .member_of(&room.load_limits, 0, (room.ids[i], 0))
+                .expect("counted worker")
+        })
+        .collect();
+
+    let first_idx = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&first_idx);
+    let probe = members.clone();
+    at_the_stated(move || {
+        let idx = probe
+            .iter()
+            .position(|m| m.load.judging.is_owned_by_current_thread())
+            .expect("one member holds judging");
+        seen.set(Some(idx));
+    });
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &room.loads(&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], t1),
+        &room.clock,
+        t1,
+    );
+    let w_open = first_idx.get().expect("first worker observed");
+    let w_peer = (w_open + 1) % 5;
+
+    let mut closed = [(0, 50), (1, 50), (2, 50), (3, 50), (4, 50)];
+    closed[w_peer].1 = 49;
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&closed, t2), &room.clock, t2);
+    let bit = over_bit(0, 1);
+    assert_ne!(members[w_open].load.over.load(SeqCst) & bit, 0);
+
+    // Pause a pick raising w_open 45 -> 46 right before moved() debits free while settle_wide runs.
+    let paused = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let handle_slot: Rc<RefCell<Option<thread::JoinHandle<()>>>> = Rc::new(RefCell::new(None));
+    let p_in = Arc::clone(&paused);
+    let r_in = Arc::clone(&release);
+    let h_in = Rc::clone(&handle_slot);
+    at_the_stated(move || {
+        let p = Arc::clone(&p_in);
+        let r = Arc::clone(&r_in);
+        let h = Rc::clone(&h_in);
+        at_the_stated(move || {
+            let p_bg = Arc::clone(&p);
+            let r_bg = Arc::clone(&r);
+            let join = thread::spawn(move || {
+                super::at_the_moved(move || {
+                    p_bg.wait();
+                    r_bg.wait();
+                });
+                assert!(room.pick(91, w_open, Part::default()));
+            });
+            *h.borrow_mut() = Some(join);
+            p.wait();
+            let r_settle = Arc::clone(&r);
+            let h_settle = Rc::clone(&h);
+            super::at_the_settle(move || {
+                r_settle.wait();
+                h_settle
+                    .borrow_mut()
+                    .take()
+                    .expect("picker spawned")
+                    .join()
+                    .expect("picker finished");
+            });
+        });
+    });
+
+    let mut reopen = [(0, 50), (1, 50), (2, 50), (3, 50), (4, 50)];
+    reopen[w_open].1 = 45;
+    reopen[w_peer].1 = 49;
+    let t3 = t2 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&reopen, t3), &room.clock, t3);
+
+    assert_ne!(
+        members[w_open].load.over.load(SeqCst) & bit,
+        0,
+        "2 of 5 open must stay narrow and keep w_open closed at 46 without double-counting"
+    );
+    room.admitted.unbook(Key::Seed(91), FIRST);
+}
+
+#[test]
+fn reconcile_wide_preserves_newer_narrow_reopen_after_settlement() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 50), (1, 49)], start), start);
+    let w0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0");
+    let bit = over_bit(0, 1);
+    assert_ne!(w0.load.over.load(SeqCst) & bit, 0);
+
+    // After [50, 49] -> [45, 49] settles wide, fill W1, fill W0 to 50, and cancel W0 back to 45.
+    let w0_hook = Arc::clone(&w0);
+    super::at_the_settle(move || {
+        assert!(room.pick(101, 1, Part::default()));
+        for seed in 102..107 {
+            assert!(room.pick(seed, 0, Part::default()));
+        }
+        assert_ne!(w0_hook.load.over.load(SeqCst) & bit, 0, "W0 filled to 50");
+        for seed in 102..107 {
+            room.admitted.unbook(Key::Seed(seed), FIRST);
+        }
+        assert_eq!(w0_hook.load.over.load(SeqCst) & bit, 0, "W0 rearmed at 45");
+    });
+    let t1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 45), (1, 49)], t1), &room.clock, t1);
+
+    assert!(room.pick(108, 0, Part::default()));
+    assert_ne!(
+        w0.load.over.load(SeqCst) & bit,
+        0,
+        "reconcile_wide must not erase W0's newer narrow reopen armed under the new generation"
+    );
+    room.admitted.unbook(Key::Seed(101), FIRST);
+    room.admitted.unbook(Key::Seed(108), FIRST);
+}
+
+#[test]
+fn second_pick_before_wide_settlement_preserves_provisional_narrow_close() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([
+            BandTerms {
+                bands: (-100, -51),
+                limit_percent: 40,
+                ..BandTerms::default()
+            },
+            BandTerms {
+                bands: (-50, -11),
+                limit_percent: 50,
+                ..BandTerms::default()
+            },
+        ]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 3)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0), (2, 0)], start), start);
+    let members: Vec<Arc<Since>> = (0..3)
+        .map(|i| {
+            room.admitted
+                .member_of(&room.load_limits, 0, (room.ids[i], 0))
+                .expect("counted worker")
+        })
+        .collect();
+
+    let first_idx = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&first_idx);
+    let probe = members.clone();
+    at_the_stated(move || {
+        let idx = probe
+            .iter()
+            .position(|m| m.load.judging.is_owned_by_current_thread())
+            .expect("one member holds judging");
+        seen.set(Some(idx));
+    });
+    let t1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 0), (1, 0), (2, 0)], t1), &room.clock, t1);
+    let w_open = first_idx.get().expect("first worker observed");
+
+    let mut before = [(0, 0), (1, 0), (2, 0)];
+    before[w_open].1 = 50;
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&before, t2), &room.clock, t2);
+    let bit1 = over_bit(0, 1);
+    assert_ne!(members[w_open].load.over.load(SeqCst) & bit1, 0);
+
+    // Reopen w_open to 45 with two continuously open peers; land two top-band picks before settle.
+    at_the_stated(move || {
+        at_the_stated(move || {
+            assert!(room.pick(111, w_open, Part::default()));
+            assert!(room.pick(112, w_open, Part::default()));
+        });
+    });
+    let mut after = [(0, 0), (1, 0), (2, 0)];
+    after[w_open].1 = 45;
+    let t3 = t2 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&after, t3), &room.clock, t3);
+
+    assert_eq!(
+        members[w_open].load.over.load(SeqCst) & bit1,
+        0,
+        "second crossing check before wide settlement must preserve provisional narrow closure"
+    );
+    for seed in 113..115 {
+        assert!(room.pick(seed, w_open, Part::default()));
+        assert_eq!(members[w_open].load.over.load(SeqCst) & bit1, 0);
+    }
+    assert!(room.pick(115, w_open, Part::default()));
+    assert_ne!(members[w_open].load.over.load(SeqCst) & bit1, 0);
+    for seed in 111..=115 {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+}
+
+#[test]
+fn unbooking_wide_transition_uses_committed_fetch_add_count() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let w0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0");
+    let bit = over_bit(0, 1);
+    let tok = |tokens| Part {
+        tokens,
+        ..Part::default()
+    };
+
+    assert!(room.pick(1, 0, tok(44)));
+    assert!(room.pick(2, 0, tok(6)));
+    assert!(room.pick(3, 1, tok(49)));
+    assert_ne!(w0.load.over.load(SeqCst) & bit, 0);
+
+    // W1 fills 49 -> 50 right after W0's add_free commits 1 -> 2, before any later reread.
+    super::at_the_free(move || {
+        assert!(room.pick(4, 1, tok(1)));
+    });
+    room.admitted.unbook(Key::Seed(2), FIRST);
+
+    assert!(room.pick(5, 0, tok(2)));
+    assert_eq!(
+        w0.load.over.load(SeqCst) & bit,
+        0,
+        "committed free reaching 2 of 2 must advance wide_gen even if W1 fills immediately after"
+    );
+    for seed in [1, 3, 4, 5] {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+}
+
+#[test]
+fn load_panic_during_reconcile_wide_closes_top_band_and_invalidates_rooms() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let mut rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(&[(QUEUED, 1.0), (CostTerm::InFlight, 1.0)], 100.0, None)
+    };
+    rule.request_terms = super::super::RequestTerms {
+        prompt: 0.001,
+        output: 0.0,
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let members: Vec<Arc<Since>> = (0..2)
+        .map(|i| {
+            room.admitted
+                .member_of(&room.load_limits, 0, (room.ids[i], 0))
+                .expect("counted worker")
+        })
+        .collect();
+
+    let first_idx = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&first_idx);
+    let probe = members.clone();
+    at_the_stated(move || {
+        let idx = probe
+            .iter()
+            .position(|m| m.load.judging.is_owned_by_current_thread())
+            .expect("one member holds judging");
+        seen.set(Some(idx));
+    });
+    let t1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 0), (1, 0)], t1), &room.clock, t1);
+    let w_open = first_idx.get().expect("first worker observed");
+
+    let mut closed = [(0, 0), (1, 0)];
+    closed[w_open].1 = 50;
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&closed, t2), &room.clock, t2);
+    assert_ne!(members[w_open].load.over.load(SeqCst) & over_bit(0, 1), 0);
+    assert_eq!(members[w_open].load.over.load(SeqCst) & over_bit(0, 0), 0);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_cb = Arc::clone(&armed);
+    let target_url = room.workers[w_open].url().to_owned();
+    let _hook = on_worker_load(move |w| {
+        if armed_cb.load(SeqCst) && w.url() == target_url {
+            panic_any("reconcile_wide load panic");
+        }
+    });
+
+    // Provisionally close w_open at level 1 during wide publication, then panic in reconcile_wide.
+    let armed_settle = Arc::clone(&armed);
+    at_the_stated(move || {
+        let a = Arc::clone(&armed_settle);
+        at_the_stated(move || {
+            assert!(room.pick(121, w_open, Part::default()));
+            super::at_the_settle(move || {
+                a.store(true, SeqCst);
+            });
+        });
+    });
+    let mut reopen = [(0, 0), (1, 0)];
+    reopen[w_open].1 = 45;
+    let t3 = t2 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&reopen, t3), &room.clock, t3);
+    drop(_hook);
+
+    assert!(
+        members[w_open].load.load_panicked.load(SeqCst),
+        "reconcile_wide must observe the latched load panic"
+    );
+    assert_ne!(
+        members[w_open].load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "load panic during reconcile_wide must close top band level 0"
+    );
+    let room_slot = members[w_open].load.stated[0]
+        .room
+        .as_deref()
+        .expect("mixed request room");
+    assert_eq!(
+        f64::from_bits(room_slot[0].load(SeqCst)),
+        f64::NEG_INFINITY,
+        "load panic during reconcile_wide must invalidate request rooms"
+    );
+    room.admitted.unbook(Key::Seed(121), FIRST);
+}
+
+#[test]
+fn post_flush_recheck_panic_payload_drops_outside_judging_lock() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    struct RecoverOutsideLock {
+        room: &'static Room,
+        member: Arc<Since>,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+        unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOutsideLock {
+        fn drop(&mut self) {
+            self.unlocked
+                .store(!self.member.load.judging.is_locked(), SeqCst);
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        InFlightProbe,
+        CrossedCall,
+    }
+
+    for case in [Case::InFlightProbe, Case::CrossedCall] {
+        let hold = Hold {
+            entries: BandEntries::of([BandTerms {
+                bands: (-100, -11),
+                limit_percent: 50,
+                ..BandTerms::default()
+            }]),
+            ..COUNT_ONLY
+        };
+        let rule = LoadLimitRule {
+            reopen: 90,
+            ..load_limit(&[(CostTerm::InFlight, 1.0)], 100.0, None)
+        };
+        let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 2)));
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+        let w0 = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("worker 0");
+
+        let mut w1_guards = Vec::new();
+        for _ in 0..50 {
+            w1_guards.push(WorkerLoadGuard::with_key(
+                Arc::clone(&room.workers[1]),
+                None,
+            ));
+        }
+        let mut w0_guards = Vec::new();
+        match case {
+            Case::InFlightProbe => {
+                for _ in 0..50 {
+                    w0_guards.push(WorkerLoadGuard::with_key(
+                        Arc::clone(&room.workers[0]),
+                        None,
+                    ));
+                }
+                let t1 = start + Duration::from_secs(1);
+                room.admitted
+                    .reported(&room.loads(&[(0, 0), (1, 0)], t1), &room.clock, t1);
+                for _ in 0..4 {
+                    w0_guards.pop();
+                }
+            }
+            Case::CrossedCall => {
+                for slot in 0..50_u64 {
+                    assert!(room.pick(slot + 1, 0, Part::default()));
+                }
+                for slot in 0..4_u64 {
+                    room.admitted.unbook(Key::Seed(slot + 1), FIRST);
+                }
+            }
+        }
+        assert_ne!(w0.load.over.load(SeqCst) & over_bit(0, 1), 0);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let locked_at_panic = Arc::new(AtomicBool::new(false));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let (armed_cb, locked_cb, unlocked_cb, w0_cb) = (
+            Arc::clone(&armed),
+            Arc::clone(&locked_at_panic),
+            Arc::clone(&unlocked),
+            Arc::clone(&w0),
+        );
+        let target_url = room.workers[0].url().to_owned();
+        let at = start + Duration::from_secs(2);
+        let _hook = on_worker_load(move |w| {
+            if armed_cb.load(SeqCst) && w.url() == target_url {
+                locked_cb.store(w0_cb.load.judging.is_locked(), SeqCst);
+                panic_any(RecoverOutsideLock {
+                    room,
+                    member: Arc::clone(&w0_cb),
+                    at,
+                    armed: Arc::clone(&armed_cb),
+                    unlocked: Arc::clone(&unlocked_cb),
+                });
+            }
+        });
+        let armed_flush = Arc::clone(&armed);
+        super::at_the_flush(move || {
+            armed_flush.store(true, SeqCst);
+        });
+
+        match case {
+            Case::InFlightProbe => drop(w0_guards.pop()),
+            Case::CrossedCall => room.admitted.unbook(Key::Seed(5), FIRST),
+        }
+        drop(_hook);
+
+        assert!(
+            locked_at_panic.load(SeqCst),
+            "{case:?}: post-flush recheck panicked while judging was held"
+        );
+        assert!(
+            unlocked.load(SeqCst),
+            "{case:?}: post-flush panic payload must drop outside judging lock"
+        );
+        drop((w0_guards, w1_guards));
+        if matches!(case, Case::CrossedCall) {
+            for slot in 5..50_u64 {
+                room.admitted.unbook(Key::Seed(slot + 1), FIRST);
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_pick_on_earlier_reopened_worker_during_wide_publication_reconciles() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| vec![rule], 4)));
+    let start = Instant::now();
+    room.staffed(
+        &room.loads(&[(0, 50), (1, 50), (2, 50), (3, 50)], start),
+        start,
+    );
+    let w0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0");
+    let bit = over_bit(0, 1);
+
+    // Pub 1: W0 reopens alone (1 of 4, narrow).
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &room.loads(&[(0, 45), (1, 47), (2, 47), (3, 47)], t1),
+        &room.clock,
+        t1,
+    );
+    assert_eq!(w0.load.over.load(SeqCst) & bit, 0, "W0 open after Pub 1");
+
+    // Pub 2: W1 also reopens (2 of 4, wide). A concurrent pick hits W0 before settle_wide.
+    let picked = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&picked);
+    at_the_stated(move || {
+        assert!(room.pick(131, 0, Part::default()));
+        flag.set(true);
+    });
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted.reported(
+        &room.loads(&[(0, 45), (1, 45), (2, 47), (3, 47)], t2),
+        &room.clock,
+        t2,
+    );
+    assert!(picked.get(), "concurrent pick ran during Pub 2");
+    assert_eq!(
+        w0.load.over.load(SeqCst) & bit,
+        0,
+        "wide settlement must reconcile W0 even when W0 reopened in an earlier publication"
+    );
+    for seed in 132..135 {
+        assert!(room.pick(seed, 0, Part::default()));
+        assert_eq!(w0.load.over.load(SeqCst) & bit, 0);
+    }
+    assert!(room.pick(135, 0, Part::default()));
+    assert_ne!(w0.load.over.load(SeqCst) & bit, 0);
+    for seed in 131..=135 {
         room.admitted.unbook(Key::Seed(seed), FIRST);
     }
 }
