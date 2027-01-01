@@ -648,25 +648,24 @@ fn series_moved(rendered: &str, series: &str) -> bool {
     })
 }
 
+fn peer_counter_value(rendered: &str, series: &str, peer: &str) -> u64 {
+    let prefix = format!("{series}{{peer=\"{peer}\"}} ");
+    rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 async fn crdt_node(
     name: &str,
     init_peers: Vec<SocketAddr>,
 ) -> (SocketAddr, MeshServerHandler, Arc<CrdtNamespace>) {
-    let (listener, addr) = bind_node().await;
-    let (server, handler) =
-        MeshServerBuilder::new(name.to_string(), addr, addr, init_peers).build();
+    let (addr, handler) = node(name, init_peers).await;
     let ns = handler
         .mesh_kv()
         .configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test node runs until the runtime is dropped or shut down"
-    )]
-    tokio::spawn(async move {
-        if let Err(e) = server.start_with_listener(listener).await {
-            tracing::error!("Mesh node failed: {e}");
-        }
-    });
     (addr, handler, ns)
 }
 
@@ -679,6 +678,18 @@ fn every_series_moves() {
     let recorder = DescribedSeriesRecorder::new();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, crate::init_mesh_metrics);
+
+    let described = recorder.described_mesh_series();
+    assert!(
+        !described.is_empty(),
+        "init_mesh_metrics must describe at least one router_mesh_* series"
+    );
+    for live in [PEER_GAUGE, PEER_RECONNECTS_COUNTER, SYNC_ROUND_HISTOGRAM] {
+        assert!(
+            described.iter().any(|series| series == live),
+            "expected {live} to be described by init_mesh_metrics: {described:?}"
+        );
+    }
 
     let (addr_tx, addr_rx) = std_mpsc::sync_channel::<SocketAddr>(1);
     let (a_synced_tx, a_synced_rx) = oneshot::channel::<()>();
@@ -729,13 +740,20 @@ fn every_series_moves() {
                     || {
                         let snap = handle.render();
                         ns_b.get("worker:from-a").as_deref() == Some(b"from-a".as_slice())
-                            && peer_gauge_lines(&snap)
-                                .iter()
-                                .any(|line| line.contains("peer=\"A\"") && line.ends_with(" 1"))
+                            && peer_gauge_line(&snap, "A").is_some_and(|line| line.ends_with(" 1"))
                             && series_moved(&snap, SYNC_ROUND_HISTOGRAM)
                     },
                     Duration::from_secs(20),
-                    "node B converges on A's CRDT batch and live mesh metrics move",
+                    std::fmt::from_fn(|f| {
+                        let snap = handle.render();
+                        write!(
+                            f,
+                            "B holds A's key: {}, B's gauge for A: {:?}, sync-round histogram moved: {}\n{snap}",
+                            ns_b.get("worker:from-a").as_deref() == Some(b"from-a".as_slice()),
+                            peer_gauge_line(&snap, "A"),
+                            series_moved(&snap, SYNC_ROUND_HISTOGRAM),
+                        )
+                    }),
                 )
                 .await;
                 tokio::time::timeout(Duration::from_secs(20), a_synced_rx)
@@ -743,6 +761,8 @@ fn every_series_moves() {
                     .expect("node A converges on B's CRDT batch within timeout")
                     .expect("node A reported CRDT convergence");
                 let while_open = handle.render();
+                let reconnects_before =
+                    peer_counter_value(&while_open, PEER_RECONNECTS_COUNTER, "A");
 
                 stop_a_tx.send(()).expect("signal node A to stop");
                 tokio::time::timeout(Duration::from_secs(10), a_stopped_rx)
@@ -753,13 +773,19 @@ fn every_series_moves() {
                 wait_for(
                     || {
                         let snap = handle.render();
-                        series_moved(&snap, PEER_RECONNECTS_COUNTER)
-                            && peer_gauge_lines(&snap)
-                                .iter()
-                                .any(|line| line.contains("peer=\"A\"") && line.ends_with(" 0"))
+                        peer_counter_value(&snap, PEER_RECONNECTS_COUNTER, "A") > reconnects_before
+                            && peer_gauge_line(&snap, "A").is_some_and(|line| line.ends_with(" 0"))
                     },
                     Duration::from_secs(20),
-                    "node B records the closed sync stream in router_mesh_peer_reconnects_total",
+                    std::fmt::from_fn(|f| {
+                        let snap = handle.render();
+                        write!(
+                            f,
+                            "peer A reconnects > {reconnects_before} (now {}), peer A gauge: {:?}\n{snap}",
+                            peer_counter_value(&snap, PEER_RECONNECTS_COUNTER, "A"),
+                            peer_gauge_line(&snap, "A"),
+                        )
+                    }),
                 )
                 .await;
                 let after_close = handle.render();
@@ -772,12 +798,6 @@ fn every_series_moves() {
         snapshots
     });
 
-    let described = recorder.described_mesh_series();
-    assert!(
-        !described.is_empty(),
-        "init_mesh_metrics must describe at least one router_mesh_* series"
-    );
-
     let mut never_moving = Vec::new();
     for series in &described {
         if !series_moved(&while_open, series) && !series_moved(&after_close, series) {
@@ -785,11 +805,15 @@ fn every_series_moves() {
         }
     }
 
+    let reconnects_before = peer_counter_value(&while_open, PEER_RECONNECTS_COUNTER, "A");
+    let reconnects_after = peer_counter_value(&after_close, PEER_RECONNECTS_COUNTER, "A");
+    assert!(
+        reconnects_after > reconnects_before,
+        "expected {PEER_RECONNECTS_COUNTER}{{peer=\"A\"}} to increase after node A stopped \
+         (before={reconnects_before}, after={reconnects_after})\nwhile_open:\n{while_open}\nafter_close:\n{after_close}"
+    );
+
     for live in [PEER_GAUGE, PEER_RECONNECTS_COUNTER, SYNC_ROUND_HISTOGRAM] {
-        assert!(
-            described.iter().any(|series| series == live),
-            "expected {live} to be described by init_mesh_metrics: {described:?}"
-        );
         assert!(
             !never_moving.contains(&live),
             "live mesh series {live} did not move\nwhile_open:\n{while_open}\nafter_close:\n{after_close}"
