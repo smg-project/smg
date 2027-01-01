@@ -63,7 +63,10 @@ impl FrameTable {
                     start_time_us = Some(if start == "N/A" {
                         0
                     } else {
-                        (start.parse::<f64>().ok()? * 1_000_000.0).round() as i64
+                        let us = (start.parse::<f64>().ok()? * 1_000_000.0).round();
+                        (i64::MIN as f64..i64::MAX as f64)
+                            .contains(&us)
+                            .then_some(us as i64)?
                     });
                 }
                 _ => {}
@@ -80,6 +83,9 @@ impl FrameTable {
         if !matches!(frames.first(), Some((_, true))) {
             return None;
         }
+        // Sorted by `pts` with `num > 0`, so bounding the endpoints bounds every frame.
+        absolute_us(frames.first()?.0, time_base)?;
+        absolute_us(frames.last()?.0, time_base)?;
         Some(Self {
             frames,
             time_base,
@@ -108,22 +114,27 @@ impl FrameTable {
         })
     }
 
-    fn seek_seconds(&self, index: usize) -> String {
-        let (num, den) = self.time_base;
-        let ticks = i128::from(self.frames[index].0);
-        let scaled = ticks * i128::from(num) * 1_000_000;
-        let den = i128::from(den);
-        // Round half up, for negative timestamps as well.
-        let absolute_us = (2 * scaled + den).div_euclid(2 * den);
+    fn seek_seconds(&self, index: usize) -> Option<String> {
+        let absolute_us = absolute_us(self.frames[index].0, self.time_base)?;
         let relative_us = absolute_us - i128::from(self.start_time_us);
         let sign = if relative_us < 0 { "-" } else { "" };
-        let magnitude = relative_us.abs();
-        format!(
+        let magnitude = relative_us.unsigned_abs();
+        let out = format!(
             "{sign}{}.{:06}",
             magnitude / 1_000_000,
             magnitude % 1_000_000
-        )
+        );
+        Some(out)
     }
+}
+
+/// Round half up to microseconds, for negative timestamps as well.
+fn absolute_us(pts: i64, (num, den): (u64, u64)) -> Option<i128> {
+    let doubled = i128::from(pts)
+        .checked_mul(i128::from(num))?
+        .checked_mul(2_000_000)?;
+    let den = i128::from(den);
+    Some(doubled.checked_add(den)?.div_euclid(2 * den))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +195,7 @@ impl SeekPlan {
                     }
                     segment_keyframe = Some(keyframe);
                     segments.push(SeekSegment {
-                        seek_seconds: table.seek_seconds(keyframe),
+                        seek_seconds: table.seek_seconds(keyframe)?,
                         pts: vec![pts],
                         decoded_frames: pick - keyframe + 1,
                     });
@@ -259,9 +270,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             (0..600).step_by(48).collect::<Vec<_>>()
         );
-        assert_eq!(table.seek_seconds(0), "0.000000");
-        assert_eq!(table.seek_seconds(48), "1.600000");
-        assert_eq!(table.seek_seconds(1), "0.033333");
+        assert_eq!(table.seek_seconds(0).as_deref(), Some("0.000000"));
+        assert_eq!(table.seek_seconds(48).as_deref(), Some("1.600000"));
+        assert_eq!(table.seek_seconds(1).as_deref(), Some("0.033333"));
     }
 
     #[test]
@@ -280,9 +291,9 @@ mod tests {
             }
         }
         let table = FrameTable::parse(shifted.as_bytes()).expect("a table");
-        assert_eq!(table.seek_seconds(0), "0.000000");
-        assert_eq!(table.seek_seconds(48), "1.600000");
-        assert_eq!(table.seek_seconds(599), "19.966667");
+        assert_eq!(table.seek_seconds(0).as_deref(), Some("0.000000"));
+        assert_eq!(table.seek_seconds(48).as_deref(), Some("1.600000"));
+        assert_eq!(table.seek_seconds(599).as_deref(), Some("19.966667"));
     }
 
     #[test]
@@ -398,5 +409,58 @@ mod tests {
         assert!(SeekPlan::build(&table, 601, &[0, 599]).is_none());
         assert!(SeekPlan::build(&table, 600, &[0, 600]).is_none());
         assert!(SeekPlan::build(&table, 600, &[]).is_none());
+    }
+
+    #[test]
+    fn non_finite_or_out_of_range_start_time_is_declined() {
+        for bad in [
+            "NaN",
+            "inf",
+            "-inf",
+            "1e20",
+            "-1e20",
+            "9223372036854.775808",
+            "9223372036854.776",
+            "-9223372036854.777",
+        ] {
+            let input = listing(48, 48, bad);
+            assert!(
+                FrameTable::parse(input.as_bytes()).is_none(),
+                "start_time={bad:?} must be declined"
+            );
+        }
+
+        let min_start = FrameTable::parse(listing(48, 48, "-9223372036854.775808").as_bytes())
+            .expect("i64::MIN boundary");
+        assert_eq!(min_start.start_time_us, i64::MIN);
+        assert!(FrameTable::parse(listing(48, 48, "9223372036854.774").as_bytes()).is_some());
+
+        let negative_start = "format,-1.500000\npacket,-30720,K__\npacket,0,___\nstream,1/15360";
+        let table = FrameTable::parse(negative_start.as_bytes()).expect("valid negative start");
+        assert_eq!(table.start_time_us, -1_500_000);
+        let plan = SeekPlan::build(&table, 2, &[0]).expect("plan for negative start");
+        assert_eq!(plan.segments[0].seek_seconds, "-0.500000");
+    }
+
+    #[test]
+    fn overflowing_pts_and_time_base_are_declined_without_panic() {
+        for bad in [
+            "format,0.000000\npacket,9223372036854775807,K__\nstream,18446744073709551615/1",
+            "format,0.000000\npacket,0,K__\npacket,9223372036854775807,___\nstream,18446744073709551615/1",
+            "format,0.000000\npacket,-9223372036854775808,K__\npacket,0,___\nstream,18446744073709551615/1",
+        ] {
+            assert!(
+                FrameTable::parse(bad.as_bytes()).is_none(),
+                "overflowing listing must be declined: {bad}"
+            );
+        }
+
+        let direct = FrameTable {
+            frames: vec![(i64::MAX, true)],
+            time_base: (u64::MAX, 1),
+            start_time_us: 0,
+        };
+        assert_eq!(direct.seek_seconds(0), None);
+        assert!(SeekPlan::build(&direct, 1, &[0]).is_none());
     }
 }
