@@ -37,17 +37,31 @@ impl WorkerRemovalRequest {
     }
 }
 
-pub(super) fn pin_matches<G: crate::registry::Generation>(
-    registry: &crate::registry::WorkerRegistry<G>,
+pub(super) fn revision_pin_matches(
     pins: &HashMap<String, Option<u64>>,
     id: &crate::registry::WorkerId,
     worker: &dyn Worker,
 ) -> bool {
     pins.get(id.as_str())
         .is_some_and(|e| e.is_none_or(|r| r == worker.revision()))
-        || pins
-            .get(&WorkerRemovalRequest::generation_pin(id))
-            .is_some_and(|e| e.is_none_or(|g| registry.registration_generation(id) == Some(g)))
+}
+
+pub(super) fn generation_pin_matches<G: crate::registry::Generation>(
+    registry: &crate::registry::WorkerRegistry<G>,
+    pins: &HashMap<String, Option<u64>>,
+    id: &crate::registry::WorkerId,
+) -> bool {
+    pins.get(&WorkerRemovalRequest::generation_pin(id))
+        .is_some_and(|e| e.is_none_or(|g| registry.registration_generation(id) == Some(g)))
+}
+
+pub(super) fn pin_matches<G: crate::registry::Generation>(
+    registry: &crate::registry::WorkerRegistry<G>,
+    pins: &HashMap<String, Option<u64>>,
+    id: &crate::registry::WorkerId,
+    worker: &dyn Worker,
+) -> bool {
+    revision_pin_matches(pins, id, worker) || generation_pin_matches(registry, pins, id)
 }
 
 /// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping

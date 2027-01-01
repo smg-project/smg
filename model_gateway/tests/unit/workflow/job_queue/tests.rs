@@ -3799,7 +3799,7 @@ async fn a_discovery_create_only_rollback_keeps_replacements_and_completed_regis
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_discovery_rollback_with_nonzero_settle_prevents_patch_promotion_of_pending_rank() {
     use openai_protocol::worker::{HealthCheckConfig, HealthCheckUpdate, WorkerStatus};
     use smg_service_discovery::{
@@ -3819,199 +3819,182 @@ async fn a_discovery_rollback_with_nonzero_settle_prevents_patch_promotion_of_pe
         workflow::{RegisterWorkersStep, WorkerWorkflowData},
     };
 
-    let context = live_app_context();
-    let queue = context.worker_job_queue.get().expect("the queue");
-    let registry = &context.worker_registry;
-    let engines = workflow_engines(&context).expect("the engines");
-    let base = "http://10.0.0.30:8000";
-    let make_rank = move |rank, status| -> Arc<dyn Worker> {
-        Arc::new(
-            BasicWorkerBuilder::new(base)
-                .dp_config(rank, 2)
-                .status(status)
-                .labels(HashMap::from([
-                    (
-                        DISCOVERY_PROVIDER_LABEL.to_string(),
-                        "inference_pool".to_string(),
+    for (octet, initial_status) in [
+        (30u8, WorkerStatus::Pending),
+        (31u8, WorkerStatus::NotReady),
+        (32u8, WorkerStatus::Failed),
+    ] {
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue");
+        let registry = &context.worker_registry;
+        let engines = workflow_engines(&context).expect("the engines");
+        let base = format!("http://10.0.0.{octet}:8000");
+        let make_rank = {
+            let base = base.clone();
+            move |rank, status| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(&base)
+                        .dp_config(rank, 2)
+                        .status(status)
+                        .labels(HashMap::from([
+                            (
+                                DISCOVERY_PROVIDER_LABEL.to_string(),
+                                "inference_pool".to_string(),
+                            ),
+                            (DISCOVERY_ID_LABEL.to_string(), "pool/ep-settle".to_string()),
+                            (DISCOVERY_SPEC_HASH_LABEL.to_string(), "hash-1".to_string()),
+                        ]))
+                        .health_config(HealthCheckConfig {
+                            drain_settle_secs: 30,
+                            ..Default::default()
+                        })
+                        .build(),
+                )
+            }
+        };
+
+        let prepare = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+            run.data.actual_workers = Some(vec![
+                make_rank(0, WorkerStatus::Ready),
+                make_rank(1, initial_status),
+            ]);
+            Box::pin(async { Ok(StepResult::Success) })
+        });
+        let fail = FunctionStep::new(|_run: &mut WorkflowContext<WorkerWorkflowData>| {
+            Box::pin(async { Ok(StepResult::Failure) })
+        });
+        engines
+            .worker_registration
+            .register_workflow(
+                WorkflowDefinition::new("worker_registration", "Discovery registers then fails")
+                    .add_step(
+                        StepDefinition::new("prepare_workers", "Prepare", Arc::new(prepare))
+                            .with_retry(single_attempt()),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "register_workers",
+                            "Register",
+                            Arc::new(RegisterWorkersStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["prepare_workers"]),
+                    )
+                    .add_step(
+                        StepDefinition::new("fail_after", "Fail", Arc::new(fail))
+                            .with_retry(single_attempt())
+                            .depends_on(&["register_workers"]),
                     ),
-                    (DISCOVERY_ID_LABEL.to_string(), "pool/ep-settle".to_string()),
-                    (DISCOVERY_SPEC_HASH_LABEL.to_string(), "hash-1".to_string()),
-                ]))
-                .health_config(HealthCheckConfig {
-                    drain_settle_secs: 2,
-                    ..Default::default()
-                })
-                .build(),
-        )
-    };
-
-    let prepare = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
-        run.data.actual_workers = Some(vec![
-            make_rank(0, WorkerStatus::Ready),
-            make_rank(1, WorkerStatus::Pending),
-        ]);
-        Box::pin(async { Ok(StepResult::Success) })
-    });
-    let fail = FunctionStep::new(|_run: &mut WorkflowContext<WorkerWorkflowData>| {
-        Box::pin(async { Ok(StepResult::Failure) })
-    });
-    engines
-        .worker_registration
-        .register_workflow(
-            WorkflowDefinition::new("worker_registration", "Discovery registers then fails")
-                .add_step(
-                    StepDefinition::new("prepare_workers", "Prepare", Arc::new(prepare))
-                        .with_retry(single_attempt()),
-                )
-                .add_step(
-                    StepDefinition::new(
-                        "register_workers",
-                        "Register",
-                        Arc::new(RegisterWorkersStep),
-                    )
-                    .with_retry(single_attempt())
-                    .depends_on(&["prepare_workers"]),
-                )
-                .add_step(
-                    StepDefinition::new("fail_after", "Fail", Arc::new(fail))
-                        .with_retry(single_attempt())
-                        .depends_on(&["register_workers"]),
-                ),
-        )
-        .unwrap();
-    engines
-        .worker_removal
-        .register_workflow(
-            WorkflowDefinition::new("worker_removal", "Drain with settle then remove")
-                .add_step(
-                    StepDefinition::new(
-                        "find_workers_to_remove",
-                        "Find",
-                        Arc::new(FindWorkersToRemoveStep),
-                    )
-                    .with_retry(single_attempt()),
-                )
-                .add_step(
-                    StepDefinition::new("drain_workers", "Drain", Arc::new(DrainWorkersStep))
-                        .with_retry(single_attempt())
-                        .depends_on(&["find_workers_to_remove"]),
-                )
-                .add_step(
-                    StepDefinition::new(
-                        "remove_from_worker_registry",
-                        "Remove",
-                        Arc::new(RemoveFromWorkerRegistryStep),
-                    )
-                    .with_retry(single_attempt())
-                    .depends_on(&["drain_workers"]),
-                ),
-        )
-        .unwrap();
-
-    let mut events = registry.subscribe_events();
-    assert_eq!(
-        queue
-            .add_worker(
-                WorkerSpec::new(base),
-                WorkerRegistrationMode::CreateOnly,
-                WorkerJobAsker::Discovery,
             )
-            .await,
-        Ok(true)
-    );
+            .unwrap();
+        engines
+            .worker_removal
+            .register_workflow(
+                WorkflowDefinition::new("worker_removal", "Drain with settle then remove")
+                    .add_step(
+                        StepDefinition::new(
+                            "find_workers_to_remove",
+                            "Find",
+                            Arc::new(FindWorkersToRemoveStep),
+                        )
+                        .with_retry(single_attempt()),
+                    )
+                    .add_step(
+                        StepDefinition::new("drain_workers", "Drain", Arc::new(DrainWorkersStep))
+                            .with_retry(single_attempt())
+                            .depends_on(&["find_workers_to_remove"]),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "remove_from_worker_registry",
+                            "Remove",
+                            Arc::new(RemoveFromWorkerRegistryStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["drain_workers"]),
+                    ),
+            )
+            .unwrap();
 
-    // Wait until DrainWorkersStep has marked Ready rank 0 Draining and entered its 2s settle sleep.
-    let r0_url = format!("{base}@0");
-    let r1_url = format!("{base}@1");
-    let mut r1_saw_ready = false;
-    let r1_id = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match events.recv().await {
-                Ok(WorkerEvent::StatusChanged {
-                    worker,
-                    new_status: WorkerStatus::Draining,
-                    ..
-                }) if worker.url() == r0_url => {
-                    if let Some(id) = registry.get_id_by_url(&r1_url) {
-                        break id;
+        let mut events = registry.subscribe_events();
+        assert_eq!(
+            queue
+                .add_worker(
+                    WorkerSpec::new(base.as_str()),
+                    WorkerRegistrationMode::CreateOnly,
+                    WorkerJobAsker::Discovery,
+                )
+                .await,
+            Ok(true)
+        );
+
+        let r0_url = format!("{base}@0");
+        let r1_url = format!("{base}@1");
+        let r1_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(WorkerEvent::StatusChanged {
+                        worker,
+                        new_status: WorkerStatus::Draining,
+                        ..
+                    }) if worker.url() == r0_url => {
+                        if let Some(id) = registry.get_id_by_url(&r1_url) {
+                            break id;
+                        }
                     }
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed before rank 0 drained: {e}"),
                 }
-                Ok(WorkerEvent::StatusChanged {
-                    worker,
-                    new_status: WorkerStatus::Ready,
-                    ..
-                }) if worker.url() == r1_url => {
-                    r1_saw_ready = true;
-                }
-                Ok(_) => {}
-                Err(e) => panic!("event stream closed before rank 0 drained: {e}"),
             }
-        }
-    })
-    .await
-    .expect("rank 0 entered Draining during rollback");
-
-    // Wait until rank 1 has also passed through the drain loop before patching it.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while registry
-            .get(&r1_id)
-            .is_some_and(|w| w.status() == WorkerStatus::Pending)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("rank 1 marked Draining before sibling settle finishes");
-
-    context
-        .worker_service
-        .update_worker(
-            r1_id.as_str(),
-            WorkerUpdateRequest {
-                priority: None,
-                cost: None,
-                labels: None,
-                api_key: None,
-                health: Some(HealthCheckUpdate {
-                    disable_health_check: Some(true),
-                    ..Default::default()
-                }),
-            },
-        )
+        })
         .await
-        .expect("PATCH disable_health_check=true submits while sibling settles");
-    wait_for_the_jobs_at(&context, &r1_url).await;
+        .expect("rank 0 entered Draining during rollback");
 
-    let mut r1_patched_draining = false;
-    wait_for_the_jobs_at(&context, base).await;
-    while let Ok(ev) = events.try_recv() {
-        match ev {
-            WorkerEvent::StatusChanged {
-                worker,
-                new_status: WorkerStatus::Ready,
-                ..
-            } if worker.url() == r1_url => r1_saw_ready = true,
-            WorkerEvent::Replaced { new, .. } if new.url() == r1_url => {
-                assert_eq!(new.revision(), 1, "PATCH landed on rank 1");
-                assert_ne!(
-                    new.status(),
-                    WorkerStatus::Ready,
-                    "PATCH during settle must not promote Pending rollback target to Ready"
-                );
-                r1_patched_draining = new.status() == WorkerStatus::Draining;
-            }
-            _ => {}
-        }
+        context
+            .worker_service
+            .update_worker(
+                r1_id.as_str(),
+                WorkerUpdateRequest {
+                    priority: None,
+                    cost: None,
+                    labels: None,
+                    api_key: None,
+                    health: Some(HealthCheckUpdate {
+                        disable_health_check: Some(true),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("PATCH disable_health_check=true submits while sibling settles");
+        wait_for_the_jobs_at(&context, &r1_url).await;
+
+        let patched_r1 = registry
+            .get(&r1_id)
+            .expect("rank 1 still stands while sibling settles");
+        assert_eq!(
+            patched_r1.revision(),
+            1,
+            "{initial_status:?}: PATCH landed on rank 1"
+        );
+        assert_eq!(
+            patched_r1.status(),
+            WorkerStatus::Draining,
+            "{initial_status:?}: PATCH during settle must not promote rollback target to Ready"
+        );
+        assert!(
+            queue.get_status(&base).is_some(),
+            "{initial_status:?}: rollback is still parked in sibling settle window"
+        );
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+        wait_for_the_jobs_at(&context, &base).await;
+        assert_eq!(
+            standing_at(&context, &base),
+            Vec::<String>::new(),
+            "{initial_status:?}: both ranks removed after settle"
+        );
     }
-    assert!(
-        r1_patched_draining,
-        "rank 1 PATCH must land while still Draining"
-    );
-    assert!(
-        !r1_saw_ready,
-        "rank 1 must never become Ready during rollback settle"
-    );
-    assert_eq!(standing_at(&context, base), Vec::<String>::new());
 }
 
 #[tokio::test]
