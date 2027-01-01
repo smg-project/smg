@@ -1133,10 +1133,14 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
                 drop(liveness);
                 signal_if_demoted(target);
             }
-            Some(StallReason::Wedged) => {
+            Some(StallReason::Wedged)
+                if ok
+                    || !runtime.contact_failure_active()
+                    || runtime.contact_age() < thresholds().0 =>
+            {
                 set(target, Some(runtime), None, "progress");
             }
-            Some(StallReason::Unreachable) | None => {}
+            Some(StallReason::Unreachable | StallReason::Wedged) | None => {}
         }
     });
 }
@@ -6720,7 +6724,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_failure_cancel_preserves_earlier_queued_replacement_failure_against_reconnect() {
+    fn stale_failure_paused_before_queue_preserves_replacements_queued_failure_against_reconnect() {
         use std::sync::mpsc as std_mpsc;
 
         use crate::{health::circuit_breaker::CircuitState, worker::RuntimeType};
@@ -6836,7 +6840,7 @@ mod tests {
             old_fail.join().unwrap();
             assert!(
                 rt.contact_failure_active(),
-                "{name}: stale cancel must preserve replacement's earlier queued failure"
+                "{name}: stale failure must not disturb replacement's queued failure"
             );
 
             // 6. C_new acquires liveness_lock before F_new and must keep Unreachable and open cb.
@@ -7047,6 +7051,10 @@ mod tests {
             });
             let recorded = t_contact.join().unwrap();
             t_fail.join().unwrap();
+            assert!(
+                rt.transport_failure_pending(),
+                "both valid orderings must leave transport failure pending"
+            );
             if !recorded {
                 assert!(
                     rt.contact_age() >= stall,
@@ -7147,5 +7155,92 @@ mod tests {
             Some(StallReason::Unreachable),
             "stale token sequence must still not clear Unreachable"
         );
+    }
+
+    #[test]
+    fn rejected_token_does_not_readmit_wedged_worker_while_stale_disconnect_is_queued() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::identity::basic::tests::LIVENESS_GUARD_HOOK;
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-token-wedged-queued-fail:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        rt.set_last_contact_for_test(1);
+        assert!(rt.contact_age() >= thresholds().0);
+        w.set_stall(Some(StallReason::Wedged));
+        assert!(!w.is_available());
+        assert!(!w.published_available());
+
+        let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+        let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+        let (w_tok, rt_tok) = (Arc::clone(&w), Arc::clone(&rt));
+        let token_thread = thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok_paused_tx.send(()).unwrap();
+                    tok_resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("token resumed");
+                }));
+            });
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token paused after sequence capture");
+
+        let (fail_paused_tx, fail_paused_rx) = std_mpsc::channel();
+        let (fail_resume_tx, fail_resume_rx) = std_mpsc::channel();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |at| {
+                    if at == LivenessHook::FailureBeforeLivenessLock {
+                        fail_paused_tx.send(()).unwrap();
+                        fail_resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("disconnect resumed");
+                    }
+                }));
+            });
+            on_contact_failed(&w_fail, "primary transport");
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        fail_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("disconnect queued before liveness lock");
+
+        tok_resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "rejected token must retain Wedged while stale disconnect is queued"
+        );
+        assert!(
+            !w.is_available(),
+            "rejected token must not readmit worker while stale disconnect is queued"
+        );
+        assert!(
+            !w.published_available(),
+            "rejected token must not publish availability while stale disconnect is queued"
+        );
+        assert!(!w.routing_state().eligible());
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(!w.is_available());
+        assert!(!w.published_available());
+        assert!(rt.transport_failure_pending());
     }
 }
