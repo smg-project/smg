@@ -495,3 +495,14 @@ fn mark_missing_overflow_page_triggers_debug_assert() {
     let sizing = Sizing::new();
     sizing.mark_dirty(u32::try_from(PAGE_SLOTS).expect("page size fits u32"));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "an exact summary drains only with its limits")]
+fn exact_summary_drain_without_limits_triggers_debug_assert() {
+    let sizing = Sizing::with_summary(1);
+    let load = stub_load(1);
+    let slot = sizing.register(&load, false);
+    sizing.mark_dirty(slot);
+    let _members = sizing.members(None);
+}

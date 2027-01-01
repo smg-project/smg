@@ -338,6 +338,10 @@ impl Sizing {
         }
     }
     fn drain_dirty(&self, g: &mut Inner, at: Option<(&LoadLimits, usize)>) {
+        if self.levels > 0 && at.is_none() {
+            debug_assert!(at.is_some(), "an exact summary drains only with its limits");
+            return;
+        }
         let _sync = self.begin_sync();
         let Inner { members, trees, .. } = g;
         self.dirty.drain(|slot| {
