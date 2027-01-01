@@ -230,3 +230,157 @@ fn a_blank_line_cut_across_two_chunks_still_ends_its_block() {
     assert_eq!(reader.next_block(), Some("data: b"));
     assert!(reader.next_block().is_none());
 }
+
+fn push_all_raw(chunks: &[&str]) -> String {
+    let mut cp = ChunkProcessor::new();
+    for chunk in chunks {
+        cp.push_chunk(chunk.as_bytes());
+    }
+    cp.take_remaining()
+}
+
+#[test]
+fn push_text_matches_crlf_normalization_across_boundaries_and_edge_cases() {
+    let cases: &[&[&str]] = &[
+        &[""],
+        &["plain\nline\n"],
+        &["", "a\r", "", "\nb", ""],
+        &["\r", "\n"],
+        &["\r", "x"],
+        &["\r"],
+        &["\r\r"],
+        &["\r", "\r"],
+        &["\r\r\n"],
+        &["\r", "\r\n"],
+        &["\r\r", "\n"],
+        &["\r", "\r", "\n"],
+        &["\r\r", "a"],
+        &["\r", "\n\r", "\n"],
+        &["foo\rbar"],
+        &["a\rb\r\nc\rd"],
+        &["\r\n\r\n\r\n"],
+        &["\r\nabc"],
+        &["a\r\nb"],
+        &["a\r\n\r\nb\r\n"],
+        &["你好\r\n世界\r", "\n😀\r\n"],
+        &["你好\r", "世界\r\r\n"],
+    ];
+    for &chunks in cases {
+        let joined: String = chunks.concat();
+        let expected = joined.replace("\r\n", "\n");
+        assert_eq!(push_all_raw(chunks), expected, "chunks={chunks:?}");
+    }
+
+    let sample = "a\r\nb\r\r\nc\rd\r\n\r\n";
+    let expected = sample.replace("\r\n", "\n");
+    for i in 0..=sample.len() {
+        assert_eq!(
+            push_all_raw(&[&sample[..i], &sample[i..]]),
+            expected,
+            "2-way split at {i}"
+        );
+        for j in i..=sample.len() {
+            assert_eq!(
+                push_all_raw(&[&sample[..i], &sample[i..j], &sample[j..]]),
+                expected,
+                "3-way split at ({i}, {j})"
+            );
+        }
+    }
+
+    let mut cp = ChunkProcessor::new();
+    cp.push_chunk(b"data: 1\r\n\r\ndata: 2\r");
+    assert_eq!(cp.next_block(), Some("data: 1"));
+    assert_eq!(cp.next_block(), None);
+    cp.push_chunk(b"\n\r\n");
+    assert_eq!(cp.next_block(), Some("data: 2"));
+    assert_eq!(cp.next_block(), None);
+    assert_eq!(cp.take_remaining(), "");
+}
+
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "the count a pin reads is printed for the Numbers table"
+)]
+fn push_chunk_crlf_and_trailing_cr_allocate_nothing_once_buffered() {
+    let crlf_chunk: String = (0..10)
+        .map(|i| {
+            format!(
+                "event: response.output_text.delta\r\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{i},\"delta\":\"a dozen words of answer text that a model streams per step \"}}\r\n\r\n"
+            )
+        })
+        .collect();
+
+    let mut cold = ChunkProcessor::new();
+    let calls_before = counting_alloc::calls();
+    let bytes_before = counting_alloc::bytes();
+    cold.push_chunk(crlf_chunk.as_bytes());
+    let cold_calls = counting_alloc::calls() - calls_before;
+    let cold_bytes = counting_alloc::bytes() - bytes_before;
+    let mut cold_blocks = 0;
+    while cold.next_block().is_some() {
+        cold_blocks += 1;
+    }
+
+    let calls_before = counting_alloc::calls();
+    let bytes_before = counting_alloc::bytes();
+    cold.push_chunk(crlf_chunk.as_bytes());
+    let warm_crlf_calls = counting_alloc::calls() - calls_before;
+    let warm_crlf_bytes = counting_alloc::bytes() - bytes_before;
+    let mut warm_crlf_blocks = 0;
+    while cold.next_block().is_some() {
+        warm_crlf_blocks += 1;
+    }
+
+    let split_prefix = &crlf_chunk.as_bytes()[..crlf_chunk.len() - 1];
+    let split_suffix = &crlf_chunk.as_bytes()[crlf_chunk.len() - 1..];
+    let calls_before = counting_alloc::calls();
+    let bytes_before = counting_alloc::bytes();
+    cold.push_chunk(split_prefix);
+    cold.push_chunk(split_suffix);
+    let warm_split_calls = counting_alloc::calls() - calls_before;
+    let warm_split_bytes = counting_alloc::bytes() - bytes_before;
+    let mut warm_split_blocks = 0;
+    while cold.next_block().is_some() {
+        warm_split_blocks += 1;
+    }
+
+    let trailing_cr_plain = format!("data: {}\n\n\r", "x".repeat(1024));
+    let calls_before = counting_alloc::calls();
+    let bytes_before = counting_alloc::bytes();
+    cold.push_chunk(trailing_cr_plain.as_bytes());
+    cold.push_chunk(b"data: tail\n\n");
+    let warm_trailing_calls = counting_alloc::calls() - calls_before;
+    let warm_trailing_bytes = counting_alloc::bytes() - bytes_before;
+    assert_eq!(
+        cold.next_block(),
+        Some(format!("data: {}", "x".repeat(1024)).as_str())
+    );
+    assert_eq!(cold.next_block(), Some("\rdata: tail"));
+    assert_eq!(cold.next_block(), None);
+
+    eprintln!(
+        "push_chunk allocs: cold_crlf={cold_calls} calls ({cold_bytes} B), \
+         warm_crlf={warm_crlf_calls} calls ({warm_crlf_bytes} B), \
+         warm_split_crlf={warm_split_calls} calls ({warm_split_bytes} B), \
+         warm_trailing_cr={warm_trailing_calls} calls ({warm_trailing_bytes} B)"
+    );
+
+    assert_eq!(cold_blocks, 10);
+    assert_eq!(warm_crlf_blocks, 10);
+    assert_eq!(warm_split_blocks, 10);
+    assert_eq!(cold_calls, 1, "cold 10-block CRLF chunk allocates once");
+    assert_eq!(warm_crlf_calls, 0, "warm 10-block CRLF chunk");
+    assert_eq!(warm_crlf_bytes, 0, "warm 10-block CRLF chunk bytes");
+    assert_eq!(warm_split_calls, 0, "warm 10-block split trailing CR+LF");
+    assert_eq!(
+        warm_split_bytes, 0,
+        "warm 10-block split trailing CR+LF bytes"
+    );
+    assert_eq!(warm_trailing_calls, 0, "warm plain chunk with trailing CR");
+    assert_eq!(
+        warm_trailing_bytes, 0,
+        "warm plain chunk with trailing CR bytes"
+    );
+}

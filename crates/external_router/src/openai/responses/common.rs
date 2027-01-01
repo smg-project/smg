@@ -85,27 +85,26 @@ impl ChunkProcessor {
         }
     }
 
-    fn push_text(&mut self, s: &str) {
+    fn push_text(&mut self, mut s: &str) {
         if s.is_empty() {
             return;
         }
         self.compact();
-        let mut s = Cow::Borrowed(s);
-        if std::mem::take(&mut self.pending_cr) {
-            if s.starts_with('\n') {
-            } else {
-                self.pending.push('\r');
-            }
+        if std::mem::take(&mut self.pending_cr) && !s.starts_with('\n') {
+            self.pending.push('\r');
         }
-        if s.ends_with('\r') {
+        if let Some(stripped) = s.strip_suffix('\r') {
             self.pending_cr = true;
-            s = Cow::Owned(s[..s.len() - 1].to_string());
+            s = stripped;
         }
-        if s.contains('\r') {
-            self.pending.push_str(&s.replace("\r\n", "\n"));
-        } else {
-            self.pending.push_str(&s);
+        self.pending.reserve(s.len());
+        let mut start = 0;
+        for pos in memchr::memmem::find_iter(s.as_bytes(), b"\r\n") {
+            self.pending.push_str(&s[start..pos]);
+            self.pending.push('\n');
+            start = pos + 2;
         }
+        self.pending.push_str(&s[start..]);
     }
 
     /// At EOF replace incomplete UTF-8 but keep a lone `\r`.
