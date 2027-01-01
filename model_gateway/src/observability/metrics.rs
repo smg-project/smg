@@ -646,7 +646,7 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_admission_inflight_limit",
-        "Current maximum standing concurrent requests allowed at admission (0 when disabled; omitted under the priority scheduler)"
+        "Current maximum standing concurrent requests allowed at outer admission (0 when disabled; omitted under the priority scheduler)"
     );
 
     describe_counter!(

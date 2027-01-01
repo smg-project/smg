@@ -109,8 +109,11 @@ use crate::{
         MeshAdapters,
     },
     middleware::{
-        self, inert::InertLayer, tenant_resolution::TakenRouteRequestMeta, AdmissionQueue,
-        AuthConfig,
+        self,
+        concurrency::{admit_watched, lora_ok},
+        inert::InertLayer,
+        tenant_resolution::TakenRouteRequestMeta,
+        AdmissionQueue, AuthConfig,
     },
     observability::{
         heap_profile, history_metrics, inflight_tracker::InFlightRequestTracker, logging,
@@ -119,7 +122,7 @@ use crate::{
     },
     policies::PolicyRegistry,
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -249,7 +252,7 @@ fn generate(
         let route = state
             .router
             .route_generate(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, false, route);
         cancel.guard(watched).await
     }
 }
@@ -262,6 +265,7 @@ fn v1_chat_completions(
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
 ) -> impl Future<Output = Response> {
     let model = body.model.clone();
+    let lora = lora_ok(&model, body.lora_path.as_deref());
     // The `Arc` is made before the future: the router layers move its pointer, not the 1 KiB
     // request, and an async fn would keep the request twice in the boxed future.
     let body = Arc::new(body);
@@ -269,7 +273,7 @@ fn v1_chat_completions(
         let route = state
             .router
             .route_chat(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, lora, route);
         cancel.guard(watched).await
     }
 }
@@ -283,11 +287,12 @@ fn v1_completions(
 ) -> impl Future<Output = Response> {
     // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
+    let lora = lora_ok(&model, body.lora_path.as_deref());
     async move {
         let route = state
             .router
             .route_completion(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, lora, route);
         cancel.guard(watched).await
     }
 }
@@ -303,7 +308,7 @@ async fn rerank(
     let route = state
         .router
         .route_rerank(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -319,7 +324,7 @@ async fn v1_rerank(
     let route = state
         .router
         .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -365,7 +370,7 @@ fn v1_responses(
         let route = state
             .router
             .route_responses(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, false, route);
         cancel.guard(watched).await
     }
 }
@@ -386,7 +391,8 @@ fn v1_interactions(
             body,
             model_id.as_deref(),
         );
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let m = model_id.as_deref().unwrap_or("");
+        let watched = admit_watched(&state, &tenant_meta, m, false, route);
         cancel.guard(watched).await
     }
 }
@@ -402,7 +408,7 @@ async fn v1_decisions(
     let route = state
         .router
         .route_decisions(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -417,7 +423,7 @@ async fn v1_systemone(
     let route = state
         .router
         .route_systemone(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -432,7 +438,7 @@ async fn v1_embeddings(
     let route = state
         .router
         .route_embeddings(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -452,7 +458,7 @@ async fn v1_messages(
     let route = state
         .router
         .route_messages(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -469,7 +475,7 @@ async fn v1_messages_count_tokens(
         state
             .router
             .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -484,7 +490,7 @@ async fn v1_classify(
     let route = state
         .router
         .route_classify(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
     cancel.guard(watched).await
 }
 
@@ -502,7 +508,7 @@ async fn v1_audio_transcriptions(
         audio,
         &request.model,
     );
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let watched = admit_watched(&state, &tenant_meta, &request.model, false, route);
     cancel.guard(watched).await
 }
 
@@ -1424,8 +1430,8 @@ pub fn build_apps(
         metrics::Metrics::set_admission_inflight_limit(limit);
     }
 
-    // Invariant: a request parked at admission keeps its body unread; bodies are collected only at
-    // handler extraction, after a permit is granted.
+    // Invariant: a request parked at outer admission keeps its body unread; bodies are collected at
+    // handler extraction, before any multi-model per-model gate runs.
     let (priority_admission, legacy_limit) = match &admission_mode {
         middleware::scheduler::AdmissionMode::Priority(scheduler_state) => (
             Some(axum::middleware::from_fn_with_state(

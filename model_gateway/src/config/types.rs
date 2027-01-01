@@ -516,9 +516,9 @@ pub struct RouterConfig {
     #[serde(default)]
     pub tenant_resolution: TenantResolutionConfig,
     /// Standing-concurrency cap; permits last through streaming responses. -1
-    /// bounds single-model standalone fleets to 90% of healthy servers'
+    /// bounds standalone single-/per-model fleets to 90% of healthy servers'
     /// `max_running_requests` per gateway (unstated peers take the reporting
-    /// mean; fallback 1024/core, min 4096, when none reports, multi-model,
+    /// mean; fallback 1024/core, min 4096, when none reports, shared server,
     /// labeled pools, holding spec, or controller); 0 = off.
     pub max_concurrent_requests: i32,
     pub queue_size: usize,

@@ -2,7 +2,7 @@ use std::{
     convert::Infallible,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -36,7 +36,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct AcceptedAt {
     at: Instant,
-    spent: Arc<AtomicBool>,
+    state: Arc<(AtomicU64, AtomicBool)>,
 }
 
 impl AcceptedAt {
@@ -53,18 +53,25 @@ impl AcceptedAt {
     pub fn at(at: Instant) -> Self {
         Self {
             at,
-            spent: Arc::new(AtomicBool::new(false)),
+            state: Arc::new((AtomicU64::new(0), AtomicBool::new(false))),
         }
     }
 
     pub fn instant(&self) -> Instant {
-        self.at
+        self.at + std::time::Duration::from_nanos(self.state.0.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn restamp(&self) {
+        let d = Self::clock_now().saturating_duration_since(self.at);
+        let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        self.state.0.store(ns, Ordering::Release);
+        self.state.1.store(false, Ordering::Release);
     }
 
     /// Once taken here or on any clone, the stamp yields `None`. Later Responses tool
     /// iterations reuse the same meta, so this stamp does not bound their pipeline runs.
     pub fn take_for_selection(&self) -> Option<Instant> {
-        (!self.spent.swap(true, Ordering::AcqRel)).then_some(self.at)
+        (!self.state.1.swap(true, Ordering::AcqRel)).then(|| self.instant())
     }
 }
 

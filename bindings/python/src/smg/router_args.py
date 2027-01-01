@@ -2679,10 +2679,10 @@ class RouterArgs:
             default=RouterArgs.max_concurrent_requests,
             help=(
                 "Standing concurrent requests; permits last through streaming"
-                " responses. -1 (default) bounds single-model standalone fleets"
+                " responses. -1 (default) bounds standalone single-/per-model fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
                 " (unstated peers take the reporting mean; fallback 1024/core,"
-                " min 4096, when none reports, multi-model, labeled pools,"
+                " min 4096, when none reports, shared server, labeled pools,"
                 " holding spec, or controller); 0 disables it."
             ),
         )
