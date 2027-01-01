@@ -3,6 +3,8 @@ shows: Under a controller a binding on one priority band takes that band's reque
 not_under:
   - file: not-under-band-200.yaml
     why: The first binding then takes the system requests, of band 200, and leaves the interactive one to the second.
+  - file: not-under-cap-zero.yaml
+    why: An explicit wildcard cap of 0 cuts interactive from 100 to 0, so it falls to the second binding.
 
 controller: { replicas: [lead] }
 

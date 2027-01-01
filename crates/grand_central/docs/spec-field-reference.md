@@ -65,7 +65,7 @@ The validator checks the block once and reports an entry's errors under `view.ro
 |---|---|---|---|---|
 | `header` | string | A header name by the rules of `view.headers`; credential headers refused | `x-smg-priority` | The request header that states a priority. |
 | `values` | map of string to integer | At most 64, none empty, each once; a value is read trimmed and with no regard to ASCII case | `system: 200`, `interactive: 100`, `default: 0`, `bulk: -100` | The header's values, each with the priority it states. A value that the table lacks states nothing. |
-| `default` | integer | A signed 32-bit integer | `0` | The priority when the header, host and tenant supply none, and the cap when no `max_priority` applies. |
+| `default` | integer | A signed 32-bit integer | `0` | The priority when the header, host and tenant supply none. |
 
 Under a spec that states or reads priority, the engine takes the first priority supplied by the header table, a nonzero `PlaceRequest::priority`, the tenant's `priority` or `view.priority.default`.
 It then applies the [tenant's cap](policy-spec.md#tenants).
@@ -392,15 +392,15 @@ So `headroom: 0.999` is written `headroom_percent: 99`, and `reopen: 0.001` is w
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `max_priority` | integer | A signed 32-bit integer | Unset: that of the `"*"` entry, and with none there `view.priority.default` | The tenant's cap: the engine cuts a request's priority to it. A request may state less. |
-| `priority` | integer | At most the tenant's cap | The `priority` of `"*"`, else `view.priority.default` | The priority a request asks for when its header and host supply none. |
+| `max_priority` | integer | A signed 32-bit integer | Unset: that of the `"*"` entry, else no cap | The tenant's cap: the engine cuts a request's priority to it. A request may state less. |
+| `priority` | integer | At most the tenant's cap, where one applies | The `priority` of `"*"`, else `view.priority.default` | The priority a request asks for when its header and host supply none. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
 A binding's `match.tenant`, each of its `canary.tenants` and each id of a rate limit's `tenants` must be listed by their own ids.
 An entry that writes neither field only lists its tenant.
 
-A tenant's cap is the first written of its own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
-With no written cap, `view.priority.default` bounds every request under the priority table.
+A tenant's cap is its own `max_priority`, or the `"*"` entry's `max_priority` where absent.
+With neither written, there is no cap.
 A request may always ask for less.
 
 ## `plans.pd-pair`

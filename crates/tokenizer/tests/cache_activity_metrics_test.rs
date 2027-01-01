@@ -143,4 +143,19 @@ fn activity_counts_lookups_reuse_and_capacity_evictions_across_instances() {
             400 * (index as u64 + 1)
         );
     }
+
+    let before_zero = cache_activity_stats()[0];
+    let zero = L0Cache::new(0);
+    zero.insert("z".into(), false, Encoding::Plain(vec![1]));
+    assert!(zero.get("z", false).is_none());
+    let after_zero = cache_activity_stats()[0];
+    assert_eq!(
+        (
+            after_zero.hits - before_zero.hits,
+            after_zero.misses - before_zero.misses,
+            after_zero.evictions - before_zero.evictions,
+            after_zero.reused_bytes - before_zero.reused_bytes,
+        ),
+        (0, 1, 0, 0)
+    );
 }
