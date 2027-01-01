@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::net::SocketAddr;
 use std::path::Path;
 
 pub(crate) const ZMQ_LOOPBACK_HOST: &str = "127.0.0.1";
@@ -43,6 +45,9 @@ pub(crate) fn zmq_socket_addresses(
             masked(base_url)
         )
     })?;
+    if path.is_empty() {
+        return Err("ZMQ worker ipc:// URL must include a socket path".to_string());
+    }
     let handshake = match handshake {
         Handshake::Derived => format!("tcp://{ZMQ_LOOPBACK_HOST}:{}", derive_handshake_port(path)),
         Handshake::Tcp(address) => {
@@ -77,6 +82,17 @@ pub(crate) fn zmq_socket_addresses(
     }
     let input = format!("ipc://{path}-in.sock");
     let output = format!("ipc://{path}-out.sock");
+    let ipc: fn(&str) -> Option<(&str, &Path)> = |s| Some((s, s.strip_prefix("ipc://")?.as_ref()));
+    for (address, p) in [&*handshake, &input, &output].into_iter().filter_map(ipc) {
+        let (shown, n) = (masked(address), p.file_name());
+        if n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-")) {
+            return Err(format!("bad/reserved '.smg-' ipc:// '{shown}'"));
+        }
+        #[cfg(unix)]
+        for q in [p, &p.with_file_name(".smg-0")] {
+            SocketAddr::from_pathname(q).map_err(|_| format!("no '.smg-?' room: '{shown}'"))?;
+        }
+    }
     Ok((handshake, input, output))
 }
 
@@ -627,5 +643,157 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let url = format!("ipc://{}/x.ipc", file.display());
         assert!(ensure_ipc_socket_dir(&url).await.is_err());
+    }
+
+    #[test]
+    fn zmq_socket_addresses_reject_reserved_smg_ipc_names_and_empty_paths() {
+        for base in [
+            "ipc:///tmp/.smg-engine",
+            "ipc:///tmp/.smg",
+            "ipc:///tmp/.smg-",
+            "ipc://.smg-engine",
+        ] {
+            let err = zmq_socket_addresses(base, Handshake::Derived).unwrap_err();
+            assert!(err.contains(".smg-"), "{base}: {err}");
+            let hs_err = zmq_handshake_address(base, None).unwrap_err();
+            assert!(hs_err.contains(".smg-"), "{base}: {hs_err}");
+        }
+        let hs_err = zmq_socket_addresses(
+            "ipc:///tmp/engine",
+            Handshake::TcpOrIpc("ipc:///tmp/.smg-handshake"),
+        )
+        .unwrap_err();
+        assert!(hs_err.contains(".smg-"), "{hs_err}");
+
+        assert!(zmq_socket_addresses("ipc://", Handshake::Derived).is_err());
+        assert!(zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc("ipc://")).is_err());
+
+        for allowed in [
+            ("ipc:///tmp/.smg-dir/engine", Handshake::Derived),
+            (
+                "ipc:///tmp/.smg-dir/engine",
+                Handshake::TcpOrIpc("ipc:///tmp/.smg-dir/handshake"),
+            ),
+            ("ipc:///tmp/.smg2", Handshake::Derived),
+        ] {
+            assert!(
+                zmq_socket_addresses(allowed.0, allowed.1).is_ok(),
+                "{allowed:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_with_eos_rejects_reserved_smg_ipc_names_before_stale_socket_cleanup() {
+        use std::{os::unix::net::UnixListener, time::Duration};
+
+        use openai_protocol::worker::RuntimeType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stale_in = dir.path().join(".smg-engine-in.sock");
+        let stale_hs = dir.path().join(".smg-hs");
+        drop(UnixListener::bind(&stale_in).unwrap());
+        drop(UnixListener::bind(&stale_hs).unwrap());
+
+        let base_err = crate::connect_with_eos(
+            &format!("ipc://{}", dir.path().join(".smg-engine").display()),
+            "model".to_string(),
+            RuntimeType::Vllm,
+            Handshake::Derived,
+            1_usize,
+            crate::EosTokenIds::default(),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .expect("reserved base rejected");
+        assert!(base_err.contains(".smg-"), "{base_err}");
+        assert!(
+            stale_in.exists(),
+            "stale socket cleanup must not run for a rejected base url"
+        );
+
+        let hs_err = crate::connect_with_eos(
+            &format!("ipc://{}", dir.path().join("engine").display()),
+            "model".to_string(),
+            RuntimeType::Vllm,
+            Handshake::TcpOrIpc(&format!("ipc://{}", stale_hs.display())),
+            1_usize,
+            crate::EosTokenIds::default(),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .expect("reserved handshake rejected");
+        assert!(hs_err.contains(".smg-"), "{hs_err}");
+        assert!(
+            stale_hs.exists(),
+            "stale socket cleanup must not run for a rejected handshake url"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_paths_without_side_name_room_in_sun_path_are_rejected_before_cleanup() {
+        use std::{
+            os::unix::net::{SocketAddr, UnixListener},
+            time::Duration,
+        };
+
+        use openai_protocol::worker::RuntimeType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let max_len = (1..200)
+            .map(|n| dir.path().join("d".repeat(n)).join("hsock"))
+            .take_while(|p| SocketAddr::from_pathname(p).is_ok())
+            .last()
+            .unwrap();
+        let max_dir = max_len.parent().unwrap();
+        std::fs::create_dir(max_dir).unwrap();
+        drop(UnixListener::bind(&max_len).unwrap());
+
+        let hsock_url = format!("ipc://{}", max_len.display());
+        let err =
+            zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&hsock_url)).unwrap_err();
+        assert!(err.contains(".smg-?"), "{err}");
+
+        let conn_err = crate::connect_with_eos(
+            &format!("ipc://{}", dir.path().join("engine").display()),
+            "model".to_string(),
+            RuntimeType::Vllm,
+            Handshake::TcpOrIpc(&hsock_url),
+            1_usize,
+            crate::EosTokenIds::default(),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .expect("overlong hsock rejected");
+        assert!(conn_err.contains(".smg-?"), "{conn_err}");
+        assert!(
+            max_len.exists(),
+            "stale socket cleanup must not run for an unbindable handshake path"
+        );
+
+        let one_shorter = max_dir.to_str().unwrap();
+        let fit_hsock = format!("ipc://{}/hsock", &one_shorter[..one_shorter.len() - 1]);
+        assert!(zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&fit_hsock)).is_ok());
+
+        let fit_6 = format!("ipc://{}/h.sock", &one_shorter[..one_shorter.len() - 1]);
+        assert!(zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&fit_6)).is_ok());
+
+        // -out.sock is 1 byte longer than -in.sock: test the exact 1-byte boundary.
+        let max_out_base = (1..200)
+            .map(|n| format!("/{}/e", "d".repeat(n)))
+            .take_while(|b| SocketAddr::from_pathname(format!("{b}-out.sock")).is_ok())
+            .last()
+            .unwrap();
+        assert!(zmq_socket_addresses(&format!("ipc://{max_out_base}"), Handshake::Derived).is_ok());
+        assert!(
+            zmq_socket_addresses(&format!("ipc://{max_out_base}x"), Handshake::Derived).is_err()
+        );
+        assert!(zmq_socket_addresses("ipc:///", Handshake::Derived).is_ok());
+        assert!(zmq_socket_addresses("ipc:///tmp/e", Handshake::TcpOrIpc("ipc:///")).is_err());
     }
 }

@@ -13,7 +13,7 @@ use super::{
     *,
 };
 use crate::{
-    app_context::testing::create_test_app_context,
+    app_context::testing::app_context_without_engine,
     config::types::{PolicyConfig, RouterConfig},
     middleware::{test_support::json_of, TenantRequestMeta},
     routers::{
@@ -735,8 +735,6 @@ fn refusing_profile() -> PolicySpec {
 async fn a_streamed_overload_refusal_spends_one_request_and_never_returns_the_body() {
     use axum::{body::Body, http::Request};
 
-    use crate::app_context::testing::app_context_for_tests;
-
     let config = RouterConfig {
         policy: PolicyConfig::RoundRobin,
         max_buffered_request_bytes: 0,
@@ -746,7 +744,7 @@ async fn a_streamed_overload_refusal_spends_one_request_and_never_returns_the_bo
     let registry = Arc::new(http_registry(&[url]));
     let worker = registry.get_by_url(url).expect("one worker");
     assert!(registry.set_worker_overloaded(&worker, true));
-    let app = app_context_for_tests(config, registry);
+    let app = app_context_without_engine(config, registry);
     let spec = limited_by(refusing_profile(), enforced("requests_per_minute", 1));
     engine_on(&app.policy_registry, spec);
     let router = Router::new(&app).await.expect("the router");
@@ -779,7 +777,7 @@ async fn a_streamed_overload_refusal_spends_one_request_and_never_returns_the_bo
 
 #[tokio::test]
 async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
-    let app = create_test_app_context();
+    let app = app_context_without_engine(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     let registry = &app.worker_registry;
     for (url, role) in [
         ("http://127.0.0.1:9710", WorkerType::Prefill),
@@ -881,8 +879,6 @@ fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_reque
 async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair() {
     use axum::{body::Body, http::Request};
 
-    use crate::app_context::testing::app_context_for_tests;
-
     let spec: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -913,7 +909,7 @@ async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair(
     let registry = Arc::new(http_registry(&[url]));
     let worker = registry.get_by_url(url).expect("one worker");
     assert!(registry.set_worker_overloaded(&worker, true));
-    let app = app_context_for_tests(config, registry);
+    let app = app_context_without_engine(config, registry);
     engine_on(&app.policy_registry, applied);
     let router = Router::new(&app).await.expect("the router");
     let request = Request::post("/generate")
@@ -1054,7 +1050,7 @@ async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair(
 
 #[tokio::test]
 async fn pd_token_count_applies_has_capacity_refusal_status_and_headers() {
-    let app = create_test_app_context();
+    let app = app_context_without_engine(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     let worker =
         worker_with_model_aliases("http://127.0.0.1:9714", MODEL, &[], WorkerType::Prefill);
     app.worker_registry
@@ -1455,7 +1451,7 @@ async fn pd_token_count_overload_strips_gateway_owned_headers_from_remote_refusa
         stages::StageRegistry,
     };
 
-    let app = create_test_app_context();
+    let app = app_context_without_engine(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     let worker =
         worker_with_model_aliases("http://127.0.0.1:9715", MODEL, &[], WorkerType::Prefill);
     app.worker_registry

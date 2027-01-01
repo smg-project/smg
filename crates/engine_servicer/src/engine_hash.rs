@@ -1,7 +1,11 @@
 //! The engines' own KV block hashes, reproduced for verification only: the gateway indexes SMG
 //! content hashes, never these.
 
+use std::sync::LazyLock;
+
 use sha2::{Digest, Sha256};
+
+const SHA_BUF_BYTES: usize = 64;
 
 /// A full SHA-256 digest, what the engines chain on.
 pub type Digest32 = [u8; 32];
@@ -16,10 +20,13 @@ impl EngineHash {
     /// The setting's spelling: `sglang` or `vllm-sha256-cbor` (underscores accepted),
     /// case-insensitive; `None` for anything else.
     pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "sglang" => Some(Self::Sglang),
-            "vllm-sha256-cbor" => Some(Self::VllmSha256Cbor),
-            _ => None,
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("sglang") {
+            Some(Self::Sglang)
+        } else if eq_kebab_ascii_ignore_case(trimmed.as_bytes(), b"vllm-sha256-cbor") {
+            Some(Self::VllmSha256Cbor)
+        } else {
+            None
         }
     }
 
@@ -29,6 +36,18 @@ impl EngineHash {
             Self::VllmSha256Cbor => "vllm-sha256-cbor",
         }
     }
+}
+
+fn eq_kebab_ascii_ignore_case(bytes: &[u8], expected: &[u8]) -> bool {
+    bytes.len() == expected.len()
+        && bytes.iter().zip(expected).all(|(&got, &want)| {
+            let normalized = if got == b'_' {
+                b'-'
+            } else {
+                got.to_ascii_lowercase()
+            };
+            normalized == want
+        })
 }
 
 pub fn sglang_salt_seed(cache_salt: &str) -> Digest32 {
@@ -44,8 +63,12 @@ pub fn sglang_page(prior: Option<&Digest32>, words: &[u32]) -> Digest32 {
     if let Some(prior) = prior {
         hasher.update(prior);
     }
-    for word in words {
-        hasher.update(word.to_le_bytes());
+    let mut buf = [0u8; SHA_BUF_BYTES];
+    for chunk in words.chunks(SHA_BUF_BYTES / 4) {
+        for (dst, &word) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = word.to_le_bytes();
+        }
+        hasher.update(&buf[..chunk.len() * 4]);
     }
     hasher.finalize().into()
 }
@@ -92,9 +115,12 @@ const VLLM_NONE_HASH_SEED: &str = "vllm-none-hash";
 
 /// `NONE_HASH`: the parent of a chain's first block.
 pub fn vllm_none_hash() -> Digest32 {
-    let mut hasher = Sha256::new();
-    cbor::text(&mut hasher, VLLM_NONE_HASH_SEED);
-    hasher.finalize().into()
+    static NONE_HASH: LazyLock<Digest32> = LazyLock::new(|| {
+        let mut hasher = Sha256::new();
+        cbor::text(&mut hasher, VLLM_NONE_HASH_SEED);
+        hasher.finalize().into()
+    });
+    *NONE_HASH
 }
 
 /// One block's digest, `sha256(cbor([parent, tokens, extra_keys]))`, with [`vllm_none_hash`] as
@@ -111,9 +137,7 @@ pub fn vllm_block(
         None => cbor::bytes(&mut hasher, &vllm_none_hash()),
     }
     cbor::array(&mut hasher, tokens.len());
-    for &token in tokens {
-        cbor::uint(&mut hasher, u64::from(token));
-    }
+    cbor::uints(&mut hasher, tokens);
     match extra_keys {
         None => cbor::null(&mut hasher),
         Some(keys) => {
@@ -222,8 +246,40 @@ pub(crate) mod cbor {
         out.put(&bytes[..len]);
     }
 
+    #[cfg(test)]
     pub(crate) fn uint(out: &mut impl Sink, value: u64) {
         head(out, 0, value);
+    }
+
+    /// Encodes a slice of `u32` tokens in stack batches to avoid per-token `Sha256::update` calls.
+    pub(crate) fn uints(out: &mut impl Sink, values: &[u32]) {
+        let mut buf = [0u8; super::SHA_BUF_BYTES];
+        let mut len = 0;
+        for &value in values {
+            if len > buf.len() - 5 {
+                out.put(&buf[..len]);
+                len = 0;
+            }
+            if value < 24 {
+                buf[len] = value as u8;
+                len += 1;
+            } else if value <= u32::from(u8::MAX) {
+                buf[len] = 24;
+                buf[len + 1] = value as u8;
+                len += 2;
+            } else if value <= u32::from(u16::MAX) {
+                buf[len] = 25;
+                buf[len + 1..len + 3].copy_from_slice(&(value as u16).to_be_bytes());
+                len += 3;
+            } else {
+                buf[len] = 26;
+                buf[len + 1..len + 5].copy_from_slice(&value.to_be_bytes());
+                len += 5;
+            }
+        }
+        if len > 0 {
+            out.put(&buf[..len]);
+        }
     }
 
     pub(crate) fn int(out: &mut impl Sink, value: i64) {

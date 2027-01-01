@@ -8091,13 +8091,21 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
         let (calls, saw_locked) = run_watched(&|| {
             drop(place_a(Some(t_b)).expect("non-own ticket leaves model-b and admits on model-a"));
         });
+        assert_eq!(
+            calls, 0,
+            "non-own returning turn in admit must defer old-room unobservable refresh off request path"
+        );
+        assert!(!saw_locked);
+        let (wake_calls, wake_saw_locked) = run_watched(&|| {
+            engine.wake_tickets(Instant::now());
+        });
         assert!(
-            calls >= 2,
-            "non-own returning turn in admit must refresh old room"
+            wake_calls >= 1,
+            "deferred wake must refresh old unobservable room"
         );
         assert!(
-            !saw_locked,
-            "admit must not hold Tickets::file during unobservable recheck"
+            !wake_saw_locked,
+            "deferred wake must not hold Tickets::file during unobservable recheck"
         );
 
         let g2 = Placed::from(Arc::clone(&custom_b)).guard(None);
@@ -10187,31 +10195,31 @@ async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh
     assert_eq!(custom.load(), 1);
     let doc = engine.in_force();
     let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
-    let closed_at_post = Arc::new(AtomicBool::new(false));
+    let closed_at_deferred = Arc::new(AtomicBool::new(false));
     let rechecks = Arc::new(AtomicUsize::new(0));
     fn arm_recheck<T: Send + 'static>(
         rechecks: Arc<AtomicUsize>,
         g2: Arc<StdMutex<Option<T>>>,
         room: Arc<LoadLimits>,
         engine: &'static InProcess,
-        closed_at_post: Arc<AtomicBool>,
+        closed_at_deferred: Arc<AtomicBool>,
     ) {
         at_the_unobservable_recheck(move |_| {
             let n = rechecks.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == 3 {
-                closed_at_post.store(
+            if n == 2 {
+                closed_at_deferred.store(
                     !room.open() && room.unbooking_closed() && stood(engine).1 == 0,
                     Ordering::SeqCst,
                 );
-                // Drop g2 inside release_left's post-unbook refresh so only it wakes t1_again.
+                // Drop g2 inside the deferred refresh so only it wakes t1_again.
                 drop(g2.lock().expect("g2 lock").take());
-            } else if n < 3 {
+            } else if n < 2 {
                 arm_recheck(
                     Arc::clone(&rechecks),
                     Arc::clone(&g2),
                     Arc::clone(&room),
                     engine,
-                    Arc::clone(&closed_at_post),
+                    Arc::clone(&closed_at_deferred),
                 );
             }
         });
@@ -10221,7 +10229,7 @@ async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh
         Arc::clone(&g2),
         Arc::clone(&room),
         engine,
-        Arc::clone(&closed_at_post),
+        Arc::clone(&closed_at_deferred),
     );
     let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
         panic!(
@@ -10231,25 +10239,36 @@ async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh
     assert_eq!(t1_again.id, t1.id);
     assert_eq!(
         rechecks.load(Ordering::SeqCst),
-        3,
-        "returning turn must run request-path refresh plus both release_left refreshes"
+        1,
+        "returning turn must defer release_left refresh off the request path"
     );
     assert!(
-        closed_at_post.load(Ordering::SeqCst),
-        "post-unbook refresh must run under unbook hold with turn already released"
-    );
-    assert!(
-        g2.lock().expect("g2 lock").is_none(),
-        "g2 must have been dropped inside release_left's post-unbook refresh"
+        !room.open() && room.unbooking_closed() && stood(engine).1 == 0,
+        "latch must stay closed with turn released until deferred refresh runs"
     );
 
     let mut turn_again = pin!(engine.turn(t1_again));
+    assert!(
+        turn_again.as_mut().poll(&mut noop_cx).is_pending(),
+        "t1_again must wait until deferred refresh runs"
+    );
+
+    engine.wake_tickets(Instant::now());
+    assert_eq!(rechecks.load(Ordering::SeqCst), 2);
+    assert!(
+        closed_at_deferred.load(Ordering::SeqCst),
+        "deferred refresh must run under closed hold with turn already released"
+    );
+    assert!(
+        g2.lock().expect("g2 lock").is_none(),
+        "g2 must have been dropped inside the deferred refresh"
+    );
     assert_eq!(
         turn_again.as_mut().poll(&mut noop_cx),
         Poll::Ready(Turn::Now),
-        "release_left's guarded refresh must wake t1_again without an extra arrival"
+        "deferred refresh must wake t1_again without an extra arrival"
     );
-    drop(place(Some(t1_again)).expect("t1_again places once g2 ended inside release_left"));
+    drop(place(Some(t1_again)).expect("t1_again places once g2 ended inside deferred refresh"));
     engine.give_up(t2, ReleaseReason::ClientGone);
 }
 
@@ -11604,4 +11623,1593 @@ fn policy_labels_registered_defers_reentrant_load_panic_past_decided_lock() {
             assert!(labels.registered(engine, MODEL, Some("round_robin")));
         },
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_waits_again_defers_refresh_and_keeps_hold_closed_until_deferred_wake() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    let raw = pool(2);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = without_runtime_state(Arc::clone(&raw[1]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs both unobservable workers"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("t1 must queue at 2/2");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+
+    drop(g0);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 queues behind t1 while waking t1");
+    };
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g0_late = Placed::from(Arc::clone(&w0)).guard(None);
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    let _ = admitted.takes_owed();
+
+    let wake = engine.ticket_wake();
+    let mut wake_fut = pin!(wake.notified());
+    assert!(wake_fut.as_mut().poll(&mut noop_cx).is_pending());
+
+    let rechecks = Arc::new(AtomicUsize::new(0));
+    fn count_rechecks(rechecks: Arc<AtomicUsize>) {
+        at_the_unobservable_recheck(move |_| {
+            rechecks.fetch_add(1, Ordering::SeqCst);
+            count_rechecks(Arc::clone(&rechecks));
+        });
+    }
+    count_rechecks(Arc::clone(&rechecks));
+
+    let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
+        panic!("returning turn must wait again when both workers are full");
+    };
+    assert_eq!(t1_again.id, t1.id);
+    assert_eq!(
+        rechecks.load(Ordering::SeqCst),
+        1,
+        "waits_again must not run synchronous release_left refreshes on the request thread"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "deferred unbook hold must stay quiet and not set shared owes"
+    );
+    assert_eq!(stood(engine).1, 0);
+    assert!(!room.open() && room.unbooking_closed());
+    assert_eq!(
+        wake_fut.as_mut().poll(&mut noop_cx),
+        Poll::Ready(()),
+        "waits_again must notify the deferred order wake task"
+    );
+
+    // Dropping a worker guard and running WakeOrders::Woken (no refresh) must not open prematurely.
+    drop(g0_late);
+    let mut turn_again = pin!(engine.turn(t1_again));
+    engine.tickets.woken(&*doc, Instant::now());
+    assert!(
+        !room.open() && room.unbooking_closed(),
+        "WakeOrders::Woken must not open the latch before refresh_unobservable runs"
+    );
+    assert!(turn_again.as_mut().poll(&mut noop_cx).is_pending());
+
+    engine.wake_tickets(Instant::now());
+    assert_eq!(rechecks.load(Ordering::SeqCst), 2);
+    assert!(!room.unbooking_closed());
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "deferred wake must refresh once, clear stale hold, and wake t1_again"
+    );
+    drop(place(Some(t1_again)).expect("t1_again places after deferred wake"));
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    drop(g1);
+    at_the_unobservable_recheck(|_| {});
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_full_queue_return_defers_refresh_and_keeps_hold_closed_until_deferred_wake() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    let raw = pool(2);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = without_runtime_state(Arc::clone(&raw[1]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        1,
+    );
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs both unobservable workers"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("t1 must queue at 2/2");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+
+    drop(g0);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 fills queue_size=1 while waking t1");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g0_late = Placed::from(Arc::clone(&w0)).guard(None);
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    let _ = admitted.takes_owed();
+
+    let rechecks = Arc::new(AtomicUsize::new(0));
+    fn count_rechecks(rechecks: Arc<AtomicUsize>) {
+        at_the_unobservable_recheck(move |_| {
+            rechecks.fetch_add(1, Ordering::SeqCst);
+            count_rechecks(Arc::clone(&rechecks));
+        });
+    }
+    count_rechecks(Arc::clone(&rechecks));
+
+    let Err(Unplaced::Shed { .. }) = place(Some(t1)) else {
+        panic!("returning turn must shed when queue_size=1 is full");
+    };
+    assert_eq!(
+        rechecks.load(Ordering::SeqCst),
+        1,
+        "full-queue return must not run release_left refreshes on the request thread"
+    );
+    assert!(!admitted.takes_owed());
+    assert_eq!(stood(engine).1, 0);
+    assert!(!room.open() && room.unbooking_closed());
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+
+    drop(g0_late);
+    engine.wake_tickets(Instant::now());
+    assert_eq!(rechecks.load(Ordering::SeqCst), 2);
+    assert!(!room.unbooking_closed());
+    assert_eq!(
+        turn2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "deferred wake must refresh once and wake queued t2"
+    );
+    drop(place(Some(t2)).expect("t2 places after deferred wake"));
+    drop(g1);
+    at_the_unobservable_recheck(|_| {});
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_empty_order_deferred_refresh_reopens_room_on_deferred_wake_and_sweep() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let other_model = "other-model";
+    let w_a = without_runtime_state(ready_worker("http://127.0.0.1:9931", MODEL));
+    let w_b = without_runtime_state(ready_worker("http://127.0.0.1:9932", other_model));
+    let members_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+    let members_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        1,
+    );
+    let engine = counting_hosted(&spec);
+    let place_a = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members_a.lent()),
+        ))
+    };
+    let place_b = |ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            attempt: 0,
+            ticket,
+            ..PlaceRequest::of(other_model, WorkerLists::Single(members_b.lent()))
+        })
+    };
+
+    drop(place_a(None).expect("staffs model A"));
+    drop(place_b(None).expect("staffs model B"));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+
+    // Subcase A: model A's order is empty while model B fills shared queue_size=1; wake_tickets
+    // must still refresh and reopen model A's room via stale_rooms.
+    let g_a1 = Placed::from(Arc::clone(&w_a)).guard(None);
+    let Err(Unplaced::Held(t_a1)) = place_a(None) else {
+        panic!("t_a1 must queue on model A");
+    };
+    let mut turn_a1 = pin!(engine.turn(t_a1));
+    assert!(turn_a1.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g_a1);
+    engine.sweep(Instant::now());
+    assert_eq!(turn_a1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g_b = Placed::from(Arc::clone(&w_b)).guard(None);
+    let Err(Unplaced::Held(t_b)) = place_b(None) else {
+        panic!("t_b fills shared queue_size=1 on model B");
+    };
+    let g_a1_late = Placed::from(Arc::clone(&w_a)).guard(None);
+    let Err(Unplaced::Shed { .. }) = place_a(Some(t_a1)) else {
+        panic!("t_a1 must shed when shared queue_size=1 is held by model B");
+    };
+    let doc = engine.in_force();
+    let room_a = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room A exists");
+    assert!(!room_a.open() && room_a.unbooking_closed());
+
+    drop(g_a1_late);
+    engine.wake_tickets(Instant::now());
+    assert!(
+        room_a.open() && !room_a.unbooking_closed(),
+        "wake_tickets must refresh and reopen an empty-order room from stale_rooms"
+    );
+    engine.give_up(t_b, ReleaseReason::ClientGone);
+    drop(g_b);
+
+    // Subcase B: once every ticket leaves (file.tickets.is_empty()), Tickets::sweep directly
+    // must still refresh and reopen room A without needing admitted_swept.
+    let g_a2 = Placed::from(Arc::clone(&w_a)).guard(None);
+    let Err(Unplaced::Held(t_a2)) = place_a(None) else {
+        panic!("t_a2 must queue on model A");
+    };
+    let mut turn_a2 = pin!(engine.turn(t_a2));
+    assert!(turn_a2.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g_a2);
+    engine.sweep(Instant::now());
+    assert_eq!(turn_a2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g_b2 = Placed::from(Arc::clone(&w_b)).guard(None);
+    let Err(Unplaced::Held(t_b2)) = place_b(None) else {
+        panic!("t_b2 fills shared queue_size=1 on model B");
+    };
+    let g_a2_late = Placed::from(Arc::clone(&w_a)).guard(None);
+    let Err(Unplaced::Shed { .. }) = place_a(Some(t_a2)) else {
+        panic!("t_a2 must shed when shared queue_size=1 is full");
+    };
+    assert!(!room_a.open() && room_a.unbooking_closed());
+    engine.give_up(t_b2, ReleaseReason::ClientGone);
+    drop(g_b2);
+    drop(g_a2_late);
+    assert!(
+        engine.tickets.any_waits(),
+        "any_waits must stay true while stale_rooms has a pending empty-queue refresh"
+    );
+
+    engine.tickets.sweep(&*doc, Instant::now());
+    assert!(
+        room_a.open() && !room_a.unbooking_closed(),
+        "Tickets::sweep must drain stale_rooms even when file.tickets is empty"
+    );
+    assert!(!engine.tickets.any_waits());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_deferred_refresh_cleans_up_on_spec_reload_without_leaking_hold() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let raw = pool(1);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
+    let spec1 = random_spec(1, limits.clone(), 4);
+    let engine = counting_hosted(&spec1);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs worker under gen 1"));
+    let g1 = Placed::from(Arc::clone(&w0)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("t1 must queue at 1/1");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g1);
+    engine.sweep(Instant::now());
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g1_late = Placed::from(Arc::clone(&w0)).guard(None);
+    let doc1 = engine.in_force();
+    let old_room = Rooms::room(&*doc1, "batch", MODEL, FIRST).expect("old room exists");
+    let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
+        panic!("t1 must requeue via deferred waits_again");
+    };
+    assert!(!old_room.open() && old_room.unbooking_closed());
+
+    // Reload to gen 2 that drops the admission (empty queue): stale_rooms must clear without
+    // unlocking to run stale refreshes on the replaced spec.
+    drop(g1_late);
+    let reload_rechecks = Arc::new(AtomicU32::new(0));
+    let reload_rechecks_cb = Arc::clone(&reload_rechecks);
+    at_the_unobservable_recheck(move |_| {
+        reload_rechecks_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let spec2: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 2,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "random" }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("gen 2 policy spec without admission");
+    engine
+        .apply(counting_validated(&spec2))
+        .expect("gen 2 applies");
+    assert_eq!(
+        reload_rechecks.load(Ordering::SeqCst),
+        0,
+        "Pushing::applied must clear old stale_rooms without refreshing replaced spec rooms"
+    );
+    at_the_unobservable_recheck(|_| {});
+
+    // Old room stayed safely closed without premature open; gen 2 immediately serves t1_again.
+    assert!(
+        old_room.unbooking_closed(),
+        "reload must not prematurely open old room without refreshing it"
+    );
+    assert!(
+        !engine.tickets.any_waits(),
+        "Pushing::applied must clear stale_rooms from the replaced spec"
+    );
+    let mut turn_again = pin!(engine.turn(t1_again));
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now)
+    );
+    drop(place(Some(t1_again)).expect("t1_again places immediately under gen 2"));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_deferred_refresh_clears_hold_after_last_unobservable_worker_retires_or_replaces(
+) {
+    use smg_worker::test_support::without_runtime_state;
+
+    let url = "http://127.0.0.1:9935";
+    let w_unobs = without_runtime_state(ready_worker(url, MODEL));
+    let members1 = PublishedList::new(Arc::from([Arc::clone(&w_unobs)]));
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place1 = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members1.lent()),
+        ))
+    };
+
+    drop(place1(None).expect("staffs unobservable worker"));
+    let g1 = Placed::from(Arc::clone(&w_unobs)).guard(None);
+    let Err(Unplaced::Held(t1)) = place1(None) else {
+        panic!("t1 must queue at 1/1");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g1);
+    engine.sweep(Instant::now());
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g1_late = Placed::from(Arc::clone(&w_unobs)).guard(None);
+    let Err(Unplaced::Held(t1_again)) = place1(Some(t1)) else {
+        panic!("t1 must requeue via deferred waits_again");
+    };
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    assert!(!room.open() && room.unbooking_closed());
+
+    // Replace the sole unobservable worker with an observable worker before wake_tickets runs:
+    // unobservable_in_flight drops 1 -> 0 while unobservable_stale keeps needs_unobservable_recheck true.
+    drop(g1_late);
+    let w_obs = ready_worker(url, MODEL);
+    let obs_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_obs)]);
+    let obs_live = Arc::new(());
+    let members2 = PublishedList::new(Arc::clone(&obs_list));
+    let mut drops = Default::default();
+    let ids = [worker_id(&*w_obs)];
+    let _ = admitted.joined_ahead(
+        &room,
+        &[Some((0, (&obs_list, Some(&obs_live), &ids, None, 0)))],
+        (Some(&mut drops), None),
+    );
+    drop(drops);
+    assert!(
+        room.needs_unobservable_recheck() && room.unbooking_closed(),
+        "stale hold must stay visible after last unobservable worker is replaced"
+    );
+
+    engine.wake_tickets(Instant::now());
+    assert!(
+        !room.unbooking_closed() && !room.needs_unobservable_recheck(),
+        "deferred wake must clear unobservable_stale even after unobservable_in_flight reached 0"
+    );
+    // Restate the replacement observable worker and verify t1_again wakes and places on it.
+    engine.sweep(Instant::now());
+    let mut turn_again = pin!(engine.turn(t1_again));
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now)
+    );
+    let placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(t1_again),
+            WorkerLists::Single(members2.lent()),
+        ))
+        .expect("t1_again places on replacement worker");
+    assert!(Arc::ptr_eq(&placed.worker, &w_obs));
+    drop(placed);
+
+    // Subcase B: retirement of the last unobservable worker with NO replacement (list dropped)
+    // clears deferred unobservable_stale on sweep and never leaks the hold.
+    let w_ret = without_runtime_state(ready_worker("http://127.0.0.1:9936", "retire-model"));
+    let ret_members = PublishedList::new(Arc::from([Arc::clone(&w_ret)]));
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                attempt: 0,
+                ticket: None,
+                ..PlaceRequest::of("retire-model", WorkerLists::Single(ret_members.lent()))
+            })
+            .expect("staffs retire-model unobservable worker"),
+    );
+    let gr = Placed::from(Arc::clone(&w_ret)).guard(None);
+    let Err(Unplaced::Held(tr)) = engine.place(&PlaceRequest {
+        priority: -100,
+        attempt: 0,
+        ticket: None,
+        ..PlaceRequest::of("retire-model", WorkerLists::Single(ret_members.lent()))
+    }) else {
+        panic!("tr must queue at 1/1");
+    };
+    drop(gr);
+    engine.sweep(Instant::now());
+    let mut turn_r = pin!(engine.turn(tr));
+    assert_eq!(turn_r.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let gr_late = Placed::from(Arc::clone(&w_ret)).guard(None);
+    let Err(Unplaced::Held(tr_again)) = engine.place(&PlaceRequest {
+        priority: -100,
+        attempt: 0,
+        ticket: Some(tr),
+        ..PlaceRequest::of("retire-model", WorkerLists::Single(ret_members.lent()))
+    }) else {
+        panic!("tr must requeue via deferred waits_again");
+    };
+    let ret_room = Rooms::room(&*doc, "batch", "retire-model", FIRST).expect("retire room");
+    assert!(!ret_room.open() && ret_room.unbooking_closed());
+
+    drop((ret_members, gr_late));
+    engine.sweep(Instant::now());
+    assert!(
+        !ret_room.unbooking_closed() && !ret_room.needs_unobservable_recheck(),
+        "sweep must clear deferred stale hold when sole unobservable worker retires with no replacement"
+    );
+    engine.give_up(tr_again, ReleaseReason::ClientGone);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_deferred_refresh_handles_load_panic_and_concurrent_stale_bump_without_premature_open(
+) {
+    use smg_worker::test_support::without_runtime_state;
+
+    let raw = pool(2);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = without_runtime_state(Arc::clone(&raw[1]));
+    let w0_url = w0.url().to_owned();
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let base_doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "random" }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("not-overloaded policy spec");
+    let spec = holding(
+        base_doc,
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs both workers"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("t1 must queue at 2/2");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g0);
+    engine.sweep(Instant::now());
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g0_late = Placed::from(Arc::clone(&w0)).guard(None);
+    let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
+        panic!("t1 must requeue via deferred waits_again");
+    };
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    assert!(!room.open() && room.unbooking_closed());
+
+    // Subcase A: concurrent deferred-unbook bump mid-refresh fails clear_unobservable_stale CAS so
+    // the hold stays closed (no premature open) until a subsequent refresh completes.
+    drop(g1);
+    let room_hook = Arc::clone(&room);
+    let bumped = Arc::new(AtomicBool::new(false));
+    let bumped_cb = Arc::clone(&bumped);
+    let w0_url_cb = w0_url.clone();
+    let _bump_hook = on_worker_load(move |w| {
+        if w.url() == w0_url_cb && !bumped_cb.swap(true, Ordering::SeqCst) {
+            room_hook.defer_unbook(FIRST, false);
+        }
+    });
+    engine.wake_tickets(Instant::now());
+    drop(_bump_hook);
+    assert!(bumped.load(Ordering::SeqCst));
+    let mut turn_again = pin!(engine.turn(t1_again));
+    assert!(
+        !room.open() && room.unbooking_closed(),
+        "concurrent deferred bump during refresh must keep hold closed"
+    );
+    assert!(turn_again.as_mut().poll(&mut noop_cx).is_pending());
+    engine.tickets.sweep(&*doc, Instant::now());
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now)
+    );
+    drop(place(Some(t1_again)).expect("t1_again places after follow-up sweep"));
+    drop(g0_late);
+
+    // Subcase B: fresh deferred return with w0 panicking on Worker::load() inside wake_tickets;
+    // w0 stays closed while healthy w1 opens and wakes t2_again with zero upkeep faults.
+    let g0_b = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1_b = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 must queue at 2/2");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g0_b);
+    engine.sweep(Instant::now());
+    assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g0_b_late = Placed::from(Arc::clone(&w0)).guard(None);
+    let Err(Unplaced::Held(t2_again)) = place(Some(t2)) else {
+        panic!("t2 must requeue via deferred waits_again");
+    };
+    assert!(!room.open() && room.unbooking_closed());
+    drop(g1_b);
+
+    let upkeep_before = engine.upkeep_faults();
+    let panic_w0 = Arc::new(AtomicBool::new(true));
+    let panic_w0_cb = Arc::clone(&panic_w0);
+    let panicked = Arc::new(AtomicBool::new(false));
+    let panicked_cb = Arc::clone(&panicked);
+    let _panic_hook = on_worker_load(move |w| {
+        if w.url() == w0_url && panic_w0_cb.load(Ordering::SeqCst) {
+            panicked_cb.store(true, Ordering::SeqCst);
+            panic!("simulated w0 load panic during deferred wake");
+        }
+    });
+    engine.wake_tickets(Instant::now());
+    assert!(panicked.load(Ordering::SeqCst));
+    assert_eq!(
+        engine.upkeep_faults(),
+        upkeep_before,
+        "contained load panic during wake_tickets must not increment upkeep_faults"
+    );
+    assert_eq!(engine.faults(), 0, "contained load panic counts no fault");
+    assert!(!room.unbooking_closed());
+    let mut turn2_again = pin!(engine.turn(t2_again));
+    assert_eq!(
+        turn2_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "healthy sibling w1 must wake t2_again while panicking w0 stays closed"
+    );
+    // Place while w0 is still closed and g0_b_late is held: not-overloaded must select w1.
+    panic_w0.store(false, Ordering::SeqCst);
+    drop(_panic_hook);
+    let placed =
+        place(Some(t2_again)).expect("t2_again places on healthy w1 while w0 stays closed");
+    assert!(
+        Arc::ptr_eq(&placed.worker, &w1),
+        "placement must choose healthy w1 while panicking w0 remains closed"
+    );
+    drop((placed, g0_b_late));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_empty_order_deferred_refresh_wakes_concurrent_fifo_arrival_queued_during_unlock(
+) {
+    use std::sync::atomic::AtomicU64;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted as TicketAdmitted, Asked},
+        },
+        store::GatewayId,
+        tracking::lease::LeaseId,
+    };
+
+    let make_asked = |model: &'static str, seed: u64| Asked {
+        admission: "batch",
+        model,
+        band: -100,
+        part: Part::default(),
+        pools: FIRST,
+        seed,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+
+    // Subcase A: direct stale_rooms path wakes a FIFO arrival that queues against the closed latch
+    // during wake_tickets's unlocked refresh window.
+    {
+        let other_model = "other-model-concurrent";
+        let w_a = without_runtime_state(ready_worker("http://127.0.0.1:9941", MODEL));
+        let w_b = without_runtime_state(ready_worker("http://127.0.0.1:9942", other_model));
+        let members_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+        let members_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+        let spec = random_spec(
+            1,
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            1,
+        );
+        let engine = counting_hosted(&spec);
+        let place_a = |ticket: Option<Ticket>| {
+            engine.place(&request(
+                -100,
+                0,
+                ticket,
+                WorkerLists::Single(members_a.lent()),
+            ))
+        };
+        let place_b = |ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                priority: -100,
+                attempt: 0,
+                ticket,
+                ..PlaceRequest::of(other_model, WorkerLists::Single(members_b.lent()))
+            })
+        };
+
+        drop(place_a(None).expect("staffs model A"));
+        drop(place_b(None).expect("staffs model B"));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        let g_a = Placed::from(Arc::clone(&w_a)).guard(None);
+        let Err(Unplaced::Held(t_a)) = place_a(None) else {
+            panic!("t_a must queue on model A");
+        };
+        let mut turn_a = pin!(engine.turn(t_a));
+        assert!(turn_a.as_mut().poll(&mut noop_cx).is_pending());
+        drop(g_a);
+        engine.sweep(Instant::now());
+        assert_eq!(turn_a.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+        let g_b = Placed::from(Arc::clone(&w_b)).guard(None);
+        let Err(Unplaced::Held(t_b)) = place_b(None) else {
+            panic!("t_b fills shared queue_size=1 on model B");
+        };
+        let g_a_late = Placed::from(Arc::clone(&w_a)).guard(None);
+        let Err(Unplaced::Shed { .. }) = place_a(Some(t_a)) else {
+            panic!("t_a must shed against full shared queue");
+        };
+        engine.give_up(t_b, ReleaseReason::ClientGone);
+        drop((g_b, g_a_late));
+
+        let doc = engine.in_force();
+        let room_a = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room A exists");
+        assert!(!room_a.open() && room_a.unbooking_closed());
+
+        let queued_id = Arc::new(AtomicU64::new(0));
+        let queued_id_cb = Arc::clone(&queued_id);
+        let room_hook = Arc::clone(&room_a);
+        at_the_unobservable_recheck(move |_| {
+            let doc = engine.in_force();
+            let ask = make_asked(MODEL, 77);
+            if let TicketAdmitted::Held { id, .. } =
+                engine
+                    .tickets
+                    .admit(&ask, &*room_hook, &*doc, Instant::now())
+            {
+                queued_id_cb.store(id, Ordering::SeqCst);
+            }
+        });
+        engine.wake_tickets(Instant::now());
+
+        let id = queued_id.load(Ordering::SeqCst);
+        assert_ne!(
+            id, 0,
+            "concurrent FIFO arrival must queue during unlocked refresh"
+        );
+        assert!(!room_a.unbooking_closed());
+        let concurrent = Ticket {
+            id,
+            max_wait_micros: 60_000_000,
+        };
+        let mut turn_concurrent = pin!(engine.turn(concurrent));
+        assert_eq!(
+            turn_concurrent.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Turn::Now),
+            "wake_tickets must wake a FIFO arrival that queued on a stale empty room during unlock"
+        );
+        drop(place_a(Some(concurrent)).expect("concurrent FIFO arrival places cleanly"));
+    }
+
+    // Subcase B: stale_all (>64 stale rooms) overflow path also wakes a FIFO arrival that queues
+    // during wake_tickets's unlocked refresh window.
+    {
+        const OVERFLOW_MODELS: usize = 66;
+        let blocker = "overflow-blocker";
+        let w_blocker = without_runtime_state(ready_worker("http://127.0.0.1:9943", blocker));
+        let members_blocker = PublishedList::new(Arc::from([Arc::clone(&w_blocker)]));
+        let spec = random_spec(
+            1,
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            1,
+        );
+        let spec = queued(
+            spec,
+            json!([{ "priority": -1, "size": 1, "timeout_ms": 30_000 }]),
+        );
+        let engine = counting_hosted(&spec);
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        let place_model = |model: &str,
+                           members: &PublishedList,
+                           ticket: Option<Ticket>|
+         -> Result<(), Unplaced> {
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    attempt: 0,
+                    ticket,
+                    ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+                })
+                .map(drop)
+        };
+        place_model(blocker, &members_blocker, None).expect("staffs blocker");
+
+        let mut entries = Vec::with_capacity(OVERFLOW_MODELS);
+        for idx in 0..OVERFLOW_MODELS {
+            let model: &'static str = Box::leak(format!("overflow-model-{idx}").into_boxed_str());
+            let url = format!("http://127.0.0.1:{}", 10100 + idx);
+            let w = without_runtime_state(ready_worker(&url, model));
+            let members = PublishedList::new(Arc::from([Arc::clone(&w)]));
+            place_model(model, &members, None).expect("staffs overflow model");
+            entries.push((model, w, members));
+        }
+
+        // Grant turns to all 66 models without any intervening sweep between their returns.
+        let mut turns = Vec::with_capacity(OVERFLOW_MODELS);
+        for (model, w, members) in &entries {
+            let g = Placed::from(Arc::clone(w)).guard(None);
+            let Err(Unplaced::Held(t)) = place_model(model, members, None) else {
+                panic!("overflow ticket must queue");
+            };
+            drop(g);
+            engine.sweep(Instant::now());
+            let mut turn = pin!(engine.turn(t));
+            assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+            turns.push(t);
+        }
+
+        // Hold shared queue_size=1 full with blocker while all 66 turns return and overflow stale_rooms.
+        let gb = Placed::from(Arc::clone(&w_blocker)).guard(None);
+        let Err(Unplaced::Held(tb)) = place_model(blocker, &members_blocker, None) else {
+            panic!("blocker must fill queue_size=1");
+        };
+        let mut late_guards = Vec::with_capacity(OVERFLOW_MODELS);
+        for ((model, w, members), t) in entries.iter().zip(turns) {
+            let g_late = Placed::from(Arc::clone(w)).guard(None);
+            let Err(Unplaced::Shed { .. }) = place_model(model, members, Some(t)) else {
+                panic!("overflow return must shed and defer stale refresh");
+            };
+            late_guards.push(g_late);
+        }
+        engine.give_up(tb, ReleaseReason::ClientGone);
+        drop(gb);
+        // Drop the last model's guard so target_room opens once refreshed.
+        let _ = late_guards.pop();
+        let (target_model, _, target_members) = entries.last().expect("target entry");
+
+        let doc = engine.in_force();
+        let target_room = Rooms::room(&*doc, "batch", target_model, FIRST).expect("target room");
+        assert!(!target_room.open() && target_room.unbooking_closed());
+
+        let queued_id = Arc::new(AtomicU64::new(0));
+        let queued_id_cb = Arc::clone(&queued_id);
+        let room_hook = Arc::clone(&target_room);
+        let target_model_cb = *target_model;
+        at_the_unobservable_recheck(move |_| {
+            let doc = engine.in_force();
+            let ask = make_asked(target_model_cb, 99);
+            if let TicketAdmitted::Held { id, .. } =
+                engine
+                    .tickets
+                    .admit(&ask, &*room_hook, &*doc, Instant::now())
+            {
+                queued_id_cb.store(id, Ordering::SeqCst);
+            }
+        });
+        engine.wake_tickets(Instant::now());
+
+        let id = queued_id.load(Ordering::SeqCst);
+        assert_ne!(id, 0, "concurrent FIFO arrival must queue on overflow path");
+        assert!(!target_room.unbooking_closed());
+        let concurrent = Ticket {
+            id,
+            max_wait_micros: 60_000_000,
+        };
+        let mut turn_concurrent = pin!(engine.turn(concurrent));
+        assert_eq!(
+            turn_concurrent.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Turn::Now),
+            "stale_all overflow refresh must wake a FIFO arrival that queued during unlock"
+        );
+        place_model(target_model, target_members, Some(concurrent))
+            .expect("overflow arrival places");
+        drop((late_guards, entries));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_deferred_return_next_arrival_does_not_scan_observable_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    let other_model = "other-observable-model";
+    let other_unobs_model = "other-waiting-unobs-model";
+    let w_unobs = without_runtime_state(ready_worker("http://127.0.0.1:9951", MODEL));
+    let w_obs = ready_worker("http://127.0.0.1:9952", MODEL);
+    let w_other_obs = ready_worker("http://127.0.0.1:9953", other_model);
+    let w_other_unobs =
+        without_runtime_state(ready_worker("http://127.0.0.1:9954", other_unobs_model));
+    let obs_url = w_obs.url().to_owned();
+    let other_url = w_other_obs.url().to_owned();
+    let other_unobs_url = w_other_unobs.url().to_owned();
+    let members = PublishedList::new(Arc::from([Arc::clone(&w_unobs), Arc::clone(&w_obs)]));
+    let other_members = PublishedList::new(Arc::from([Arc::clone(&w_other_obs)]));
+    let other_unobs_members = PublishedList::new(Arc::from([Arc::clone(&w_other_unobs)]));
+    let spec = putting_out(random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    ));
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs mixed room"));
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                attempt: 0,
+                ticket: None,
+                ..PlaceRequest::of(other_model, WorkerLists::Single(other_members.lent()))
+            })
+            .expect("staffs unrelated observable model"),
+    );
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                attempt: 0,
+                ticket: None,
+                ..PlaceRequest::of(
+                    other_unobs_model,
+                    WorkerLists::Single(other_unobs_members.lent()),
+                )
+            })
+            .expect("staffs unrelated waiting unobservable model"),
+    );
+    let g_other_unobs = Placed::from(Arc::clone(&w_other_unobs)).guard(None);
+    let Err(Unplaced::Held(t_other_wait)) = engine.place(&PlaceRequest {
+        priority: -100,
+        attempt: 0,
+        ticket: None,
+        ..PlaceRequest::of(
+            other_unobs_model,
+            WorkerLists::Single(other_unobs_members.lent()),
+        )
+    }) else {
+        panic!("unrelated unobservable model must hold a waiter");
+    };
+
+    let g_unobs = Placed::from(Arc::clone(&w_unobs)).guard(None);
+    let g_obs = Placed::from(Arc::clone(&w_obs)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("t1 must queue at 2/2");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    drop(g_unobs);
+    engine.sweep(Instant::now());
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g_unobs_late = Placed::from(Arc::clone(&w_unobs)).guard(None);
+    let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
+        panic!("t1 must requeue via deferred waits_again");
+    };
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    assert!(!room.open() && room.unbooking_closed());
+    let _ = admitted.takes_owed();
+
+    let obs_reads = Arc::new(AtomicUsize::new(0));
+    let other_reads = Arc::new(AtomicUsize::new(0));
+    let other_unobs_reads = Arc::new(AtomicUsize::new(0));
+    let obs_reads_cb = Arc::clone(&obs_reads);
+    let other_reads_cb = Arc::clone(&other_reads);
+    let other_unobs_reads_cb = Arc::clone(&other_unobs_reads);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == obs_url {
+            obs_reads_cb.fetch_add(1, Ordering::SeqCst);
+        } else if w.url() == other_url {
+            other_reads_cb.fetch_add(1, Ordering::SeqCst);
+        } else if w.url() == other_unobs_url {
+            other_unobs_reads_cb.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // An arrival before upkeep runs recheck_unobservable_in_flight from admitted.rs:263; an
+    // ordinary deferred return must neither scan observable workers nor trigger a full-queue
+    // tickets.reported() wake of unrelated waiting models when all workers remain full.
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("new arrival must queue behind t1_again at 2/2");
+    };
+    assert_eq!(
+        obs_reads.load(Ordering::SeqCst),
+        0,
+        "deferred return must not scan observable members on the next arrival"
+    );
+    assert_eq!(
+        other_reads.load(Ordering::SeqCst),
+        0,
+        "deferred return must not scan unrelated observable workers on the next arrival"
+    );
+    assert_eq!(
+        other_unobs_reads.load(Ordering::SeqCst),
+        0,
+        "clearing deferred hold on a still-full room must not set owes or wake unrelated waiting models"
+    );
+    assert!(
+        !room.unbooking_closed(),
+        "arrival recheck must still clear the deferred-unbook latch hold"
+    );
+
+    // Exceptional unwind recovery (mark_unobservable_stale) still rejudges observable members.
+    room.mark_unobservable_stale();
+    let _ = admitted.recheck_unobservable_in_flight(&room);
+    assert!(
+        obs_reads.load(Ordering::SeqCst) > 0,
+        "unwind recovery stale mark must still rejudge same-room observable workers"
+    );
+    assert!(!room.unbooking_closed());
+
+    drop(_hook);
+    engine.give_up(t1_again, ReleaseReason::ClientGone);
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    engine.give_up(t_other_wait, ReleaseReason::ClientGone);
+    drop((g_obs, g_unobs_late, g_other_unobs));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_lead_taken_preserves_new_leader_ticket_and_keeps_stale_rooms_for_deferred_wake(
+) {
+    use std::sync::atomic::AtomicU64;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted as TicketAdmitted, Asked},
+        },
+        store::GatewayId,
+    };
+
+    let other_model = "other-lead-model";
+    let w_a = without_runtime_state(ready_worker("http://127.0.0.1:9961", MODEL));
+    let w_b = without_runtime_state(ready_worker("http://127.0.0.1:9962", other_model));
+    let members_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+    let members_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        1,
+    );
+    let engine = counting_hosted(&spec);
+    let place_a = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members_a.lent()),
+        ))
+    };
+    let place_b = |ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            attempt: 0,
+            ticket,
+            ..PlaceRequest::of(other_model, WorkerLists::Single(members_b.lent()))
+        })
+    };
+
+    drop(place_a(None).expect("staffs model A"));
+    drop(place_b(None).expect("staffs model B"));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+
+    // Leave room A in stale_rooms with an empty order while an old-term ticket sits on model B.
+    let g_a = Placed::from(Arc::clone(&w_a)).guard(None);
+    let Err(Unplaced::Held(t_a)) = place_a(None) else {
+        panic!("t_a must queue on model A");
+    };
+    drop(g_a);
+    engine.sweep(Instant::now());
+    let mut turn_a = pin!(engine.turn(t_a));
+    assert_eq!(turn_a.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g_b = Placed::from(Arc::clone(&w_b)).guard(None);
+    let Err(Unplaced::Held(_t_b)) = place_b(None) else {
+        panic!("t_b fills shared queue_size=1 on model B");
+    };
+    let g_a_late = Placed::from(Arc::clone(&w_a)).guard(None);
+    let Err(Unplaced::Shed { .. }) = place_a(Some(t_a)) else {
+        panic!("t_a must shed and enqueue room A into stale_rooms");
+    };
+    let doc = engine.in_force();
+    let room_a = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room A exists");
+    assert!(!room_a.open() && room_a.unbooking_closed());
+
+    // While lead_taken runs drain_left's unlocked refresh of room B for old-term _t_b (after
+    // taking old tickets), a new-leader arrival files a ticket under the new term. It must survive
+    // in file.tickets and file.held, and room A's stale_rooms entry must survive for wake_tickets.
+    let new_term: u64 = 1 << 32;
+    let new_ticket_id = Arc::new(AtomicU64::new(0));
+    let new_ticket_id_cb = Arc::clone(&new_ticket_id);
+    let room_a_hook = Arc::clone(&room_a);
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    fn arm_hook(
+        engine: &'static InProcess,
+        room_a_hook: Arc<LoadLimits>,
+        new_term: u64,
+        new_ticket_id_cb: Arc<AtomicU64>,
+        fired_cb: Arc<AtomicBool>,
+    ) {
+        at_the_unobservable_recheck(move |_| {
+            if room_a_hook.unbooking_closed() && !fired_cb.swap(true, Ordering::SeqCst) {
+                let doc = engine.in_force();
+                let ask = Asked {
+                    admission: "batch",
+                    model: MODEL,
+                    band: -100,
+                    part: Part::default(),
+                    pools: FIRST,
+                    seed: 55,
+                    tenant: 0,
+                    ticket: None,
+                    wait_left: None,
+                    minted_under: new_term,
+                    holds: true,
+                    gateway: GatewayId::LOCAL,
+                    held_tokens: 0,
+                };
+                if let TicketAdmitted::Held { id, .. } =
+                    engine
+                        .tickets
+                        .admit(&ask, &*room_a_hook, &*doc, Instant::now())
+                {
+                    new_ticket_id_cb.store(id, Ordering::SeqCst);
+                }
+            } else if !fired_cb.load(Ordering::SeqCst) {
+                arm_hook(
+                    engine,
+                    Arc::clone(&room_a_hook),
+                    new_term,
+                    Arc::clone(&new_ticket_id_cb),
+                    Arc::clone(&fired_cb),
+                );
+            }
+        });
+    }
+    arm_hook(
+        engine,
+        Arc::clone(&room_a_hook),
+        new_term,
+        Arc::clone(&new_ticket_id_cb),
+        Arc::clone(&fired_cb),
+    );
+
+    assert!(engine.tickets.lead_taken(&*doc, new_term, Instant::now()));
+    at_the_unobservable_recheck(|_| {});
+
+    let id = new_ticket_id.load(Ordering::SeqCst);
+    assert_ne!(
+        id, 0,
+        "new-leader arrival must file during lead_taken unlock"
+    );
+    assert!(
+        engine.tickets.waiter(id).is_some(),
+        "lead_taken must not destroy a new-leader ticket filed during unlocked refresh"
+    );
+    assert_eq!(engine.tickets.waiting(), vec![(Arc::from("batch"), 1)]);
+    assert!(
+        room_a.unbooking_closed(),
+        "leave_all must keep room A's stale_rooms entry for the deferred wake task"
+    );
+
+    // Dropping g_a_late and running wake_tickets drains room A from stale_rooms (even though
+    // leave_all cleared owed keys) and wakes the surviving new-leader ticket cleanly.
+    drop((g_a_late, g_b));
+    engine.wake_tickets(Instant::now());
+    assert!(!room_a.unbooking_closed());
+    let new_ticket = Ticket {
+        id,
+        max_wait_micros: 60_000_000,
+    };
+    let mut turn_new = pin!(engine.turn(new_ticket));
+    assert_eq!(turn_new.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    engine.give_up(new_ticket, ReleaseReason::ClientGone);
+    assert!(engine.tickets.waiting().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_stale_clear_in_full_preempting_room_wakes_deferred_eviction() {
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted as TicketAdmitted, Asked},
+        },
+        store::GatewayId,
+        tracking::lease::LeaseId,
+    };
+
+    let raw = pool(1);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let spec = putting_out(random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    ));
+    let engine = counting_hosted(&spec);
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    // Place a listed low-priority victim filling the sole unobservable worker (1/1).
+    let (vic_res, vic_preempted) = engine.preemptible(|| place(-100, None));
+    let vic_p = vic_res.expect("victim places at 0/1 -> 1/1");
+    let vic_guard = placed_guard(vic_p);
+    let vic_preempted = vic_preempted.expect("victim is listed for preemption");
+    let mut vic_wait = pin!(vic_preempted.preempted());
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(vic_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+
+    // Simulate a booking unwind marking stale capacity while no waiter exists, then drain owes.
+    room.mark_unobservable_stale();
+    let _ = admitted.takes_owed();
+    assert!(!room.open() && room.unbooking_closed());
+
+    // A high-priority arrival already past its load check queues against the stale-closed latch
+    // and enters Seek::Deferred without notifying upkeep.
+    let ask_high = Asked {
+        admission: "batch",
+        model: MODEL,
+        band: -5,
+        part: Part::default(),
+        pools: FIRST,
+        seed: 42,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+    let TicketAdmitted::Held { id: high_id, .. } =
+        engine
+            .tickets
+            .admit(&ask_high, &*room, &*doc, Instant::now())
+    else {
+        panic!("high-priority arrival must queue behind stale-closed latch");
+    };
+    assert!(
+        vic_wait.as_mut().poll(&mut noop_cx).is_pending(),
+        "deferred eviction must wait while stale hold is active"
+    );
+
+    // Next request arrives while the worker is still full (1/1): clearing the stale hold must
+    // still wake the preempting room so the Seek::Deferred arrival evicts the low-priority victim.
+    let Err(Unplaced::Held(t_low2)) = place(-100, None) else {
+        panic!("low-priority arrival must queue behind full worker");
+    };
+    assert!(!room.unbooking_closed());
+    let Poll::Ready(Unplaced::Held(t_put_back)) = vic_wait.as_mut().poll(&mut noop_cx) else {
+        panic!("clearing stale hold in a full preempting room must wake deferred eviction");
+    };
+
+    drop(vic_guard);
+    engine.give_up(
+        Ticket {
+            id: high_id,
+            max_wait_micros: 60_000_000,
+        },
+        ReleaseReason::ClientGone,
+    );
+    engine.give_up(t_low2, ReleaseReason::ClientGone);
+    engine.give_up(t_put_back, ReleaseReason::ClientGone);
+
+    // Subcase B: ordinary deferred return (STALE_OBSERVABLE == 0) in a full preempting room keeps
+    // intervening arrivals quiet (no inline reported()) and evicts the listed victim via wake_tickets.
+    let raw2 = pool(1);
+    let w0_b = without_runtime_state(Arc::clone(&raw2[0]));
+    let members2 = PublishedList::new(Arc::from([Arc::clone(&w0_b)]));
+    let spec2 = putting_out(random_spec(
+        1,
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    ));
+    let engine2 = counting_hosted(&spec2);
+    let place2 = |priority: i32, ticket: Option<Ticket>| {
+        engine2.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members2.lent()),
+        ))
+    };
+
+    let (vic2_res, vic2_preempted) = engine2.preemptible(|| place2(-100, None));
+    let vic2_p = vic2_res.expect("second victim places at 0/2 -> 1/2");
+    let vic2_guard = placed_guard(vic2_p);
+    let vic2_preempted = vic2_preempted.expect("second victim is listed");
+    let mut vic2_wait = pin!(vic2_preempted.preempted());
+    assert!(vic2_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    let g_hold = Placed::from(Arc::clone(&w0_b)).guard(None);
+    let Err(Unplaced::Held(t_ret)) = place2(-100, None) else {
+        panic!("t_ret must queue at 2/2");
+    };
+    drop(g_hold);
+    engine2.sweep(Instant::now());
+    let mut turn_ret = pin!(engine2.turn(t_ret));
+    assert_eq!(turn_ret.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g_late = Placed::from(Arc::clone(&w0_b)).guard(None);
+    let Err(Unplaced::Held(t_ret_again)) = place2(-100, Some(t_ret)) else {
+        panic!("t_ret must requeue via deferred waits_again");
+    };
+    let doc2 = engine2.in_force();
+    let room2 = Rooms::room(&*doc2, "batch", MODEL, FIRST).expect("room2 exists");
+    assert!(!room2.open() && room2.unbooking_closed());
+
+    let ask_high2 = Asked {
+        seed: 43,
+        ..ask_high
+    };
+    let TicketAdmitted::Held { id: high2_id, .. } =
+        engine2
+            .tickets
+            .admit(&ask_high2, &*room2, &*doc2, Instant::now())
+    else {
+        panic!("second high-priority arrival must queue behind deferred-unbook hold");
+    };
+    assert!(vic2_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Intervening low-priority arrival clears the ordinary deferred hold quietly (no reported()),
+    // then wake_tickets drains the queued order and evicts the victim off-path.
+    let Err(Unplaced::Held(t_low3)) = place2(-100, None) else {
+        panic!("t_low3 must queue behind full worker");
+    };
+    assert!(!room2.unbooking_closed());
+    assert!(
+        vic2_wait.as_mut().poll(&mut noop_cx).is_pending(),
+        "ordinary deferred-unbook clear in a full room must not run inline reported() wake"
+    );
+    engine2.wake_tickets(Instant::now());
+    let Poll::Ready(Unplaced::Held(t_put_back2)) = vic2_wait.as_mut().poll(&mut noop_cx) else {
+        panic!("wake_tickets must run deferred eviction for Seek::Deferred head");
+    };
+
+    drop((vic2_guard, g_late));
+    engine2.give_up(t_ret_again, ReleaseReason::ClientGone);
+    engine2.give_up(
+        Ticket {
+            id: high2_id,
+            max_wait_micros: 60_000_000,
+        },
+        ReleaseReason::ClientGone,
+    );
+    engine2.give_up(t_low3, ReleaseReason::ClientGone);
+    engine2.give_up(t_put_back2, ReleaseReason::ClientGone);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_overflow_wake_recovers_deferred_eviction_cleared_before_stale_snapshot() {
+    use std::sync::atomic::AtomicU64;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted as TicketAdmitted, Asked},
+        },
+        store::GatewayId,
+        tracking::lease::LeaseId,
+    };
+
+    const OVERFLOW_MODELS: usize = 66;
+    let anchor = "overflow-anchor";
+    let w_anchor = without_runtime_state(ready_worker("http://127.0.0.1:9971", anchor));
+    let members_anchor = PublishedList::new(Arc::from([Arc::clone(&w_anchor)]));
+    let spec = queued(
+        random_spec(
+            1,
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            2,
+        ),
+        json!([
+            { "priority": -1, "size": 2, "timeout_ms": 30_000, "can_preempt": true },
+            { "priority": -11, "size": 2, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+        ]),
+    );
+    let engine = counting_hosted(&spec);
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let place_model = |model: &str,
+                       members: &PublishedList,
+                       priority: i32,
+                       ticket: Option<Ticket>|
+     -> Result<(), Unplaced> {
+        engine
+            .place(&PlaceRequest {
+                priority,
+                attempt: 0,
+                ticket,
+                ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+            })
+            .map(drop)
+    };
+    place_model(anchor, &members_anchor, -100, None).expect("staffs anchor");
+
+    let mut entries = Vec::with_capacity(OVERFLOW_MODELS);
+    for idx in 0..OVERFLOW_MODELS {
+        let model: &'static str = Box::leak(format!("overflow-evict-{idx}").into_boxed_str());
+        let url = format!("http://127.0.0.1:{}", 10300 + idx);
+        let w = without_runtime_state(ready_worker(&url, model));
+        let members = PublishedList::new(Arc::from([Arc::clone(&w)]));
+        place_model(model, &members, -100, None).expect("staffs overflow model");
+        entries.push((model, w, members));
+    }
+
+    // Place a listed low-priority victim on the last overflow model (1/2).
+    let (target_model, target_w, target_members) = entries.last().expect("target entry");
+    let (vic_res, vic_preempted) = engine.preemptible(|| {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            attempt: 0,
+            ticket: None,
+            ..PlaceRequest::of(target_model, WorkerLists::Single(target_members.lent()))
+        })
+    });
+    let vic_p = vic_res.expect("victim places on target at 0/2 -> 1/2");
+    let vic_guard = placed_guard(vic_p);
+    let vic_preempted = vic_preempted.expect("victim is listed for preemption");
+    let mut vic_wait = pin!(vic_preempted.preempted());
+    assert!(vic_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Grant one turn on each of the 66 models while target's victim remains listed at 1/2.
+    let mut turns = Vec::with_capacity(OVERFLOW_MODELS);
+    for (idx, (model, w, members)) in entries.iter().enumerate() {
+        let g1 = Placed::from(Arc::clone(w)).guard(None);
+        let g2 = (idx + 1 < OVERFLOW_MODELS).then(|| Placed::from(Arc::clone(w)).guard(None));
+        let Err(Unplaced::Held(t)) = place_model(model, members, -100, None) else {
+            panic!("overflow turn ticket must queue at 2/2");
+        };
+        drop((g1, g2));
+        engine.sweep(Instant::now());
+        let mut turn = pin!(engine.turn(t));
+        assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+        turns.push(t);
+    }
+
+    // Fill shared queue_size=2 with two anchor waiters so all 66 returning turns shed Full and
+    // overflow stale_rooms (>64 -> stale_all = true).
+    let ga1 = Placed::from(Arc::clone(&w_anchor)).guard(None);
+    let ga2 = Placed::from(Arc::clone(&w_anchor)).guard(None);
+    let Err(Unplaced::Held(t_anchor1)) = place_model(anchor, &members_anchor, -100, None) else {
+        panic!("t_anchor1 must queue");
+    };
+    let Err(Unplaced::Held(t_anchor2)) = place_model(anchor, &members_anchor, -100, None) else {
+        panic!("t_anchor2 must queue to fill queue_size=2");
+    };
+    let mut late_guards = Vec::with_capacity(OVERFLOW_MODELS * 2);
+    for (idx, ((model, w, members), t)) in entries.iter().zip(turns).enumerate() {
+        late_guards.push(Placed::from(Arc::clone(w)).guard(None));
+        if idx + 1 < OVERFLOW_MODELS {
+            late_guards.push(Placed::from(Arc::clone(w)).guard(None));
+        }
+        let Err(Unplaced::Shed { .. }) = place_model(model, members, -100, Some(t)) else {
+            panic!("overflow turn return must shed Full and defer stale refresh");
+        };
+    }
+
+    // Free one queue slot while keeping t_anchor1 waiting so wake_all refreshes anchor first
+    // before refresh_stale_unobservable snapshots kept.known.
+    engine.give_up(t_anchor2, ReleaseReason::ClientGone);
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let target_room = Rooms::room(&*doc, "batch", target_model, FIRST).expect("target room");
+    assert!(!target_room.open() && target_room.unbooking_closed());
+
+    // During anchor's unlocked refresh (strictly before refresh_stale_unobservable snapshots
+    // kept.known), a high-priority arrival enters Seek::Deferred on target_model and a second
+    // arrival clears target_room's ordinary stale mark while target remains full (2/2).
+    let high_id = Arc::new(AtomicU64::new(0));
+    let high_id_cb = Arc::clone(&high_id);
+    let cleared_quietly = Arc::new(AtomicBool::new(false));
+    let cleared_quietly_cb = Arc::clone(&cleared_quietly);
+    let target_room_hook = Arc::clone(&target_room);
+    let target_model_cb = *target_model;
+    at_the_unobservable_recheck(move |_| {
+        let doc = engine.in_force();
+        let ask_high = Asked {
+            admission: "batch",
+            model: target_model_cb,
+            band: -5,
+            part: Part::default(),
+            pools: FIRST,
+            seed: 88,
+            tenant: 0,
+            ticket: None,
+            wait_left: None,
+            minted_under: LeaseId::OWN,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            held_tokens: 0,
+        };
+        if let TicketAdmitted::Held { id, .. } =
+            engine
+                .tickets
+                .admit(&ask_high, &*target_room_hook, &*doc, Instant::now())
+        {
+            high_id_cb.store(id, Ordering::SeqCst);
+        }
+        let adm = doc.spec.engine().admitted().expect("admitted exists");
+        let reopened = adm.recheck_unobservable_in_flight(&target_room_hook);
+        cleared_quietly_cb.store(
+            !reopened && !target_room_hook.unbooking_closed(),
+            Ordering::SeqCst,
+        );
+    });
+
+    engine.wake_tickets(Instant::now());
+
+    let id = high_id.load(Ordering::SeqCst);
+    assert_ne!(
+        id, 0,
+        "high-priority arrival must queue during overflow unlock"
+    );
+    assert!(
+        cleared_quietly.load(Ordering::SeqCst),
+        "target room ordinary stale mark must clear quietly before refresh_stale_unobservable runs"
+    );
+    assert!(!admitted.takes_owed());
+    let Poll::Ready(Unplaced::Held(t_put_back)) = vic_wait.as_mut().poll(&mut noop_cx) else {
+        panic!("stale_all overflow relock must recover newly deferred eviction cleared before snapshot");
+    };
+
+    drop((vic_guard, ga1, ga2, late_guards));
+    engine.give_up(t_anchor1, ReleaseReason::ClientGone);
+    engine.give_up(
+        Ticket {
+            id,
+            max_wait_micros: 60_000_000,
+        },
+        ReleaseReason::ClientGone,
+    );
+    engine.give_up(t_put_back, ReleaseReason::ClientGone);
+    let _ = target_w;
+    drop(entries);
 }

@@ -66,6 +66,10 @@ impl Room for LoadLimits {
         Self::end_unbook_hold(self);
     }
 
+    fn defer_unbook(&self, _: Part, pools: u8, unbook: bool) {
+        Self::defer_unbook(self, pools, unbook);
+    }
+
     fn mark_unobservable_stale(&self) {
         Self::mark_unobservable_stale(self);
     }

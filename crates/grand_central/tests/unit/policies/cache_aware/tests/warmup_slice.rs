@@ -502,11 +502,21 @@ fn two_warming_workers_tied_at_least_load_share_misses_uniformly() {
 }
 
 #[test]
-fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle() {
-    let engine = PolicySpec::preset("cache_aware")
-        .expect("cache_aware preset")
-        .validate()
-        .expect("cache_aware validates");
+fn cache_aware_with_warmup_slice_skips_busy_thin_worker_and_warms_when_idle() {
+    let mut spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    spec.profiles
+        .get_mut("cache_aware")
+        .expect("profile")
+        .score
+        .insert(
+            0,
+            ScoreStage::WarmupSlice(WarmupSliceParams {
+                weight: 8.0,
+                ..WarmupSliceParams::default()
+            })
+            .into(),
+        );
+    let engine = spec.validate().expect("cache_aware with warmup validates");
     let mut scratch = Scratch::new();
     let decide = |engine: &Engine, scratch: &mut Scratch, pool: &[Held], seed: u64| {
         let cands = rows(pool);
