@@ -327,6 +327,13 @@ args = "--cell least_load --workers {workers} --callers 1 --decisions {count} --
 control = "plain"
 
 [[cell]]
+name = "least-load-unread"
+part = "A plain decision under the `least_load` preset over a stating gRPC fleet: every worker's pushed report states unread prompt tokens, and `best` picks."
+program = "in_process"
+args = "--cell least_load_unread --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "least-load"
+
+[[cell]]
 name = "bucket"
 part = "A single request under the `bucket` preset: its scorer orders prefills alone, so it gives every worker one score, and `best` picks."
 program = "in_process"

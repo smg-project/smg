@@ -688,11 +688,11 @@ impl LeaseHand {
 
     pub(crate) fn release_unlisted(
         &self,
-        pages: &Pages,
+        pages: &mut Pages,
         states_all: bool,
         replaced: impl Fn() -> bool,
-    ) {
-        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced);
+    ) -> usize {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced)
     }
 
     pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {
@@ -1139,6 +1139,7 @@ impl GrandCentral for Service {
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
+        let watching = watching.resumed_by(asked);
         let caught_up = watching.caught_up();
         let mut response = Response::new(watching);
         if caught_up {

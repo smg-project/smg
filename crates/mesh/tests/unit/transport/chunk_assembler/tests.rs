@@ -1,4 +1,8 @@
-use std::{thread, time::Duration};
+use std::{
+    sync::{Arc, Barrier},
+    thread,
+    time::Duration,
+};
 
 use super::*;
 
@@ -116,8 +120,8 @@ fn test_gc_keeps_recent_partials() {
 
 #[test]
 fn test_gc_skips_complete_assemblies() {
-    // A complete assembly sitting in the map (before its owning receive_chunk extracts it) must not
-    // be removed by gc even if the timeout would otherwise apply.
+    // `receive_chunk` removes complete assemblies under its shard lock, so none sit in the map;
+    // this test pins the defensive `!is_complete()` guard in `gc` even past the timeout.
     let asm = ChunkAssembler::new();
     let old = Instant::now() - Duration::from_secs(60);
     let k: AssemblyKey = ("peer".into(), "complete".into());
@@ -544,4 +548,304 @@ fn a_piece_reads_one_slot_whatever_the_partial_assemblies_hold() {
         [1, 1],
         "slot reads of one piece, at 16 slots an assembly and at the most"
     );
+}
+
+#[test]
+fn single_chunk_fast_path_handles_vacant_generation_order_and_mismatch() {
+    let asm = ChunkAssembler::new();
+
+    let slot_before = SLOT_READS.get();
+    let scan_before = BOUND_SCANS.get();
+    let out = asm
+        .receive_chunk("peer", "k", 5, 0, 1, Bytes::from_static(b"solo"))
+        .expect("vacant single-chunk returns immediately");
+    assert_eq!(flatten(&out), b"solo");
+    assert_eq!(asm.in_flight(), 0);
+    assert_eq!(SLOT_READS.get() - slot_before, 0);
+    assert_eq!(BOUND_SCANS.get() - scan_before, 0);
+
+    // Seed an incomplete multi-chunk assembly at generation 5.
+    assert!(asm
+        .receive_chunk("peer", "k", 5, 0, 3, Bytes::from_static(b"a"))
+        .is_none());
+    assert!(asm
+        .receive_chunk("peer", "k", 5, 1, 3, Bytes::from_static(b"b"))
+        .is_none());
+
+    // Older single-chunk is dropped without disturbing gen 5.
+    let scan_before = BOUND_SCANS.get();
+    assert!(asm
+        .receive_chunk("peer", "k", 4, 0, 1, Bytes::from_static(b"old"))
+        .is_none());
+    assert_eq!(BOUND_SCANS.get() - scan_before, 0);
+    assert_eq!(asm.in_flight(), 1);
+
+    // Equal-generation mismatched total (1 != 3) is dropped without disturbing gen 5.
+    let scan_before = BOUND_SCANS.get();
+    assert!(asm
+        .receive_chunk("peer", "k", 5, 0, 1, Bytes::from_static(b"bad-total"))
+        .is_none());
+    assert_eq!(BOUND_SCANS.get() - scan_before, 0);
+    assert_eq!(asm.in_flight(), 1);
+
+    // Newer single-chunk atomically supersedes and drops gen 5 without allocating an AssemblyState.
+    let slot_before = SLOT_READS.get();
+    let scan_before = BOUND_SCANS.get();
+    let out = asm
+        .receive_chunk("peer", "k", 6, 0, 1, Bytes::from_static(b"fresh"))
+        .expect("newer single-chunk supersedes older partial");
+    assert_eq!(flatten(&out), b"fresh");
+    assert_eq!(asm.in_flight(), 0);
+    assert_eq!(SLOT_READS.get() - slot_before, 0);
+    assert_eq!(BOUND_SCANS.get() - scan_before, 0);
+
+    // Pre-existing incomplete 1-slot entry at equal generation still completes and removes cleanly.
+    let k: AssemblyKey = ("peer".into(), "k".into());
+    asm.assemblies.insert(
+        k.clone(),
+        AssemblyState {
+            generation: 7,
+            received_count: 0,
+            payload_bytes: 0,
+            chunks: vec![None],
+            created_at: Instant::now(),
+        },
+    );
+    let out = asm
+        .receive_chunk("peer", "k", 7, 0, 1, Bytes::from_static(b"eq1"))
+        .expect("equal-gen 1-slot entry completes");
+    assert_eq!(flatten(&out), b"eq1");
+    assert_eq!(asm.in_flight(), 0);
+}
+
+#[test]
+fn enforce_bounds_scans_once_in_bounds_and_respects_exact_caps() {
+    let asm = ChunkAssembler::with_limits(10, 1024 * 1024);
+    for i in 0..5 {
+        assert!(asm
+            .receive_chunk(
+                "peer",
+                &format!("bg-{i}"),
+                1,
+                0,
+                4,
+                Bytes::from_static(b"data")
+            )
+            .is_none());
+    }
+
+    let before = BOUND_SCANS.get();
+    assert!(asm
+        .receive_chunk("peer", "bg-0", 1, 1, 4, Bytes::from_static(b"more"))
+        .is_none());
+    assert_eq!(
+        BOUND_SCANS.get() - before,
+        1,
+        "in-bounds receive_chunk must perform a single shard scan"
+    );
+
+    // Mismatched total on equal generation skips enforce_bounds and keeps existing partial intact.
+    let before = BOUND_SCANS.get();
+    assert!(asm
+        .receive_chunk("peer", "bg-0", 1, 2, 5, Bytes::from_static(b"wrong"))
+        .is_none());
+    assert_eq!(BOUND_SCANS.get() - before, 0);
+
+    // Non-power-of-two reassembly allocates exact output Vec capacity and preserves duplicate override.
+    for (idx, body) in [
+        (3u32, &b"3"[..]),
+        (0, b"old0"),
+        (1, b"1"),
+        (4, b"4"),
+        (0, b"0"),
+    ] {
+        assert!(asm
+            .receive_chunk("peer", "exact5", 1, idx, 5, Bytes::copy_from_slice(body))
+            .is_none());
+    }
+    let out = asm
+        .receive_chunk("peer", "exact5", 1, 2, 5, Bytes::from_static(b"2"))
+        .expect("5-chunk assembly completes");
+    assert_eq!(flatten(&out), b"01234");
+    assert_eq!(out.capacity(), 5, "assemble pre-sizes output Vec to total");
+
+    // Exact byte cap boundary: bytes == max_bytes must NOT evict; +1 byte must evict.
+    let exact_bytes = 2 * size_of::<Option<Bytes>>() + 100;
+    let byte_asm = ChunkAssembler::with_limits(usize::MAX, exact_bytes);
+    assert!(byte_asm
+        .receive_chunk("peer", "fit", 1, 0, 2, Bytes::from(vec![1u8; 100]))
+        .is_none());
+    assert_eq!(byte_asm.in_flight(), 1, "exact byte cap must not evict");
+    assert_eq!(byte_asm.total_bytes(), exact_bytes);
+
+    assert!(byte_asm
+        .receive_chunk("peer", "over", 1, 0, 2, Bytes::from(vec![2u8; 101]))
+        .is_none());
+    assert_eq!(byte_asm.in_flight(), 1, "largest entry over cap evicted");
+    assert!(byte_asm
+        .assemblies
+        .contains_key(&("peer".into(), "fit".into())));
+    assert!(!byte_asm
+        .assemblies
+        .contains_key(&("peer".into(), "over".into())));
+
+    // Both caps exceeded at once: oldest evicted for count, then largest evicted for bytes.
+    let tiny_cap = 2 * size_of::<Option<Bytes>>() + 10;
+    let both_asm = ChunkAssembler::with_limits(1, tiny_cap);
+    both_asm.assemblies.insert(
+        ("peer".into(), "old".into()),
+        AssemblyState {
+            generation: 1,
+            received_count: 1,
+            payload_bytes: 5,
+            chunks: vec![Some(Bytes::from(vec![0u8; 5])), None],
+            created_at: Instant::now() - Duration::from_secs(10),
+        },
+    );
+    assert!(both_asm
+        .receive_chunk("peer", "big", 1, 0, 2, Bytes::from(vec![0u8; 50]))
+        .is_none());
+    assert_eq!(
+        both_asm.in_flight(),
+        0,
+        "count eviction drops old, byte eviction then drops oversized big"
+    );
+
+    // Count eviction alone clears the byte cap, so the refreshed total must spare the survivor.
+    let refresh_asm = ChunkAssembler::with_limits(1, 2 * size_of::<Option<Bytes>>() + 10);
+    refresh_asm.assemblies.insert(
+        ("peer".into(), "old".into()),
+        AssemblyState {
+            generation: 1,
+            received_count: 1,
+            payload_bytes: 100,
+            chunks: vec![Some(Bytes::from(vec![0u8; 100])), None],
+            created_at: Instant::now() - Duration::from_secs(10),
+        },
+    );
+    assert!(refresh_asm
+        .receive_chunk("peer", "new", 1, 0, 2, Bytes::from(vec![0u8; 10]))
+        .is_none());
+    assert_eq!(refresh_asm.in_flight(), 1);
+    assert!(refresh_asm
+        .assemblies
+        .contains_key(&("peer".into(), "new".into())));
+}
+
+#[test]
+fn concurrent_chunks_complete_exactly_once_and_generation_reset_is_race_free() {
+    let asm = Arc::new(ChunkAssembler::new());
+    const THREADS: usize = 4;
+    const CHUNKS_PER_THREAD: u32 = 8;
+    const TOTAL: u32 = THREADS as u32 * CHUNKS_PER_THREAD;
+
+    for gen in 1..=40u64 {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let asm = Arc::clone(&asm);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let mut completed = None;
+                let start = tid as u32 * CHUNKS_PER_THREAD;
+                for idx in start..start + CHUNKS_PER_THREAD {
+                    let body = Bytes::from(vec![(idx as u8).wrapping_add(gen as u8); 4]);
+                    if let Some(out) = asm.receive_chunk("peer", "race", gen, idx, TOTAL, body) {
+                        assert!(completed.is_none(), "thread completed twice");
+                        completed = Some(out);
+                    }
+                }
+                completed
+            }));
+        }
+
+        let results: Vec<Vec<Bytes>> = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("worker panicked"))
+            .collect();
+        assert_eq!(
+            results.len(),
+            1,
+            "gen {gen}: exactly one thread must take the completed assembly"
+        );
+        assert_eq!(results[0].len(), TOTAL as usize);
+        for (idx, chunk) in results[0].iter().enumerate() {
+            assert_eq!(
+                chunk.as_ref(),
+                &[(idx as u8).wrapping_add(gen as u8); 4],
+                "gen {gen} chunk {idx}"
+            );
+        }
+        assert_eq!(asm.in_flight(), 0);
+    }
+
+    // Race completion of generation g against superseding generation g + 1 (single- and multi-chunk).
+    for step in 0..80u64 {
+        let g = 1_000 + step * 2;
+        assert!(asm
+            .receive_chunk("peer", "gen-race", g, 0, 2, Bytes::from_static(b"g0-"))
+            .is_none());
+        let barrier = Arc::new(Barrier::new(3));
+        let next_total = if step % 2 == 0 { 1 } else { 2 };
+
+        let h_finish = {
+            let asm = Arc::clone(&asm);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                asm.receive_chunk("peer", "gen-race", g, 1, 2, Bytes::from_static(b"g1"))
+            })
+        };
+        let h_next = {
+            let asm = Arc::clone(&asm);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                asm.receive_chunk(
+                    "peer",
+                    "gen-race",
+                    g + 1,
+                    0,
+                    next_total,
+                    Bytes::from_static(b"n0"),
+                )
+            })
+        };
+        let h_gc = {
+            let asm = Arc::clone(&asm);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                asm.gc(Duration::from_secs(60));
+            })
+        };
+
+        let r_finish = h_finish.join().expect("finish thread panicked");
+        let r_next = h_next.join().expect("next thread panicked");
+        h_gc.join().expect("gc thread panicked");
+
+        if let Some(out) = r_finish {
+            assert_eq!(flatten(&out), b"g0-g1");
+            if next_total == 1 {
+                assert_eq!(asm.in_flight(), 0);
+            }
+        } else if next_total == 1 {
+            // If gen g + 1 completed and cleared the slot first, delayed chunk g starts a partial.
+            assert_eq!(asm.in_flight(), 1);
+            asm.drop_pending("peer", "gen-race");
+        }
+        if next_total == 1 {
+            let out = r_next.expect("newer single-chunk always completes");
+            assert_eq!(flatten(&out), b"n0");
+            assert_eq!(asm.in_flight(), 0);
+        } else {
+            assert!(r_next.is_none());
+            let out = asm
+                .receive_chunk("peer", "gen-race", g + 1, 1, 2, Bytes::from_static(b"-n1"))
+                .expect("newer multi-chunk generation must remain intact and completable");
+            assert_eq!(flatten(&out), b"n0-n1");
+            assert_eq!(asm.in_flight(), 0);
+        }
+    }
 }
