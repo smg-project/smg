@@ -10,7 +10,7 @@ use openai_protocol::{
     chat::ChatCompletionRequest, common::to_value_exact, model_type::Endpoint,
     profile::ProviderProfile,
 };
-use tokio::sync::mpsc;
+use serde::Serialize;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
@@ -26,8 +26,11 @@ use crate::{
         bool_to_static_str, error_reason_for_refused_selection, error_reason_from_status,
         metrics_labels, Metrics,
     },
-    retry::{is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor},
-    sse::SSE_CHANNEL_BUFFER,
+    retry::{
+        is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
+        REQUEST_TIMEOUT_CODE,
+    },
+    sse::{sse_channel, SseEncoder},
     tenant::TenantRequestMeta,
     upstream_body,
     worker::{SelectWorkerRequest, WorkerSource},
@@ -58,26 +61,97 @@ async fn send_attempt(
     req.send().await.map_err(reqwest::Error::without_url)
 }
 
-/// A stream error aborts the body without sending the error text as data.
+const STREAM_ERROR_TYPE: &str = "stream_error";
+const STREAM_ERROR_FALLBACK: &[u8] =
+    b"data: {\"error\":{\"message\":\"Stream error\",\"type\":\"stream_error\"}}\n\n";
+
+#[derive(Serialize)]
+struct StreamErrorEvent<'a> {
+    error: StreamErrorDetail<'a>,
+}
+
+#[derive(Serialize)]
+struct StreamErrorDetail<'a> {
+    message: &'a str,
+    #[serde(rename = "type")]
+    error_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+}
+
+/// Last four relayed bytes, enough to spot `\n\n` or `\r\n\r\n` across chunks.
+#[derive(Default)]
+struct SentTail {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl SentTail {
+    fn note(&mut self, bytes: &[u8]) {
+        let fresh = &bytes[bytes.len().saturating_sub(4)..];
+        let keep = (4 - fresh.len()).min(self.len);
+        let kept_from = self.len - keep;
+        self.bytes.copy_within(kept_from..self.len, 0);
+        self.bytes[keep..keep + fresh.len()].copy_from_slice(fresh);
+        self.len = keep + fresh.len();
+    }
+
+    fn on_frame_boundary(&self) -> bool {
+        let tail = &self.bytes[..self.len];
+        tail.is_empty() || tail.ends_with(b"\n\n") || tail.ends_with(b"\r\n\r\n")
+    }
+}
+
+fn stream_error_frame(error: &reqwest::Error) -> bytes::Bytes {
+    let message = format!("Stream error: {error}");
+    let event = StreamErrorEvent {
+        error: StreamErrorDetail {
+            message: &message,
+            error_type: STREAM_ERROR_TYPE,
+            code: is_request_timeout(error).then_some(REQUEST_TIMEOUT_CODE),
+        },
+    };
+    let mut encoder = SseEncoder::new();
+    encoder
+        .encode_data(&event)
+        .unwrap_or_else(|_| bytes::Bytes::from_static(STREAM_ERROR_FALLBACK))
+}
+
+/// Relay an upstream SSE body, closing a mid-stream read error with a `stream_error` event and
+/// `[DONE]` on its own frame without the upstream URL.
 fn relayed_body(resp: reqwest::Response, status: StatusCode) -> Response {
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
     let stream = resp.bytes_stream();
-    let (tx, rx) = mpsc::channel(SSE_CHANNEL_BUFFER);
+    let (tx, rx) = sse_channel();
     #[expect(
         clippy::disallowed_methods,
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
     tokio::spawn(async move {
         let mut s = stream;
+        let mut tail = SentTail::default();
         while let Some(chunk) = s.next().await {
             match chunk {
                 Ok(bytes) => {
+                    tail.note(&bytes);
                     if tx.send(Ok(bytes)).await.is_err() {
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(format!("Stream error: {e}"))).await;
+                    let e = e.without_url();
+                    if !tail.on_frame_boundary()
+                        && tx
+                            .send(Ok(bytes::Bytes::from_static(b"\n\n")))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                    if tx.send(Ok(stream_error_frame(&e))).await.is_ok() {
+                        // Receiver dropped means the client already disconnected.
+                        let _ = tx.send(Ok(SseEncoder::done())).await;
+                    }
                     break;
                 }
             }

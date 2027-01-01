@@ -105,10 +105,14 @@ fn client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
     reqwest::Client::builder().timeout(timeout).build().unwrap()
 }
 
+fn short_timeout_client() -> reqwest::Client {
+    client_with_timeout(std::time::Duration::from_millis(200))
+}
+
 #[tokio::test]
 async fn a_buffered_body_the_request_timeout_cuts_is_the_final_504() {
     let url = stalled_upstream().await;
-    let client = client_with_timeout(std::time::Duration::from_millis(200));
+    let client = short_timeout_client();
     let answer = client.post(url).send().await.unwrap();
 
     let response = buffered_body(answer, StatusCode::OK).await;
@@ -147,6 +151,201 @@ async fn a_relayed_body_forwards_the_bytes_and_is_an_event_stream_on_a_success_w
         Some("text/event-stream")
     );
     assert_eq!(bytes_of(response).await, b"data: x\n\n");
+}
+
+#[tokio::test]
+async fn a_relayed_body_cut_mid_stream_ends_with_a_typed_error_event_and_done() {
+    let addr = answering(200, "data: {}\n\n", true).await;
+    let answer = http_client()
+        .post(format!("http://{addr}"))
+        .send()
+        .await
+        .expect("the answer's head");
+
+    let response = relayed_body(answer, StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text_of(response).await;
+    let events: Vec<&str> = body.split("\n\n").filter(|s| !s.is_empty()).collect();
+    assert_eq!(events.len(), 3, "expected payload, error, and DONE: {body}");
+    assert_eq!(events[0], "data: {}", "relayed payload stays intact");
+    let error: serde_json::Value =
+        serde_json::from_str(events[1].strip_prefix("data: ").expect("data prefix"))
+            .expect("json error event");
+    assert_eq!(error["error"]["type"], "stream_error", "{body}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .starts_with("Stream error: "),
+        "message names stream error: {body}"
+    );
+    assert!(
+        error["error"].get("code").is_none(),
+        "non-timeout cut omits code: {body}"
+    );
+    assert!(
+        !body.contains(&addr.to_string()),
+        "upstream address must not leak: {body}"
+    );
+    assert!(
+        !body.contains("for url"),
+        "reqwest url suffix must not leak: {body}"
+    );
+    assert_eq!(events[2], "data: [DONE]", "stream terminates with DONE");
+}
+
+#[tokio::test]
+async fn a_relayed_body_cut_mid_line_starts_the_error_event_on_a_fresh_frame() {
+    let addr = answering(200, "data: {\"partial\"", true).await;
+    let answer = http_client()
+        .post(format!("http://{addr}"))
+        .send()
+        .await
+        .expect("the answer's head");
+
+    let response = relayed_body(answer, StatusCode::OK);
+    let body = text_of(response).await;
+    assert!(
+        body.starts_with("data: {\"partial\"\n\ndata: "),
+        "mid-line cut inserts blank line before error event: {body:?}"
+    );
+    let rest = body
+        .strip_prefix("data: {\"partial\"\n\n")
+        .expect("partial frame separated by blank line");
+    let (error_frame, done) = rest.split_once("\n\n").expect("error event then DONE");
+    let error: serde_json::Value = serde_json::from_str(
+        error_frame
+            .strip_prefix("data: ")
+            .expect("error frame data prefix"),
+    )
+    .expect("json error event");
+    assert_eq!(error["error"]["type"], "stream_error", "{body}");
+    assert!(
+        !body.contains(&addr.to_string()),
+        "upstream address must not leak: {body}"
+    );
+    assert_eq!(done, "data: [DONE]\n\n", "stream terminates with DONE");
+}
+
+#[tokio::test]
+async fn a_relayed_body_cut_before_any_bytes_starts_directly_with_the_error_event() {
+    let addr = answering(200, "", true).await;
+    let answer = http_client()
+        .post(format!("http://{addr}"))
+        .send()
+        .await
+        .expect("the answer's head");
+
+    let response = relayed_body(answer, StatusCode::OK);
+    let body = text_of(response).await;
+    assert!(
+        body.starts_with("data: "),
+        "empty stream cut needs no leading blank line: {body:?}"
+    );
+    let (error_frame, done) = body.split_once("\n\n").expect("error event then DONE");
+    let error: serde_json::Value = serde_json::from_str(
+        error_frame
+            .strip_prefix("data: ")
+            .expect("error frame data prefix"),
+    )
+    .expect("json error event");
+    assert_eq!(error["error"]["type"], "stream_error", "{body}");
+    assert!(
+        !body.contains(&addr.to_string()),
+        "upstream address must not leak: {body}"
+    );
+    assert_eq!(done, "data: [DONE]\n\n", "stream terminates with DONE");
+}
+
+#[tokio::test]
+async fn a_relayed_body_cut_by_the_request_timeout_carries_the_timeout_code() {
+    let url = stalled_upstream().await;
+    let host_port = url.strip_prefix("http://").expect("http scheme");
+    let client = short_timeout_client();
+    let answer = client
+        .post(&url)
+        .send()
+        .await
+        .expect("the answer's head before stall");
+
+    let response = relayed_body(answer, StatusCode::OK);
+    let body = text_of(response).await;
+    let rest = body
+        .strip_prefix("{\"partial\":\n\n")
+        .expect("partial stalled payload separated by blank line");
+    let (error_frame, done) = rest.split_once("\n\n").expect("error event then DONE");
+    let error: serde_json::Value = serde_json::from_str(
+        error_frame
+            .strip_prefix("data: ")
+            .expect("error frame data prefix"),
+    )
+    .expect("json error event");
+    assert_eq!(error["error"]["type"], "stream_error", "{body}");
+    assert_eq!(
+        error["error"]["code"], REQUEST_TIMEOUT_CODE,
+        "timeout cut carries REQUEST_TIMEOUT_CODE: {body}"
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .starts_with("Stream error: "),
+        "message names stream error: {body}"
+    );
+    assert!(
+        !body.contains(host_port),
+        "upstream address must not leak on timeout: {body}"
+    );
+    assert_eq!(done, "data: [DONE]\n\n", "stream terminates with DONE");
+}
+
+#[tokio::test]
+async fn a_relayed_body_recognizes_frame_boundaries_split_across_chunks() {
+    let cut_after = |chunks: &'static [&'static [u8]]| {
+        let items = chunks
+            .iter()
+            .copied()
+            .map(|c| Ok(bytes::Bytes::from_static(c)))
+            .chain(std::iter::once(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "cut",
+            ))));
+        upstream(
+            200,
+            Some("text/event-stream"),
+            reqwest::Body::wrap_stream(futures_util::stream::iter(items)),
+        )
+    };
+
+    let split_crlf = text_of(relayed_body(
+        cut_after(&[b"data: {}\r\n", b"\r\n", b""]),
+        StatusCode::OK,
+    ))
+    .await;
+    assert!(
+        split_crlf.starts_with("data: {}\r\n\r\ndata: {\"error\":"),
+        "CRLF blank line across chunks needs no extra separator: {split_crlf:?}"
+    );
+    assert!(
+        split_crlf.ends_with("data: [DONE]\n\n"),
+        "split CRLF cut ends with DONE: {split_crlf:?}"
+    );
+
+    let split_lf = text_of(relayed_body(
+        cut_after(&[b"data: {}\n", b"\n"]),
+        StatusCode::OK,
+    ))
+    .await;
+    assert!(
+        split_lf.starts_with("data: {}\n\ndata: {\"error\":"),
+        "LF blank line across chunks needs no extra separator: {split_lf:?}"
+    );
+
+    let single_lf = text_of(relayed_body(cut_after(&[b"data: {}\n"]), StatusCode::OK)).await;
+    assert!(
+        single_lf.starts_with("data: {}\n\n\ndata: {\"error\":"),
+        "single LF is not a blank line and gets a separator: {single_lf:?}"
+    );
 }
 
 #[derive(Debug)]
