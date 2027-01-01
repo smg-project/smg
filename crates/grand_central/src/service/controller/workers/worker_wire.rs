@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use prost::Message as _;
+use smg_worker::identity::running_window::WINDOW_LABELS;
 
 pub(crate) use crate::service::protocol::told_rows::{
     demand_facts, narrow, offer, refused, told_change, told_row, Refused,
@@ -20,8 +21,10 @@ use crate::{
         replication::{Entry, Event as Written},
     },
     store::{
-        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
-        Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
+        membership::blank,
+        workers::{internal_window_bytes, DISCOVERED_WINDOW_LABEL, INTERNAL_LABEL_PREFIX},
+        EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange, Overload,
+        Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
     worker_host::{is_https_url, runtime, takes_images, unstated_end, wire_number},
@@ -409,7 +412,8 @@ fn fits(
     labels: &BTreeMap<String, String>,
     path: &'static str,
 ) -> Result<(), Refused> {
-    if weight(facts, labels) > ROW_BYTES {
+    let extra = internal_window_bytes(labels).map_or(0, |n| n + 6);
+    if weight(facts, labels).saturating_sub(extra) > ROW_BYTES {
         return Err(refused(path, "a row is at most 16384 bytes on the wire"));
     }
     Ok(())
@@ -480,13 +484,17 @@ pub(crate) fn room(
     path: &'static str,
 ) -> Result<(), Refused> {
     let bytes = maker_weight(maker);
-    if bytes > 0 && weight(facts, labels) + bytes > ROW_BYTES {
+    let extra = internal_window_bytes(labels).map_or(0, |n| n + 6);
+    if bytes > 0 && weight(facts, labels).saturating_sub(extra) + bytes > ROW_BYTES {
         return Err(refused(path, "a row is at most 16384 bytes on the wire"));
     }
     Ok(())
 }
 
 fn label(name: &str, value: &str, path: &'static str) -> Result<(), Refused> {
+    if name.starts_with(INTERNAL_LABEL_PREFIX) {
+        return Err(refused(path, "smg.internal/ labels are reserved"));
+    }
     if name.len() > KEY_BYTES {
         return Err(refused(path, "a label's key is at most 128 bytes"));
     }
@@ -932,6 +940,9 @@ pub(crate) fn patch(
             "a label's key is at most 128 bytes",
         ));
     }
+    for name in &request.remove_labels {
+        label(name, "", "remove_labels")?;
+    }
     if request.labels.len() > LABELS {
         return Err(refused("labels", "a row holds at most 128 labels"));
     }
@@ -945,10 +956,16 @@ pub(crate) fn patch(
     for name in &request.remove_labels {
         labels.remove(name);
     }
+    let touches_win = |k: &str| WINDOW_LABELS.contains(&k);
+    if request.labels.keys().any(|k| touches_win(k))
+        || request.remove_labels.iter().any(|k| touches_win(k))
+    {
+        labels.remove(DISCOVERED_WINDOW_LABEL);
+    }
     let labels = if labels == standing.labels {
         None
     } else {
-        if labels.len() > LABELS {
+        if labels.len() - usize::from(internal_window_bytes(&labels).is_some()) > LABELS {
             return Err(refused("labels", "a row holds at most 128 labels"));
         }
         fits(standing, &labels, "labels")?;

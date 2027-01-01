@@ -247,3 +247,101 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
     let other = keyed(vec![("a".to_owned(), "b".repeat(VALUE_BYTES))]);
     assert!(patch(&other, &stated).is_ok_and(|made| made.is_some()));
 }
+
+#[test]
+fn patch_rejects_reserved_internal_label_and_preserves_provenance_at_limits() {
+    let bare = facts(&spec(), None).expect("bare row");
+    let set_forged = proto::PatchWorkerRequest {
+        labels: [(
+            "smg.internal/discovered_window".to_owned(),
+            "max_num_seqs=64".to_owned(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    assert!(
+        patch(&set_forged, &bare).is_err(),
+        "patch must reject setting smg.internal/ labels"
+    );
+    let remove_forged = proto::PatchWorkerRequest {
+        remove_labels: vec!["smg.internal/discovered_window".to_owned()],
+        ..Default::default()
+    };
+    assert!(
+        patch(&remove_forged, &bare).is_err(),
+        "patch must reject removing smg.internal/ labels"
+    );
+
+    let mut discovered = bare.clone();
+    discovered
+        .labels
+        .insert("dp_size".to_owned(), "2".to_owned());
+    discovered
+        .labels
+        .insert("max_num_seqs".to_owned(), "64".to_owned());
+    for i in 0..126 {
+        discovered.labels.insert(format!("u{i}"), "v".to_owned());
+    }
+    discovered.labels.insert(
+        "smg.internal/discovered_window".to_owned(),
+        "max_num_seqs=64".to_owned(),
+    );
+
+    use super::super::{carried, maker_weight, room};
+
+    let maker = Registrant::provider("discovery", &discovered.key).expect("maker");
+    assert!(carried(&discovered).is_ok());
+    assert!(room(&discovered, &discovered.labels, &maker, "row").is_ok());
+
+    let unrelated = proto::PatchWorkerRequest {
+        labels: [("u0".to_owned(), "updated".to_owned())].into(),
+        ..Default::default()
+    };
+    let patched = patch(&unrelated, &discovered)
+        .expect("unrelated patch at 128 user labels must fit")
+        .expect("label changed");
+    assert_eq!(
+        patched
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("smg.internal/discovered_window"))
+            .map(String::as_str),
+        Some("max_num_seqs=64")
+    );
+
+    let same_window = proto::PatchWorkerRequest {
+        labels: [("max_num_seqs".to_owned(), "64".to_owned())].into(),
+        ..Default::default()
+    };
+    let overridden = patch(&same_window, &discovered)
+        .expect("patching window label succeeds")
+        .expect("clearing discovery provenance is a change");
+    assert!(
+        !overridden
+            .labels
+            .expect("labels")
+            .contains_key("smg.internal/discovered_window"),
+        "explicit window patch must clear discovery provenance"
+    );
+
+    // Exact 16 KiB wire row + internal discovery provenance passes room() and unrelated patch().
+    let brim_spec = weighing(ROW_BYTES);
+    let mut brim = facts(&brim_spec, None).expect("brim row");
+    brim.labels.insert(
+        "smg.internal/discovered_window".to_owned(),
+        "max_num_seqs=64".to_owned(),
+    );
+    assert!(carried(&brim).is_ok());
+    let same_size = proto::PatchWorkerRequest {
+        labels: [("a".to_owned(), "b".repeat(VALUE_BYTES))].into(),
+        ..Default::default()
+    };
+    assert!(patch(&same_size, &brim).is_ok_and(|made| made.is_some()));
+    let provider_brim = weighing(ROW_BYTES - maker_weight(&maker));
+    let mut pfacts = facts(&provider_brim, None).expect("provider brim");
+    pfacts.labels.insert(
+        "smg.internal/discovered_window".to_owned(),
+        "max_num_seqs=64".to_owned(),
+    );
+    assert!(room(&pfacts, &pfacts.labels, &maker, "row").is_ok());
+}

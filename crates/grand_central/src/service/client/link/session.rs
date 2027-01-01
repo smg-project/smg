@@ -71,7 +71,7 @@ pub(super) struct Shared {
     current_session: Arc<AtomicU64>,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
-    // Mirrors `(State::gateways, State::serving_window)` outside the state lock (`Self::publish_gateways`).
+    // Mirrors `State::gateways` outside the state lock (`Self::publish_gateways`).
     gateways: watch::Sender<(u32, Option<u64>)>,
     hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
@@ -82,7 +82,7 @@ pub(super) struct Shared {
 
 #[derive(Debug)]
 pub(super) struct SessionPlace<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     session: u64,
 }
 
@@ -215,6 +215,7 @@ impl Shared {
                 session: 0,
                 current_session: Arc::clone(&current_session),
                 welcome: Arc::default(),
+                alone: (0, Arc::default()),
                 gateways: 0,
                 serving_window: None,
                 spec: None,
@@ -290,8 +291,8 @@ impl Shared {
         Arc::clone(&self.hashing)
     }
 
-    /// Mirrors `(State::gateways, State::serving_window)` once `Shared::state` is released; read
-    /// under the watch's write lock so the last publisher stores the latest bounds. Lock order:
+    /// Mirrors `State::gateways` to watchers once `Shared::state` is released. `State` is read
+    /// under the watch's write lock, so the last publisher stores the latest count. Lock order:
     /// watch, then `Shared::state`; never borrow `gateways` or `spec` while holding
     /// `Shared::state`.
     fn publish_gateways(&self) {
@@ -330,7 +331,7 @@ impl Shared {
 
     fn alone(&self, welcome: &Arc<Welcome>) {
         let mut state = self.state.lock();
-        let alone = state.gateways == 0 && Arc::ptr_eq(&state.welcome, welcome);
+        let alone = state.gateways == 0 && Arc::ptr_eq(&state.alone.1, welcome);
         if alone {
             state.gateways = 1;
             state.serving_window = None;
@@ -348,7 +349,7 @@ impl Shared {
 
     fn awaits_alone(&self, welcome: &Arc<Welcome>) -> bool {
         let state = self.state.lock();
-        Arc::ptr_eq(&state.welcome, welcome) && state.gateways == 0
+        Arc::ptr_eq(&state.alone.1, welcome) && state.gateways == 0
     }
 
     async fn sleep_alone(shared: Weak<Self>, welcome: Arc<Welcome>) {
@@ -411,7 +412,7 @@ impl Shared {
     }
 
     pub(super) fn seat(
-        &self,
+        self: &Arc<Self>,
         stub: Stub,
         floor: u64,
         reports: mpsc::Sender<Queued>,
@@ -448,17 +449,22 @@ impl Shared {
         (seat, floor)
     }
 
-    fn unseat(&self, session: u64) {
+    fn unseat(self: &Arc<Self>, session: u64) {
         let mut state = self.state.lock();
         let seated = if state.session == session {
             state.seated.take()
         } else {
             None
         };
+        let alone = (seated.is_some() && state.gateways == 0 && state.alone.0 == session)
+            .then(|| Arc::clone(&state.alone.1));
         state.sync_current();
         drop(state);
         if let Some(seated) = seated {
             seated.drop_contained();
+        }
+        if let Some(welcome) = alone {
+            self.schedule_alone(welcome);
         }
     }
 
@@ -497,9 +503,9 @@ impl Shared {
         session: u64,
         term: u64,
         (gateways, serving_window): (Option<u32>, Option<u64>),
-        hashing: &[ModelHashing],
+        welcome: &Arc<Welcome>,
     ) {
-        let told = hashing_of(hashing);
+        let told = hashing_of(&welcome.hashing);
         let mut state = self.state.lock();
         if state.session != session || term < state.floor {
             drop(state);
@@ -507,6 +513,7 @@ impl Shared {
             return;
         }
         state.floor = term;
+        state.alone = (session, Arc::clone(welcome));
         let moved = state.count(gateways.or(Some(1)));
         let alone = moved && gateways.is_none();
         let moved = moved | state.set_window(serving_window);
@@ -528,7 +535,7 @@ impl Shared {
     pub(super) fn start(
         self: &Arc<Self>,
         session: u64,
-        welcome: Welcome,
+        welcome: impl Into<Arc<Welcome>>,
         term: u64,
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
@@ -556,13 +563,14 @@ impl Shared {
                 }
                 state.left(lease, &mut retired);
             }
+            let welcome = welcome.into();
             if term >= state.floor {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
-            let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
+            state.alone = (session, Arc::clone(&welcome));
             state.open = Some(open);
             state.sync_current();
             state.ended = None;

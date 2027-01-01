@@ -3320,8 +3320,12 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
                 .is_pending());
 
             let seat = seated(&link);
-            link.shared
-                .welcomed(seat.session(), WELCOME_TERM, (Some(4), None), &[]);
+            link.shared.welcomed(
+                seat.session(),
+                WELCOME_TERM,
+                (Some(4), None),
+                &Arc::new(welcome(1, GRACE)),
+            );
             drop(seat);
 
             assert!(w_state.ran.load(Ordering::SeqCst));
@@ -3345,8 +3349,12 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
                 .poll(&mut Context::from_waker(&waker_old))
                 .is_pending());
             let seat2 = seated(&link);
-            link.shared
-                .welcomed(seat2.session(), WELCOME_TERM + 1, (None, None), &[]);
+            link.shared.welcomed(
+                seat2.session(),
+                WELCOME_TERM + 1,
+                (None, None),
+                &Arc::new(welcome(1, GRACE)),
+            );
             drop(seat2);
             assert!(w_old.ran.load(Ordering::SeqCst));
             assert_eq!(seen_alone.load(Ordering::SeqCst), 1);

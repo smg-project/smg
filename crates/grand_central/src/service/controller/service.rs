@@ -361,9 +361,13 @@ impl Shared {
         self.feed.start(self.role.clone(), Arc::clone(&self.store));
         let documents = Arc::clone(&self.generations);
         elector.at_take(move || documents.at_take());
-        if let Some(trees) = self.objects.sent_trees() {
-            elector.before_stamp(move || trees.reset());
-        }
+        let (trees, objects) = (self.objects.sent_trees(), Arc::clone(&self.objects));
+        elector.before_stamp(move || {
+            if let Some(trees) = &trees {
+                trees.reset();
+            }
+            objects.clear_reported_running_windows();
+        });
         let (store, log) = (Arc::clone(&self.store), Some(Arc::clone(&self.log)));
         let election = election::start(elector, store, log, standing)?;
         let door = election.door();

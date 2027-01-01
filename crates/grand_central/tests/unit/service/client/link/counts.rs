@@ -78,15 +78,23 @@ fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
     welcomed_with_bounds(link, term, (gateways, None))
 }
 
+fn welcome_with(hashing: Vec<ModelHashing>) -> Arc<Welcome> {
+    Arc::new(Welcome {
+        hashing,
+        ..welcome(1, GRACE)
+    })
+}
+
 fn welcomed_with_bounds(link: &Link, term: u64, bounds: (Option<u32>, Option<u64>)) -> Ends {
     let seat = seated(link);
     let (controller, session) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
-    link.shared.welcomed(seat.session(), term, bounds, &[]);
+    let w = welcome_with(Vec::new());
+    link.shared.welcomed(seat.session(), term, bounds, &w);
     link.shared
         .start(
             seat.session(),
-            welcome(1, GRACE),
+            w,
             term,
             UnboundedReceiverStream::new(session),
             UnboundedReceiverStream::new(decisions),
@@ -150,7 +158,12 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
     let link = Link::idle();
     let seat = seated(&link);
     let shared = &link.shared;
-    shared.welcomed(seat.session(), WELCOME_TERM + 1, (Some(4), None), &[]);
+    shared.welcomed(
+        seat.session(),
+        WELCOME_TERM + 1,
+        (Some(4), None),
+        &welcome_with(Vec::new()),
+    );
     drop(seat);
     assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
 
@@ -159,7 +172,12 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
 
     let first = seated(&link);
     let (lost, second) = (first.session(), seated(&link));
-    shared.welcomed(lost, WELCOME_TERM + 2, (Some(7), None), &[]);
+    shared.welcomed(
+        lost,
+        WELCOME_TERM + 2,
+        (Some(7), None),
+        &welcome_with(Vec::new()),
+    );
     assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
     drop((stale, first, second));
 }
@@ -180,7 +198,7 @@ async fn a_welcome_below_the_floor_or_from_a_stale_session_leaves_told_block_siz
         seat.session(),
         WELCOME_TERM + 1,
         (Some(2), None),
-        &sized(256),
+        &welcome_with(sized(256)),
     );
     drop(seat);
     assert_eq!(link.hashing_block_size("model-a"), Some(256));
@@ -191,7 +209,7 @@ async fn a_welcome_below_the_floor_or_from_a_stale_session_leaves_told_block_siz
         stale_term.session(),
         WELCOME_TERM,
         (Some(2), None),
-        &sized(64),
+        &welcome_with(sized(64)),
     );
     drop(stale_term);
     assert_eq!(link.hashing_block_size("model-a"), Some(256));
@@ -199,11 +217,21 @@ async fn a_welcome_below_the_floor_or_from_a_stale_session_leaves_told_block_siz
     // Stale-session welcome must leave told sizes intact.
     let first = seated(&link);
     let (lost, second) = (first.session(), seated(&link));
-    shared.welcomed(lost, WELCOME_TERM + 2, (Some(2), None), &sized(32));
+    shared.welcomed(
+        lost,
+        WELCOME_TERM + 2,
+        (Some(2), None),
+        &welcome_with(sized(32)),
+    );
     assert_eq!(link.hashing_block_size("model-a"), Some(256));
 
     // Accepted empty welcome clears told sizes even when the session never starts.
-    shared.welcomed(second.session(), WELCOME_TERM + 2, (Some(2), None), &[]);
+    shared.welcomed(
+        second.session(),
+        WELCOME_TERM + 2,
+        (Some(2), None),
+        &welcome_with(Vec::new()),
+    );
     assert_eq!(link.hashing_block_size("model-a"), None);
     drop((first, second));
 }
@@ -281,7 +309,12 @@ async fn the_count_of_a_welcome_stands_though_its_session_never_starts() {
     tokio::time::sleep(GRACE / 2).await;
     let seat = seated(&peer.link);
     let shared = &peer.link.shared;
-    shared.welcomed(seat.session(), WELCOME_TERM, (Some(4), None), &[]);
+    shared.welcomed(
+        seat.session(),
+        WELCOME_TERM,
+        (Some(4), None),
+        &welcome_with(Vec::new()),
+    );
     drop(seat);
     assert_eq!(next(&mut counts).await, 4, "kept at the welcome");
 
@@ -414,6 +447,66 @@ async fn alone_clears_pre_count_serving_window_while_established_count_keeps_bou
     tokio::time::sleep(GRACE * 3).await;
     assert_eq!(*bounds2.borrow(), (2, Some(200)));
     assert_eq!(bounds2.has_changed().ok(), Some(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_welcome_invalidates_prior_grace_timer_before_start() {
+    let link = Link::idle();
+    let mut bounds = link.serving_bounds();
+    let (c1, d1) = welcomed_with_bounds(&link, WELCOME_TERM, (Some(0), Some(100)));
+    within(bounds.changed()).await.expect("first welcome");
+    assert_eq!(*bounds.borrow_and_update(), (0, Some(100)));
+    drop((c1, d1));
+
+    tokio::time::sleep(GRACE - Duration::from_millis(1)).await;
+    assert_eq!(*bounds.borrow(), (0, Some(100)));
+
+    let seat2 = seated(&link);
+    let w2 = welcome_with(Vec::new());
+    link.shared
+        .welcomed(seat2.session(), WELCOME_TERM + 1, (Some(0), Some(200)), &w2);
+    within(bounds.changed()).await.expect("second welcome");
+    assert_eq!(*bounds.borrow_and_update(), (0, Some(200)));
+
+    tokio::time::sleep(GRACE).await;
+    assert_eq!(
+        *bounds.borrow(),
+        (0, Some(200)),
+        "old grace timer must not erase a newer Welcome's serving window before start()"
+    );
+
+    // Succeeding start() keeps (0, Some(200)) active.
+    let (c2, s2) = mpsc::unbounded_channel();
+    let (d2, dec2) = mpsc::unbounded_channel();
+    link.shared
+        .start(
+            seat2.session(),
+            w2,
+            WELCOME_TERM + 1,
+            UnboundedReceiverStream::new(s2),
+            UnboundedReceiverStream::new(dec2),
+        )
+        .expect("session 2 starts");
+    drop(seat2);
+    assert_eq!(*bounds.borrow(), (0, Some(200)));
+    drop((c2, d2));
+
+    // Failed Decide open after welcomed() arms its own grace timer on seat drop.
+    tokio::time::sleep(GRACE / 2).await;
+    let seat3 = seated(&link);
+    let w3 = welcome_with(Vec::new());
+    link.shared
+        .welcomed(seat3.session(), WELCOME_TERM + 2, (Some(0), Some(300)), &w3);
+    within(bounds.changed()).await.expect("third welcome");
+    assert_eq!(*bounds.borrow_and_update(), (0, Some(300)));
+    drop(seat3);
+
+    tokio::time::sleep(GRACE - Duration::from_millis(1)).await;
+    assert_eq!(*bounds.borrow(), (0, Some(300)));
+    within(bounds.changed())
+        .await
+        .expect("failed-open grace timer fires");
+    assert_eq!(*bounds.borrow_and_update(), (1, None));
 }
 
 #[tokio::test(start_paused = true)]

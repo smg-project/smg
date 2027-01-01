@@ -295,7 +295,8 @@ impl WorkerFacts {
         {
             return past("zone", "a zone is at most 256 bytes");
         }
-        if self.labels.len() > Self::LABELS {
+        let internal = super::workers::internal_window_bytes(&self.labels);
+        if self.labels.len() - usize::from(internal.is_some()) > Self::LABELS {
             return past("labels", "a row holds at most 128 labels");
         }
         for (name, value) in &self.labels {
@@ -306,7 +307,8 @@ impl WorkerFacts {
                 return past("labels", "a label's value is at most 4096 bytes");
             }
         }
-        if self.weight(maker) > Self::ROW_BYTES {
+        let extra = internal.map_or(0, |n| n + 2 * Self::FRAME);
+        if self.weight(maker).saturating_sub(extra) > Self::ROW_BYTES {
             return past("row", "a row is at most 16384 bytes on the wire");
         }
         Ok(())

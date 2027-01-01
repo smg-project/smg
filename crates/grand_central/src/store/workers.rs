@@ -135,6 +135,14 @@ pub struct WorkerFacts {
 
 const URL_BYTES: usize = 2_048;
 const LABEL_KEY_BYTES: usize = 128;
+#[cfg(feature = "controller")]
+pub(crate) const INTERNAL_LABEL_PREFIX: &str = "smg.internal/";
+pub(crate) const DISCOVERED_WINDOW_LABEL: &str = "smg.internal/discovered_window";
+
+pub(crate) fn internal_window_bytes(labels: &BTreeMap<String, String>) -> Option<usize> {
+    let v = labels.get(DISCOVERED_WINDOW_LABEL)?;
+    (v.len() <= 64).then_some(DISCOVERED_WINDOW_LABEL.len() + v.len())
+}
 
 impl WorkerFacts {
     pub const URL_BYTES: usize = URL_BYTES;

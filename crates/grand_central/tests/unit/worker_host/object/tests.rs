@@ -637,6 +637,100 @@ fn grouped_dp_discovered_window_scales_while_operator_override_stays_unscaled() 
     assert_eq!(sum_of(object(&override_row)), Some(50));
 }
 
+#[test]
+fn grouped_dp_discovered_window_survives_128_label_and_16kib_row_limits() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        load::capacity::serving_window_sum,
+        registry::WorkerRegistry,
+        worker::{WorkerSpec, WorkerStatus as ObjectStatus},
+    };
+
+    let sum_of = |w: Arc<dyn Worker>| {
+        let reg = WorkerRegistry::<crate::worker_host::Members>::new();
+        reg.register(w);
+        serving_window_sum(&reg)
+    };
+    let build_grouped = |url: &str, extra: Vec<(String, String)>| {
+        let mut spec = WorkerSpec::new(url.to_owned());
+        spec.worker_type = WorkerType::Regular;
+        spec.connection_mode = ConnectionMode::Http;
+        spec.dp_size = Some(2);
+        spec.models = vec![ModelCard::new("model-a")].into();
+        spec.labels
+            .insert("max_running_requests".to_owned(), "64".to_owned());
+        spec.labels.insert("dp_size".to_owned(), "2".to_owned());
+        for (k, v) in extra {
+            spec.labels.insert(k, v);
+        }
+        <BasicWorkerBuilder>::from_spec(spec)
+            .discovered_labels(HashMap::from([
+                ("max_running_requests".to_owned(), "64".to_owned()),
+                ("dp_size".to_owned(), "2".to_owned()),
+            ]))
+            .status(ObjectStatus::Ready)
+            .build()
+    };
+
+    // 128-label limit: dp_size + max_running_requests + 126 other user labels = 128 user labels.
+    let url_128 = "http://dp-128:8000";
+    let maker_128 = Registrant::provider("discovery", url_128).expect("maker");
+    let extra_126: Vec<_> = (0..126)
+        .map(|i| (format!("u{i}"), "v".to_owned()))
+        .collect();
+    let facts_128 = crate::worker_host::facts(&build_grouped(url_128, extra_126.clone()), None);
+    assert!(
+        facts_128.bounded(&maker_128).is_ok(),
+        "128 user labels + provenance must fit: {:?}",
+        facts_128.bounded(&maker_128)
+    );
+    let mut row_128 = row(facts_128);
+    row_128.status = WorkerStatus::Ready;
+    let rebuilt_128 = object(&row_128);
+    assert_eq!(
+        rebuilt_128.metadata().spec.labels.len(),
+        WorkerFacts::LABELS
+    );
+    assert_eq!(sum_of(rebuilt_128), Some(128));
+
+    let mut extra_127 = extra_126;
+    extra_127.push(("u126".to_owned(), "v".to_owned()));
+    let facts_129 = crate::worker_host::facts(&build_grouped(url_128, extra_127), None);
+    assert_eq!(
+        facts_129.bounded(&maker_128).map_err(|e| e.why),
+        Err("a row holds at most 128 labels")
+    );
+
+    // 16 KiB row limit: user labels + maker fill WorkerFacts::ROW_BYTES exactly.
+    let url_16k = "http://dp-16k:8000";
+    let maker_16k = Registrant::provider("discovery", url_16k).expect("maker");
+    let filler = |last: usize| {
+        let mut extra: Vec<_> = (0..4)
+            .map(|i| (format!("fill-{i}"), "x".repeat(3_800)))
+            .collect();
+        extra.push(("fill-last".to_owned(), "x".repeat(last)));
+        extra
+    };
+    let mut base_facts = crate::worker_host::facts(&build_grouped(url_16k, filler(0)), None);
+    base_facts.labels.remove(DISCOVERED_WINDOW_LABEL);
+    let last = WorkerFacts::ROW_BYTES - base_facts.weight(&maker_16k);
+    let facts_16k = crate::worker_host::facts(&build_grouped(url_16k, filler(last)), None);
+    assert!(
+        facts_16k.bounded(&maker_16k).is_ok(),
+        "exact 16 KiB user row + provenance must fit: {:?}",
+        facts_16k.bounded(&maker_16k)
+    );
+    let mut row_16k = row(facts_16k);
+    row_16k.status = WorkerStatus::Ready;
+    assert_eq!(sum_of(object(&row_16k)), Some(128));
+
+    let facts_over = crate::worker_host::facts(&build_grouped(url_16k, filler(last + 1)), None);
+    assert_eq!(
+        facts_over.bounded(&maker_16k).map_err(|e| e.why),
+        Err("a row is at most 16384 bytes on the wire")
+    );
+}
+
 #[cfg(feature = "in-process")]
 #[test]
 fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {

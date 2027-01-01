@@ -142,12 +142,8 @@ impl Peer {
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
-        shared.welcomed(
-            number,
-            WELCOME_TERM.max(floor),
-            (gateways, None),
-            &told.hashing,
-        );
+        let told = Arc::new(told);
+        shared.welcomed(number, WELCOME_TERM.max(floor), (gateways, None), &told);
         let readers = shared
             .start(
                 number,
@@ -191,16 +187,11 @@ impl Peer {
             request,
         );
         let number = seat.session();
-        let told = welcome(window, GRACE);
+        let told = Arc::new(welcome(window, GRACE));
         let first = shared.hello(GATEWAY, floor, told.protocol);
         let _reports = shared.session_frames(number, first, reports);
         let _requests = shared.decide_requests(number, requests);
-        shared.welcomed(
-            number,
-            WELCOME_TERM.max(floor),
-            (Some(0), None),
-            &told.hashing,
-        );
+        shared.welcomed(number, WELCOME_TERM.max(floor), (Some(0), None), &told);
         shared.start(
             number,
             told,

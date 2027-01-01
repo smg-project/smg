@@ -156,7 +156,7 @@ impl Engine {
         (placed && entry.labels != 0).then_some(entry.labels)
     }
 
-    #[cfg(feature = "in-process")]
+    #[cfg(any(feature = "in-process", feature = "controller"))]
     pub(crate) fn holds_labels(&self) -> bool {
         self.seat_flags & LABELS != 0
     }

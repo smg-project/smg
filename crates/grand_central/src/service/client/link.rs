@@ -205,7 +205,8 @@ impl Link {
             super::require_mtls(&welcome, gateway_id)?;
         }
         // Kept now: a decide stream that fails to open starts no session.
-        shared.welcomed(session, term, gateways, &welcome.hashing);
+        let welcome = Arc::new(welcome);
+        shared.welcomed(session, term, gateways, &welcome);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -592,6 +593,7 @@ struct State {
     session: u64,
     current_session: Arc<AtomicU64>,
     welcome: Arc<Welcome>,
+    alone: (u64, Arc<Welcome>),
     // 0 until a frame of the controller states a count, and 1 where no controller is to state one.
     gateways: u32,
     serving_window: Option<u64>,

@@ -246,6 +246,27 @@ fn controller_auto_bound_tracks_windows_multi_model_reloads_and_hold_room() {
                 .await;
                 assert_hold_room(&app.policy_registry, 179);
 
+                // Controller reloads to a labeled binding with a shadow (accepted by controller,
+                // rejected by follower at bindings[0].shadow): controller masks serving_window to 0
+                // so the follower reverts to fallback instead of enforcing a fleet-wide bound.
+                let refused_labeled = r#"{"apiVersion":"smg.policy/v1","generation":4,
+                    "view":{"labels":["tier=live","tier=shadow"]},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "bindings":[{"match":{"model":"*"},"profile":"p","labels":["tier=live"],
+                        "shadow":{"labels":["tier=shadow"],"percent":10}}]}"#;
+                std::fs::write(file.path(), refused_labeled).expect("write labeled shadow spec");
+                wait_for("controller rejected labeled shadow spec fallback", || {
+                    limiter.available_tokens() == fallback as f64
+                })
+                .await;
+
+                std::fs::write(file.path(), non_holding_spec(5)).expect("write plain spec");
+                wait_for("unlabeled reload restore to 180", || {
+                    limiter.available_tokens() == 180.0
+                })
+                .await;
+                assert_hold_room(&app.policy_registry, 179);
+
                 drop(app);
                 let _ = stop.send(());
             };

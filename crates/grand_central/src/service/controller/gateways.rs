@@ -123,19 +123,13 @@ pub(crate) struct Gateways {
     stated: AtomicU32,
     window: AtomicU64,
     window_term: AtomicU64,
-    /// Serializes serving-window refreshes and tracks the last stated effective window.
-    window_refresh: Mutex<WindowState>,
+    /// Serializes serving-window refreshes: `(term, (raw, effective, policy_generation))`.
+    window_refresh: Mutex<(u64, (u64, u64, u64))>,
     /// Counts passes that found the count or window changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
     /// The shared `HashingPush` snapshot from the sweep's last pass ([`Self::resized`]).
     resized: watch::Sender<HashingSnapshot>,
-}
-
-#[derive(Default)]
-struct WindowState {
-    term: u64,
-    stated_effective: u64,
 }
 
 #[derive(Default)]
@@ -385,55 +379,43 @@ impl Gateways {
         self
     }
 
+    fn window_state(&self) -> (u64, u64) {
+        self.store.with_snapshot(|w| {
+            let e = w.spec().engine();
+            let off = e.holds_labels() || e.admitted().is_some_and(|a| a.enforces());
+            let win = self.window.load(Ordering::Acquire);
+            (if off { 0 } else { win }, w.spec().generation())
+        })
+    }
+
     pub(crate) fn current_window(&self) -> u64 {
-        let holds = self
-            .store
-            .with_snapshot(|w| w.spec().engine().admitted().is_some_and(|a| a.enforces()));
-        if holds {
-            return 0;
-        }
-        self.window.load(Ordering::Acquire)
+        self.window_state().0
     }
 
     pub(crate) fn refresh_window_for_term(&self, term: u64) {
-        if term == 0 || self.window_term.load(Ordering::Acquire) >= term {
-            return;
-        }
-        if self.refresh_window(term, false) {
+        let need = term != 0 && self.window_term.load(Ordering::Acquire) < term;
+        if need && self.refresh_window(term, false) {
             self.passes.send_modify(|passes| *passes += 1);
         }
     }
 
     pub(crate) fn refresh_window(&self, term: u64, always: bool) -> bool {
-        if term == 0 {
-            return false;
-        }
         let mut state = self.window_refresh.lock();
-        if term < state.term
-            || (!always && term == state.term)
-            || self.fence.leader_term(Instant::now()) != Some(term)
-        {
+        let leads = || self.fence.leader_term(Instant::now()) == Some(term);
+        if term == 0 || term < state.0 || (!always && term == state.0) || !leads() {
             return false;
-        }
-        if state.term != 0 && term > state.term {
-            if let Some(workers) = &self.workers {
-                for worker in workers.get_all() {
-                    worker.clear_reported_running_window();
-                }
-            }
         }
         let raw = self.workers.as_deref().and_then(serving_window_sum);
         let raw = raw.unwrap_or(0);
-        if self.fence.leader_term(Instant::now()) != Some(term) {
+        if !leads() {
             return false;
         }
         self.window.store(raw, Ordering::Release);
-        state.term = term;
+        state.0 = term;
         self.window_term.store(term, Ordering::Release);
-        let effective = self.current_window();
-        let moved = state.stated_effective != effective;
-        state.stated_effective = effective;
-        moved
+        let (eff, rev) = self.window_state();
+        let next = (raw, eff, rev);
+        std::mem::replace(&mut state.1, next) != next
     }
 
     pub(crate) fn grace(&self) -> Duration {

@@ -133,7 +133,7 @@ async fn bed_with_catalog(
     hello_deadline: Option<Duration>,
     catalog: crate::stages::StageRegistry,
 ) -> Bed {
-    let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
+    let mut elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let journal = followed(journaled_at(&LeasePlace::Process, 0, 2));
     let store = Arc::clone(&journal.0);
@@ -158,6 +158,8 @@ async fn bed_with_catalog(
     if let Some(hello_deadline) = hello_deadline {
         shared.hello_deadline = hello_deadline;
     }
+    let objects = Arc::clone(&shared.objects);
+    elector.before_stamp(move || objects.clear_reported_running_windows());
     let shared = Arc::new(shared);
     let service = Service::new(vec![Scope::Gateway], Arc::clone(&shared));
     let listener = TcpListener::bind("127.0.0.1:0")

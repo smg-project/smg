@@ -2,10 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
-    identity::{
-        basic::Worker, builder::BasicWorkerBuilder, endpoint::strip_scheme,
-        running_window::WINDOW_LABELS,
-    },
+    identity::{basic::Worker, builder::BasicWorkerBuilder, endpoint::strip_scheme},
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
@@ -22,7 +19,7 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
-pub(super) const DISCOVERED_WINDOW_LABEL: &str = "smg.internal/discovered_window";
+pub(super) use crate::store::workers::DISCOVERED_WINDOW_LABEL;
 
 /// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
@@ -121,17 +118,17 @@ pub(super) fn builder(
         spec.dp_rank = (!whole).then(|| usize::from(*dp_rank));
         spec.dp_size = Some(usize::from(*dp_size));
     }
-    let mut built = <BasicWorkerBuilder>::from_spec(spec)
-        .health_config(checks(health, *drain_settle_secs))
-        .status(status(row.status));
-    if let Some((k, v)) = discovered_window
-        .as_deref()
-        .and_then(|s| s.split_once('='))
-        .filter(|(k, v)| WINDOW_LABELS.contains(k) && !v.is_empty())
-    {
-        built = built.discovered_labels(HashMap::from([(k.to_owned(), v.to_owned())]));
+    use smg_worker::identity::running_window::WINDOW_LABELS;
+    let mut discovered = HashMap::new();
+    if let Some((k, v)) = discovered_window.as_deref().and_then(|s| s.split_once('=')) {
+        if !v.is_empty() && WINDOW_LABELS.contains(&k) {
+            discovered.insert(k.to_owned(), v.to_owned());
+        }
     }
-    built
+    <BasicWorkerBuilder>::from_spec(spec)
+        .discovered_labels(discovered)
+        .health_config(checks(health, *drain_settle_secs))
+        .status(status(row.status))
 }
 
 const CLASS_LABELS_A_ROW: u64 = MAX_SYNTHETIC_CLASS_LABELS as u64;
