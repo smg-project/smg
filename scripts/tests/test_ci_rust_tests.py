@@ -774,11 +774,11 @@ class ShardTableTests(unittest.TestCase):
         # classic policies a second time in silence.
         harness = (REPO / "model_gateway/test_harness/src/lib.rs").read_text()
         name = re.search(r'pub const GRAND_CENTRAL_ENV: &str = "(\w+)";', harness)
-        word = re.search(
-            r'std::env::var\(GRAND_CENTRAL_ENV\)\.is_ok_and\(\|value\| value == "(\w+)"\)', harness
-        )
+        word = re.search(r'Some\("(\w+)"\)\s*=>\s*Some\(true\)', harness)
+        off_word = re.search(r'Some\("off"\)\s*=>\s*Some\(false\)', harness)
         self.assertIsNotNone(name, "the harness names its value in GRAND_CENTRAL_ENV")
         self.assertIsNotNone(word, "the harness holds the value to one word")
+        self.assertIsNotNone(off_word, "the harness also accepts off to force classic")
         value = f"{name.group(1)}={word.group(1)}"
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["rust-tests"]["steps"]
         names = [step.get("name") for step in steps]

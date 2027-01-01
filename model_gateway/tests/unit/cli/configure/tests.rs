@@ -155,7 +155,8 @@ fn the_controllers_address_reaches_the_router_configuration() {
     assert_eq!(config.grand_central_address, None);
     assert!(!config.enable_igw);
 
-    let off = router_config(&line(&under[2..])).expect_err("the switch is off");
+    let off_line = [&["--grand-central", "off"][..], &under[2..]].concat();
+    let off = router_config(&line(&off_line)).expect_err("the switch is off");
     assert!(
         off.contains("grand_central_address") && off.contains("--grand-central on"),
         "{off}"
@@ -880,7 +881,7 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("enable-igw", &[], &[]),
     refused(
         "dp-minimum-tokens-scheduler",
-        &[],
+        &["--prefill-dp-aware", "false"],
         "dp_minimum_tokens_scheduler",
     ),
     lands("worker-warmup-secs", &[], &["45"]),
@@ -1165,19 +1166,25 @@ fn is_one_sentence_headed(sentence: &str, head: &str) -> bool {
 
 #[test]
 fn the_print_option_says_a_refusal_in_one_sentence() {
+    let separate = printed(&[
+        "smg",
+        "--dp-minimum-tokens-scheduler",
+        "--print-policy-spec",
+    ]);
+    assert!(separate.document().is_some(), "{separate:?}");
     let ranked = printed(&[
         "smg",
+        "--prefill-dp-aware",
+        "false",
         "--dp-minimum-tokens-scheduler",
         "--print-policy-spec",
     ]);
     assert_eq!(ranked.document(), None);
     assert!(
-        ranked
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "dp_minimum_tokens_scheduler = true: "
-            )),
+        ranked.refusal().is_some_and(|sentence| {
+            is_one_sentence_headed(sentence, "dp_minimum_tokens_scheduler = true: ")
+                && sentence.contains("--grand-central off")
+        }),
         "{ranked:?}"
     );
 
@@ -1256,7 +1263,8 @@ fn the_print_refuses_a_line_that_leaves_a_family_out() {
             said.contains("the policy spec these flags mean")
                 && said.contains("single (")
                 && said.contains("a spec names eight sources of its key at most")
-                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && said.contains("a start under `--grand-central on` refuses these flags")
+                && said.contains("--grand-central off")
                 && !said.contains(". ")
         }),
         "{nine:?}"

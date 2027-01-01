@@ -63,7 +63,7 @@ fn a_manual_label_is_refused_beside_a_prefix_ring_with_no_source() {
         Err(label_error(
             "m",
             "manual",
-            "policy = prefix_hash and manual: the two sides read two lists of key sources and a spec names one"
+            "policy = prefix_hash and manual: the two sides read two lists of key sources and a spec names one; pass --grand-central off to keep the classic routing policies for this release"
         )),
     );
 }
@@ -77,7 +77,7 @@ fn a_prefix_label_with_no_source_is_refused_beside_the_hash_ring() {
         Err(label_error(
             "m",
             "prefix_hash",
-            "policy = consistent_hashing and prefix_hash: the two sides read two lists of key sources and a spec names one"
+            "policy = consistent_hashing and prefix_hash: the two sides read two lists of key sources and a spec names one; pass --grand-central off to keep the classic routing policies for this release"
         )),
     );
 }
@@ -94,7 +94,7 @@ fn the_label_that_needs_the_key_in_the_view_is_refused_in_either_order() {
                 "b",
                 second,
                 &format!(
-                    "policy = {first} and {second}: the two sides read two lists of key sources and a spec names one"
+                    "policy = {first} and {second}: the two sides read two lists of key sources and a spec names one; pass --grand-central off to keep the classic routing policies for this release"
                 )
             )),
             "{first} and {second}"
@@ -223,7 +223,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
         Err(label_error(
             "m",
             "consistent_hashing",
-            "policy = prefix_hash and consistent_hashing: the two sides read two lists of key sources and a spec names one"
+            "policy = prefix_hash and consistent_hashing: the two sides read two lists of key sources and a spec names one; pass --grand-central off to keep the classic routing policies for this release"
         )),
     );
 
@@ -233,7 +233,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 48: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
+                "block_size = 16 and 48: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries; pass --grand-central off to keep the classic routing policies for this release"
             )),
         );
     let fleet = many_routers(config(cache_aware_over(512)));
@@ -244,7 +244,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
+                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries; pass --grand-central off to keep the classic routing policies for this release"
             )),
         );
     assert_eq!(

@@ -1366,6 +1366,9 @@ impl Router {
                     .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
                 headers: self.routing_key_headers.clone(),
             })
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
     }
 
@@ -1771,7 +1774,7 @@ impl Router {
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
-        grand_central = String::from("off"),
+        grand_central = String::from("on"),
         grand_central_address = None,
         grand_central_answer_wait_ms = 5,
         grand_central_ca_cert_path = None,

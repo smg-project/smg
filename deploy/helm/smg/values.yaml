@@ -32,6 +32,12 @@ router:
   #    --policy choices; values.schema.json lists them).
   policy: cache_aware
 
+  # -- Grand Central switch passed to the router (--grand-central): "" (default,
+  #    omitted so the gateway uses its default "on"), "on", or "off" (keeps the
+  #    classic routing policies for this release; quote "on"/"off" in YAML so it
+  #    stays text). Refused at render beside grandCentralAddress when set to "off".
+  grandCentral: ""
+
   # -- The address of a Grand Central controller's gateway listener, as
   #    host:port. "" (the default) leaves the router on its own. With an
   #    address the router goes under that controller: the chart passes

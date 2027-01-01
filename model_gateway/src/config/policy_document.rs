@@ -526,7 +526,8 @@ impl RouterConfig {
                 GroupedDpSticky::Off => None,
                 pin @ GroupedDpSticky::Hash => Some(pin.as_str()),
             },
-            dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler,
+            dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler
+                && (!self.prefill_dp_aware || !self.decode_dp_aware || !self.encode_dp_aware),
             pd_pairing_mode: match self.pd_pairing_mode {
                 PdPairingMode::Off => Pairing::Off,
                 PdPairingMode::Lenient => Pairing::Lenient,

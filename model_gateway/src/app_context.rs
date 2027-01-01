@@ -1176,6 +1176,18 @@ impl AppContextBuilder {
             .left_out(&document, stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !left.is_empty() {
+            if config.policy_spec.is_none() {
+                let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+                let joined = records.join("; ");
+                let suffix = if joined.contains("--grand-central off") {
+                    ""
+                } else {
+                    "; pass --grand-central off to keep the classic routing policies for this release"
+                };
+                return Err(format!(
+                    "Grand Central: the policy spec these flags mean binds no plan for the requests that need these plans: {joined}{suffix}"
+                ));
+            }
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
         config
@@ -1767,7 +1779,7 @@ mod tests {
     fn worker_monitor_wires_load_receiver_into_policies() {
         use crate::policies::as_cache_aware;
 
-        let config = config_with_policy(PolicyConfig::CacheAware {
+        let mut config = config_with_policy(PolicyConfig::CacheAware {
             cache_threshold: 0.5,
             balance_abs_threshold: 32,
             balance_rel_threshold: 1.1,
@@ -1786,6 +1798,7 @@ mod tests {
             balance_prefix_margin_tokens: 0,
             balance_uncached_credit: false,
         });
+        config.grand_central = false;
         let builder = AppContextBuilder::new()
             .with_client(&config, 5)
             .expect("client builds")
@@ -1853,7 +1866,8 @@ mod tests {
     fn a_cache_aware_policy_from_a_worker_label_gets_the_kv_event_monitor() {
         use crate::policies::as_cache_aware;
 
-        let config = config_with_policy(PolicyConfig::Random);
+        let mut config = config_with_policy(PolicyConfig::Random);
+        config.grand_central = false;
         let builder = AppContextBuilder::new()
             .with_policy_registry(&config)
             .with_kv_event_monitor();
@@ -2662,8 +2676,12 @@ mod tests {
             }
         ));
         let refusal = refusal.to_string();
+        assert!(
+            refusal.contains("x-smg-routing-key") && refusal.contains("--grand-central off"),
+            "{refusal}"
+        );
         let said = format!(
-            "{}, {} ({refusal}). Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
+            "Grand Central: the policy spec these flags mean binds no plan for the requests that need these plans: {}, {} ({refusal})",
             PlanName::Epd.name(),
             PlanName::Single.name()
         );
@@ -2685,22 +2703,29 @@ mod tests {
             "a start with no family left out said it"
         );
 
-        let context = AppContext::from_config(unnamed, 30, None, None)
+        let refused = AppContext::from_config(unnamed, 30, None, None)
             .await
-            .expect("the gateway starts");
-        let registry = &context.policy_registry;
-        assert!(registry.engine().is_some(), "the engine runs");
+            .expect_err("the start is refused when flags leave a family unbound");
+        assert_eq!(refused, said);
+
+        let mut supplied = RouterConfig {
+            enable_igw: true,
+            policy_spec: Some(PolicySpec::preset("round_robin").expect("a preset")),
+            ..RouterConfig::default()
+        };
+        supplied.health_check.disable_health_check = true;
+        let expected_warn = left_out_line(&left_out(&supplied));
+        let context = AppContext::from_config(supplied, 30, None, None)
+            .await
+            .expect("a supplied spec leaving a family unbound still starts");
+        assert!(context.policy_registry.engine().is_some());
         logs.assert(|lines: &[&str]| {
             let lines: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
             match lines.as_slice() {
-                [line] if !line.contains("WARN") || !line.contains(said.as_str()) => {
-                    Err(format!("the start said it otherwise: {line}"))
-                }
-                [line] => match line.matches(refusal.as_str()).count() {
-                    1 => Ok(()),
-                    times => Err(format!("the line says the refusal {times} times: {line}")),
-                },
-                lines => Err(format!("the start said the line {} times", lines.len())),
+                [line] if line.contains("WARN") && line.contains(expected_warn.as_str()) => Ok(()),
+                other => Err(format!(
+                    "expected one warning matching {expected_warn}: {other:?}"
+                )),
             }
         });
     }

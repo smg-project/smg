@@ -37,7 +37,6 @@ use crate::{
     mesh::discovery::MeshDiscoveryConfig,
     observability::metrics::PrometheusConfig,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
-    routers::common::placement::NO_PLAN_BOUND_CODE,
     secrets::SecretFiles,
     server::{
         posture::{SecretSource, SecretSources},
@@ -1100,6 +1099,9 @@ impl CliArgs {
                 ),
                 headers: self.routing.routing_key_headers.clone(),
             })
+            .prefill_dp_aware(self.routing.prefill_dp_aware)
+            .decode_dp_aware(self.routing.decode_dp_aware)
+            .encode_dp_aware(self.routing.encode_dp_aware)
             .dp_minimum_tokens_scheduler(self.routing.dp_minimum_tokens_scheduler))
     }
 
@@ -1569,9 +1571,14 @@ impl PolicySpecPrint {
             }
             Ok(left) => {
                 let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+                let joined = records.join("; ");
+                let suffix = if joined.contains("--grand-central off") {
+                    ""
+                } else {
+                    "; pass --grand-central off to keep the classic routing policies for this release"
+                };
                 let refusal = format!(
-                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` answers each such request 501 {NO_PLAN_BOUND_CODE}",
-                    records.join("; ")
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {joined}; a start under `--grand-central on` refuses these flags{suffix}"
                 );
                 PolicySpecPrint::DocumentRefused {
                     document: yaml,

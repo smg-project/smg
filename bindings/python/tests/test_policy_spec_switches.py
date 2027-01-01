@@ -296,11 +296,14 @@ def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):
 
 
 def test_a_setting_no_document_says_is_one_error_row_and_a_failing_exit():
-    # The document has no rank policy, so the minimum-tokens scheduler has none.
-    answer = launcher("--dp-minimum-tokens-scheduler", "--print-policy-spec")
+    # The document has no rank policy for grouped workers, so the minimum-tokens scheduler refuses.
+    answer = launcher(
+        "--prefill-dp-aware", "false", "--dp-minimum-tokens-scheduler", "--print-policy-spec"
+    )
     assert answer.returncode == 1, answer.stderr
     assert answer.stdout == ""
     assert answer.stderr.startswith("error: dp_minimum_tokens_scheduler = true: "), answer.stderr
+    assert "--grand-central off" in answer.stderr, answer.stderr
     assert "Traceback" not in answer.stderr
 
 
