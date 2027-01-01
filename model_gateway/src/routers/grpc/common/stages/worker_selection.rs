@@ -10666,6 +10666,7 @@ mod tests {
             encode_outputs: None,
             encode_watch: None,
             dispatch: None,
+            dispatched: false,
             load_guards: None,
             multimodal_inflight: None,
             pd_prefill_guard: None,

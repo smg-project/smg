@@ -39,8 +39,8 @@ use super::{
         MultimodalIntermediate,
     },
     proto_wrapper::{
-        EncodeItemBootstrapInfo, ProtoEmbedComplete, ProtoEmbedRequest, ProtoGenerateRequest,
-        ProtoInputLogProbs, ProtoRequest, ProtoStream,
+        generate_request_shm_handles, EncodeItemBootstrapInfo, ProtoEmbedComplete,
+        ProtoEmbedRequest, ProtoGenerateRequest, ProtoInputLogProbs, ProtoRequest, ProtoStream,
     },
     regular::{
         stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
@@ -372,6 +372,8 @@ pub(crate) struct DispatchContext {
     pub encode_watch: Option<EncodeWatch>,
     pub multimodal_inflight: Option<InflightPermit>,
     pub dispatch: Option<DispatchMetadata>,
+    /// An attempt got past admission and may have sent its request.
+    pub dispatched: bool,
     pub load_guards: Option<LoadGuards>,
     pub pd_prefill_guard: Option<PrefillAhead>,
     pub response: ResponseState,
@@ -661,6 +663,33 @@ impl ExecutionPlan {
             Self::Batch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
             Self::EmbedBatch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
         }
+    }
+
+    fn generate_requests(&self) -> impl Iterator<Item = &ProtoGenerateRequest> {
+        match self {
+            Self::Single(ProtoRequest::Generate(request))
+            | Self::PrefillDecode(request)
+            | Self::EncodePrefillDecode { request } => std::slice::from_ref(request).iter(),
+            Self::Single(ProtoRequest::Embed(_)) | Self::EmbedBatch { .. } => [].iter(),
+            Self::Batch { requests, .. } => requests.iter(),
+        }
+    }
+
+    /// Whether a prefill is sent beside the decode: its call can outlive the request.
+    pub(crate) fn sends_a_prefill(&self) -> bool {
+        match self {
+            Self::PrefillDecode(_) | Self::EncodePrefillDecode { .. } => true,
+            Self::Batch { kind, .. } => *kind != ExecutionPlanKind::Single,
+            Self::Single(_) | Self::EmbedBatch { .. } => false,
+        }
+    }
+
+    /// The media staged in `/dev/shm`. A worker's read or a refused call's cleanup unlinks it, so
+    /// a plan that names any cannot be sent again once an attempt was dispatched.
+    pub(crate) fn shm_media(&self) -> Vec<smg_grpc_client::common_proto::ShmHandle> {
+        self.generate_requests()
+            .flat_map(generate_request_shm_handles)
+            .collect()
     }
 
     pub(crate) fn generate_requests_mut(
@@ -1182,6 +1211,7 @@ impl RequestContext {
             encode_watch: None,
             multimodal_inflight: self.state.multimodal_inflight,
             dispatch: None,
+            dispatched: false,
             load_guards: None,
             pd_prefill_guard: self.state.pd_prefill_guard,
             response: self.state.response,
