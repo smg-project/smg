@@ -340,6 +340,27 @@ fn one_failure_opens() -> CircuitBreakerConfig {
     }
 }
 
+/// The trial worker, re-registered half-open under a breaker that one success closes.
+/// `send_grpc` records that success on the copy's first frame, after its first-token stamp,
+/// so `Closed` means the copy has read frame 0.
+fn half_open_trial(h: &TransportHarness) -> Arc<dyn Worker> {
+    let one_success_closes = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::ZERO,
+        ..CircuitBreakerConfig::DEFAULT
+    };
+    let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+        .circuit_breaker_config(one_success_closes)
+        .build();
+    let url = brk.url().to_owned();
+    h.registry.register_or_replace(Arc::new(brk));
+    let w = h.registry.get_by_url(&url).expect("trial worker");
+    w.record_outcome(503);
+    assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+    w
+}
+
 fn under_old_tls(b: BasicWorkerBuilder) -> BasicWorker {
     let pool = InferencePoolKey::new("ml", "pool").expect("pool");
     let reg = Arc::new(PoolBackendTlsRegistry::new());
@@ -2120,12 +2141,6 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
     use ts::generate_response::Response as GenResp;
     const HELD: Duration = Duration::from_millis(150);
     const GAP: Duration = Duration::from_millis(100);
-    let probe_cb = || CircuitBreakerConfig {
-        failure_threshold: 1,
-        success_threshold: 1,
-        timeout_duration: Duration::ZERO,
-        ..CircuitBreakerConfig::DEFAULT
-    };
 
     let assert_clean_stream = |page: &str| {
         assert!(dropped(page).is_empty(), "{page}");
@@ -2184,14 +2199,7 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
             ..Default::default()
         };
         let h = setup_transport(trial, None).await;
-        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(probe_cb())
-            .build();
-        let trial_url = brk.url().to_owned();
-        h.registry.register_or_replace(Arc::new(brk));
-        let w = h.registry.get_by_url(&trial_url).expect("w");
-        w.record_outcome(503);
-        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let w = half_open_trial(&h);
         let mirror = start_copy_opts(
             &h,
             grpc_req("req-stream-skip-non-token", true),
@@ -2220,9 +2228,14 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
     });
     assert_clean_stream(&page);
     let shadow_ttft = mirror_sum(&page, "smg_mirror_first_token_seconds", "shadow");
+    let shadow_dur = mirror_sum(&page, "smg_mirror_duration_seconds", "shadow");
     assert!(
         shadow_ttft >= HELD.as_secs_f64(),
         "shadow ttft {shadow_ttft} must skip the control frame and the empty chunk"
+    );
+    assert!(
+        shadow_dur >= shadow_ttft,
+        "shadow duration {shadow_dur} must include wait for first token ({shadow_ttft})"
     );
 
     // 1b. Confirm token-chunk consumption before sleeping GAP, then release Complete so a reader
@@ -2235,14 +2248,7 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
             ..Default::default()
         };
         let h = setup_transport(trial, None).await;
-        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(probe_cb())
-            .build();
-        let trial_url = brk.url().to_owned();
-        h.registry.register_or_replace(Arc::new(brk));
-        let w = h.registry.get_by_url(&trial_url).expect("w");
-        w.record_outcome(503);
-        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let w = half_open_trial(&h);
         let mirror = start_copy_opts(
             &h,
             grpc_req("req-stream-ok", true),
@@ -2751,20 +2757,7 @@ fn grpc_copy_client_disconnect_and_worker_replacement_metrics() {
             ..Default::default()
         };
         let h = setup_transport(trial, None).await;
-        let probe_cb = CircuitBreakerConfig {
-            failure_threshold: 1,
-            success_threshold: 1,
-            timeout_duration: Duration::ZERO,
-            ..CircuitBreakerConfig::DEFAULT
-        };
-        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(probe_cb)
-            .build();
-        let trial_url = brk.url().to_owned();
-        h.registry.register_or_replace(Arc::new(brk));
-        let w = h.registry.get_by_url(&trial_url).expect("w");
-        w.record_outcome(503);
-        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let w = half_open_trial(&h);
         let mirror = start_copy(
             &h,
             grpc_req("req-mid-cut", true),
@@ -2883,20 +2876,7 @@ fn grpc_copy_client_disconnect_and_worker_replacement_metrics() {
             ..Default::default()
         };
         let h = setup_transport(trial, None).await;
-        let probe_cb = CircuitBreakerConfig {
-            failure_threshold: 1,
-            success_threshold: 1,
-            timeout_duration: Duration::ZERO,
-            ..CircuitBreakerConfig::DEFAULT
-        };
-        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(probe_cb)
-            .build();
-        let trial_url = brk.url().to_owned();
-        h.registry.register_or_replace(Arc::new(brk));
-        let w = h.registry.get_by_url(&trial_url).expect("w");
-        w.record_outcome(503);
-        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let w = half_open_trial(&h);
         let mirror = start_copy(
             &h,
             grpc_req("req-relabel-post", true),
@@ -2925,7 +2905,7 @@ fn grpc_copy_client_disconnect_and_worker_replacement_metrics() {
             free(h.copies) == (1024, 64 << 20)
         })
         .await;
-        assert!(h.registry.get_by_url(&trial_url).expect("w").is_available());
+        assert!(h.registry.get_by_url(w.url()).expect("w").is_available());
     });
     assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
     assert_eq!(
