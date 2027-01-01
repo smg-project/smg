@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::RefCell;
 use std::{
     collections::{BTreeMap, HashMap},
     pin::Pin,
@@ -31,6 +33,12 @@ use crate::{
 };
 
 const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_LAYOUT_DECODE_FOR_TEST: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
 
 /// The settings of a managed-mode servicer: the capabilities it advertises, its metadata endpoint
 /// and its registry's bounds.
@@ -198,7 +206,7 @@ pub(crate) struct PreparedRequest {
 struct Entry {
     cancel: watch::Sender<bool>,
     layout: mpsc::Sender<Vec<u8>>,
-    binding: proto::InputBinding,
+    binding: Arc<proto::InputBinding>,
     #[cfg(test)]
     output_observer: mpsc::WeakSender<Result<sg::GenerateResponse, Status>>,
     _registration: Registration,
@@ -324,31 +332,50 @@ impl ManagedNativeRuntime {
                 "native layout exceeds byte limit",
             ));
         }
-        let entries = self
-            .entries
-            .lock()
-            .map_err(|_| Status::internal("native registry poisoned"))?;
-        let entry = entries
-            .get(rid)
-            .ok_or_else(|| Status::not_found("unregistered native layout"))?;
-        if *entry.cancel.borrow() {
-            return Err(Status::cancelled(
-                "native layout arrived after cancellation",
-            ));
+        let (binding, cancel, layout) = {
+            let entries = self
+                .entries
+                .lock()
+                .map_err(|_| Status::internal("native registry poisoned"))?;
+            let entry = entries
+                .get(rid)
+                .ok_or_else(|| Status::not_found("unregistered native layout"))?;
+            if *entry.cancel.borrow() {
+                return Err(Status::cancelled(
+                    "native layout arrived after cancellation",
+                ));
+            }
+            (
+                Arc::clone(&entry.binding),
+                entry.cancel.clone(),
+                entry.layout.clone(),
+            )
+        };
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_LAYOUT_DECODE_FOR_TEST.with(RefCell::take) {
+            hook();
         }
         let manifest = proto::PreparedDecodeInput::decode(bytes)
             .map_err(|_| Status::data_loss("malformed native layout"))?;
-        if manifest.binding.as_ref() != Some(&entry.binding) {
+        if manifest.binding.as_ref() != Some(binding.as_ref()) {
             return Err(Status::invalid_argument(
                 "managed manifest binding mismatch",
             ));
         }
-        if let Err(error) = self.validate_layout(&manifest, &entry.binding) {
-            let _ = entry.cancel.send(true);
+        if let Err(error) = self.validate_layout(&manifest, &binding) {
+            let _ = cancel.send(true);
             return Err(error);
         }
-        entry.layout.try_send(bytes.to_vec()).map_err(|_| {
-            let _ = entry.cancel.send(true);
+        if *cancel.borrow() {
+            return Err(Status::cancelled(
+                "native layout arrived after cancellation",
+            ));
+        }
+        layout.try_send(bytes.to_vec()).map_err(|_| {
+            if *cancel.borrow() {
+                return Status::cancelled("native layout arrived after cancellation");
+            }
+            let _ = cancel.send(true);
             Status::resource_exhausted("native layout channel full or closed")
         })
     }
@@ -388,7 +415,7 @@ impl ManagedNativeRuntime {
             Entry {
                 cancel: cancel.clone(),
                 layout,
-                binding: input.binding.clone(),
+                binding: Arc::new(input.binding.clone()),
                 #[cfg(test)]
                 output_observer: output.downgrade(),
                 _registration: registration,
@@ -665,6 +692,11 @@ async fn run_native(
                         let event = native.to_sglang_response(&rid, response);
                         if needs_layout && !layout_sent {
                             if pending.len() >= 8 {
+                                push_terminal_error(
+                                    &output,
+                                    &terminal_error,
+                                    Status::resource_exhausted("managed output stalled"),
+                                );
                                 stalled = true;
                             } else {
                                 pending.push(event);
@@ -718,3 +750,7 @@ async fn send_owned_event(
 #[cfg(test)]
 #[path = "../../tests/unit/sglang/native/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/sglang/native/stall_and_unlock.rs"]
+mod stall_and_unlock;

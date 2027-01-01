@@ -537,3 +537,46 @@ fn concurrent_follow_retire_forget_and_readers_leave_no_deadlock_or_zombie_store
         );
     }
 }
+
+#[test]
+fn apply_repair_skips_elapsed_ages_when_either_sweep_or_ttl_is_unbounded() {
+    for (sweep_s, ttl_s, expect_undated) in [
+        (u32::MAX, Some(60), true),
+        (60, Some(u32::MAX), true),
+        (60, Some(60), false),
+    ] {
+        let mut doc = base_doc();
+        doc.index.insert(
+            "m".into(),
+            IndexSpec {
+                kind: IndexKind::Tree,
+                sweep_s,
+                ttl_s,
+                ..IndexSpec::default()
+            },
+        );
+        let trees = LentTrees::of_document(TestHost::default(), doc, 16);
+        let applied = trees.apply_repair(
+            "m",
+            [
+                ("unaged", [("http://w1", None)]),
+                ("zero-age", [("http://w1", Some(0))]),
+            ],
+            |_| true,
+        );
+        assert_eq!(applied, 2);
+        let (_, tree) = trees.dated_text_tree("m").expect("dated tree");
+        let stamp_of = |path: &str| {
+            tree.iter_entries()
+                .find(|(p, _)| p == path)
+                .map(|(_, ts)| ts[0].1)
+                .expect("entry present")
+        };
+        let (ts_none, ts_zero) = (stamp_of("unaged"), stamp_of("zero-age"));
+        assert_eq!(
+            ts_zero >= ts_none,
+            expect_undated,
+            "sweep_s={sweep_s}, ttl_s={ttl_s:?}: ts_none={ts_none}, ts_zero={ts_zero}"
+        );
+    }
+}
