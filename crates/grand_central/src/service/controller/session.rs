@@ -516,6 +516,16 @@ async fn session(
         return Some(status);
     }
     let gateway = principal.gateway();
+    let seat = match shared.welcome_hello(
+        gateway,
+        &principal.subject,
+        (protocol, hello.locality.as_ref()),
+        term,
+        now,
+    ) {
+        Ok(seat) => seat,
+        Err(why) => return Some(refused_hello(shared, answers, why).await),
+    };
     let vetoes: Vec<(WorkerId, i32, Instant)> = hello
         .vetoes
         .iter()
@@ -524,12 +534,6 @@ async fn session(
             (WorkerId(veto.worker_id), veto.kind, now + remaining)
         })
         .collect();
-    let loc = (protocol, hello.locality.as_ref());
-    let seated = shared.welcome_hello(gateway, &principal.subject, loc, &vetoes, term, now);
-    let (seat, vetoes_restored) = match seated {
-        Ok(welcomed) => welcomed,
-        Err(why) => return Some(refused_hello(shared, answers, why).await),
-    };
     let mut hand = shared.hand(gateway);
     let restored = restore_hello(&seat, &hand, term, now, &hello, protocol, pages.as_mut()).await;
     let (leases_restored, pins_restored) = match restored {
@@ -574,7 +578,7 @@ async fn session(
         leader_poll_ms: millis(LEADER_POLL),
         leases_restored,
         pins_restored,
-        vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
+        vetoes_restored: 0,
         supports_tried_engines: false,
     };
     let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
@@ -583,9 +587,17 @@ async fn session(
         (sizes_told, total) = (moves, sizes.len());
         (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0));
     }
-    let mut kept = 0;
-    if let Err(why) = seat.send_welcome(term, |gateways| {
-        trim_hashing(&mut welcome.hashing, bytes, max_member(1, term, gateways));
+    let (mut kept, mut vetoes_restored) = (0, 0);
+    if let Err(why) = seat.send_welcome(term, &vetoes, Instant::now(), |gateways, restored| {
+        vetoes_restored = restored;
+        let count = u32::try_from(restored).unwrap_or(u32::MAX);
+        welcome.vetoes_restored = count;
+        let used = if count == 0 {
+            bytes
+        } else {
+            welcome.encoded_len()
+        };
+        trim_hashing(&mut welcome.hashing, used, max_member(1, term, gateways));
         kept = welcome.hashing.len();
         answers.welcome(term, gateways, welcome);
     }) {

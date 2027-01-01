@@ -399,3 +399,254 @@ async fn second_gateway_hello_veto_keeps_all_vetoed_worker_closed_and_ticket_que
         "gw-b Hello carrying veto for dead worker must not transiently wake T3 onto survivor"
     );
 }
+
+async fn all_vetoed_session_bed() -> (Bed, Opened, crate::store::GatewayId, WorkerId, Instant) {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        engine::decision::Decision,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holding_under, taken_at},
+                Part,
+            },
+            frame_decision::{self, filing::issue, FrameBuffers},
+            wire::Checked,
+        },
+    };
+
+    const MODEL: &str = "model-http";
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    bed.store
+        .apply(holding_under("round_robin", 1))
+        .expect("enforced load_limits spec applies");
+    for name in ["h0", "h1"] {
+        ready(
+            &bed.store,
+            &bed.shared.objects,
+            name,
+            MODEL,
+            Role::Single,
+            WireModes::HTTP,
+        );
+    }
+
+    let mut gw_a = open_as(bed.addr, "gw-a").await;
+    gw_a.welcomed_as("gw-a", 1).await;
+    let id_a = told("gw-a").gateway();
+    let mut hand_a = bed.shared.hand(id_a);
+    let now = Instant::now();
+
+    let dispatch = |n: u8| {
+        let mut req = frame_for(MODEL, n, u64::from(n));
+        req.facts.as_mut().expect("facts").priority = -100;
+        req.holds_requests = true;
+        let checked = Checked::new(req).expect("checked");
+        let taken = taken_at(&checked, id_a, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let lease = bed
+            .store
+            .deciding(|world| {
+                let (decision, booked) = frame_decision::decide(
+                    &bed.store,
+                    world,
+                    &bed.shared.objects,
+                    &taken,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+                .expect("decide");
+                issue(
+                    &bed.store,
+                    world,
+                    &bed.shared.objects,
+                    &taken,
+                    1,
+                    &decision,
+                    booked,
+                )
+            })
+            .expect("issue")
+            .expect("pick");
+        hand_a
+            .dispatched(&a_dispatched(lease.id.0), now)
+            .expect("dispatched");
+        lease
+    };
+
+    let first = dispatch(1);
+    let second = dispatch(2);
+    assert_ne!(first.booked, second.booked);
+    let dead = first.booked;
+
+    let mut ask3 = frame_for(MODEL, 3, 3);
+    ask3.facts.as_mut().expect("facts").priority = -100;
+    ask3.holds_requests = true;
+    let checked3 = Checked::new(ask3).expect("checked");
+    let taken3 = taken_at(&checked3, id_a, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let queued = bed
+        .store
+        .deciding(|world| {
+            frame_decision::decide(
+                &bed.store,
+                world,
+                &bed.shared.objects,
+                &taken3,
+                &mut frames,
+                &loads,
+                &own,
+            )
+        })
+        .expect("decide")
+        .0;
+    assert!(
+        matches!(queued, Decision::Queue(_)),
+        "expected queued ticket: {queued:?}"
+    );
+
+    gw_a.send(veto(dead, 1, MINUTE, false)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while counted_in(&bed) != 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counted_in(&bed), 1);
+    let fail = proto::Completed {
+        status: 502,
+        class: Class::ConnectFailed.into(),
+        ..a_completed(first.id.0, dead)
+    };
+    hand_a.completed(&fail).expect("completed");
+    assert!(bed
+        .store
+        .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()));
+    (bed, gw_a, id_a, dead, now)
+}
+
+fn counted_in(bed: &Bed) -> u32 {
+    let mut total = 0;
+    bed.store
+        .with_snapshot(|w| w.front().admission_load_limits(|l| total += l.workers));
+    total
+}
+
+#[tokio::test]
+async fn concurrent_sync_during_second_gateway_hello_does_not_reopen_all_vetoed_worker() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::store::memory::seam;
+
+    let (bed, _gw_a, id_a, dead, now) = all_vetoed_session_bed().await;
+    let sync_fired = Arc::new(AtomicBool::new(false));
+    let store = Arc::clone(&bed.store);
+    let fired = Arc::clone(&sync_fired);
+    seam::on_veto_write(move || {
+        fired.store(true, Ordering::SeqCst);
+        store.sync_vetoes(None, now);
+    });
+
+    let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
+    gw_b.begins(0);
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            veto_count: 1,
+            vetoes: vec![proto::VetoAssertion {
+                worker_id: dead.0,
+                kind: 1,
+                remaining_micros: MINUTE,
+            }],
+            ..proto::Hello::default()
+        })),
+    ));
+    let welcome = loop {
+        match gw_b.poll() {
+            Poll::Ready(Some(Ok(ans))) => match ans.frame {
+                Some(controller_frame::Frame::Welcome(w)) => break w,
+                other => panic!("expected Welcome for gw-b: {other:?}"),
+            },
+            Poll::Ready(other) => panic!("unexpected stream end for gw-b: {other:?}"),
+            Poll::Pending => tokio::task::yield_now().await,
+        }
+    };
+    assert!(
+        sync_fired.load(Ordering::SeqCst),
+        "concurrent sync seam must run during gw-b Hello"
+    );
+    assert_eq!(welcome.vetoes_restored, 1);
+    assert_eq!(counted_in(&bed), 1);
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()),
+        "concurrent sync during gw-b Hello must not reopen dead worker or wake T3"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_hello_during_restore_leaves_no_ghost_gateway_through_grace() {
+    let (bed, _gw_a, id_a, dead, _now) = all_vetoed_session_bed().await;
+    let id_b = told("gw-b").gateway();
+    let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
+    gw_b.begins(0);
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            pin_count: 1,
+            ..proto::Hello::default()
+        })),
+    ));
+    assert!(gw_b.poll().is_pending(), "Hello read; waiting for page");
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::HelloPage(proto::HelloPage {
+            pins: vec![pin(41, dead.0, 30)],
+            ..page(Vec::new(), true)
+        })),
+    ));
+    assert!(
+        gw_b.poll().is_pending(),
+        "session paused inside restore_hello before Welcome"
+    );
+    assert!(
+        bed.shared.gateways.presence(id_b, Instant::now()).is_some(),
+        "gw-b seated in table and paused inside restore_hello"
+    );
+    assert_eq!(
+        counted_in(&bed),
+        1,
+        "unwelcomed newcomer during restore must not reopen dead worker"
+    );
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()),
+        "unwelcomed newcomer during restore must not wake T3"
+    );
+
+    drop(gw_b);
+    let grace = bed.shared.gateways.grace();
+    let mid_grace = Instant::now() + grace / 2;
+    assert_eq!(bed.shared.gateways.sweep(mid_grace), 0);
+    assert_eq!(
+        counted_in(&bed),
+        1,
+        "cancelled newcomer must not be counted in present through grace"
+    );
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()),
+        "cancelled newcomer must not wake T3 through grace"
+    );
+    assert_eq!(bed.shared.gateways.sweep(mid_grace + grace), 1);
+    assert_eq!(counted_in(&bed), 1);
+}

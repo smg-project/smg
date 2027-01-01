@@ -761,7 +761,7 @@ fn restate_vetoed_during_spec_reload_behind_document_store_marks_new_generation(
 
 #[test]
 fn sweep_drop_and_sub_microsecond_veto_respect_caller_clock_and_valid_through_sentinel() {
-    // Nit 2: dropping a non-vetoing gateway at synthetic `now` after remaining gateway's veto
+    // Dropping a non-vetoing gateway at synthetic `now` after remaining gateway's veto
     // already expired must not transiently close the worker using wall-clock `Instant::now()`.
     let bed = VetoBed::single(2, 1);
     let hand_a = open(&bed.store, GATEWAY);
@@ -786,7 +786,7 @@ fn sweep_drop_and_sub_microsecond_veto_respect_caller_clock_and_valid_through_se
         "expired veto at synthetic sweep time must stay open"
     );
 
-    // Nit 3: a sub-microsecond veto at `now_micros == 0` must never store `valid_through == 0`.
+    // A sub-microsecond veto at `now_micros == 0` must never store `valid_through == 0`.
     let bed2 = VetoBed::single(2, 1);
     let hand2 = open(&bed2.store, GATEWAY);
     let seat2 = bed2.welcome(GATEWAY, "gw-a", bed2.t0);
@@ -811,4 +811,101 @@ fn sweep_drop_and_sub_microsecond_veto_respect_caller_clock_and_valid_through_se
             "sub-microsecond veto must not store valid_through == 0 sentinel"
         );
     });
+}
+
+#[test]
+fn veto_waits_for_concurrent_sync_restate_before_returning_shown() {
+    use std::{sync::mpsc, thread};
+
+    use crate::store::memory::seam;
+
+    let bed = VetoBed::single(2, 1);
+    let hand = open(&bed.store, GATEWAY);
+    let seat_a = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let busy = bed.dispatch_single(&hand, 1, GATEWAY, None, bed.t0);
+    let w0 = bed
+        .workers
+        .iter()
+        .copied()
+        .find(|&w| w != busy.booked)
+        .expect("second worker");
+    assert_eq!(bed.counted_workers(), 2);
+
+    let until = bed.t0 + MINUTE;
+    bed.store.gateway_veto(GATEWAY, w0, Some(until));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let gateways_bg = Arc::clone(&bed.gateways);
+    let t0 = bed.t0;
+    let sweeper = thread::spawn(move || {
+        seam::on_vetoes_published(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        assert_eq!(gateways_bg.sweep(t0), 0);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep paused after publishing all_vetoed");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let store_veto = Arc::clone(&bed.store);
+    let vetoer = thread::spawn(move || {
+        let res = seat_a.veto(w0, BREAKER, Some(until), t0);
+        let mut workers = 0;
+        store_veto.with_snapshot(|w| w.front().admission_load_limits(|l| workers += l.workers));
+        let _ = done_tx.send((res, workers));
+    });
+
+    let early = done_rx.recv_timeout(Duration::from_millis(50)).ok();
+    let _ = release_tx.send(());
+    sweeper.join().expect("sweeper finished");
+    vetoer.join().expect("vetoer finished");
+
+    let (res, counted_after) =
+        early.unwrap_or_else(|| done_rx.recv().expect("veto result arrived"));
+    assert!(
+        early.is_none(),
+        "veto() must wait for concurrent sync restate before returning Shown; got {early:?}"
+    );
+    assert_eq!(
+        (res, counted_after),
+        (Vetoed::Shown, 1),
+        "veto() returned Shown before admission invalidated cached capacity"
+    );
+}
+
+#[test]
+fn expiring_last_non_vetoing_gateway_closes_all_vetoed_worker_before_releasing_leases() {
+    let bed = VetoBed::single(2, 1);
+    let hand_a = open(&bed.store, GATEWAY);
+    let hand_b = open(&bed.store, OTHER);
+    let seat_a = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let seat_b = bed.welcome(OTHER, "gw-b", bed.t0);
+
+    let first = bed.dispatch_single(&hand_a, 1, GATEWAY, None, bed.t0);
+    let second = bed.dispatch_single(&hand_b, 2, OTHER, None, bed.t0);
+    assert_ne!(first.booked, second.booked);
+    let dead = second.booked;
+
+    let _ticket = ticket_of(&bed.decide_single(3, GATEWAY, None, bed.t0));
+    assert_eq!(
+        seat_a.veto(dead, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    assert_eq!(
+        bed.counted_workers(),
+        2,
+        "gw-b still present keeps dead worker open"
+    );
+
+    seat_b.end(bed.t0);
+    assert_eq!(bed.gateways.sweep(bed.t0 + GRACE_PERIOD), 1);
+    assert_eq!(bed.counted_workers(), 1);
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
+        "expiring last non-vetoing gateway must close dead worker before releasing its lease"
+    );
 }

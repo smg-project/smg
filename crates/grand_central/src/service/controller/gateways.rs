@@ -298,9 +298,24 @@ impl SessionPlace {
     }
 
     /// Queue the first frame before another session can take this seat.
-    pub(super) fn send_welcome(&self, term: u64, send: impl FnOnce(u32)) -> Result<(), Refused> {
-        let _seat = self.gateways.table.lock();
-        self.if_current(term, || send(self.gateways.stated()))
+    pub(super) fn send_welcome(
+        &self,
+        term: u64,
+        vetoes: &[Veto],
+        now: Instant,
+        send: impl FnOnce(u32, usize),
+    ) -> Result<(), Refused> {
+        let mut table = self.gateways.table.lock();
+        self.if_current(term, || {
+            let mut restored = 0;
+            if let Some(row) = Gateways::standing(&mut table, self.gateway, self.session) {
+                restored = self.gateways.commit_vetoes(self.gateway, row, vetoes, now);
+                let deadline = self.gateways.deadline(row, now);
+                Gateways::set_deadline(&mut table, self.gateway, deadline);
+            }
+            self.gateways.store.sync_vetoes(None, now);
+            send(self.gateways.stated(), restored);
+        })
     }
 }
 
@@ -440,18 +455,19 @@ impl Gateways {
         term: u64,
         now: Instant,
     ) -> Result<SessionPlace, Refused> {
-        self.welcome_with(gateway, subject, term, now, None)
-            .map(|w| w.0)
+        let seat = self.welcome_staged(gateway, subject, term, now)?;
+        self.store.seat_gateway(gateway, &[], &mut Vec::new());
+        self.store.sync_vetoes(None, now);
+        Ok(seat)
     }
 
-    pub(crate) fn welcome_with(
+    pub(crate) fn welcome_staged(
         self: &Arc<Self>,
         gateway: GatewayId,
         subject: &str,
         term: u64,
         now: Instant,
-        vetoes: Option<&[(WorkerId, i32, Instant)]>,
-    ) -> Result<(SessionPlace, usize), Refused> {
+    ) -> Result<SessionPlace, Refused> {
         let mut table = self.table.lock();
         let Some(session) = table.sessions.checked_add(1) else {
             return Err(Refused::Exhausted);
@@ -467,7 +483,7 @@ impl Gateways {
         {
             Self::set_deadline(&mut table, gateway, None);
             if let Some(row) = table.rows.remove(&gateway) {
-                self.end(vec![(gateway, row)]);
+                self.end(vec![(gateway, row)], now);
             }
         }
         match table.rows.get(&gateway) {
@@ -525,21 +541,16 @@ impl Gateways {
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
         let restoring = Arc::clone(&row.restoring);
-        self.store.note_gateway(gateway);
-        let restored = vetoes.map_or(0, |v| self.veto_row(gateway, row, v, now));
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
         self.restate(&mut table, now);
-        let seat = SessionPlace {
+        Ok(SessionPlace {
             gateways: Arc::clone(self),
             gateway,
             session,
             superseded,
             restoring,
-        };
-        drop(table);
-        self.store.sync_vetoes(None, now);
-        Ok((seat, restored))
+        })
     }
 
     pub(crate) fn presence(&self, gateway: GatewayId, now: Instant) -> Option<Presence> {
@@ -603,7 +614,7 @@ impl Gateways {
             }
         }
         let let_go = gone.len();
-        self.end(gone);
+        self.end(gone, now);
         self.restate(&mut table, now);
         let moved = std::mem::take(&mut table.moved);
         if moved {
@@ -885,7 +896,7 @@ impl Gateways {
         let Some(row) = Self::standing(&mut table, gateway, session) else {
             return 0;
         };
-        let held = self.veto_row(gateway, row, vetoes, now);
+        let held = self.commit_vetoes(gateway, row, vetoes, now);
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
         drop(table);
@@ -893,7 +904,13 @@ impl Gateways {
         held
     }
 
-    fn veto_row(&self, gateway: GatewayId, row: &mut Row, vetoes: &[Veto], now: Instant) -> usize {
+    fn commit_vetoes(
+        &self,
+        gateway: GatewayId,
+        row: &mut Row,
+        vetoes: &[Veto],
+        now: Instant,
+    ) -> usize {
         let mut listed: FxHashMap<WorkerId, Ends> = FxHashMap::default();
         for &(worker, kind, end) in vetoes {
             if end <= now {
@@ -905,22 +922,21 @@ impl Gateways {
                 None => ends.push((kind, end)),
             }
         }
-        for worker in row.vetoes.keys() {
-            if !listed.contains_key(worker) {
-                self.store.gateway_veto(gateway, *worker, None);
-            }
+        let cleared: Vec<_> = row
+            .vetoes
+            .keys()
+            .copied()
+            .filter(|w| !listed.contains_key(w))
+            .collect();
+        let mut writes: Vec<_> = listed
+            .iter()
+            .filter_map(|(&w, ends)| Some((w, latest(ends)?, hold_of(ends))))
+            .collect();
+        self.store.seat_gateway(gateway, &cleared, &mut writes);
+        if writes.len() != listed.len() {
+            writes.sort_unstable_by_key(|&(w, _, _)| w);
+            listed.retain(|w, _| writes.binary_search_by_key(w, |&(id, _, _)| id).is_ok());
         }
-        listed.retain(|worker, ends| {
-            let written = self.store.gateway_veto_noted(
-                gateway,
-                *worker,
-                latest(ends),
-                hold_of(ends),
-                false,
-                now,
-            );
-            written == VetoWrite::Written
-        });
         row.vetoes = listed;
         // The list replaced the record, so the next capped frame asks the store whatever the epoch.
         row.left_at = None;
@@ -981,8 +997,12 @@ impl Gateways {
     }
 
     /// Call under the table lock, so a gateway is never welcomed and then released.
-    fn end(&self, gone: Vec<(GatewayId, Row)>) {
+    fn end(&self, gone: Vec<(GatewayId, Row)>, now: Instant) {
+        if gone.is_empty() {
+            return;
+        }
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
+        self.store.forget_present(&gateways, now);
         let leases = self.store.drop_gateways(&gateways);
         self.store.with_snapshot(|world| {
             let front = world.front();

@@ -628,14 +628,12 @@ impl Shared {
         gateway: GatewayId,
         subject: &str,
         (protocol, locality): (u32, Option<&proto::Locality>),
-        vetoes: &[(WorkerId, i32, Instant)],
         term: u64,
         now: Instant,
-    ) -> Result<(SessionPlace, usize), Refused> {
-        let g = &self.gateways;
-        let (seat, n) = g.welcome_with(gateway, subject, term, now, Some(vetoes))?;
+    ) -> Result<SessionPlace, Refused> {
+        let seat = self.gateways.welcome_staged(gateway, subject, term, now)?;
         seat.said(protocol, locality.map_or("", |said| said.zone.as_str()));
-        Ok((seat, n))
+        Ok(seat)
     }
 
     pub(crate) fn presence_task(

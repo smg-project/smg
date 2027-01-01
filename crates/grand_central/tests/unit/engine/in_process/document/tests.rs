@@ -47,6 +47,7 @@ mod said_two_specs_on;
 mod start_warning;
 
 impl InProcess {
+    #[cfg(feature = "controller")]
     pub(crate) fn behind_the_store_for_test(step: impl FnOnce() + 'static) {
         behind_the_store(step);
     }

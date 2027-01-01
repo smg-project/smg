@@ -71,6 +71,7 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
+    #[cfg(feature = "controller")]
     pub(crate) fn valid_through_for_test(&self) -> u64 {
         self.valid_through.load(Relaxed)
     }

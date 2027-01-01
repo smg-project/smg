@@ -1298,10 +1298,10 @@ async fn the_leader_serves_the_gateways_it_holds() {
         ..proto::Locality::default()
     };
     let _seat = shared
-        .welcome_hello(zoned, "gateway-a", (3, Some(&locality)), &[], 1, now)
+        .welcome_hello(zoned, "gateway-a", (3, Some(&locality)), 1, now)
         .expect("the table takes the Hello");
     let _other = shared
-        .welcome_hello(plain, "gateway-b", (2, None), &[], 1, now)
+        .welcome_hello(plain, "gateway-b", (2, None), 1, now)
         .expect("the table takes the Hello");
     let _open = shared.streams.opened(zoned);
     let answer = service

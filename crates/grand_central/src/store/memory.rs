@@ -84,6 +84,8 @@ pub struct StoreStats {
 pub struct MemoryStore {
     workers: Mutex<Workers>,
     health: Mutex<HealthTables>,
+    #[cfg(feature = "controller")]
+    veto_sync: Mutex<()>,
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
     loads: Mutex<Loads>,
@@ -156,6 +158,8 @@ impl MemoryStore {
         Self {
             workers: Mutex::default(),
             health: Mutex::default(),
+            #[cfg(feature = "controller")]
+            veto_sync: Mutex::default(),
             loads: Mutex::new(Loads { writer }),
             files: turn::Files::one(leases),
             notifier: OnceLock::new(),
@@ -1790,9 +1794,49 @@ impl MemoryStore {
 
 #[cfg(feature = "controller")]
 impl MemoryStore {
-    pub(crate) fn note_gateway(&self, gateway: GatewayId) {
+    pub(crate) fn seat_gateway(
+        &self,
+        gateway: GatewayId,
+        cleared: &[WorkerId],
+        listed: &mut Vec<(WorkerId, Instant, Option<Instant>)>,
+    ) {
+        #[cfg(test)]
+        seam::before_veto_write();
+        let workers = (!cleared.is_empty() || !listed.is_empty()).then(|| self.workers.lock());
         let mut h = self.health.lock();
+        if let Some(workers) = workers {
+            let mut loads = self.loads.lock();
+            for &id in cleared {
+                h.vetoes.remove(&(gateway, id));
+                let world = loads.writer.veto(gateway, id, None, None);
+                self.show(&mut loads.writer, world);
+            }
+            listed.retain(|&(id, until, hold)| {
+                if !workers.rows.contains_key(&id) {
+                    return false;
+                }
+                h.vetoes.insert((gateway, id), until);
+                let world = loads.writer.veto(gateway, id, Some(until), hold);
+                self.show(&mut loads.writer, world);
+                true
+            });
+        }
         (!h.present.contains(&gateway)).then(|| h.present.push(gateway));
+    }
+
+    pub(crate) fn forget_present(&self, gone: &[GatewayId], now: Instant) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut sorted = gone.to_vec();
+        sorted.sort_unstable();
+        let _sync = self.veto_sync.lock();
+        let mut h = self.health.lock();
+        let n = h.present.len();
+        h.present.retain(|g| sorted.binary_search(g).is_err());
+        if h.present.len() != n {
+            self.sync_vetoes_locked(h, None, now);
+        }
     }
 
     fn retain_vetoed(&self, h: &mut HealthTables, keep: impl Fn(&WorkerId) -> bool) {
@@ -1805,7 +1849,17 @@ impl MemoryStore {
     }
 
     pub(crate) fn sync_vetoes(&self, id: Option<WorkerId>, now: Instant) {
-        let mut h = self.health.lock();
+        let _sync = self.veto_sync.lock();
+        let h = self.health.lock();
+        self.sync_vetoes_locked(h, id, now);
+    }
+
+    fn sync_vetoes_locked(
+        &self,
+        mut h: MutexGuard<'_, HealthTables>,
+        id: Option<WorkerId>,
+        now: Instant,
+    ) {
         if h.all_vetoed.is_empty() && (h.present.is_empty() || h.vetoes.is_empty()) {
             return;
         }
@@ -1831,6 +1885,8 @@ impl MemoryStore {
             let next = Arc::new(h.all_vetoed.clone());
             self.world.load().front().all_vetoed().store(next);
             drop(h);
+            #[cfg(test)]
+            seam::vetoes_published();
             self.world.load().front().restate_vetoed(&ids, now);
         }
     }

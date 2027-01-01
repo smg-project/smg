@@ -756,6 +756,10 @@ struct Driven {
 
 impl Driven {
     fn over(shared: &Arc<Shared>) -> Self {
+        Self::over_as(shared, GATEWAY)
+    }
+
+    fn over_as(shared: &Arc<Shared>, name: &str) -> Self {
         let (frames, sent) = mpsc::channel(1);
         let inbound = Streaming::new_request(
             ProstCodec::<proto::ControllerFrame, proto::GatewayFrame>::default().decoder(),
@@ -765,7 +769,7 @@ impl Driven {
         );
         Self {
             frames,
-            answers: serve(Arc::clone(shared), told(GATEWAY), inbound),
+            answers: serve(Arc::clone(shared), told(name), inbound),
         }
     }
 

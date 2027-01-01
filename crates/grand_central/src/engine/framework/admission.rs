@@ -1896,6 +1896,26 @@ pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayload
 #[cfg(feature = "controller")]
 pub(crate) type AllVetoed = ArcSwap<FxHashMap<WorkerId, u64>>;
 
+struct VetoedSnapshot(
+    #[cfg(feature = "controller")] Option<arc_swap::Guard<Arc<FxHashMap<WorkerId, u64>>>>,
+);
+
+impl VetoedSnapshot {
+    #[cfg_attr(not(feature = "controller"), expect(clippy::unused_self))]
+    fn end(&self, id: WorkerId, now: u64) -> Option<u64> {
+        #[cfg(feature = "controller")]
+        {
+            let &u = self.0.as_deref()?.get(&id)?;
+            (u > now).then(|| (u - 1).max(1))
+        }
+        #[cfg(not(feature = "controller"))]
+        {
+            let _ = (id, now);
+            None
+        }
+    }
+}
+
 fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
     caught(
         || object_stated(worker).0.routable_ignoring_overload(),
@@ -3280,15 +3300,15 @@ impl Admitted {
     }
 
     #[cfg_attr(not(feature = "controller"), expect(clippy::unused_self))]
-    fn veto_end(&self, id: WorkerId, now: u64) -> Option<u64> {
-        #[cfg(feature = "controller")]
-        if let Some(v) = self.all_vetoed.get() {
-            fence(SeqCst);
-            let &u = v.load().get(&id)?;
-            return (u > now).then(|| (u - 1).max(1));
-        }
-        let _ = (id, now);
-        None
+    fn vetoed_snapshot(&self) -> VetoedSnapshot {
+        VetoedSnapshot(
+            #[cfg(feature = "controller")]
+            self.all_vetoed.get().and_then(|v| {
+                fence(SeqCst);
+                let guard = v.load();
+                (!guard.is_empty()).then_some(guard)
+            }),
+        )
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {
@@ -4368,6 +4388,7 @@ impl Admitted {
         let forced = forced || (refresh && due.nth(known.len()).is_some());
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
+            let vetoed = self.vetoed_snapshot();
             let mut pending = if retry.is_empty() {
                 FxHashMap::default()
             } else {
@@ -4381,7 +4402,7 @@ impl Admitted {
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
-                held.veto_end = self.veto_end(key.0, now_micros);
+                held.veto_end = vetoed.end(key.0, now_micros);
                 let (until, woke, _) = held.step_update(
                     key,
                     (None, published, retained.as_deref()),
@@ -4441,6 +4462,7 @@ impl Admitted {
                 *share_changed = false;
             }
             let prev_through = self.valid_through.load(Relaxed);
+            let vetoed = self.vetoed_snapshot();
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
@@ -4450,7 +4472,7 @@ impl Admitted {
                     .flatten()
                     .filter(|_| !no_report);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
-                held.veto_end = self.veto_end(key.0, now_micros);
+                held.veto_end = vetoed.end(key.0, now_micros);
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
                     let out = (&mut *retry, &mut cleared, &mut *payloads);
@@ -4659,12 +4681,13 @@ impl Admitted {
         if expiries.first().is_none_or(|first| *first >= end) {
             return reopened;
         }
+        let vetoed = self.vetoed_snapshot();
         let mut index = Restated(expiries, end, Vec::new());
         for &(at, key) in index.0.range(..end) {
             index.1 = (at, key);
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
-                held.veto_end = self.veto_end(key.0, now_micros);
+                held.veto_end = vetoed.end(key.0, now_micros);
                 let res =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
@@ -4746,6 +4769,7 @@ impl Admitted {
         } = &mut *kept;
         *latch_all = true;
         pending_latches.clear();
+        let vetoed = self.vetoed_snapshot();
         let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
@@ -4756,7 +4780,7 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    held.veto_end = self.veto_end(id, now_micros);
+                    held.veto_end = vetoed.end(id, now_micros);
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
@@ -4776,6 +4800,7 @@ impl Admitted {
 
     #[cfg(feature = "controller")]
     pub(crate) fn mark_vetoed(&self, ids: &[WorkerId]) -> bool {
+        debug_assert!(ids.is_sorted(), "ids are looked up by binary search");
         let kept = &mut *self.kept.lock();
         let mut hit = false;
         for (&key, held) in &mut kept.workers {
