@@ -72,8 +72,8 @@ pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
 /// Per-request channels are unbounded on purpose: the dispatcher fans out under the registry lock,
 /// so one slow consumer would stall every request and backpressure would wedge the engine. A queued
 /// output carries its request's own id ([`EngineOutput::own_request_id`]), not a step frame's view.
-type OutputSender<O> = mpsc::UnboundedSender<Result<(O, Instant)>>;
-type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<(O, Instant)>>;
+type OutputSender<O> = mpsc::UnboundedSender<Result<(O, Instant, Instant)>>;
+type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<(O, Instant, Instant)>>;
 
 struct RequestRegistry<O> {
     closed: Option<Arc<Error>>,
@@ -283,7 +283,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
             }
             if let Some(entry) = self.retire(output.request_id()) {
                 output.own_request_id(entry.id);
-                let _ = entry.sender.send(Ok((output, received_at)));
+                let at = entry.admitted_at.unwrap_or(received_at);
+                let _ = entry.sender.send(Ok((output, at, received_at)));
             }
             return;
         }
@@ -308,7 +309,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
         output.own_request_id(entry.id.clone());
         // Keep the entry registered if the stream was dropped: `forward_abort` retires it
         // atomically, so a same-ID retry cannot register in the gap and suppress that abort.
-        let _ = entry.sender.send(Ok((output, received_at)));
+        let at = entry.admitted_at.unwrap_or(received_at);
+        let _ = entry.sender.send(Ok((output, at, received_at)));
     }
 
     fn attempt_of(&self, request_id: &str) -> u64 {
@@ -1841,18 +1843,16 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     let Some(first) = layouts.first() else {
         return P::Layout::default();
     };
-    if layouts.iter().all(|layout| layout == first) {
-        first.clone()
-    } else {
-        let shared = P::shared_layout(layouts);
+    let shared = P::shared_layout(layouts);
+    if layouts.iter().any(|layout| layout != first) {
         warn!(
             ?shared,
             "the engines of this connection declare different layouts: each is sent its \
              requests in the form it declared, and every output is read in the `shared` form \
              logged here; an engine whose outputs are laid out otherwise is not read"
         );
-        shared
     }
+    shared
 }
 
 /// Direct ZMQ connection to a same-host engine (one or more DP ranks behind one shared transport),
@@ -2450,7 +2450,6 @@ impl<P: EngineProtocol> Client<P> {
             }
         };
         aux_frames.extend(extra_aux_frames);
-        let submitted_at = Instant::now();
         if let Err(error) = self
             .inner
             .send_add_to_engine(
@@ -2489,8 +2488,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             receiver,
             abort_tx: self.inner.abort_tx.clone(),
-            submitted_at,
-            last_received_at: None,
+            last_output_window: None,
             finished: false,
         })
     }
@@ -3179,8 +3177,7 @@ pub struct RequestStream<P: EngineProtocol> {
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
     abort_tx: mpsc::UnboundedSender<AbortWork>,
-    submitted_at: Instant,
-    last_received_at: Option<Instant>,
+    last_output_window: Option<(Instant, Instant)>,
     finished: bool,
 }
 
@@ -3201,14 +3198,9 @@ impl<P: EngineProtocol> RequestStream<P> {
         &self.engine_id
     }
 
-    /// Monotonic instant captured when this request entered the input queue.
-    pub fn submitted_at(&self) -> Instant {
-        self.submitted_at
-    }
-
-    /// Batch receipt instant captured on the PULL socket for the last yielded output.
-    pub fn last_received_at(&self) -> Option<Instant> {
-        self.last_received_at
+    /// `(admitted_at, received_at)` captured on the input writer and PULL socket for the last output.
+    pub fn output_window(&self) -> Option<(Instant, Instant)> {
+        self.last_output_window
     }
 }
 
@@ -3224,8 +3216,8 @@ impl<P: EngineProtocol> Stream for RequestStream<P> {
             return Poll::Ready(None);
         }
         match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(Ok((output, received_at)))) => {
-                self.last_received_at = Some(received_at);
+            Poll::Ready(Some(Ok((output, admitted_at, received_at)))) => {
+                self.last_output_window = Some((admitted_at, received_at));
                 if output.finished() {
                     self.finished = true;
                 }

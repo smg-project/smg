@@ -30,7 +30,7 @@ pub(crate) trait EngineChoice:
     fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         None
     }
-    fn last_received_at(&self) -> Option<Instant> {
+    fn output_window(&self) -> Option<(Instant, Instant)> {
         None
     }
 }
@@ -51,8 +51,8 @@ impl EngineChoice for TokenSpeedGenerateStream {
         TokenSpeedGenerateStream::take_prefill_sample(self)
             .map(|(tokens, prefill, tail, at)| PrefillSample::Anchored(tokens, prefill, tail, at))
     }
-    fn last_received_at(&self) -> Option<Instant> {
-        TokenSpeedGenerateStream::last_received_at(self)
+    fn output_window(&self) -> Option<(Instant, Instant)> {
+        TokenSpeedGenerateStream::output_window(self)
     }
 }
 
@@ -132,13 +132,16 @@ impl<S: Shape> Plain<S> {
     #[inline]
     fn account(&mut self, item: &vllm::GenerateResponse) -> Result<(), Status> {
         let loads = &self.state.shared().loads;
-        let received = self.inner.as_ref().and_then(EngineChoice::last_received_at);
+        let window = self.inner.as_ref().and_then(EngineChoice::output_window);
         if let Some(sample) = self
             .inner
             .as_mut()
             .and_then(EngineChoice::take_prefill_sample)
         {
             self.load.prefill_computed(loads, sample);
+        }
+        if let Some((admitted, _)) = window {
+            self.load.admitted_at(admitted);
         }
         if let Some(engine) = self.inner.as_mut() {
             self.shape.record_output(engine, item);
@@ -155,7 +158,7 @@ impl<S: Shape> Plain<S> {
                     &self.request_id,
                     chunk.prompt_tokens,
                     chunk.cached_tokens,
-                    received.unwrap_or(at),
+                    window.map_or(at, |(_, received)| received),
                 );
                 self.load.generated(loads, tokens, at);
             }
@@ -165,7 +168,7 @@ impl<S: Shape> Plain<S> {
                     &self.request_id,
                     complete.prompt_tokens,
                     complete.cached_tokens,
-                    received.unwrap_or_else(Instant::now),
+                    window.map_or_else(Instant::now, |(_, received)| received),
                 );
                 self.metrics.complete(
                     &complete.finish_reason,

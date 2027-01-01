@@ -10,7 +10,7 @@ use tonic::Status;
 use super::State;
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, Submission},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
     servicer::RequestOrigin,
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
@@ -60,26 +60,21 @@ pub(super) async fn generate(
     let subs = client
         .generate_tokenspeed_streams_for_model(req, state.model.grid_tensors())
         .await?;
-    let (_probe, loads, metrics) = match origin {
+    let (loads, metrics) = match origin {
         RequestOrigin::Client => {
             let first = subs
                 .iter()
                 .find(|sub| sub.index() == 0)
                 .or_else(|| subs.first());
-            let at = first.map_or_else(Instant::now, TokenSpeedGenerateStream::submitted_at);
             let rank = first.map_or(0, |sub| {
                 state.shared.engine.rank_for_engine(sub.engine_id())
             });
             let rank_index = first
                 .and_then(TokenSpeedGenerateStream::engine_index)
                 .and_then(|_| u32::try_from(rank).ok());
+            let tracker = &state.shared.loads;
+            tracker.submitted(rank, &request_id, prompt_tokens);
             (
-                state.shared.loads.submit(Submission {
-                    request_id: &request_id,
-                    rank,
-                    prompt_tokens,
-                    at,
-                }),
                 Some(PendingGuard::new(Arc::clone(state), &request_id)),
                 state
                     .shared
@@ -87,16 +82,12 @@ pub(super) async fn generate(
                     .request(arrival, rank_index, prompt_tokens, max_tokens, n),
             )
         }
-        RequestOrigin::HealthProbe => (
-            PrefillProbe::default(),
-            None,
-            state.shared.metrics.uncounted(),
-        ),
+        RequestOrigin::HealthProbe => (None, state.shared.metrics.uncounted()),
     };
     let timing = client.tokenspeed_carries_request_timing();
-    let choice_probe = |at| match (timing, stop_rules.is_some()) {
-        (false, _) => PrefillProbe::armed(at),
-        (true, true) => PrefillProbe::armed(at).defer(),
+    let probe = match (timing, stop_rules.is_some()) {
+        (false, _) => PrefillProbe::armed(None),
+        (true, true) => PrefillProbe::armed(None).defer(),
         (true, false) => PrefillProbe::default(),
     };
     let mut choices = Choices::new();
@@ -108,7 +99,7 @@ pub(super) async fn generate(
             RequestOrigin::Client => ChoiceLoad::new(
                 state.shared.engine.rank_for_engine(sub.engine_id()),
                 sub.index(),
-                choice_probe(sub.submitted_at()),
+                probe,
             ),
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };

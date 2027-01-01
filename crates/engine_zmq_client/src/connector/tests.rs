@@ -2063,7 +2063,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         "retry must keep its registry entry"
     );
     send_finish_with_kv(&mut engines[0], "retry-fence", 88, 0, 0.32).await;
-    let (delivered, _) = tokio::time::timeout(TIMEOUT, retry_rx.recv())
+    let (delivered, _, _) = tokio::time::timeout(TIMEOUT, retry_rx.recv())
         .await
         .expect("retry output")
         .expect("retry stream open")
@@ -5793,7 +5793,7 @@ fn a_routed_output_keeps_its_request_id_and_frees_the_step_frame() {
         "decoded within the frame, the id is a view of it"
     );
     registry.route(output, Instant::now());
-    let (routed, _) = receiver.try_recv().expect("routed").expect("an output");
+    let (routed, _, _) = receiver.try_recv().expect("routed").expect("an output");
     assert_eq!(routed.request_id(), "req-1");
     assert!(
         !lies_within(&frames[0], routed.request_id().as_bytes()),
@@ -6022,6 +6022,163 @@ fn tokenspeed_unpaired_logprob_column_mismatch_drops_whole_pair() {
         connection_layout::<TokenSpeedProtocol>(&[prompt_top_rank0, prompt_top_rank1]),
         SlimOutputLayout::default()
     );
+}
+
+#[test]
+fn tokenspeed_identical_unpaired_logprob_layouts_drop_unpaired_columns() {
+    use std::collections::BTreeMap;
+
+    use crate::protocol::tokenspeed::{
+        output::{
+            decode_slim_batch, SlimOutputLayout, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            INPUT_TOKEN_LOGPROBS_IDX, INPUT_TOKEN_LOGPROBS_VAL, INPUT_TOP_LOGPROBS_VAL,
+            OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL, REQUEST_TIMING,
+        },
+        TokenSpeedProtocol,
+    };
+
+    let layout_for = |extra: &[&str]| {
+        let cols: Vec<String> = BASE_COLUMN_NAMES
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        TokenSpeedProtocol::read_layout(&EngineCoreReadyResponse {
+            positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols)]),
+            ..default_ready_response()
+        })
+    };
+
+    let single = layout_for(&[INPUT_TOKEN_LOGPROBS_VAL, REQUEST_TIMING]);
+    let negotiated = connection_layout::<TokenSpeedProtocol>(&[single]);
+    assert_eq!(
+        negotiated,
+        SlimOutputLayout {
+            request_timing: Some(14),
+            ..SlimOutputLayout::default()
+        },
+        "single engine declaring unpaired input_token_logprobs_val must drop it"
+    );
+
+    let frame = serde_json::json!([
+        BATCH_TOKEN_ID_OUT_SLIM_TAG,
+        ["r1"],
+        [[7]],
+        ["stop"],
+        [4],
+        [1],
+        [0],
+        [[0.0]],
+        [[7]],
+        0,
+        0,
+        0,
+        0,
+        4,
+        [[-0.25, -0.5]],
+        [null],
+    ]);
+    let bytes = rmp_serde::to_vec(&frame).unwrap();
+    let outputs = decode_slim_batch(&bytes, &negotiated)
+        .unwrap()
+        .into_outputs()
+        .unwrap();
+    assert!(outputs[0].input_logprobs_val.is_empty());
+
+    let identical_vals = layout_for(&[
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        REQUEST_TIMING,
+    ]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[identical_vals.clone(), identical_vals]),
+        SlimOutputLayout {
+            request_timing: Some(16),
+            ..SlimOutputLayout::default()
+        }
+    );
+
+    let idx_only = layout_for(&[INPUT_TOKEN_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_IDX]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[idx_only]),
+        SlimOutputLayout::default()
+    );
+}
+
+#[tokio::test]
+async fn output_window_admitted_at_excludes_input_credit_wait() {
+    let (client, mut engine, _ns) = connect().await;
+    client.set_input_queue_limit(1, usize::MAX);
+    let held = client.inner.reserve_input(1).await;
+
+    let before_submit = Instant::now();
+    let submit = client.submit(request_for("stalled-admit", 0));
+    tokio::pin!(submit);
+    assert!(submit.as_mut().now_or_never().is_none());
+    tokio::select! {
+        res = &mut submit => panic!(
+            "submit must stall while input credit is held: {:?}",
+            res.map(|_| "Ok(stream)")
+        ),
+        () = tokio::time::sleep(Duration::from_millis(80)) => {}
+    }
+    let before_release = Instant::now();
+    drop(held);
+
+    let mut stream = tokio::time::timeout(TIMEOUT, submit)
+        .await
+        .expect("submit completes after credit release")
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, engine.recv())
+        .await
+        .expect("engine receives stalled-admit")
+        .unwrap();
+
+    engine
+        .send_output(batch(
+            0,
+            EngineCoreOutput {
+                request_id: "stalled-admit".into(),
+                new_token_ids: vec![10],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("chunk output")
+        .unwrap()
+        .unwrap();
+    let (admitted_chunk, received_chunk) = stream.output_window().expect("chunk window");
+    assert!(
+        admitted_chunk >= before_release,
+        "admitted_at must come after reserve_input releases credit"
+    );
+    assert!(admitted_chunk <= received_chunk);
+    assert!(admitted_chunk.duration_since(before_submit) >= Duration::from_millis(75));
+
+    engine
+        .send_output(batch(
+            0,
+            EngineCoreOutput {
+                request_id: "stalled-admit".into(),
+                new_token_ids: vec![11],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("terminal output")
+        .unwrap()
+        .unwrap();
+    let (admitted_done, received_done) = stream.output_window().expect("terminal window");
+    assert_eq!(admitted_done, admitted_chunk);
+    assert!(received_done >= received_chunk);
 }
 
 #[tokio::test]

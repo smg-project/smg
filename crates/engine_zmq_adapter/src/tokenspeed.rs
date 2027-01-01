@@ -101,14 +101,9 @@ impl TokenSpeedGenerateStream {
         self.prefill_sample.take()
     }
 
-    /// Monotonic instant captured when this sub-request entered the input queue.
-    pub fn submitted_at(&self) -> Instant {
-        self.inner.submitted_at()
-    }
-
-    /// Batch receipt instant captured on the PULL socket for the last yielded output.
-    pub fn last_received_at(&self) -> Option<Instant> {
-        self.inner.last_received_at()
+    /// `(admitted_at, received_at)` captured on the input writer and PULL socket for the last output.
+    pub fn output_window(&self) -> Option<(Instant, Instant)> {
+        self.inner.output_window()
     }
 
     /// The choice index this stream stamps on its responses.
@@ -272,8 +267,8 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
                 self.prefill_sampled = true;
                 let state = &self.state;
-                let at = self.last_received_at().unwrap_or_else(Instant::now);
                 let computed = state.prompt_tokens.saturating_sub(state.cached_tokens);
+                let at = self.output_window().map_or_else(Instant::now, |w| w.1);
                 self.prefill_sample = Some((computed, prefill, tail, at));
             }
         }
@@ -784,8 +779,6 @@ impl TokenSpeedHandshakes {
                     .all(|engine| declares(&engine.ready_response))
         };
         let (logprobs, shared) = LogprobColumns::of(engines);
-        let carries_request_timing = shared.request_timing.is_some()
-            && every_engine(|r| r.disaggregation_role() != Some("prefill"));
         Self {
             can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
             // A decode engine reads from no peer, and a pair sends it a copy of the prefill's
@@ -795,7 +788,8 @@ impl TokenSpeedHandshakes {
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
-            carries_request_timing,
+            carries_request_timing: shared.request_timing.is_some()
+                && every_engine(|r| r.disaggregation_role() != Some("prefill")),
             ranks,
             encoders,
             logprobs,

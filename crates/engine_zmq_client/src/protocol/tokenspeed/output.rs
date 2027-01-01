@@ -673,8 +673,8 @@ impl BatchTokenIDOutSlim {
 
         if detail_ragged(request_timing.len()) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
-            let timing = request_timing.len();
-            LOGGED.call_once(|| tracing::warn!(rids = n, timing, "misaligned request_timing"));
+            let len = request_timing.len();
+            LOGGED.call_once(|| tracing::warn!(rids = n, len, "dropping misaligned timing (once)"));
             request_timing.clear();
         }
 

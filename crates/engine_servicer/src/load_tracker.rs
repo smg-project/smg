@@ -425,16 +425,16 @@ impl LoadTracker {
 /// reading is low, never high.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrefillProbe {
-    started: Option<Instant>,
+    started: Option<Option<Instant>>,
     deferred: bool,
     provisional: Option<(u32, Instant, Instant)>,
     fired: bool,
 }
 
 impl PrefillProbe {
-    pub(crate) fn armed(started: Instant) -> Self {
+    pub(crate) fn armed(started: impl Into<Option<Instant>>) -> Self {
         Self {
-            started: Some(started),
+            started: Some(started.into()),
             ..Self::default()
         }
     }
@@ -452,7 +452,7 @@ impl PrefillProbe {
         cached_tokens: u32,
         now: Instant,
     ) {
-        if let Some(started) = self.started.take() {
+        if let Some(Some(started)) = self.started.take() {
             let tokens = prompt_tokens.saturating_sub(cached_tokens);
             if self.deferred {
                 self.provisional = Some((tokens, started, now));
@@ -531,14 +531,18 @@ impl ChoiceLoad {
             }
             PrefillSample::Anchored(tokens, prefill, tail, at) => {
                 if !loads.prefill_anchored_at(self.rank, tokens, prefill, tail, at, now) {
-                    if !self.probe.deferred {
-                        self.probe.started = None;
-                    }
+                    self.probe.started = self.probe.started.filter(|_| self.probe.deferred);
                     return;
                 }
             }
         }
         (self.probe.started, self.probe.provisional, self.probe.fired) = (None, None, true);
+    }
+
+    pub(crate) fn admitted_at(&mut self, at: Instant) {
+        if let Some(slot @ None) = &mut self.probe.started {
+            *slot = Some(at);
+        }
     }
 
     pub(crate) fn commit_provisional(&mut self, loads: &LoadTracker) {
