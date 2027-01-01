@@ -5,16 +5,27 @@ use std::collections::HashMap;
 
 use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
 
+type LabelKey<'a> = Vec<(&'a str, &'a str)>;
+
 pub(super) struct PromScrape<'a> {
     samples: HashMap<&'a str, (f64, usize)>,
-    vllm_deferred_waiting: f64,
+    vllm_waiting: HashMap<LabelKey<'a>, (f64, f64)>,
+    vllm_waiting_unmatched: f64,
 }
 
-fn label_value<'a>(head: &'a str, target: &str) -> Option<&'a str> {
-    let (_, rest) = head.split_once('{')?;
+fn parse_labels(head: &str) -> Option<(LabelKey<'_>, Option<&str>)> {
+    let Some((_, rest)) = head.split_once('{') else {
+        return Some((Vec::new(), None));
+    };
     let mut rest = rest.strip_suffix('}')?.trim();
+    let mut labels = Vec::new();
+    let mut reason = None;
     while !rest.is_empty() {
         let (key, after_eq) = rest.split_once('=')?;
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
         let after_quote = after_eq.trim_start().strip_prefix('"')?;
         let mut chars = after_quote.char_indices();
         let end = loop {
@@ -26,19 +37,26 @@ fn label_value<'a>(head: &'a str, target: &str) -> Option<&'a str> {
                 _ => {}
             }
         };
-        if key.trim() == target {
-            return Some(&after_quote[..end]);
+        let value = &after_quote[..end];
+        if key == "reason" {
+            reason = Some(value);
+        } else {
+            labels.push((key, value));
         }
         rest = after_quote[end + 1..].trim_start();
-        rest = rest.strip_prefix(',').map_or("", str::trim_start);
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
     }
-    None
+    labels.sort_unstable();
+    Some((labels, reason))
 }
 
 impl<'a> PromScrape<'a> {
     pub(super) fn parse(text: &'a str) -> Self {
         let mut samples: HashMap<&'a str, (f64, usize)> = HashMap::new();
-        let mut vllm_deferred_waiting = 0.0;
+        let mut vllm_waiting: HashMap<LabelKey<'a>, (f64, f64)> = HashMap::new();
+        let mut vllm_waiting_unmatched = 0.0;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -65,11 +83,17 @@ impl<'a> PromScrape<'a> {
                 continue;
             }
             let name = head.split('{').next().unwrap_or(head).trim();
-            if name == "vllm:num_requests_waiting_by_reason"
-                && value > 0.0
-                && label_value(head, "reason") == Some("deferred")
-            {
-                vllm_deferred_waiting += value;
+            match name {
+                "vllm:num_requests_waiting" => match parse_labels(head) {
+                    Some((labels, _)) => vllm_waiting.entry(labels).or_default().0 += value,
+                    None => vllm_waiting_unmatched += value.max(0.0),
+                },
+                "vllm:num_requests_waiting_by_reason" if value > 0.0 => {
+                    if let Some((labels, Some("deferred"))) = parse_labels(head) {
+                        vllm_waiting.entry(labels).or_default().1 += value;
+                    }
+                }
+                _ => {}
             }
             samples
                 .entry(name)
@@ -81,7 +105,8 @@ impl<'a> PromScrape<'a> {
         }
         Self {
             samples,
-            vllm_deferred_waiting,
+            vllm_waiting,
+            vllm_waiting_unmatched,
         }
     }
 
@@ -108,7 +133,12 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let kv_usage = ["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"]
         .into_iter()
         .find(|name| m.has(name))?;
-    let waiting = (m.sum("vllm:num_requests_waiting") - m.vllm_deferred_waiting).max(0.0);
+    let waiting = m
+        .vllm_waiting
+        .values()
+        .fold(m.vllm_waiting_unmatched, |acc, &(waiting, deferred)| {
+            acc + (waiting - deferred).max(0.0)
+        });
     Some(SchedulerLoadSnapshot {
         num_running_reqs: m.sum("vllm:num_requests_running") as i32,
         num_waiting_reqs: waiting as i32,
@@ -323,6 +353,42 @@ vllm:num_requests_waiting_by_reason{model_name="llama",engine="1",reason="deferr
 vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
 "#;
         assert_eq!(vllm(bad_deferred).unwrap().num_waiting_reqs, 5);
+    }
+
+    #[test]
+    fn vllm_scrape_clamps_deferred_waiting_per_rank_before_summing() {
+        let excess_and_runnable = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting_by_reason{ reason = "deferred" , model_name="llama",engine="0"} 6.0
+vllm:num_requests_waiting{model_name="llama",engine="1"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="1",reason="deferred"} 0.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+vllm:kv_cache_usage_perc{model_name="llama",engine="1"} 0.5
+"#;
+        assert_eq!(vllm(excess_and_runnable).unwrap().num_waiting_reqs, 2);
+
+        let reordered_and_unmatched = r#"
+vllm:num_requests_waiting{engine="0",model_name="llama"} 4.0
+vllm:num_requests_waiting_by_reason{model_name="llama",reason="deferred",engine="0"} 6.0
+vllm:num_requests_waiting{model_name="llama",engine="1"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="2",reason="deferred"} 5.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(reordered_and_unmatched).unwrap().num_waiting_reqs, 2);
+
+        let unlabeled = r#"
+vllm:num_requests_waiting 5.0
+vllm:num_requests_waiting_by_reason{reason="deferred"} 3.0
+vllm:kv_cache_usage_perc 0.4
+"#;
+        assert_eq!(vllm(unlabeled).unwrap().num_waiting_reqs, 2);
+
+        let malformed_deferred = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="llama" engine="0",reason="deferred"} 3.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
+"#;
+        assert_eq!(vllm(malformed_deferred).unwrap().num_waiting_reqs, 5);
     }
 }
 
