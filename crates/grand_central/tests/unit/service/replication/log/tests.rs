@@ -1977,12 +1977,18 @@ fn writer_reports_lost_after_restart_or_term_eviction() {
     log.note_take(1, None, true, take_a.clone());
     let restarts = log.head_and_restarts().1;
     assert_eq!(log.writer(restarts, 1), Some(Some(take_a.clone())));
+    let same_holder_other_stamp = Take {
+        holder: take_a.holder.clone(),
+        stamp: 99,
+    };
     assert!(log.holds_of(at(1, 1), Some(&take_a)));
     assert!(log.holds_of(at(1, 1), None));
     assert!(!log.holds_of(at(1, 1), Some(&take_b)));
+    assert!(!log.holds_of(at(1, 1), Some(&same_holder_other_stamp)));
     assert!(log.behind(at(2, 1), Some(&take_a)));
     assert!(log.behind(at(2, 1), None));
     assert!(!log.behind(at(2, 1), Some(&take_b)));
+    assert!(!log.behind(at(2, 1), Some(&same_holder_other_stamp)));
 
     // Evicting term 1 removes its take and must report None.
     apply(&log, at(2, 2), 2);

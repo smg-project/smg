@@ -312,18 +312,61 @@ fn a_replica_that_joins_late_learns_who_wrote_the_terms_before_its_leaders() {
 
     let (_, log, _, _, follower) = replica();
     let mut from_b = joined_with(&source_b, "late", 2, START, None, 0, at);
-    while log.head() != log_b.head() {
+    for _ in 0..64 {
+        if log.head() == log_b.head() {
+            break;
+        }
         let sent = batch(from_b.look(at));
         follower.apply(&sent, at).expect("the late one follows B");
     }
+    assert_eq!(log.head(), log_b.head());
     assert_eq!(log.writer(0, 1), Some(Some(take_a.clone())));
     assert!(log.holds_of(place, Some(&take_a)));
     assert!(
         !log.holds_of(place, Some(&take_b)),
         "another take of term 1"
     );
+    let same_holder_other_stamp = Take {
+        holder: take_a.holder.clone(),
+        stamp: take_a.stamp + 1,
+    };
+    assert!(
+        !log.holds_of(place, Some(&same_holder_other_stamp)),
+        "same holder with another stamp"
+    );
     let joins = log.join_at(place, 3, &take_b, Some(&take_a));
     assert_eq!(joins, JoinPlace::Held(place), "a standby that A led");
+
+    // When `taken` returns false (store or log already follows term 1), the scoped take stays unset.
+    for follow_store in [true, false] {
+        let (store_f, log_f, _, _, follower_f) = replica();
+        if follow_store {
+            let unstamped = proto::ReplicationBatch {
+                first_seq: 1,
+                term: 1,
+                events: vec![proto::ReplicationEvent {
+                    event: Some(Sent::TermStart(proto::TermStart {})),
+                }],
+                head_seq: 1,
+                ..Default::default()
+            };
+            follower_f.apply(&unstamped, at).expect("follows term 1");
+        } else {
+            log_f
+                .join(Position { seq: 1, term: 1 })
+                .expect("log follows term 1");
+        }
+        let restarts = log_f.head_and_restarts().1;
+        let started = log_f.restoring_as(Some(&(take_b.clone(), 1)), || {
+            election::taken(&store_f, 1, true)
+        });
+        assert!(!started, "follow_store={follow_store}");
+        assert_eq!(
+            log_f.writer(restarts, 1),
+            Some(None),
+            "follow_store={follow_store}"
+        );
+    }
 }
 
 #[test]
@@ -386,11 +429,15 @@ fn a_quiet_historical_term_restores_a_late_replica_instead_of_losing_its_writer(
 
     let (store_c, log_c, feed_c, objects_c, follower_c) = replica();
     let mut feed_bc = joined_with(&source_b, "c", 2, START, None, 0, at);
-    while log_c.head() != log_b.head() {
+    for _ in 0..64 {
+        if log_c.head() == log_b.head() {
+            break;
+        }
         follower_c
             .apply(&batch(feed_bc.look(at)), at)
             .expect("C follows B");
     }
+    assert_eq!(log_c.head(), log_b.head());
     let mut elector_c =
         Elector::alone("leader-c@10.0.0.4:30100", ElectionSettings::default()).expect("valid");
     let _ = elector_c.step_down(Some(2), at);
@@ -427,7 +474,10 @@ fn a_quiet_historical_term_restores_a_late_replica_instead_of_losing_its_writer(
         let mut from_c = joined_with(&source_c, name, 3, resume_at, resume_take, 0, at);
         let mut saw_resync = false;
         let mut staged = None;
-        while log_d.head() != log_c.head() {
+        for _ in 0..64 {
+            if log_d.head() == log_c.head() {
+                break;
+            }
             let sent = batch(from_c.look(at));
             if sent.resync_required {
                 saw_resync = true;
@@ -446,6 +496,7 @@ fn a_quiet_historical_term_restores_a_late_replica_instead_of_losing_its_writer(
                 follower_d.apply(&sent, at).expect("applies batch");
             }
         }
+        assert_eq!(log_d.head(), log_c.head(), "{name}: did not catch up");
         assert!(
             !log_d.holds_of(diverged_place, Some(&take_a)),
             "{name}: must not accept take A's diverged cursor at {diverged_place:?}"

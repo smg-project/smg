@@ -262,6 +262,11 @@ struct Ring {
 }
 
 impl Ring {
+    fn holds(&self, at: Position) -> bool {
+        (at == Position::default() || (at.term != 0 && self.reused != at.term))
+            && self.continues(at)
+    }
+
     fn continues(&self, at: Position) -> bool {
         self.after(at).is_some()
     }
@@ -500,17 +505,14 @@ impl Log {
     /// that position under that term and retains every event after it.
     /// False under a term reused by a different or unverified take's restart; reads still work.
     pub fn holds(&self, at: Position) -> bool {
-        let r = self.ring.lock();
-        (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
+        self.ring.lock().holds(at)
     }
 
     /// [`Log::holds`], unless `at` is known to be of another take than the one the reader states.
     #[cfg(feature = "controller")]
     pub(crate) fn holds_of(&self, at: Position, by: Option<&Take>) -> bool {
         let r = self.ring.lock();
-        (at == Position::default() || (at.term != 0 && r.reused != at.term))
-            && r.continues(at)
-            && !r.watched.of_another(at.term, by)
+        r.holds(at) && !r.watched.of_another(at.term, by)
     }
 
     #[cfg(feature = "controller")]
