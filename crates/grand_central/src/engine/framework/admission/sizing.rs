@@ -357,12 +357,18 @@ impl Sizing {
             }
         });
     }
-    pub(super) fn min_load(&self, level: usize, limits: &LoadLimits, pool: usize) -> f64 {
+    pub(super) fn try_min_load(&self, level: usize) -> Option<f64> {
         // Dekker order with `drain_dirty`: check `dirty` before `syncing` before `min_load`.
         if self.dirty.has_dirty() || self.syncing.load(SeqCst) {
-            self.drain_dirty(&mut self.inner.lock(), Some((limits, pool)));
+            return None;
         }
-        f64::from_bits(self.min_load[level].load(SeqCst))
+        Some(f64::from_bits(self.min_load[level].load(SeqCst)))
+    }
+    pub(super) fn min_load(&self, level: usize, limits: &LoadLimits, pool: usize) -> f64 {
+        self.try_min_load(level).unwrap_or_else(|| {
+            self.drain_dirty(&mut self.inner.lock(), Some((limits, pool)));
+            f64::from_bits(self.min_load[level].load(SeqCst))
+        })
     }
     pub(super) fn members(&self, at: Option<(&LoadLimits, usize)>) -> Members<'_> {
         let mut guard = self.inner.lock();

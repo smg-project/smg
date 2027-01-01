@@ -765,8 +765,8 @@ A queue states what the scheduler keeps for the priorities it holds:
   Where none does, or during cooldown, the order goes on without bypassing.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- When not in cooldown, a starved ticket uses each worker's whole ceiling.
-  It skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
+- Without higher-band competition, a starved ticket that fits its queue's `limit_percent` and size check books there and rechecks on return.
+  Otherwise, once per interval, it uses each worker's whole ceiling and skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.

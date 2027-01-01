@@ -1368,6 +1368,12 @@ impl RetainedAged {
         (!pace.expired(now)).then_some(pace)
     }
 
+    fn contains(&self, adm: &str, model: &str) -> bool {
+        self.0
+            .get(adm)
+            .is_some_and(|models| models.contains_key(model))
+    }
+
     fn retain(&mut self, mut keep: impl FnMut(&str, &str, &mut AgedPace) -> bool) {
         self.0.retain(|adm, models| {
             models.retain(|model, pace| keep(adm, model, pace) && !pace.is_empty());
@@ -1590,7 +1596,7 @@ impl File {
         room: &dyn Room,
         now: Instant,
     ) -> bool {
-        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now), None)
+        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now), None).0
     }
 
     #[cold]
@@ -1599,15 +1605,16 @@ impl File {
         (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
         (order, waiting): (&mut Order, &mut u32),
         (room, now): (&dyn Room, Instant),
-        arrival_band: Option<i32>,
-    ) -> bool {
+        arrival: Option<(i32, bool)>,
+    ) -> (bool, bool) {
         let entries = room.entries();
         if TURN && entries.walks() {
             Self::fits_ahead(tickets, turned, (order, waiting), room, now);
-            return false;
+            return (false, false);
         }
         let mut went = entries.ages();
         let mut deferred = false;
+        let mut deferred_can_age = false;
         while went {
             went = entries.ageing().any(|entry| {
                 let (lowest, highest) = entry.bands;
@@ -1648,7 +1655,7 @@ impl File {
                     return false;
                 }
                 let higher = order.first().is_some_and(|&(Reverse(top), _)| top > band.0)
-                    || arrival_band.is_some_and(|ab| ab > band.0);
+                    || arrival.is_some_and(|(ab, _)| ab > band.0);
                 if higher && !can_age {
                     return false;
                 }
@@ -1674,12 +1681,14 @@ impl File {
                 let (booked, bypassed) = if higher {
                     (room.book(ticket.part, ticket.pools, None), true)
                 } else {
-                    let normal = if arrival_band.is_some() {
+                    let normal = if let Some((_, bypass_deferred)) = arrival {
                         match room.book_fast(ticket.part, ticket.pools, band.0) {
                             Some(ok) => ok,
+                            None if bypass_deferred && can_age => false,
                             None => {
                                 turned.defer_ticket(ticket);
                                 deferred = true;
+                                deferred_can_age |= can_age;
                                 return false;
                             }
                         }
@@ -1720,9 +1729,9 @@ impl File {
         if TURN && entries.every_turn() {
             Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now, None);
             room.waits(!order.is_empty());
-            return true;
+            return (true, false);
         }
-        deferred
+        (deferred, deferred_can_age)
     }
 
     #[cold]
@@ -1798,24 +1807,40 @@ impl File {
         let Some(held) = self.held.get_mut(asked.admission) else {
             return (Held::of_entry(None, own), false, None, false);
         };
-        let mut first = None;
-        let mut emptied = false;
-        let mut deferred = false;
-        if let Some(order) = held.orders.get_mut(asked.model) {
-            if lent == self.under {
-                let before = held.waiting;
-                let files = (&mut self.tickets, &mut self.turned);
-                let waiting = (&mut *order, &mut held.waiting);
-                deferred = Self::starved_for::<false>(files, waiting, (room, now), Some(band));
-                if held.waiting != before && !order.is_empty() {
-                    self.turned.defer_order(order, &self.tickets);
+        let (mut first, mut emptied, mut deferred, mut can_age) = (None, false, false, false);
+        let (before, mut full, mut of_entry) = (held.waiting, false, OfEntry::Unnamed);
+        for bypass in [false, true] {
+            if let Some(order) = held.orders.get_mut(asked.model) {
+                if lent == self.under {
+                    let files = (&mut self.tickets, &mut self.turned);
+                    let waiting = (&mut *order, &mut held.waiting);
+                    (deferred, can_age) = Self::starved_for::<false>(
+                        files,
+                        waiting,
+                        (room, now),
+                        Some((band, bypass)),
+                    );
                 }
+                first = order.first().copied();
+                emptied = first.is_none();
             }
-            first = order.first().copied();
-            emptied = first.is_none();
+            full = held.waiting >= u32::from(cap);
+            of_entry = Held::of_entry(Some(&*held), own);
+            let can_free = if matches!(of_entry, OfEntry::Full) {
+                own.zip(first)
+                    .is_some_and(|(e, (Reverse(b), _))| e.names(b))
+            } else {
+                full
+            };
+            if bypass || !can_age || !can_free || lent != self.under {
+                break;
+            }
         }
-        let full = held.waiting >= u32::from(cap);
-        let of_entry = Held::of_entry(Some(&*held), own);
+        if held.waiting != before {
+            if let Some(order) = held.orders.get(asked.model).filter(|o| !o.is_empty()) {
+                self.turned.defer_order(order, &self.tickets);
+            }
+        }
         if emptied {
             self.drop_empty(asked.admission, asked.model, Some(now));
         }
@@ -4452,19 +4477,28 @@ impl Tickets {
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
         if !file.retained_aged.0.is_empty() {
-            let tickets = &file.tickets;
+            let mut live = FxHashMap::default();
+            for t in file
+                .tickets
+                .values()
+                .filter(|_| file.turned.booked_turns > 0)
+            {
+                let Some(on) = t.booked_room() else { continue };
+                let key = (&*t.admission, &*t.model);
+                if file.retained_aged.contains(key.0, key.1) && !live.contains_key(&key) {
+                    if let Some(r) = rooms
+                        .room(key.0, key.1, t.pools)
+                        .filter(|r| r.number() == on)
+                    {
+                        live.insert(key, r);
+                    }
+                }
+            }
             file.retained_aged.retain(|adm, model, pace| {
-                let Some(room) = tickets.values().find_map(|t| {
-                    let on = t.booked_room()?;
-                    (*t.admission == *adm && *t.model == *model)
-                        .then(|| rooms.room(adm, model, t.pools))
-                        .flatten()
-                        .filter(|room| room.number() == on)
-                }) else {
-                    return false;
-                };
-                pace.prune(Some(room.entries()));
-                !pace.expired(now)
+                live.get(&(adm, model)).is_some_and(|r| {
+                    pace.prune(Some(r.entries()));
+                    !pace.expired(now)
+                })
             });
         }
         let _ = File::wake_all(locked, rooms, now, WakeOrders::All);
@@ -4588,19 +4622,20 @@ impl Tickets {
             }
             deferred.retain(|DeferredSeek(id, _, _)| file.still_waiting(*id));
             if !file.retained_aged.0.is_empty() {
+                file.retained_aged.retain(|_, _, pace| !pace.expired(now));
                 if file.turned.booked_turns == 0 {
                     file.retained_aged.0.clear();
-                } else {
+                } else if !file.retained_aged.0.is_empty() {
                     let file = &mut *file;
-                    let tickets = &file.tickets;
-                    file.retained_aged.retain(|adm, model, pace| {
-                        !pace.expired(now)
-                            && tickets.values().any(|t| {
-                                t.booked_room().is_some()
-                                    && *t.admission == *adm
-                                    && *t.model == *model
-                            })
-                    });
+                    let booked: FxHashSet<(&str, &str)> = file
+                        .tickets
+                        .values()
+                        .filter(|t| t.booked_room().is_some())
+                        .map(|t| (&*t.admission, &*t.model))
+                        .filter(|&(adm, model)| file.retained_aged.contains(adm, model))
+                        .collect();
+                    file.retained_aged
+                        .retain(|adm, model, _| booked.contains(&(adm, model)));
                 }
             }
             file.shrink_empty_held();

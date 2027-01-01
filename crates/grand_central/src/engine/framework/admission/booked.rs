@@ -570,7 +570,7 @@ impl LoadLimits {
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
     }
 
-    /// O(1) fit check: returns `None` when any enforced sized pool lacks an exact summary.
+    /// O(1) non-draining fit check: returns `None` when any enforced sized pool lacks a clean exact summary.
     #[inline(never)]
     pub(crate) fn fits_fast(&self, part: impl Booked, pools: u8) -> Option<bool> {
         if !self.candidate(part) {
@@ -587,13 +587,10 @@ impl LoadLimits {
                 return Some(false);
             }
             if room.sizing.is_some() {
-                match self.exact_summary_fits(pool, level, whole) {
+                match self.exact_summary_fits_at(pool, level, whole, false) {
                     Some(true) => {}
                     Some(false) => return Some(false),
                     None => exact = false,
-                }
-                if !self.usable_beyond_turns(pool, level) {
-                    return Some(false);
                 }
             }
         }
@@ -661,13 +658,27 @@ impl LoadLimits {
     }
 
     fn exact_summary_fits(&self, pool: usize, level: usize, part: Part) -> Option<bool> {
+        self.exact_summary_fits_at(pool, level, part, true)
+    }
+
+    fn exact_summary_fits_at(
+        &self,
+        pool: usize,
+        level: usize,
+        part: Part,
+        drain: bool,
+    ) -> Option<bool> {
         let (rule, sizing) = (&self.rules[self.exact_rule[pool]?], self.sizing(pool)?);
         let asked = rule.added(self.counted(pool, part));
         let within = fits(asked, rule.bound, 0.0);
         if !within && self.hold.share < 1.0 {
             return None;
         }
-        let min_load = sizing.min_load(level, self, pool);
+        let min_load = if drain {
+            sizing.min_load(level, self, pool)
+        } else {
+            sizing.try_min_load(level)?
+        };
         let marks = rule.marks(&self.hold.entries, level, rule.bound);
         Some(if within {
             fits(min_load + asked, marks.0, 0.0)

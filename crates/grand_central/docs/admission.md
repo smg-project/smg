@@ -593,7 +593,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Each pool that counts sends reserves one place for the ticket until placement.
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
-  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  On return, a `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An aged bypass skips that recheck, while a starved turn booked under its band's mark takes it too.
   An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
@@ -987,11 +988,12 @@ Decision 57 gave the block these three parts.
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
   Each ageing queue gets at most one aged bypass per `starvation_threshold_ms`, lowest band first.
-  It checks each worker's whole ceiling and skips the queue's size test.
+  Without higher-band competition, a starved ticket tries its band's mark and size test first; an aged bypass uses each worker's whole ceiling and skips the size test.
 
 - **Once per queue per `starvation_threshold_ms`, a starved ticket** that finds capacity goes ahead of higher bands and arrivals.
   Where none does, or during cooldown, the order goes on without bypassing.
   Where a starved turn at an arrival leaves waiters in the order, `InProcess::run` or `Gateways::run` wakes that order off the request path.
+  Under `first-fit` and `best-fit` without a clean fit summary, an arrival leaves the starved ticket to that wake unless a full queue needs its bypass to free a slot.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**

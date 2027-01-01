@@ -506,3 +506,37 @@ fn exact_summary_drain_without_limits_triggers_debug_assert() {
     sizing.mark_dirty(slot);
     let _members = sizing.members(None);
 }
+
+#[test]
+fn try_min_load_returns_none_when_dirty_or_syncing() {
+    let sizing = Sizing::with_summary(1);
+    let load = stub_load(1);
+    let slot = sizing.register(&load, false);
+    {
+        let mut inner = sizing.inner.lock();
+        sizing.write_slot(&mut inner.trees, slot, Some([12.5; super::LEVELS]));
+    }
+    assert_eq!(sizing.try_min_load(0), Some(12.5));
+
+    sizing.mark_dirty(slot);
+    assert_eq!(
+        sizing.try_min_load(0),
+        None,
+        "dirty slot must make try_min_load return None without draining"
+    );
+    assert_eq!(snapshot_dirty(&sizing), vec![slot]);
+
+    let mut drained = Vec::new();
+    sizing.dirty.drain(|idx| drained.push(idx));
+    assert_eq!(drained, vec![slot as usize]);
+    assert_eq!(sizing.try_min_load(0), Some(12.5));
+
+    let sync = sizing.begin_sync();
+    assert_eq!(
+        sizing.try_min_load(0),
+        None,
+        "in-progress sync must make try_min_load return None"
+    );
+    drop(sync);
+    assert_eq!(sizing.try_min_load(0), Some(12.5));
+}

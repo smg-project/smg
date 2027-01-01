@@ -1711,3 +1711,102 @@ fn draining_order_retains_aged_cooldown_while_granted_turn_can_requeue() {
         "retained cooldown clears once no outstanding booked turn can rejoin"
     );
 }
+
+#[test]
+fn retained_aged_sweep_and_reload_keep_only_live_booked_orders() {
+    let make_pool = |number: u64| Pool {
+        entries: BandEntries::of([
+            BandTerms {
+                bands: (-10, 100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 500,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+        ])
+        .over([100, -100]),
+        top: 100,
+        number,
+        terms: Terms {
+            queue_size: 32,
+            queue_timeout: Duration::from_secs(30),
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let ask_model = |model: &'static str, band: i32, seed: u64| Asked {
+        model,
+        ..asked(band, seed)
+    };
+
+    let spec = Spec::default()
+        .with(ADMISSION, "m1", make_pool(1))
+        .with(ADMISSION, "m2", make_pool(2))
+        .with(ADMISSION, "m3", make_pool(3));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let mut ids = Vec::new();
+    for (idx, model) in ["m1", "m2", "m3"].into_iter().enumerate() {
+        let base = u64::try_from(idx + 1).expect("idx fits") * 10;
+        let pool = &spec.0[&(ADMISSION, model)];
+        let l1 = held(tickets.admit(&ask_model(model, -100, base + 1), pool, &spec, now));
+        let h1 = held(tickets.admit(&ask_model(model, 100, base + 2), pool, &spec, now));
+        let l2 = held(tickets.admit(&ask_model(model, -100, base + 3), pool, &spec, now));
+        ids.push((model, l1, h1, l2));
+    }
+    let t_age = now + AGE;
+    for (model, _, _, _) in &ids {
+        let pool = &spec.0[&(ADMISSION, *model)];
+        pool.free.set(3);
+        wake(&tickets, ADMISSION, model, pool, t_age);
+    }
+    {
+        let file = tickets.file.lock();
+        assert!(file.retained_aged.contains(ADMISSION, "m1"));
+        assert!(file.retained_aged.contains(ADMISSION, "m2"));
+        assert!(file.retained_aged.contains(ADMISSION, "m3"));
+    }
+
+    let t1 = t_age + Duration::from_millis(10);
+    for id in [ids[1].1, ids[1].2, ids[1].3] {
+        assert!(tickets.give_up(id, &spec, t1));
+    }
+    tickets.sweep(&spec, t1);
+    {
+        let file = tickets.file.lock();
+        assert!(file.retained_aged.contains(ADMISSION, "m1"));
+        assert!(!file.retained_aged.contains(ADMISSION, "m2"));
+        assert!(file.retained_aged.contains(ADMISSION, "m3"));
+    }
+
+    let reloaded = Spec::default()
+        .later()
+        .with(ADMISSION, "m1", make_pool(1))
+        .with(ADMISSION, "m3", make_pool(99));
+    tickets.pushing().applied(&reloaded, t1);
+    {
+        let file = tickets.file.lock();
+        assert!(
+            file.retained_aged.contains(ADMISSION, "m1"),
+            "matching room number keeps retained cooldown across reload"
+        );
+        assert!(
+            !file.retained_aged.contains(ADMISSION, "m3"),
+            "replaced room number drops retained cooldown on reload"
+        );
+    }
+
+    tickets.sweep(&reloaded, t_age + AGE);
+    assert!(
+        tickets.file.lock().retained_aged.0.is_empty(),
+        "expired retained cooldowns clear on sweep"
+    );
+}

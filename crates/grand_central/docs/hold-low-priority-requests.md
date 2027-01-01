@@ -334,7 +334,7 @@ A queue may also state `limit_percent`: the percent of each worker's ceiling und
 With a ceiling of 10 and `limit_percent: 80`, a request of that queue waits once every worker carries 8.
 A queue above it that leaves the word out passes its requests up to 10.
 No queue states more than the queue above it, so what a queue leaves over its part stays free for the bands above.
-A starved request is the exception: it is judged by each worker's whole ceiling.
+A starved bypass is the exception: when blocked by its mark or a higher band, it uses each worker's whole ceiling once per interval.
 
 A queue may also say `can_preempt: true`.
 A request of its bands that would wait then puts out one placed request of a lower queue, as far as that queue's `preemptible` reaches.
