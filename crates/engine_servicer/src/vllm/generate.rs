@@ -82,9 +82,17 @@ fn python_bool(value: bool) -> &'static str {
     }
 }
 
-fn queued_tokens(req: &vllm::GenerateRequest, remote_prefill: bool, prompt: u32, tail: u32) -> u32 {
-    if remote_prefill && engine_zmq_adapter::allows_remote_prefill(req) {
-        prompt.min(tail.max(1))
+fn queued_tokens(
+    req: &vllm::GenerateRequest,
+    has_flag: bool,
+    prompt: u32,
+    model: &super::VllmModelInfo,
+) -> u32 {
+    if has_flag
+        && engine_zmq_adapter::may_pull_remote_prefill(&model.kv_connector, &model.kv_role)
+        && engine_zmq_adapter::allows_remote_prefill(req)
+    {
+        prompt.min(model.pd_local_tail.max(1))
     } else {
         prompt
     }
@@ -282,8 +290,7 @@ async fn submit(
         }
         _ => 0,
     };
-    let tail = state.model.pd_local_tail;
-    let queued = queued_tokens(&req, owed.is_some(), prompt_tokens, tail);
+    let queued = queued_tokens(&req, owed.is_some(), prompt_tokens, &state.model);
     let (max_tokens, n) = req
         .sampling_params
         .as_ref()

@@ -8136,7 +8136,36 @@ async fn pd_decode_and_fan_out_bound_queued_and_pending_tokens_while_metrics_kee
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
-    let mut h_default = harness(model_info(), None).await;
+    let mut h_plain = harness(model_info(), None).await;
+    let source_plain = kv_events::LoadFromState(Arc::downgrade(&h_plain.server.state));
+    let dec_plain = h_plain
+        .client
+        .generate(long_req("pd-dec-no-conn", 600, 1, DECODE, None))
+        .await
+        .expect("pd decode on engine without kv connector")
+        .into_inner();
+    assert_eq!(
+        recv_add(&mut h_plain.engine_in).await.request_id,
+        "pd-dec-no-conn"
+    );
+    let loads = h_plain
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 600);
+    let pushed = kv_events::LoadSource::load(&source_plain, Some(0)).expect("pushed no-conn");
+    assert_eq!(pushed.prefill_pending_tokens, Some(600));
+    drop(dec_plain);
+    h_plain
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+
+    let mut unknown_tail = decode_side_on("NixlConnector");
+    unknown_tail.pd_local_tail = 0;
+    let mut h_default = harness(unknown_tail, None).await;
     let source_default = kv_events::LoadFromState(Arc::downgrade(&h_default.server.state));
     let dec_default = h_default
         .client

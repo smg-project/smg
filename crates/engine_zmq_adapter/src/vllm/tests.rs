@@ -510,7 +510,7 @@ fn kv_transfer_params_prefer_json_then_the_legacy_pair() {
 fn out_of_vocab_token_ids_are_refused() {
     const VOCAB: u32 = 1000;
     let check = |req: &vllm::GenerateRequest| {
-        validate_token_ids(req, &[], VocabBounds::new(VOCAB, None), None)
+        validate_token_ids(req, &[], VocabBounds::new(VOCAB, None), None, false)
     };
     let ok = tokenized_req(vllm::SamplingParams {
         stop_token_ids: vec![0, 999],
@@ -609,7 +609,7 @@ fn image_req(
 fn an_out_of_vocab_id_passes_at_an_image_position_only() {
     let check_within = |mut req: vllm::GenerateRequest, bounds| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
-        validate_token_ids(&req, &media.embed_positions, bounds, None)
+        validate_token_ids(&req, &media.embed_positions, bounds, None, false)
             .map(|()| media.embed_positions)
     };
     let check = |req| check_within(req, VocabBounds::new(1000, Some(1000)));
@@ -657,7 +657,8 @@ fn an_out_of_vocab_id_passes_at_an_image_position_only() {
             &req,
             &media.embed_positions,
             VocabBounds::new(1000, None),
-            None
+            None,
+            false
         ),
         Err("Token id 1000 is out of vocabulary".to_string())
     );
@@ -729,10 +730,9 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
     let bounds = VocabBounds::new(1000, Some(1000));
     let check_on = |mut req: vllm::GenerateRequest, tail: Option<usize>| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
-        let tail = tail
-            .and_then(NonZeroUsize::new)
-            .filter(|_| consumes_remote_prefill(&req));
-        validate_token_ids(&req, &media.embed_positions, bounds, tail)
+        let tail = tail.and_then(NonZeroUsize::new);
+        let remote_prefill = consumes_remote_prefill(&req);
+        validate_token_ids(&req, &media.embed_positions, bounds, tail, remote_prefill)
     };
     let check = |req| check_on(req, Some(1));
     let decode = |sampling: vllm::SamplingParams, params: Option<&str>| {
@@ -773,6 +773,16 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
 
     assert_eq!(
         check_on(decode(vllm::SamplingParams::default(), DECODE), None),
+        refused
+    );
+    assert_eq!(
+        validate_token_ids(
+            &decode(vllm::SamplingParams::default(), DECODE),
+            &[],
+            bounds,
+            Some(NonZeroUsize::MIN),
+            false
+        ),
         refused
     );
 
@@ -875,13 +885,13 @@ fn a_legacy_host_port_pair_alone_is_no_handoff() {
     assert!(pulls);
     let check = |mut req: vllm::GenerateRequest| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
+        let remote_prefill = consumes_remote_prefill(&req);
         validate_token_ids(
             &req,
             &media.embed_positions,
             VocabBounds::new(1000, Some(1500)),
-            pulls
-                .then_some(NonZeroUsize::MIN)
-                .filter(|_| consumes_remote_prefill(&req)),
+            pulls.then_some(NonZeroUsize::MIN),
+            remote_prefill,
         )
     };
     let legacy = |input_ids: Vec<u32>, sampling: vllm::SamplingParams| {
@@ -938,11 +948,22 @@ fn only_a_consumer_of_a_pulling_connector_honours_the_claim() {
             pulls_on_do_remote_prefill(connector, role),
             "{connector} {role}"
         );
+        assert!(
+            may_pull_remote_prefill(connector, role),
+            "{connector} {role}"
+        );
+    }
+    for (connector, role) in [
+        ("MultiConnector", "kv_consumer"),
+        ("MultiConnector", "kv_both"),
+    ] {
+        assert!(!pulls_on_do_remote_prefill(connector, role));
+        assert!(may_pull_remote_prefill(connector, role));
     }
     for (connector, role) in [
         ("NixlConnector", "kv_producer"),
+        ("MultiConnector", "kv_producer"),
         ("MooncakeConnector", ""),
-        ("MultiConnector", "kv_both"),
         ("LMCacheConnectorV1", "kv_both"),
         ("OffloadingConnector", "kv_both"),
         ("SomeOtherConnector", "kv_consumer"),
@@ -951,6 +972,10 @@ fn only_a_consumer_of_a_pulling_connector_honours_the_claim() {
     ] {
         assert!(
             !pulls_on_do_remote_prefill(connector, role),
+            "{connector:?} {role:?}"
+        );
+        assert!(
+            !may_pull_remote_prefill(connector, role),
             "{connector:?} {role:?}"
         );
     }

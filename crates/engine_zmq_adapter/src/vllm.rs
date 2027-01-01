@@ -939,6 +939,12 @@ pub(crate) fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> b
         && DO_REMOTE_PREFILL_CONNECTORS.contains(&kv_connector)
 }
 
+/// Whether an engine can pull on `do_remote_prefill` (includes `MultiConnector` wrappers).
+pub fn may_pull_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
+    pulls_on_do_remote_prefill(kv_connector, kv_role)
+        || (kv_connector == "MultiConnector" && matches!(kv_role, "kv_consumer" | "kv_both"))
+}
+
 pub(crate) fn ec_transfer_params(
     req: &vllm::GenerateRequest,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -1239,11 +1245,13 @@ impl VocabBounds {
 
 /// The engine indexes the embedding table and logits with these ids, so one out-of-range id is a
 /// CUDA illegal-address fault that takes down every DP rank of the engine.
+/// `handoff_tail` loosens bounds only when `remote_prefill` ([`consumes_remote_prefill`]) holds.
 pub(crate) fn validate_token_ids(
     req: &vllm::GenerateRequest,
     embed_positions: &[Range<usize>],
     bounds: VocabBounds,
     handoff_tail: Option<NonZeroUsize>,
+    remote_prefill: bool,
 ) -> Result<(), String> {
     let sampling = req.sampling_params.as_ref();
     if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &req.input {
@@ -1251,7 +1259,7 @@ pub(crate) fn validate_token_ids(
         let scores_prompt = sampling.is_some_and(|sp| sp.prompt_logprobs.is_some());
         // A pulled prefix takes no embedding row; with `prompt_logprobs` vLLM skips the prefix
         // cache and computes the whole prompt locally, so the ordinary bounds hold.
-        let tail = handoff_tail.filter(|_| !scores_prompt);
+        let tail = handoff_tail.filter(|_| remote_prefill && !scores_prompt);
         let text_bound = if tail.is_some() {
             bounds.outer
         } else {

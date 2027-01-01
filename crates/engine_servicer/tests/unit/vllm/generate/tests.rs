@@ -46,24 +46,51 @@ fn queued_prompt_tokens_bounds_pd_decode_to_local_tail() {
         }),
         ..Default::default()
     };
-    let queued = |r: &vllm::GenerateRequest, prompt: u32, tail: u32| {
+    let model = |connector: &str, role: &str, tail: u32| super::super::VllmModelInfo {
+        kv_connector: connector.to_string(),
+        kv_role: role.to_string(),
+        pd_local_tail: tail,
+        ..Default::default()
+    };
+    let queued = |r: &vllm::GenerateRequest, prompt: u32, m: &super::super::VllmModelInfo| {
         let has_flag = kv_transfer_rejection_params(r).is_some();
         assert_eq!(
             has_flag && allows_remote_prefill(r),
             consumes_remote_prefill(r)
         );
-        queued_tokens(r, has_flag, prompt, tail)
+        queued_tokens(r, has_flag, prompt, m)
     };
     const DECODE: Option<&str> = Some(r#"{"do_remote_prefill":true}"#);
     const PREFILL: Option<&str> = Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#);
 
-    assert_eq!(queued(&req(1, None, None), 32_000, 1), 32_000);
-    assert_eq!(queued(&req(1, PREFILL, None), 32_000, 1), 32_000);
-    assert_eq!(queued(&req(1, DECODE, None), 32_000, 0), 1);
-    assert_eq!(queued(&req(1, DECODE, None), 32_000, 1), 1);
-    assert_eq!(queued(&req(1, DECODE, None), 32_000, 3), 3);
-    assert_eq!(queued(&req(1, DECODE, None), 2, 3), 2);
-    assert_eq!(queued(&req(1, DECODE, None), 0, 3), 0);
-    assert_eq!(queued(&req(1, DECODE, Some(0)), 32_000, 1), 32_000);
-    assert_eq!(queued(&req(3, DECODE, None), 32_000, 1), 32_000);
+    let nixl = |tail| model("NixlConnector", "kv_consumer", tail);
+    assert_eq!(queued(&req(1, None, None), 32_000, &nixl(1)), 32_000);
+    assert_eq!(queued(&req(1, PREFILL, None), 32_000, &nixl(1)), 32_000);
+    assert_eq!(queued(&req(1, DECODE, None), 32_000, &nixl(0)), 1);
+    assert_eq!(queued(&req(1, DECODE, None), 32_000, &nixl(1)), 1);
+    assert_eq!(queued(&req(1, DECODE, None), 32_000, &nixl(3)), 3);
+    assert_eq!(queued(&req(1, DECODE, None), 2, &nixl(3)), 2);
+    assert_eq!(queued(&req(1, DECODE, None), 0, &nixl(3)), 0);
+    assert_eq!(queued(&req(1, DECODE, Some(0)), 32_000, &nixl(1)), 32_000);
+    assert_eq!(queued(&req(3, DECODE, None), 32_000, &nixl(1)), 32_000);
+    assert_eq!(
+        queued(&req(1, DECODE, None), 32_000, &model("", "", 0)),
+        32_000
+    );
+    assert_eq!(
+        queued(
+            &req(1, DECODE, None),
+            32_000,
+            &model("NixlConnector", "kv_producer", 1)
+        ),
+        32_000
+    );
+    assert_eq!(
+        queued(
+            &req(1, DECODE, None),
+            32_000,
+            &model("MultiConnector", "kv_consumer", 0)
+        ),
+        1
+    );
 }
