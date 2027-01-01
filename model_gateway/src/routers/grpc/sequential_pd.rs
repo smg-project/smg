@@ -665,6 +665,7 @@ pub(crate) struct DecodeBehindPrefill<'a> {
     pub headers: Option<&'a HeaderMap>,
     pub wire: WireConstraint,
     pub tried: &'a [String],
+    pub attempt: Option<u32>,
     pub guards: &'a mut LoadGuards,
     pub moved: &'a mut Option<WorkerSelection>,
 }
@@ -720,6 +721,7 @@ pub(crate) async fn execute_sequential_pd(
             headers,
             wire,
             tried,
+            attempt,
             guards: held,
             moved: slot,
         } = behind;
@@ -732,6 +734,7 @@ pub(crate) async fn execute_sequential_pd(
                 prefill_prompt_tokens: harvest.prompt_tokens,
                 wire,
                 tried,
+                attempt,
                 ledger,
                 claimed: held.claimed(),
             };

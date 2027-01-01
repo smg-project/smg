@@ -88,31 +88,7 @@ pub async fn connect_with(
     runtime: RuntimeType,
     dial: &EngineDial,
 ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-    fn port<C: EngineConnection>(
-        connected: Result<C, Box<dyn std::error::Error + Send + Sync>>,
-    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-        match connected {
-            Ok(client) => Ok(Arc::new(client)),
-            Err(e) => Err(EngineConnectError::from_boxed(e)),
-        }
-    }
-    let traces = || -> crate::BoxedTraceInjector { Arc::new(NoopTraceInjector) };
-    match runtime {
-        RuntimeType::Sglang => {
-            port(SglangSchedulerClient::connect_with(base_url, traces(), dial).await)
-        }
-        RuntimeType::Vllm => port(VllmEngineClient::connect_with(base_url, traces(), dial).await),
-        RuntimeType::Trtllm => {
-            port(TrtllmServiceClient::connect_with(base_url, traces(), dial).await)
-        }
-        RuntimeType::Mlx => port(MlxEngineClient::connect_with(base_url, traces(), dial).await),
-        RuntimeType::TokenSpeed => {
-            port(TokenSpeedSchedulerClient::connect_with(base_url, traces(), dial).await)
-        }
-        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => Err(
-            EngineConnectError::not_dialed(format!("Unknown runtime type: {runtime}")),
-        ),
-    }
+    connect_with_tls(base_url, runtime, dial, None).await
 }
 
 type Conn = Result<Arc<dyn EngineConnection>, EngineConnectError>;
