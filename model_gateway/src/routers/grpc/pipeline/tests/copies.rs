@@ -51,6 +51,7 @@ struct LeaseEvents {
     dispatched: AtomicUsize,
     completed: AtomicUsize,
     released: AtomicUsize,
+    prompt_tokens: AtomicUsize,
     outcomes: parking_lot::Mutex<Vec<(TransportClass, u16)>>,
     tokens: parking_lot::Mutex<Vec<(u32, u32, u32)>>,
 }
@@ -122,11 +123,15 @@ impl Scorer for RecordLeases {
 
     fn score(
         &self,
-        _: &RequestFacts<'_>,
+        facts: &RequestFacts<'_>,
         _: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
+        if let Some(seen) = &self.0 {
+            seen.prompt_tokens
+                .store(facts.prompt_tokens as usize, Ordering::SeqCst);
+        }
         out[..kept.len()].fill(1.0);
         TieBand(0.0)
     }
@@ -2032,4 +2037,1280 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         .await;
     });
     assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+}
+
+struct PipelineHarness {
+    registry: Arc<WorkerRegistry>,
+    deps: PipelineDeps,
+    comps: Arc<SharedComponents>,
+    copies: &'static Copies,
+    live_port: u16,
+    trial_port: u16,
+}
+
+async fn setup_pipeline(
+    live: GatedScheduler,
+    trial: GatedScheduler,
+    timeout: Duration,
+) -> PipelineHarness {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (live_port, trial_port) = (spawn_stub(live).await, spawn_stub(trial).await);
+    reg(&registry, live_port, RuntimeType::TokenSpeed, "live");
+    reg(&registry, trial_port, RuntimeType::TokenSpeed, "trial");
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "view": { "labels": ["lane=live", "lane=trial"] },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "bindings": [{
+            "labels": ["lane=live"],
+            "profile": "p",
+            "shadow": { "labels": ["lane=trial"], "percent": 100 }
+        }]
+    }))
+    .expect("shadow spec");
+    let stages = StageRegistry::builtin().holding_labels().sending_copies();
+    let copy_stages = StageRegistry::builtin().holding_labels().sending_copies();
+    let spec = |d| AppliedSpec::validate_in(d, &stages, &[]).expect("valid");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(spec(&doc), WorkerData::of(members, None, None));
+    #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+    tokio::spawn(task);
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    policies.set_engine(engine);
+    let copied = doc.for_copies().expect("copies doc");
+    let c = Copies::of(
+        copied,
+        Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+        Arc::clone(&registry),
+        None,
+        None,
+    );
+    let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        policies,
+        None,
+        None,
+        Duration::from_secs(60),
+    )
+    .with_request_timeout(timeout);
+    let comps = components(Arc::clone(&registry)).await;
+    PipelineHarness {
+        registry,
+        deps,
+        comps,
+        copies,
+        live_port,
+        trial_port,
+    }
+}
+
+async fn generate_as(
+    h: &PipelineHarness,
+    model_id: &str,
+    body: Value,
+    tenant: Option<TenantRequestMeta>,
+    retry: Option<&RetryConfig>,
+) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("gen");
+    let req: Arc<GenerateRequest> = Arc::new(serde_json::from_value(body).expect("gen"));
+    p.execute_generate(
+        req,
+        None,
+        model_id.into(),
+        Arc::clone(&h.comps),
+        tenant,
+        None,
+        retry,
+    )
+    .await
+    .status()
+}
+
+async fn chat_via(h: &PipelineHarness, body: Value) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("chat");
+    let req: Arc<ChatCompletionRequest> = Arc::new(serde_json::from_value(body).expect("chat"));
+    let model = req.model.clone();
+    let prov = ProviderProfile::for_model(&model);
+    p.execute_chat(
+        req,
+        None,
+        None,
+        model,
+        prov,
+        Arc::clone(&h.comps),
+        None,
+        None,
+        None,
+    )
+    .await
+    .status()
+}
+
+async fn completion_via(h: &PipelineHarness, body: Value) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Completion, Mode::Regular, &h.deps).expect("comp");
+    let req: Arc<CompletionRequest> = Arc::new(serde_json::from_value(body).expect("comp"));
+    p.execute_completion(
+        req,
+        None,
+        MODEL.into(),
+        Arc::clone(&h.comps),
+        None,
+        None,
+        None,
+    )
+    .await
+    .status()
+}
+
+#[test]
+fn grpc_generate_copies_plain_and_streamed_without_delaying_live() {
+    use http_body_util::BodyExt as _;
+
+    let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let (live, trial) = (
+            GatedScheduler::default(),
+            GatedScheduler {
+                gate_after_first: Some(Arc::clone(&gate)),
+                aborted_request_ids: Arc::clone(&aborted),
+                ..Default::default()
+            },
+        );
+        let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello", "sampling_params": { "max_new_tokens": 4 } }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        // Drain the streaming /generate response body to EOF so MirrorBody::poll_frame finishes
+        // cleanly without cutting the in-flight copy.
+        let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("gen");
+        let stream_req: Arc<GenerateRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL,
+                "text": "hello",
+                "stream": true,
+                "sampling_params": { "max_new_tokens": 4 }
+            }))
+            .expect("stream gen req"),
+        );
+        let resp = p
+            .execute_generate(
+                stream_req,
+                None,
+                MODEL.into(),
+                Arc::clone(&h.comps),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("drain streaming /generate response to EOF")
+            .to_bytes();
+        assert!(!collected.is_empty());
+
+        assert_eq!(live.started.load(Ordering::SeqCst), 2);
+        until("both copies reached trial while gated", || {
+            trial.started.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        assert_eq!(
+            free(h.copies).0,
+            1022,
+            "both collected and streamed copies must stay in flight after live ends (not cut)"
+        );
+        assert!(
+            aborted.lock().unwrap().is_empty(),
+            "neither copy may be aborted when live finishes normally"
+        );
+        gate.store(true, Ordering::SeqCst);
+        until("both copies finished", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert!(
+            aborted.lock().unwrap().is_empty(),
+            "copies must finish cleanly without abort"
+        );
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    for series in [
+        "smg_mirror_answers_total",
+        "smg_mirror_first_token_seconds",
+        "smg_mirror_duration_seconds",
+    ] {
+        assert!(
+            !page.lines().any(|l| l.starts_with(series)),
+            "gRPC /generate must not emit HTTP comparison series `{series}`: {page}"
+        );
+    }
+
+    // Post-ingress live failure (after copy_grpc started) still lets the in-flight copy finish
+    // normally without cutting or aborting it.
+    let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let live = GatedScheduler {
+            fail_internal: true,
+            ..Default::default()
+        };
+        let trial = GatedScheduler {
+            gate_after_first: Some(Arc::clone(&gate)),
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        };
+        let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello" }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        until("copy running on trial despite live 500", || {
+            trial.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(
+            free(h.copies).0,
+            1023,
+            "post-ingress live error must finish LiveMirror rather than cutting copy"
+        );
+        assert!(aborted.lock().unwrap().is_empty());
+        gate.store(true, Ordering::SeqCst);
+        until("copy finished after live 500", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert!(aborted.lock().unwrap().is_empty());
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn grpc_generate_model_less_direct_and_igw_count_as_unjudged() {
+    use openai_protocol::{generate::GenerateRequest, UNKNOWN_MODEL_ID};
+
+    use crate::{
+        app_context::AppContext,
+        config::RouterConfig,
+        routers::{gateway::Gateway, grpc::router::GrpcRouter, RouterTrait},
+        server::ServerConfig,
+    };
+
+    let spec_doc = || -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "view": { "labels": ["lane=live", "lane=trial"] },
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        }))
+        .expect("shadow spec")
+    };
+
+    // 1. Direct GrpcRouter::route_generate with no model defaults live to sole model, copies 0.
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let (lp, tp) = (
+            spawn_stub(live.clone()).await,
+            spawn_stub(trial.clone()).await,
+        );
+        let config = RouterConfig {
+            grand_central: true,
+            connection_mode: ConnectionMode::Grpc,
+            policy_spec: Some(spec_doc()),
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            Box::pin(AppContext::from_config(config, 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        ctx.tokenizer_registry
+            .load("tok-id", MODEL, "test", || async move { Ok(tok) })
+            .await
+            .expect("tokenizer");
+        reg(&ctx.worker_registry, lp, RuntimeType::TokenSpeed, "live");
+        reg(&ctx.worker_registry, tp, RuntimeType::TokenSpeed, "trial");
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("grpc router");
+        let req: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("gen req");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let resp = router
+            .route_generate(None, &tenant, req, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let copies = ctx.policy_registry.copies.get().expect("copies");
+        until("direct model-less settled", || free(copies).0 == 1024).await;
+        assert_eq!(live.started.load(Ordering::SeqCst), 1);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+
+    // 2. IGW Gateway::route_generate with no model resolves sole model for live, copies 0.
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let (lp, tp) = (
+            spawn_stub(live.clone()).await,
+            spawn_stub(trial.clone()).await,
+        );
+        let config = RouterConfig {
+            grand_central: true,
+            enable_igw: true,
+            connection_mode: ConnectionMode::Grpc,
+            policy_spec: Some(spec_doc()),
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            Box::pin(AppContext::from_config(config.clone(), 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        ctx.tokenizer_registry
+            .load("tok-id", MODEL, "test", || async move { Ok(tok) })
+            .await
+            .expect("tokenizer");
+        reg(&ctx.worker_registry, lp, RuntimeType::TokenSpeed, "live");
+        reg(&ctx.worker_registry, tp, RuntimeType::TokenSpeed, "trial");
+        let gateway = Box::pin(Gateway::from_config(&ServerConfig::minimal(config), &ctx))
+            .await
+            .expect("igw gateway");
+        let req: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("gen req");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let resp = gateway
+            .route_generate(None, &tenant, req, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let copies = ctx.policy_registry.copies.get().expect("copies");
+        until("igw model-less settled", || free(copies).0 == 1024).await;
+        assert_eq!(live.started.load(Ordering::SeqCst), 1);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+
+    // 3. Resolved unknown model_id counts as unjudged.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        h.comps
+            .tokenizer_registry
+            .load(
+                "unk-tok",
+                UNKNOWN_MODEL_ID,
+                "test",
+                || async move { Ok(tok) },
+            )
+            .await
+            .expect("unk tokenizer");
+        let live_w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", h.live_port))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(UNKNOWN_MODEL_ID))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("lane", "live")
+            .build();
+        h.registry.register_or_replace(Arc::new(live_w));
+        assert_eq!(
+            generate_as(
+                &h,
+                UNKNOWN_MODEL_ID,
+                json!({ "model": MODEL, "text": "hello" }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("resolved unknown settled", || free(h.copies).0 == 1024).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn grpc_generate_excludes_unjudged_sglang_stops_partitions_defaults_and_other_routes() {
+    use smg_grpc_client::{
+        common_proto,
+        sglang_proto::{
+            self as sg,
+            sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
+        },
+    };
+    use smg_worker::{
+        identity::sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
+        labels::CACHE_PARTITION_FIELDS_LABEL,
+    };
+
+    #[derive(Clone, Default)]
+    struct SglangStub {
+        started: Arc<AtomicUsize>,
+    }
+
+    type SgStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    #[tonic::async_trait]
+    impl SglangScheduler for SglangStub {
+        type GenerateStream = SgStream<sg::GenerateResponse>;
+        type GetTokenizerStream = SgStream<common_proto::GetTokenizerChunk>;
+        type SubscribeKvEventsStream = SgStream<common_proto::KvEventBatch>;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<sg::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let request = request.into_inner();
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let complete = sg::GenerateComplete {
+                output_ids: vec![1],
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                finish_reason: "stop".to_string(),
+                ..Default::default()
+            };
+            let reply = sg::GenerateResponse {
+                media_identity: None,
+                request_id: request.request_id,
+                prepared_input: Vec::new(),
+                response: Some(sg::generate_response::Response::Complete(complete)),
+            };
+            Ok(TonicResponse::new(Box::pin(futures::stream::iter([Ok(
+                reply,
+            )]))))
+        }
+        async fn embed(
+            &self,
+            _: TonicRequest<sg::EmbedRequest>,
+        ) -> Result<TonicResponse<sg::EmbedResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn health_check(
+            &self,
+            _: TonicRequest<sg::HealthCheckRequest>,
+        ) -> Result<TonicResponse<sg::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(sg::HealthCheckResponse::default()))
+        }
+        async fn abort(
+            &self,
+            _: TonicRequest<sg::AbortRequest>,
+        ) -> Result<TonicResponse<sg::AbortResponse>, Status> {
+            Ok(TonicResponse::new(sg::AbortResponse {
+                success: true,
+                ..Default::default()
+            }))
+        }
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<sg::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<sg::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<sg::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<sg::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn get_loads(
+            &self,
+            _: TonicRequest<sg::GetLoadsRequest>,
+        ) -> Result<TonicResponse<sg::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common_proto::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common_proto::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common_proto::StartProfileRequest>,
+        ) -> Result<TonicResponse<common_proto::ProfileResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common_proto::StopProfileRequest>,
+        ) -> Result<TonicResponse<common_proto::ProfileResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common_proto::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common_proto::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn load_lo_ra_adapter(
+            &self,
+            _: TonicRequest<sg::LoadLoRaAdapterRequest>,
+        ) -> Result<TonicResponse<sg::LoadLoRaAdapterResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn unload_lo_ra_adapter(
+            &self,
+            _: TonicRequest<sg::UnloadLoRaAdapterRequest>,
+        ) -> Result<TonicResponse<sg::UnloadLoRaAdapterResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+        async fn list_loaded_lo_ra_adapters(
+            &self,
+            _: TonicRequest<sg::ListLoadedLoRaAdaptersRequest>,
+        ) -> Result<TonicResponse<sg::ListLoadedLoRaAdaptersResponse>, Status> {
+            Err(Status::unimplemented("sglang stub"))
+        }
+    }
+
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            chat_via(
+                &h,
+                json!({ "model": MODEL, "messages": [{ "role": "user", "content": "hi" }], "max_tokens": 4 })
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            completion_via(
+                &h,
+                json!({ "model": MODEL, "prompt": "hi", "max_tokens": 4 })
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hi", "mystery_field": 1 }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("all excluded requests settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 3)]);
+
+    #[cfg(feature = "gateway-api")]
+    {
+        use smg_worker::{
+            inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER,
+            labels::{DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_LABEL},
+        };
+
+        use crate::routers::inference_pool::InferencePoolScope;
+
+        let page = page_of(async {
+            let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+            let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+            let pool_key = InferencePoolKey::new("ml", "pool").expect("pool");
+            let live_pool = worker_builder(h.live_port, RuntimeType::TokenSpeed, "live")
+                .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+                .label(INFERENCE_POOL_LABEL, "ml/pool")
+                .build();
+            h.registry.register_or_replace(Arc::new(live_pool));
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+                .with_extension(Arc::new(InferencePoolScope::new(pool_key, None)));
+            assert_eq!(
+                generate_as(
+                    &h,
+                    MODEL,
+                    json!({ "model": MODEL, "text": "hi" }),
+                    Some(tenant),
+                    None,
+                )
+                .await,
+                http::StatusCode::OK
+            );
+            until("pool excluded settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+            assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        });
+        assert_eq!(dropped(&page), [dropped_as("inference_pool", 1)]);
+    }
+
+    for mark_live in [true, false] {
+        let page = page_of(async {
+            let trial = GatedScheduler::default();
+            let h = setup_pipeline(
+                GatedScheduler::default(),
+                trial.clone(),
+                Duration::from_secs(10),
+            )
+            .await;
+            let (port, lane) = if mark_live {
+                (h.live_port, "live")
+            } else {
+                (h.trial_port, "trial")
+            };
+            let with_defaults = worker_builder(port, RuntimeType::TokenSpeed, lane)
+                .label(DEFAULT_SAMPLING_PARAMS_LABEL, r#"{"temperature":0.5}"#)
+                .build();
+            h.registry.register_or_replace(Arc::new(with_defaults));
+            assert_eq!(
+                generate_as(
+                    &h,
+                    MODEL,
+                    json!({ "model": MODEL, "text": "hi" }),
+                    None,
+                    None,
+                )
+                .await,
+                http::StatusCode::OK
+            );
+            until("defaults request settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+            assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        });
+        assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+    }
+
+    let page = page_of(async {
+        let (live, trial) = (SglangStub::default(), SglangStub::default());
+        let lp = serve_on_loopback(
+            Server::builder().add_service(SglangSchedulerServer::new(live.clone())),
+        )
+        .await
+        .0
+        .port();
+        let tp = serve_on_loopback(
+            Server::builder().add_service(SglangSchedulerServer::new(trial.clone())),
+        )
+        .await
+        .0
+        .port();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            GatedScheduler::default(),
+            Duration::from_secs(10),
+        )
+        .await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.live_port));
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let live_sg = worker_builder(lp, RuntimeType::Sglang, "live")
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt,extra_key")
+            .build();
+        h.registry.register_or_replace(Arc::new(live_sg));
+        reg(&h.registry, tp, RuntimeType::Sglang, "trial");
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello", "sampling_params": { "stop": ["ab"] } }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello", "extra_key": "part-a" }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("sglang stop and partition settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(live.started.load(Ordering::SeqCst), 2);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 2)]);
+}
+
+#[test]
+fn grpc_generate_reused_rid_and_byte_bounds() {
+    use crate::routers::common::copies::tests::hold;
+
+    let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
+        let seen_ids = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            gate_after_first: Some(Arc::clone(&gate)),
+            seen_request_ids: Arc::clone(&seen_ids),
+            ..Default::default()
+        };
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let body = json!({ "model": MODEL, "text": "hi", "rid": "same-rid" });
+        assert_eq!(
+            generate_as(&h, MODEL, body.clone(), None, None).await,
+            http::StatusCode::OK
+        );
+        until("first copy open", || {
+            trial.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(
+            generate_as(&h, MODEL, body, None, None).await,
+            http::StatusCode::OK
+        );
+        until("second copy open concurrently", || {
+            trial.started.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        gate.store(true, Ordering::SeqCst);
+        until("both copies done", || free(h.copies) == (1024, 64 << 20)).await;
+        let ids = seen_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        for id in &ids {
+            assert!(id.starts_with("same-rid-"));
+        }
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let ids = vec![1_u32; 32_768];
+        let rid = "a".repeat(64 << 10);
+        let full = hold(h.copies, 0, (64 << 20) - (220 << 10));
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "input_ids": ids, "rid": rid }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        drop(full);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+}
+
+#[test]
+fn grpc_generate_respects_context_window_retries_presend_and_no_shadow_path() {
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let live_w = worker_builder(h.live_port, RuntimeType::TokenSpeed, "live")
+            .models(vec![ModelCard::new(MODEL).with_context_length(1024)])
+            .build();
+        let small_trial = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .models(vec![ModelCard::new(MODEL).with_context_length(16)])
+            .build();
+        h.registry.register_or_replace(Arc::new(live_w));
+        h.registry.register_or_replace(Arc::new(small_trial));
+        let long_ids = vec![1_u32; 64];
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "input_ids": long_ids }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("small trial dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+
+    let page = page_of(async {
+        let (live, trial) = (
+            GatedScheduler {
+                fail_first: true,
+                ..Default::default()
+            },
+            GatedScheduler::default(),
+        );
+        let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        let retry = RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello" }),
+                None,
+                Some(&retry),
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("single copy finished", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(live.started.load(Ordering::SeqCst), 2);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 1);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let stale_live =
+            under_old_tls(worker_builder(h.live_port, RuntimeType::TokenSpeed, "live"));
+        h.registry.register_or_replace(Arc::new(stale_live));
+        assert_ne!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello" }),
+                None,
+                None
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    let page = page_of(async {
+        let registry = Arc::new(WorkerRegistry::new());
+        let live = GatedScheduler::default();
+        let live_port = spawn_stub(live.clone()).await;
+        reg(&registry, live_port, RuntimeType::TokenSpeed, "live");
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        assert!(policies.copies.get().is_none());
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+        let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("gen");
+        let req: Arc<GenerateRequest> =
+            Arc::new(serde_json::from_value(json!({ "model": MODEL, "text": "hello" })).unwrap());
+        assert_eq!(
+            p.execute_generate(req, None, MODEL.into(), comps, None, None, None)
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
+        assert_eq!(live.started.load(Ordering::SeqCst), 1);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    // Dropping a streaming /generate response body before EOF cancels the in-flight shadow copy
+    // as a client disconnect without charging the trial worker's breaker.
+    let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let live = GatedScheduler {
+            hold_after_first: true,
+            abort_closes_stream: true,
+            ..Default::default()
+        };
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            abort_closes_stream: true,
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        };
+        let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let req: Arc<GenerateRequest> = Arc::new(
+            serde_json::from_value(json!({ "model": MODEL, "text": "hello", "stream": true }))
+                .expect("stream gen req"),
+        );
+        let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("gen");
+        let resp = p
+            .execute_generate(
+                req,
+                None,
+                MODEL.into(),
+                Arc::clone(&h.comps),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        use http_body_util::BodyExt as _;
+        let mut body = resp.into_body();
+        assert!(
+            body.frame().await.is_some(),
+            "read first live SSE frame before client disconnects mid-stream"
+        );
+        until("shadow stream started", || {
+            trial.first_sent.load(Ordering::SeqCst)
+        })
+        .await;
+        drop(body);
+        until("shadow cut settled", || free(h.copies) == (1024, 64 << 20)).await;
+        until("shadow abort rpc sent", || {
+            !aborted.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(
+            h.registry
+                .get_by_url(&trial_url)
+                .expect("trial")
+                .is_available(),
+            "streaming /generate client disconnect must not charge trial breaker"
+        );
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zmq_workers() {
+    use crate::routers::{
+        common::{copies::tests::free_of, placement::Placed},
+        grpc::{
+            context::{
+                ExecutionPlan, RequestContext, RoutingSnapshot as GrpcRoutingSnapshot,
+                WorkerSelection,
+            },
+            proto_wrapper::ProtoRequest,
+        },
+    };
+
+    // 1. shadow: { live_workers: 1 } across 2 live gRPC workers copies requests from exactly 1
+    //    followed live worker and sends 0 copies for the other live worker.
+    let page = page_of(async {
+        let (live1, live2, trial) = (
+            GatedScheduler::default(),
+            GatedScheduler::default(),
+            GatedScheduler::default(),
+        );
+        let (p1, p2, pt) = (
+            spawn_stub(live1.clone()).await,
+            spawn_stub(live2.clone()).await,
+            spawn_stub(trial.clone()).await,
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        let mk_live = |port| {
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build()
+        };
+        let mk_shadow = |port| {
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("smg.ai/shadow", "trial")
+                .build()
+        };
+        registry.register_or_replace(Arc::new(mk_live(p1)));
+        registry.register_or_replace(Arc::new(mk_live(p2)));
+        registry.register_or_replace(Arc::new(mk_shadow(pt)));
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [{
+                "profile": "p",
+                "shadow": { "live_workers": 1 }
+            }]
+        }))
+        .expect("live_workers spec");
+        let stages = StageRegistry::builtin().sending_copies();
+        let copy_stages = StageRegistry::builtin().sending_copies();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let members = Arc::clone(&registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+        #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+        tokio::spawn(task);
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policies.set_engine(engine);
+        let copied = doc.for_copies().expect("copies doc");
+        let c = Copies::of(
+            copied,
+            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Arc::clone(&registry),
+            None,
+            None,
+        );
+        let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+        let h = PipelineHarness {
+            registry,
+            deps,
+            comps,
+            copies,
+            live_port: p1,
+            trial_port: pt,
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                generate_as(
+                    &h,
+                    MODEL,
+                    json!({ "model": MODEL, "text": "hello" }),
+                    None,
+                    None,
+                )
+                .await,
+                http::StatusCode::OK
+            );
+        }
+        assert_eq!(live1.started.load(Ordering::SeqCst), 1);
+        assert_eq!(live2.started.load(Ordering::SeqCst), 1);
+        until("followed live worker copy finished", || {
+            trial.started.load(Ordering::SeqCst) == 1
+                && free_of(h.copies, "trial") == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    // 2. Copy engine receives prompt.tokens from ProtoGenerateRequest::token_ids() so the copy
+    //    engine's scorer receives prompt_tokens > 0 matching live placement.
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let (lp, tp) = (
+            spawn_stub(live.clone()).await,
+            spawn_stub(trial.clone()).await,
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        reg(&registry, lp, RuntimeType::TokenSpeed, "live");
+        reg(&registry, tp, RuntimeType::TokenSpeed, "trial");
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "view": { "labels": ["lane=live", "lane=trial"] },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["record-leases"], "pick": "best" }
+            },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        }))
+        .expect("prompt_tokens spec");
+        let live_seen = Arc::new(LeaseEvents::default());
+        let copy_seen = Arc::new(LeaseEvents::default());
+        let mut stages = StageRegistry::builtin().holding_labels().sending_copies();
+        let mut copy_stages = StageRegistry::builtin().holding_labels().sending_copies();
+        let ls = Arc::clone(&live_seen);
+        stages
+            .scorer("record-leases", move || {
+                Box::new(RecordLeases(Some(Arc::clone(&ls))))
+            })
+            .expect("live scorer");
+        let cs = Arc::clone(&copy_seen);
+        copy_stages
+            .scorer("record-leases", move || {
+                Box::new(RecordLeases(Some(Arc::clone(&cs))))
+            })
+            .expect("copy scorer");
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let members = Arc::clone(&registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+        #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+        tokio::spawn(task);
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policies.set_engine(engine);
+        let copied = doc.for_copies().expect("copies doc");
+        let c = Copies::of(
+            copied,
+            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Arc::clone(&registry),
+            None,
+            None,
+        );
+        let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+        let h = PipelineHarness {
+            registry,
+            deps,
+            comps,
+            copies,
+            live_port: lp,
+            trial_port: tp,
+        };
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "text": "hello world" }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("prompt_tokens copy placed and finished", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let live_tokens = live_seen.prompt_tokens.load(Ordering::SeqCst);
+        let copy_tokens = copy_seen.prompt_tokens.load(Ordering::SeqCst);
+        assert!(live_tokens > 0, "live scorer should receive prompt tokens");
+        assert_eq!(copy_tokens, live_tokens);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    // 3. Direct-ZMQ worker under an IGW/gRPC pipeline counts as unjudged and sends no copy.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let zmq_w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("zmq://127.0.0.1:5555")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("lane", "live")
+                .build(),
+        );
+        let req: Arc<GenerateRequest> = Arc::new(
+            serde_json::from_value(json!({ "model": MODEL, "text": "hello" })).expect("gen req"),
+        );
+        let mut ctx =
+            RequestContext::for_generate(req, None, MODEL.to_owned(), Arc::clone(&h.comps));
+        ctx.state.workers = Some(WorkerSelection::Single {
+            worker: Placed::from(zmq_w),
+        });
+        ctx.state.routing_snapshot = Some(GrpcRoutingSnapshot {
+            context_requirements: ContextRequirements::default(),
+            routing_text: None,
+            prefill_image_prefix: None,
+            rid: None,
+            cache_namespace: None,
+            needs_vision: false,
+            decode_needs_vision: false,
+            language_model_reads_grids: false,
+            cache_partition: Default::default(),
+            runtime_pin: None,
+            compiled_reading: false,
+        });
+        let plan = ExecutionPlan::Single(ProtoRequest::Generate(grpc_req("req-zmq", false)));
+        assert!(
+            h.copies
+                .copy_grpc(&h.deps.policy_registry, &ctx, &plan, None)
+                .is_none(),
+            "direct-ZMQ live worker must not start a gRPC shadow copy"
+        );
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
 }

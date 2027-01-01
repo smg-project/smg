@@ -312,7 +312,7 @@ pub(crate) struct RoutingSnapshot {
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
-    fn of(
+    pub(crate) fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,

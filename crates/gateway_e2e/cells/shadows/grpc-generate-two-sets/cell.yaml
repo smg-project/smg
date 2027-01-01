@@ -1,0 +1,56 @@
+shows: Under a shadow over gRPC, explicit-model native generate requests (collected and streamed) answer from the live set and mirror to the trial set without doubling selection or rate-limit charges, while a model-less generate request counts as unjudged.
+
+workers:
+  - name: live-a
+    wire: grpc
+    args: [--context-length, "65536"]
+  - name: live-b
+    wire: grpc
+    args: [--context-length, "65536"]
+  - name: trial-a
+    wire: grpc
+    args: [--context-length, "32768"]
+  - name: trial-b
+    wire: grpc
+    args: [--context-length, "32768"]
+
+script:
+  - send:
+      as: collected
+      count: 4
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: streamed
+      count: 4
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 }, stream: true }
+  - send:
+      as: nomodel
+      count: 1
+      path: /generate
+      body: { text: hello, sampling_params: { max_new_tokens: 4 } }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, min: 4 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-b}" }, min: 4 }
+  - until:
+      metric: { name: smg_mirror_dropped_total, labels: { binding: "0", reason: unjudged }, min: 1 }
+
+expect:
+  - answers: { of: collected, status: 200, worker: { live-a: 2, live-b: 2 } }
+  - answers: { of: streamed, status: 200, worker: { live-a: 2, live-b: 2 } }
+  - answers: { of: nomodel, status: 200 }
+  - received: { live-a: { min: 4, max: 5 }, live-b: { min: 4, max: 5 }, trial-a: 4, trial-b: 4 }
+  - metric: { name: smg_router_requests_total, is: 9 }
+  - metric: { name: smg_worker_selection_total, is: 9 }
+  - metric:
+      name: smg_mirror_dropped_total
+      labels: { binding: "0", reason: unjudged }
+      is: 1
+  # The budget holds nine requests: a copy that was charged would leave a live
+  # request without one.
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 9

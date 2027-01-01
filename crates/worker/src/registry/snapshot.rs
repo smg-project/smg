@@ -489,7 +489,7 @@ pub struct RoutingSnapshot {
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
-    http_places: FxHashMap<Box<str>, u32>,
+    regular_places: [FxHashMap<Box<str>, u32>; 2],
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -613,11 +613,13 @@ impl Generation for RoutingSnapshot {
                 ((pool, wire), (list, summary))
             })
             .collect();
-        let http_urls = ranks[RoutingPool::HttpRegular.index()].keys();
-        let mut http_urls: Vec<&str> = http_urls.copied().collect();
-        http_urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
-        let http_urls = http_urls.into_iter().map(Into::into);
-        let http_places = http_urls.zip(0..).collect();
+        let places_of = |pool: RoutingPool| -> FxHashMap<Box<str>, u32> {
+            let mut urls: Vec<&str> = ranks[pool.index()].keys().copied().collect();
+            urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
+            urls.into_iter().map(Into::into).zip(0..).collect()
+        };
+        let regular_places =
+            [RoutingPool::HttpRegular, RoutingPool::GrpcPipelineRegular].map(places_of);
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -639,7 +641,7 @@ impl Generation for RoutingSnapshot {
             http_pd_paired,
             on_wire,
             ranks,
-            http_places,
+            regular_places,
             empty,
             sglang_grpc,
             scoped,
@@ -819,11 +821,17 @@ impl RoutingSnapshot {
             .map_or(&[][..], |ranks| &**ranks)
     }
 
-    /// Whether `worker` is one of the first `count` HTTP workers in the order that a hash of their
-    /// addresses gives. The ranks of one address are one worker.
-    pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
-        let place = self.http_places.get(worker.base_url());
-        place.is_some_and(|place| *place < count)
+    /// Whether `worker` is one of the first `count` regular workers of `pool` in the order that a
+    /// hash of their addresses gives. The ranks of one address are one worker.
+    pub fn is_among_the_first(&self, pool: RoutingPool, worker: &dyn Worker, count: u32) -> bool {
+        let slot = match pool {
+            RoutingPool::HttpRegular => 0,
+            RoutingPool::GrpcPipelineRegular => 1,
+            _ => return false,
+        };
+        self.regular_places[slot]
+            .get(worker.base_url())
+            .is_some_and(|&place| place < count)
     }
 
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
@@ -1018,7 +1026,9 @@ mod tests {
             let first = |list: &RoutingSnapshot| -> Vec<bool> {
                 let first = workers.iter();
                 first
-                    .map(|worker| list.is_among_the_first(worker.as_ref(), count))
+                    .map(|worker| {
+                        list.is_among_the_first(RoutingPool::HttpRegular, worker.as_ref(), count)
+                    })
                     .collect()
             };
             assert_eq!(first(&list), first(&turned));
@@ -1036,10 +1046,34 @@ mod tests {
         });
         for followed in [[true, false], [false, true]] {
             let list = RoutingSnapshot::of(two.to_vec().into());
-            let first = |worker: &Arc<dyn Worker>| list.is_among_the_first(worker.as_ref(), 1);
+            let first = |worker: &Arc<dyn Worker>| {
+                list.is_among_the_first(RoutingPool::HttpRegular, worker.as_ref(), 1)
+            };
             assert_eq!(two.each_ref().map(first), followed, "one of one hash");
             two.reverse();
         }
+
+        let grpc_workers: Vec<Arc<dyn Worker>> = ["grpc://a:50051", "grpc://b:50051"]
+            .into_iter()
+            .map(|url| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                )
+            })
+            .collect();
+        let glist = RoutingSnapshot::of(grpc_workers.clone().into());
+        let picked: usize = grpc_workers
+            .iter()
+            .filter(|w| glist.is_among_the_first(RoutingPool::GrpcPipelineRegular, w.as_ref(), 1))
+            .count();
+        assert_eq!(picked, 1, "gRPC regular pool must follow exactly 1 of 2");
+        assert!(
+            !glist.is_among_the_first(RoutingPool::HttpRegular, grpc_workers[0].as_ref(), 2),
+            "gRPC worker must not appear in HttpRegular places"
+        );
     }
 
     #[test]

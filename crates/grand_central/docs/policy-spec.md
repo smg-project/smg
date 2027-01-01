@@ -2731,9 +2731,9 @@ bindings:
 bindings[0].shadow: sending a request's copy to other workers is not in this build
 ```
 
-An SMG gateway sends the copies of requests that its HTTP router places on single workers, and the standalone controller places copies asked with `DecideRequest.mirror`.
+An SMG gateway sends the copies of requests that its HTTP or gRPC router places on single workers, and the standalone controller places copies asked with `DecideRequest.mirror`.
 The words above are what a program that sends none answers.
-That is a gateway under a controller, or one whose only router serves gRPC workers, pairs or a provider.
+That is a gateway under a controller, or one whose only router serves direct ZMQ workers, pairs or a provider.
 A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
@@ -2798,7 +2798,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A request that reaches a followed worker only as a retry gets no copy.
 
 - A data-parallel engine counts as one worker.
-  Its requests get no copy, as under a `percent`, and count as `worker_edit`.
+  Over HTTP, its requests get no copy, as under a `percent`, and count as `worker_edit`.
 
 - A `shadow` with no `labels` writes one of the two.
   `live_workers` stands only where neither the binding nor its `shadow` has `labels`.
@@ -2827,9 +2827,13 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A copy past either bound is dropped before judging.
   Until the gateway has added a missing model, the body counts twice.
 
-- The copy runs to its end, also after the live answer ends.
+- Over HTTP, the copy runs to its end, also after the live answer ends.
   When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
   At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
+
+- Over gRPC, the copy runs after the live answer ends and is cut when the live client leaves.
+  At `--grpc-request-timeout-secs`, it ends as `send_failed` (504).
+  When that flag is 0, a 30-minute cap drops it as `send_failed` without charging.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2839,12 +2843,14 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
-- The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
+- The body of an HTTP copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
-- Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
-  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
+- Over HTTP, compared copies count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow) and record clean answer times.
+  A collected 2xx pair over 64 KiB counts `answer_too_large` once unless cut or dropped.
 
-- To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
+- Over gRPC, copies are judged by the workers' own metrics for now (#15080).
+
+- To compare one HTTP request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
   An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.
 
 - Both lines have the `request_id` that the client got back under `x-request-id`, the [times](metrics.md#the-times-of-an-answer), and the input, cached and output tokens that the gateway reads.
@@ -2870,7 +2876,10 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **Which requests get a copy.**
 
-- **Text:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` over HTTP, and single-prompt `/generate` (naming a model) over gRPC, with text or token ids, sampling, and a response format.
+
+- Over gRPC, both sets must run the same engine type and transport.
+  A copy whose second set runs another engine counts as `other_engine`.
 
 - **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
@@ -2894,16 +2903,17 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
 
 - A request whose model stays `unknown` before placement gets no copy, and counts as `unjudged`.
-  That holds for `/generate` without `model` on a multi-model or untagged fleet, and for an alias to `unknown`.
-  Under a `shadow` without `labels`, only a set of untagged workers counts it.
+  That covers HTTP `/generate` without `model` on a multi-model or untagged fleet, any model-less gRPC `/generate`, and aliases to `unknown`.
+  Under a `shadow` without `labels`, only untagged workers count it.
 
-- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
+- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, multi-prompt gRPC batches, token counts, and non-`/generate` gRPC routes get none.
+  Neither does an `InferencePool` request, a direct-ZMQ request under `--enable-igw`, or a gRPC request whose string stops the gateway matches itself (#15034).
   Each is counted.
 
-- gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
-  Nor is a body that the gateway passes on unread because it is over `--max-buffered-request-bytes` (1 MiB by default): raise it for larger images.
+- Realtime sessions and HTTP audio uploads get none, and are not counted yet.
+  Nor is an HTTP body that the gateway passes on unread because it is over `--max-buffered-request-bytes` (1 MiB by default): raise it for larger images.
 
-- Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
+- Over HTTP, under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
   `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.
 
 **When something changes.**

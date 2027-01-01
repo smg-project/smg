@@ -3,15 +3,23 @@
 //! so for each set of workers that the `shadow` copies to.
 
 use std::{
+    cell::LazyCell,
+    pin::Pin,
     sync::{Arc, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
-use axum::http::{
-    header::{AUTHORIZATION, CONTENT_TYPE},
-    HeaderMap, HeaderValue,
+use axum::{
+    body::Body,
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        HeaderMap, HeaderValue,
+    },
+    response::Response,
 };
 use bytes::Bytes;
+use http_body::{Body as _, Frame, SizeHint};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smg_grand_central::{
@@ -30,7 +38,7 @@ use super::{
     header_utils::apply_forwarded_request_headers,
     placement::{self, Placed, PlacementInputs, RequestEnd, Stated, WireConstraint},
     request_lease::RoutingDerivatives,
-    snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
+    snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
     kv_events::event_monitor::KvEventMonitor,
@@ -38,7 +46,7 @@ use crate::{
     observability::metrics::Metrics,
     policies::{CopyTrees, PolicyRegistry},
     routers::{
-        grpc::{self, utils::route_to_endpoint},
+        grpc::{self, context, utils::route_to_endpoint},
         http::{
             router::untraced,
             usage::{usage_of_whole, StreamUsageObserver},
@@ -133,6 +141,53 @@ impl LiveMirror {
             (s.oversized, s.live_oversized) = (true, true);
         }
     }
+
+    pub(crate) fn end(mirror: &mut Option<Self>, status: &'static str) {
+        if let Some(m) = mirror.take() {
+            m.finish((status, None));
+        }
+    }
+
+    pub(crate) fn attach(mirror: Option<Self>, res: Response) -> Response {
+        let Some(m) = mirror else { return res };
+        if res.body().is_end_stream() {
+            m.finish(("ok", None));
+            return res;
+        }
+        res.map(|b| Body::new(MirrorBody(b, Some(m))))
+    }
+}
+
+struct MirrorBody(Body, Option<LiveMirror>);
+
+impl http_body::Body for MirrorBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let this = self.get_mut();
+        let p = Pin::new(&mut this.0).poll_frame(cx);
+        match &p {
+            Poll::Ready(None) => LiveMirror::end(&mut this.1, "ok"),
+            Poll::Ready(Some(Ok(_))) if this.0.is_end_stream() => {
+                LiveMirror::end(&mut this.1, "ok");
+            }
+            Poll::Ready(Some(Err(_))) => LiveMirror::end(&mut this.1, "error"),
+            _ => {}
+        }
+        p
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.size_hint()
+    }
 }
 
 impl Drop for LiveMirror {
@@ -188,6 +243,11 @@ pub(crate) struct RequestCopy {
     pub(crate) samples: u32,
     /// The live request's ID, where the copy writes its log line.
     pub(crate) logged_id: Option<String>,
+}
+
+fn has_sampling_defaults(worker: &dyn basic::Worker) -> bool {
+    use smg_worker::identity::sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL as KEY;
+    worker.metadata().spec.labels.contains_key(KEY)
 }
 
 impl Copies {
@@ -360,6 +420,113 @@ impl Copies {
         Ok(pair)
     }
 
+    #[inline(never)]
+    pub(crate) fn copy_grpc(
+        &'static self,
+        policies: &Arc<PolicyRegistry>,
+        ctx: &context::RequestContext,
+        plan: &context::ExecutionPlan,
+        timeout: Option<Duration>,
+    ) -> Option<LiveMirror> {
+        use openai_protocol::{
+            common::{GenerationRequest as _, SecondSend},
+            UNKNOWN_MODEL_ID,
+        };
+
+        use crate::routers::{grpc::proto_wrapper as proto, inference_pool::scope_of_meta};
+
+        let workers = ctx.state.workers.as_ref()?;
+        let routing = ctx.state.routing_snapshot.as_ref()?;
+        let (worker, live) = (workers.single()?, policies.engine()?);
+        let model = ctx.input.model_id.as_str();
+        let wire = WireConstraint::of(workers, false, placement::PipelinePin::Any, false, false);
+        let (headers, rid) = (ctx.input.headers.as_ref(), ctx.input.request_type.rid());
+        let (mut ask, s) = (PlacementInputs::default(), Stated::nothing());
+        (ask.headers, ask.rid) = (headers, rid);
+        let list = self.workers.get_canonical_routing_snapshot(model);
+        let to = (model, Some(wire));
+        let copied = placement::with_copy_request(live, &list, policies, to, &ask, s, |r| {
+            live.copied_under(r)
+        })?;
+        let p = RoutingPool::GrpcPipelineRegular;
+        let followed = |n| list.routing().is_among_the_first(p, worker.as_ref(), n);
+        copied.live_workers.is_none_or(followed).then_some(())?;
+        let sets = self.sets((copied.binding, copied.by_labels), model);
+        (!sets.is_empty()).then_some(())?;
+        let named = |m: &str| !m.is_empty() && m != UNKNOWN_MODEL_ID;
+        let gen = match &ctx.input.request_type {
+            context::RequestType::Generate(r) => Some(&**r),
+            _ => None,
+        };
+        let eligible = *worker.connection_mode() == basic::ConnectionMode::Grpc
+            && ctx.state.response.router_stop_obligations.is_empty()
+            && !routing.cache_partition.any()
+            && !has_sampling_defaults(worker.as_ref())
+            && gen.is_some_and(|r| named(model) && r.get_model().is_some_and(named));
+        let reason = match (scope_of_meta(ctx.input.tenant_request_meta.as_ref()), plan) {
+            (Some(_), _) => "inference_pool",
+            (None, _) if !eligible => "unjudged",
+            (None, context::ExecutionPlan::Single(proto::ProtoRequest::Generate(req))) => {
+                let head = headers.into_iter().flatten();
+                let head: usize = head.map(|(k, v)| k.as_str().len() + v.len()).sum();
+                let (text, rk) = (
+                    routing.routing_text.as_deref(),
+                    policies.derive_rid_key(rid),
+                );
+                let id_b = req.request_id().len() + 1 + uuid::fmt::Hyphenated::LENGTH;
+                let extra = text.map_or(0, str::len) + rk.map_or(0, str::len);
+                let held = head + id_b + extra + req.wire_len() + size_of_val(req.token_ids());
+                let ok =
+                    LazyCell::new(|| gen.is_some_and(|r| r.second_send() == SecondSend::Harmless));
+                let derivs = LazyCell::new(|| {
+                    Arc::new(RoutingDerivatives {
+                        text: text.map(str::to_owned),
+                        rid_key: rk.map(str::to_owned),
+                        cache_namespace: routing.cache_namespace,
+                        ..Default::default()
+                    })
+                });
+                let mut slot = None;
+                self.send(
+                    sets,
+                    copied.binding,
+                    (held, None),
+                    policies,
+                    &mut slot,
+                    || {
+                        (*ok).then(|| RequestCopy {
+                            model: model.to_owned(),
+                            edit: 0,
+                            route: "",
+                            headers: headers.cloned().unwrap_or_default(),
+                            body: Bytes::new(),
+                            grpc: Some(Box::new(GrpcCopy(
+                                req.clone(),
+                                wire,
+                                false,
+                                routing.context_requirements,
+                                timeout,
+                            ))),
+                            routing: Arc::clone(&derivs),
+                            rid: rid.map(str::to_owned),
+                            stated: Stated::of_limit(routing.context_requirements.output_tokens()),
+                            is_stream: false,
+                            hides_first_token: false,
+                            samples: 1,
+                            logged_id: None,
+                        })
+                    },
+                );
+                return slot;
+            }
+            _ => "unjudged",
+        };
+        for set in sets {
+            set.dropped(copied.binding, reason);
+        }
+        None
+    }
+
     async fn send_grpc(
         &self,
         placed: &Placed,
@@ -506,7 +673,12 @@ impl RequestCopy {
         let headers = Some(&self.headers);
         let mut inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
-            tokens: self.routing.tokens.as_deref(),
+            tokens: self.routing.tokens.as_deref().or_else(|| {
+                self.grpc
+                    .as_ref()
+                    .map(|g| g.0.token_ids())
+                    .filter(|t| !t.is_empty())
+            }),
             headers,
             rid_key: self.routing.rid_key.as_deref(),
             rid: self.rid.as_deref(),
@@ -570,10 +742,13 @@ impl RequestCopy {
             return Err("stale_tls");
         }
         let key = policies
-            .sticky_key(headers, inputs.rid_key)
+            .sticky_key(headers, self.routing.rid_key.as_deref())
             .map(str::to_owned);
         drop(filter);
         if let Some(mut g) = self.grpc {
+            if has_sampling_defaults(worker.as_ref()) {
+                return Err("unjudged");
+            }
             g.0.set_request_id(suffixed_id(g.0.request_id(), uuid::Uuid::now_v7()));
             drop((self.model, self.body, self.headers, self.logged_id));
             drop((self.routing, self.rid, pair));
