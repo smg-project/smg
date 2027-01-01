@@ -5499,3 +5499,91 @@ async fn hysteresis_reopen_prefers_below_ceiling_worker_over_evicting_full_worke
     assert_eq!(placed.worker.url(), members.workers()[0].url());
     drop((placed, v0, w0, v1, w1, f0, f1));
 }
+
+#[tokio::test]
+async fn hysteresis_reopen_searches_higher_eligible_queue_past_taken_full_victim() {
+    let load_limits = json!({
+        "single": [{ "limit": 60, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let queues = json!([
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+        { "priority": 0, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 16),
+        queues,
+    ));
+    let members = PublishedList::new(pool(2));
+    let place_on = |at: usize, priority: i32, consent: bool| {
+        let run = || single_on(engine, &members, at, priority, None);
+        if consent {
+            engine.preemptible(run)
+        } else {
+            (run(), None)
+        }
+    };
+
+    let f0: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place_on(0, -100, false).0.expect("w0 room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (v_low, w_low) = place_on(0, -100, true);
+    let mut v_low = v_low.expect("w0 60th");
+    v_low.sent(Side::Single);
+    let w_low = w_low.expect("v_low listed in class 0");
+
+    let mut f1: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place_on(1, 0, false).0.expect("w1 room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (v_mid, w_mid) = place_on(1, 0, true);
+    let mut v_mid = v_mid.expect("w1 60th");
+    v_mid.sent(Side::Single);
+    let w_mid = w_mid.expect("v_mid listed in class 1");
+    drop(f1.pop());
+
+    let req = request(100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(t1)) = engine.place(&req).map(|_| ()) else {
+        panic!("closed w0 (60/60) and w1 (59/60 hysteresis) must hold t1");
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let mut turn1 = pin!(engine.turn(t1));
+    assert_eq!(
+        turn1.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "must find class-1 59/60 worker past class-0 TAKEN victim and reopen without eviction"
+    );
+    assert!(put_out(&w_low).is_none(), "class-0 victim must stay alive");
+    assert!(put_out(&w_mid).is_none(), "class-1 victim must stay alive");
+    let mut p1 = engine
+        .place(&request(
+            100,
+            0,
+            Some(t1),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("t1 places on reopened w1");
+    assert_eq!(p1.worker.url(), members.workers()[1].url());
+    p1.sent(Side::Single);
+
+    let Err(Unplaced::Held(t2)) = engine.place(&req).map(|_| ()) else {
+        panic!("both workers back at 60/60 must hold t2");
+    };
+    assert!(
+        put_out(&w_low).is_some(),
+        "when no free reopen exists, fallback must still evict lowest-class TAKEN victim"
+    );
+    assert!(
+        put_out(&w_mid).is_none(),
+        "higher-class victim stays alive when lower-class fallback exists"
+    );
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    drop((p1, v_low, w_low, v_mid, w_mid, f0, f1));
+}

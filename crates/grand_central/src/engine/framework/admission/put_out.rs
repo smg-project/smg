@@ -259,8 +259,8 @@ pub(crate) struct Listed {
     named: Option<AtomicI32>,
 }
 
-const _: () = assert!(BandEntries::LEVELS <= 16);
 const EVICTED_BIT: u8 = 0x80;
+const GUARDED_BIT: u8 = 0x40;
 
 const UNNAMED: i32 = i32::MIN;
 
@@ -298,6 +298,7 @@ impl Listed {
     }
 
     pub(crate) fn guard_added(&self) {
+        self.evicted.fetch_or(GUARDED_BIT, AcqRel);
         self.live_guards.fetch_add(1, SeqCst);
     }
 
@@ -395,24 +396,26 @@ impl Listed {
 
     fn on_workers(&self, pools: u8, f: impl Fn(&Since) -> bool) -> bool {
         let run = |w: Option<&Weak<Since>>| w.and_then(Weak::upgrade).is_some_and(|s| f(&s));
-        let decode = (pools & DECODES != 0)
-            .then(|| self.decode.lock().on.clone())
-            .flatten();
-        (pools & FIRST != 0 && run(self.on.as_ref())) | run(decode.as_ref())
+        let dec = (pools & DECODES != 0).then(|| self.decode.lock().on.clone());
+        (pools & FIRST != 0 && run(self.on.as_ref())) | run(dec.flatten().as_ref())
     }
 
     fn arm_preempt_reopen(&self, level: usize, pools: u8) -> bool {
         let word = EVICTED_BIT | ((pools & (FIRST | DECODES)) << 4) | (level as u8 & 0x0f);
-        self.evicted.store(word, SeqCst);
+        self.evicted.fetch_or(word, SeqCst);
         self.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged())
     }
 
-    pub(crate) fn rearm_preempt_reopen(&self) {
+    pub(crate) fn rearm_preempt_reopen(&self, allow_guarded: bool) {
         let w = self.evicted.load(Acquire);
-        let (pools, lvl) = ((w >> 4) & (FIRST | DECODES), usize::from(w & 0x0f));
-        if w & EVICTED_BIT != 0 {
+        if w & EVICTED_BIT != 0 && (allow_guarded || w & GUARDED_BIT == 0) {
+            let (pools, lvl) = ((w >> 4) & (FIRST | DECODES), usize::from(w & 0x0f));
             self.on_workers(pools, |s| s.set_preempt_reopen(lvl));
         }
+    }
+
+    pub(crate) fn clear_preempt_reopen(&self) {
+        self.evicted.fetch_and(!EVICTED_BIT, SeqCst);
     }
 
     fn clear_holding(&self) {
@@ -716,7 +719,7 @@ impl List {
         by: i32,
         serves: impl Fn(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
-        self.put_out_with(floor, by, |l| serves(l), |_| true, |_| {})
+        self.put_out_with(floor, by, |l| u8::from(serves(l)) * 2, |_| true, |_| {})
     }
 
     /// The walk holds no lock where it ends, so two arrivals may choose one request; a
@@ -726,7 +729,7 @@ impl List {
         &self,
         floor: i32,
         by: i32,
-        serves: impl Fn(&Arc<Listed>) -> bool,
+        serves: impl Fn(&Arc<Listed>) -> u8,
         holds: impl FnOnce(&Listed) -> bool,
         on_evict: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
@@ -744,6 +747,7 @@ impl List {
             return None;
         }
         let mut reach = REACH;
+        let mut settled = false;
         let mut best = Guarded(None);
         for class in 0..self.under(floor) {
             let stands = |shard: &&Shard| {
@@ -764,9 +768,11 @@ impl List {
                 for listed in of_class.iter().rev().take(share.min(reach)) {
                     reach -= 1;
                     let word = listed.mark.word.load(Relaxed);
-                    if word > SENT || !serves(listed) {
+                    let got = if word > SENT { 0 } else { serves(listed) };
+                    if got == 0 {
                         continue;
                     }
+                    settled |= got > 1;
                     let key =
                         |listed: &Listed, word: u8| (word, listed.class, Reverse(listed.turn));
                     let better =
@@ -795,7 +801,7 @@ impl List {
                     break;
                 }
             }
-            if best.0.as_ref().is_some_and(|(_, word)| *word == TAKEN) || reach == 0 {
+            if (settled && best.0.as_ref().is_some_and(|(_, word)| *word == TAKEN)) || reach == 0 {
                 break;
             }
         }
@@ -912,15 +918,14 @@ impl Restated {
     }
 }
 
-type Seen = [Option<(Weak<Since>, u32)>; 2];
+type Seen = [Option<(Weak<Since>, u32, [i64; 3], i64)>; 2];
 
 impl LoadLimits {
-    fn restate_drift(&self, load: &WorkerLoad, level: usize, lacks: bool, next: u32) -> u8 {
-        let over = load.over.load(SeqCst);
-        let dead = load.load_panicked.load(SeqCst)
-            || over & (super::NOT_READY | super::RETIRED) != 0
-            || (lacks && has_room(over & self.queue_rules, level));
-        u8::from(!dead) * (1 + u8::from(next & 1 != 0))
+    fn restate_drift(&self, l: &WorkerLoad, lv: usize, lacks: bool, next: u32) -> u8 {
+        let o = l.over.load(SeqCst);
+        let dead = l.load_panicked.load(SeqCst) || o & (super::NOT_READY | super::RETIRED) != 0;
+        let ok = !dead && !(lacks && has_room(o & self.queue_rules, lv));
+        u8::from(ok) * (1 + u8::from(next & 1 != 0))
     }
 
     fn reopens(
@@ -929,8 +934,8 @@ impl LoadLimits {
         level: usize,
         listed: &Listed,
         off: (i64, i64, i64),
-        (pool, asked, lacks): (usize, Option<Part>, bool),
-    ) -> Result<u32, u8> {
+        (pool, asked, lacks, expect_if): (usize, Option<Part>, bool, Option<i64>),
+    ) -> Result<(u32, i64), u8> {
         let turn = load.restating.load(SeqCst);
         #[cfg(test)]
         super::tests::look::run_the_reopen_step();
@@ -1075,14 +1080,18 @@ impl LoadLimits {
             && (pool != 0
                 || (listed.sent_on(pool) == dispatched
                     && i64::from(listed.live_guards()) == live_guards));
-        if !unchanged {
+        if !unchanged || (!frees && expect_if.is_some_and(|was| was != on_if)) {
             return Err(self.restate_drift(load, level, lacks, next));
         }
-        frees.then_some(turn).ok_or(0)
+        frees.then_some((turn, on_if)).ok_or(0)
     }
 
     pub(crate) fn reads_in_flight(&self) -> bool {
         self.rules.iter().any(|rule| rule.terms.in_flight != 0.0)
+    }
+
+    pub(crate) fn reads_dispatch_credits(&self) -> bool {
+        self.rules.iter().any(LoadLimitRule::reads_dispatch_credits)
     }
 
     pub(crate) fn put_out_list(&self) -> Option<&List> {
@@ -1145,13 +1154,24 @@ impl LoadLimits {
         self.frees_on(listed, pool).0
     }
 
+    fn check_seen(&self, l: &Listed, seen: &Seen, (p, lk, lv): (u8, u8, usize)) -> Option<u8> {
+        (0..2).filter(|i| p & (1 << i) != 0).try_fold(0, |dr, i| {
+            let ((w, turn, was, _), (frees, on)) = (seen[i].as_ref()?, self.frees_on(l, i));
+            let s = on.filter(|s| frees[0] != 0 && std::ptr::eq(Arc::as_ptr(s), w.as_ptr()))?;
+            let now = s.load.restating.load(SeqCst);
+            let d = self.restate_drift(&s.load, lv, lk & (1 << i) != 0, now);
+            let eq = d == 1 && now == *turn;
+            (d != 0).then(|| dr.max(if eq { u8::from(frees != *was) } else { d }))
+        })
+    }
+
     fn gives(
         &self,
         listed: &Listed,
         (lacking, untaken): (u8, u8),
         level: usize,
         arrival: Option<(Part, u8)>,
-        evict: bool,
+        (evict, exp): (bool, Option<&Seen>),
     ) -> Result<Seen, u8> {
         let (mut seen, mut drift, mut failed) = ([None, None], 0_u8, false);
         for (pool, slot) in seen.iter_mut().enumerate() {
@@ -1161,11 +1181,12 @@ impl LoadLimits {
             }
             let ([r, t, l], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
-            let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
+            let e_if = exp.and_then(|s| s[pool].as_ref()).map(|s| s.3);
+            let asked = (pool, arrival.filter(books).map(|(p, _)| p), lacks, e_if);
             let off = if evict { (r, t, l) } else { (0, 0, 0) };
             match on.filter(|_| r != 0) {
                 Some(on) => match self.reopens(&on.load, level, listed, off, asked) {
-                    Ok(turn) => *slot = Some((Arc::downgrade(&on), turn)),
+                    Ok((turn, if_)) => *slot = Some((Arc::downgrade(&on), turn, [r, t, l], if_)),
                     Err(0) => failed = true,
                     Err(d) => drift = drift.max(d),
                 },
@@ -1173,7 +1194,11 @@ impl LoadLimits {
                 None => failed = true,
             }
         }
-        (drift == 0 && !failed).then_some(seen).ok_or(drift)
+        (drift == 0 && !failed).then_some(()).ok_or(drift)?;
+        let cfg = ((lacking | untaken) & (FIRST | DECODES), lacking, level);
+        let d = (!evict).then(|| self.check_seen(listed, &seen, cfg));
+        let ok = d.unwrap_or(Some(0)) == Some(0);
+        ok.then_some(seen).ok_or_else(|| d.flatten().unwrap_or(0))
     }
 
     pub(crate) fn sought(&self, band: i32) -> (bool, bool) {
@@ -1225,35 +1250,31 @@ impl LoadLimits {
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
                 pools.fold((0, 0), |(m, dr), pool| {
                     let mut d = 0;
-                    if self.taken_on(pool, (level, part), Some(&mut d)) {
-                        (m, dr)
-                    } else {
-                        (m | 1 << pool, dr.max(d))
-                    }
+                    let ok = self.taken_on(pool, (level, part), Some(&mut d));
+                    (m | u8::from(!ok) << pool, if ok { dr } else { dr.max(d) })
                 })
             })
         };
-        let off_path = Cell::new(false);
         let first = (0..3).fold(untaken(), |f, _| if f.1 == 1 { untaken() } else { f });
-        (first.1 != 0).then(|| off_path.set(true));
-        let (free, unsure, more) = (RefCell::new(None), RefCell::new(None), Cell::new(false));
+        let off_path = Cell::new(first.1 != 0);
+        let (free, unsure) = (RefCell::new(None), RefCell::new(None));
+        let (more, armed_pools, reopened) = (Cell::new(false), Cell::new(0_u8), Cell::new(false));
         let serves = |listed: &Arc<Listed>| {
-            let ask = |ev| self.gives(listed, (lacking, first.0), level, arrival, ev);
+            let ask = |ev| self.gives(listed, (lacking, first.0), level, arrival, (ev, None));
             let res = ask(true);
             let free_res = (res.is_ok() && free.borrow().is_none()).then(|| ask(false));
             let drifted = matches!(res, Err(1..)) || matches!(free_res, Some(Err(1..)));
-            drifted.then(|| off_path.set(true));
             if matches!(free_res, Some(Ok(_))) {
                 *free.borrow_mut() = Some(Arc::clone(listed));
-            } else if drifted && unsure.borrow().is_none() {
-                *unsure.borrow_mut() = Some(Arc::clone(listed));
             } else if drifted {
-                more.set(true);
+                off_path.set(true);
+                let mut u = unsure.borrow_mut();
+                more.set(more.get() || u.is_some()); // extra drifted candidate may reopen free
+                u.get_or_insert_with(|| Arc::clone(listed));
             }
-            res.is_ok()
+            u8::from(res.is_ok()) * (1 + u8::from(free.borrow().is_some()))
         };
         let deferred = Cell::new(false);
-        let (armed_pools, reopened) = (Cell::new(0_u8), Cell::new(false));
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();
@@ -1268,108 +1289,79 @@ impl LoadLimits {
             if now_lacking != lacking {
                 return false;
             }
-            // Turns before members, as in `fits`, and again after: a scan panic may close one.
-            let (mut now_untaken, mut scan_drift) = untaken();
-            let (after, unbook) = self.lacking_checked(level);
-            unbook.then(|| deferred.set(true));
-            if unbook || after != lacking {
-                return false;
-            }
-            let still_lacking = || {
-                let (last, unbook) = self.lacking_checked(level);
+            let live = || {
+                let (after, unbook) = self.lacking_checked(level);
                 unbook.then(|| deferred.set(true));
-                !unbook && last == lacking && !self.waiting_for_count()
+                !unbook && after == lacking && !self.waiting_for_count()
             };
             let settle = |d: u8| {
-                let ok = still_lacking() && d != 0;
+                let ok = live() && d != 0;
                 (ok && d == 2).then(|| off_path.set(true));
                 ok && d == 1
             };
-            let check = |seen: &Seen, pools: u8| {
-                let mut drift = 0_u8;
-                for pool in (0..2).filter(|p| pools & (1 << p) != 0) {
-                    let (w, turn) = seen[pool].as_ref()?;
-                    let ([req, ..], on) = self.frees_on(listed, pool);
-                    let s = on.filter(|s| req != 0 && std::ptr::eq(Arc::as_ptr(s), w.as_ptr()))?;
-                    let now = s.load.restating.load(SeqCst);
-                    let d = self.restate_drift(&s.load, level, lacking & (1 << pool) != 0, now);
-                    (d != 0).then_some(())?;
-                    drift = drift.max(if d == 2 || now != *turn { d } else { 0 });
+            let reopen = |s: &Seen, ps: u8| {
+                if live() {
+                    let f = |any, p: usize| {
+                        let m = s[p].as_ref()?.0.upgrade()?;
+                        let d = m.set_preempt_reopen(level) && m.rejudged();
+                        let w = m.load.over.load(SeqCst) & self.queue_rules;
+                        (d || has_room(w, level)).then_some(any | d)
+                    };
+                    let ok = (scan_open || !self.hold.entries.sizes_tickets())
+                        && (0..2).filter(|p| ps & (1 << p) != 0).try_fold(false, f) == Some(true);
+                    off_path.set(!ok);
+                    reopened.set(ok);
                 }
-                Some(drift)
+                false
             };
             let guards = || (listed.sent_on(0), listed.live_guards());
             let (mut hit, mut backup) = (free.take(), unsure.take());
-            'attempt: for attempt in 0..4 {
-                if attempt > 0 {
-                    (now_untaken, scan_drift) = untaken();
-                    if !still_lacking() {
-                        return false;
-                    }
+            'attempt: for _ in 0..4 {
+                let (unt, sd) = untaken();
+                match (live(), sd) {
+                    (false, _) => return false,
+                    (_, 1) => continue,
+                    _ => {}
                 }
-                if scan_drift == 1 {
-                    continue;
-                }
-                let pools = (lacking | now_untaken) & (FIRST | DECODES);
-                let probe =
-                    |l: &Listed, ev| self.gives(l, (lacking, now_untaken), level, arrival, ev);
-                let reopen = |l: &Listed| {
-                    off_path.set(false);
-                    reopened
-                        .set(l.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged()));
-                    false
-                };
-                if scan_drift == 2 {
-                    let cands = [hit.as_deref(), backup.as_deref(), Some(listed)];
-                    for l in cands.into_iter().flatten() {
-                        if probe(l, false).is_ok() {
-                            return reopen(l);
-                        }
-                        if !still_lacking() {
-                            return false;
-                        }
-                    }
-                    off_path.set(true);
-                    return false;
-                }
+                let pools = (lacking | unt) & (FIRST | DECODES);
+                let ask = |l: &Listed, e, x| self.gives(l, (lacking, unt), level, arrival, (e, x));
                 while let Some(l) = hit.take().or_else(|| backup.take()) {
-                    match probe(&l, false) {
-                        Ok(_) => return reopen(&l),
-                        Err(0) if still_lacking() => {}
-                        Err(d) if settle(d) => {
+                    match ask(&l, false, None) {
+                        Ok(s) => return reopen(&s, pools),
+                        Err(d) if sd == 0 && settle(d) => {
                             hit = Some(l);
                             continue 'attempt;
                         }
-                        Err(_) => return false,
+                        Err(d) if (d == 0 || sd == 2) && live() => {}
+                        _ => return false,
                     }
                 }
-                let guard_state = guards();
-                let seen = match probe(listed, true) {
+                if sd == 2 {
+                    let ok = ask(listed, false, None).is_ok_and(|s| !reopen(&s, pools));
+                    (!ok && live()).then(|| off_path.set(true));
+                    return false;
+                }
+                let gs = guards();
+                let seen = match ask(listed, true, None) {
                     Ok(seen) => seen,
                     Err(d) if settle(d) => continue,
                     Err(_) => return false,
                 };
-                let Err(f_drift) = probe(listed, false) else {
-                    return reopen(listed);
+                let f_drift = match ask(listed, false, Some(&seen)) {
+                    Ok(s) => return reopen(&s, pools),
+                    Err(d) => d,
                 };
-                // The last look can close a pool by panic, drop a worker, or overlap a restate.
-                let Some(d) = still_lacking().then(|| check(&seen, pools)).flatten() else {
-                    return false;
-                };
-                let d = d.max(u8::from(
-                    f_drift != 0 || (pools & FIRST != 0 && guards() != guard_state),
-                ));
-                if d == 0 && !more.get() {
-                    off_path.set(false);
-                    armed_pools.set(pools);
-                    return true;
-                }
+                let d = live().then(|| self.check_seen(listed, &seen, (pools, lacking, level)));
+                let Some(d) = d.flatten() else { return false };
+                let d = d.max(f_drift.max(u8::from(pools & FIRST != 0 && guards() != gs)));
                 if d != 1 {
-                    off_path.set(true);
-                    return false;
+                    let ok = d == 0 && !more.get();
+                    off_path.set(!ok);
+                    ok.then(|| armed_pools.set(pools));
+                    return ok;
                 }
             }
-            still_lacking().then(|| off_path.set(true));
+            live().then(|| off_path.set(true));
             false
         };
         let Some(out) = list.put_out_with(floor, band, serves, holds, |out| {
@@ -1378,13 +1370,14 @@ impl LoadLimits {
             if reopened.get() {
                 return PutOut::Reopened(None);
             }
+            let retry = !deferred.get() && off_path.get() && !self.waiting_for_count();
+            match retry.then(|| self.lacking_checked(level)) {
+                Some((_, true)) => deferred.set(true),
+                Some((n, false)) if n != 0 && n & !lacking == 0 => return PutOut::OffPath,
+                _ => {}
+            }
             return if deferred.get() {
                 PutOut::Deferred
-            } else if off_path.get()
-                && !self.waiting_for_count()
-                && self.lacking_checked(level) == (lacking, false)
-            {
-                PutOut::OffPath
             } else {
                 PutOut::None
             };

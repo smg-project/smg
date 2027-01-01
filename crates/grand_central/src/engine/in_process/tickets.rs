@@ -3447,19 +3447,20 @@ impl Tickets {
                     }
                     if matches!(outcome, PutOut::Reopened(_)) {
                         let mut file = self.file.lock();
+                        if !scan_open && room.entries().sizes_tickets() {
+                            (file.under == lent).then(|| file.turned.defer_key(&adm, &model));
+                            return;
+                        }
                         let prev = file.head_of(&adm, &model);
                         file.wake(&adm, &model, room, room.entries().passes(), lent, now);
                         file.arm_promoted_for(&adm, &model, prev, lent);
-                        let next = file
-                            .deferred_for(&adm, &model, room, lent, now)
-                            .and_then(|n| {
-                                file.claim_deferred_seek(n, lent, room, now).map(|s| (n, s))
-                            });
+                        let next = file.deferred_for(&adm, &model, room, lent, now);
                         drop(file);
-                        if let Some(next) = next {
-                            (id, seeker) = next;
-                            continue;
-                        }
+                        let Some(n) = next else { return };
+                        let next = self.file.lock().claim_deferred_seek(n, lent, room, now);
+                        let Some(s) = next else { return };
+                        (id, seeker) = (n, s);
+                        continue;
                     }
                     return;
                 }

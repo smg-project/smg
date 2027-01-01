@@ -1107,7 +1107,7 @@ async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_
         ))
     };
 
-    let _filler = placed_guard(
+    let filler = placed_guard(
         place(-100, None)
             .map(Placement::kept)
             .expect("filler places"),
@@ -1151,7 +1151,7 @@ async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_
     assert!(!woke2.0.load(Ordering::SeqCst), "only one turn is handed");
     assert!(!room_is_owed(engine), "handed turn leaves nothing owed");
 
-    let _g_hi1 = placed_guard(place(-5, Some(ticket1)).expect("ticket1 places"));
+    let g_hi1 = placed_guard(place(-5, Some(ticket1)).expect("ticket1 places"));
     engine.reported(&zero_load_snapshot(&list), Instant::now());
     assert!(
         !woke2.0.load(Ordering::SeqCst),
@@ -1167,6 +1167,106 @@ async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_
         !room_is_owed(engine),
         "retained RequestEnd drop after wake must leave no turn owed"
     );
+
+    drop(filler);
+    assert!(
+        !woke2.0.load(Ordering::SeqCst),
+        "ordinary drop after retained RequestEnd must respect 25% reopen mark at 1/2"
+    );
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+    drop(g_hi1);
+    assert!(
+        woke2.0.load(Ordering::SeqCst),
+        "dropping to 0/2 must cross 25% reopen mark and wake ticket2"
+    );
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+}
+
+#[tokio::test]
+async fn first_fit_reopen_on_request_path_defers_wake_to_upkeep_without_inline_book_scan() {
+    let spec = queued(
+        random_spec(
+            1,
+            json!({
+                "single": [{
+                    "limit": 2,
+                    "reopen_at_percent": 25,
+                    "metrics": [{ "name": "candidate.in_flight" }]
+                }]
+            }),
+            4,
+        ),
+        json!([
+            {
+                "priority": -1,
+                "size": 4,
+                "timeout_ms": 30_000,
+                "order": "first-fit",
+                "can_preempt": true
+            },
+            {
+                "priority": -100,
+                "size": 4,
+                "timeout_ms": 30_000,
+                "preemptible": "before_first_byte"
+            }
+        ]),
+    );
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let filler = placed_guard(place(-100, None).map(Placement::kept).expect("filler"));
+    let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
+    let g_victim = placed_guard(victim.expect("victim places"));
+    let preempted = preempted.expect("victim listed");
+    engine.reported(&zero_load_snapshot(&list), Instant::now());
+    drop(filler);
+
+    let wake_orders = engine.ticket_wake();
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let Err(Unplaced::Held(t1)) = place(-5, None) else {
+        panic!("worker closed in hysteresis at 1/2 must hold first-fit arrival");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    assert!(
+        turn1.as_mut().poll(&mut noop_cx).is_pending(),
+        "request-path first-fit reopen must defer wake to upkeep instead of scanning under file lock"
+    );
+    assert!(
+        pin!(wake_orders.notified()).poll(&mut noop_cx).is_ready(),
+        "deferred first-fit reopen must notify upkeep"
+    );
+    assert!(
+        pin!(preempted.preempted()).poll(&mut noop_cx).is_pending(),
+        "victim on hysteresis worker must stay alive"
+    );
+
+    engine.wake_tickets(Instant::now());
+    assert_eq!(
+        turn1.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "upkeep wake_tickets must reopen hysteresis worker and wake first-fit ticket"
+    );
+    assert!(
+        pin!(preempted.preempted()).poll(&mut noop_cx).is_pending(),
+        "upkeep hysteresis reopen must not evict victim"
+    );
+    let g_hi = placed_guard(
+        place(-5, Some(t1))
+            .map(Placement::kept)
+            .expect("t1 places after upkeep reopen"),
+    );
+    drop((g_hi, g_victim));
 }
 
 #[tokio::test]

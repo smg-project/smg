@@ -56,7 +56,7 @@ impl List {
         serves: impl Fn(&Listed) -> bool,
         holds: impl FnOnce(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
-        self.put_out_with(floor, by, |l| serves(l), holds, |_| {})
+        self.put_out_with(floor, by, |l| u8::from(serves(l)) * 2, holds, |_| {})
     }
 }
 
@@ -590,7 +590,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     let level = limits.hold.entries.level_of(0);
     assert!(
         limits
-            .gives(&listed, (DECODES, 0), level, None, true)
+            .gives(&listed, (DECODES, 0), level, None, (true, None))
             .is_err(),
         "initial (A, 90) listing cannot reopen B"
     );
@@ -613,13 +613,13 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     };
     assert!(
         limits
-            .gives(&listed, (DECODES, 0), level, None, true)
+            .gives(&listed, (DECODES, 0), level, None, (true, None))
             .is_ok(),
         "mismatched (B, 90) state leaves 30 < 100 and reopens B"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
     assert!(limits
-        .gives(&listed, (DECODES, 0), level, None, true)
+        .gives(&listed, (DECODES, 0), level, None, (true, None))
         .is_err());
     assert_decode(&listed, &worker_a, 90, "set_decode returns to (A, 90)");
 
@@ -632,7 +632,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     );
     assert!(
         limits
-            .gives(&listed, (DECODES, 0), level, None, true)
+            .gives(&listed, (DECODES, 0), level, None, (true, None))
             .is_err(),
         "consistent (B, 20) leaves 100 >= 100 tokens on B"
     );
@@ -657,7 +657,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         .expect("mirror listed");
     assert!(
         limits
-            .gives(&mirror, (DECODES, 0), level, None, true)
+            .gives(&mirror, (DECODES, 0), level, None, (true, None))
             .is_err(),
         "initial (B, 20) listing leaves 100 >= 100 tokens on B"
     );
@@ -670,7 +670,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     );
     assert!(
         limits
-            .gives(&mirror, (DECODES, 0), level, None, true)
+            .gives(&mirror, (DECODES, 0), level, None, (true, None))
             .is_err(),
         "moved (A, 90) listing cannot reopen B"
     );
@@ -687,10 +687,10 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
             started.wait();
             while !stop.load(Acquire) {
                 if limits
-                    .gives(&listed, (DECODES, 0), level, None, true)
+                    .gives(&listed, (DECODES, 0), level, None, (true, None))
                     .is_ok()
                     || limits
-                        .gives(&mirror, (DECODES, 0), level, None, true)
+                        .gives(&mirror, (DECODES, 0), level, None, (true, None))
                         .is_ok()
                 {
                     saw_bad.store(true, Ordering::Release);

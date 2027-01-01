@@ -390,16 +390,14 @@ impl LoadLimits {
         if !has_room(word, level) {
             return false;
         }
-        let finish = |next: u32| {
-            if let Some(d) = drift {
+        let finish = |next: u32| match drift {
+            Some(d) => {
                 let over = load.over.load(SeqCst);
                 let word = plain.map_or_else(|| self.usable_word(over), |m| over & m);
-                if has_room(word, level) {
-                    *d = (*d).max(1 + u8::from(next & 1 != 0));
-                }
-                return false;
+                has_room(word, level).then(|| *d = (*d).max(1 + u8::from(next & 1 != 0)));
+                false
             }
-            self.takes_after_restate(load, pool, (level, part), next)
+            None => self.takes_after_restate(load, pool, (level, part), next),
         };
         if turn & 1 != 0 {
             return finish(load.restating.load(SeqCst));

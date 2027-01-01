@@ -389,17 +389,13 @@ impl LoadLimits {
         fits(load, mark, beside) && (under(at, bound, beside) || covered)
     }
 
-    pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, preempt: u16, over: u64) {
-        if preempt == 0 {
-            return;
-        }
-        let word = over & self.queue_rules;
-        let done = (0..self.hold.entries.levels())
-            .filter(|&level| preempt & (1 << level) != 0 && has_room(word, level))
-            .fold(0_u16, |bits, level| bits | (1 << level));
-        if done != 0 {
-            load.preempt_reopen.fetch_and(!done, SeqCst);
-        }
+    pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, p: u16, over: u64) {
+        let w = over & self.queue_rules;
+        let n = usize::from(p != 0) * self.hold.entries.levels();
+        let done = (0..n)
+            .filter(|&l| p & (1 << l) != 0 && has_room(w, l))
+            .fold(0_u16, |b, l| b | (1 << l));
+        (done != 0).then(|| load.preempt_reopen.fetch_and(!done, SeqCst));
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
@@ -1275,14 +1271,11 @@ impl Since {
         self.memberships.store(2, SeqCst);
     }
 
-    pub(super) fn set_preempt_reopen(&self, level: usize) -> bool {
-        let _judging = self.load.judging.lock();
-        let over = self.load.over.load(SeqCst);
-        let arm = over & (NOT_READY | RETIRED) == 0
-            && !has_room(over & self.load_limits.queue_rules, level);
-        if arm {
-            self.load.preempt_reopen.fetch_or(1_u16 << level, SeqCst);
-        }
+    pub(super) fn set_preempt_reopen(&self, l: usize) -> bool {
+        let _j = self.load.judging.lock();
+        let o = self.load.over.load(SeqCst);
+        let arm = o & (NOT_READY | RETIRED) == 0 && !has_room(o & self.load_limits.queue_rules, l);
+        arm.then(|| self.load.preempt_reopen.fetch_or(1_u16 << l, SeqCst));
         arm
     }
 

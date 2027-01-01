@@ -2204,12 +2204,8 @@ impl Held {
                 }
             }
             let judging = load.judging.lock();
-            let preempt = if ready {
-                load.preempt_reopen.load(SeqCst)
-            } else {
-                load.preempt_reopen.store(0, SeqCst);
-                0
-            };
+            (!ready).then(|| load.preempt_reopen.store(0, SeqCst));
+            let preempt = load.preempt_reopen.load(SeqCst);
             for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
                 if rule.pool != pool {
                     continue;

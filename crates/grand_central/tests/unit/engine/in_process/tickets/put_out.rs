@@ -1883,3 +1883,162 @@ fn upkeep_off_path_busy_restate_leaves_seek_deferred_without_self_notifying() {
         );
     }
 }
+
+#[test]
+fn reopened_wake_canceling_promoted_ticket_synchronously_does_not_evict_for_it() {
+    use std::{
+        future::Future,
+        rc::Rc,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Wake, Waker},
+    };
+
+    thread_local! {
+        static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    struct CancelOnWake(AtomicBool);
+
+    impl Wake for CancelOnWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, SeqCst);
+            if let Some(f) = ON_WAKE.with(RefCell::take) {
+                f();
+            }
+        }
+    }
+
+    struct ReopenOnce<'a> {
+        pool: &'a Pool,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for ReopenOnce<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == 1 {
+                self.pool.free.set(1);
+                return PutOut::Reopened(None);
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = Rc::new(full(entries));
+    let tickets = Rc::new(Tickets::default());
+    let now = Instant::now();
+    spec.pool().unbooking.set(true);
+    let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &*spec, now));
+    let t2 = held(tickets.admit(&asked(-5, 2), spec.pool(), &*spec, now));
+    spec.pool().unbooking.set(false);
+
+    let tickets_cb = Rc::clone(&tickets);
+    let spec_cb = Rc::clone(&spec);
+    ON_WAKE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            assert!(tickets_cb.give_up(t2, &*spec_cb, now));
+        }));
+    });
+    let on_wake = Arc::new(CancelOnWake(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&on_wake));
+    let mut cx = Context::from_waker(&waker);
+    let waiter1 = Arc::clone(&tickets.file.lock().tickets[&t1].waiter);
+    let mut notified1 = std::pin::pin!(waiter1.wake.notified());
+    assert!(notified1.as_mut().poll(&mut cx).is_pending());
+
+    let calls = Cell::new(0);
+    let hook = ReopenOnce {
+        pool: spec.pool(),
+        calls: &calls,
+    };
+    tickets.seek_deferred_on(t1, spec.number(), &hook, now);
+    drop(ON_WAKE.with(RefCell::take));
+
+    assert!(
+        on_wake.0.load(SeqCst),
+        "synchronous wake of t1 must cancel promoted ticket t2 before t2's seek runs"
+    );
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+    assert_eq!(
+        calls.get(),
+        1,
+        "canceled promoted ticket t2 must not execute a second put_out_checked eviction"
+    );
+}
