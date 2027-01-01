@@ -693,11 +693,11 @@ impl LeaseHand {
 
     pub(crate) fn release_unlisted(
         &self,
-        pages: &Pages,
+        pages: &mut Pages,
         states_all: bool,
         replaced: impl Fn() -> bool,
-    ) {
-        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced);
+    ) -> usize {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced)
     }
 
     pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {

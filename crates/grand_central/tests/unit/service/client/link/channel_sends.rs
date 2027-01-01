@@ -1544,7 +1544,7 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
         assert_eq!(MemoryStore::live(&store, gateway), 1);
         assert_eq!(
             store.dispatched_sides(gateway, true),
-            vec![(LeaseId(lease_id), Some(TrackedSide::Prefill))]
+            vec![(LeaseId(lease_id), Some(TrackedSide::Prefill), false)]
         );
 
         // Drop first session so controller enters grace period.
@@ -4676,7 +4676,7 @@ async fn session_cancelled_provisional_decode_after_ended_prefill_frees_controll
         assert_eq!(MemoryStore::live(&store, gateway), 1);
         assert_eq!(
             store.dispatched_sides(gateway, true),
-            vec![(LeaseId(lease_id), Some(TrackedSide::Prefill))]
+            vec![(LeaseId(lease_id), Some(TrackedSide::Prefill), false)]
         );
 
         drop(first_tx);

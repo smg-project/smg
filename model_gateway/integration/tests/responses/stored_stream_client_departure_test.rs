@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     body::{to_bytes, Body},
@@ -15,7 +12,6 @@ use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::{json, Value};
 use smg::{
     config::{RouterConfig, RoutingMode},
-    observability::metrics::{start_prometheus, PrometheusConfig},
     routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory},
 };
 use smg_test_harness::{held_worker::HeldWorker, scripted_tokenizer::ScriptedTokenizer};
@@ -23,7 +19,7 @@ use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use crate::common;
+use crate::{common, metrics::recorder};
 
 const MODEL: &str = "responses-departure-model";
 /// A label no other test of the binary uses: the shared recorder's count is read as a delta.
@@ -328,20 +324,6 @@ fn tool_loop_request(server_url: &str, model: &str) -> Request<Body> {
             .to_string(),
         ))
         .unwrap()
-}
-
-/// Installed on the first call because a second install panics; shared by every test of the binary.
-fn recorder() -> PrometheusHandle {
-    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-    HANDLE
-        .get_or_init(|| {
-            start_prometheus(PrometheusConfig {
-                port: 0,
-                host: "127.0.0.1".to_string(),
-                duration_buckets: None,
-            })
-        })
-        .clone()
 }
 
 fn counted_tool_calls(handle: &PrometheusHandle, model: &str) -> u64 {

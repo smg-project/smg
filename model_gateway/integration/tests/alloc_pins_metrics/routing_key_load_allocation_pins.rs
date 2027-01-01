@@ -1,74 +1,22 @@
 //! For sticky keys from the routing header or derived from `rid`, count both acquisition
 //! and release of `WorkerLoadGuard`. Benchmark noise can hide an extra map key.
-//! A separate executable lets the test own the global allocator and install the gateway's
-//! metrics recorder under Tokio.
 
 #![expect(
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
 )]
-#![expect(
-    unsafe_code,
-    reason = "a counting global allocator is the only way to see what a request's bookkeeping allocated"
-)]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    sync::{Arc, OnceLock},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
-use metrics_exporter_prometheus::PrometheusHandle;
-use smg::{
-    observability::metrics::{start_prometheus, PrometheusConfig},
-    routers::{
-        common::header_utils::extract_routing_key, grpc::backend_client::BasicWorkerBuilder,
-    },
+use smg::routers::{
+    common::header_utils::extract_routing_key, grpc::backend_client::BasicWorkerBuilder,
 };
 use smg_worker::{
     identity::basic::{Worker, WorkerLoadGuard, WorkerType},
     metrics::writers::{Metrics, WorkerHandles},
 };
 
-thread_local! {
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
-fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
-    let before = CALLS.with(Cell::get);
-    let out = work();
-    (out, CALLS.with(Cell::get) - before)
-}
-
-fn install_recorder() {
-    static RECORDER: OnceLock<PrometheusHandle> = OnceLock::new();
-    RECORDER.get_or_init(|| start_prometheus(PrometheusConfig::default()));
-}
+use crate::{allocations_during, install_recorder};
 
 const WORKER_URL: &str = "http://engine-a:8000";
 const KEY: &str = "session-a";

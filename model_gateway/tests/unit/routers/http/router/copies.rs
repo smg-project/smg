@@ -41,7 +41,10 @@ use crate::{
         common::{
             bench_support::thread_allocated_bytes,
             copies::{
-                tests::{copy_tree_chars, free, free_of, hold, hold_in, is_oversized},
+                tests::{
+                    copy_tree_chars, free, free_of, hold, hold_in, is_oversized, mirror_answer_in,
+                    mirror_count_in, mirror_rows,
+                },
                 MAX_SETS,
             },
             placement::tests::engine_registry,
@@ -520,9 +523,7 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
         ("flags", "live"),
         ("flags", "shadow"),
     ] {
-        let row = format!(
-            r#"smg_mirror_answers_total{{model="m",binding="0",set="{set}",side="{side}",outcome="ok"}} 2"#
-        );
+        let row = mirror_answer_in(("m", set), side, "ok", 2);
         assert!(page.contains(&row), "{row}\n{page}");
     }
 }
@@ -746,24 +747,12 @@ fn a_copy_counts_its_headers_and_its_request_id_as_held() {
     }
 }
 
-fn mirror_rows(page: &str, family: &str) -> Vec<String> {
-    let mut rows: Vec<String> = page
-        .lines()
-        .filter(|row| row.starts_with(family))
-        .map(str::to_owned)
-        .collect();
-    rows.sort_unstable();
-    rows
-}
-
 fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
-    format!(
-        r#"smg_mirror_answers_total{{model="m",binding="0",side="{side}",outcome="{outcome}"}} {count}"#
-    )
+    mirror_answer_in(("m", ""), side, outcome, count)
 }
 
 fn mirror_count(family: &str, side: &str, count: u32) -> String {
-    format!(r#"{family}_count{{model="m",binding="0",side="{side}"}} {count}"#)
+    mirror_count_in(("m", ""), family, side, count)
 }
 
 #[test]
@@ -2226,8 +2215,8 @@ fn collected_comparison_is_independent_across_named_shadow_sets() {
     assert_eq!(
         mirror_rows(&page, "smg_mirror_answers_total{"),
         [
-            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="live",outcome="ok"} 1"#,
-            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="shadow",outcome="ok"} 1"#,
+            mirror_answer_in(("m", "small"), "live", "ok", 1),
+            mirror_answer_in(("m", "small"), "shadow", "ok", 1),
         ]
     );
 
