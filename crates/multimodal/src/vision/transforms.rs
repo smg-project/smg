@@ -4,7 +4,10 @@ use std::{
     cell::RefCell,
     f64::consts::PI,
     ops::Range,
-    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard, TryLockError},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, TryLockError,
+    },
 };
 
 use fast_image_resize::{
@@ -677,6 +680,25 @@ impl Buffers {
     }
 }
 
+fn try_reserve_or_refuse<T>(v: &mut Vec<T>, n: usize, refused: Option<&AtomicBool>) -> bool {
+    refused.is_none_or(|r| {
+        v.try_reserve_exact(n)
+            .map_err(|_| r.store(true, Ordering::Relaxed))
+            .is_ok()
+    })
+}
+
+fn zeroed_i32(len: usize, refused: Option<&AtomicBool>) -> Option<Vec<i32>> {
+    if refused.is_none() {
+        return Some(vec![0_i32; len]);
+    }
+    let mut v = Vec::new();
+    try_reserve_or_refuse(&mut v, len, refused).then(|| {
+        v.resize(len, 0);
+        v
+    })
+}
+
 fn plain_f32(len: usize) -> Vec<f32> {
     let mut buffer = Vec::with_capacity(len);
     buffer.resize(len, 0.0);
@@ -1264,17 +1286,35 @@ impl Avx512Taps {
 )]
 struct BandScratch {
     bytes: Vec<u8>,
+    fallible: bool,
+    refused: bool,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl BandScratch {
-    /// `len` bytes, zeroed when the length is new to this scratch.
-    fn bytes(&mut self, len: usize) -> &mut [u8] {
+    fn try_prepare(&mut self, refused: Option<&AtomicBool>, len: usize) -> bool {
+        self.fallible = refused.is_some();
+        try_reserve_or_refuse(&mut self.bytes, len, refused)
+    }
+
+    fn flush_refused(&self, refused: Option<&AtomicBool>) -> bool {
+        if let (true, Some(r)) = (self.refused, refused) {
+            r.store(true, Ordering::Relaxed);
+        }
+        self.refused
+    }
+
+    /// `len` bytes, zeroed when the length is new to this scratch; returns `None` on fallible OOM.
+    fn bytes(&mut self, len: usize) -> Option<&mut [u8]> {
         if self.bytes.len() != len {
             self.bytes.clear();
+            if self.fallible && self.bytes.try_reserve_exact(len).is_err() {
+                self.refused = true;
+                return None;
+            }
             self.bytes.resize(len, 0);
         }
-        &mut self.bytes
+        Some(&mut self.bytes)
     }
 }
 
@@ -1315,6 +1355,17 @@ impl WidthPass {
             WidthArm::Avx2 => Self::Avx2(SplitTaps::of_width::<C>(kernel)),
             #[cfg(target_arch = "x86_64")]
             WidthArm::Avx512 => Self::Avx512(Avx512Taps::new::<C>(kernel)),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn scratch_need<const C: usize>(&self, in_w: usize) -> usize {
+        let row_in = in_w.saturating_mul(C);
+        match self {
+            Self::Portable => 0,
+            Self::Avx2(_) => 4_usize.saturating_mul(row_in.saturating_add(64).max(in_w * 2 + 32)),
+            Self::Avx512(Avx512Taps::Groups(g)) => g.scratch_len(row_in),
+            Self::Avx512(Avx512Taps::Long(l)) => l.scratch_len(row_in),
         }
     }
 
@@ -1408,6 +1459,7 @@ fn split_tap(tap: i32) -> (i16, i16) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Default)]
 struct SplitTaps {
     hi: Vec<i32>,
     lo: Vec<i32>,
@@ -1461,7 +1513,8 @@ fn four_start<const C: usize>(
 impl SplitTaps {
     fn of_width<const C: usize>(kernel: &FixedKernel) -> Self {
         let whole_step = if C == 1 { 16 } else { 4 };
-        let mut split = Self::build(kernel, 0, kernel.bounds.len(), 4, whole_step, C != 1);
+        let n = kernel.bounds.len();
+        let mut split = Self::build(kernel, 0, n, 4, whole_step, C != 1, None);
         if split.whole && C != 1 {
             let pairs = split.pairs;
             let mut wide = Vec::with_capacity(kernel.bounds.len().div_ceil(2) * pairs * 8);
@@ -1482,6 +1535,7 @@ impl SplitTaps {
         split
     }
 
+    #[cfg(test)]
     fn new(
         kernel: &FixedKernel,
         first: usize,
@@ -1489,7 +1543,7 @@ impl SplitTaps {
         step: usize,
         whole_step: usize,
     ) -> Self {
-        Self::build(kernel, first, count, step, whole_step, false)
+        Self::build(kernel, first, count, step, whole_step, false, None)
     }
 
     fn build(
@@ -1499,6 +1553,7 @@ impl SplitTaps {
         step: usize,
         whole_step: usize,
         interleave: bool,
+        refused: Option<&AtomicBool>,
     ) -> Self {
         let outputs = kernel.taps.rows(first..first + count);
         let longest = outputs.clone().map(<[i32]>::len).max().unwrap_or(0);
@@ -1508,7 +1563,9 @@ impl SplitTaps {
             .all(|&tap| i16::try_from(tap).is_ok());
         if whole {
             let pairs = longest.max(1).next_multiple_of(whole_step) / 2;
-            let mut lo = vec![0_i32; count * pairs];
+            let Some(mut lo) = zeroed_i32(count * pairs, refused) else {
+                return Self::default();
+            };
             for (lo, taps) in lo.chunks_exact_mut(pairs).zip(outputs) {
                 for (lo, pair) in lo.iter_mut().zip(taps.chunks(2)) {
                     *lo = lane_pair(pair[0] as i16, pair.get(1).map_or(0, |&tap| tap as i16));
@@ -1525,7 +1582,9 @@ impl SplitTaps {
         }
         let pairs = longest.max(1).next_multiple_of(step) / 2;
         if interleave {
-            let mut lo = vec![0_i32; count * 2 * pairs];
+            let Some(mut lo) = zeroed_i32(count * 2 * pairs, refused) else {
+                return Self::default();
+            };
             for (dst, taps) in lo.chunks_exact_mut(2 * pairs).zip(outputs) {
                 for (slot, pair) in dst.as_chunks_mut::<2>().0.iter_mut().zip(taps.chunks(2)) {
                     let (hi0, lo0) = split_tap(pair[0]);
@@ -1543,8 +1602,12 @@ impl SplitTaps {
                 whole,
             };
         }
-        let mut hi = vec![0_i32; count * pairs];
-        let mut lo = vec![0_i32; count * pairs];
+        let (Some(mut hi), Some(mut lo)) = (
+            zeroed_i32(count * pairs, refused),
+            zeroed_i32(count * pairs, refused),
+        ) else {
+            return Self::default();
+        };
         for ((hi, lo), taps) in hi
             .chunks_exact_mut(pairs)
             .zip(lo.chunks_exact_mut(pairs))
@@ -1606,6 +1669,10 @@ struct GroupTaps {
 #[cfg(target_arch = "x86_64")]
 impl GroupTaps {
     const WINDOW: usize = 128;
+
+    fn scratch_len(&self, row_in: usize) -> usize {
+        avx512::ROWS * (self.tail.min(row_in) + Self::WINDOW)
+    }
 
     fn new<const C: usize>(kernel: &FixedKernel) -> Option<Self> {
         let count = kernel.bounds.len();
@@ -1700,6 +1767,10 @@ impl LongTaps {
     const LOAD: usize = 64;
     const GROUP_FLOOR: usize = 2;
 
+    fn scratch_len(&self, row_in: usize) -> usize {
+        avx512::ROWS * (self.tail.min(row_in) + Self::LOAD)
+    }
+
     fn new<const C: usize>(kernel: &FixedKernel) -> Self {
         let longest = kernel
             .taps
@@ -1733,6 +1804,7 @@ impl LongTaps {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Default)]
 struct ChunkTaps {
     words: Vec<i32>,
     steps: usize,
@@ -1740,7 +1812,7 @@ struct ChunkTaps {
 
 #[cfg(target_arch = "x86_64")]
 impl ChunkTaps {
-    fn new(kernel: &FixedKernel, first: usize, count: usize) -> Self {
+    fn new(kernel: &FixedKernel, first: usize, count: usize, refused: Option<&AtomicBool>) -> Self {
         let outputs = kernel.taps.rows(first..first + count);
         let steps = outputs
             .clone()
@@ -1749,7 +1821,9 @@ impl ChunkTaps {
             .unwrap_or(0)
             .max(1)
             .div_ceil(4);
-        let mut words = vec![0_i32; count * steps * 3];
+        let Some(mut words) = zeroed_i32(count * steps * 3, refused) else {
+            return Self::default();
+        };
         for (words, taps) in words.chunks_exact_mut(steps * 3).zip(outputs) {
             for (k, &tap) in taps.iter().enumerate() {
                 for (level, chunk) in tap_chunks(tap).into_iter().enumerate() {
@@ -1768,9 +1842,12 @@ fn pil_v_band(
     row_len: usize,
     y0: usize,
     band: &mut [u8],
+    refused: Option<&AtomicBool>,
 ) {
     let half = kernel.half();
-    let mut sums = vec![0_i32; row_len];
+    let Some(mut sums) = zeroed_i32(row_len, refused) else {
+        return;
+    };
     for (i, out_row) in band.chunks_exact_mut(row_len).enumerate() {
         let (start, n) = kernel.bounds[y0 + i];
         let start = start - first_row;
@@ -1813,6 +1890,11 @@ impl HeightPass {
         Self::Portable
     }
 
+    #[cfg(test)]
+    fn rows(self, s: &[u8], f: usize, k: &FixedKernel, r: usize, y: usize, b: &mut [u8]) {
+        self.rows_in(s, f, k, r, y, b, None);
+    }
+
     #[cfg_attr(
         target_arch = "x86_64",
         expect(
@@ -1820,7 +1902,8 @@ impl HeightPass {
             reason = "the target-feature function runs only after this function detected its features"
         )
     )]
-    fn rows(
+    #[expect(clippy::too_many_arguments, reason = "carries fallible buffer policy")]
+    fn rows_in(
         self,
         src: &[u8],
         first_row: usize,
@@ -1828,9 +1911,10 @@ impl HeightPass {
         row_len: usize,
         y0: usize,
         band: &mut [u8],
+        refused: Option<&AtomicBool>,
     ) {
         match self {
-            Self::Portable => pil_v_band(src, first_row, kernel, row_len, y0, band),
+            Self::Portable => pil_v_band(src, first_row, kernel, row_len, y0, band, refused),
             #[cfg(target_arch = "x86_64")]
             Self::Avx2 => {
                 if row_len == 1 {
@@ -1847,9 +1931,13 @@ impl HeightPass {
                     return;
                 }
                 if row_len < 32 || !std::arch::is_x86_feature_detected!("avx2") {
-                    return pil_v_band(src, first_row, kernel, row_len, y0, band);
+                    return pil_v_band(src, first_row, kernel, row_len, y0, band, refused);
                 }
-                let split = SplitTaps::new(kernel, y0, band.len() / row_len, 2, 2);
+                let n = band.len() / row_len;
+                let split = SplitTaps::build(kernel, y0, n, 2, 2, false, refused);
+                if split.pairs == 0 {
+                    return;
+                }
                 // SAFETY: `is_x86_feature_detected!("avx2")` answered true just above, the only
                 // requirement of a `target_feature(enable = "avx2")` function.
                 unsafe { avx2::v_band(src, first_row, kernel, &split, row_len, y0, band) }
@@ -1857,9 +1945,12 @@ impl HeightPass {
             #[cfg(target_arch = "x86_64")]
             Self::Avx512 => {
                 if !avx512::detected() {
-                    return pil_v_band(src, first_row, kernel, row_len, y0, band);
+                    return pil_v_band(src, first_row, kernel, row_len, y0, band, refused);
                 }
-                let chunks = ChunkTaps::new(kernel, y0, band.len() / row_len);
+                let chunks = ChunkTaps::new(kernel, y0, band.len() / row_len, refused);
+                if chunks.steps == 0 {
+                    return;
+                }
                 // SAFETY: `avx512::detected()` answered true just above: the processor reports
                 // every feature the `target_feature` function enables, its only requirement.
                 unsafe { avx512::v_band(src, first_row, kernel, &chunks, row_len, y0, band) }
@@ -1933,7 +2024,9 @@ mod avx2 {
         let row_in = in_w * C;
         let row_out = out_w * C;
         let scratch_len = (in_w + PADDING_PIXELS) * 4;
-        let scratch = scratch.bytes(2 * scratch_len);
+        let Some(scratch) = scratch.bytes(2 * scratch_len) else {
+            return;
+        };
         let (first, second) = scratch.split_at_mut(scratch_len);
         // The spread rows are read PADDING_PIXELS past their end as zeros; zero that padding here,
         // so the kernel owes nothing to what the scratch held.
@@ -2001,7 +2094,9 @@ mod avx2 {
             .unwrap_or(in_w);
         let kept = (in_w - tail_from) * C;
         let tail_len = kept + reach;
-        let tails = scratch.bytes(2 * tail_len);
+        let Some(tails) = scratch.bytes(2 * tail_len) else {
+            return;
+        };
         let (tail_a, tail_b) = tails.split_at_mut(tail_len);
         // The zeros behind the copied pixels, so the kernel owes nothing to
         // what the scratch held before this band.
@@ -2409,7 +2504,9 @@ mod avx2 {
             .unwrap_or(in_w);
         let kept = (in_w - tail_from) * C;
         let tail_len = kept + reach;
-        let tails = scratch.bytes(2 * tail_len);
+        let Some(tails) = scratch.bytes(2 * tail_len) else {
+            return;
+        };
         let (tail_a, tail_b) = tails.split_at_mut(tail_len);
         // The zeros behind the copied pixels, so the kernel owes nothing to
         // what the scratch held before this band.
@@ -2606,7 +2703,9 @@ mod avx2 {
         let has_pairs = steps.len() > 0;
         let tails = if has_tail {
             let n_tails = if has_pairs { 2 } else { 1 };
-            let buf = scratch.bytes(n_tails * tail_len);
+            let Some(buf) = scratch.bytes(n_tails * tail_len) else {
+                return;
+            };
             buf[kept..tail_len].fill(0);
             if has_pairs {
                 buf[tail_len + kept..].fill(0);
@@ -4631,7 +4730,7 @@ mod avx2 {
     ) {
         #[cfg(test)]
         V_ROW_FALLBACK_CALLS.with(|c| c.set(c.get() + 1));
-        super::pil_v_band(src, first_row, kernel, row_len, y, band);
+        super::pil_v_band(src, first_row, kernel, row_len, y, band, None);
     }
 
     #[target_feature(enable = "avx2")]
@@ -6401,7 +6500,7 @@ mod avx512 {
             && std::arch::is_x86_feature_detected!("avx512vbmi")
     }
 
-    const ROWS: usize = 4;
+    pub(super) const ROWS: usize = 4;
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
     #[expect(
@@ -6446,7 +6545,9 @@ mod avx512 {
         let row_in = in_w * C;
         let row_out = out_w * C;
         let tail_len = groups.tail.min(row_in);
-        let tails = scratch.bytes(ROWS * (tail_len + GroupTaps::WINDOW));
+        let Some(tails) = scratch.bytes(groups.scratch_len(row_in)) else {
+            return;
+        };
         // Each tail row is read WINDOW bytes past its end as zeros; zero that padding here.
         for tail in tails.chunks_exact_mut(tail_len + GroupTaps::WINDOW) {
             tail[tail_len..].fill(0);
@@ -6490,7 +6591,9 @@ mod avx512 {
         let row_in = in_w * C;
         let row_out = out_w * C;
         let tail_len = long.tail.min(row_in);
-        let tails = scratch.bytes(ROWS * (tail_len + LongTaps::LOAD));
+        let Some(tails) = scratch.bytes(long.scratch_len(row_in)) else {
+            return;
+        };
         // Each tail row is read one load past its end as zeros; zero that
         // padding here, as the gather's band does.
         for tail in tails.chunks_exact_mut(tail_len + LongTaps::LOAD) {
@@ -6839,20 +6942,25 @@ fn pil_resample_horizontal_into<const C: usize>(
     in_w: usize,
     out_w: usize,
     (kernel, pass): (&FixedKernel, &WidthPass),
+    refused: Option<&AtomicBool>,
     out: &mut [u8],
 ) {
     let row_out = out_w * C;
     let tasks = par_threads(out.len(), rows);
+    let run = |start, band: &mut [u8]| {
+        let mut scratch = BandScratch::default();
+        #[cfg(target_arch = "x86_64")]
+        if !scratch.try_prepare(refused, pass.scratch_need::<C>(in_w)) {
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = refused;
+        pass.rows::<C>(src, kernel, in_w, out_w, start, band, &mut scratch);
+        #[cfg(target_arch = "x86_64")]
+        scratch.flush_refused(refused);
+    };
     if tasks <= 1 {
-        pass.rows::<C>(
-            src,
-            kernel,
-            in_w,
-            out_w,
-            0,
-            out,
-            &mut BandScratch::default(),
-        );
+        run(0, out);
         return;
     }
     let band_rows = rows.div_ceil(tasks);
@@ -6864,17 +6972,7 @@ fn pil_resample_horizontal_into<const C: usize>(
             let (band, tail) = rest.split_at_mut(n * row_out);
             rest = tail;
             let start = y0;
-            scope.spawn(move |_| {
-                pass.rows::<C>(
-                    src,
-                    kernel,
-                    in_w,
-                    out_w,
-                    start,
-                    band,
-                    &mut BandScratch::default(),
-                );
-            });
+            scope.spawn(move |_| run(start, band));
             y0 += n;
         }
     });
@@ -6888,7 +6986,7 @@ fn pil_resample_vertical<const C: usize>(
     buffers: Buffers,
 ) -> Vec<u8> {
     let mut out = buffers.output(out_h * width * C);
-    pil_resample_vertical_into::<C>(src, out_h, width, kernel, &mut out);
+    pil_resample_vertical_into::<C>(src, out_h, width, kernel, None, &mut out);
     out
 }
 
@@ -6897,13 +6995,14 @@ fn pil_resample_vertical_into<const C: usize>(
     out_h: usize,
     width: usize,
     kernel: &FixedKernel,
+    refused: Option<&AtomicBool>,
     out: &mut [u8],
 ) {
     let row_len = width * C;
     let pass = HeightPass::new();
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        pass.rows(src, 0, kernel, row_len, 0, out);
+        pass.rows_in(src, 0, kernel, row_len, 0, out, refused);
         return;
     }
     let band_rows = out_h.div_ceil(tasks);
@@ -6915,7 +7014,7 @@ fn pil_resample_vertical_into<const C: usize>(
             let (band, tail) = rest.split_at_mut(n * row_len);
             rest = tail;
             let start = y0;
-            scope.spawn(move |_| pass.rows(src, 0, kernel, row_len, start, band));
+            scope.spawn(move |_| pass.rows_in(src, 0, kernel, row_len, start, band, refused));
             y0 += n;
         }
     });
@@ -6938,6 +7037,7 @@ struct BandedPasses<'a, const C: usize> {
     height_pass: HeightPass,
     band_bytes: usize,
     buffers: Buffers,
+    refused: Option<&'a AtomicBool>,
 }
 
 impl<const C: usize> BandedPasses<'_, C> {
@@ -6958,6 +7058,13 @@ impl<const C: usize> BandedPasses<'_, C> {
         };
         let mid = shared_mid.unwrap_or(&mut owned);
         let mut scratch = BandScratch::default();
+        #[cfg(target_arch = "x86_64")]
+        if !scratch.try_prepare(self.refused, self.width_pass.scratch_need::<C>(self.in_w)) {
+            if owned.capacity() > 0 {
+                self.buffers.release(owned);
+            }
+            return;
+        }
         let (mut mid_start, mut mid_end) = (0, 0);
         let mut y = y0;
         let end = y0 + out.len() / row_len;
@@ -6985,6 +7092,9 @@ impl<const C: usize> BandedPasses<'_, C> {
             }
             let needed = (stop - start) * row_len;
             if mid.len() < needed {
+                if !try_reserve_or_refuse(mid, needed - mid.len(), self.refused) {
+                    break;
+                }
                 mid.resize(needed, 0);
             }
             if kept < stop {
@@ -6997,11 +7107,16 @@ impl<const C: usize> BandedPasses<'_, C> {
                     &mut mid[(kept - start) * row_len..needed],
                     &mut scratch,
                 );
+                #[cfg(target_arch = "x86_64")]
+                if scratch.flush_refused(self.refused) {
+                    break;
+                }
             }
             (mid_start, mid_end) = (start, stop);
             let (band, rest) = out.split_at_mut((y1 - y) * row_len);
+            let r = self.refused;
             self.height_pass
-                .rows(&mid[..needed], mid_start, self.height, row_len, y, band);
+                .rows_in(&mid[..needed], mid_start, self.height, row_len, y, band, r);
             out = rest;
             y = y1;
         }
@@ -7061,6 +7176,7 @@ fn pil_resample_both_into<const C: usize>(
     ((in_w, in_h), (out_w, out_h)): ((usize, usize), (usize, usize)),
     (width, width_pass, height): (&FixedKernel, &WidthPass, &FixedKernel),
     (band_bytes, buffers, mid): (usize, Buffers, Option<&mut Vec<u8>>),
+    refused: Option<&AtomicBool>,
     out: &mut [u8],
 ) {
     let row_len = out_w * C;
@@ -7075,6 +7191,7 @@ fn pil_resample_both_into<const C: usize>(
         height_pass: HeightPass::new(),
         band_bytes,
         buffers,
+        refused,
     };
     let src_bytes = pil_retained_src_bytes(width, in_w, height, in_h, C, src.len());
     let avg_taps = pil_avg_taps(width, out_w, height, out_h);
@@ -7528,7 +7645,8 @@ impl ResampleKernels {
         buffers: Buffers,
         out: &mut [u8],
     ) {
-        self.resample_into_with_mid::<C>(data, (in_w, in_h), (out_w, out_h), buffers, None, out);
+        let b = (buffers, None);
+        self.resample_into_with_mid::<C>(data, (in_w, in_h), (out_w, out_h), b, None, out);
     }
 
     fn resample_into_with_mid<const C: usize>(
@@ -7536,21 +7654,22 @@ impl ResampleKernels {
         data: &[u8],
         (in_w, in_h): (usize, usize),
         (out_w, out_h): (usize, usize),
-        buffers: Buffers,
+        (buffers, refused): (Buffers, Option<&AtomicBool>),
         mid: Option<&mut Vec<u8>>,
         out: &mut [u8],
     ) {
         match (&self.width, &self.height) {
             (None, None) => out.copy_from_slice(data),
-            (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
-            (Some((width, pass)), None) => {
-                pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, (width, pass), out);
+            (None, Some(h)) => pil_resample_vertical_into::<C>(data, out_h, in_w, h, refused, out),
+            (Some((w, p)), None) => {
+                pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, (w, p), refused, out);
             }
             (Some((width, pass)), Some(height)) => pil_resample_both_into::<C>(
                 data,
                 ((in_w, in_h), (out_w, out_h)),
                 (width, pass, height),
                 (PIL_BAND_BYTES, buffers, mid),
+                refused,
                 out,
             ),
         }
@@ -7663,6 +7782,10 @@ impl KeptKernels {
             }
             Found::Not => run(&ResampleKernels::new::<C>(key)),
         }
+    }
+
+    fn kept(&self, key: &KernelKey) -> Option<Arc<ResampleKernels>> {
+        self.try_state().and_then(|mut state| state.kept(key))
     }
 
     fn shared<const C: usize>(&self, key: KernelKey) -> Arc<ResampleKernels> {
@@ -7876,8 +7999,8 @@ pub(crate) struct ClipResizeScratch {
 
 impl ClipResizeScratch {
     /// Resizes `data` into caller-owned `out`, reusing `self.mid` when `par_threads <= 1`.
-    /// Overwrites `out` whole on `true`; on a size or length mismatch returns `false` leaving
-    /// `out` and `self.mid` untouched.
+    /// Overwrites `out` whole on `Ok(true)`; on a size or length mismatch returns `Ok(false)`
+    /// leaving `out` and `self.mid` untouched. On `pooled && x86_64`, band growth is fallible.
     pub(crate) fn resize_into(
         &mut self,
         kernels: &ClipBicubic,
@@ -7885,22 +8008,27 @@ impl ClipResizeScratch {
         height: u32,
         data: &[u8],
         out: &mut [u8],
-    ) -> bool {
+        pooled: bool,
+    ) -> Result<bool> {
         let Some(expected_out) = kernels.checked_lens(width, height, data.len()) else {
-            return false;
+            return Ok(false);
         };
         if out.len() != expected_out {
-            return false;
+            return Ok(false);
         }
+        let refused = AtomicBool::new(false);
+        let on = pooled && cfg!(target_arch = "x86_64");
+        let buffers = if on { Buffers::Pooled } else { Buffers::Fresh };
         kernels.kernels.resample_into_with_mid::<3>(
             data,
             kernels.source,
             kernels.target,
-            Buffers::Fresh,
+            (buffers, on.then_some(&refused)),
             Some(&mut self.mid),
             out,
         );
-        true
+        check_band_refused(&refused, kernels.source, kernels.target)?;
+        Ok(true)
     }
 
     /// Resizes `data` into `self.slots[slot_idx]`, reusing prior slot storage (and `self.mid`
@@ -7931,7 +8059,7 @@ impl ClipResizeScratch {
             data,
             kernels.source,
             kernels.target,
-            Buffers::Fresh,
+            (Buffers::Fresh, None),
             Some(&mut self.mid),
             slot,
         );
@@ -8122,6 +8250,58 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into(
         out,
     );
     Ok(())
+}
+
+fn check_band_refused(
+    refused: &AtomicBool,
+    src: (usize, usize),
+    dst: (usize, usize),
+) -> Result<()> {
+    if refused.load(Ordering::Relaxed) {
+        return Err(TransformError::ReserveRefused(format!(
+            "cannot reserve torch lanczos RGB resize scratch for {}x{} -> {}x{}",
+            src.0, src.1, dst.0, dst.1,
+        )));
+    }
+    Ok(())
+}
+
+fn lanczos_rgb_key(source: (u32, u32), target: (u32, u32)) -> KernelKey {
+    let kind = (PilResizeFilter::Lanczos, KernelQuantization::TorchUint8);
+    KernelKey::of::<3>((source, target), kind)
+}
+
+pub(crate) fn has_kept_lanczos_rgb(source: (u32, u32), target: (u32, u32)) -> bool {
+    cfg!(target_arch = "x86_64")
+        && KEPT_KERNELS
+            .kept(&lanczos_rgb_key(source, target))
+            .is_some()
+}
+
+/// Pooled RGB8 Lanczos resize when kernels are already cached; returns `Ok(None)` on a cache miss
+/// so the caller takes the unpooled path without building kernels ahead of the frame reservation.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resize_lanczos_torch_aa_rgb_pooled(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Option<buffer_pool::PooledFrame>> {
+    let expected_out = check_lanczos_torch_aa_rgb_args(data, width, height, out_w, out_h)?;
+    let Some(kernels) = KEPT_KERNELS.kept(&lanczos_rgb_key((width, height), (out_w, out_h))) else {
+        return Ok(None);
+    };
+    let src = (width as usize, height as usize);
+    let dst = (out_w as usize, out_h as usize);
+    let mut out = buffer_pool::PooledFrame(buffer_pool::try_take(expected_out).map_err(|err| {
+        TransformError::ReserveRefused(format!("cannot reserve Muse Spark resized frame: {err}"))
+    })?);
+    let refused = AtomicBool::new(false);
+    let mode = (Buffers::Pooled, Some(&refused));
+    kernels.resample_into_with_mid::<3>(data, src, dst, mode, None, &mut out.0);
+    check_band_refused(&refused, src, dst)?;
+    Ok(Some(out))
 }
 
 #[cfg(any(not(target_arch = "x86_64"), test))]
@@ -14018,6 +14198,383 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn resize_lanczos_torch_aa_rgb_pooled_admitted(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> buffer_pool::PooledFrame {
+        const MAX_RETRIES: usize = 64;
+        for attempt in 0..=MAX_RETRIES {
+            if let Some(frame) =
+                resize_lanczos_torch_aa_rgb_pooled(data, width, height, out_w, out_h)
+                    .unwrap_or_else(|err| {
+                        panic!("{width}x{height}->{out_w}x{out_h}: pooled resize failed: {err:?}")
+                    })
+            {
+                return frame;
+            }
+            if attempt == MAX_RETRIES {
+                break;
+            }
+            // Re-admit into process-wide KEPT_KERNELS after a parallel test evicted the slot or
+            // held the try_lock during lookup.
+            let _ = ClipBicubic::torch_aa_lanczos(2, (width, height), (out_w, out_h));
+        }
+        panic!(
+            "{width}x{height}->{out_w}x{out_h}: missed KEPT_KERNELS after {MAX_RETRIES} retries"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn resize_lanczos_torch_aa_rgb_into_pooled_reuses_band_and_matches_sweep() {
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let make_rgb = |w: u32, h: u32, seed: u64| -> Vec<u8> {
+            (0..(w as usize) * (h as usize) * 3)
+                .map(|i| {
+                    let v = (i as u64)
+                        .wrapping_mul(37)
+                        .wrapping_add(seed.wrapping_mul(131));
+                    ((v ^ (v >> 8)) & 0xff) as u8
+                })
+                .collect()
+        };
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            let src_a = make_rgb(315, 300, 1);
+            let src_b = make_rgb(315, 300, 2);
+            let expected_b = {
+                let mut ref_out = vec![0x11_u8; 336 * 308 * 3];
+                resize_lanczos_torch_aa_rgb_into(&src_b, 315, 300, 336, 308, &mut ref_out).unwrap();
+                // Promote 315x300->336x308 into KEPT_KERNELS (2-hit admission).
+                resize_lanczos_torch_aa_rgb_into(&src_b, 315, 300, 336, 308, &mut ref_out).unwrap();
+                ref_out
+            };
+
+            // Cold cache miss must return Ok(None) without taking from the pool.
+            let src_miss = make_rgb(317, 301, 9);
+            assert!(
+                resize_lanczos_torch_aa_rgb_pooled(&src_miss, 317, 301, 336, 308)
+                    .unwrap()
+                    .is_none(),
+                "uncached shape must return Ok(None)"
+            );
+            assert_eq!(TEST_POOL.held(), 0, "cache miss must leave pool untouched");
+
+            let band_cap = buffer_pool::allocation_capacity(300 * 336 * 3);
+            let frame_cap = buffer_pool::allocation_capacity(336 * 308 * 3);
+            assert_eq!((band_cap, frame_cap), (512 << 10, 512 << 10));
+            let mut pooled_hits = 0_usize;
+            // Empty-pool call populates 1 band while frame is live, then 2 buffers after drop.
+            let cold = resize_lanczos_torch_aa_rgb_pooled_admitted(&src_a, 315, 300, 336, 308);
+            pooled_hits += 1;
+            assert_eq!(TEST_POOL.held(), band_cap, "empty-pool call must pool band");
+            drop(cold);
+            assert_eq!(TEST_POOL.held(), band_cap + frame_cap);
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0);
+
+            let mut seed_a = buffer_pool::take_kept(300 * 336 * 3);
+            let mut seed_b = buffer_pool::take_kept(336 * 308 * 3);
+            seed_a.fill(0x5A);
+            seed_b.fill(0xA5);
+            let seed_ptrs = [seed_a.as_ptr(), seed_b.as_ptr()];
+            buffer_pool::recycle(seed_a);
+            buffer_pool::recycle(seed_b);
+            assert_eq!(TEST_POOL.trim_if_quiet(), 0);
+            assert_eq!(TEST_POOL.held(), band_cap + frame_cap);
+
+            // Warm with a distinct image first so release builds cannot pass on matching pixels.
+            let warm = resize_lanczos_torch_aa_rgb_pooled_admitted(&src_a, 315, 300, 336, 308);
+            pooled_hits += 1;
+            drop(warm);
+            assert_eq!(TEST_POOL.trim_if_quiet(), 0, "warm call must reuse aside");
+            let got_b = resize_lanczos_torch_aa_rgb_pooled_admitted(&src_b, 315, 300, 336, 308);
+            pooled_hits += 1;
+            assert_eq!(got_b.0, expected_b, "315x300->336x308 pooled vs unpooled");
+            drop(got_b);
+            assert_eq!(TEST_POOL.trim_if_quiet(), 0, "315x300 must reuse aside");
+
+            // Shorter image (280x280 -> 320x279, both axes resize, 512 KiB frame & band)
+            // on the same pooled buffers after 315x300 (302,400 B band, 310,464 B frame).
+            let src_short = make_rgb(280, 280, 3);
+            let mut ref_short = vec![0x11_u8; 320 * 279 * 3];
+            resize_lanczos_torch_aa_rgb_into(&src_short, 280, 280, 320, 279, &mut ref_short)
+                .unwrap();
+            resize_lanczos_torch_aa_rgb_into(&src_short, 280, 280, 320, 279, &mut ref_short)
+                .unwrap();
+            let got_short =
+                resize_lanczos_torch_aa_rgb_pooled_admitted(&src_short, 280, 280, 320, 279);
+            pooled_hits += 1;
+            assert_eq!(got_short.0, ref_short, "280x280->320x279 after 315x300");
+            drop(got_short);
+            assert_eq!(TEST_POOL.trim_if_quiet(), 0, "280x280 must reuse aside");
+            assert_eq!(TEST_POOL.held(), band_cap + frame_cap);
+            let p1 = buffer_pool::take_kept(300 * 336 * 3);
+            let p2 = buffer_pool::take_kept(336 * 308 * 3);
+            let got_ptrs = [p1.as_ptr(), p2.as_ptr()];
+            assert!(
+                got_ptrs == seed_ptrs || got_ptrs == [seed_ptrs[1], seed_ptrs[0]],
+                "pooled resize must reuse seeded frame and band"
+            );
+            buffer_pool::recycle(p1);
+            buffer_pool::recycle(p2);
+            assert!(
+                pooled_hits >= 1,
+                "cached pooled resize calls must exercise the pooled path (got {pooled_hits})"
+            );
+
+            let held_before_err = TEST_POOL.held();
+            let err = resize_lanczos_torch_aa_rgb_pooled(&src_b[..3], 315, 300, 336, 308)
+                .err()
+                .expect("short source must fail");
+            assert!(matches!(err, TransformError::ShapeError(_)), "got {err:?}");
+            assert_eq!(
+                TEST_POOL.held(),
+                held_before_err,
+                "error must leave pool untouched"
+            );
+
+            // Seeded sweep >= 2,048 shapes: aspect 1:1..40:1, sides 1..=4096, scales 1.1x..20x,
+            // plus edge sizes around band/block/tile/256 KiB boundaries.
+            const SEED: u64 = 0x5EED_CAFE_1484_0001;
+            let mut rng = SEED;
+            let mut next = || -> u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let edges: [(u32, u32, u32, u32); 16] = [
+                (1, 1, 1, 1),
+                (1, 4096, 1, 102),
+                (4096, 1, 102, 1),
+                (4096, 2, 103, 2),
+                (2, 4096, 2, 103),
+                (255, 255, 256, 256),
+                (256, 256, 257, 257),
+                (280, 308, 280, 308),
+                (307, 307, 308, 308),
+                (309, 309, 308, 308),
+                (600, 350, 616, 364),
+                (350, 600, 364, 616),
+                (19, 760, 7, 280),
+                (760, 19, 280, 7),
+                (17, 17, 340, 340),
+                (340, 340, 17, 17),
+            ];
+            let ratios: [(u32, u32); 7] =
+                [(1, 1), (16, 9), (9, 16), (1, 8), (8, 1), (1, 40), (40, 1)];
+            let mut sweep_pooled = 0_usize;
+            for case_idx in 0..2048_usize {
+                let (in_w, in_h, out_w, out_h) = if case_idx < edges.len() {
+                    edges[case_idx]
+                } else {
+                    let (rw, rh) = ratios[case_idx % ratios.len()];
+                    let max_base = ((8_192 / (rw * rh)).isqrt()).clamp(1, 64);
+                    let base = 1 + (next() as u32 % max_base);
+                    let in_w = (base * rw).clamp(1, 4096);
+                    let in_h = (base * rh).clamp(1, 4096);
+                    let upscale = (next() & 1) == 0;
+                    let scale_x10 = 11 + (next() as u32 % 190);
+                    let (mut ow, mut oh) = if upscale {
+                        (
+                            (in_w.saturating_mul(scale_x10) / 10).clamp(1, 4096),
+                            (in_h.saturating_mul(scale_x10) / 10).clamp(1, 4096),
+                        )
+                    } else {
+                        (
+                            (in_w * 10 / scale_x10).clamp(1, 4096),
+                            (in_h * 10 / scale_x10).clamp(1, 4096),
+                        )
+                    };
+                    let budget = 16_384_u32;
+                    while ow.saturating_mul(oh) > budget && (ow > 1 || oh > 1) {
+                        if ow >= oh && ow > 1 {
+                            ow = (ow / 2).max(1);
+                        } else {
+                            oh = (oh / 2).max(1);
+                        }
+                    }
+                    (in_w, in_h, ow, oh)
+                };
+                let src = make_rgb(in_w, in_h, SEED.wrapping_add(case_idx as u64));
+                let out_len = out_w as usize * out_h as usize * 3;
+                let mut ref_out = vec![0x11_u8; out_len];
+                resize_lanczos_torch_aa_rgb_into(&src, in_w, in_h, out_w, out_h, &mut ref_out)
+                    .unwrap();
+                resize_lanczos_torch_aa_rgb_into(&src, in_w, in_h, out_w, out_h, &mut ref_out)
+                    .unwrap();
+                if (in_w, in_h) == (out_w, out_h) {
+                    assert!(
+                        resize_lanczos_torch_aa_rgb_pooled(&src, in_w, in_h, out_w, out_h)
+                            .unwrap()
+                            .is_none(),
+                        "identity shape {in_w}x{in_h} has no cached kernel"
+                    );
+                } else {
+                    let got_out =
+                        resize_lanczos_torch_aa_rgb_pooled_admitted(&src, in_w, in_h, out_w, out_h);
+                    sweep_pooled += 1;
+                    assert_eq!(
+                        got_out.0, ref_out,
+                        "seed={SEED:#x} case={case_idx} {in_w}x{in_h}->{out_w}x{out_h}"
+                    );
+                }
+            }
+            assert!(
+                sweep_pooled >= 2_000,
+                "seeded sweep must exercise pooled path on >= 2,000 shapes (got {sweep_pooled})"
+            );
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0, "private pool must drain to 0");
+        });
+    }
+
+    #[test]
+    fn fallible_height_pass_helpers_and_portable_arm_refuse_and_match() {
+        // Shared helper refusal on impossible capacities runs on every host architecture.
+        let refused = AtomicBool::new(false);
+        assert!(!try_reserve_or_refuse(
+            &mut Vec::<u8>::new(),
+            usize::MAX,
+            Some(&refused)
+        ));
+        assert!(refused.load(Ordering::Relaxed));
+
+        let refused = AtomicBool::new(false);
+        assert!(zeroed_i32(usize::MAX / 8, Some(&refused)).is_none());
+        assert!(refused.load(Ordering::Relaxed));
+
+        let refused = AtomicBool::new(false);
+        assert_eq!(zeroed_i32(64, Some(&refused)), Some(vec![0_i32; 64]));
+        assert!(!refused.load(Ordering::Relaxed));
+
+        // Direct HeightPass::Portable (pil_v_band) exercise at row_len >= 32: parity + refusal.
+        let kernel = FixedKernel::new(
+            40,
+            28,
+            PilResizeFilter::Lanczos,
+            KernelQuantization::TorchUint8,
+        );
+        let row_len = 96;
+        let src: Vec<u8> = (0..40 * row_len)
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
+        let mut want = vec![0x5A_u8; 28 * row_len];
+        HeightPass::Portable.rows(&src, 0, &kernel, row_len, 0, &mut want);
+        let mut got = vec![0xA5_u8; 28 * row_len];
+        let refused = AtomicBool::new(false);
+        HeightPass::Portable.rows_in(&src, 0, &kernel, row_len, 0, &mut got, Some(&refused));
+        assert!(!refused.load(Ordering::Relaxed));
+        assert_eq!(
+            got, want,
+            "portable height pass must match with refused: Some"
+        );
+
+        let refused = AtomicBool::new(false);
+        HeightPass::Portable.rows_in(&[], 0, &kernel, usize::MAX / 8, 0, &mut [], Some(&refused));
+        assert!(
+            refused.load(Ordering::Relaxed),
+            "pil_v_band must refuse impossible row_len without aborting"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tall_k = FixedKernel::new(
+                21_845,
+                21_840,
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+            );
+            let refused = AtomicBool::new(false);
+            let chunks = ChunkTaps::new(&tall_k, 0, 21_840, Some(&refused));
+            assert!(!refused.load(Ordering::Relaxed));
+            assert_eq!(chunks.steps, 2);
+            assert_eq!(chunks.words.len(), 21_840 * 2 * 3);
+            let fresh = ChunkTaps::new(&tall_k, 0, 21_840, None);
+            assert_eq!(chunks.words, fresh.words);
+
+            // Layout-limit refusal (> isize::MAX bytes) refuses on every host without allocating.
+            let refused = AtomicBool::new(false);
+            assert!(zeroed_i32(isize::MAX as usize / 4 + 1, Some(&refused)).is_none());
+            assert!(refused.load(Ordering::Relaxed));
+
+            // BandScratch::bytes refuses above layout limit without aborting when fallible.
+            let refused = AtomicBool::new(false);
+            let mut sc = BandScratch::default();
+            assert!(sc.try_prepare(Some(&refused), 64));
+            assert!(sc.bytes(isize::MAX as usize + 1).is_none());
+            assert!(sc.flush_refused(Some(&refused)));
+            assert!(refused.load(Ordering::Relaxed));
+
+            // GroupTaps::scratch_len agrees with WidthPass::scratch_need for narrow inputs.
+            for (in_w, out_w) in [(30_usize, 28_usize), (17, 28)] {
+                let k = FixedKernel::new(
+                    in_w,
+                    out_w,
+                    PilResizeFilter::Lanczos,
+                    KernelQuantization::TorchUint8,
+                );
+                let g = GroupTaps::new::<3>(&k).expect("narrow Groups kernel");
+                let need = g.scratch_len(in_w * 3);
+                assert_eq!(
+                    WidthPass::Avx512(Avx512Taps::Groups(g)).scratch_need::<3>(in_w),
+                    need
+                );
+                assert!(need > 4 * (in_w * 3 + 64));
+            }
+            // LongTaps::scratch_len agrees with WidthPass::scratch_need for >20x downscale,
+            // and 1484 -> 308 crosses SPLIT_FOURS_MAX_GROUPS (AVX2 h_whole_band_long).
+            let avx2_long_k = FixedKernel::new(
+                1484,
+                308,
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+            );
+            let avx2_split = SplitTaps::of_width::<3>(&avx2_long_k);
+            assert!(
+                avx2_split.whole && avx2_split.pairs / 2 > SPLIT_FOURS_MAX_GROUPS,
+                "1484 -> 308 must hit AVX2 h_whole_band_long (groups={})",
+                avx2_split.pairs / 2
+            );
+            let long_k = FixedKernel::new(
+                600,
+                28,
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+            );
+            assert!(matches!(Avx512Taps::new::<3>(&long_k), Avx512Taps::Long(_)));
+            let long = LongTaps::new::<3>(&long_k);
+            let long_need = long.scratch_len(600 * 3);
+            assert_eq!(
+                WidthPass::Avx512(Avx512Taps::Long(long)).scratch_need::<3>(600),
+                long_need
+            );
+            // Direct pooled resize on 600x600 -> 28x28 exercises Avx512Taps::Long /
+            // h_whole_band_long without the processor's 256 KiB frame gate.
+            let src_long: Vec<u8> = (0..600 * 600 * 3)
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect();
+            let want_long = resize_lanczos_torch_aa_rgb_bytes(&src_long, 600, 600, 28, 28)
+                .expect("unpooled 600x600 -> 28x28");
+            for _ in 0..2 {
+                let _ = resize_lanczos_torch_aa_rgb_bytes(&src_long, 600, 600, 28, 28)
+                    .expect("promote 600x600 -> 28x28");
+            }
+            let got_long = resize_lanczos_torch_aa_rgb_pooled_admitted(&src_long, 600, 600, 28, 28);
+            assert_eq!(&got_long.0[..], &want_long[..]);
+            drop(got_long);
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        }
+    }
+
     #[test]
     fn pil_pass_arms_agree() {
         fn check<const C: usize>(
@@ -14173,7 +14730,7 @@ mod tests {
     ) -> Vec<u8> {
         let mut out = buffers.output(rows * out_w * C);
         let pass = &WidthPass::new::<C>(kernel);
-        pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, (kernel, pass), &mut out);
+        pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, (kernel, pass), None, &mut out);
         out
     }
 
@@ -14192,6 +14749,7 @@ mod tests {
             ((in_w, in_h), (out_w, out_h)),
             width,
             (band_bytes, buffers, None),
+            None,
             &mut out,
         );
         out
@@ -15171,6 +15729,7 @@ mod tests {
                         ((in_w, in_h), (out_w, out_h)),
                         (&width, &WidthPass::new::<C>(&width), &height),
                         (band_bytes, Buffers::Pooled, None),
+                        None,
                         &mut out_a,
                     );
                     assert_same_bytes(&out_a, &expected_prev, &format!("out_a {label}"));
@@ -15187,6 +15746,7 @@ mod tests {
                         ((in_w, in_h), (out_w, out_h)),
                         (&width, &WidthPass::new::<C>(&width), &height),
                         (band_bytes, Buffers::Pooled, None),
+                        None,
                         &mut out_b,
                     );
                     assert_same_bytes(&out_b, &expected, &format!("out_b {label}"));
@@ -15220,6 +15780,7 @@ mod tests {
                         ((in_w, in_h), (out_w, out_h)),
                         (&width, &WidthPass::new::<C>(&width), &height),
                         (band_bytes, Buffers::Fresh, Some(&mut prior_band)),
+                        None,
                         &mut out_prev_band,
                     );
                     let mut out_c = vec![0xA5u8; out_w * out_h * C];
@@ -15228,6 +15789,7 @@ mod tests {
                         ((in_w, in_h), (out_w, out_h)),
                         (&width, &WidthPass::new::<C>(&width), &height),
                         (band_bytes, Buffers::Fresh, Some(&mut prior_band)),
+                        None,
                         &mut out_c,
                     );
                     assert_same_bytes(&out_c, &expected, &format!("out_c prior-picture {label}"));
@@ -19266,6 +19828,7 @@ mod tests {
                     ),
                     (&width.0, &width.1, height),
                     (target.0 as usize * 3, Buffers::Fresh, Some(&mut mid)),
+                    None,
                     &mut band_out,
                 );
                 assert_eq!(
@@ -19315,7 +19878,9 @@ mod tests {
         for out_len in [0_usize, expected_out - 1, expected_out + 1] {
             let mut out = vec![0x5A_u8; out_len];
             assert!(
-                !scratch.resize_into(&kernels, 32, 24, &good, &mut out),
+                !scratch
+                    .resize_into(&kernels, 32, 24, &good, &mut out, false)
+                    .unwrap(),
                 "out_len={out_len} (expected {expected_out}): resize_into must return false"
             );
             assert_eq!(

@@ -385,8 +385,20 @@ fn pil_rgb_bytes(image: &DynamicImage) -> (usize, usize, std::borrow::Cow<'_, [u
     }
 }
 
-struct Frame<'a> {
-    data: std::borrow::Cow<'a, [u8]>,
+enum ResizedFrame<'a> {
+    Plain(std::borrow::Cow<'a, [u8]>),
+    #[cfg(target_arch = "x86_64")]
+    Pooled(PooledFrame),
+}
+
+impl ResizedFrame<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Plain(data) => data,
+            #[cfg(target_arch = "x86_64")]
+            Self::Pooled(frame) => &frame.0,
+        }
+    }
 }
 
 fn resized_frame<'a>(
@@ -395,15 +407,28 @@ fn resized_frame<'a>(
     height: usize,
     plan: ResizePlan,
     do_resize: bool,
-) -> Result<Frame<'a>, TransformError> {
+    pooled: bool,
+) -> Result<ResizedFrame<'a>, TransformError> {
     if width == plan.width && height == plan.height {
-        return Ok(Frame { data });
+        return Ok(ResizedFrame::Plain(data));
     }
     if !do_resize {
         return Err(TransformError::ShapeError(format!(
             "Muse Spark needs {}x{} pixels for its patch grid, got {width}x{height} with resizing off",
             plan.width, plan.height
         )));
+    }
+    if pooled {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(frame) = transforms::resize_lanczos_torch_aa_rgb_pooled(
+            &data,
+            width as u32,
+            height as u32,
+            plan.width as u32,
+            plan.height as u32,
+        )? {
+            return Ok(ResizedFrame::Pooled(frame));
+        }
     }
     #[cfg(target_arch = "x86_64")]
     let resized = {
@@ -426,9 +451,7 @@ fn resized_frame<'a>(
         plan.width as u32,
         plan.height as u32,
     )?;
-    Ok(Frame {
-        data: std::borrow::Cow::Owned(resized),
-    })
+    Ok(ResizedFrame::Plain(std::borrow::Cow::Owned(resized)))
 }
 
 /// `out` must hold `grid_h * grid_w * patch_features` bytes: for every patch its temporal slots,
@@ -573,7 +596,7 @@ impl MuseSparkVisionProcessor {
         let mut original = (0u32, 0u32);
         let mut rows_per_group = 0;
         let mut out = PooledFrame(Vec::new());
-        let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::new();
+        let mut group: Vec<ResizedFrame<'a>> = Vec::new();
         let mut written = 0;
         for (index, (width, height, data)) in frames.enumerate() {
             let plan = match plan {
@@ -620,22 +643,23 @@ impl MuseSparkVisionProcessor {
                     height as u32,
                     &data,
                     &mut slot_bufs[slot_count],
-                ) {
-                    let fallback = resized_frame(data, width, height, plan, do_resize)?;
-                    slot_bufs[slot_count].copy_from_slice(&fallback.data);
+                    false,
+                )? {
+                    let fallback = resized_frame(data, width, height, plan, do_resize, false)?;
+                    slot_bufs[slot_count].copy_from_slice(fallback.as_slice());
                 }
                 slot_count += 1;
                 slot_count == temporal || index + 1 == count
             } else {
-                let frame = resized_frame(data, width, height, plan, do_resize)?;
-                group.push(frame.data);
+                let frame = resized_frame(data, width, height, plan, do_resize, false)?;
+                group.push(frame);
                 group.len() == temporal || index + 1 == count
             };
             if last_of_group {
                 let refs: Vec<&[u8]> = if shared.is_some() {
                     slot_bufs[..slot_count].iter().map(Vec::as_slice).collect()
                 } else {
-                    group.iter().map(AsRef::as_ref).collect()
+                    group.iter().map(ResizedFrame::as_slice).collect()
                 };
                 let slice =
                     &mut out.0[written * rows_per_group * features..][..rows_per_group * features];
@@ -729,6 +753,22 @@ impl MuseSparkVisionProcessor {
             }
             None => (features, 1, Vec::new()),
         };
+        // Invariant: within a request, no infallible allocation follows a pooled resize take.
+        // Pool only when every image is ImageRgb8 (pil_rgb_bytes borrows) and all images share
+        // one source size and plan (one kernel set resolved before taking any pooled frame).
+        let pooled = wire.is_some()
+            && images
+                .iter()
+                .all(|i| matches!(i, DynamicImage::ImageRgb8(_)))
+            && images.first().zip(plans.first()).is_some_and(|(f, fp)| {
+                let sz = (f.width(), f.height());
+                let dst = (fp.width as u32, fp.height as u32);
+                transforms::has_kept_lanczos_rgb(sz, dst)
+                    && images
+                        .iter()
+                        .zip(plans)
+                        .all(|(i, p)| (i.width(), i.height()) == sz && p == fp)
+            });
         let total_rows = plans.iter().fold(0usize, |rows, plan| {
             rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
         });
@@ -749,11 +789,34 @@ impl MuseSparkVisionProcessor {
         let mut grids = Vec::with_capacity(plans.len() * 3);
         let mut rows = Vec::with_capacity(plans.len());
         let mut written = 0;
+        enum ReuseBuf {
+            Fresh(Vec<u8>),
+            Pooled(PooledFrame),
+        }
+        impl Default for ReuseBuf {
+            fn default() -> Self {
+                Self::Fresh(Vec::new())
+            }
+        }
+        impl ReuseBuf {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Fresh(buf) => buf,
+                    Self::Pooled(buf) => &buf.0,
+                }
+            }
+            fn as_mut_slice(&mut self) -> &mut [u8] {
+                match self {
+                    Self::Fresh(buf) => buf,
+                    Self::Pooled(buf) => &mut buf.0,
+                }
+            }
+        }
         #[derive(Default)]
         struct RunScratch {
             shared: Option<ClipBicubic>,
             resize_scratch: ClipResizeScratch,
-            reuse_buf: Vec<u8>,
+            reuse_buf: ReuseBuf,
         }
         impl RunScratch {
             fn clear(&mut self) {
@@ -777,23 +840,30 @@ impl MuseSparkVisionProcessor {
             let reused = match run.shared.as_ref() {
                 Some(kernels) => {
                     let need = frame_byte_len(*plan)?;
-                    if run.reuse_buf.len() != need {
-                        run.reuse_buf = frame_buffer(*plan)?;
+                    if run.reuse_buf.as_slice().len() != need {
+                        run.reuse_buf = if pooled {
+                            ReuseBuf::Pooled(PooledFrame(
+                                buffer_pool::try_take(need).map_err(refused_frame)?,
+                            ))
+                        } else {
+                            ReuseBuf::Fresh(frame_buffer(*plan)?)
+                        };
                     }
                     let resized = run.resize_scratch.resize_into(
                         kernels,
                         source.0,
                         source.1,
                         &data,
-                        &mut run.reuse_buf,
-                    );
+                        run.reuse_buf.as_mut_slice(),
+                        pooled,
+                    )?;
                     debug_assert!(resized, "a run's kernel takes every image of the run");
                     resized
                 }
                 None => false,
             };
             if reused {
-                write_frame(&run.reuse_buf, *plan, dst);
+                write_frame(run.reuse_buf.as_slice(), *plan, dst);
                 if !next_same {
                     run.clear();
                 }
@@ -801,8 +871,8 @@ impl MuseSparkVisionProcessor {
                 if run.shared.is_some() {
                     run.clear();
                 }
-                let frame = resized_frame(data, width, height, *plan, do_resize)?;
-                write_frame(&frame.data, *plan, dst);
+                let frame = resized_frame(data, width, height, *plan, do_resize, pooled)?;
+                write_frame(frame.as_slice(), *plan, dst);
             }
             written += item_rows;
             tokens.push(plan.tokens);
@@ -1821,18 +1891,42 @@ mod tests {
         let expected = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 28, 28).unwrap();
         let mut scratch = ClipResizeScratch::default();
         let mut out = vec![0xA5u8; expected.len()];
-        assert!(scratch.resize_into(&kernels, 64, 48, &src, &mut out));
+        assert!(scratch
+            .resize_into(&kernels, 64, 48, &src, &mut out, false)
+            .unwrap());
         assert_eq!(out, expected);
 
         let src2 = pattern_rgb(64, 48, 13);
         let expected2 = resize_lanczos_torch_aa_rgb_bytes(&src2, 64, 48, 28, 28).unwrap();
-        assert!(scratch.resize_into(&kernels, 64, 48, &src2, &mut out));
+        assert!(scratch
+            .resize_into(&kernels, 64, 48, &src2, &mut out, false)
+            .unwrap());
         assert_eq!(out, expected2);
 
         let mut untouched = vec![0x5Au8; expected.len()];
-        assert!(!scratch.resize_into(&kernels, 32, 48, &src, &mut untouched));
-        assert!(!scratch.resize_into(&kernels, 64, 48, &src[..src.len() - 3], &mut untouched));
-        assert!(!scratch.resize_into(&kernels, 64, 48, &src, &mut untouched[..expected.len() - 1]));
+        assert!(!scratch
+            .resize_into(&kernels, 32, 48, &src, &mut untouched, false)
+            .unwrap());
+        assert!(!scratch
+            .resize_into(
+                &kernels,
+                64,
+                48,
+                &src[..src.len() - 3],
+                &mut untouched,
+                false
+            )
+            .unwrap());
+        assert!(!scratch
+            .resize_into(
+                &kernels,
+                64,
+                48,
+                &src,
+                &mut untouched[..expected.len() - 1],
+                false
+            )
+            .unwrap());
         assert!(untouched.iter().all(|&b| b == 0x5A));
     }
 
@@ -1886,7 +1980,9 @@ mod tests {
         if let Some(kernels) = ClipBicubic::torch_aa_lanczos(2, (64, 32), (28, 28)) {
             let src_t = pattern_rgb(32, 64, 17);
             let mut out = vec![0x5Au8; 28 * 28 * 3];
-            assert!(!scratch.resize_into(&kernels, 32, 64, &src_t, &mut out));
+            assert!(!scratch
+                .resize_into(&kernels, 32, 64, &src_t, &mut out, false)
+                .unwrap());
             assert!(out.iter().all(|&b| b == 0x5A));
         }
 
@@ -1899,8 +1995,12 @@ mod tests {
             let want_tall = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 14, 28).unwrap();
             let (mut got_wide, mut got_tall) =
                 (vec![0xA5u8; want_wide.len()], vec![0xA5u8; want_tall.len()]);
-            assert!(scratch.resize_into(&k_wide, 64, 48, &src, &mut got_wide));
-            assert!(scratch.resize_into(&k_tall, 64, 48, &src, &mut got_tall));
+            assert!(scratch
+                .resize_into(&k_wide, 64, 48, &src, &mut got_wide, false)
+                .unwrap());
+            assert!(scratch
+                .resize_into(&k_tall, 64, 48, &src, &mut got_tall, false)
+                .unwrap());
             assert_eq!(got_wide, want_wide);
             assert_eq!(got_tall, want_tall);
             assert_ne!(got_wide, got_tall);
@@ -2579,13 +2679,15 @@ mod tests {
         let img_pair_b = synth_pattern(350, 315, 28);
         let img_pair_c = synth_pattern(350, 315, 29);
         let img_640 = synth_pattern(640, 640, 30);
+        let img_horiz = synth_pattern(300, 308, 31);
+        let img_vert = synth_pattern(308, 300, 32);
 
-        let seed_poison = || {
+        let seed_poison = |byte: u8| {
             for len in [256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20] {
                 let mut bufs = Vec::with_capacity(3);
                 for _ in 0..3 {
                     let mut buf = buffer_pool::take(len);
-                    buf.fill(0xA5);
+                    buf.fill(byte);
                     bufs.push(buf);
                 }
                 for buf in bufs {
@@ -2595,11 +2697,13 @@ mod tests {
         };
 
         buffer_pool::with_pool(&TEST_POOL, || {
-            let cases: [(&str, Vec<&DynamicImage>); 12] = [
+            let cases: [(&str, Vec<&DynamicImage>); 14] = [
                 ("poison_308x308_aligned", vec![&img_a]),
                 ("poison_336x308_aligned", vec![&img_b]),
                 ("poison_560x336_aligned", vec![&img_c]),
                 ("poison_315x300_just_above_resize", vec![&img_just_above]),
+                ("poison_300x308_horiz_only", vec![&img_horiz]),
+                ("poison_308x300_vert_only", vec![&img_vert]),
                 ("poison_600x350_landscape_resize", vec![&img_landscape]),
                 ("poison_350x600_portrait_resize", vec![&img_portrait]),
                 ("poison_640x640_split", vec![&img_640]),
@@ -2618,8 +2722,8 @@ mod tests {
                     vec![&img_just_above, &img_landscape],
                 ),
             ];
-            for (label, batch) in cases {
-                seed_poison();
+            for (idx, (label, batch)) in cases.into_iter().enumerate() {
+                seed_poison(if idx & 1 == 0 { 0xA5 } else { 0x5A });
                 let before = one_pass_wire_probe::count();
                 let wire = proc
                     .preprocess_wire(&batch, EncoderDtype::BFloat16)
@@ -2632,13 +2736,13 @@ mod tests {
                     .encoder_input
                     .into_bytes_as(EncoderDtype::BFloat16)
                     .unwrap();
-                let want = two_pass
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::BFloat16)
-                    .unwrap();
+                // Independent Vec filled with 0x11 via `view().write_into` bypasses `buffer_pool`
+                // so neither dev SENTINEL nor release pool poison can mask a missed write.
+                let view = two_pass.encoder_input.view();
+                let mut want = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                view.write_into(EncoderDtype::BFloat16, &mut want).unwrap();
                 assert_same_bytes(&got, &want, label);
                 buffer_pool::recycle(got);
-                buffer_pool::recycle(want);
             }
 
             let _ = TEST_POOL.trim_if_quiet();
@@ -2651,34 +2755,40 @@ mod tests {
 
             let plan_315 = proc.image.plan(300, 315).unwrap();
             let plan_308 = proc.image.plan(308, 308).unwrap();
-            assert_eq!((plan_315.width, plan_315.height), (336, 308));
             let row_bytes = proc.image.patch_features() * 2;
             let wire_len_315 = plan_315.grid_h * plan_315.grid_w * row_bytes;
             let wire_len_308 = plan_308.grid_h * plan_308.grid_w * row_bytes;
-            assert_eq!(wire_len_315, 1_241_856);
-            assert_eq!(wire_len_308, 1_138_368);
-
             let wire_cap_1 = buffer_pool::allocation_capacity(wire_len_315);
-            let ok_wire = proc
-                .preprocess_wire(&[&img_just_above], EncoderDtype::BFloat16)
-                .unwrap()
-                .unwrap();
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0);
+            // Non-x86 always stays unpooled; exact x86-64 cached residency and seeded pointer
+            // reuse live in the isolated `muse_spark_alloc_pins` binary (no parallel KEPT_KERNELS
+            // eviction races).
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let pair_wire = proc
+                    .preprocess_wire(&[&img_pair_a, &img_pair_b], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    TEST_POOL.held(),
+                    0,
+                    "non-x86 same-size run must not pool resize or reuse buffers"
+                );
+                drop(pair_wire);
+            }
+
+            // Unpooled path (`preprocess`, used by u8/f32/f16 wires) must leave pool untouched.
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            let unpooled_out = proc.preprocess(&[&img_just_above]).unwrap();
             assert_eq!(
                 TEST_POOL.held(),
                 0,
-                "success road with unpooled resize must leave pool empty until wire is recycled"
+                "preprocess (u8/f32/f16 path) must not pool resize or band buffers"
             );
-            let ok_bytes = ok_wire
-                .encoder_input
-                .into_bytes_as(EncoderDtype::BFloat16)
-                .unwrap();
-            assert_eq!(ok_bytes.len(), wire_len_315, "single bf16 wire length");
-            buffer_pool::recycle(ok_bytes);
-            assert_eq!(
-                TEST_POOL.held(),
-                wire_cap_1,
-                "recycling the returned wire must hold exactly one 2 MiB class buffer"
-            );
+            drop(unpooled_out);
 
             let _ = TEST_POOL.trim_if_quiet();
             let _ = TEST_POOL.trim_if_quiet();
@@ -3112,5 +3222,458 @@ mod tests {
             &hd_want,
             "hd_1080p",
         );
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_seeded_shape_and_batch_sweep() {
+        use crate::test_support::assert_same_bytes;
+
+        const SEED: u64 = 0x5EED_CAFE_1484_0002;
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+
+        let mut rng = SEED;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 64 seeded shapes & batches (1..=8) spanning 1:1..40:1, sides 1..=4096, around the
+        // 256 KiB floor and 4 MiB split gate, plus forced task counts 1..=8 on a split shape.
+        let fixed: [(u32, u32); 16] = [
+            (1, 1),
+            (4096, 102),
+            (102, 4096),
+            (256, 256),
+            (280, 308),
+            (307, 307),
+            (308, 308),
+            (315, 300),
+            (420, 420),
+            (599, 599),
+            (600, 600),
+            (640, 640),
+            (1024, 768),
+            (1920, 1080),
+            (320, 20),
+            (20, 320),
+        ];
+        let ratios: [(u32, u32); 7] = [(1, 1), (16, 9), (9, 16), (1, 8), (8, 1), (1, 40), (40, 1)];
+        let mut pool_imgs: Vec<DynamicImage> = fixed
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| synth_pattern(w, h, (i as u32).wrapping_mul(17).wrapping_add(3)))
+            .collect();
+        for i in fixed.len()..48 {
+            let (rw, rh) = ratios[i % ratios.len()];
+            let max_base = ((262_144 / (rw * rh)).isqrt()).clamp(1, 400);
+            let base = 1 + (next() as u32 % max_base);
+            let w = (base * rw).clamp(1, 4096);
+            let h = (base * rh).clamp(1, 4096);
+            pool_imgs.push(synth_pattern(w, h, (next() & 0xff) as u32));
+        }
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            let unpooled_bf16 = |inputs: &PreprocessedEncoderInputs| -> Vec<u8> {
+                let view = inputs.encoder_input.view();
+                let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                view.write_into(EncoderDtype::BFloat16, &mut buf).unwrap();
+                buf
+            };
+            let mut pooled_singles = 0usize;
+            for (i, img) in pool_imgs.iter().enumerate() {
+                let plan = proc
+                    .image
+                    .plan(img.height() as usize, img.width() as usize)
+                    .unwrap();
+                let expect_one_pass = usize::from(takes_one_pass_wire(plan));
+                let before = one_pass_wire_probe::count();
+                let wire = proc
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                let delta = one_pass_wire_probe::count() - before;
+                assert_eq!(
+                    delta,
+                    expect_one_pass,
+                    "seed={SEED:#x} single={i} {}x{} one-pass probe mismatch",
+                    img.width(),
+                    img.height()
+                );
+                pooled_singles += delta;
+                let two = proc.preprocess(&[img]).unwrap();
+                let ctx = format!("seed={SEED:#x} single={i} {}x{}", img.width(), img.height());
+                assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
+                let got = wire
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                let want = unpooled_bf16(&two);
+                assert_same_bytes(&got, &want, &ctx);
+                buffer_pool::recycle(got);
+            }
+            assert_eq!(pooled_singles, 20, "seed={SEED:#x} eligible singles count");
+
+            // 8 same-size RGB8 batches (lengths 1..=8, every len >= 2 builds ReuseBuf::Pooled)
+            // + 8 mixed-size above-floor batches (lengths 2..=8, one-pass with unpooled resize).
+            const ABOVE_FLOOR: [usize; 8] = [1, 2, 6, 7, 8, 9, 10, 11];
+            const RESIZED_ABOVE: [usize; 5] = [7, 1, 9, 10, 11];
+            for idx in RESIZED_ABOVE {
+                let img = &pool_imgs[idx];
+                let plan = proc
+                    .image
+                    .plan(img.height() as usize, img.width() as usize)
+                    .unwrap();
+                assert!(takes_one_pass_wire(plan), "idx {idx} must clear 256 KiB");
+                assert_ne!(
+                    (plan.width, plan.height),
+                    (img.width() as usize, img.height() as usize),
+                    "idx {idx} must require resize so ReuseBuf::Pooled is built"
+                );
+            }
+            for b in 0..16_usize {
+                let same_size = b < 8;
+                let count = if same_size { 1 + b } else { 2 + (b % 7) };
+                let mut batch: Vec<&DynamicImage> = Vec::with_capacity(count);
+                if same_size {
+                    let pick = RESIZED_ABOVE[b % RESIZED_ABOVE.len()];
+                    batch.resize(count, &pool_imgs[pick]);
+                } else {
+                    let first = RESIZED_ABOVE[b % RESIZED_ABOVE.len()];
+                    let other = RESIZED_ABOVE[(b + 1) % RESIZED_ABOVE.len()];
+                    batch.push(&pool_imgs[first]);
+                    batch.push(&pool_imgs[other]);
+                    while batch.len() < count {
+                        let pick =
+                            ABOVE_FLOOR[((next() as usize) + b + batch.len()) % ABOVE_FLOOR.len()];
+                        batch.push(&pool_imgs[pick]);
+                    }
+                }
+                let _ = TEST_POOL.trim_if_quiet();
+                let _ = TEST_POOL.trim_if_quiet();
+                assert_eq!(TEST_POOL.held(), 0);
+                let before = one_pass_wire_probe::count();
+                let wire = proc
+                    .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    one_pass_wire_probe::count() - before,
+                    1,
+                    "seed={SEED:#x} eligible batch={b} len={count} must take one-pass path"
+                );
+                #[cfg(target_arch = "x86_64")]
+                if !same_size {
+                    assert_eq!(
+                        TEST_POOL.held(),
+                        0,
+                        "seed={SEED:#x} mixed-size batch={b} must stay unpooled"
+                    );
+                }
+                let two = proc.preprocess(&batch).unwrap();
+                let ctx = format!("seed={SEED:#x} eligible_batch={b} len={count}");
+                assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
+                let got = wire
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                let want = unpooled_bf16(&two);
+                assert_same_bytes(&got, &want, &ctx);
+                buffer_pool::recycle(got);
+            }
+
+            // 4 explicit fallback-control mixed batches containing a below-floor frame.
+            let controls: [[usize; 2]; 4] = [[7, 0], [8, 3], [9, 4], [10, 5]];
+            for (c, [hi, lo]) in controls.into_iter().enumerate() {
+                let batch = [&pool_imgs[hi], &pool_imgs[lo]];
+                let before = one_pass_wire_probe::count();
+                let wire = proc
+                    .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    one_pass_wire_probe::count() - before,
+                    0,
+                    "seed={SEED:#x} fallback control={c} must stay on two-pass path"
+                );
+                let two = proc.preprocess(&batch).unwrap();
+                let ctx = format!("seed={SEED:#x} fallback_control={c}");
+                assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
+                let got = wire
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                let want = unpooled_bf16(&two);
+                assert_same_bytes(&got, &want, &ctx);
+                buffer_pool::recycle(got);
+            }
+
+            // Forced task counts 1..=8 on a pooled resized split-eligible frame.
+            let split_img = &pool_imgs[11];
+            let plan = proc
+                .image
+                .plan(split_img.height() as usize, split_img.width() as usize)
+                .unwrap();
+            let (w, h, rgb) = pil_rgb_bytes(split_img);
+            let frame = resized_frame(rgb, w, h, plan, true, true).unwrap();
+            let out_bytes = plan.grid_h * plan.grid_w * proc.image.patch_features() * 2;
+            let mut ref_out = vec![0xA5u8; out_bytes];
+            patchify_image_wire(
+                frame.as_slice(),
+                plan,
+                proc.image,
+                &writer,
+                &mut [],
+                &mut ref_out,
+                1,
+            );
+            for tasks in 2..=8 {
+                let mut got = vec![0x5Au8; out_bytes];
+                patchify_image_wire(
+                    frame.as_slice(),
+                    plan,
+                    proc.image,
+                    &writer,
+                    &mut [],
+                    &mut got,
+                    tasks,
+                );
+                assert_same_bytes(&got, &ref_out, &format!("seed={SEED:#x} tasks={tasks}"));
+            }
+            drop(frame);
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0, "private sweep pool must drain to 0");
+        });
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_every_fallible_point_returns_pooled_buffers() {
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        const FALLIBLE_POINTS: usize =
+            if cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) {
+                4
+            } else {
+                2
+            };
+        let no_resize_cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2}"#,
+        )
+        .unwrap();
+        let no_resize = MuseSparkVisionProcessor::from_preprocessor_config(&no_resize_cfg);
+
+        let img_aligned = synth_pattern(308, 308, 91);
+        let img_unaligned = synth_pattern(315, 300, 92);
+        #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+        let (proc, writer, img_pair_a, img_pair_b, overflow_plan) = {
+            let proc = MuseSparkVisionProcessor::new();
+            let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+            let plan_315 = proc.image.plan(300, 315).unwrap();
+            let overflow_plan = ResizePlan {
+                width: (1usize << 60) + 364,
+                height: (1usize << 32) + 308,
+                grid_h: plan_315.grid_h,
+                grid_w: plan_315.grid_w,
+                tokens: plan_315.tokens,
+            };
+            (
+                proc,
+                writer,
+                synth_pattern(350, 315, 93),
+                synth_pattern(350, 315, 94),
+                overflow_plan,
+            )
+        };
+
+        let seed_classes = || {
+            for len in [512 << 10, 2 << 20, 4 << 20] {
+                let b = buffer_pool::take(len);
+                buffer_pool::recycle(b);
+            }
+        };
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            let mut checked = 0usize;
+
+            // Point 1: single-image `!do_resize` error after wire `out` is taken.
+            seed_classes();
+            let before = TEST_POOL.held();
+            let err = no_resize
+                .preprocess_wire(&[&img_unaligned], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, TransformError::ShapeError(_)));
+            assert_eq!(TEST_POOL.held(), before, "point 1: single !do_resize");
+            checked += 1;
+
+            // Point 2: mid-batch `!do_resize` error on image 2 after wire `out` is taken.
+            let before = TEST_POOL.held();
+            let err = no_resize
+                .preprocess_wire(&[&img_aligned, &img_unaligned], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, TransformError::ShapeError(_)));
+            assert_eq!(TEST_POOL.held(), before, "point 2: mid-batch !do_resize");
+            checked += 1;
+
+            #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+            {
+                // Point 3: `frame_byte_len` overflow inside same-size `run.shared` branch.
+                let before = TEST_POOL.held();
+                let err = proc
+                    .preprocess_images_with_plans(
+                        &[&img_pair_a, &img_pair_b],
+                        &[overflow_plan, overflow_plan],
+                        Some((EncoderDtype::BFloat16, &writer)),
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, TransformError::ShapeError(_)));
+                assert_eq!(TEST_POOL.held(), before, "point 3: run.shared len overflow");
+                checked += 1;
+
+                // Point 4: `frame_byte_len` overflow inside `resized_frame(..., pooled = true)`.
+                let before = TEST_POOL.held();
+                let err = proc
+                    .preprocess_images_with_plans(
+                        &[&img_unaligned],
+                        &[overflow_plan],
+                        Some((EncoderDtype::BFloat16, &writer)),
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, TransformError::ShapeError(_)));
+                assert_eq!(TEST_POOL.held(), before, "point 4: resized_frame overflow");
+                checked += 1;
+            }
+
+            assert_eq!(checked, FALLIBLE_POINTS);
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_non_rgb_color_types_match_two_pass() {
+        use image::{ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+        use crate::test_support::assert_same_bytes;
+
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let (w, h) = (315_u32, 300_u32);
+        let imgs: [(&str, DynamicImage); 10] = [
+            (
+                "luma8",
+                DynamicImage::ImageLuma8(ImageBuffer::from_fn(w, h, |x, y| {
+                    Luma([((x * 7 + y * 13) & 0xff) as u8])
+                })),
+            ),
+            (
+                "lumaa8",
+                DynamicImage::ImageLumaA8(ImageBuffer::from_fn(w, h, |x, y| {
+                    LumaA([((x * 5 + y * 11) & 0xff) as u8, ((x ^ y) & 0xff) as u8])
+                })),
+            ),
+            ("rgb8", synth_pattern(w, h, 101)),
+            (
+                "rgba8",
+                DynamicImage::ImageRgba8(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        (x * 3) as u8,
+                        (y * 5) as u8,
+                        ((x + y) * 7) as u8,
+                        ((x ^ y) & 0xff) as u8,
+                    ])
+                })),
+            ),
+            (
+                "luma16",
+                DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Luma([((x * 9 + y * 17) % 320) as u16])
+                })),
+            ),
+            (
+                "lumaa16",
+                DynamicImage::ImageLumaA16(ImageBuffer::from_fn(w, h, |x, y| {
+                    LumaA([((x * 11 + y * 19) % 320) as u16, u16::MAX])
+                })),
+            ),
+            (
+                "rgb16",
+                DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([(x * 257) as u16, (y * 257) as u16, ((x ^ y) * 257) as u16])
+                })),
+            ),
+            (
+                "rgba16",
+                DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        (x * 257) as u16,
+                        (y * 257) as u16,
+                        ((x + y) * 257) as u16,
+                        u16::MAX,
+                    ])
+                })),
+            ),
+            (
+                "rgb32f",
+                DynamicImage::ImageRgb32F(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([
+                        (x % 256) as f32 / 255.0,
+                        (y % 256) as f32 / 255.0,
+                        ((x + y) % 256) as f32 / 255.0,
+                    ])
+                })),
+            ),
+            (
+                "rgba32f",
+                DynamicImage::ImageRgba32F(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        (x % 256) as f32 / 255.0,
+                        (y % 256) as f32 / 255.0,
+                        ((x ^ y) % 256) as f32 / 255.0,
+                        1.0,
+                    ])
+                })),
+            ),
+        ];
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            for (name, img) in &imgs {
+                for (kind, batch) in [("single", vec![img]), ("pair", vec![img, img])] {
+                    let _ = TEST_POOL.trim_if_quiet();
+                    let _ = TEST_POOL.trim_if_quiet();
+                    let wire = proc
+                        .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                        .unwrap()
+                        .unwrap();
+                    if *name != "rgb8" {
+                        assert_eq!(
+                            TEST_POOL.held(),
+                            0,
+                            "non-RGB8 ({name} {kind}) must keep resize buffers unpooled"
+                        );
+                    }
+                    let two = proc.preprocess(&batch).unwrap();
+                    let view = two.encoder_input.view();
+                    let mut want =
+                        vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                    view.write_into(EncoderDtype::BFloat16, &mut want).unwrap();
+                    let got = wire
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .unwrap();
+                    assert_same_bytes(&got, &want, &format!("{name}_{kind}"));
+                    buffer_pool::recycle(got);
+                }
+            }
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0);
+        });
     }
 }
