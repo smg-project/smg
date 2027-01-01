@@ -2293,9 +2293,9 @@ fn active_kv_ratio(usage: f64) -> Option<f64> {
 }
 
 /// Resolve `active_token_usage` for a vLLM gRPC load report: an explicit admin statement wins
-/// (including `Some(None)` for JSON `null`); otherwise derive it from the post-overlay snapshot
-/// only when the pair is one vLLM can send (`ratio > 0.0`, or `ratio == 0.0` with no running
-/// request).
+/// (including `Some(None)` for JSON `null`, or `Some(Some(0.0))` beside running requests);
+/// otherwise derive `active_kv_ratio(snapshot.token_usage)` except for `0.0` beside running
+/// requests, because the mock's canned worker has no block pool and would report `0.0` while busy.
 fn vllm_active_token_usage(
     snapshot: &engine::LoadSnapshot,
     stated: Option<Option<f64>>,
@@ -6437,7 +6437,8 @@ mod tests {
             assert_eq!(active_kv_ratio(invalid), None, "invalid={invalid}");
             assert_eq!(vllm_active_token_usage(&snap(0, invalid), None), None);
         }
-        // Running > 0 with zero usage is not a pair vLLM can send: leave unset unless stated.
+        // The mock derives no 0.0 beside running requests (the canned worker has no block pool
+        // and would report 0.0 while busy); an explicit admin statement still wins.
         assert_eq!(vllm_active_token_usage(&snap(3, 0.0), None), None);
         assert_eq!(vllm_active_token_usage(&snap(3, -0.0), None), None);
         assert_eq!(vllm_active_token_usage(&snap(3, 0.4), None), Some(0.4));
@@ -6499,7 +6500,7 @@ mod tests {
                 grpc_wire: SchedulerWire::Vllm,
                 ..Config::default()
             },
-            65_195,
+            64_901,
         );
         let reg = stated_load::register(&canned.name, 1);
         canned.stated = reg.source();
@@ -6612,7 +6613,7 @@ mod tests {
                 },
                 ..Config::default()
             },
-            65_196,
+            64_902,
         );
 
         #[expect(
@@ -6719,7 +6720,7 @@ mod tests {
                 grpc_wire: SchedulerWire::Vllm,
                 ..Config::default()
             },
-            65_199,
+            64_903,
         );
         let vllm_reg = stated_load::register(&vllm_svc.name, 1);
         vllm_svc.stated = vllm_reg.source();
@@ -6771,8 +6772,8 @@ mod tests {
         //    active_token_usage equal to token_usage (0.0) does not trigger a change push before
         //    the heartbeat.
         for (wire, port) in [
-            (SchedulerWire::Sglang, 65_200),
-            (SchedulerWire::TokenSpeed, 65_201),
+            (SchedulerWire::Sglang, 64_904),
+            (SchedulerWire::TokenSpeed, 64_905),
         ] {
             let (mut svc, _stop) = MockScheduler::for_tests(
                 Config {
@@ -6867,7 +6868,7 @@ mod tests {
                 engine: engine_params(),
                 ..Config::default()
             },
-            65_202,
+            64_906,
         );
         let mut vllm_stream =
             VllmEngine::subscribe_kv_events(&vllm_svc, Request::new(loads_only_req()))
@@ -6949,7 +6950,7 @@ mod tests {
                 engine: engine_params(),
                 ..Config::default()
             },
-            65_203,
+            64_907,
         );
         let mut sglang_stream =
             SglangScheduler::subscribe_kv_events(&sglang_svc, Request::new(loads_only_req()))
@@ -7040,7 +7041,7 @@ mod tests {
                 grpc_wire: SchedulerWire::TokenSpeed,
                 ..Config::default()
             },
-            65_197,
+            64_908,
         );
         let registration = stated_load::register(&service.name, 1);
         service.stated = registration.source();
