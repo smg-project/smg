@@ -240,30 +240,42 @@ bindings:
     // Gen 2 in-place shadow update (`Some`/`Some` arm): copies_world adopts the new copy policy
     // and keeps its isolated copy indexes.
     store.apply(shadow_doc(2, "canary")).expect("apply gen 2");
-    store.deciding(|world| {
-        let copies = world.copies_world().expect("copies world updated");
-        assert_eq!(copies.spec().generation(), 2);
-        assert_ne!(
-            copies.spec().digest(),
-            gen1_digest,
-            "in-place shadow update must replace the copies policy"
-        );
-        assert_eq!(world.front().affinity().block_size("m"), Some(16));
-        assert_eq!(copies.front().affinity().block_size("m"), Some(32));
-    });
+    let gen2 = store.snapshot();
+    let gen2_copies = gen2.copies_world().expect("copies world updated");
+    assert_eq!(gen2_copies.spec().generation(), 2);
+    assert_ne!(
+        gen2_copies.spec().digest(),
+        gen1_digest,
+        "in-place shadow update must replace the copies policy"
+    );
+    assert_eq!(gen2.front().affinity().block_size("m"), Some(16));
+    assert_eq!(gen2_copies.front().affinity().block_size("m"), Some(32));
+    assert!(
+        gen2_copies.front().still_in_force(),
+        "gen 2 copies front must be in force before shadow removal"
+    );
 
     // Gen 3 without shadow: copies_world retires to None.
     store.apply(plain_doc(3)).expect("apply gen 3");
     assert!(store.deciding(|world| world.copies_world().is_none()));
+    assert!(
+        !gen2_copies.front().still_in_force(),
+        "removing shadow must retire a non-keeper copies engine"
+    );
 
     // Gen 4 re-adding shadow: fresh copies_world gets copy_indexes re-attached.
     store.apply(shadow_doc(4, "trial")).expect("apply gen 4");
     store.deciding(|world| {
         let copies = world.copies_world().expect("copies world returns");
         assert_eq!(copies.spec().generation(), 4);
+        assert!(copies.front().still_in_force());
         assert_eq!(world.front().affinity().block_size("m"), Some(16));
         assert_eq!(copies.front().affinity().block_size("m"), Some(32));
     });
+    assert!(
+        !gen2_copies.front().still_in_force(),
+        "re-adding shadow must leave the retired gen 2 copies front out of force"
+    );
 }
 
 #[cfg(feature = "controller")]
