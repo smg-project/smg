@@ -57,7 +57,7 @@ fn arguments(tags: &Tags, parameters: &Value) -> Grammar {
     )
 }
 
-fn argument(tags: &Tags, key: &str, schema: &Value, definitions: Definitions<'_>) -> Grammar {
+fn argument(tags: &Tags, key: &str, schema: &Value, definitions: &Definitions<'_>) -> Grammar {
     let key = escape(key);
     let end = tags.tag_end.text();
     match shape(schema, definitions, || any_value(tags)) {

@@ -1,7 +1,11 @@
 //! What a tool's JSON schema says about each argument, for the syntaxes that write arguments one by
 //! one with a type of their own.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde_json::{json, Value};
 
@@ -10,7 +14,7 @@ use crate::format::Whitespace;
 
 pub(super) fn arguments(
     parameters: &Value,
-    each: impl Fn(&str, &Value, Definitions<'_>) -> Grammar,
+    each: impl Fn(&str, &Value, &Definitions<'_>) -> Grammar,
     none: impl FnOnce() -> Grammar,
 ) -> Grammar {
     let properties = parameters
@@ -31,7 +35,7 @@ pub(super) fn arguments(
         properties
             .iter()
             .map(|(key, schema)| {
-                let argument = each(key, schema, definitions);
+                let argument = each(key, schema, &definitions);
                 if required.holds(key) {
                     argument
                 } else {
@@ -117,9 +121,13 @@ pub(super) fn joined_nodes(pairs: &[(usize, bool)]) -> usize {
 /// before it, objects below them included.
 pub(super) const NODES: usize = 4_096;
 
+pub(super) fn alternatives_nodes(pairs: &[(usize, bool)]) -> usize {
+    2 * pairs.iter().map(|(weight, _)| weight).sum::<usize>() + 7
+}
+
 pub(super) fn takes_alternatives(pairs: &[(usize, bool)]) -> bool {
     let joined = joined_nodes(pairs);
-    let alternatives = 2 * pairs.iter().map(|(weight, _)| weight).sum::<usize>() + 7;
+    let alternatives = alternatives_nodes(pairs);
     joined > NODES && alternatives < joined
 }
 
@@ -163,7 +171,7 @@ impl Required<'_> {
 
 /// `None` when the schema pins no type the syntaxes have, or a `$ref` in it points at nothing,
 /// since a grammar with such a pointer would not compile.
-pub(super) fn kind(schema: &Value, definitions: Definitions<'_>) -> Option<&'static str> {
+pub(super) fn kind(schema: &Value, definitions: &Definitions<'_>) -> Option<&'static str> {
     if !definitions.pointers_resolve(schema) {
         return None;
     }
@@ -191,7 +199,7 @@ pub(super) fn string_enum<'a>(schema: &'a Value, target: Option<&'a Value>) -> O
 
 pub(super) fn shape(
     schema: &Value,
-    definitions: Definitions<'_>,
+    definitions: &Definitions<'_>,
     text: impl FnOnce() -> Grammar,
 ) -> Option<(&'static str, Grammar)> {
     let kind = kind(schema, definitions)?;
@@ -222,11 +230,11 @@ pub(super) fn shape(
 
 /// A property's schema goes to the engine as a document of its own, so the root's definitions
 /// travel with it; `#` names the property there, so it resolves to nothing here.
-#[derive(Clone, Copy)]
 pub(super) struct Definitions<'a> {
     defs: Option<&'a Value>,
     definitions: Option<&'a Value>,
     whole: bool,
+    order: OnceCell<[HashMap<&'a str, usize>; 2]>,
 }
 
 impl<'a> Definitions<'a> {
@@ -235,6 +243,7 @@ impl<'a> Definitions<'a> {
             defs: root.get("$defs"),
             definitions: root.get("definitions"),
             whole: false,
+            order: OnceCell::new(),
         };
         let whole = local_pointers(root)
             .into_iter()
@@ -245,7 +254,7 @@ impl<'a> Definitions<'a> {
         }
     }
 
-    fn resolve(self, pointer: &str) -> Option<&'a Value> {
+    fn resolve(&self, pointer: &str) -> Option<&'a Value> {
         let mut segments = pointer.strip_prefix("#/")?.split('/');
         let mut node = match segments.next()? {
             "$defs" => self.defs?,
@@ -259,13 +268,13 @@ impl<'a> Definitions<'a> {
     }
 
     /// One hop; a cycle of definitions is the engine's to expand.
-    pub(super) fn target_of(self, schema: &'a Value) -> Option<&'a Value> {
+    pub(super) fn target_of(&self, schema: &Value) -> Option<&'a Value> {
         self.resolve(schema.get("$ref")?.as_str()?)
     }
 
     /// A pending list, not recursion, keeps a long chain of definitions to one definition's stack;
     /// a definition that names itself is followed once.
-    pub(super) fn pointers_resolve(self, schema: &Value) -> bool {
+    pub(super) fn pointers_resolve(&self, schema: &Value) -> bool {
         if self.whole {
             return true;
         }
@@ -284,9 +293,26 @@ impl<'a> Definitions<'a> {
         true
     }
 
+    fn positions(&self) -> &[HashMap<&'a str, usize>; 2] {
+        self.order.get_or_init(|| {
+            let index = |block: Option<&'a Value>| -> HashMap<&'a str, usize> {
+                block
+                    .and_then(Value::as_object)
+                    .map(|map| {
+                        map.keys()
+                            .enumerate()
+                            .map(|(i, key)| (key.as_str(), i))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            [index(self.defs), index(self.definitions)]
+        })
+    }
+
     /// A definition the schema declares itself stays; the root's fill in only the names it lacks
     /// and its pointers reach.
-    pub(super) fn attached_to(self, schema: &Value) -> Value {
+    pub(super) fn attached_to(&self, schema: &Value) -> Value {
         let mut attached = without_annotations(schema);
         if self.defs.is_none() && self.definitions.is_none() || !has_local_reference(schema) {
             return attached;
@@ -295,29 +321,37 @@ impl<'a> Definitions<'a> {
         let Some(object) = attached.as_object_mut() else {
             return attached;
         };
-        for (name, block) in [("$defs", self.defs), ("definitions", self.definitions)] {
-            let Some(Value::Object(entries)) = block else {
-                continue;
-            };
-            let entries: Vec<(&String, Value)> = entries
+        for (slot, name) in ["$defs", "definitions"].into_iter().enumerate() {
+            let mut entries: Vec<(&str, Value)> = reached
                 .iter()
-                .filter(|(key, _)| reached.contains(&(name, key.as_str())))
-                .map(|(key, value)| (key, without_annotations(value)))
+                .filter(|(block, _, _)| *block == name)
+                .map(|(_, key, value)| (*key, without_annotations(value)))
                 .collect();
             if entries.is_empty() {
                 continue;
             }
+            if entries.len() > 1 {
+                let positions = &self.positions()[slot];
+                entries.sort_unstable_by_key(|(key, _)| {
+                    positions.get(*key).copied().unwrap_or(usize::MAX)
+                });
+            }
             match object.get_mut(name) {
                 Some(Value::Object(own)) => {
                     for (key, value) in entries {
-                        own.entry(key.clone()).or_insert(value);
+                        own.entry(key.to_string()).or_insert(value);
                     }
                 }
                 Some(_) => {}
                 None => {
                     object.insert(
                         name.to_string(),
-                        Value::Object(entries.into_iter().map(|(k, v)| (k.clone(), v)).collect()),
+                        Value::Object(
+                            entries
+                                .into_iter()
+                                .map(|(key, value)| (key.to_string(), value))
+                                .collect(),
+                        ),
                     );
                 }
             }
@@ -326,15 +360,17 @@ impl<'a> Definitions<'a> {
     }
 
     /// A pointer deeper into an entry needs the whole entry.
-    fn reached_from(self, schema: &Value) -> HashSet<(&'static str, &'a str)> {
-        let mut reached: HashSet<(&'static str, &'a str)> = HashSet::new();
+    fn reached_from(&self, schema: &Value) -> Vec<(&'static str, &'a str, &'a Value)> {
+        let mut seen: HashSet<(&'static str, &'a str)> = HashSet::new();
+        let mut reached = Vec::new();
         let mut pending: Vec<&Value> = vec![schema];
         while let Some(node) = pending.pop() {
             for pointer in local_pointers(node) {
                 let Some((block, name, entry)) = self.entry_of(pointer) else {
                     continue;
                 };
-                if reached.insert((block, name)) {
+                if seen.insert((block, name)) {
+                    reached.push((block, name, entry));
                     pending.push(entry);
                 }
             }
@@ -344,7 +380,7 @@ impl<'a> Definitions<'a> {
 
     /// `None` as soon as the running count passes `limit`.
     pub(super) fn reached_within(
-        self,
+        &self,
         schema: &Value,
         limit: usize,
         mut size: impl FnMut(&Value) -> usize,
@@ -373,7 +409,49 @@ impl<'a> Definitions<'a> {
         Some(cost)
     }
 
-    fn entry_of(self, pointer: &str) -> Option<(&'static str, &'a str, &'a Value)> {
+    pub(super) fn reaches_resource_or_uri_ref(&self, schema: &Value) -> bool {
+        let mut seen: HashSet<(&'static str, &'a str)> = HashSet::new();
+        let mut pending: Vec<&Value> = vec![schema];
+        while let Some(node) = pending.pop() {
+            let Value::Object(map) = node else {
+                continue;
+            };
+            for (key, value) in map {
+                if RESOURCE_KEYS.contains(&key.as_str()) {
+                    return true;
+                }
+                if is_reference(key) {
+                    let Some(pointer) = value.as_str() else {
+                        continue;
+                    };
+                    if !pointer.starts_with('#') {
+                        return true;
+                    }
+                    if let Some((block, name, entry)) = self.entry_of(pointer) {
+                        if seen.insert((block, name)) {
+                            pending.push(entry);
+                        }
+                    }
+                } else if ONE_SCHEMA.contains(&key.as_str()) {
+                    match value {
+                        Value::Array(items) => pending.extend(items),
+                        one => pending.push(one),
+                    }
+                } else if NAMED_SCHEMAS.contains(&key.as_str()) {
+                    if let Value::Object(named) = value {
+                        pending.extend(named.values());
+                    }
+                } else if LISTED_SCHEMAS.contains(&key.as_str()) {
+                    if let Value::Array(items) = value {
+                        pending.extend(items);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn entry_of(&self, pointer: &str) -> Option<(&'static str, &'a str, &'a Value)> {
         let mut segments = pointer.strip_prefix("#/")?.split('/');
         let (block, entries) = match segments.next()? {
             "$defs" => ("$defs", self.defs?),
@@ -386,6 +464,7 @@ impl<'a> Definitions<'a> {
     }
 }
 
+const RESOURCE_KEYS: [&str; 5] = ["$id", "id", "$anchor", "$dynamicAnchor", "$recursiveAnchor"];
 const ANNOTATIONS: [&str; 4] = ["title", "description", "examples", "$comment"];
 const ONE_SCHEMA: [&str; 11] = [
     "items",
@@ -480,39 +559,126 @@ fn collect_local_pointers<'v>(schema: &'v Value, pointers: &mut Vec<&'v str>) {
 }
 
 pub(super) fn sent_bytes(schema: &Value) -> usize {
-    json_bytes(&without_annotations(schema))
+    sent_bytes_within(schema, usize::MAX)
 }
 
-fn json_bytes(value: &Value) -> usize {
+/// Serialized bytes of `without_annotations(schema)`, stopping once the running total passes `limit`.
+pub(super) fn sent_bytes_within(schema: &Value, limit: usize) -> usize {
+    let mut total = 0;
+    if add_schema_bytes(schema, limit, &mut total) {
+        total
+    } else {
+        limit.saturating_add(1)
+    }
+}
+
+fn json_byte_extra(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
+        0..=0x1f => 5,
+        _ => 0,
+    }
+}
+
+fn json_str_bytes(text: &str) -> usize {
+    text.len()
+        .saturating_add(2)
+        .saturating_add(text.bytes().map(json_byte_extra).sum::<usize>())
+}
+
+fn add_json_bytes(value: &Value, limit: usize, total: &mut usize) -> bool {
+    let add = |total: &mut usize, n: usize| -> bool {
+        *total = total.saturating_add(n);
+        *total <= limit
+    };
     match value {
-        Value::Null => 4,
-        Value::Bool(flag) => {
-            if *flag {
-                4
-            } else {
-                5
-            }
-        }
-        Value::Number(number) => number.to_string().len(),
+        Value::Null => add(total, 4),
+        Value::Bool(flag) => add(total, if *flag { 4 } else { 5 }),
+        Value::Number(number) => add(total, number.to_string().len()),
         Value::String(text) => {
-            text.len()
-                + 2
-                + text
-                    .bytes()
-                    .filter(|byte| matches!(byte, b'"' | b'\\') || *byte < 0x20)
-                    .count()
+            if !add(total, text.len().saturating_add(2)) {
+                return false;
+            }
+            for b in text.bytes() {
+                let extra = json_byte_extra(b);
+                if extra != 0 && !add(total, extra) {
+                    return false;
+                }
+            }
+            true
         }
         Value::Array(items) => {
-            2 + items.iter().map(json_bytes).sum::<usize>() + items.len().saturating_sub(1)
+            add(total, 2 + items.len().saturating_sub(1))
+                && items.iter().all(|v| add_json_bytes(v, limit, total))
         }
         Value::Object(object) => {
-            2 + object
-                .iter()
-                .map(|(key, value)| key.len() + 3 + json_bytes(value))
-                .sum::<usize>()
-                + object.len().saturating_sub(1)
+            add(total, 2 + object.len().saturating_sub(1))
+                && object.iter().all(|(key, value)| {
+                    add(total, json_str_bytes(key).saturating_add(1))
+                        && add_json_bytes(value, limit, total)
+                })
         }
     }
+}
+
+fn add_schema_bytes(schema: &Value, limit: usize, total: &mut usize) -> bool {
+    let Value::Object(map) = schema else {
+        return add_json_bytes(schema, limit, total);
+    };
+    let add = |total: &mut usize, n: usize| -> bool {
+        *total = total.saturating_add(n);
+        *total <= limit
+    };
+    if !add(total, 2) {
+        return false;
+    }
+    let mut first = true;
+    for (key, value) in map {
+        if ANNOTATIONS.contains(&key.as_str()) {
+            continue;
+        }
+        if !first && !add(total, 1) {
+            return false;
+        }
+        first = false;
+        if !add(total, json_str_bytes(key).saturating_add(1)) {
+            return false;
+        }
+        let ok = if ONE_SCHEMA.contains(&key.as_str()) {
+            match value {
+                Value::Array(items) => {
+                    add(total, 2 + items.len().saturating_sub(1))
+                        && items.iter().all(|v| add_schema_bytes(v, limit, total))
+                }
+                one => add_schema_bytes(one, limit, total),
+            }
+        } else if NAMED_SCHEMAS.contains(&key.as_str()) {
+            match value {
+                Value::Object(named) => {
+                    add(total, 2 + named.len().saturating_sub(1))
+                        && named.iter().all(|(k, v)| {
+                            add(total, json_str_bytes(k).saturating_add(1))
+                                && add_schema_bytes(v, limit, total)
+                        })
+                }
+                other => add_json_bytes(other, limit, total),
+            }
+        } else if LISTED_SCHEMAS.contains(&key.as_str()) {
+            match value {
+                Value::Array(items) => {
+                    add(total, 2 + items.len().saturating_sub(1))
+                        && items.iter().all(|v| add_schema_bytes(v, limit, total))
+                }
+                other => add_json_bytes(other, limit, total),
+            }
+        } else {
+            add_json_bytes(value, limit, total)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_reference(key: &str) -> bool {
@@ -691,5 +857,49 @@ mod tests {
             ])
         );
         assert_eq!(repeated, built(&schema(vec!["a"])));
+    }
+
+    #[test]
+    fn attached_to_copies_only_reached_defs_without_scanning_unrelated_entries() {
+        let mut defs = serde_json::Map::with_capacity(20_001);
+        defs.insert(
+            "Keep".into(),
+            value!({"type": "string", "description": "drop"}),
+        );
+        for i in 0..20_000 {
+            defs.insert(format!("Unused{i}"), value!({"type": "integer"}));
+        }
+        let root = value!({"$defs": defs});
+        let definitions = Definitions::of(&root);
+        let leaf = value!({"$ref": "#/$defs/Keep"});
+        let attached = definitions.attached_to(&leaf);
+        assert_eq!(
+            attached,
+            value!({"$ref": "#/$defs/Keep", "$defs": {"Keep": {"type": "string"}}})
+        );
+
+        let mut unsorted = serde_json::Map::new();
+        unsorted.insert("Zed".into(), value!({"type": "integer"}));
+        unsorted.insert("Unused".into(), value!({"type": "boolean"}));
+        unsorted.insert("Alpha".into(), value!({"type": "string"}));
+        let uroot = value!({"$defs": unsorted});
+        let udefs = Definitions::of(&uroot);
+        let both = udefs.attached_to(&value!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/Alpha"}, "z": {"$ref": "#/$defs/Zed"}},
+        }));
+        let keys: Vec<&str> = both["$defs"]
+            .as_object()
+            .expect("$defs")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["Zed", "Alpha"]);
+
+        let nl44k = value!({"type": "integer", "not": {"const": "\n".repeat(44_000)}});
+        assert_eq!(
+            sent_bytes(&nl44k),
+            serde_json::to_string(&nl44k).expect("json").len()
+        );
     }
 }

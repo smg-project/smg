@@ -108,7 +108,7 @@ impl Values<'_> {
         }
     }
 
-    fn of(&self, property: &Value, definitions: Definitions<'_>) -> Slot {
+    fn of(&self, property: &Value, definitions: &Definitions<'_>) -> Slot {
         let pinned = |value| Slot {
             value,
             newlines: true,
@@ -172,7 +172,7 @@ fn call(
 
 fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
     let framing_optional = values.framing_optional();
-    let parameter = |key: &str, property: &Value, definitions: Definitions<'_>| {
+    let parameter = |key: &str, property: &Value, definitions: &Definitions<'_>| {
         argument(
             Grammar::ConstString(key.to_string()),
             values.of(property, definitions),

@@ -143,7 +143,7 @@ fn string_attribute_calls(
         .map(|tool| {
             let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
-                let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
+                let held = |key: &str, property: &Value, definitions: &Definitions<'_>| {
                     let value = held_value(Root(parameters), property, definitions, || ends.text());
                     value.map_or_else(nothing, |value| {
                         parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
@@ -217,7 +217,7 @@ fn json(schema: Value) -> Grammar {
 fn held_value(
     root: Root<'_>,
     property: &Value,
-    definitions: Definitions<'_>,
+    definitions: &Definitions<'_>,
     text: impl Fn() -> Grammar,
 ) -> Option<Grammar> {
     let declared = kind(property, definitions);
