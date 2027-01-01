@@ -1,4 +1,4 @@
-//! Integration tests sharing the gateway's stock jemalloc global allocator.
+//! Integration tests sharing the gateway's stock jemalloc global allocator with no metrics recorder.
 
 #![cfg(all(
     feature = "jemalloc-stats",
@@ -8,8 +8,6 @@
 
 smg::stock_allocator!();
 
-#[path = "jemalloc/allocator_metrics_test.rs"]
-mod allocator_metrics_test;
 #[path = "jemalloc/departed_worker_bytes.rs"]
 mod departed_worker_bytes;
 #[path = "jemalloc/responses_tool_loop_allocation_pins.rs"]

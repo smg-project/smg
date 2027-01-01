@@ -1,4 +1,12 @@
+#![cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+
 use smg::observability::metrics::{start_prometheus, PrometheusConfig};
+
+smg::stock_allocator!();
 
 #[test]
 fn a_binary_on_the_stock_allocator_publishes_its_gauges_untold() {

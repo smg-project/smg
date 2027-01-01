@@ -1,4 +1,4 @@
-//! gRPC integration tests consolidated into one binary.
+//! gRPC and gRPC PD integration tests.
 
 pub use smg_test_harness as common;
 use smg_test_harness::{scripted_tokenizer, scripted_worker};
