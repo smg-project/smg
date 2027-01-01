@@ -44,7 +44,7 @@ use crate::{
         explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
         CacheAwareBranch, SelectionOutcome, POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
-    store::{MemoryStore, StoreStats},
+    store::{EngineFaults, MemoryStore, StoreStats},
     worker_host::{Members, Objects},
 };
 
@@ -94,6 +94,7 @@ pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_fau
 /// The name stays a literal here, as every series this module declares, because the metrics page's
 /// guard reads them; a case holds it to the engine's.
 pub(crate) const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
+pub(crate) const POLICY_COPIES_FAULTS_TOTAL: &str = "smg_policy_copies_faults_total";
 /// A scrape adds what each count grew by; one read under another policy document is added whole, as
 /// a document starts its counts at zero.
 pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_compare_decisions_total";
@@ -143,6 +144,7 @@ pub(crate) struct Metrics {
     overload_flips: Counter,
     lifecycle_faults: Counter,
     policy_faults: [Counter; 3],
+    policy_copies_faults: [Counter; 3],
     render_queue: SerialTurn,
     /// Held from a scrape's sample of the state to the end of its render, so no other scrape writes
     /// the gauges between, and one scrape reads a shadow count and adds its growth in one turn.
@@ -597,6 +599,7 @@ struct DecideCounters {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Scraped<'a> {
     pub(crate) store: StoreStats,
+    pub(crate) copies_faults: EngineFaults,
     pub(crate) outside: [u32; 2],
     pub(crate) list_unproven: bool,
     pub(crate) shadows: Option<&'a MemoryStore>,
@@ -753,6 +756,12 @@ impl Metrics {
             POLICY_FAULTS_HELP.into(),
         );
         recorder.describe_counter(
+            KeyName::from_const_str(POLICY_COPIES_FAULTS_TOTAL),
+            None,
+            "Panics the controller's copies engine held under its own catches, by kind: decision (a copy decision that panicked), event (a stage at a word Grand Central told it), upkeep (a step of the copies engine's upkeep)"
+                .into(),
+        );
+        recorder.describe_counter(
             KeyName::from_const_str(POLICY_SHADOW_DECISIONS_TOTAL),
             None,
             POLICY_SHADOW_DECISIONS_HELP.into(),
@@ -838,6 +847,8 @@ impl Metrics {
             recorder.register_counter(&Key::from_name(LIFECYCLE_FAULTS_TOTAL), &metadata);
         let policy_faults =
             POLICY_FAULT_KINDS.map(|kind| counter(POLICY_FAULTS_TOTAL, "kind", kind));
+        let policy_copies_faults =
+            POLICY_FAULT_KINDS.map(|kind| counter(POLICY_COPIES_FAULTS_TOTAL, "kind", kind));
         start.set(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -866,6 +877,7 @@ impl Metrics {
             overload_flips,
             lifecycle_faults,
             policy_faults,
+            policy_copies_faults,
             render_queue: SerialTurn::new(SCRAPES_WAITING),
             scrape: Mutex::new(ShadowsRead::default()),
             recorder,
@@ -1039,6 +1051,7 @@ impl Metrics {
         &self,
         Scraped {
             store: counts,
+            copies_faults,
             outside,
             list_unproven,
             shadows,
@@ -1052,11 +1065,19 @@ impl Metrics {
         let unproven = leads && list_unproven;
         self.list_unproven.set(if unproven { 1.0 } else { 0.0 });
         self.lifecycle_faults.absolute(counts.lifecycle_faults);
-        // The engine's counts stand for the store's life, whichever
-        // document each rose under: each series is set to its count as read.
+        // Both engines' counts stand for the store's life, whichever document
+        // each rose under: each series is set to its count as read.
         let held = counts.engine_faults;
         let read = [held.decisions, held.events, held.upkeep];
         for (counter, count) in self.policy_faults.iter().zip(read) {
+            counter.absolute(count);
+        }
+        let copies = [
+            copies_faults.decisions,
+            copies_faults.events,
+            copies_faults.upkeep,
+        ];
+        for (counter, count) in self.policy_copies_faults.iter().zip(copies) {
             counter.absolute(count);
         }
         if let Some(store) = shadows {

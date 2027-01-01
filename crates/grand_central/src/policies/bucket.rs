@@ -166,10 +166,16 @@ enum MemberAt {
 }
 
 impl Bucket {
+    /// Panics if `params.rel_threshold` is `Some` and not finite or below `1.0`.
     pub fn new(params: &BucketParams) -> Self {
+        let rel_threshold = params.rel_threshold.unwrap_or(DEFAULT_REL_THRESHOLD);
+        assert!(
+            rel_threshold.is_finite() && rel_threshold >= 1.0,
+            "bucket rel_threshold must be a finite number at least 1, got {rel_threshold}"
+        );
         Self {
             abs_threshold: u64::from(params.abs_threshold.unwrap_or(DEFAULT_ABS_THRESHOLD)),
-            rel_threshold: params.rel_threshold.unwrap_or(DEFAULT_REL_THRESHOLD),
+            rel_threshold,
             interval_micros: u64::from(
                 params
                     .adjust_interval_s
@@ -849,12 +855,14 @@ impl Pool {
         self.sizes
             .extend(self.window.iter().map(|booking| booking.tokens));
         self.sizes.sort_unstable();
-        let mut classes_left = self.sizes.chunk_by(|a, b| a == b).count();
+        let mut classes_left = 1 + self
+            .sizes
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .count();
         let mut classes = self.sizes.chunk_by(|a, b| a == b).filter_map(|class| {
-            Some((
-                *class.first()?,
-                class.iter().map(|&size| u64::from(size)).sum::<u64>(),
-            ))
+            let &size = class.first()?;
+            Some((size, u64::from(size).saturating_mul(class.len() as u64)))
         });
         self.ranges.clear();
         let mut lower = 0u32;
@@ -885,7 +893,10 @@ impl Pool {
                     lower,
                     upper: size,
                 });
-                lower = size.saturating_add(1);
+                if size == u32::MAX {
+                    break;
+                }
+                lower = size + 1;
             }
         }
         self.open_ranges();
