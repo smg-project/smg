@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import importlib.machinery
 import io
@@ -490,7 +491,9 @@ def parser_class(monkeypatch):
     return FlexibleArgumentParser
 
 
-def _serve_parser(parser_class, with_top_level_flag: bool = True) -> argparse.ArgumentParser:
+def _serve_parser(
+    parser_class, with_top_level_flag: bool = True, config_cls: type = CompilationConfig
+) -> argparse.ArgumentParser:
     """`vllm serve`'s parser, as far as the derivation reads it: the engine's
     flags with their types and defaults (the compilation config's default is
     one object, built when the flag is defined)."""
@@ -510,8 +513,8 @@ def _serve_parser(parser_class, with_top_level_flag: bool = True) -> argparse.Ar
     parser.add_argument("--speculative-config", type=json.loads, default=None)
     parser.add_argument(
         "--compilation-config",
-        type=lambda text: CompilationConfig(**json.loads(text)),
-        default=CompilationConfig(),
+        type=lambda text: config_cls(**json.loads(text)),
+        default=config_cls(),
     )
     if with_top_level_flag:
         parser.add_argument("--max-cudagraph-capture-size", type=int, default=None)
@@ -1125,7 +1128,7 @@ def test_sm90_never_overrides_explicit_legacy_or_vllm_035_operator_settings(
 ):
     monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
     parsed = _namespace(max_num_seqs=max_num_seqs, max_num_batched_tokens=16384, **values)
-    before = dict(vars(parsed))
+    before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
     assert decision.cap is None
     assert vars(parsed) == before
@@ -1325,7 +1328,7 @@ def test_invalid_explicit_split_and_legacy_caps_are_preserved_for_validation(
 ):
     monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
     parsed = _namespace(max_num_seqs=None, max_num_batched_tokens=None, **values)
-    before = dict(vars(parsed))
+    before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
     assert decision.cap is None
     assert decision.source == "operator"
@@ -1355,7 +1358,7 @@ def test_vllm_035_empty_split_size_lists_are_kept_as_explicit_operator_settings(
 ):
     monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
     parsed = _namespace(max_num_seqs=None, max_num_batched_tokens=None, **values)
-    before = dict(vars(parsed))
+    before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
     assert decision.cap is None
     assert decision.source == "operator"
@@ -1445,3 +1448,134 @@ def test_detect_compute_capability_logs_exception_and_startup_distinguishes_prob
     assert undetected.cap == 512
     assert "GPU capability undetected" in undetected.detail
     assert len({failed.detail, sm80.detail, undetected.detail}) == 3
+
+
+@pytest.mark.parametrize(
+    ("flags", "env", "expected_cap"),
+    [
+        (["--max-num-seqs", "32", "--max-num-batched-tokens", "16384"], {}, None),
+        (["--max-num-seqs", "64", "--max-num-batched-tokens", "16384"], {}, None),
+        (["--max-num-batched-tokens", "16384"], {CAPTURE_CAP_ENV: "1024"}, None),
+        (
+            ["--max-num-seqs", "16384", "--max-num-batched-tokens", "16384"],
+            {CAPTURE_CAP_ENV: "10000"},
+            None,
+        ),
+        (["--max-num-seqs", "32", "--max-num-batched-tokens", "513"], {}, None),
+        (["--max-num-seqs", "32", "--max-num-batched-tokens", "512"], {}, 512),
+        (["--max-num-seqs", "32", "--max-num-batched-tokens", "300"], {}, 300),
+        (
+            ["--max-num-seqs", "32", "--max-num-batched-tokens", "16384"],
+            {CAPTURE_CAP_ENV: "8192"},
+            8192,
+        ),
+        (["--max-num-batched-tokens", "16384"], {CAPTURE_CAP_ENV: "8192"}, 8192),
+        (
+            ["--max-num-seqs", "16384", "--max-num-batched-tokens", "16384"],
+            {CAPTURE_CAP_ENV: "16384"},
+            16384,
+        ),
+    ],
+)
+def test_multinode_vllm_035_split_defaults_are_preserved_across_both_ranks(
+    parser_class, monkeypatch, flags, env, expected_cap
+):
+    for key, val in env.items():
+        monkeypatch.setenv(key, val)
+
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (10, 0), raising=False)
+    leader = _serve_parser(parser_class, config_cls=CompilationConfigV035).parse_args(
+        ["--grpc", "m", "--nnodes", "2", "--node-rank", "0", *flags]
+    )
+
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: None, raising=False)
+    follower = _serve_parser(parser_class, config_cls=CompilationConfigV035).parse_args(
+        ["--headless", "m", "--nnodes", "2", "--node-rank", "1", *flags]
+    )
+
+    for rank in (leader, follower):
+        assert rank.max_cudagraph_capture_size is None
+        assert rank.compilation_config.max_prefill_cudagraph_capture_tokens == expected_cap
+        assert rank.compilation_config.max_decode_cudagraph_capture_requests == expected_cap
+
+
+def test_detect_compute_capability_failed_probe_preserves_vllm_035_split_defaults(monkeypatch):
+    _install_fake_vllm_platform(
+        monkeypatch, is_cuda=True, capability=None, error=RuntimeError("nvml failed")
+    )
+    default_v035 = CompilationConfigV035()
+    parsed = _namespace(
+        max_num_seqs=64, max_num_batched_tokens=16384, compilation_config=default_v035
+    )
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert decision.source == "default"
+    assert "8192" in decision.detail
+    assert "GPU probe failed (RuntimeError: nvml failed)" in decision.detail
+    assert parsed.compilation_config is default_v035
+    assert parsed.compilation_config.max_prefill_cudagraph_capture_tokens is None
+    assert parsed.compilation_config.max_decode_cudagraph_capture_requests is None
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_label"),
+    [
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    max_prefill_cudagraph_capture_tokens=128,
+                    decode_cudagraph_capture_request_sizes=[1, "bad"],
+                )
+            },
+            "max_prefill_cudagraph_capture_tokens=128",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    decode_cudagraph_capture_request_sizes=[1, "bad"]
+                )
+            },
+            "decode_cudagraph_capture_request_sizes=[1, 'bad']",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    prefill_cudagraph_capture_token_sizes=[{"a": 1}, 2]
+                )
+            },
+            "prefill_cudagraph_capture_token_sizes=[{'a': 1}, 2]",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    decode_cudagraph_capture_request_sizes=[True, 1]
+                )
+            },
+            "decode_cudagraph_capture_request_sizes=[True, 1]",
+        ),
+        (
+            {
+                "compilation_config": (
+                    '{"max_prefill_cudagraph_capture_tokens": 128, '
+                    '"decode_cudagraph_capture_request_sizes": [1, "bad"]}'
+                )
+            },
+            "max_prefill_cudagraph_capture_tokens=128",
+        ),
+        (
+            {"compilation_config": {"cudagraph_capture_sizes": [1, "bad"]}},
+            "cudagraph_capture_sizes=[1, 'bad']",
+        ),
+    ],
+)
+def test_malformed_explicit_size_lists_do_not_crash_startup_logging(
+    monkeypatch, values, expected_label
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    parsed = _namespace(max_num_seqs=32, max_num_batched_tokens=16384, **values)
+    before = copy.deepcopy(vars(parsed))
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert decision.source == "operator"
+    assert f"the operator's {expected_label} is kept" == decision.detail
+    assert vars(parsed) == before

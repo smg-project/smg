@@ -1006,14 +1006,17 @@ defaults are 2048 or more), at most 1024 on single-node SM 9.0+ CUDA GPUs and
 the engine's default, for both servicer implementations, and logged once at
 start (`CUDA-graph capture cap: ...`). Multi-node launches (`--nnodes > 1`,
 `--headless`, multi-node DP, or `external_launcher`) skip per-process GPU
-probing and keep the deterministic 512 default so ranks never diverge on
-asymmetric probes; pass `--max-cudagraph-capture-size N` or set
-`SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together. On
+probing and keep the deterministic 512 default ceiling so ranks never diverge on
+asymmetric probes; on legacy configs pass `--max-cudagraph-capture-size N` or
+set `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together. On
 vLLM releases that expose split `max_prefill_cudagraph_capture_tokens` and
 `max_decode_cudagraph_capture_requests` fields, the launch writes both instead
 of the deprecated `max_cudagraph_capture_size`, and keeps the engine's own SM
-10.x split defaults (8192 prefill tokens, `--max-num-seqs` decode requests)
-unless the knob asks for more. The engine's rule is kept: the value is the
+10.x split defaults (`min(8192, --max-num-batched-tokens)` prefill tokens,
+`--max-num-seqs` decode requests) on both SM 10.x and unknown-capability
+(multi-node or failed-probe) launches unless the derived cap cannot lower them;
+to force a smaller split cap across multi-node ranks, set the split fields in
+`--compilation-config` explicitly on every node. The engine's rule is kept: the value is the
 step size itself or a value of the engine's capture grid (1, 2, 4, multiples
 of 8 to 248, multiples of 16 from 256), which the engine neither clamps nor
 truncates.
@@ -1043,7 +1046,9 @@ GPUs), `engine`
 positive integer, the ceiling in place of the default, rounded down to the capture
 grid. A ceiling applies only where it does not lower the engine's default on
 any platform (twice the window, at most 512, or at most 1024 on one newer GPU
-platform the launch cannot tell apart, each as the engine's list ends it):
+platform the launch cannot tell apart, each as the engine's list ends it; and on
+split vLLM 0.35.0 configs with SM 10.x or unknown capability, at least
+`min(8192, --max-num-batched-tokens)` and `--max-num-seqs`):
 with `--max-num-seqs` left to the engine or set to 512 or more, a ceiling of
 1024 or more applies (it raises the 512 default and, on the platform whose
 default is already 1024, matches it); for a window between 257 and 511, a
@@ -1091,14 +1096,16 @@ needs 2048; with 32 nothing above the launch default buys anything (on the
 128-window recipe, 8k prompts at a 94 % cache hit held the ramp's top on 512
 and 2048 alike: that shape's knee lay above the ramp, which is why the wide
 shape is the one in the table). On pre-SM 9.0, multi-node, or undetected GPUs
-the launch default therefore stays at the memory-neutral 512, while single-node
-SM 9.0+ CUDA GPUs default to 1024 (keeping SM 10.x vLLM 0.35.0 split defaults
-of 8192), and a recipe whose class gains further sets its own cap: the
-engine's own `--max-cudagraph-capture-size N` among the recipe's flags (it
-travels with the command line to every rank of a multi-node engine), or
-`SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` in the environment of every rank's process,
-a ceiling the derivation still bounds by the admission step and applies where
-it raises the engine's default on every platform. Graph memory per captured size was
+the launch default ceiling therefore stays at the memory-neutral 512 (and on
+vLLM 0.35.0 split configs preserves SM 10.x's 8192-token prefill and
+`--max-num-seqs` decode defaults whenever capability is SM 10.x or unknown),
+while single-node non-SM-10.x SM 9.0+ CUDA GPUs default to 1024, and a recipe
+whose class gains further sets its own cap: explicit split fields in
+`--compilation-config` or `--max-cudagraph-capture-size N` among the recipe's
+flags (they travel with the command line to every rank of a multi-node engine),
+or `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` in the environment of every rank's
+process, a ceiling the derivation still bounds by the admission step and applies
+where it raises the engine's default without lowering any platform. Graph memory per captured size was
 0.011-0.021 GiB per rank on these three models, which is how the KV-cache
 cost above scales with the capture list.
 

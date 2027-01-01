@@ -64,7 +64,7 @@ ENGINE = "engine"
 # 1024 one (a knob ceiling between the two is kept out where it could), see
 # `derive_capture_cap`.
 DEFAULT_CEILING = 512
-# Single-node SM 9.0+ defaults to 1024; SM 10.x split configs default to 8192.
+# Single-node SM 9.0+ defaults to 1024; SM 10.x/unknown split keeps 8192.
 DEFAULT_CEILING_SM90 = 1024
 ENGINE_DEFAULT_CEILING = 512
 ENGINE_PLATFORM_CEILING = 1024
@@ -187,13 +187,15 @@ def derive_capture_cap(
             f"the engine's own default ({CAPTURE_CAP_ENV}={ENGINE}: twice --max-num-seqs, at "
             f"most {ENGINE_DEFAULT_CEILING})",
         )
-    if explicit_cap is not None or explicit_sizes is not None:
-        s = sorted(set(explicit_sizes)) if isinstance(explicit_sizes, list) else explicit_sizes
-        given = (
-            f"{explicit_name or 'max_cudagraph_capture_size'}={explicit_cap!r}"
-            if explicit_cap is not None
-            else f"{explicit_name or 'cudagraph_capture_sizes'}={s!r}"
+    if explicit_cap is not None:
+        given = f"{explicit_name or 'max_cudagraph_capture_size'}={explicit_cap!r}"
+        return CaptureCap(None, "operator", f"the operator's {given} is kept")
+    if explicit_sizes is not None:
+        ints = isinstance(explicit_sizes, list) and all(
+            isinstance(x, int) and not isinstance(x, bool) for x in explicit_sizes
         )
+        s = sorted(set(explicit_sizes)) if ints else explicit_sizes
+        given = f"{explicit_name or 'cudagraph_capture_sizes'}={s!r}"
         return CaptureCap(None, "operator", f"the operator's {given} is kept")
     if enforce_eager:
         return CaptureCap(None, "eager", "no CUDA graphs (--enforce-eager)")
@@ -214,7 +216,8 @@ def derive_capture_cap(
         raw10 = 8192 if split_fields else min(2 * max_num_seqs, 1024) if max_num_seqs else 1024
         sm100 = _engine_default(raw10, max_num_batched_tokens)
         if cap <= sm100 or (split_fields and max_num_seqs is not None and cap < max_num_seqs):
-            msg = f"{cap_label} default ({sm100}) kept (--max-num-batched-tokens {step}, ceiling {ceiling})"
+            kept = max(sm100, max_num_seqs or 0) if split_fields else sm100
+            msg = f"{cap_label} default ({kept}) kept (--max-num-batched-tokens {step}, ceiling {ceiling})"
             return CaptureCap(None, "window" if max_num_seqs is None else "default", msg)
     # The engine's own default is twice the window, at most 512, or at most
     # 1024 on one platform the launch cannot tell apart, each as the engine's
@@ -245,6 +248,13 @@ def derive_capture_cap(
             f"{low} or {high} by platform ({origin}, at most {ENGINE_DEFAULT_CEILING} or "
             f"{ENGINE_PLATFORM_CEILING})"
         )
+    plat_ceil = ENGINE_PLATFORM_CEILING
+    if split_fields and compute_capability is None:
+        high = max(_engine_default(8192, max_num_batched_tokens), max_num_seqs or 0)
+        plat_ceil = max(8192, max_num_seqs or 0)
+        if high != low:
+            so = origin.removesuffix(", on the capture grid") if low == low_raw else origin
+            engine_default = f"{low} or {high} by platform ({so}; SM 10.x split default {high})"
     if cap <= low:
         return CaptureCap(
             None,
@@ -258,7 +268,7 @@ def derive_capture_cap(
             source,
             f"the engine's own default {engine_default} is kept: a cap of {cap} "
             f"(--max-num-batched-tokens {step}, ceiling {ceiling}) could lower it on the platform "
-            f"whose default ceiling is {ENGINE_PLATFORM_CEILING}; {cap_label}",
+            f"whose default ceiling is {plat_ceil}; {cap_label}",
         )
     return CaptureCap(
         cap,
