@@ -261,7 +261,6 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     workers.iter().map(stated).collect()
 }
 
-/// Zero while `tried` is empty, else the route's attempt, else `derived` when it states none.
 #[must_use]
 pub(crate) fn attempt_number(inputs: &PlacementInputs<'_>, derived: impl FnOnce() -> usize) -> u8 {
     if inputs.tried.is_empty() {
