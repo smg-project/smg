@@ -227,7 +227,7 @@ fn decode_query_part(raw: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn sleep_flushes_cache(query: Option<&str>) -> bool {
+fn sleep_query_level(query: Option<&str>) -> Option<Cow<'_, str>> {
     let mut level = None;
     if let Some(query) = query {
         for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -237,21 +237,23 @@ fn sleep_flushes_cache(query: Option<&str>) -> bool {
             }
         }
     }
-    level.is_none_or(|v| matches!(v.trim().parse::<i32>(), Ok(1 | 2)))
+    level
+}
+
+fn sleep_flushes_cache(query: Option<&str>) -> bool {
+    sleep_query_level(query).is_none_or(|v| matches!(v.trim().parse::<i32>(), Ok(1 | 2)))
 }
 
 pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
-    if req.path == "flush_cache" {
-        return true;
-    }
-    if req.method != Method::POST {
-        return false;
-    }
     match req.path.as_str() {
-        "reset_prefix_cache" => true,
-        "sleep" => sleep_flushes_cache(req.query.as_deref()),
+        "flush_cache" => true,
         "release_memory_occupation" => release_memory_flushes_cache(&req.body),
-        path if path.starts_with("update_weights_") && !path.contains('/') => {
+        "reset_prefix_cache" if req.method == Method::POST => true,
+        "sleep" if req.method == Method::POST => sleep_flushes_cache(req.query.as_deref()),
+        path if req.method == Method::POST
+            && path.starts_with("update_weights_")
+            && !path.contains('/') =>
+        {
             req.body.is_empty()
                 || last_json_field(&req.body, "flush_cache")
                     .is_ok_and(|v| v != Some(Value::Bool(false)))
@@ -459,6 +461,13 @@ async fn call_over_engine_connection(
             ),
         ));
     }
+    if req.path == "sleep" && sleep_query_level(req.query.as_deref()).is_some() {
+        return Err(no_control_endpoint(
+            worker,
+            "its engine connection cannot forward `sleep` query `level`; label `rl.control_url` \
+             to reach the engine's own control app",
+        ));
+    }
     // An empty object means the route's defaults, as no body does (callers send `{}` where the
     // framework requires a JSON body), so it is a call without an argument.
     let body = if req.body.is_empty() {
@@ -516,7 +525,7 @@ async fn call_over_engine_connection(
         body,
         body_truncated: false,
     };
-    if !outcome.is_success() || outcome.body["success"] == false {
+    if !replies.iter().any(|reply| reply.success) {
         flush.disarm();
     }
     record_control_call(

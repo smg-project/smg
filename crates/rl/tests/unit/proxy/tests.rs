@@ -1351,7 +1351,21 @@ fn flushes_cache_covers_release_sleep_and_reset_rules() {
             r#"{"tags":["kv_cache"]} junk"#,
             false,
         ),
-        (Method::GET, "release_memory_occupation", None, "", false),
+        (Method::GET, "release_memory_occupation", None, "", true),
+        (
+            Method::GET,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["kv_cache"]}"#,
+            true,
+        ),
+        (
+            Method::GET,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["weights"]}"#,
+            false,
+        ),
         (Method::POST, "sleep", None, "", true),
         (Method::POST, "sleep", Some("foo=bar"), "", true),
         (Method::POST, "sleep", Some("level=1"), "", true),
@@ -1416,14 +1430,45 @@ async fn lifecycle_routes_flush_across_http_grpc_and_zmq_and_skip_refusals_and_p
     let mut g_no_ctl = worker("g-no-ctl", "grpc://no-ctl:30000", RuntimeType::Vllm);
     (g_no_ctl.connection_mode, g_no_ctl.control_url) = (ConnectionMode::Grpc, None);
 
-    let zmq_ok = zmq_worker("z-ok", FakeCalls::succeeding(1));
+    let z_ok_calls = FakeCalls::succeeding(1);
+    let zmq_ok = zmq_worker("z-ok", z_ok_calls.clone());
     let zmq_refused = zmq_worker(
         "z-refused",
-        FakeCalls::answering(Ok(vec![RankReply {
-            success: false,
-            message: "busy".to_string(),
-        }])),
+        FakeCalls::answering(Ok(vec![
+            RankReply {
+                success: false,
+                message: "rank 0 busy".to_string(),
+            },
+            RankReply {
+                success: false,
+                message: "rank 1 busy".to_string(),
+            },
+        ])),
     );
+    let z_mix_calls = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "rank 1 busy".to_string(),
+        },
+    ]));
+    let mut zmq_mix_0 = worker(
+        "z-mix-0",
+        "ipc:///tmp/smg-zmq/z-mix@0",
+        RuntimeType::TokenSpeed,
+    );
+    (zmq_mix_0.connection_mode, zmq_mix_0.control_url) = (ConnectionMode::Zmq, None);
+    zmq_mix_0.control_calls = Some(z_mix_calls.clone());
+    let mut zmq_mix_1 = worker(
+        "z-mix-1",
+        "ipc:///tmp/smg-zmq/z-mix@1",
+        RuntimeType::TokenSpeed,
+    );
+    (zmq_mix_1.connection_mode, zmq_mix_1.control_url) = (ConnectionMode::Zmq, None);
+    zmq_mix_1.control_calls = Some(z_mix_calls);
     let zmq_unsup = zmq_worker(
         "z-unsup",
         FakeCalls::answering(Err(CallFailure::Unsupported("no control".to_string()))),
@@ -1441,6 +1486,8 @@ async fn lifecycle_routes_flush_across_http_grpc_and_zmq_and_skip_refusals_and_p
             g_no_ctl,
             zmq_ok,
             zmq_refused,
+            zmq_mix_0,
+            zmq_mix_1,
             zmq_unsup,
             dead_http,
         ],
@@ -1465,6 +1512,18 @@ async fn lifecycle_routes_flush_across_http_grpc_and_zmq_and_skip_refusals_and_p
         (
             "/workers/z-ok/engine/release_memory_occupation",
             Method::GET,
+            "",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/z-ok/engine/sleep?level=0",
+            Method::POST,
+            "",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/z-ok/engine/sleep?level=2",
+            Method::POST,
             "",
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -1511,6 +1570,12 @@ async fn lifecycle_routes_flush_across_http_grpc_and_zmq_and_skip_refusals_and_p
             StatusCode::OK,
         ),
         (
+            "/workers/h-ok/engine/release_memory_occupation",
+            Method::GET,
+            r#"{"tags":["weights"]}"#,
+            StatusCode::OK,
+        ),
+        (
             "/workers/h-ok/engine/sleep?level=0",
             Method::POST,
             "",
@@ -1528,53 +1593,105 @@ async fn lifecycle_routes_flush_across_http_grpc_and_zmq_and_skip_refusals_and_p
     }
     drain_runtime_tasks().await;
     assert!(
+        z_ok_calls.seen().is_empty(),
+        "rejected ZMQ GET, invalid body, and sleep?level=* must not dispatch: {:?}",
+        z_ok_calls.seen()
+    );
+    assert!(
         seen.lock().unwrap().is_empty(),
         "refusals, pre-dispatch errors, weights-only release, and sleep level=0 must not flush: {:?}",
         *seen.lock().unwrap()
     );
 
-    for (uri, body, want_urls) in [
+    for (method, uri, body, expected_status, want_urls) in [
         (
+            Method::POST,
             "/workers/h-ok/engine/sleep?level=1",
             "",
+            StatusCode::OK,
             vec![ok_http.url.clone()],
         ),
         (
+            Method::POST,
             "/workers/h-ok/engine/reset_prefix_cache",
             "",
+            StatusCode::OK,
             vec![ok_http.url.clone()],
         ),
         (
+            Method::GET,
+            "/workers/h-ok/engine/release_memory_occupation",
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::OK,
+            vec![ok_http.url.clone()],
+        ),
+        (
+            Method::POST,
             "/workers/g0/engine/release_memory_occupation",
             r#"{"tags":["kv_cache"]}"#,
+            StatusCode::OK,
             vec![
                 "grpc://g:30000@0".to_string(),
                 "grpc://g:30000@1".to_string(),
             ],
         ),
         (
+            Method::POST,
             "/workers/z-ok/engine/release_memory_occupation",
             "",
+            StatusCode::OK,
             vec!["ipc:///tmp/smg-zmq/z-ok".to_string()],
+        ),
+        (
+            Method::POST,
+            "/workers/z-ok/engine/sleep",
+            "",
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/z-ok".to_string()],
+        ),
+        (
+            Method::POST,
+            "/workers/z-mix-0/engine/release_memory_occupation",
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::BAD_REQUEST,
+            vec![
+                "ipc:///tmp/smg-zmq/z-mix@0".to_string(),
+                "ipc:///tmp/smg-zmq/z-mix@1".to_string(),
+            ],
         ),
     ] {
         let before = seen.lock().unwrap().len();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::post(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected_status, "{method} {uri}");
+        if expected_status == StatusCode::BAD_REQUEST {
+            let payload = json_body(resp).await;
+            assert_eq!(payload["status"], 400);
+            assert_eq!(payload["body"]["success"], false);
+            assert_eq!(payload["body"]["message"], "rank 1 busy");
+        }
         drain_runtime_tasks().await;
         let batches = seen.lock().unwrap();
-        assert_eq!(batches.len(), before + 1, "{uri} must flush once");
-        assert_eq!(batches[before], want_urls, "{uri}");
+        assert_eq!(batches.len(), before + 1, "{method} {uri} must flush once");
+        assert_eq!(batches[before], want_urls, "{method} {uri}");
     }
+    let dispatched: Vec<(String, Option<Value>)> = z_ok_calls
+        .seen()
+        .into_iter()
+        .map(|(m, b, _)| (m, b))
+        .collect();
+    assert_eq!(
+        dispatched,
+        vec![
+            ("release_memory_occupation".to_string(), None),
+            ("sleep".to_string(), None),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1683,4 +1800,92 @@ async fn lifecycle_routes_inflight_cancel_flushes_matching_and_skips_non_flushin
         .await;
         assert_eq!(seen.lock().unwrap()[idx], vec![want_url], "{uri}");
     }
+}
+
+#[tokio::test]
+async fn mixed_rank_zmq_release_preserves_400_and_flushes_worker_while_all_refused_does_not() {
+    let mix_calls = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "rank 1 busy".to_string(),
+        },
+    ]));
+    let mut z0 = worker(
+        "z-mix-0",
+        "ipc:///tmp/smg-zmq/z-mix@0",
+        RuntimeType::TokenSpeed,
+    );
+    (z0.connection_mode, z0.control_url) = (ConnectionMode::Zmq, None);
+    z0.control_calls = Some(mix_calls.clone());
+    let mut z1 = worker(
+        "z-mix-1",
+        "ipc:///tmp/smg-zmq/z-mix@1",
+        RuntimeType::TokenSpeed,
+    );
+    (z1.connection_mode, z1.control_url) = (ConnectionMode::Zmq, None);
+    z1.control_calls = Some(mix_calls);
+
+    let all_refused = zmq_worker(
+        "z-refused",
+        FakeCalls::answering(Ok(vec![
+            RankReply {
+                success: false,
+                message: "rank 0 busy".to_string(),
+            },
+            RankReply {
+                success: false,
+                message: "rank 1 busy".to_string(),
+            },
+        ])),
+    );
+
+    let (hook, seen, _notify) = recording_hook();
+    let st = state(vec![z0, z1, all_refused], 5);
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    let refused_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/workers/z-refused/engine/release_memory_occupation")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"tags":["kv_cache"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused_resp.status(), StatusCode::BAD_REQUEST);
+    drain_runtime_tasks().await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "all-refused multi-rank release must not flush"
+    );
+
+    let mixed_resp = app
+        .oneshot(
+            Request::post("/workers/z-mix-0/engine/release_memory_occupation")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"tags":["kv_cache"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed_resp.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(mixed_resp).await;
+    assert_eq!(body["status"], 400);
+    assert_eq!(body["body"]["success"], false);
+    assert_eq!(body["body"]["message"], "rank 1 busy");
+    drain_runtime_tasks().await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![vec![
+            "ipc:///tmp/smg-zmq/z-mix@0".to_string(),
+            "ipc:///tmp/smg-zmq/z-mix@1".to_string(),
+        ]],
+        "mixed-rank release must retain cache cleanup when any rank succeeded"
+    );
 }
