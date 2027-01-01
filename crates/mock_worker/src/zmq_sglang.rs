@@ -1344,4 +1344,34 @@ mod tests {
             .and_then(|(_, v)| v.as_bool());
         assert_eq!(ok, Some(true), "flush_cache must succeed when idle");
     }
+
+    #[test]
+    fn sglang_zmq_load_carries_no_skipped_waiting_field() {
+        let name = "zmq:sglang-no-skipped";
+        assert_eq!(
+            crate::stated_load::replace(
+                name,
+                Some(serde_json::json!({"num_skipped_waiting_reqs": 4}))
+            ),
+            Ok(None),
+            "SGLang ZMQ ranks do not register in stated_load"
+        );
+        let cfg = Config {
+            zmq_wire: ZmqWire::Sglang,
+            ..Default::default()
+        };
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, 0, name));
+        let row = Row {
+            rid: "sg-1",
+            tok: Some(7),
+            reason: "stop",
+            message: None,
+            status: None,
+            prompt: 16,
+            comp: 1,
+        };
+        let bytes = encode_msgpack(&slim_batch(0, row)).expect("encode");
+        let decoded = SglangProtocol::decode_batch(&[Bytes::from(bytes)], &layout).expect("decode");
+        assert_eq!(decoded.load, None);
+    }
 }

@@ -6377,6 +6377,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stated_skipped_waiting_is_ignored_on_grpc_load_wires() {
+        use smg_grpc_client::{
+            sglang_proto::sglang_scheduler_server::SglangScheduler,
+            trtllm_proto::trtllm_service_server::TrtllmService,
+            vllm_proto::vllm_engine_server::VllmEngine,
+        };
+
+        #[expect(
+            clippy::field_reassign_with_default,
+            reason = "avoid external crate struct literal"
+        )]
+        let loads_only_req = || {
+            let mut req = common::SubscribeKvEventsRequest::default();
+            req.loads_only = true;
+            req
+        };
+
+        let base = serde_json::json!({ "num_waiting_reqs": 3, "token_usage": 0.25 });
+        let with_skipped = serde_json::json!({
+            "num_waiting_reqs": 3,
+            "num_skipped_waiting_reqs": 4,
+            "token_usage": 0.25,
+        });
+
+        for (wire, port) in [
+            (SchedulerWire::Vllm, 64_911),
+            (SchedulerWire::Sglang, 64_912),
+            (SchedulerWire::TokenSpeed, 64_913),
+            (SchedulerWire::Trtllm, 64_914),
+        ] {
+            let (mut service, _stop) = MockScheduler::for_tests(
+                Config {
+                    grpc_wire: wire,
+                    ..Default::default()
+                },
+                port,
+            );
+            let registration = stated_load::register(&service.name, 1);
+            service.stated = registration.source();
+
+            let mut snapshots = Vec::new();
+            for body in [&base, &with_skipped] {
+                stated_load::replace(&service.name, Some(body.clone()))
+                    .unwrap()
+                    .expect("registered worker");
+                let (polled_waiting, pushed) = match wire {
+                    SchedulerWire::Vllm => {
+                        let poll =
+                            VllmEngine::get_loads(&service, Request::new(Default::default()))
+                                .await
+                                .expect("poll")
+                                .into_inner();
+                        let mut stream = VllmEngine::subscribe_kv_events(
+                            &service,
+                            Request::new(loads_only_req()),
+                        )
+                        .await
+                        .expect("sub")
+                        .into_inner();
+                        let rec = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                            .await
+                            .expect("tick")
+                            .expect("item")
+                            .expect("batch")
+                            .load
+                            .expect("load");
+                        (poll.loads[0].num_waiting_reqs, rec)
+                    }
+                    SchedulerWire::Sglang => {
+                        let poll =
+                            SglangScheduler::get_loads(&service, Request::new(Default::default()))
+                                .await
+                                .expect("poll")
+                                .into_inner();
+                        let mut stream = SglangScheduler::subscribe_kv_events(
+                            &service,
+                            Request::new(loads_only_req()),
+                        )
+                        .await
+                        .expect("sub")
+                        .into_inner();
+                        let rec = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                            .await
+                            .expect("tick")
+                            .expect("item")
+                            .expect("batch")
+                            .load
+                            .expect("load");
+                        (poll.loads[0].num_waiting_reqs, rec)
+                    }
+                    SchedulerWire::TokenSpeed => {
+                        let poll = TokenSpeedScheduler::get_loads(
+                            &service,
+                            Request::new(Default::default()),
+                        )
+                        .await
+                        .expect("poll")
+                        .into_inner();
+                        let mut stream = TokenSpeedScheduler::subscribe_kv_events(
+                            &service,
+                            Request::new(loads_only_req()),
+                        )
+                        .await
+                        .expect("sub")
+                        .into_inner();
+                        let rec = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                            .await
+                            .expect("tick")
+                            .expect("item")
+                            .expect("batch")
+                            .load
+                            .expect("load");
+                        (poll.loads[0].num_waiting_reqs, rec)
+                    }
+                    SchedulerWire::Trtllm => {
+                        let poll =
+                            TrtllmService::get_loads(&service, Request::new(Default::default()))
+                                .await
+                                .expect("poll")
+                                .into_inner();
+                        let mut stream = TrtllmService::subscribe_kv_events(
+                            &service,
+                            Request::new(loads_only_req()),
+                        )
+                        .await
+                        .expect("sub")
+                        .into_inner();
+                        let rec = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                            .await
+                            .expect("tick")
+                            .expect("item")
+                            .expect("batch")
+                            .load
+                            .expect("load");
+                        (poll.loads[0].num_waiting_reqs, rec)
+                    }
+                };
+                assert_eq!(polled_waiting, 3, "{wire:?}");
+                assert_eq!(pushed.waiting_requests, 3, "{wire:?}");
+                snapshots.push((polled_waiting, pushed));
+            }
+            assert_eq!(snapshots[0], snapshots[1], "{wire:?} must ignore skipped");
+        }
+    }
+
+    #[tokio::test]
     async fn the_worker_a_values_flag_names_states_its_list_on_every_load_path() {
         use smg_grpc_client::{
             sglang_proto::sglang_scheduler_server::SglangScheduler,

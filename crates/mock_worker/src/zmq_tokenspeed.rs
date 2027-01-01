@@ -2459,4 +2459,47 @@ mod tests {
             "ended engine must emit only ENGINE_CORE_DEAD with zero batch messages"
         );
     }
+
+    #[test]
+    fn tokenspeed_zmq_load_carries_no_skipped_waiting_field() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol},
+        };
+
+        let name = "zmq:tokenspeed-no-skipped";
+        assert_eq!(
+            crate::stated_load::replace(
+                name,
+                Some(serde_json::json!({"num_skipped_waiting_reqs": 4}))
+            ),
+            Ok(None),
+            "TokenSpeed ZMQ ranks do not register in stated_load"
+        );
+        let cfg = Config {
+            zmq_wire: crate::config::ZmqWire::TokenSpeed,
+            ..Default::default()
+        };
+        let layout = TokenSpeedProtocol::read_layout(&ready_response(&cfg, 0, name));
+        let load = PassLoad {
+            num_running: 1,
+            num_waiting: 3,
+            kv_active_pages: 2,
+            kv_total_pages: 100,
+        };
+        let row = Row {
+            rid: "ts-1",
+            tok: Some(7),
+            reason: "stop",
+            prompt: 16,
+            comp: 1,
+            cached: 0,
+        };
+        let bytes = encode_msgpack(&slim_batch(0, row, load)).expect("encode");
+        let decoded =
+            TokenSpeedProtocol::decode_batch(&[Bytes::from(bytes)], &layout).expect("decode");
+        let engine_load = decoded.load.expect("load");
+        assert_eq!(engine_load.num_waiting, 3);
+        assert_eq!(engine_load.num_skipped_waiting, 0);
+    }
 }
