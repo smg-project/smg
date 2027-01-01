@@ -52,6 +52,7 @@ import copy
 import dataclasses
 import hashlib
 import importlib
+import ipaddress
 import json
 import logging
 import multiprocessing
@@ -394,7 +395,14 @@ def model_facts(server_args: Any, model_config: Any | None = None) -> dict[str, 
 def _usable_peer_host(raw: Any) -> str:
     host = str(raw or "").strip()
     bare = host[1:-1].strip() if host.startswith("[") and host.endswith("]") else host
-    return "" if not bare or "[" in bare or "]" in bare or host_flags(bare)[1] else bare
+    if not bare or "[" in bare or "]" in bare or any(ch.isspace() for ch in bare):
+        return ""
+    if ":" in bare:
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError:
+            return ""
+    return "" if host_flags(bare)[1] else bare
 
 
 def _peer_prefix_host(server_args: Any) -> str:
@@ -420,25 +428,54 @@ def _arg_str(server_args: Any, name: str, default: str = "") -> str:
     return str(getattr(server_args, name, None) or "").strip() or default
 
 
-def peer_prefix_fallback(server_args: Any) -> dict[str, Any]:
+def _engine_registers_peer_prefix() -> bool:
+    try:
+        zmq_wire = importlib.import_module("tokenspeed.runtime.engine.zmq_wire")
+    except ImportError:
+        return False
+    ready = getattr(zmq_wire, "WireEngineCoreReadyResponse", None)
+    fields = getattr(ready, "__struct_fields__", None)
+    if fields is not None:
+        return "peer_prefix_endpoint" in fields and "peer_prefix_identity" in fields
+    return hasattr(ready, "peer_prefix_endpoint") and hasattr(ready, "peer_prefix_identity")
+
+
+def peer_prefix_fallback(server_args: Any, *, model_dtype: Any = None) -> dict[str, Any]:
     """Derive peer prefix endpoints and identity from ``ServerArgs`` when the
     engine's ready handshake omits them; the Rust servicer prefers handshake values."""
     view = EngineConfigView(server_args).server_args
     port = positive_int(getattr(server_args, "peer_prefix_port", None))
-    if view.disaggregation_mode == "encode" or port is None or port > 65535:
+    if (
+        view.disaggregation_mode == "encode"
+        or port is None
+        or port > 65535
+        or _engine_registers_peer_prefix()
+    ):
         return {}
     host = _peer_prefix_host(server_args)
     if not host:
+        logger.warning(
+            "--peer-prefix-port %s is set but no routable host resolved (set "
+            "--peer-prefix-host); not advertising a peer prefix endpoint",
+            port,
+        )
         return {}
     mapping = getattr(server_args, "mapping", None)
     weight_version = view.weight_version.strip()
+    resolved_dtype = _dtype_name(model_dtype).strip()
+    if resolved_dtype == "auto":
+        resolved_dtype = ""
+    effective_dtype = resolved_dtype or _dtype_name(_arg_str(server_args, "dtype", "auto"))
+    kv_cache_dtype = _dtype_name(_arg_str(server_args, "kv_cache_dtype", "auto"))
+    if kv_cache_dtype == "auto" and effective_dtype != "auto":
+        kv_cache_dtype = effective_dtype
     payload = {
         "source": "server_args_v1",
         "model": view.model,
         "revision": str(view.revision or "").strip(),
         "weight_version": "" if weight_version == "default" else weight_version,
-        "dtype": _dtype_name(_arg_str(server_args, "dtype", "auto")),
-        "kv_cache_dtype": _dtype_name(_arg_str(server_args, "kv_cache_dtype", "auto")),
+        "dtype": effective_dtype,
+        "kv_cache_dtype": kv_cache_dtype,
         "kv_cache_quant_method": _arg_str(server_args, "kv_cache_quant_method", "none"),
         "quantization": _arg_str(server_args, "quantization"),
         "tp_size": _first_positive_int(
@@ -455,6 +492,7 @@ def peer_prefix_fallback(server_args: Any) -> dict[str, Any]:
             default=1,
         ),
         "block_size": _first_positive_int(
+            getattr(server_args, "prefix_granularity", None),
             getattr(server_args, "page_size", None),
             getattr(server_args, "block_size", None),
             default=0,
@@ -469,7 +507,7 @@ def peer_prefix_fallback(server_args: Any) -> dict[str, Any]:
     }
 
 
-def server_facts(server_args: Any) -> dict[str, Any]:
+def server_facts(server_args: Any, *, model_dtype: Any = None) -> dict[str, Any]:
     """``TokenSpeedGrpcServer`` keyword arguments for ``GetServerInfo`` and
     ``GetLoads``: the server args as the Router's label source (with the
     attention-DP width and the operator's pairing protocol, as the Python
@@ -518,7 +556,7 @@ def server_facts(server_args: Any) -> dict[str, Any]:
     except ImportError:  # the launcher's unit tests run without TokenSpeed
         tokenspeed_version = ""
     scheduler_info: dict[str, Any] = {"shm_namespace_id": _shm_namespace_id()}
-    scheduler_info.update(peer_prefix_fallback(server_args))
+    scheduler_info.update(peer_prefix_fallback(server_args, model_dtype=model_dtype))
     return {
         "server_args_json": json.dumps(
             redact_secrets(_make_json_serializable(args_dict)), sort_keys=True
@@ -1027,7 +1065,10 @@ class TokenSpeedLauncher(RustLauncher):
         return default_kv_events_config(args, unless=unpublishable, exclude=exclude)
 
     def facts(self, args: Any) -> dict[str, Any]:
-        facts = {**model_facts(args, self.model_config(args)), **server_facts(args)}
+        model = model_facts(args, self.model_config(args))
+        model_dtype = model.get("model_dtype")
+        server = server_facts(args, model_dtype=model_dtype) if model_dtype else server_facts(args)
+        facts = {**model, **server}
         if self._kv_events_left_off:
             # One more launcher-derived entry of the server args: the Rust
             # servicer refuses SubscribeKvEvents with it in place of its
