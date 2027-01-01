@@ -24,10 +24,7 @@ use super::{
     metadata::http_route_url,
     running_window::{ReportedWindow, WindowSource},
 };
-pub use super::{
-    metadata::WorkerMetadata,
-    running_window::{running_window, WINDOW_LABELS},
-};
+pub use super::{metadata::WorkerMetadata, running_window::WINDOW_LABELS};
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;

@@ -5,7 +5,9 @@
 use std::sync::mpsc as test_mpsc;
 use std::{
     cell::RefCell,
-    collections::{btree_map, hash_map::Entry as HashMapEntry, BTreeMap, BTreeSet, HashSet},
+    collections::{
+        btree_map, hash_map::Entry as HashMapEntry, BTreeMap, BTreeSet, HashMap, HashSet,
+    },
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -18,6 +20,7 @@ use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::MutexGuard;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uuid::Uuid;
 
@@ -4678,11 +4681,38 @@ struct ImportRecord {
     from_spec: bool,
 }
 
+#[derive(Serialize)]
+struct EncodedRemoteSpec<'a> {
+    #[serde(flatten)]
+    spec: &'a crate::worker::WorkerSpec,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    discovered_labels: &'a HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct DecodedRemoteSpec {
+    #[serde(flatten)]
+    spec: crate::worker::WorkerSpec,
+    #[serde(default)]
+    discovered_labels: HashMap<String, String>,
+}
+
+/// Encode a worker's spec and discovered labels for [`RemoteWorkerState::spec`].
+pub fn encode_remote_worker_spec(
+    spec: &crate::worker::WorkerSpec,
+    discovered_labels: &HashMap<String, String>,
+) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&EncodedRemoteSpec {
+        spec,
+        discovered_labels,
+    })
+}
+
 enum PublishedSpec {
     HostLocal,
     Absent,
     Undecodable(serde_json::Error),
-    Spec(Box<crate::worker::WorkerSpec>),
+    Spec(Box<DecodedRemoteSpec>),
 }
 
 /// A worker as another node published it: what the registry reads of a remote record.
@@ -4917,9 +4947,9 @@ impl<G: Generation> WorkerRegistry<G> {
         if state.spec.is_empty() {
             return PublishedSpec::Absent;
         }
-        match serde_json::from_slice::<crate::worker::WorkerSpec>(&state.spec) {
-            Ok(spec) => {
-                if spec.connection_mode == ConnectionMode::Zmq {
+        match serde_json::from_slice::<DecodedRemoteSpec>(&state.spec) {
+            Ok(decoded) => {
+                if decoded.spec.connection_mode == ConnectionMode::Zmq {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
                         "Ignoring mesh state for host-local ZMQ worker"
@@ -4928,14 +4958,14 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
                 // InferencePool workers rely on process-local TLS guards and policy material that
                 // never travel in `WorkerSpec`, so they stay host-local.
-                if crate::inference_pool::is_inference_pool_spec(&spec) {
+                if crate::inference_pool::is_inference_pool_spec(&decoded.spec) {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
                         "Ignoring mesh state for host-local InferencePool worker"
                     );
                     return PublishedSpec::HostLocal;
                 }
-                PublishedSpec::Spec(Box::new(spec))
+                PublishedSpec::Spec(Box::new(decoded))
             }
             Err(err) => PublishedSpec::Undecodable(err),
         }
@@ -4946,12 +4976,13 @@ impl<G: Generation> WorkerRegistry<G> {
     fn import_from(
         &self,
         state: &RemoteWorkerState,
-        spec: Option<crate::worker::WorkerSpec>,
+        spec: Option<DecodedRemoteSpec>,
     ) -> super::identity::basic::BasicWorker {
         use crate::model_card::ModelCard;
 
         let builder: super::identity::builder::BasicWorkerBuilder = match spec {
-            Some(spec) => super::identity::builder::BasicWorkerBuilder::from_spec(spec),
+            Some(decoded) => super::identity::builder::BasicWorkerBuilder::from_spec(decoded.spec)
+                .discovered_labels(decoded.discovered_labels),
             None => super::identity::builder::BasicWorkerBuilder::new(&state.url)
                 .model(ModelCard::new(&state.model_id)),
         };

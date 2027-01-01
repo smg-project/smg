@@ -16,7 +16,9 @@ use smg_worker::{
         endpoint::{endpoint_key, Endpoint, EndpointKey},
     },
     inference_pool::is_inference_pool_spec,
-    registry::{event::WorkerEvent, RemoteWorkerState, WorkerId, WorkerOrigin},
+    registry::{
+        encode_remote_worker_spec, event::WorkerEvent, RemoteWorkerState, WorkerId, WorkerOrigin,
+    },
 };
 use tokio::{sync::broadcast, time::Instant};
 use tracing::{debug, info, warn};
@@ -688,7 +690,8 @@ fn remote_worker_state(state: WorkerState) -> RemoteWorkerState {
 /// Use JSON because positional bincode cannot round-trip skipped fields. `version` is the registry
 /// revision; Lamport clocks order CRDT writes.
 fn worker_state_of(worker_id: &WorkerId, worker: &Arc<dyn Worker>, owner: &str) -> WorkerState {
-    let spec = serde_json::to_vec(&worker.metadata().spec).unwrap_or_else(|err| {
+    let meta = worker.metadata();
+    let spec = encode_remote_worker_spec(&meta.spec, &meta.discovered_labels).unwrap_or_else(|err| {
         warn!(url = %worker.redacted_url(), %err, "failed to encode WorkerSpec; publishing without spec");
         Vec::new()
     });

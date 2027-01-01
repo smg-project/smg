@@ -643,6 +643,12 @@ impl ScriptedAnswers {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_loads(mut self, loads: WorkerLoadResponse) -> Self {
+        self.loads = Some(loads);
+        self
+    }
+
     pub fn set_health(&self, health: Result<HealthAnswer, tonic::Code>) {
         *self.health.lock() = health;
     }

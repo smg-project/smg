@@ -1842,3 +1842,92 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
     assert_ne!(tree_keys[1], tree_keys[2]);
     assert_eq!(tree_keys[2], model_id);
 }
+
+#[test]
+fn mesh_sync_preserves_grouped_dp_running_window_and_override_provenance() {
+    use smg_worker::worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType};
+
+    use crate::routers::common::pd_admission::admission_window;
+
+    let discovered: HashMap<String, String> = [
+        ("dp_size".to_owned(), "4".to_owned()),
+        ("max_num_seqs".to_owned(), "64".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let owner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://vllm-dp4:50051")
+            .model(ModelCard::new("llama-3"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(discovered.clone())
+            .discovered_labels(discovered)
+            .build(),
+    );
+    let id = WorkerId::from_string("vllm-dp4-w1".to_string());
+    let sent = bincode::serialize(&worker_state_of(&id, &owner, "node-a")).expect("encoded");
+    let peer = WorkerRegistry::new();
+    peer.on_remote_worker_state(&remote_worker_state(
+        decode_worker_state(&sent).expect("decoded"),
+    ));
+    let imported = peer.get_by_url("grpc://vllm-dp4:50051").expect("imported");
+    assert_eq!(owner.max_running_requests(), Some(256));
+    assert_eq!(imported.max_running_requests(), Some(256));
+    assert_eq!(
+        imported.metadata().discovered_labels,
+        owner.metadata().discovered_labels
+    );
+    assert_eq!(
+        admission_window(imported.as_ref()),
+        admission_window(owner.as_ref())
+    );
+
+    let override_owner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://vllm-override:50051")
+            .model(ModelCard::new("llama-3"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(HashMap::from([
+                ("dp_size".to_owned(), "4".to_owned()),
+                ("max_num_seqs".to_owned(), "80".to_owned()),
+            ]))
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_owned(), "4".to_owned()),
+                ("max_num_seqs".to_owned(), "64".to_owned()),
+            ]))
+            .build(),
+    );
+    let ov_id = WorkerId::from_string("vllm-ov-w1".to_string());
+    let ov_sent =
+        bincode::serialize(&worker_state_of(&ov_id, &override_owner, "node-a")).expect("encoded");
+    peer.on_remote_worker_state(&remote_worker_state(
+        decode_worker_state(&ov_sent).expect("decoded"),
+    ));
+    let ov_imported = peer
+        .get_by_url("grpc://vllm-override:50051")
+        .expect("override imported");
+    assert_eq!(override_owner.max_running_requests(), Some(80));
+    assert_eq!(ov_imported.max_running_requests(), Some(80));
+
+    let mut legacy_spec = WorkerSpec::new("grpc://vllm-legacy:50051");
+    legacy_spec.worker_type = WorkerType::Decode;
+    legacy_spec.connection_mode = ConnectionMode::Grpc;
+    legacy_spec.runtime_type = RuntimeType::Vllm;
+    legacy_spec
+        .labels
+        .insert("max_num_seqs".to_owned(), "64".to_owned());
+    peer.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: "vllm-legacy-w1".to_string(),
+        model_id: "llama-3".to_string(),
+        url: legacy_spec.url.clone(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&legacy_spec).expect("legacy json"),
+    });
+    let legacy_imported = peer
+        .get_by_url("grpc://vllm-legacy:50051")
+        .expect("legacy imported");
+    assert_eq!(legacy_imported.max_running_requests(), Some(64));
+}

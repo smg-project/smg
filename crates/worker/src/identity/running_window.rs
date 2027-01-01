@@ -18,12 +18,6 @@ use crate::worker::{WorkerLoadResponse, WorkerSpec};
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
-/// The unscaled running window `labels` name: the first label of [`WINDOW_LABELS`]
-/// that holds a count above zero.
-pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
-    first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
-}
-
 fn first_labeled_count<'a, N: FromStr + PartialOrd + From<u8>>(
     labels: &HashMap<String, String>,
     family: &[&'a str],
@@ -46,6 +40,7 @@ fn first_labeled_count<'a, N: FromStr + PartialOrd + From<u8>>(
 }
 
 /// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
+#[cfg(feature = "workflow")]
 pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
     labels: &HashMap<String, String>,
     family: &[&str],
@@ -66,6 +61,7 @@ pub(crate) fn effective_label_window(
     else {
         return (None, None);
     };
+    let window = u64::from(saturated(window));
     let attn_all = labels
         .get("enable_dp_attention")
         .is_some_and(|v| v == "true");

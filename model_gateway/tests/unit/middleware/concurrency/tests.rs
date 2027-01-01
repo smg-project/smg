@@ -630,6 +630,31 @@ async fn auto_bound_estimates_unreported_peer_and_falls_back_when_none_reports()
     wait_for_tokens(&bucket, 90.0).await;
 }
 
+#[tokio::test]
+async fn lowering_oversized_window_label_keeps_auto_admission_tokens_available() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let bucket = Arc::new(TokenBucket::new(4096, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+    bound.watch_workers(Arc::clone(&registry));
+
+    let oversized: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w-huge:8000")
+            .status(WorkerStatus::Ready)
+            .label("max_num_seqs", u64::MAX.to_string())
+            .build(),
+    );
+    let id = registry.register(oversized).expect("register oversized");
+    let expected_clamped = ((u64::from(u16::MAX) * 9) / 10) as f64;
+    wait_for_tokens(&bucket, expected_clamped).await;
+
+    assert!(registry.replace(&id, ready_window_worker("http://w-huge:8000", Some(64))));
+    wait_for_tokens(&bucket, 57.0).await;
+    assert!(bucket.try_acquire(1.0).is_ok());
+    bucket.return_tokens_sync(1.0);
+}
+
 #[test]
 fn stated_max_concurrent_requests_stays_fixed_and_zero_disables() {
     let recorder = PrometheusBuilder::new().build_recorder();

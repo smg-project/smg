@@ -1036,3 +1036,60 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         .expect_err("strict fails on timeout");
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn multi_frontend_vllm_clamps_cluster_dp_size_to_verified_managed_rank_count() {
+    use crate::{
+        identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerLoadResponse,
+    };
+
+    let fetch = |loads: Option<WorkerLoadResponse>| async move {
+        let mut answers = ScriptedAnswers::describing(
+            Ok(&[("model_path", "org/model-a")]),
+            Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
+        );
+        if let Some(loads) = loads {
+            answers = answers.with_loads(loads);
+        }
+        let connector =
+            ScriptedConnector::default().with_engine(RuntimeType::Vllm, Arc::new(answers));
+        fetch_grpc_metadata(&connector, GRPC_URL, RuntimeType::Vllm.as_str(), true)
+            .await
+            .expect("vllm metadata")
+            .0
+    };
+
+    let two_of_four = fetch(Some(WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: false,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(label(&two_of_four, "dp_size"), Some("2"));
+    let worker = BasicWorkerBuilder::new(GRPC_URL)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .labels(two_of_four.clone())
+        .discovered_labels(two_of_four)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(128));
+
+    let four_of_four = fetch(Some(WorkerLoadResponse {
+        dp_rank_count: 4,
+        dp_rank_count_unverified: false,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(label(&four_of_four, "dp_size"), Some("4"));
+
+    let unverified = fetch(Some(WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: true,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(label(&unverified, "dp_size"), Some("4"));
+
+    let unimplemented = fetch(None).await;
+    assert_eq!(label(&unimplemented, "dp_size"), Some("4"));
+}

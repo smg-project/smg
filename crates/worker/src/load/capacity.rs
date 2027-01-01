@@ -991,6 +991,38 @@ mod tests {
         );
         assert_eq!(overflow_grouped.max_running_requests(), Some(u16::MAX));
         assert_eq!(reported_window_sum(&[overflow_grouped]), Some(u64::MAX));
+
+        let huge_window = u64::MAX.to_string();
+        let oversized_single: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v6")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .label("max_num_seqs", &huge_window)
+                .build(),
+        );
+        assert_eq!(oversized_single.max_running_requests(), Some(u16::MAX));
+        assert_eq!(
+            reported_window_sum(&[oversized_single]),
+            Some(u64::from(u16::MAX))
+        );
+
+        let oversized_override: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v7")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "4")
+                .label("max_num_seqs", &huge_window)
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(oversized_override.max_running_requests(), Some(u16::MAX));
+        assert_eq!(
+            reported_window_sum(&[oversized_override]),
+            Some(u64::from(u16::MAX))
+        );
     }
 
     #[test]

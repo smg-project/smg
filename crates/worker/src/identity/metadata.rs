@@ -92,6 +92,8 @@ pub struct WorkerMetadata {
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// Full `u64` window set beside `running_window` by `effective_label_window` (`running_window`
+    /// is this value saturated to `u16`); fleet capacity reads it when `running_window` matches.
     pub(crate) running_window_u64: Option<u64>,
     /// The peer the labels name, parsed once at construction: a request's path reads it.
     pub peer_prefix: Option<PeerPrefix>,

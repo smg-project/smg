@@ -253,3 +253,36 @@ def test_ec_addresses_preserve_managed_global_rank_slots(monkeypatch, ranks):
     assert list(info.ec_zmq_addrs) == [
         f"tcp://127.0.0.1:{9000 + rank * 4}" if rank in ranks else "" for rank in range(2)
     ]
+
+
+@pytest.mark.parametrize(
+    ("ranks", "via_core", "expected_dp"),
+    [
+        ([0, 1], False, 2),
+        ([2, 3], True, 2),
+        ([0, 1, 2, 3], False, 4),
+        ([3], False, 1),
+        (None, False, 0),
+    ],
+)
+def test_get_server_info_reports_managed_dp_rank_count_for_multi_frontend(
+    ranks, via_core, expected_dp
+):
+    """Multi-frontend vLLM advertises this frontend's managed rank count, not cluster DP size."""
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype="torch.bfloat16", is_multimodal_model=False),
+        parallel_config=SimpleNamespace(data_parallel_size=4),
+        scheduler_config=SimpleNamespace(max_num_seqs=64),
+    )
+    engine = SimpleNamespace(vllm_config=config)
+    if ranks is not None:
+        if via_core:
+            engine.engine_core = SimpleNamespace(engine_ranks_managed=ranks)
+        else:
+            engine.logger_manager = SimpleNamespace(engine_indexes=ranks)
+    servicer = SimpleNamespace(engine=engine, _mm_processor=None, _mm_encoder_budget=0)
+    info = asyncio.run(
+        _server_info_method(vllm_engine_pb2.GetServerInfoResponse)(servicer, None, None)
+    )
+    assert info.data_parallel_size == expected_dp
+    assert info.max_num_seqs == 64
