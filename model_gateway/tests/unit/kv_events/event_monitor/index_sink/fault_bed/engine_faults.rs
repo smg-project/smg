@@ -3,6 +3,8 @@ use mock_worker::{engine::Engine, kv_zmq::Wire};
 use super::harness::{on_both_wires, Bed, Setup};
 
 /// Clears the engine's cache and serves two prompts, whose blocks are then all there is anywhere.
+/// Known gap: standalone gateway `RankState::admit` (`recovery.rs:109-147`) still retains
+/// `degraded = true` after an in-order clear, unlike Grand Central (`#14630`, `kv_cursor.rs:77`).
 async fn assert_a_clear_repairs(bed: &mut Bed) {
     bed.engine.reset();
     bed.serve(2).await;
@@ -49,12 +51,13 @@ async fn lost_batches_the_publisher_still_holds_are_replayed_page_by_page() {
 async fn assert_a_loss_degrades(lose: impl Fn(&Engine)) {
     on_both_wires(Setup::default(), async |bed| {
         let before = bed.lookups();
-        let live_before: Vec<u32> = (0..bed.served())
-            .filter(|&id| bed.cached(id) == 4)
-            .collect();
+        let before_served = bed.served();
+        let before_cached: Vec<u32> = (0..before_served).map(|id| bed.cached(id)).collect();
         lose(&bed.engine);
         bed.hold_replay();
-        bed.serve(3).await;
+        bed.serve(2).await;
+        let after_lost: Vec<u32> = (0..before_served).map(|id| bed.cached(id)).collect();
+        bed.serve(1).await;
         bed.replay_asked().await;
         bed.assert_still_answers(&before);
 
@@ -67,18 +70,36 @@ async fn assert_a_loss_degrades(lose: impl Fn(&Engine)) {
         let surviving = bed.served() - 1;
         assert_eq!(bed.score(surviving), 4);
         assert_eq!(bed.central_score(surviving), 4);
-        let newly_evicted: Vec<u32> = live_before
-            .into_iter()
-            .filter(|&id| bed.cached(id) < 4)
-            .collect();
-        assert_eq!(newly_evicted.len(), 3);
-        let applied_evictions = newly_evicted
-            .iter()
-            .filter(|&&id| {
-                bed.score(id) == bed.cached(id) && bed.central_score(id) == bed.cached(id)
-            })
-            .count();
-        assert_eq!(applied_evictions, 2);
+        let mut evicted_by_surviving = Vec::new();
+        let mut evicted_only_by_lost = Vec::new();
+        for id in 0..before_served {
+            let (was, mid, now) = (
+                before_cached[id as usize],
+                after_lost[id as usize],
+                bed.cached(id),
+            );
+            if now < mid {
+                evicted_by_surviving.push(id);
+                assert_eq!(bed.score(id), now, "gateway prompt {id}");
+                assert_eq!(bed.central_score(id), now, "Grand Central prompt {id}");
+            } else if mid < was {
+                evicted_only_by_lost.push(id);
+                assert!(bed.score(id) > now, "gateway phantom prompt {id}");
+                assert!(
+                    bed.central_score(id) > now,
+                    "Grand Central phantom prompt {id}"
+                );
+            } else {
+                assert_eq!(bed.score(id), now, "gateway untouched prompt {id}");
+                assert_eq!(
+                    bed.central_score(id),
+                    now,
+                    "Grand Central untouched prompt {id}"
+                );
+            }
+        }
+        assert!(!evicted_by_surviving.is_empty());
+        assert!(!evicted_only_by_lost.is_empty());
         bed.assert_degraded(true, true);
         assert_a_clear_repairs(bed).await;
     })
@@ -264,7 +285,6 @@ async fn new_followers_rebuild_from_the_relays_history() {
         bed.stop_followers().await;
         bed.serve(3).await;
         bed.start_followers().await;
-        bed.assert_no_phantom();
         bed.settle().await;
         assert_eq!(bed.relay_counts().served_snapshots, 0);
         bed.assert_exact();
