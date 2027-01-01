@@ -484,7 +484,8 @@ and `n != 1` are ignored, and parse-time validation refuses `--zmq-lockstep`
 `--worker-type` (`prefill`, `decode`, `encode`), `--script`, and
 `--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
 
-On `--zmq-wire sglang`, each rank serves canned whole-request traffic following
+On `--zmq-wire sglang`, each rank serves whole-request traffic in either canned
+(default) or `--engine realistic` mode following
 the SGLang `v0.5.21` msgpack plugin (`zmq_plugin.py` / `zmq_msgpack.py` over
 SGLang `io_struct.py` and `scheduler.py`): it dials with its 2-byte
 little-endian `engine_index`, sends `HELLO`/`READY` with
@@ -506,19 +507,20 @@ carrying its `error_msg` (`"Aborted"` if empty),
 `completion_tokens = [0]` while ignoring inactive or non-waiting ids, matching
 SGLang `receiver.py:2315-2331, 2358` / `request_receiver.py:240-249` — unlike
 the real engine, which removes a request from `waiting_by_rid` once its encoder
-inputs arrive, the canned mock has no embedding-arrival moment so a flagged
+inputs arrive, the mock has no embedding-arrival moment so a flagged
 request stays eligible to be failed for as long as it is live), `0x01` `Abort`
 (`list[str]`, matched by prefix `rid.starts_with(prefix)` as SGLang's scheduler
 does, cancelling every matched live request and pushing a terminal `"abort"` row
 with `finished_status = [None]`), and `0x02` `Control` (`[call_id, method,
 args]`: `flush_cache` follows `SchedulerFlushWrapper` (`flush_wrapper.py:41-65`),
-answering `ControlReplySlim(success = true)` when idle, failing immediately with
+answering `ControlReplySlim(success = true)` when idle — and clearing the
+engine's prefix cache in `--engine realistic` mode — failing immediately with
 the scheduler's pending-request message when `timeout_s <= 0` and requests are
 live, waiting until idle or `timeout_s` expiry when `timeout_s > 0` (idle is
 checked first, so a flush that is already idle at check time succeeds even if
 the deadline passed, matching `flush_wrapper.py:47-55`), and refusing a
 concurrent second flush while one is waiting; profiler calls and unknown methods
-answer `success = false`). Each
+answer `success = false`). In canned mode, each
 generated token emits one 24-slot `BatchTokenIDSlimOutput` row, with the final
 token's row carrying the finish reason (`"length"` when the request's
 `max_new_tokens` ends generation, `"stop"` when `max_new_tokens` is omitted and
@@ -527,14 +529,32 @@ reason, and an `Add` after shutdown emits `"abort"` with `prompt_tokens = [0]`),
 cumulative
 `completion_tokens`, `cached_tokens = 0`, and `kv_total_tokens = 0` (along with
 zero running, waiting, and used-token counts) so `SglangProtocol::decode_batch`
-reports no load (`None`). `GET /admin/zmq/zmq:<index>` tracks pushed
+reports no load (`None`). In `--engine realistic` mode, each rank runs its own
+oracle-only `Engine` (`--max-running`, `--max-batched-tokens`, `--kv-tokens`/
+`--kv-blocks`, prefix cache, timing model, and `--request-overhead-ms`), emits
+at most one multi-row `BatchTokenIDSlimOutput` per scheduler pass (joining each
+finishing request's final token and `"length"`/`"stop"` reason into one row,
+skipping empty passes, reporting the engine's `cached_tokens`), and attaches
+the four token-unit load-tail fields (`num_running`, `num_waiting`,
+`kv_used_tokens` = active non-evictable tokens of blocks held by running
+requests excluding idle cached blocks, `kv_total_tokens` = token capacity, or
+all zeros when KV capacity is `0`), captured per pass before finished requests
+retire and cached for 50 ms matching `zmq_msgpack.py::LOAD_TAIL_REFRESH_S`; if
+the engine exits prematurely, delayed overhead batches are dropped and the rank
+emits `ENGINE_CORE_DEAD` (dropping any waiting `flush_cache`). Realistic SGLang
+ranks are not registered in the fault fleet (`/admin/fault/zmq:<index>/*`
+returns `404`), and the three live-engine unknowns (whether a running abort
+carries a final token, exact 50 ms refresh timing / idle `HealthCheckOutput`,
+and `kv_events_config` in `ready_response`) keep the same mock choices in
+realistic mode as in canned mode. `GET /admin/zmq/zmq:<index>` tracks pushed
 request-batch message and output counts (control replies are not counted, as on
 vLLM), and `POST /admin/zmq/zmq:<index>/engine-dead` sends
 `ENGINE_CORE_DEAD` and stops the rank (dropping any pending `flush_cache`).
 Parse-time validation refuses a last rank index (`--zmq-start-index` +
-`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
+`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves),
 `--zmq-step-ms`, `--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`,
-`encode`), `--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
+`encode`), `--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`
+(plus `--max-running 0` and `--max-batched-tokens 0` under `--engine realistic`).
 
 On the default `--zmq-wire vllm` wire, each rank takes `EngineCoreRequest`s and
 pushes `EngineCoreOutputs` with the engine's load as `scheduler_stats`. In its

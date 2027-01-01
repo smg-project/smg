@@ -1655,9 +1655,15 @@ async fn sglang_rank_refuses_unserved_configs_before_dialing() {
     )
     .await;
 
-    let mut cfg_real = (*sg_config(324, 1, Duration::ZERO)).clone();
-    cfg_real.realistic = true;
-    check_refused("realistic", cfg_real, 324, None).await;
+    let mut cfg_real_run = (*sg_config(324, 1, Duration::ZERO)).clone();
+    cfg_real_run.realistic = true;
+    cfg_real_run.engine.max_running = 0;
+    check_refused("realistic-max-running-zero", cfg_real_run, 324, None).await;
+
+    let mut cfg_real_batched = (*sg_config(324, 1, Duration::ZERO)).clone();
+    cfg_real_batched.realistic = true;
+    cfg_real_batched.engine.max_batched_tokens = 0;
+    check_refused("realistic-max-batched-zero", cfg_real_batched, 324, None).await;
 
     let mut cfg_lock = (*sg_config(325, 1, Duration::ZERO)).clone();
     cfg_lock.zmq_lockstep = true;
@@ -1667,9 +1673,34 @@ async fn sglang_rank_refuses_unserved_configs_before_dialing() {
     cfg_step.zmq_step_ms = 5;
     check_refused("step-ms", cfg_step, 326, None).await;
 
+    let mut cfg_add_delay = (*sg_config(326, 1, Duration::ZERO)).clone();
+    cfg_add_delay.realistic = true;
+    cfg_add_delay.zmq_add_delay_ms = 10;
+    check_refused("realistic-add-delay", cfg_add_delay, 326, None).await;
+
+    let mut cfg_script = (*sg_config(326, 1, Duration::ZERO)).clone();
+    cfg_script.realistic = true;
+    cfg_script.replay.script = Some(dir.path().join("answers.jsonl"));
+    check_refused("realistic-script", cfg_script, 326, None).await;
+
     let mut cfg_role = (*sg_config(327, 1, Duration::ZERO)).clone();
     cfg_role.role = Some(Role::Prefill);
     check_refused("role-prefill", cfg_role, 327, None).await;
+
+    let mut cfg_real_role = (*sg_config(328, 1, Duration::ZERO)).clone();
+    cfg_real_role.realistic = true;
+    cfg_real_role.role = Some(Role::Decode);
+    check_refused("realistic-role-decode", cfg_real_role, 328, None).await;
+
+    let mut cfg_real_encode = (*sg_config(328, 1, Duration::ZERO)).clone();
+    cfg_real_encode.realistic = true;
+    cfg_real_encode.role = Some(Role::Encode);
+    check_refused("realistic-role-encode", cfg_real_encode, 328, None).await;
+
+    let mut cfg_real_kv = (*sg_config(328, 1, Duration::ZERO)).clone();
+    cfg_real_kv.realistic = true;
+    cfg_real_kv.kv_events_zmq_base_port = Some(5557);
+    check_refused("realistic-kv-events", cfg_real_kv, 328, None).await;
 }
 
 #[expect(
@@ -3209,6 +3240,539 @@ async fn sglang_encoder_dispatch_error_ignores_text_only_and_reused_rid() {
     assert_eq!(reuse_tokens, 5);
 
     let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+fn sg_realistic_config(
+    start_index: u32,
+    max_running: usize,
+    kv_blocks: u64,
+    decode_base_ms: f64,
+    request_overhead_ms: f64,
+) -> Arc<Config> {
+    let mut cfg = (*sg_config(start_index, 2, Duration::ZERO)).clone();
+    cfg.realistic = true;
+    cfg.engine.block_size = 16;
+    cfg.engine.kv_capacity_tokens = 16 * kv_blocks;
+    cfg.engine.max_running = max_running;
+    cfg.engine.max_batched_tokens = 256;
+    cfg.engine.prefix_cache = true;
+    cfg.engine.timing = mock_worker::engine::TimingModel::Linear {
+        prefill_tps: 100_000.0,
+        decode_base_ms,
+        decode_per_req_ms: 0.0,
+    };
+    cfg.engine.request_overhead_ms = request_overhead_ms;
+    Arc::new(cfg)
+}
+
+#[tokio::test]
+async fn sglang_realistic_load_tail_prefix_cache_flush_cache_and_fault_route_refusal() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 360u32;
+    let name = format!("zmq:{idx}");
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        sg_realistic_config(idx, 2, 64, 60.0, 0.0),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    assert_eq!(
+        transport.engines[0].ready_response.kv_cache_size_tokens,
+        Some(1024)
+    );
+    let eid = transport.engines[0].engine_id.clone();
+    let client = SglangClient::new(transport);
+
+    // Realistic SGLang ranks are oracle-only (not in fleet_engines, so /admin/fault/zmq:<idx>/* stays 404).
+    assert!(
+        mock_worker::engine::fleet_engines()
+            .iter()
+            .all(|e| e.name() != name),
+        "realistic sglang rank must stay out of fleet_engines"
+    );
+
+    let shared_prompt: Vec<u32> = (1..=20).collect();
+
+    // 1. First request (omitted max_new_tokens -> "stop" via output_tokens=2) warms 16-token block
+    //    and reports exact token-unit KV load (2 active blocks = 32 / 1024).
+    let mut s1 = client
+        .submit(SglangRequest::Generate(sg_request(
+            "real-warm",
+            shared_prompt.clone(),
+            None,
+        )))
+        .await
+        .expect("submit warm");
+    let mut outs1 = Vec::new();
+    timeout(TIMEOUT, async {
+        while let Some(item) = s1.next().await {
+            outs1.push(item.expect("warm item"));
+        }
+    })
+    .await
+    .expect("warm completes");
+    assert_eq!(outs1.len(), 2);
+    assert_eq!(outs1[0].cached_tokens, 0);
+    assert_eq!(outs1[0].finish_reason, None);
+    assert_eq!(outs1[1].finish_reason.as_deref(), Some("stop"));
+    assert_eq!(outs1[1].completion_tokens, 2);
+
+    let load1 = client
+        .engine_load(idx)
+        .expect("realistic sglang reports decoded EngineLoad");
+    assert_eq!((load1.num_running, load1.num_waiting), (0, 0));
+    assert!((load1.kv_cache_usage - 32.0 / 1024.0).abs() < 1e-12);
+    assert_eq!(load1.active_kv_usage, Some(0.0));
+
+    // 2. Second request hits the cached 16-token prefix block.
+    let mut s2 = client
+        .submit(SglangRequest::Generate(sg_request(
+            "real-hit",
+            shared_prompt.clone(),
+            Some(1),
+        )))
+        .await
+        .expect("submit hit");
+    let out2 = timeout(TIMEOUT, s2.next())
+        .await
+        .expect("hit timeout")
+        .expect("hit item")
+        .expect("hit ok");
+    assert_eq!(out2.cached_tokens, 16);
+    assert_eq!(out2.finish_reason.as_deref(), Some("length"));
+    assert!(timeout(TIMEOUT, s2.next()).await.expect("eof").is_none());
+
+    // 3. Idle flush_cache(0.0) clears the engine's prefix cache.
+    let flush = client
+        .call_utility(&eid, "flush_cache", vec![OpaqueValue::F64(0.0)], TIMEOUT)
+        .await
+        .expect("flush ok");
+    let ok = flush
+        .as_map()
+        .expect("flush map")
+        .iter()
+        .find(|(k, _)| *k == OpaqueValue::from("success"))
+        .and_then(|(_, v)| v.as_bool());
+    assert_eq!(ok, Some(true));
+
+    // 4. Third request with the same prompt now sees cached_tokens == 0.
+    let mut s3 = client
+        .submit(SglangRequest::Generate(sg_request(
+            "real-cold",
+            shared_prompt,
+            Some(1),
+        )))
+        .await
+        .expect("submit cold");
+    let out3 = timeout(TIMEOUT, s3.next())
+        .await
+        .expect("cold timeout")
+        .expect("cold item")
+        .expect("cold ok");
+    assert_eq!(out3.cached_tokens, 0);
+    assert_eq!(out3.finish_reason.as_deref(), Some("length"));
+    assert!(timeout(TIMEOUT, s3.next()).await.expect("eof3").is_none());
+
+    stop_tx
+        .send(())
+        .expect("rank must still be running before shutdown");
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn sglang_realistic_request_overhead_delivers_per_pass_load() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 361u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    // decode_base_ms = 60ms (> 50ms refresh window), request_overhead_ms = 120ms.
+    let rank = spawn_rank(zmq::serve_until(
+        sg_realistic_config(idx, 1, 64, 60.0, 120.0),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    let start = tokio::time::Instant::now();
+    let (p, a) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("oh-a", (1..=14).collect(), Some(2))),
+        &layout,
+    )
+    .expect("enc");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(p),
+        a,
+    )
+    .await
+    .expect("send");
+
+    let m0 = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("p1 recv")
+        .expect("p1 ok")
+        .into_vec();
+    let elapsed_first = start.elapsed();
+    let m1 = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("p2 recv")
+        .expect("p2 ok")
+        .into_vec();
+    assert!(
+        elapsed_first >= Duration::from_millis(100),
+        "request_overhead_ms=120 must delay first batch (got {elapsed_first:?})"
+    );
+    let b0 = SglangProtocol::decode_batch(&m0, &layout).expect("dec p1");
+    let b1 = SglangProtocol::decode_batch(&m1, &layout).expect("dec p2");
+    assert_eq!(b0.outputs.len(), 1);
+    assert_eq!(b0.outputs[0].request_id.as_str(), "oh-a");
+    assert_eq!(b0.outputs[0].finish_reason, None);
+    let l0 = b0.load.expect("load p1");
+    assert_eq!((l0.num_running, l0.num_waiting), (1, 0));
+    assert!((l0.kv_cache_usage - 16.0 / 1024.0).abs() < 1e-12);
+
+    assert_eq!(b1.outputs.len(), 1);
+    assert_eq!(b1.outputs[0].request_id.as_str(), "oh-a");
+    assert_eq!(b1.outputs[0].finish_reason.as_deref(), Some("length"));
+    assert_eq!(b1.outputs[0].completion_tokens, 2);
+    let l1 = b1.load.expect("load p2");
+    assert_eq!((l1.num_running, l1.num_waiting), (1, 0));
+    assert!((l1.kv_cache_usage - 16.0 / 1024.0).abs() < 1e-12);
+
+    stop_tx
+        .send(())
+        .expect("rank must still be running before shutdown");
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn sglang_realistic_prefix_abort_dispatch_error_wakes_flush_and_embeddings_refused() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 362u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    // Slow decode (250ms) so prefix Abort and EncoderDispatchErrorReq hit live requests reliably.
+    let rank = spawn_rank(zmq::serve_until(
+        sg_realistic_config(idx, 1, 64, 250.0, 0.0),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    // 1. Embeddings remain refused on realistic --zmq-wire sglang with status 400 and load tail.
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "avoid external crate struct literal in new test"
+    )]
+    let embed = {
+        let mut req = TokenizedEmbeddingReqInput::default();
+        req.rid = "emb-real".into();
+        req.input_ids = vec![1, 2, 3];
+        req
+    };
+    let (pe, ae) =
+        SglangProtocol::encode_add(&SglangRequest::Embed(embed), &layout).expect("enc embed");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(pe),
+        ae,
+    )
+    .await
+    .expect("send embed");
+    let me = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("embed recv")
+        .expect("embed ok")
+        .into_vec();
+    let be = SglangProtocol::decode_batch(&me, &layout).expect("dec embed");
+    assert!(be.utility.is_none());
+    assert_eq!(be.outputs.len(), 1);
+    assert_eq!(be.outputs[0].request_id.as_str(), "emb-real");
+    assert_eq!(be.outputs[0].finish_reason.as_deref(), Some("abort"));
+    assert_eq!(be.outputs[0].finish_status, Some(400));
+    assert_eq!(
+        be.outputs[0].finish_message.as_deref(),
+        Some("embeddings are not served yet on --zmq-wire sglang")
+    );
+    let le = be.load.expect("realistic rejection carries load tail");
+    assert_eq!((le.num_running, le.num_waiting), (0, 0));
+
+    // 1b. Profiler control methods stay refused with exact realistic wording.
+    for (call_id, method) in [(12i64, "start_profile"), (13i64, "stop_profile")] {
+        let (pf, pp) = SglangProtocol::encode_utility(call_id, method, &[])
+            .expect("enc prof")
+            .expect("ctrl prof");
+        send_message(&mut t.input_send, &eid, pf, Bytes::from(pp), Vec::new())
+            .await
+            .expect("send prof");
+        let mp = timeout(TIMEOUT, t.output_socket.recv())
+            .await
+            .expect("prof recv")
+            .expect("prof ok")
+            .into_vec();
+        let bp = SglangProtocol::decode_batch(&mp, &layout).expect("dec prof");
+        assert!(bp.outputs.is_empty());
+        assert!(bp.load.is_none());
+        let (cid, ok, msg) = utility_outcome(bp);
+        assert_eq!(
+            (cid, ok, msg.as_deref()),
+            (
+                call_id,
+                false,
+                Some(format!("{method} is not served on --zmq-wire sglang").as_str())
+            )
+        );
+    }
+
+    // 2. Warm a 16-token prefix block, then submit a long MM request + waiting flush_cache(5.0).
+    let shared_prompt: Vec<u32> = (1..=20).collect();
+    let (pw, aw) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("warm-mm", shared_prompt.clone(), Some(1))),
+        &layout,
+    )
+    .expect("enc warm");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(pw),
+        aw,
+    )
+    .await
+    .expect("send warm");
+    let mw = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("warm recv")
+        .expect("warm ok")
+        .into_vec();
+    let bw = SglangProtocol::decode_batch(&mw, &layout).expect("dec warm");
+    assert_eq!(bw.outputs[0].request_id.as_str(), "warm-mm");
+    assert_eq!(bw.outputs[0].cached_tokens, 0);
+
+    let (pm, am) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_mm_request("mm-live", vec![50, 51, 52], Some(40))),
+        &layout,
+    )
+    .expect("enc mm");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(pm),
+        am,
+    )
+    .await
+    .expect("send mm");
+    // Wait for first token so mm-live is running in Engine, then park flush_cache(5.0).
+    let mf1 = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("mm first tok")
+        .expect("mm ok")
+        .into_vec();
+    let bf1 = SglangProtocol::decode_batch(&mf1, &layout).expect("dec mm1");
+    assert_eq!(bf1.outputs[0].request_id.as_str(), "mm-live");
+    assert_eq!(bf1.outputs[0].finish_reason, None);
+
+    let (ff, fp) = SglangProtocol::encode_utility(11, "flush_cache", &[OpaqueValue::F64(5.0)])
+        .expect("enc flush")
+        .expect("ctrl flush");
+    send_message(&mut t.input_send, &eid, ff, Bytes::from(fp), Vec::new())
+        .await
+        .expect("send flush");
+
+    // EncoderDispatchErrorReq cancels mm-live in Engine, emits terminal abort with load tail,
+    // and wakes the waiting flush_cache which resets Engine's prefix cache.
+    let err_bytes = encode_msgpack(&(
+        ENCODER_DISPATCH_ERROR_REQ_TAG,
+        "mm-live",
+        Option::<String>::None,
+        "encoder timeout",
+        502u16,
+    ))
+    .expect("enc dispatch err");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(err_bytes),
+        Vec::new(),
+    )
+    .await
+    .expect("send dispatch err");
+
+    let mut saw_abort = false;
+    let mut saw_flush = false;
+    timeout(TIMEOUT, async {
+        while !(saw_abort && saw_flush) {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            if b.utility.is_some() {
+                assert!(b.outputs.is_empty());
+                let (cid, ok, _) = utility_outcome(b);
+                assert_eq!((cid, ok), (11, true));
+                assert!(!saw_flush, "duplicate flush reply");
+                saw_flush = true;
+            } else {
+                assert_eq!(b.outputs.len(), 1);
+                let o = &b.outputs[0];
+                match (o.request_id.as_str(), o.finish_reason.as_deref()) {
+                    ("mm-live", None) => {}
+                    ("mm-live", Some("abort")) => {
+                        assert!(!saw_abort, "duplicate abort for mm-live");
+                        assert_eq!(o.finish_status, Some(502));
+                        assert_eq!(o.finish_message.as_deref(), Some("encoder timeout"));
+                        assert_eq!(o.prompt_tokens, 3);
+                        assert_eq!(o.completion_tokens, 0);
+                        assert!(o.output_ids.is_empty());
+                        assert!(b.load.is_some());
+                        saw_abort = true;
+                    }
+                    (rid, reason) => panic!("unexpected row (rid={rid}, reason={reason:?})"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("dispatch error aborts mm-live and wakes flush_cache");
+
+    // Confirm flush_cache cleared Engine's prefix cache: shared_prompt now reports cached_tokens == 0.
+    let (pc, ac) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("after-flush", shared_prompt, Some(1))),
+        &layout,
+    )
+    .expect("enc cold");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(pc),
+        ac,
+    )
+    .await
+    .expect("send cold");
+    let mc = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("cold recv")
+        .expect("cold ok")
+        .into_vec();
+    let bc = SglangProtocol::decode_batch(&mc, &layout).expect("dec cold");
+    assert_eq!(bc.outputs[0].request_id.as_str(), "after-flush");
+    assert_eq!(bc.outputs[0].cached_tokens, 0);
+
+    // 3. Prefix 0x01 Abort cancels a running request in Engine so a queued waiter runs immediately.
+    for req in [
+        sg_request("pfx-1", vec![60, 61, 62], Some(40)),
+        sg_request("waiter-after-abort", vec![70, 71, 72], Some(1)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    let mp1 = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("pfx-1 tok")
+        .expect("pfx-1 ok")
+        .into_vec();
+    assert_eq!(
+        SglangProtocol::decode_batch(&mp1, &layout)
+            .expect("dec pfx1")
+            .outputs[0]
+            .request_id
+            .as_str(),
+        "pfx-1"
+    );
+    let abort_p = SglangProtocol::encode_abort("pfx-").expect("enc abort");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::abort_frame(),
+        Bytes::from(abort_p),
+        Vec::new(),
+    )
+    .await
+    .expect("send abort");
+
+    let mut saw_pfx_abort = false;
+    let mut saw_waiter_done = false;
+    timeout(TIMEOUT, async {
+        while !(saw_pfx_abort && saw_waiter_done) {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            assert!(b.utility.is_none());
+            for o in &b.outputs {
+                match (o.request_id.as_str(), o.finish_reason.as_deref()) {
+                    ("pfx-1", None) => {}
+                    ("pfx-1", Some("abort")) => {
+                        assert!(!saw_pfx_abort, "duplicate abort for pfx-1");
+                        assert_eq!(o.finish_status, None);
+                        assert!(o.output_ids.is_empty());
+                        assert!(b.load.is_some());
+                        saw_pfx_abort = true;
+                    }
+                    ("waiter-after-abort", Some("length")) => {
+                        assert!(!saw_waiter_done, "duplicate finish for waiter-after-abort");
+                        saw_waiter_done = true;
+                    }
+                    (rid, reason) => panic!("unexpected row (rid={rid}, reason={reason:?})"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("prefix abort frees slot for queued waiter");
+
+    stop_tx
+        .send(())
+        .expect("rank must still be running before shutdown");
     timeout(TIMEOUT, rank)
         .await
         .expect("rank stop")

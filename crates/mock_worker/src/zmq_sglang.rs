@@ -26,7 +26,7 @@ use engine_zmq_client::{
     EngineId, Error, ENGINE_CORE_DEAD_SENTINEL,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
     time::Instant,
 };
@@ -34,6 +34,7 @@ use tokio::{
 use crate::{
     config::Config,
     drain::InFlight,
+    engine::{Engine, GenEvent, LoadSnapshot, PassBatch, PassLease, PassLoad, PassReceiver},
     kv_zmq,
     zmq::{
         close_kv, register_live_rank, register_output_counts, retire_live_rank, wait_dead,
@@ -43,6 +44,8 @@ use crate::{
 
 const WIRE_VERSION: &str = "sglang-0.5.21";
 const OUTPUT_CHANNEL_CAPACITY: usize = 64;
+// Mirrors `zmq_msgpack.py::LOAD_TAIL_REFRESH_S = 0.05`.
+const LOAD_TAIL_REFRESH: Duration = Duration::from_millis(50);
 
 // Field orders of SGLang v0.5.21's six decoded positional structs, declaration
 // order with base-class fields first (`zmq_msgpack.py::request_layouts`).
@@ -119,7 +122,98 @@ struct LiveEntry {
 enum Work {
     Input(Result<Vec<Bytes>, Error>),
     Output(u64, Box<BatchTokenIDSlimOutput>),
+    Pass(Option<PassBatch>),
     Joined,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WireLoad {
+    num_running: u64,
+    num_waiting: u64,
+    kv_used_tokens: u64,
+    kv_total_tokens: u64,
+}
+
+#[derive(Default)]
+struct LoadTailCache {
+    cached: Option<(Instant, WireLoad)>,
+}
+
+impl LoadTailCache {
+    fn sample(&mut self, now: Instant, fresh: impl FnOnce() -> WireLoad) -> WireLoad {
+        if let Some((at, tail)) = self.cached {
+            if now.saturating_duration_since(at) < LOAD_TAIL_REFRESH {
+                return tail;
+            }
+        }
+        let tail = fresh();
+        self.cached = Some((now, tail));
+        tail
+    }
+}
+
+#[derive(Clone)]
+struct RealisticRank {
+    engine: Engine,
+    block_size: u32,
+    kv_capacity_tokens: u64,
+}
+
+impl RealisticRank {
+    fn new(cfg: &Config, name: &str) -> (Self, PassReceiver) {
+        let params = cfg.engine_params_for(name);
+        let block_size = params.block_size;
+        let kv_capacity_tokens = params.kv_capacity_tokens;
+        let (engine, pass_rx) = Engine::spawn_oracle_only_for_pass(params, name.to_string());
+        (
+            Self {
+                engine,
+                block_size,
+                kv_capacity_tokens,
+            },
+            pass_rx,
+        )
+    }
+
+    fn submit(
+        &self,
+        rid: String,
+        input_ids: Vec<u32>,
+        max_new: u32,
+        seq: u64,
+        pass_rx: &PassReceiver,
+    ) -> PassLease {
+        self.engine
+            .submit_for_pass(rid, input_ids, max_new, seq, pass_rx)
+    }
+
+    fn abort(&self, rid: &str) {
+        self.engine.abort(rid.to_string());
+    }
+
+    async fn reset_prefix_cache(&self) -> Result<bool, oneshot::error::RecvError> {
+        self.engine.send_reset_prefix_cache(false).await
+    }
+
+    fn retire(&self) {
+        self.engine.retire_from_oracle();
+    }
+}
+
+struct LiveRealistic {
+    rid: String,
+    finish_reason: &'static str,
+    emitted: u32,
+    _lease: PassLease,
+    _guard: InFlight,
+}
+
+struct OracleGuard(RealisticRank);
+
+impl Drop for OracleGuard {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
 }
 
 struct Row<'a> {
@@ -130,6 +224,16 @@ struct Row<'a> {
     status: Option<u16>,
     prompt: u32,
     comp: u32,
+    cached: u32,
+}
+
+struct OwnedRow {
+    rid: String,
+    tok: Option<u32>,
+    reason: &'static str,
+    prompt: u32,
+    comp: u32,
+    cached: u32,
 }
 
 struct Job {
@@ -176,23 +280,81 @@ fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse
     }
 }
 
-fn slim_batch(idx: u32, row: Row<'_>) -> BatchTokenIDSlimOutput {
+/// Scales active (non-evictable) block pages to tokens, matching SGLang v0.5.21
+/// `PoolStatsObserver._get_token_info` (`max_total_num_tokens - (available_size + evictable_size)`).
+fn wire_load_from_pass(load: PassLoad, block_size: u32, kv_capacity_tokens: u64) -> WireLoad {
+    if kv_capacity_tokens == 0 || load.kv_total_pages == 0 {
+        return WireLoad::default();
+    }
+    let used = load
+        .kv_active_pages
+        .saturating_mul(u64::from(block_size))
+        .min(kv_capacity_tokens);
+    WireLoad {
+        num_running: load.num_running,
+        num_waiting: load.num_waiting,
+        kv_used_tokens: used,
+        kv_total_tokens: kv_capacity_tokens,
+    }
+}
+
+fn current_wire_load(snap: &LoadSnapshot, kv_capacity_tokens: u64) -> WireLoad {
+    if kv_capacity_tokens == 0 {
+        return WireLoad::default();
+    }
+    let used = u64::try_from(snap.num_used_tokens.max(0)).unwrap_or(0);
+    WireLoad {
+        num_running: u64::try_from(snap.num_running_reqs.max(0)).unwrap_or(0),
+        num_waiting: u64::try_from(snap.num_waiting_reqs.max(0)).unwrap_or(0),
+        kv_used_tokens: used.min(kv_capacity_tokens),
+        kv_total_tokens: kv_capacity_tokens,
+    }
+}
+
+fn slim_batch_rows(idx: u32, rows: &[Row<'_>], load: WireLoad) -> BatchTokenIDSlimOutput {
     // `kv_total_tokens == 0` makes SglangProtocol::decode_batch report `load: None`.
+    let n = rows.len();
+    let mut rids = Vec::with_capacity(n);
+    let mut output_ids = Vec::with_capacity(n);
+    let mut finished_reasons = Vec::with_capacity(n);
+    let mut finished_messages = Vec::with_capacity(n);
+    let mut prompt_tokens = Vec::with_capacity(n);
+    let mut completion_tokens = Vec::with_capacity(n);
+    let mut cached_tokens = Vec::with_capacity(n);
+    let mut finished_status = Vec::with_capacity(n);
+    for row in rows {
+        rids.push(FrameStr::from(row.rid.to_string()));
+        output_ids.push(row.tok.into_iter().collect());
+        finished_reasons.push(row.reason.into());
+        finished_messages.push(row.message.clone());
+        prompt_tokens.push(row.prompt);
+        completion_tokens.push(row.comp);
+        cached_tokens.push(row.cached);
+        finished_status.push(row.status);
+    }
     BatchTokenIDSlimOutput {
-        rids: vec![FrameStr::from(row.rid.to_string())],
-        output_ids: vec![row.tok.into_iter().collect()],
-        finished_reasons: vec![row.reason.into()],
-        finished_messages: vec![row.message],
-        finished_matched: vec![None],
-        prompt_tokens: vec![row.prompt],
-        completion_tokens: vec![row.comp],
-        cached_tokens: vec![0],
-        output_token_logprobs_val: vec![Vec::new()],
-        output_token_logprobs_idx: vec![Vec::new()],
+        rids,
+        output_ids,
+        finished_reasons,
+        finished_messages,
+        finished_matched: vec![None; n],
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        output_token_logprobs_val: vec![Vec::new(); n],
+        output_token_logprobs_idx: vec![Vec::new(); n],
         engine_index: idx,
-        finished_status: vec![row.status],
+        num_running: load.num_running,
+        num_waiting: load.num_waiting,
+        kv_used_tokens: load.kv_used_tokens,
+        kv_total_tokens: load.kv_total_tokens,
+        finished_status,
         ..BatchTokenIDSlimOutput::default()
     }
+}
+
+fn slim_batch(idx: u32, row: Row<'_>, load: WireLoad) -> BatchTokenIDSlimOutput {
+    slim_batch_rows(idx, &[row], load)
 }
 
 fn abort_batch(
@@ -201,6 +363,7 @@ fn abort_batch(
     message: String,
     status: Option<u16>,
     prompt: u32,
+    load: WireLoad,
 ) -> BatchTokenIDSlimOutput {
     slim_batch(
         idx,
@@ -212,8 +375,111 @@ fn abort_batch(
             status,
             prompt,
             comp: 0,
+            cached: 0,
         },
+        load,
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper kept free of RankState so unit tests can drive pass batching directly"
+)]
+fn build_pass_batch(
+    idx: u32,
+    batch: PassBatch,
+    block_size: u32,
+    kv_capacity_tokens: u64,
+    live: &mut HashMap<String, LiveEntry>,
+    realistic_live: &mut HashMap<u64, LiveRealistic>,
+    load_cache: &mut LoadTailCache,
+    now: Instant,
+) -> Option<(BatchTokenIDSlimOutput, bool)> {
+    let mut rows: Vec<OwnedRow> = Vec::with_capacity(batch.events.len());
+    let mut row_by_seq: HashMap<u64, usize> = HashMap::with_capacity(batch.events.len());
+    let mut any_finished = false;
+    for (seq, ev) in batch.events {
+        let Some(entry) = realistic_live.get_mut(&seq) else {
+            continue;
+        };
+        match ev {
+            GenEvent::Token {
+                token_id,
+                prompt_tokens,
+                cached_tokens,
+                ..
+            } => {
+                entry.emitted = entry.emitted.saturating_add(1);
+                row_by_seq.insert(seq, rows.len());
+                rows.push(OwnedRow {
+                    rid: entry.rid.clone(),
+                    tok: Some(token_id),
+                    reason: "",
+                    prompt: prompt_tokens,
+                    comp: entry.emitted,
+                    cached: cached_tokens,
+                });
+            }
+            GenEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                ..
+            } => {
+                if let Some(entry) = realistic_live.remove(&seq) {
+                    if live.get(&entry.rid).map(|e| e.seq) == Some(seq) {
+                        live.remove(&entry.rid);
+                        any_finished = true;
+                    }
+                    if finish_reason == "abort" {
+                        continue;
+                    }
+                    let reason = if finish_reason == "length" {
+                        entry.finish_reason
+                    } else {
+                        finish_reason
+                    };
+                    // Join final token and finish_reason (`_GenerationStreamAccumulator.accept`);
+                    // `RunningReq.prompt_tokens`/`cached_tokens` stay identical in `emit_token` and `step_pass`.
+                    if let Some(&pos) = row_by_seq.get(&seq) {
+                        let existing = &mut rows[pos];
+                        existing.reason = reason;
+                        existing.comp = completion_tokens;
+                    } else {
+                        rows.push(OwnedRow {
+                            rid: entry.rid,
+                            tok: None,
+                            reason,
+                            prompt: prompt_tokens,
+                            comp: completion_tokens,
+                            cached: cached_tokens,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let load = load_cache.sample(now, || {
+        wire_load_from_pass(batch.pass_load, block_size, kv_capacity_tokens)
+    });
+    let borrowed: Vec<Row<'_>> = rows
+        .iter()
+        .map(|r| Row {
+            rid: &r.rid,
+            tok: r.tok,
+            reason: r.reason,
+            message: None,
+            status: None,
+            prompt: r.prompt,
+            comp: r.comp,
+            cached: r.cached,
+        })
+        .collect();
+    Some((slim_batch_rows(idx, &borrowed, load), any_finished))
 }
 
 async fn forward_canned(
@@ -222,6 +488,7 @@ async fn forward_canned(
     tx: mpsc::Sender<(u64, BatchTokenIDSlimOutput)>,
     _guard: InFlight,
 ) {
+    let no_load = WireLoad::default();
     if job.max_new == 0 {
         let done = Row {
             rid: &job.rid,
@@ -231,8 +498,9 @@ async fn forward_canned(
             status: None,
             prompt: job.prompt,
             comp: 0,
+            cached: 0,
         };
-        let _ = tx.send((job.seq, slim_batch(job.idx, done))).await;
+        let _ = tx.send((job.seq, slim_batch(job.idx, done, no_load))).await;
         return;
     }
     for i in 0..job.max_new {
@@ -254,14 +522,19 @@ async fn forward_canned(
             status: None,
             prompt: job.prompt,
             comp: i + 1,
+            cached: 0,
         };
-        if tx.send((job.seq, slim_batch(job.idx, row))).await.is_err() {
+        if tx
+            .send((job.seq, slim_batch(job.idx, row, no_load)))
+            .await
+            .is_err()
+        {
             return;
         }
     }
 }
 
-fn classify_unparsed_add(idx: u32, body: &[u8], error: &Error) -> Option<Inbound> {
+fn classify_unparsed_add(idx: u32, body: &[u8], error: &Error, realistic: bool) -> Option<Inbound> {
     if let Ok(rmpv::Value::Array(arr)) = decode_msgpack::<rmpv::Value>(body) {
         let tag = arr.first().and_then(rmpv::Value::as_str);
         if tag == Some(ENCODER_DISPATCH_ERROR_REQ_TAG) {
@@ -279,7 +552,11 @@ fn classify_unparsed_add(idx: u32, body: &[u8], error: &Error) -> Option<Inbound
         }
         if let Some(rid) = arr.get(1).and_then(rmpv::Value::as_str) {
             let message = if tag == Some(TOKENIZED_EMBEDDING_REQ_INPUT_TAG) {
-                "embeddings are not served yet on canned --zmq-wire sglang".to_string()
+                if realistic {
+                    "embeddings are not served yet on --zmq-wire sglang".to_string()
+                } else {
+                    "embeddings are not served yet on canned --zmq-wire sglang".to_string()
+                }
             } else {
                 tracing::warn!(
                     "zmq sglang {idx}: rejecting malformed add for {rid} ({} bytes)",
@@ -303,7 +580,7 @@ fn classify_unparsed_add(idx: u32, body: &[u8], error: &Error) -> Option<Inbound
     None
 }
 
-fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
+fn decode_inbound(idx: u32, frames: &[Bytes], realistic: bool) -> Option<Inbound> {
     let Some((ty, body)) = frames.first().zip(frames.get(1)) else {
         tracing::warn!(
             "zmq sglang {idx}: dropping short message ({} frames)",
@@ -314,7 +591,7 @@ fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
     match SglangRequestType::from_frame(ty) {
         Some(SglangRequestType::Add) => match decode_msgpack::<TokenizedGenerateReqInput>(body) {
             Ok(req) => Some(Inbound::Add(Box::new(req))),
-            Err(error) => classify_unparsed_add(idx, body, &error),
+            Err(error) => classify_unparsed_add(idx, body, &error, realistic),
         },
         Some(SglangRequestType::Abort) => match decode_msgpack::<Vec<String>>(body) {
             Ok(rids) => Some(Inbound::Abort(rids)),
@@ -375,10 +652,18 @@ fn cancel_live(
     rid: &str,
     live: &mut HashMap<String, LiveEntry>,
     inflight: &mut HashMap<String, AbortHandle>,
+    realistic_live: &mut HashMap<u64, LiveRealistic>,
+    realistic: Option<&RealisticRank>,
 ) -> Option<LiveEntry> {
     let entry = live.remove(rid);
+    if let Some(entry) = entry {
+        realistic_live.remove(&entry.seq);
+    }
     if let Some(handle) = inflight.remove(rid) {
         handle.abort();
+    }
+    if let Some(rank) = realistic {
+        rank.abort(rid);
     }
     entry
 }
@@ -461,13 +746,46 @@ struct RankState<'a, O: RankOutput> {
     output: &'a mut O,
     counts: &'a OutputCounts,
     out_tx: &'a mpsc::Sender<(u64, BatchTokenIDSlimOutput)>,
+    realistic: Option<&'a RealisticRank>,
     next_seq: u64,
     inflight: HashMap<String, AbortHandle>,
     live: HashMap<String, LiveEntry>,
+    realistic_live: HashMap<u64, LiveRealistic>,
+    load_cache: LoadTailCache,
+    dead_engine: bool,
     pending_flush: Option<(i64, Instant)>,
 }
 
 impl<O: RankOutput> RankState<'_, O> {
+    fn sample_current_load(&mut self) -> WireLoad {
+        let Some(rank) = self.realistic else {
+            return WireLoad::default();
+        };
+        self.load_cache.sample(Instant::now(), || {
+            current_wire_load(&rank.engine.load(), rank.kv_capacity_tokens)
+        })
+    }
+
+    fn busy_flush_message(&self) -> String {
+        let (waiting, running) = match self.realistic {
+            Some(rank) => {
+                let snap = rank.engine.load();
+                let w = usize::try_from(snap.num_waiting_reqs.max(0)).unwrap_or(0);
+                let r = usize::try_from(snap.num_running_reqs.max(0)).unwrap_or(0);
+                if w + r > 0 {
+                    (w, r)
+                } else {
+                    (0, self.live.len())
+                }
+            }
+            None => (0, self.live.len()),
+        };
+        format!(
+            "Cache not flushed because there are pending requests. \
+             #queue-req: {waiting}, #running-req: {running}"
+        )
+    }
+
     async fn send_control(&mut self, call_id: i64, success: bool, message: Option<String>) -> bool {
         let reply = ControlReplySlim {
             call_id,
@@ -478,6 +796,23 @@ impl<O: RankOutput> RankState<'_, O> {
         push_control_reply(self.idx, self.output, &reply).await
     }
 
+    async fn complete_idle_flush(&mut self, call_id: i64) -> bool {
+        if let Some(rank) = self.realistic {
+            match rank.reset_prefix_cache().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let msg = self.busy_flush_message();
+                    return self.send_control(call_id, false, Some(msg)).await;
+                }
+                Err(_) => {
+                    self.dead_engine = true;
+                    return false;
+                }
+            }
+        }
+        self.send_control(call_id, true, None).await
+    }
+
     async fn check_pending_flush(&mut self) -> bool {
         if !self.live.is_empty() {
             return true;
@@ -485,19 +820,22 @@ impl<O: RankOutput> RankState<'_, O> {
         let Some((call_id, _)) = self.pending_flush.take() else {
             return true;
         };
-        self.send_control(call_id, true, None).await
+        self.complete_idle_flush(call_id).await
     }
 
     async fn expire_pending_flush(&mut self) -> bool {
         let Some((call_id, _)) = self.pending_flush.take() else {
             return true;
         };
-        let (success, message) = if self.live.is_empty() {
-            (true, None)
-        } else {
-            (false, Some("Timed out waiting for idle state.".to_string()))
-        };
-        self.send_control(call_id, success, message).await
+        if self.live.is_empty() {
+            return self.complete_idle_flush(call_id).await;
+        }
+        self.send_control(
+            call_id,
+            false,
+            Some("Timed out waiting for idle state.".to_string()),
+        )
+        .await
     }
 
     async fn handle_flush_cache(&mut self, call_id: i64, args: &[OpaqueValue]) -> bool {
@@ -515,20 +853,11 @@ impl<O: RankOutput> RankState<'_, O> {
                 .await;
         }
         if self.live.is_empty() {
-            return self.send_control(call_id, true, None).await;
+            return self.complete_idle_flush(call_id).await;
         }
         if timeout_s <= 0.0 {
-            return self
-                .send_control(
-                    call_id,
-                    false,
-                    Some(format!(
-                        "Cache not flushed because there are pending requests. \
-                         #queue-req: 0, #running-req: {}",
-                        self.live.len()
-                    )),
-                )
-                .await;
+            let msg = self.busy_flush_message();
+            return self.send_control(call_id, false, Some(msg)).await;
         }
         let wait =
             Duration::try_from_secs_f64(timeout_s).unwrap_or(Duration::from_secs(365 * 86_400));
@@ -544,6 +873,7 @@ impl<O: RankOutput> RankState<'_, O> {
         req: TokenizedGenerateReqInput,
         stopped: bool,
         forwarders: &mut JoinSet<()>,
+        pass_rx: Option<&PassReceiver>,
     ) -> bool {
         let rejection = if stopped {
             Some(("rank is shutting down".to_string(), None))
@@ -561,9 +891,16 @@ impl<O: RankOutput> RankState<'_, O> {
             None
         };
         if let Some((message, status)) = rejection {
-            cancel_live(&req.rid, &mut self.live, &mut self.inflight);
+            cancel_live(
+                &req.rid,
+                &mut self.live,
+                &mut self.inflight,
+                &mut self.realistic_live,
+                self.realistic,
+            );
             // Plugin rejections route through `send_terminal_abort`, which writes prompt_tokens=[0].
-            let batch = abort_batch(self.idx, &req.rid, message, status, 0);
+            let load = self.sample_current_load();
+            let batch = abort_batch(self.idx, &req.rid, message, status, 0, load);
             if !push_batch(self.idx, self.output, self.counts, &batch).await {
                 return false;
             }
@@ -578,7 +915,13 @@ impl<O: RankOutput> RankState<'_, O> {
             None => (self.cfg.output_tokens, "stop"),
         };
         let waiting_for_mm_inputs = req.need_wait_for_mm_inputs == Some(true);
-        cancel_live(&rid, &mut self.live, &mut self.inflight);
+        cancel_live(
+            &rid,
+            &mut self.live,
+            &mut self.inflight,
+            &mut self.realistic_live,
+            self.realistic,
+        );
         self.live.insert(
             rid.clone(),
             LiveEntry {
@@ -587,21 +930,38 @@ impl<O: RankOutput> RankState<'_, O> {
                 waiting_for_mm_inputs,
             },
         );
-        let job = Job {
-            idx: self.idx,
-            seq,
-            rid: rid.clone(),
-            prompt,
-            max_new,
-            finish_reason,
-        };
-        let handle = forwarders.spawn(forward_canned(
-            job,
-            Arc::clone(self.cfg),
-            self.out_tx.clone(),
-            InFlight::enter(),
-        ));
-        self.inflight.insert(rid, handle);
+        if let Some(rank) = self.realistic {
+            let Some(rx) = pass_rx else {
+                return false;
+            };
+            let lease = rank.submit(rid.clone(), req.input_ids, max_new, seq, rx);
+            self.realistic_live.insert(
+                seq,
+                LiveRealistic {
+                    rid,
+                    finish_reason,
+                    emitted: 0,
+                    _lease: lease,
+                    _guard: InFlight::enter(),
+                },
+            );
+        } else {
+            let job = Job {
+                idx: self.idx,
+                seq,
+                rid: rid.clone(),
+                prompt,
+                max_new,
+                finish_reason,
+            };
+            let handle = forwarders.spawn(forward_canned(
+                job,
+                Arc::clone(self.cfg),
+                self.out_tx.clone(),
+                InFlight::enter(),
+            ));
+            self.inflight.insert(rid, handle);
+        }
         true
     }
 
@@ -610,9 +970,10 @@ impl<O: RankOutput> RankState<'_, O> {
         inbound: Inbound,
         stopped: bool,
         forwarders: &mut JoinSet<()>,
+        pass_rx: Option<&PassReceiver>,
     ) -> bool {
         match inbound {
-            Inbound::Add(req) => self.handle_add(*req, stopped, forwarders).await,
+            Inbound::Add(req) => self.handle_add(*req, stopped, forwarders, pass_rx).await,
             Inbound::DispatchError(err) => {
                 // Mirrors receiver.py:2315-2331, 2358, request_receiver.py:240-249, schedule_batch.py:318-331.
                 if !self
@@ -627,7 +988,13 @@ impl<O: RankOutput> RankState<'_, O> {
                     );
                     return true;
                 }
-                let Some(entry) = cancel_live(&err.rid, &mut self.live, &mut self.inflight) else {
+                let Some(entry) = cancel_live(
+                    &err.rid,
+                    &mut self.live,
+                    &mut self.inflight,
+                    &mut self.realistic_live,
+                    self.realistic,
+                ) else {
                     return true;
                 };
                 let message = if err.error_msg.is_empty() {
@@ -635,12 +1002,14 @@ impl<O: RankOutput> RankState<'_, O> {
                 } else {
                     err.error_msg
                 };
+                let load = self.sample_current_load();
                 let batch = abort_batch(
                     self.idx,
                     &err.rid,
                     message,
                     Some(err.error_code),
                     entry.prompt,
+                    load,
                 );
                 if !push_batch(self.idx, self.output, self.counts, &batch).await {
                     return false;
@@ -652,8 +1021,15 @@ impl<O: RankOutput> RankState<'_, O> {
                 message,
                 status,
             } => {
-                cancel_live(&rid, &mut self.live, &mut self.inflight);
-                let batch = abort_batch(self.idx, &rid, message, status, 0);
+                cancel_live(
+                    &rid,
+                    &mut self.live,
+                    &mut self.inflight,
+                    &mut self.realistic_live,
+                    self.realistic,
+                );
+                let load = self.sample_current_load();
+                let batch = abort_batch(self.idx, &rid, message, status, 0, load);
                 if !push_batch(self.idx, self.output, self.counts, &batch).await {
                     return false;
                 }
@@ -671,8 +1047,15 @@ impl<O: RankOutput> RankState<'_, O> {
                         .collect();
                     matched.sort();
                     for rid in matched {
-                        cancel_live(&rid, &mut self.live, &mut self.inflight);
-                        let batch = abort_batch(self.idx, &rid, "Aborted".into(), None, 0);
+                        cancel_live(
+                            &rid,
+                            &mut self.live,
+                            &mut self.inflight,
+                            &mut self.realistic_live,
+                            self.realistic,
+                        );
+                        let load = self.sample_current_load();
+                        let batch = abort_batch(self.idx, &rid, "Aborted".into(), None, 0, load);
                         if !push_batch(self.idx, self.output, self.counts, &batch).await {
                             return false;
                         }
@@ -690,7 +1073,11 @@ impl<O: RankOutput> RankState<'_, O> {
                 }
                 let message = match method.as_str() {
                     "start_profile" | "stop_profile" => {
-                        format!("{method} is not served on canned --zmq-wire sglang")
+                        if self.realistic.is_some() {
+                            format!("{method} is not served on --zmq-wire sglang")
+                        } else {
+                            format!("{method} is not served on canned --zmq-wire sglang")
+                        }
                     }
                     _ => format!("unknown control method '{method}'"),
                 };
@@ -715,6 +1102,31 @@ impl<O: RankOutput> RankState<'_, O> {
             return false;
         }
         if finished {
+            return self.check_pending_flush().await;
+        }
+        true
+    }
+
+    async fn flush_pass_batch(&mut self, batch: PassBatch) -> bool {
+        let Some(rank) = self.realistic else {
+            return true;
+        };
+        let Some((slim, any_finished)) = build_pass_batch(
+            self.idx,
+            batch,
+            rank.block_size,
+            rank.kv_capacity_tokens,
+            &mut self.live,
+            &mut self.realistic_live,
+            &mut self.load_cache,
+            Instant::now(),
+        ) else {
+            return true;
+        };
+        if !push_batch(self.idx, self.output, self.counts, &slim).await {
+            return false;
+        }
+        if any_finished {
             return self.check_pending_flush().await;
         }
         true
@@ -784,7 +1196,36 @@ pub(crate) fn run_rank_until(
     })
 }
 
+async fn recv_pass(rx: &mut Option<PassReceiver>) -> Option<PassBatch> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn serve_connected(
+    cfg: Arc<Config>,
+    idx: u32,
+    name: &str,
+    input: impl RankInput,
+    output: impl RankOutput,
+    die_rx: watch::Receiver<bool>,
+    shutdown: Pin<&mut impl Future<Output = ()>>,
+) {
+    let realistic = if cfg.realistic {
+        Some(RealisticRank::new(&cfg, name))
+    } else {
+        None
+    };
+    serve_connected_with_realistic(cfg, idx, name, input, output, die_rx, shutdown, realistic)
+        .await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal seam letting paused-clock tests inject an Engine and PassReceiver directly"
+)]
+async fn serve_connected_with_realistic(
     cfg: Arc<Config>,
     idx: u32,
     name: &str,
@@ -792,10 +1233,17 @@ async fn serve_connected(
     mut output: impl RankOutput,
     mut die_rx: watch::Receiver<bool>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
+    realistic_pair: Option<(RealisticRank, PassReceiver)>,
 ) {
     let counts = register_output_counts(name);
     let (out_tx, mut out_rx) =
         mpsc::channel::<(u64, BatchTokenIDSlimOutput)>(OUTPUT_CHANNEL_CAPACITY);
+    let (realistic, mut pass_rx) = match realistic_pair {
+        Some((rank, rx)) => (Some(rank), Some(rx)),
+        None => (None, None),
+    };
+    let _oracle_guard = realistic.as_ref().map(|r| OracleGuard(r.clone()));
+    let is_realistic = realistic.is_some();
     let (mut dead, mut closed, mut stopped) = (false, false, false);
     let mut forwarders = JoinSet::new();
     let mut state = RankState {
@@ -804,22 +1252,41 @@ async fn serve_connected(
         output: &mut output,
         counts: &counts,
         out_tx: &out_tx,
+        realistic: realistic.as_ref(),
         next_seq: 0,
         inflight: HashMap::new(),
         live: HashMap::new(),
+        realistic_live: HashMap::new(),
+        load_cache: LoadTailCache::default(),
+        dead_engine: false,
         pending_flush: None,
     };
 
     const SHUTDOWN_INPUT_DRAIN_LIMIT: usize = 64;
 
     loop {
-        if stopped && out_rx.is_empty() && forwarders.is_empty() {
+        let drained = if is_realistic {
+            state.live.is_empty()
+        } else {
+            out_rx.is_empty() && forwarders.is_empty()
+        };
+        if stopped && drained {
             // Last read before closing so buffered late Adds receive their shutdown abort; the
             // bound stops steady input from holding the rank open.
             for _ in 0..SHUTDOWN_INPUT_DRAIN_LIMIT {
                 let received = tokio::select! {
                     biased;
                     () = wait_dead(&mut die_rx) => { dead = true; break; }
+                    pass = recv_pass(&mut pass_rx), if pass_rx.is_some() => match pass {
+                        None => { dead = true; break; }
+                        Some(batch) => {
+                            if !state.flush_pass_batch(batch).await {
+                                closed = true;
+                                break;
+                            }
+                            continue;
+                        }
+                    },
                     r = input.recv_frames() => r,
                     () = tokio::task::yield_now() => break,
                 };
@@ -831,8 +1298,11 @@ async fn serve_connected(
                         break;
                     }
                     Ok(frames) => {
-                        if let Some(inbound) = decode_inbound(idx, &frames) {
-                            if !state.handle_inbound(inbound, true, &mut forwarders).await {
+                        if let Some(inbound) = decode_inbound(idx, &frames, is_realistic) {
+                            if !state
+                                .handle_inbound(inbound, true, &mut forwarders, pass_rx.as_ref())
+                                .await
+                            {
                                 closed = true;
                                 break;
                             }
@@ -864,6 +1334,7 @@ async fn serve_connected(
                 tokio::select! {
                     received = input.recv_frames() => Work::Input(received),
                     Some((seq, batch)) = out_rx.recv() => Work::Output(seq, Box::new(batch)),
+                    pass = recv_pass(&mut pass_rx), if pass_rx.is_some() => Work::Pass(pass),
                     Some(_) = forwarders.join_next() => Work::Joined,
                 }
             } => work,
@@ -876,9 +1347,9 @@ async fn serve_connected(
                 break;
             }
             Work::Input(Ok(frames)) => {
-                if let Some(inbound) = decode_inbound(idx, &frames) {
+                if let Some(inbound) = decode_inbound(idx, &frames, is_realistic) {
                     if !state
-                        .handle_inbound(inbound, stopped, &mut forwarders)
+                        .handle_inbound(inbound, stopped, &mut forwarders, pass_rx.as_ref())
                         .await
                     {
                         closed = true;
@@ -892,11 +1363,21 @@ async fn serve_connected(
                     break;
                 }
             }
+            Work::Pass(Some(batch)) => {
+                if !state.flush_pass_batch(batch).await {
+                    closed = true;
+                    break;
+                }
+            }
+            Work::Pass(None) => {
+                dead = true;
+                break;
+            }
             Work::Joined => {}
         }
     }
 
-    if retire_live_rank(name, die_rx) {
+    if state.dead_engine || retire_live_rank(name, die_rx) {
         dead = true;
     }
     if dead {
@@ -912,7 +1393,7 @@ async fn serve_connected(
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else if !closed {
         // The clean exit path only runs once `stopped && out_rx.is_empty()` and
-        // `forwarders` is empty, so every queued row was already flushed before exiting.
+        // `forwarders` and `state.live` are empty, so every queued row was already flushed.
         drop(state);
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else {
@@ -938,7 +1419,7 @@ mod tests {
         transport::{send_message, ConnectedTransport},
     };
     use tempfile::TempDir;
-    use tokio::time::timeout;
+    use tokio::{task::JoinHandle, time::timeout};
     use zeromq::SocketRecv;
 
     use super::*;
@@ -1343,5 +1824,1466 @@ mod tests {
             .find(|(k, _)| *k == OpaqueValue::from("success"))
             .and_then(|(_, v)| v.as_bool());
         assert_eq!(ok, Some(true), "flush_cache must succeed when idle");
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test spawns one rank per case and awaits it before returning"
+    )]
+    fn spawn_test_rank(fut: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        tokio::spawn(fut)
+    }
+
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "avoid external crate struct literal in test helper"
+    )]
+    fn encode_add_with_tokens(
+        rid: &str,
+        input_ids: Vec<u32>,
+        max_new_tokens: Option<u32>,
+        layout: SglangLayout,
+    ) -> Vec<Bytes> {
+        let mut req = TokenizedGenerateReqInput::default();
+        req.rid = rid.into();
+        req.input_ids = input_ids;
+        req.sampling_params.max_new_tokens = max_new_tokens;
+        req.stream = true;
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc add");
+        let mut frames = Vec::with_capacity(2 + a.len());
+        frames.push(SglangProtocol::add_frame());
+        frames.push(Bytes::from(p));
+        frames.extend(a);
+        frames
+    }
+
+    fn realistic_unit_cfg(
+        idx: u32,
+        max_running: usize,
+        kv_blocks: u64,
+        decode_base_ms: f64,
+        request_overhead_ms: f64,
+    ) -> Arc<Config> {
+        let mut cfg = (*sglang_unit_cfg(idx)).clone();
+        cfg.realistic = true;
+        cfg.output_tokens = 2;
+        cfg.engine.block_size = 16;
+        cfg.engine.kv_capacity_tokens = 16 * kv_blocks;
+        cfg.engine.max_running = max_running;
+        cfg.engine.max_batched_tokens = 256;
+        cfg.engine.prefix_cache = true;
+        cfg.engine.timing = crate::engine::TimingModel::Linear {
+            prefill_tps: 100_000.0,
+            decode_base_ms,
+            decode_per_req_ms: 0.0,
+        };
+        cfg.engine.request_overhead_ms = request_overhead_ms;
+        Arc::new(cfg)
+    }
+
+    fn encode_test_flush_with_timeout(call_id: i64, timeout_s: f64) -> Vec<Bytes> {
+        let (type_frame, payload) =
+            SglangProtocol::encode_utility(call_id, "flush_cache", &[OpaqueValue::F64(timeout_s)])
+                .expect("enc flush")
+                .expect("ctrl flush");
+        vec![type_frame, Bytes::from(payload)]
+    }
+
+    fn decode_flush_success(frames: &[Bytes], layout: SglangLayout, want_call_id: i64) -> bool {
+        let batch = SglangProtocol::decode_batch(frames, &layout).expect("decode flush reply");
+        assert!(batch.outputs.is_empty());
+        assert!(batch.load.is_none());
+        let util = batch.utility.expect("flush_cache control reply");
+        assert_eq!(util.call_id, want_call_id);
+        let outcome = util.outcome.expect("flush_cache outcome");
+        let entries = outcome.as_map().expect("flush_cache outcome map");
+        entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool())
+            .expect("flush_cache success bool")
+    }
+
+    #[test]
+    fn wire_load_from_pass_scales_active_pages_and_clamps_to_capacity() {
+        let zero_cap = wire_load_from_pass(
+            PassLoad {
+                num_running: 2,
+                num_waiting: 1,
+                kv_active_pages: 3,
+                kv_total_pages: 64,
+            },
+            16,
+            0,
+        );
+        assert_eq!(zero_cap, WireLoad::default());
+
+        let zero_pages = wire_load_from_pass(PassLoad::default(), 16, 1024);
+        assert_eq!(zero_pages, WireLoad::default());
+
+        let normal = wire_load_from_pass(
+            PassLoad {
+                num_running: 2,
+                num_waiting: 3,
+                kv_active_pages: 5,
+                kv_total_pages: 64,
+            },
+            16,
+            16 * 64,
+        );
+        assert_eq!(
+            normal,
+            WireLoad {
+                num_running: 2,
+                num_waiting: 3,
+                kv_used_tokens: 80,
+                kv_total_tokens: 1024,
+            }
+        );
+
+        // Sub-block capacity (8 < 16) clamps active tokens to kv_capacity_tokens.
+        let sub_block = wire_load_from_pass(
+            PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 1,
+            },
+            16,
+            8,
+        );
+        assert_eq!(
+            sub_block,
+            WireLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_used_tokens: 8,
+                kv_total_tokens: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn current_wire_load_uses_active_tokens_not_idle_cached_blocks() {
+        let mut snap = LoadSnapshot {
+            num_running_reqs: 1,
+            num_waiting_reqs: 2,
+            num_used_tokens: 32,
+            num_cached_blocks: 10,
+            ..LoadSnapshot::default()
+        };
+        assert_eq!(current_wire_load(&snap, 0), WireLoad::default());
+        assert_eq!(
+            current_wire_load(&snap, 1024),
+            WireLoad {
+                num_running: 1,
+                num_waiting: 2,
+                kv_used_tokens: 32,
+                kv_total_tokens: 1024,
+            }
+        );
+        // Idle cached blocks alone with zero active tokens report 0 used tokens.
+        snap.num_running_reqs = 0;
+        snap.num_waiting_reqs = 0;
+        snap.num_used_tokens = 0;
+        assert_eq!(
+            current_wire_load(&snap, 1024),
+            WireLoad {
+                num_running: 0,
+                num_waiting: 0,
+                kv_used_tokens: 0,
+                kv_total_tokens: 1024,
+            }
+        );
+        // Over-capacity active tokens clamp to kv_capacity_tokens.
+        snap.num_used_tokens = 2048;
+        assert_eq!(current_wire_load(&snap, 1024).kv_used_tokens, 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_tail_cache_reuses_sample_within_50ms_and_refreshes_at_boundary() {
+        let mut cache = LoadTailCache::default();
+        let mut calls = 0u32;
+        let t0 = Instant::now();
+        let first = WireLoad {
+            num_running: 1,
+            num_waiting: 2,
+            kv_used_tokens: 32,
+            kv_total_tokens: 1024,
+        };
+        let second = WireLoad {
+            num_running: 2,
+            num_waiting: 0,
+            kv_used_tokens: 64,
+            kv_total_tokens: 1024,
+        };
+        let third = WireLoad {
+            num_running: 0,
+            num_waiting: 0,
+            kv_used_tokens: 0,
+            kv_total_tokens: 1024,
+        };
+
+        assert_eq!(
+            cache.sample(t0, || {
+                calls += 1;
+                first
+            }),
+            first
+        );
+        assert_eq!(calls, 1);
+
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert_eq!(
+            cache.sample(Instant::now(), || {
+                calls += 1;
+                second
+            }),
+            first,
+            "within 50ms window must reuse cached load without invoking fresh"
+        );
+        assert_eq!(calls, 1);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            cache.sample(Instant::now(), || {
+                calls += 1;
+                second
+            }),
+            second,
+            "at exact 50ms boundary must refresh load"
+        );
+        assert_eq!(calls, 2);
+
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert_eq!(
+            cache.sample(Instant::now(), || {
+                calls += 1;
+                third
+            }),
+            second,
+            "49ms after refresh must reuse refreshed load"
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn slim_batch_rows_encodes_multi_row_load_and_decodes_via_sglang_protocol() {
+        let cfg = sglang_unit_cfg(350);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, 350, "zmq:350"));
+        let rows = [
+            Row {
+                rid: "r-a",
+                tok: Some(11),
+                reason: "",
+                message: None,
+                status: None,
+                prompt: 16,
+                comp: 1,
+                cached: 16,
+            },
+            Row {
+                rid: "r-b",
+                tok: Some(22),
+                reason: "length",
+                message: None,
+                status: None,
+                prompt: 14,
+                comp: 2,
+                cached: 0,
+            },
+        ];
+        let load = WireLoad {
+            num_running: 2,
+            num_waiting: 1,
+            kv_used_tokens: 48,
+            kv_total_tokens: 1024,
+        };
+        let encoded = encode_msgpack(&slim_batch_rows(350, &rows, load)).expect("encode");
+        let decoded =
+            SglangProtocol::decode_batch(&[Bytes::from(encoded)], &layout).expect("decode");
+        assert!(decoded.utility.is_none());
+        assert_eq!(decoded.engine_index, 350);
+        assert_eq!(decoded.outputs.len(), 2);
+        assert_eq!(decoded.outputs[0].request_id.as_str(), "r-a");
+        assert_eq!(decoded.outputs[0].output_ids, vec![11]);
+        assert_eq!(decoded.outputs[0].finish_reason, None);
+        assert_eq!(decoded.outputs[0].cached_tokens, 16);
+        assert_eq!(decoded.outputs[1].request_id.as_str(), "r-b");
+        assert_eq!(decoded.outputs[1].output_ids, vec![22]);
+        assert_eq!(decoded.outputs[1].finish_reason.as_deref(), Some("length"));
+        assert_eq!(decoded.outputs[1].completion_tokens, 2);
+        let dec_load = decoded.load.expect("non-zero kv_total_tokens decodes load");
+        assert_eq!((dec_load.num_running, dec_load.num_waiting), (2, 1));
+        assert!((dec_load.kv_cache_usage - 48.0 / 1024.0).abs() < 1e-12);
+
+        let no_load = encode_msgpack(&slim_batch_rows(350, &rows[..1], WireLoad::default()))
+            .expect("encode zero");
+        let dec_zero =
+            SglangProtocol::decode_batch(&[Bytes::from(no_load)], &layout).expect("decode zero");
+        assert!(dec_zero.load.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn build_pass_batch_joins_finishes_maps_stop_skips_dropped_and_respects_50ms_cache() {
+        let mut live = HashMap::from([
+            (
+                "r-stop".to_string(),
+                LiveEntry {
+                    seq: 1,
+                    prompt: 16,
+                    waiting_for_mm_inputs: false,
+                },
+            ),
+            (
+                "r-len".to_string(),
+                LiveEntry {
+                    seq: 2,
+                    prompt: 14,
+                    waiting_for_mm_inputs: false,
+                },
+            ),
+            (
+                "r-abort".to_string(),
+                LiveEntry {
+                    seq: 3,
+                    prompt: 8,
+                    waiting_for_mm_inputs: false,
+                },
+            ),
+            (
+                "r-zero".to_string(),
+                LiveEntry {
+                    seq: 4,
+                    prompt: 16,
+                    waiting_for_mm_inputs: false,
+                },
+            ),
+            (
+                "r-dup".to_string(),
+                LiveEntry {
+                    seq: 20,
+                    prompt: 12,
+                    waiting_for_mm_inputs: false,
+                },
+            ),
+        ]);
+        let mut realistic_live = HashMap::from([
+            (
+                1,
+                LiveRealistic {
+                    rid: "r-stop".into(),
+                    finish_reason: "stop",
+                    emitted: 0,
+                    _lease: PassLease::dummy_for_test(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                2,
+                LiveRealistic {
+                    rid: "r-len".into(),
+                    finish_reason: "length",
+                    emitted: 0,
+                    _lease: PassLease::dummy_for_test(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                3,
+                LiveRealistic {
+                    rid: "r-abort".into(),
+                    finish_reason: "length",
+                    emitted: 0,
+                    _lease: PassLease::dummy_for_test(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                4,
+                LiveRealistic {
+                    rid: "r-zero".into(),
+                    finish_reason: "length",
+                    emitted: 0,
+                    _lease: PassLease::dummy_for_test(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                10,
+                LiveRealistic {
+                    rid: "r-dup".into(),
+                    finish_reason: "length",
+                    emitted: 0,
+                    _lease: PassLease::dummy_for_test(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+        ]);
+        let mut cache = LoadTailCache::default();
+
+        // Empty/unknown/abort-only pass returns None without priming load_cache.
+        let empty = PassBatch {
+            events: vec![
+                (
+                    99,
+                    GenEvent::Token {
+                        token_id: 1,
+                        prompt_tokens: 4,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    3,
+                    GenEvent::Done {
+                        finish_reason: "abort",
+                        prompt_tokens: 8,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+            ],
+            pass_load: PassLoad {
+                num_running: 9,
+                num_waiting: 9,
+                kv_active_pages: 9,
+                kv_total_pages: 64,
+            },
+        };
+        assert!(build_pass_batch(
+            351,
+            empty,
+            16,
+            1024,
+            &mut live,
+            &mut realistic_live,
+            &mut cache,
+            Instant::now(),
+        )
+        .is_none());
+        assert!(
+            cache.cached.is_none(),
+            "empty pass must not prime load cache"
+        );
+        assert!(!live.contains_key("r-abort"));
+
+        // Pass 1: r-stop finishes (mapped to "stop"), r-len emits non-terminal token 1 with cached=8,
+        // r-zero emits a finish-only Done (no token in pass) with cached=16, and stale seq=10 for
+        // superseded r-dup must not remove live["r-dup"] (seq=20).
+        let p1 = PassBatch {
+            events: vec![
+                (
+                    1,
+                    GenEvent::Token {
+                        token_id: 101,
+                        prompt_tokens: 16,
+                        cached_tokens: 16,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    2,
+                    GenEvent::Token {
+                        token_id: 201,
+                        prompt_tokens: 14,
+                        cached_tokens: 8,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    1,
+                    GenEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: 16,
+                        completion_tokens: 1,
+                        cached_tokens: 16,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    4,
+                    GenEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: 16,
+                        completion_tokens: 0,
+                        cached_tokens: 16,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    10,
+                    GenEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: 12,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+            ],
+            pass_load: PassLoad {
+                num_running: 2,
+                num_waiting: 1,
+                kv_active_pages: 3,
+                kv_total_pages: 64,
+            },
+        };
+        let (b1, fin1) = build_pass_batch(
+            351,
+            p1,
+            16,
+            1024,
+            &mut live,
+            &mut realistic_live,
+            &mut cache,
+            Instant::now(),
+        )
+        .expect("pass 1 batch");
+        assert!(fin1);
+        assert_eq!(b1.rids, vec!["r-stop", "r-len", "r-zero", "r-dup"]);
+        assert_eq!(b1.output_ids, vec![vec![101], vec![201], vec![], vec![]]);
+        assert_eq!(b1.finished_reasons, vec!["stop", "", "length", "length"]);
+        assert_eq!(b1.prompt_tokens, vec![16, 14, 16, 12]);
+        assert_eq!(b1.completion_tokens, vec![1, 1, 0, 0]);
+        assert_eq!(b1.cached_tokens, vec![16, 8, 16, 0]);
+        assert_eq!(
+            (
+                b1.num_running,
+                b1.num_waiting,
+                b1.kv_used_tokens,
+                b1.kv_total_tokens
+            ),
+            (2, 1, 48, 1024)
+        );
+        assert!(!live.contains_key("r-stop") && !live.contains_key("r-zero"));
+        assert_eq!(live.get("r-len").map(|e| e.seq), Some(2));
+        assert_eq!(
+            live.get("r-dup").map(|e| e.seq),
+            Some(20),
+            "stale seq=10 Done must not remove superseded live entry seq=20"
+        );
+        live.remove("r-dup");
+
+        // Pass 2 at +20ms (< 50ms) keeps pass 1's cached load tail; finish joins r-len as "length".
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let p2 = PassBatch {
+            events: vec![
+                (
+                    2,
+                    GenEvent::Token {
+                        token_id: 202,
+                        prompt_tokens: 14,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    2,
+                    GenEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: 14,
+                        completion_tokens: 2,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+            ],
+            pass_load: PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 64,
+            },
+        };
+        let (b2, fin2) = build_pass_batch(
+            351,
+            p2,
+            16,
+            1024,
+            &mut live,
+            &mut realistic_live,
+            &mut cache,
+            Instant::now(),
+        )
+        .expect("pass 2 batch");
+        assert!(fin2);
+        assert_eq!(b2.rids, vec!["r-len"]);
+        assert_eq!(b2.finished_reasons, vec!["length"]);
+        assert_eq!(b2.completion_tokens, vec![2]);
+        assert_eq!(
+            (
+                b2.num_running,
+                b2.num_waiting,
+                b2.kv_used_tokens,
+                b2.kv_total_tokens
+            ),
+            (2, 1, 48, 1024),
+            "pass within 50ms must reuse pass 1 cached load tail"
+        );
+        assert!(live.is_empty() && realistic_live.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_refreshes_load_tail_at_50ms_boundary_and_reports_active_only_kv(
+    ) {
+        let idx = 352u32;
+        let name = format!("zmq:{idx}");
+        // decode_base_ms = 20ms (< 50ms refresh window), max_running = 1, 64 blocks (1024 tokens).
+        let cfg = realistic_unit_cfg(idx, 1, 64, 20.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let engine = rank_handle.engine.clone();
+        engine.pause();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Must be oracle-only (not in fleet_engines, so /admin/fault/zmq:<idx>/* stays 404).
+        assert!(crate::engine::fleet_engines()
+            .iter()
+            .all(|e| e.name() != name));
+        assert!(crate::engine::oracle_only_engines()
+            .iter()
+            .any(|e| e.name() == name));
+
+        // Queue req A (16 tokens, 2 output tokens -> finishes at t≈20ms) and req B (14 tokens,
+        // 1 output token -> waits behind max_running=1, then runs at t≈20ms with num_waiting=0,
+        // still inside the 50ms cache window from pass 1 at t≈0ms).
+        in_tx
+            .send(encode_add_with_tokens(
+                "ra",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send ra");
+        in_tx
+            .send(encode_add_with_tokens(
+                "rb",
+                (101..=114).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send rb");
+        timeout(TEST_TIMEOUT, async {
+            while engine.in_flight() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both queued while paused");
+        engine.resume();
+
+        // Collect all 3 output batches (2 for ra, 1 for rb).
+        let mut batches = Vec::new();
+        timeout(TEST_TIMEOUT, async {
+            while batches.len() < 3 {
+                let frames = out_rx.recv().await.expect("out frame");
+                batches.push(SglangProtocol::decode_batch(&frames, &layout).expect("decode"));
+            }
+        })
+        .await
+        .expect("all 3 passes delivered");
+
+        // Pass 1 (t≈0ms, fresh): ra running (2 active blocks = 32 tokens), rb waiting (1).
+        let l0 = batches[0].load.expect("load 0");
+        assert_eq!((l0.num_running, l0.num_waiting), (1, 1));
+        assert!((l0.kv_cache_usage - 32.0 / 1024.0).abs() < 1e-12);
+        assert_eq!(batches[0].outputs[0].request_id.as_str(), "ra");
+        assert_eq!(batches[0].outputs[0].finish_reason, None);
+
+        // Pass 2 (ra finishes at t≈20ms) and Pass 3 (rb runs at t≈20ms with engine num_waiting=0,
+        // 1 active block): both are < 50ms after t=0 so the plugin's 50ms cache returns (1, 1, 32).
+        assert_eq!(batches[1].outputs[0].request_id.as_str(), "ra");
+        assert_eq!(
+            batches[1].outputs[0].finish_reason.as_deref(),
+            Some("length")
+        );
+        assert_eq!(batches[2].outputs[0].request_id.as_str(), "rb");
+        assert_eq!(
+            batches[2].outputs[0].finish_reason.as_deref(),
+            Some("length")
+        );
+        let l2 = batches[2].load.expect("cached load on rb");
+        assert_eq!(
+            (l2.num_running, l2.num_waiting),
+            (1, 1),
+            "rb pass within 50ms window must reuse pass 1 cached tail rather than fresh (1, 0)"
+        );
+        assert!((l2.kv_cache_usage - 32.0 / 1024.0).abs() < 1e-12);
+
+        // Advance past 50ms cache window, then send rc (8 tokens -> 1 active block = 16 tokens).
+        // ra's finished 16-token block is cached in the pool (idle, evictable), NOT active!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        in_tx
+            .send(encode_add_with_tokens(
+                "rc",
+                (201..=208).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send rc");
+        let frames_c = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("rc recv")
+            .expect("rc frame");
+        let bc = SglangProtocol::decode_batch(&frames_c, &layout).expect("decode rc");
+        assert_eq!(bc.outputs[0].request_id.as_str(), "rc");
+        assert_eq!(bc.outputs[0].cached_tokens, 0);
+        let lc = bc.load.expect("load rc");
+        assert_eq!((lc.num_running, lc.num_waiting), (1, 0));
+        assert!(
+            (lc.kv_cache_usage - 16.0 / 1024.0).abs() < 1e-12,
+            "idle cached block from ra must not inflate active kv_used_tokens (got {})",
+            lc.kv_cache_usage
+        );
+        assert!(
+            engine.load().num_cached_blocks >= 1,
+            "prefix cache must hold idle cached blocks while active kv_used_tokens excludes them"
+        );
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .all(|e| e.name() != name),
+            "OracleGuard must retire engine on rank exit"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_prefix_cache_hit_and_flush_cache_clears_engine_pool() {
+        let idx = 353u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                )
+                .await;
+            }
+        });
+
+        let shared_prompt: Vec<u32> = (1..=20).collect();
+
+        // Request 1 warms one full 16-token prefix block.
+        in_tx
+            .send(encode_add_with_tokens(
+                "warm",
+                shared_prompt.clone(),
+                Some(1),
+                layout,
+            ))
+            .expect("send warm");
+        let f1 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("warm recv")
+            .expect("warm frame");
+        let b1 = SglangProtocol::decode_batch(&f1, &layout).expect("decode warm");
+        assert_eq!(b1.outputs[0].request_id.as_str(), "warm");
+        assert_eq!(b1.outputs[0].cached_tokens, 0);
+        assert_eq!(b1.outputs[0].finish_reason.as_deref(), Some("length"));
+
+        // Request 2 hits the cached 16-token block.
+        in_tx
+            .send(encode_add_with_tokens(
+                "hit",
+                shared_prompt.clone(),
+                Some(1),
+                layout,
+            ))
+            .expect("send hit");
+        let f2 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("hit recv")
+            .expect("hit frame");
+        let b2 = SglangProtocol::decode_batch(&f2, &layout).expect("decode hit");
+        assert_eq!(b2.outputs[0].request_id.as_str(), "hit");
+        assert_eq!(b2.outputs[0].cached_tokens, 16);
+
+        // Idle flush_cache clears Engine's prefix cache and answers success = true.
+        in_tx
+            .send(encode_test_flush_frames(90))
+            .expect("send flush");
+        let ff = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("flush recv")
+            .expect("flush frame");
+        assert!(decode_flush_success(&ff, layout, 90));
+
+        // Request 3 after flush_cache sees cached_tokens == 0.
+        in_tx
+            .send(encode_add_with_tokens(
+                "cold",
+                shared_prompt,
+                Some(1),
+                layout,
+            ))
+            .expect("send cold");
+        let f3 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("cold recv")
+            .expect("cold frame");
+        let b3 = SglangProtocol::decode_batch(&f3, &layout).expect("decode cold");
+        assert_eq!(b3.outputs[0].request_id.as_str(), "cold");
+        assert_eq!(b3.outputs[0].cached_tokens, 0);
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_premature_engine_eof_with_delayed_overhead_emits_only_dead_and_drops_flush(
+    ) {
+        let idx = 354u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 1, 64, 60.0, 60_000.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let engine = rank_handle.engine.clone();
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(std::future::pending::<()>()),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "a",
+                vec![1, 2, 3, 4],
+                Some(20),
+                layout,
+            ))
+            .expect("send a");
+        in_tx
+            .send(encode_add_with_tokens(
+                "b",
+                vec![5, 6, 7, 8],
+                Some(2),
+                layout,
+            ))
+            .expect("send b");
+        in_tx
+            .send(encode_test_flush_with_timeout(91, 30.0))
+            .expect("send waiting flush");
+
+        // Wait until A has executed a pass (delayed 60s in deliver) and B waits behind max_running=1.
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let snap = engine.load();
+                if snap.num_running_reqs == 1 && snap.num_waiting_reqs == 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a running and b waiting");
+
+        let counts = rank_output_counts(&name).expect("output counts");
+        assert!(engine.is_live(), "engine must be live before explicit stop");
+        assert!(
+            !task.is_finished(),
+            "rank must be running before explicit stop"
+        );
+        assert_eq!(engine.in_flight(), 2);
+        assert_eq!(counts.read(), (0, 0), "no delayed batch pushed before stop");
+        match out_rx.try_recv() {
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("output closed before explicit stop")
+            }
+            Ok(_) => panic!("no batch or flush reply may be emitted before stop"),
+        }
+
+        engine.stop_for_test();
+        let msg = timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("rank must emit ENGINE_CORE_DEAD long before 60s overhead deadline")
+            .expect("sentinel frame");
+        assert_eq!(
+            msg,
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
+            "premature engine EOF must emit only ENGINE_CORE_DEAD and drop pending flush"
+        );
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank must exit after ENGINE_CORE_DEAD")
+            .expect("rank join");
+        assert_eq!(counts.read(), (0, 0));
+        match out_rx.try_recv() {
+            Err(mpsc::error::TryRecvError::Disconnected) => {}
+            Err(mpsc::error::TryRecvError::Empty) => panic!("output sender must drop on rank exit"),
+            Ok(_) => panic!("no extra frame allowed after ENGINE_CORE_DEAD"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_shutdown_drain_aborts_late_add_with_load_and_flushes_cache()
+    {
+        let idx = 355u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "late-real",
+                vec![7, 8],
+                Some(2),
+                layout,
+            ))
+            .expect("queue late add");
+        in_tx
+            .send(encode_test_flush_frames(92))
+            .expect("queue flush");
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected_with_realistic(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::ready(())),
+                Some((rank_handle, pass_rx)),
+            ),
+        )
+        .await
+        .expect("realistic shutdown drain exits");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(msgs.len(), 2);
+        let first = SglangProtocol::decode_batch(&msgs[0], &layout).expect("decode late abort");
+        assert!(first.utility.is_none());
+        assert_eq!(first.outputs.len(), 1);
+        assert_eq!(first.outputs[0].request_id.as_str(), "late-real");
+        assert_eq!(first.outputs[0].finish_reason.as_deref(), Some("abort"));
+        assert_eq!(
+            first.outputs[0].finish_message.as_deref(),
+            Some("rank is shutting down")
+        );
+        let load = first
+            .load
+            .expect("realistic shutdown abort carries load tail");
+        assert_eq!((load.num_running, load.num_waiting), (0, 0));
+        assert!((load.kv_cache_usage - 0.0).abs() < 1e-12);
+        assert!(decode_flush_success(&msgs[1], layout, 92));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_premature_engine_eof_when_stopped_and_drained_sends_dead() {
+        let idx = 356u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let engine = rank_handle.engine.clone();
+
+        // Stop the engine before serve_connected enters the stopped-and-drained path.
+        engine.stop_for_test();
+        timeout(Duration::from_secs(1), async {
+            while engine.is_live() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("engine stopped");
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected_with_realistic(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::ready(())),
+                Some((rank_handle, pass_rx)),
+            ),
+        )
+        .await
+        .expect("stopped drained rank with dead engine exits");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
+            "premature engine EOF on stopped drained realistic rank must emit ENGINE_CORE_DEAD"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_shared_pass_multi_row_preemption_and_busy_flush_counts() {
+        // 1. Two concurrent requests share both passes -> 2 batch messages, 4 total output rows.
+        {
+            let idx = 357u32;
+            let name = format!("zmq:{idx}");
+            let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+            let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+            let (die_tx, die_rx) = watch::channel(false);
+            register_live_rank(&name, die_tx);
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let (in_tx, in_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+            let engine = rank_handle.engine.clone();
+            engine.pause();
+
+            let task = spawn_test_rank({
+                let cfg = Arc::clone(&cfg);
+                let name = name.clone();
+                async move {
+                    serve_connected_with_realistic(
+                        cfg,
+                        idx,
+                        &name,
+                        TestInput(in_rx),
+                        TestOutput::new(out_tx),
+                        die_rx,
+                        pin!(async move {
+                            let _ = stop_rx.await;
+                        }),
+                        Some((rank_handle, pass_rx)),
+                    )
+                    .await;
+                }
+            });
+
+            in_tx
+                .send(encode_add_with_tokens(
+                    "sa",
+                    (1..=14).collect(),
+                    Some(2),
+                    layout,
+                ))
+                .expect("send sa");
+            in_tx
+                .send(encode_add_with_tokens(
+                    "sb",
+                    (101..=114).collect(),
+                    Some(2),
+                    layout,
+                ))
+                .expect("send sb");
+            timeout(TEST_TIMEOUT, async {
+                while engine.in_flight() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both queued");
+            assert!(engine.reset_prefix_cache(false).await);
+
+            // Busy flush_cache(0.0) reports exact waiting=2, running=0 while paused.
+            in_tx
+                .send(encode_test_flush_frames(93))
+                .expect("send busy flush");
+            let bf = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("busy flush recv")
+                .expect("busy flush frame");
+            let util = SglangProtocol::decode_batch(&bf, &layout)
+                .expect("dec busy flush")
+                .utility
+                .expect("utility");
+            assert_eq!(util.call_id, 93);
+            let entries = util
+                .outcome
+                .expect("outcome")
+                .as_map()
+                .expect("map")
+                .to_vec();
+            let ok = entries
+                .iter()
+                .find(|(k, _)| *k == OpaqueValue::from("success"))
+                .and_then(|(_, v)| v.as_bool());
+            let msg = entries
+                .iter()
+                .find(|(k, _)| *k == OpaqueValue::from("message"))
+                .and_then(|(_, v)| v.as_str())
+                .expect("busy message");
+            assert_eq!(ok, Some(false));
+            assert!(
+                msg.contains("#queue-req: 2, #running-req: 0"),
+                "expected exact paused queue/running counts, got {msg:?}"
+            );
+
+            let counts = rank_output_counts(&name).expect("counts");
+            assert_eq!(counts.read(), (0, 0));
+            engine.resume();
+
+            let f1 = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("p1")
+                .expect("p1 frame");
+            let f2 = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("p2")
+                .expect("p2 frame");
+            let b1 = SglangProtocol::decode_batch(&f1, &layout).expect("dec p1");
+            let b2 = SglangProtocol::decode_batch(&f2, &layout).expect("dec p2");
+            assert_eq!(b1.outputs.len(), 2);
+            assert_eq!(b2.outputs.len(), 2);
+            for o in &b1.outputs {
+                assert_eq!(o.finish_reason, None);
+                assert_eq!(o.completion_tokens, 1);
+            }
+            for o in &b2.outputs {
+                assert_eq!(o.finish_reason.as_deref(), Some("length"));
+                assert_eq!(o.completion_tokens, 2);
+            }
+            let l2 = b2.load.expect("p2 load");
+            assert_eq!((l2.num_running, l2.num_waiting), (2, 0));
+            assert!((l2.kv_cache_usage - 32.0 / 1024.0).abs() < 1e-12);
+
+            stop_tx.send(()).expect("rank still running");
+            timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("stop")
+                .expect("join");
+            assert_eq!(counts.read(), (2, 4));
+        }
+
+        // 2. Tight 2-block KV pool (32 tokens) triggers preemption on pass 3 -> (running=1, waiting=1, usage=1.0).
+        {
+            let idx = 358u32;
+            let name = format!("zmq:{idx}");
+            let mut cfg = (*realistic_unit_cfg(idx, 2, 2, 60.0, 0.0)).clone();
+            cfg.engine.prefix_cache = false;
+            let cfg = Arc::new(cfg);
+            let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+            let (die_tx, die_rx) = watch::channel(false);
+            register_live_rank(&name, die_tx);
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let (in_tx, in_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+            let engine = rank_handle.engine.clone();
+            engine.pause();
+
+            let task = spawn_test_rank({
+                let cfg = Arc::clone(&cfg);
+                let name = name.clone();
+                async move {
+                    serve_connected_with_realistic(
+                        cfg,
+                        idx,
+                        &name,
+                        TestInput(in_rx),
+                        TestOutput::new(out_tx),
+                        die_rx,
+                        pin!(async move {
+                            let _ = stop_rx.await;
+                        }),
+                        Some((rank_handle, pass_rx)),
+                    )
+                    .await;
+                }
+            });
+
+            in_tx
+                .send(encode_add_with_tokens(
+                    "pa",
+                    (1..=14).collect(),
+                    Some(3),
+                    layout,
+                ))
+                .expect("send pa");
+            in_tx
+                .send(encode_add_with_tokens(
+                    "pb",
+                    (101..=114).collect(),
+                    Some(3),
+                    layout,
+                ))
+                .expect("send pb");
+            timeout(TEST_TIMEOUT, async {
+                while engine.in_flight() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both queued");
+            engine.resume();
+
+            let mut saw_preempted_load = false;
+            let mut finished = HashSet::new();
+            timeout(TEST_TIMEOUT, async {
+                while finished.len() < 2 {
+                    let f = out_rx.recv().await.expect("frame");
+                    let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
+                    let l = b.load.expect("load");
+                    if l.num_running == 1
+                        && l.num_waiting == 1
+                        && (l.kv_cache_usage - 1.0).abs() < 1e-12
+                    {
+                        saw_preempted_load = true;
+                    }
+                    for o in &b.outputs {
+                        if o.finish_reason.as_deref() == Some("length") {
+                            assert!(finished.insert(o.request_id.as_str().to_string()));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("both finish after preemption");
+            assert!(
+                saw_preempted_load,
+                "preemption pass must report (running=1, waiting=1, kv_cache_usage=1.0)"
+            );
+            assert_eq!(
+                finished,
+                HashSet::from(["pa".to_string(), "pb".to_string()])
+            );
+
+            stop_tx.send(()).expect("rank still running");
+            timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("stop")
+                .expect("join");
+        }
+    }
+
+    struct HookedInput {
+        rx: mpsc::UnboundedReceiver<Vec<Bytes>>,
+        on_recv: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl RankInput for HookedInput {
+        async fn recv_frames(&mut self) -> engine_zmq_client::Result<Vec<Bytes>> {
+            let frames = self.rx.recv().await.ok_or_else(|| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "hooked input closed",
+                ))
+            })?;
+            if let Some(hook) = self.on_recv.take() {
+                hook();
+            }
+            Ok(frames)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_flush_cache_when_engine_gone_emits_only_dead() {
+        let idx = 359u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let stop_engine = rank_handle.engine.clone();
+
+        // Queue flush_cache(0.0); HookedInput queues EngineMsg::StopForTest right as recv_frames
+        // hands flush_cache to serve_connected, so StopForTest sits ahead of ResetPrefixCache on
+        // the engine's FIFO queue and drops the reset ack inside complete_idle_flush.
+        in_tx
+            .send(encode_test_flush_frames(94))
+            .expect("queue flush");
+        let input = HookedInput {
+            rx: in_rx,
+            on_recv: Some(Box::new(move || stop_engine.stop_for_test())),
+        };
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected_with_realistic(
+                cfg,
+                idx,
+                &name,
+                input,
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::pending::<()>()),
+                Some((rank_handle, pass_rx)),
+            ),
+        )
+        .await
+        .expect("rank must exit after engine dies during flush_cache reset");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
+            "engine dying during idle flush_cache reset must emit only ENGINE_CORE_DEAD"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_clean_shutdown_drains_running_request_before_exit() {
+        let idx = 370u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                )
+                .await;
+            }
+        });
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "r-drain",
+                (1..=14).collect(),
+                Some(3),
+                layout,
+            ))
+            .expect("send r-drain");
+
+        // Receive token 1 while r-drain still has 2 tokens to generate, then trigger shutdown.
+        let f1 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1 recv")
+            .expect("tok1 frame");
+        let b1 = SglangProtocol::decode_batch(&f1, &layout).expect("dec tok1");
+        assert_eq!(b1.outputs.len(), 1);
+        assert_eq!(b1.outputs[0].request_id.as_str(), "r-drain");
+        assert_eq!(b1.outputs[0].completion_tokens, 1);
+        assert_eq!(b1.outputs[0].finish_reason, None);
+
+        stop_tx.send(()).expect("rank still running");
+
+        let f2 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok2 recv")
+            .expect("tok2 frame must arrive before shutdown exit");
+        let b2 = SglangProtocol::decode_batch(&f2, &layout).expect("dec tok2");
+        assert_eq!(b2.outputs[0].request_id.as_str(), "r-drain");
+        assert_eq!(b2.outputs[0].completion_tokens, 2);
+        assert_eq!(b2.outputs[0].finish_reason, None);
+
+        let f3 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok3 recv")
+            .expect("tok3 frame must arrive before shutdown exit");
+        let b3 = SglangProtocol::decode_batch(&f3, &layout).expect("dec tok3");
+        assert_eq!(b3.outputs[0].request_id.as_str(), "r-drain");
+        assert_eq!(b3.outputs[0].completion_tokens, 3);
+        assert_eq!(b3.outputs[0].finish_reason.as_deref(), Some("length"));
+
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits cleanly after draining")
+            .expect("rank join");
+        let counts = rank_output_counts(&name).expect("counts");
+        assert_eq!(counts.read(), (3, 3));
+        match out_rx.try_recv() {
+            Err(mpsc::error::TryRecvError::Disconnected) => {}
+            other => panic!("expected closed output channel after clean drain, got {other:?}"),
+        }
     }
 }
