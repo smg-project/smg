@@ -811,9 +811,8 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
-  An SMG gateway deciding for itself in single-router regular or multi-router (IGW) mode hands a canonical model's regular single list when one regular wire serves it alone.
-  The model must have no provider worker, no HTTP prefill worker, and no held HTTP prefill token count.
-  Pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers hand none yet.
+  An SMG gateway deciding for itself hands a canonical model's unambiguous regular single list (one regular wire, no provider worker, no HTTP prefill worker or held HTTP prefill token count) and its unambiguous pair list (HTTP or gRPC, plus gRPC encoders when the EPD router is mounted and encoders stand, with no provider worker or held other-wire pair).
+  Mixed models on conflicting wires within a phase (both regular wires, regular beside HTTP prefill, or both HTTP and gRPC pairs) and controllers hand none yet.
 
 - **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.

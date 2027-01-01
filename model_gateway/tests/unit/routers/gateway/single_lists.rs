@@ -257,6 +257,11 @@ async fn a_quiet_fleet_keeps_gauges_across_leave_and_join_and_places_on_join_eve
 /// lend none, and an alias takeover lends no list of the other model.
 #[tokio::test(start_paused = true)]
 async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none() {
+    assert_eq!(
+        ROUTER_FAMILIES[GRPC_EPD_FAMILY].router,
+        router_ids::GRPC_EPD
+    );
+    assert_eq!(ROUTER_FAMILIES[GRPC_PD_FAMILY].router, router_ids::GRPC_PD);
     assert_eq!(ROUTER_FAMILIES[HTTP_PD_FAMILY].router, router_ids::HTTP_PD);
     assert_eq!(
         ROUTER_FAMILIES[GRPC_REGULAR_FAMILY].router,
@@ -385,17 +390,25 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
         router_ids::HTTP_PD,
         router_ids::GRPC_PD,
         router_ids::GRPC_EPD,
-        router_ids::HTTP_OPENAI,
     ] {
         let only = Gateway::new(Arc::clone(&registry));
         only.register_router(router.clone(), Arc::new(StubRouter));
         assert!(
-            !only.single_lists().hands_pools(),
-            "{router:?} hands no pools"
+            only.single_lists().hands_pools(),
+            "{router:?} hands pair/EPD pools"
         );
         only.single_lists()
             .pools_of(MODEL, &mut |phase, _| panic!("{router:?} handed {phase:?}"));
     }
+    let provider_only = Gateway::new(Arc::clone(&registry));
+    provider_only.register_router(router_ids::HTTP_OPENAI, Arc::new(StubRouter));
+    assert!(
+        !provider_only.single_lists().hands_pools(),
+        "provider router hands no pools"
+    );
+    provider_only
+        .single_lists()
+        .pools_of(MODEL, &mut |phase, _| panic!("provider handed {phase:?}"));
 
     for (regular, pool) in [
         (router_ids::HTTP_REGULAR, RoutingPool::HttpRegular),
@@ -909,7 +922,7 @@ async fn dropped_cancelled_or_unheld_prefill_token_count_leaves_no_stale_prefill
     );
     let (policies, engine, _feed) =
         hosted(&registry, &holding_spec(60_000, false), &[(prefill, 0)]);
-    policies.single_pool_holds().set_enabled(true);
+    policies.single_pool_holds().set_enabled(true, false);
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
@@ -1153,8 +1166,10 @@ fn a_model_stays_held_until_its_last_pool_hold_drops() {
 
     let holds = Arc::new(SinglePoolHolds::default());
     let hold = |m, p| holds.arm(m, p).map(|armed| holds.keep(armed));
+    let hold_pair = |m, w| holds.arm_pair(m, w).map(|armed| holds.keep(armed));
     assert!(hold("m", RoutingPool::HttpPrefill).is_none());
-    holds.set_enabled(true);
+    assert!(hold_pair("m", PdWire::Http).is_none());
+    holds.set_enabled(true, true);
 
     let first = hold("m", RoutingPool::HttpPrefill).expect("first hold");
     let second = hold("m", RoutingPool::HttpPrefill).expect("second hold");
@@ -1162,6 +1177,8 @@ fn a_model_stays_held_until_its_last_pool_hold_drops() {
     assert_eq!(holds.tracked(), (3, 1));
     assert!(holds.has_other("m", RoutingPool::HttpRegular));
     assert!(holds.has_other("m", RoutingPool::GrpcPipelineRegular));
+    assert!(!holds.has_other_pair("m", PdWire::Http));
+    assert!(!holds.has_other_pair("m", PdWire::Grpc));
 
     // Dropping the first of two prefill holds exercises the `*count > 1` decrement path.
     drop(first);
@@ -1169,15 +1186,24 @@ fn a_model_stays_held_until_its_last_pool_hold_drops() {
     assert!(holds.has_other("m", RoutingPool::HttpRegular));
     assert!(holds.has_other("m", RoutingPool::GrpcPipelineRegular));
 
+    let pair = hold_pair("m", PdWire::Http).expect("pair hold");
+    assert!(holds.has_other_pair("m", PdWire::Grpc));
+    assert!(!holds.has_other_pair("m", PdWire::Http));
+
     drop(second);
-    assert_eq!(holds.tracked(), (1, 1));
+    assert_eq!(holds.tracked(), (2, 1));
     assert!(!holds.has_other("m", RoutingPool::HttpRegular));
     assert!(holds.has_other("m", RoutingPool::GrpcPipelineRegular));
 
     drop(http);
-    assert_eq!(holds.tracked(), (0, 0));
+    assert_eq!(holds.tracked(), (1, 1));
     assert!(!holds.has_other("m", RoutingPool::HttpRegular));
     assert!(!holds.has_other("m", RoutingPool::GrpcPipelineRegular));
+    assert!(holds.has_other_pair("m", PdWire::Grpc));
+
+    drop(pair);
+    assert_eq!(holds.tracked(), (0, 0));
+    assert!(!holds.has_other_pair("m", PdWire::Grpc));
 }
 
 #[test]
@@ -1186,26 +1212,30 @@ fn single_router_gateways_skip_pool_hold_tracking() {
         router_ids::HTTP_REGULAR,
         router_ids::GRPC_REGULAR,
         router_ids::HTTP_PD,
+        router_ids::GRPC_PD,
+        router_ids::GRPC_EPD,
     ] {
         let registry = Arc::new(WorkerRegistry::new());
         let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
         let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
         gateway.register_router(single_family.clone(), Arc::new(StubRouter));
         gateway.hand_lists();
-        assert!(
-            policies
-                .single_pool_holds()
-                .arm(MODEL, RoutingPool::HttpPrefill)
-                .is_none(),
-            "{single_family:?} alone must not allocate or lock SinglePoolHolds"
-        );
-        assert!(
-            policies
-                .single_pool_holds()
-                .arm(MODEL, RoutingPool::HttpRegular)
-                .is_none(),
-            "{single_family:?} alone must skip HttpRegular hold tracking"
-        );
+        assert!(policies
+            .single_pool_holds()
+            .arm(MODEL, RoutingPool::HttpPrefill)
+            .is_none());
+        assert!(policies
+            .single_pool_holds()
+            .arm(MODEL, RoutingPool::HttpRegular)
+            .is_none());
+        assert!(policies
+            .single_pool_holds()
+            .arm_pair(MODEL, PdWire::Http)
+            .is_none());
+        assert!(policies
+            .single_pool_holds()
+            .arm_pair(MODEL, PdWire::Grpc)
+            .is_none());
         assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
     }
 
@@ -1224,11 +1254,902 @@ fn single_router_gateways_skip_pool_hold_tracking() {
             .arm(MODEL, RoutingPool::HttpRegular);
         assert!(
             armed.is_some(),
-            "{first:?} + {second:?} must enable SinglePoolHolds tracking"
+            "{first:?} + {second:?} enables single holds"
         );
         if let Some(armed) = armed {
             policies.single_pool_holds().release(armed);
         }
         assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+    }
+
+    for (first, second) in [
+        (router_ids::HTTP_PD, router_ids::GRPC_PD),
+        (router_ids::HTTP_PD, router_ids::GRPC_EPD),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+        gateway.register_router(first.clone(), Arc::new(StubRouter));
+        gateway.register_router(second.clone(), Arc::new(StubRouter));
+        let armed = policies.single_pool_holds().arm_pair(MODEL, PdWire::Http);
+        assert!(armed.is_some(), "{first:?} + {second:?} enables pair holds");
+        if let Some(armed) = armed {
+            policies.single_pool_holds().release(armed);
+        }
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+    }
+
+    // Two gRPC pair routers share one wire, so pair conflict tracking stays off.
+    let registry = Arc::new(WorkerRegistry::new());
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(router_ids::GRPC_PD, Arc::new(StubRouter));
+    gateway.register_router(router_ids::GRPC_EPD, Arc::new(StubRouter));
+    assert!(policies
+        .single_pool_holds()
+        .arm_pair(MODEL, PdWire::Grpc)
+        .is_none());
+}
+
+fn pair_holding_by_load(encodes: bool, size: u16) -> PolicySpec {
+    let (plan, profile, enc_limit) = if encodes {
+        (
+            "epd",
+            r#"{"encode":"p","prefill":"p","decode":"p"}"#,
+            r#""encode":[{"limit":1,"metrics":[{"name":"load.queued"}]}],"#,
+        )
+    } else {
+        ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, "")
+    };
+    serde_json::from_str(&format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{{"*":{{"max_priority":100}}}},
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "admissions":{{"batch":{{
+                "load_limits":{{{enc_limit}
+                    "prefill":[{{"limit":1,"metrics":[{{"name":"load.queued"}},{{"name":"sent.requests"}}]}}],
+                    "decode":[{{"limit":1,"metrics":[{{"name":"load.queued"}},{{"name":"sent.requests"}}]}}]
+                }},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"plan":"{plan}","profile":{profile},"admission":"batch"}}]}}"#
+    ))
+    .expect("a pair policy document")
+}
+
+fn counted_roles(engine: &InProcess) -> Vec<(String, String, u32)> {
+    let mut rows = Vec::new();
+    engine.admission_load_limits(|row| {
+        if row.workers > 0 {
+            rows.push((row.model.to_owned(), row.role.to_owned(), row.workers));
+        }
+    });
+    rows.sort();
+    rows
+}
+
+fn ask_pair(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model: &str,
+    wire: PdWire,
+    hold: Option<&RequestHold>,
+) -> Option<placement::PlacedPair> {
+    let snap = registry.get_canonical_routing_snapshot(model);
+    let pairs = snap.pd_pairs(wire, policies.pd_pairing_mode());
+    let inputs = PlacementInputs {
+        hold,
+        ..Default::default()
+    };
+    placement::select_pair(
+        registry,
+        policies,
+        model,
+        &pairs,
+        None,
+        None,
+        inputs,
+        Stated::nothing,
+        None,
+    )
+    .ok()
+}
+
+#[test]
+fn single_router_pair_and_epd_routers_hand_exact_pair_and_encoder_lists() {
+    use smg_worker::pd::pairing::PdPairingMode;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let (hp, hd) = ("http://127.0.0.1:9701", "http://127.0.0.1:9702");
+    let (gp, gd, ge) = (
+        "grpc://127.0.0.1:9703",
+        "grpc://127.0.0.1:9704",
+        "grpc://127.0.0.1:9705",
+    );
+    reg(
+        &registry,
+        hp,
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    reg(
+        &registry,
+        hd,
+        ConnectionMode::Http,
+        WorkerType::Decode,
+        ModelCard::new(MODEL),
+    );
+    reg(
+        &registry,
+        gp,
+        ConnectionMode::Grpc,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    reg(
+        &registry,
+        gd,
+        ConnectionMode::Grpc,
+        WorkerType::Decode,
+        ModelCard::new(MODEL),
+    );
+    let enc_id = reg(
+        &registry,
+        ge,
+        ConnectionMode::Grpc,
+        WorkerType::Encode,
+        ModelCard::new(MODEL),
+    );
+
+    let snap = registry.get_canonical_routing_snapshot(MODEL);
+    let http_pairs = snap.pd_pairs(PdWire::Http, PdPairingMode::default());
+    let grpc_pairs = snap.pd_pairs(PdWire::Grpc, PdPairingMode::default());
+
+    let http_pd = Gateway::new(Arc::clone(&registry));
+    http_pd.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    assert!(http_pd.single_lists().hands_pools());
+    let mut seen = Vec::new();
+    http_pd.single_lists().pools_of(MODEL, &mut |phase, lists| {
+        assert_eq!(lists.len(), 2);
+        assert!(Arc::ptr_eq(lists[0].workers, &http_pairs.prefill_pool));
+        assert!(Arc::ptr_eq(lists[1].workers, &http_pairs.decode_pool));
+        seen.push(phase);
+    });
+    assert_eq!(seen, [Phase::Prefill]);
+
+    let grpc_pd = Gateway::new(Arc::clone(&registry));
+    grpc_pd.register_router(router_ids::GRPC_PD, Arc::new(StubRouter));
+    assert!(grpc_pd.single_lists().hands_pools());
+    let mut seen = Vec::new();
+    grpc_pd.single_lists().pools_of(MODEL, &mut |phase, lists| {
+        assert_eq!(
+            lists.len(),
+            2,
+            "GRPC_PD must omit encoders even when they stand"
+        );
+        assert!(Arc::ptr_eq(lists[0].workers, &grpc_pairs.prefill_pool));
+        assert!(Arc::ptr_eq(lists[1].workers, &grpc_pairs.decode_pool));
+        seen.push(phase);
+    });
+    assert_eq!(seen, [Phase::Prefill]);
+
+    let grpc_epd = Gateway::new(Arc::clone(&registry));
+    grpc_epd.register_router(router_ids::GRPC_EPD, Arc::new(StubRouter));
+    assert!(grpc_epd.single_lists().hands_pools());
+    let mut seen = Vec::new();
+    grpc_epd
+        .single_lists()
+        .pools_of(MODEL, &mut |phase, lists| {
+            assert_eq!(lists.len(), 3);
+            assert!(Arc::ptr_eq(lists[0].workers, &grpc_pairs.prefill_pool));
+            assert!(Arc::ptr_eq(lists[1].workers, &grpc_pairs.decode_pool));
+            assert!(Arc::ptr_eq(
+                lists[2].workers,
+                snap.pool(RoutingPool::GrpcEncode)
+            ));
+            seen.push(phase);
+        });
+    assert_eq!(seen, [Phase::Prefill]);
+
+    registry.remove(&enc_id).unwrap();
+    let snap2 = registry.get_canonical_routing_snapshot(MODEL);
+    let grpc_pairs2 = snap2.pd_pairs(PdWire::Grpc, PdPairingMode::default());
+    let mut seen = Vec::new();
+    grpc_epd
+        .single_lists()
+        .pools_of(MODEL, &mut |phase, lists| {
+            assert_eq!(lists.len(), 2, "empty encode pool must be omitted");
+            assert!(Arc::ptr_eq(lists[0].workers, &grpc_pairs2.prefill_pool));
+            assert!(Arc::ptr_eq(lists[1].workers, &grpc_pairs2.decode_pool));
+            seen.push(phase);
+        });
+    assert_eq!(seen, [Phase::Prefill]);
+}
+
+#[tokio::test]
+async fn from_config_single_router_http_pd_keeps_held_pair_across_leave_and_reload_and_places_on_join(
+) {
+    let first = holding_spec(60_000, true);
+    let mut router_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(first.clone()),
+        ..RouterConfig::default()
+    };
+    router_config.mode = RoutingMode::PrefillDecode {
+        prefill_urls: Vec::new(),
+        decode_urls: Vec::new(),
+        prefill_policy: None,
+        decode_policy: None,
+    };
+    let app = Arc::new(
+        AppContext::from_config(router_config.clone(), 60, None, None)
+            .await
+            .expect("app context"),
+    );
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &app)
+        .await
+        .expect("http pd gateway");
+    assert!(gateway.single_lists().hands_pools());
+
+    let (wreg, pol) = (&app.worker_registry, &app.policy_registry);
+    let _p1 = reg(
+        wreg,
+        "http://127.0.0.1:9711",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    let p2 = reg(
+        wreg,
+        "http://127.0.0.1:9712",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    let _d1 = reg(
+        wreg,
+        "http://127.0.0.1:9713",
+        ConnectionMode::Http,
+        WorkerType::Decode,
+        ModelCard::new(MODEL),
+    );
+    tokio::task::yield_now().await;
+
+    let first_pair = ask_pair(wreg, pol, MODEL, PdWire::Http, None).expect("room on p1");
+    let first_guard = (
+        first_pair.prefill.into_guard(None),
+        first_pair.decode.into_guard(None),
+    );
+    let second_pair = ask_pair(wreg, pol, MODEL, PdWire::Http, None).expect("room on p2");
+    let second_guard = (
+        second_pair.prefill.into_guard(None),
+        second_pair.decode.into_guard(None),
+    );
+
+    let hold = RequestHold::default();
+    assert!(ask_pair(wreg, pol, MODEL, PdWire::Http, Some(&hold)).is_none());
+    let wait = placement::turn(hold, pol).expect("pair waits");
+    tokio::pin!(wait);
+
+    wreg.remove(&p2).expect("prefill p2 leaves");
+    let still = tokio::time::timeout(Duration::from_millis(1_400), &mut wait).await;
+    assert!(still.is_err(), "pair must stay held across prefill leave");
+
+    let mut second = first;
+    second.generation = 2;
+    let cfg = RouterConfig::default();
+    let applied = cfg
+        .hosted_policy(&second, &cfg.stage_table(None))
+        .expect("later spec");
+    pol.engine()
+        .expect("engine")
+        .apply(applied)
+        .expect("reload applies");
+    let still = tokio::time::timeout(Duration::from_millis(1_400), &mut wait).await;
+    assert!(still.is_err(), "pair must stay held across policy reload");
+
+    let _p3 = reg(
+        wreg,
+        "http://127.0.0.1:9714",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    let turned = tokio::time::timeout(Duration::from_millis(500), &mut wait)
+        .await
+        .expect("joining prefill wakes held pair promptly")
+        .expect("turn");
+    assert!(ask_pair(wreg, pol, MODEL, PdWire::Http, Some(&turned)).is_some());
+    drop((first_guard, second_guard));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_pair_model_survives_another_models_join_and_keeps_gauges() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (p1, d1, d2, op, od) = (
+        "http://127.0.0.1:9721",
+        "http://127.0.0.1:9722",
+        "http://127.0.0.1:9723",
+        "http://127.0.0.1:9724",
+        "http://127.0.0.1:9725",
+    );
+    for (url, role, model) in [
+        (p1, WorkerType::Prefill, MODEL),
+        (d1, WorkerType::Decode, MODEL),
+        (d2, WorkerType::Decode, MODEL),
+        (op, WorkerType::Prefill, "other"),
+        (od, WorkerType::Decode, "other"),
+    ] {
+        reg(
+            &registry,
+            url,
+            ConnectionMode::Http,
+            role,
+            ModelCard::new(model),
+        );
+    }
+    let d2_id = registry.get_id_by_url(d2).expect("d2");
+    let (policies, engine, _feed) = hosted(
+        &registry,
+        &pair_holding_by_load(false, 4),
+        &[(p1, 0), (d1, 0), (d2, 0), (op, 0), (od, 0)],
+    );
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    drop(ask_pair(&registry, &policies, MODEL, PdWire::Http, None).expect("warm m"));
+    assert_eq!(
+        counted_roles(engine),
+        [
+            (MODEL.to_owned(), "decode".to_owned(), 2),
+            (MODEL.to_owned(), "prefill".to_owned(), 1),
+        ]
+    );
+
+    registry.remove(&d2_id).unwrap();
+    drop(ask_pair(&registry, &policies, "other", PdWire::Http, None).expect("warm other"));
+    engine.sweep(Instant::now());
+    assert_eq!(
+        counted_roles(engine),
+        [
+            (MODEL.to_owned(), "decode".to_owned(), 1),
+            (MODEL.to_owned(), "prefill".to_owned(), 1),
+            ("other".to_owned(), "decode".to_owned(), 1),
+            ("other".to_owned(), "prefill".to_owned(), 1),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn grpc_epd_keeps_held_encode_request_and_updates_encoder_gauge_across_encoder_leave() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (p1, d1, e1, e2) = (
+        "grpc://127.0.0.1:9731",
+        "grpc://127.0.0.1:9732",
+        "grpc://127.0.0.1:9733",
+        "grpc://127.0.0.1:9734",
+    );
+    for (url, role) in [
+        (p1, WorkerType::Prefill),
+        (d1, WorkerType::Decode),
+        (e1, WorkerType::Encode),
+        (e2, WorkerType::Encode),
+    ] {
+        reg(
+            &registry,
+            url,
+            ConnectionMode::Grpc,
+            role,
+            ModelCard::new(MODEL),
+        );
+    }
+    let e1_id = registry.get_id_by_url(e1).expect("e1");
+    let e2_id = registry.get_id_by_url(e2).expect("e2");
+    let (policies, engine, feed) = hosted(
+        &registry,
+        &pair_holding_by_load(true, 4),
+        &[(p1, 0), (d1, 10), (e1, 0), (e2, 0)],
+    );
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(router_ids::GRPC_EPD, Arc::new(StubRouter));
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let hold = RequestHold::default();
+    assert!(ask_pair(&registry, &policies, MODEL, PdWire::Grpc, Some(&hold)).is_none());
+    let mut wait = Box::pin(placement::turn(hold, &policies).expect("epd request waits"));
+    engine.sweep(Instant::now());
+    assert_eq!(
+        counted_roles(engine),
+        [
+            (MODEL.to_owned(), "decode".to_owned(), 1),
+            (MODEL.to_owned(), "encode".to_owned(), 2),
+            (MODEL.to_owned(), "prefill".to_owned(), 1),
+        ]
+    );
+
+    registry.remove(&e2_id).unwrap();
+    engine.sweep(Instant::now());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        wait.as_mut().poll(&mut cx).is_pending(),
+        "encoder leave must not turn a request held behind a full decode"
+    );
+    assert_eq!(
+        counted_roles(engine),
+        [
+            (MODEL.to_owned(), "decode".to_owned(), 1),
+            (MODEL.to_owned(), "encode".to_owned(), 1),
+            (MODEL.to_owned(), "prefill".to_owned(), 1),
+        ]
+    );
+
+    registry.remove(&e1_id).unwrap();
+    engine.sweep(Instant::now());
+    assert!(
+        wait.as_mut().poll(&mut cx).is_pending(),
+        "last encoder leaving still keeps prefill and decode staffed"
+    );
+    assert_eq!(
+        counted_roles(engine),
+        [
+            (MODEL.to_owned(), "decode".to_owned(), 1),
+            (MODEL.to_owned(), "prefill".to_owned(), 1),
+        ]
+    );
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    feed.publish(&HashMap::from([
+        (p1.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+        (d1.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+    ]));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(wait.as_mut().poll(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn from_config_in_multi_router_mode_hands_unambiguous_pair_and_epd_lists() {
+    let mut router_config = RouterConfig {
+        grand_central: true,
+        enable_igw: true,
+        policy_spec: Some(holding_spec(60_000, true)),
+        ..RouterConfig::default()
+    };
+    router_config.mode = RoutingMode::Regular {
+        worker_urls: Vec::new(),
+    };
+    let app = Arc::new(
+        AppContext::from_config(router_config.clone(), 60, None, None)
+            .await
+            .expect("app context"),
+    );
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &app)
+        .await
+        .expect("igw gateway");
+    let wreg = &app.worker_registry;
+
+    for (url, mode, role, model) in [
+        (
+            "http://127.0.0.1:9741",
+            ConnectionMode::Http,
+            WorkerType::Prefill,
+            "http-pd",
+        ),
+        (
+            "http://127.0.0.1:9742",
+            ConnectionMode::Http,
+            WorkerType::Decode,
+            "http-pd",
+        ),
+        (
+            "grpc://127.0.0.1:9743",
+            ConnectionMode::Grpc,
+            WorkerType::Prefill,
+            "grpc-pd",
+        ),
+        (
+            "grpc://127.0.0.1:9744",
+            ConnectionMode::Grpc,
+            WorkerType::Decode,
+            "grpc-pd",
+        ),
+        (
+            "grpc://127.0.0.1:9745",
+            ConnectionMode::Grpc,
+            WorkerType::Prefill,
+            "grpc-epd",
+        ),
+        (
+            "grpc://127.0.0.1:9746",
+            ConnectionMode::Grpc,
+            WorkerType::Decode,
+            "grpc-epd",
+        ),
+        (
+            "grpc://127.0.0.1:9747",
+            ConnectionMode::Grpc,
+            WorkerType::Encode,
+            "grpc-epd",
+        ),
+        (
+            "http://127.0.0.1:9748",
+            ConnectionMode::Http,
+            WorkerType::Regular,
+            "reg-and-pd",
+        ),
+        (
+            "http://127.0.0.1:9749",
+            ConnectionMode::Http,
+            WorkerType::Prefill,
+            "reg-and-pd",
+        ),
+        (
+            "http://127.0.0.1:9750",
+            ConnectionMode::Http,
+            WorkerType::Decode,
+            "reg-and-pd",
+        ),
+        (
+            "http://127.0.0.1:9751",
+            ConnectionMode::Http,
+            WorkerType::Prefill,
+            "mixed-wire",
+        ),
+        (
+            "http://127.0.0.1:9752",
+            ConnectionMode::Http,
+            WorkerType::Decode,
+            "mixed-wire",
+        ),
+        (
+            "grpc://127.0.0.1:9753",
+            ConnectionMode::Grpc,
+            WorkerType::Prefill,
+            "mixed-wire",
+        ),
+        (
+            "grpc://127.0.0.1:9754",
+            ConnectionMode::Grpc,
+            WorkerType::Decode,
+            "mixed-wire",
+        ),
+    ] {
+        reg(wreg, url, mode, role, ModelCard::new(model));
+    }
+
+    let collect = |name: &str| {
+        let mut out = Vec::new();
+        gateway.single_lists().pools_of(name, &mut |phase, lists| {
+            out.push((phase, lists.len()));
+        });
+        out
+    };
+    assert_eq!(collect("http-pd"), [(Phase::Prefill, 2)]);
+    assert_eq!(collect("grpc-pd"), [(Phase::Prefill, 2)]);
+    assert_eq!(collect("grpc-epd"), [(Phase::Prefill, 3)]);
+    assert_eq!(
+        collect("reg-and-pd"),
+        [(Phase::Prefill, 2)],
+        "HttpPrefill withholds Phase::Single but still hands unambiguous HTTP pair"
+    );
+    assert!(
+        collect("mixed-wire").is_empty(),
+        "both HTTP and gRPC pairs standing must withhold Phase::Prefill"
+    );
+}
+
+#[test]
+fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_model_fallback() {
+    use smg_worker::pd::pairing::PdPairingMode;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let policies = Arc::new(
+        PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Strict),
+    );
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    gateway.register_router(router_ids::GRPC_EPD, Arc::new(StubRouter));
+
+    // Half-pair (prefill alone, or encode + prefill without decode) hands nothing.
+    reg(
+        &registry,
+        "http://127.0.0.1:9761",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new("half-http"),
+    );
+    reg(
+        &registry,
+        "grpc://127.0.0.1:9762",
+        ConnectionMode::Grpc,
+        WorkerType::Prefill,
+        ModelCard::new("half-epd"),
+    );
+    reg(
+        &registry,
+        "grpc://127.0.0.1:9763",
+        ConnectionMode::Grpc,
+        WorkerType::Encode,
+        ModelCard::new("half-epd"),
+    );
+    for name in ["half-http", "half-epd"] {
+        gateway
+            .single_lists()
+            .pools_of(name, &mut |phase, _| panic!("{name} handed {phase:?}"));
+    }
+
+    // Incompatible descriptors under Strict withhold pairs; Off allows them.
+    let p_incompat = BasicWorkerBuilder::new("http://127.0.0.1:9764")
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Prefill)
+        .runtime_type(RuntimeType::Vllm)
+        .kv_connector("NixlConnector")
+        .models(vec![ModelCard::new("mismatch")])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    let d_incompat = BasicWorkerBuilder::new("http://127.0.0.1:9765")
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Decode)
+        .runtime_type(RuntimeType::Vllm)
+        .kv_connector("MooncakeConnector")
+        .models(vec![ModelCard::new("mismatch")])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    registry.register(Arc::new(p_incompat)).unwrap();
+    registry.register(Arc::new(d_incompat)).unwrap();
+    gateway
+        .single_lists()
+        .pools_of("mismatch", &mut |phase, _| {
+            panic!("strict incompatible pair handed {phase:?}")
+        });
+    let off_policies = Arc::new(
+        PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Off),
+    );
+    let off_gw = Gateway::new(Arc::clone(&registry)).with_policies(off_policies);
+    off_gw.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    let mut off_seen = 0usize;
+    off_gw
+        .single_lists()
+        .pools_of("mismatch", &mut |phase, lists| {
+            assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+            off_seen += 1;
+        });
+    assert_eq!(off_seen, 1);
+
+    // Provider worker alongside HTTP PD withholds pairs.
+    reg(
+        &registry,
+        "http://127.0.0.1:9766",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new("prov"),
+    );
+    reg(
+        &registry,
+        "http://127.0.0.1:9767",
+        ConnectionMode::Http,
+        WorkerType::Decode,
+        ModelCard::new("prov"),
+    );
+    let ext = BasicWorkerBuilder::new("https://api.example.invalid")
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::External)
+        .models(vec![ModelCard::new("prov")])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    registry.register(Arc::new(ext)).unwrap();
+    gateway
+        .single_lists()
+        .pools_of("prov", &mut |phase, _| panic!("provider handed {phase:?}"));
+
+    // Alias hands nothing; unmounted pair router hands nothing.
+    reg(
+        &registry,
+        "http://127.0.0.1:9768",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new("canon").with_alias("aliased"),
+    );
+    reg(
+        &registry,
+        "http://127.0.0.1:9769",
+        ConnectionMode::Http,
+        WorkerType::Decode,
+        ModelCard::new("canon").with_alias("aliased"),
+    );
+    gateway
+        .single_lists()
+        .pools_of("aliased", &mut |phase, _| panic!("alias handed {phase:?}"));
+    let unmounted = Gateway::new(Arc::clone(&registry));
+    unmounted.try_register(router_ids::HTTP_PD, "HTTP PD", Err("failed".to_owned()));
+    unmounted.single_lists().pools_of("canon", &mut |phase, _| {
+        panic!("unmounted HTTP_PD handed {phase:?}")
+    });
+
+    // UNKNOWN_MODEL_ID HTTP pair prefers literal "unknown" canonical pair, else global fallback.
+    let unk_reg = Arc::new(WorkerRegistry::new());
+    let unk_gw = Gateway::new(Arc::clone(&unk_reg));
+    unk_gw.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    let (op, od) = ("http://127.0.0.1:9771", "http://127.0.0.1:9772");
+    reg(
+        &unk_reg,
+        op,
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new("other"),
+    );
+    reg(
+        &unk_reg,
+        od,
+        ConnectionMode::Http,
+        WorkerType::Decode,
+        ModelCard::new("other"),
+    );
+    let mut urls = Vec::new();
+    unk_gw
+        .single_lists()
+        .pools_of(UNKNOWN_MODEL_ID, &mut |phase, lists| {
+            assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+            urls.extend(
+                lists
+                    .iter()
+                    .flat_map(|l| l.workers.iter().map(|w| w.url().to_owned())),
+            );
+        });
+    assert_eq!(urls, [op, od]);
+
+    let (up, ud) = ("http://127.0.0.1:9773", "http://127.0.0.1:9774");
+    reg(
+        &unk_reg,
+        up,
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(UNKNOWN_MODEL_ID),
+    );
+    reg(
+        &unk_reg,
+        ud,
+        ConnectionMode::Http,
+        WorkerType::Decode,
+        ModelCard::new(UNKNOWN_MODEL_ID),
+    );
+    let mut literal_urls = Vec::new();
+    unk_gw
+        .single_lists()
+        .pools_of(UNKNOWN_MODEL_ID, &mut |phase, lists| {
+            assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+            literal_urls.extend(
+                lists
+                    .iter()
+                    .flat_map(|l| l.workers.iter().map(|w| w.url().to_owned())),
+            );
+        });
+    assert_eq!(literal_urls, [up, ud]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_pair_wires_withhold_across_originating_wire_leave_and_resume_after_retry() {
+    for (leaving_wire, leaving_mode, surviving_mode, lp, ld, sp, sd) in [
+        (
+            PdWire::Http,
+            ConnectionMode::Http,
+            ConnectionMode::Grpc,
+            "http://127.0.0.1:9781",
+            "http://127.0.0.1:9782",
+            "grpc://127.0.0.1:9783",
+            "grpc://127.0.0.1:9784",
+        ),
+        (
+            PdWire::Grpc,
+            ConnectionMode::Grpc,
+            ConnectionMode::Http,
+            "grpc://127.0.0.1:9785",
+            "grpc://127.0.0.1:9786",
+            "http://127.0.0.1:9787",
+            "http://127.0.0.1:9788",
+        ),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let lp_id = reg(
+            &registry,
+            lp,
+            leaving_mode,
+            WorkerType::Prefill,
+            ModelCard::new(MODEL),
+        );
+        reg(
+            &registry,
+            ld,
+            leaving_mode,
+            WorkerType::Decode,
+            ModelCard::new(MODEL),
+        );
+        reg(
+            &registry,
+            sp,
+            surviving_mode,
+            WorkerType::Prefill,
+            ModelCard::new(MODEL),
+        );
+        reg(
+            &registry,
+            sd,
+            surviving_mode,
+            WorkerType::Decode,
+            ModelCard::new(MODEL),
+        );
+        let (policies, engine, _feed) = hosted(
+            &registry,
+            &pair_holding_by_load(false, 4),
+            &[(lp, 10), (ld, 10), (sp, 10), (sd, 10)],
+        );
+        let mut gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+        gateway.enable_igw = true;
+        gateway.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+        gateway.register_router(router_ids::GRPC_PD, Arc::new(StubRouter));
+        gateway.hand_lists();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let hold = RequestHold::default();
+        let armed = placement::arm_pair_hold(Some(&hold), &policies, MODEL, leaving_wire);
+        assert!(ask_pair(&registry, &policies, MODEL, leaving_wire, Some(&hold)).is_none());
+        drop(armed);
+        let mut wait = Box::pin(placement::turn(hold, &policies).expect("pair waits"));
+
+        registry.remove(&lp_id).unwrap();
+        gateway.single_lists().pools_of(MODEL, &mut |phase, _| {
+            panic!("{leaving_wire:?} pair hold must withhold surviving wire, got {phase:?}")
+        });
+        engine.sweep(Instant::now());
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(hold)) = wait.as_mut().poll(&mut cx) else {
+            panic!("{leaving_wire:?} held pair must get its unlisted retry despite full survivor");
+        };
+        let snap = registry.get_canonical_routing_snapshot(MODEL);
+        let pairs = snap.pd_pairs(leaving_wire, policies.pd_pairing_mode());
+        let retried = placement::select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            PlacementInputs {
+                hold: Some(&hold),
+                ..Default::default()
+            },
+            Stated::nothing,
+            None,
+        );
+        assert!(retried.is_err());
+        assert!(!hold.waits());
+        assert!(placement::turn(hold, &policies).is_none());
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+
+        let mut resumed = Vec::new();
+        gateway.single_lists().pools_of(MODEL, &mut |phase, lists| {
+            resumed.push((phase, lists.len()));
+        });
+        assert_eq!(
+            resumed,
+            [(Phase::Prefill, 2)],
+            "surviving pair wire must resume relisting once {leaving_wire:?} hold finishes"
+        );
     }
 }

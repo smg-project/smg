@@ -80,7 +80,7 @@ use crate::{
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::PdPairIndex,
+            pair_index::{PdPairIndex, PdWire},
             pd_admission,
             place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
@@ -945,6 +945,21 @@ pub(crate) fn arm_pool_hold<'a>(
     let hold = hold.filter(|h| !h.has_pool_hold())?;
     let holds = policies.single_pool_holds();
     Some(ArmedPoolHold(hold, holds, Some(holds.arm(model_id, pool)?)))
+}
+
+pub(crate) fn arm_pair_hold<'a>(
+    hold: Option<&'a RequestHold>,
+    policies: &'a PolicyRegistry,
+    model_id: &str,
+    wire: PdWire,
+) -> Option<ArmedPoolHold<'a>> {
+    let hold = hold.filter(|h| !h.has_pool_hold())?;
+    let holds = policies.single_pool_holds();
+    Some(ArmedPoolHold(
+        hold,
+        holds,
+        Some(holds.arm_pair(model_id, wire)?),
+    ))
 }
 
 #[inline(never)]
