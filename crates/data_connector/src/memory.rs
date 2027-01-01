@@ -52,9 +52,10 @@ enum Fate {
 /// Only a sequence matching `live` may evict its ID; stale entries left by deletions or newer
 /// appends must never evict a newer record.
 struct Order<K> {
-    queue: VecDeque<(DateTime<Utc>, u64, K)>,
+    queue: VecDeque<(DateTime<Utc>, u64, K, bool)>,
     live: HashMap<K, u64>,
     next: u64,
+    /// Lowest stamp among entries requeued via `Fate::Stays`; once expired, `evict` sweeps the queue.
     requeued_earliest: Option<DateTime<Utc>>,
 }
 
@@ -73,14 +74,14 @@ impl<K: Clone + Eq + Hash> Order<K> {
     fn push(&mut self, stamp: DateTime<Utc>, id: K) {
         self.next += 1;
         self.live.insert(id.clone(), self.next);
-        self.queue.push_back((stamp, self.next, id));
+        self.queue.push_back((stamp, self.next, id, false));
     }
 
     fn touch(&mut self, now: DateTime<Utc>, id: &K) {
         if let Some(sequence) = self.live.get_mut(id) {
             self.next += 1;
             *sequence = self.next;
-            self.queue.push_back((now, self.next, id.clone()));
+            self.queue.push_back((now, self.next, id.clone(), false));
             self.compact();
         }
     }
@@ -99,7 +100,8 @@ impl<K: Clone + Eq + Hash> Order<K> {
     fn compact(&mut self) {
         if self.queue.len() > 2 * self.live.len().max(64) {
             let live = &self.live;
-            self.queue.retain(|(_, seq, id)| live.get(id) == Some(seq));
+            self.queue
+                .retain(|(_, seq, id, _)| live.get(id) == Some(seq));
         }
     }
 
@@ -108,7 +110,7 @@ impl<K: Clone + Eq + Hash> Order<K> {
         let seq = *self.live.get(id)?;
         let at = self
             .queue
-            .binary_search_by_key(&seq, |(_, entry, _)| *entry)
+            .binary_search_by_key(&seq, |(_, entry, _, _)| *entry)
             .ok()?;
         Some(self.queue[at].0)
     }
@@ -126,11 +128,9 @@ impl<K: Clone + Eq + Hash> Order<K> {
         let sweep_requeued = self
             .requeued_earliest
             .is_some_and(|earliest| bounds.expired(earliest, now));
-        let mut max_kept: Option<DateTime<Utc>> = None;
         let mut next_requeued: Option<DateTime<Utc>> = None;
-        let mut budget = self.queue.len();
-        while budget > 0 {
-            let Some((stamp, _, _)) = self.queue.front() else {
+        for _ in 0..self.queue.len() {
+            let Some((stamp, _, _, _)) = self.queue.front() else {
                 break;
             };
             let why = if bounds.expired(*stamp, now) {
@@ -142,8 +142,7 @@ impl<K: Clone + Eq + Hash> Order<K> {
             } else {
                 break;
             };
-            budget -= 1;
-            let Some((stamp, seq, id)) = self.queue.pop_front() else {
+            let Some((stamp, seq, id, was_requeued)) = self.queue.pop_front() else {
                 break;
             };
             if self.live.get(&id) != Some(&seq) {
@@ -163,14 +162,17 @@ impl<K: Clone + Eq + Hash> Order<K> {
                     self.live.remove(&id);
                 }
                 Fate::Stays => {
-                    self.push(stamp, id);
-                    if max_kept.is_some_and(|max| stamp < max) {
-                        next_requeued = Some(next_requeued.map_or(stamp, |prev| prev.min(stamp)));
-                    } else {
-                        max_kept = Some(stamp);
+                    let requeued = was_requeued || why.is_some();
+                    self.next += 1;
+                    if let Some(sequence) = self.live.get_mut(&id) {
+                        *sequence = self.next;
                     }
-                    self.requeued_earliest =
-                        Some(self.requeued_earliest.map_or(stamp, |prev| prev.min(stamp)));
+                    self.queue.push_back((stamp, self.next, id, requeued));
+                    if requeued {
+                        next_requeued = Some(next_requeued.map_or(stamp, |prev| prev.min(stamp)));
+                        self.requeued_earliest =
+                            Some(self.requeued_earliest.map_or(stamp, |prev| prev.min(stamp)));
+                    }
                 }
             }
         }
@@ -917,8 +919,8 @@ impl InnerStore {
         stored
     }
 
-    /// Count eviction can requeue a running record behind newer entries, so the pass may miss it;
-    /// check its own stamp too so an expired record cannot block the write.
+    /// Concurrent writers can push an older stamp behind a newer one, so the eviction pass may
+    /// miss it; check its own stamp too so an expired record cannot block the write.
     fn insert_unless_held(
         &mut self,
         stored: Arc<StoredResponse>,

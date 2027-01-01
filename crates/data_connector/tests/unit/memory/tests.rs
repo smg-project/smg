@@ -2285,11 +2285,14 @@ async fn requeued_running_response_evicts_on_retention_despite_newer_front() {
     }
     assert_eq!(store.stored_record_count(), Some(2));
     assert_eq!(store.store.read().order.requeued_earliest, Some(t0));
+    let next_before = store.store.read().order.next;
     assert_eq!(store.evict_at(t0 + TimeDelta::seconds(59)), 0);
+    assert_eq!(store.store.read().order.next, next_before);
     assert_eq!(store.store.read().order.requeued_earliest, Some(t0));
 
     assert_eq!(store.evict_at(t0 + TimeDelta::seconds(70)), 1);
     assert_eq!(store.store.read().order.requeued_earliest, None);
+    assert!(store.store.read().order.next > next_before);
     assert!(store
         .get_response(&ResponseId::from("resp_r1"))
         .await
@@ -2339,6 +2342,22 @@ async fn multiple_requeued_running_responses_evict_in_stamp_order_across_sweeps(
         store.store.read().order.requeued_earliest,
         Some(t0 + TimeDelta::seconds(20))
     );
+    assert_eq!(
+        store
+            .store
+            .read()
+            .order
+            .stamp_of(&ResponseId::from("resp_r4")),
+        Some(t0 + TimeDelta::seconds(40))
+    );
+    assert_eq!(
+        store
+            .store
+            .read()
+            .order
+            .stamp_of(&ResponseId::from("resp_r5")),
+        Some(t0 + TimeDelta::seconds(40))
+    );
     assert!(store
         .get_response(&ResponseId::from("resp_r1"))
         .await
@@ -2375,7 +2394,40 @@ async fn multiple_requeued_running_responses_evict_in_stamp_order_across_sweeps(
 
     assert_eq!(store.evict_at(t0 + TimeDelta::seconds(105)), 2);
     assert_eq!(store.stored_record_count(), Some(0));
+}
 
+#[tokio::test]
+async fn ordinary_out_of_order_inserts_do_not_latch_requeued_earliest() {
+    let store = MemoryResponseStorage::with_config(&MemoryConfig {
+        max_responses: 3,
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    assert!(store
+        .store_response_if_absent_at(tenant_record("resp_open", Some("a"), "open"), t0)
+        .is_ok());
+    for (secs, id) in [(10, "resp_x"), (31, "resp_a"), (30, "resp_b")] {
+        let mut done = tenant_record(id, Some("a"), "done");
+        done.raw_response["status"] = json!("completed");
+        assert!(store
+            .store_response_if_absent_at(done, t0 + TimeDelta::seconds(secs))
+            .is_ok());
+    }
+    assert_eq!(store.stored_record_count(), Some(3));
+    assert_eq!(store.store.read().order.requeued_earliest, Some(t0));
+
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(60)), 1);
+    assert_eq!(store.store.read().order.requeued_earliest, None);
+
+    let next_before = store.store.read().order.next;
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(90)), 0);
+    assert_eq!(store.store.read().order.next, next_before);
+}
+
+#[tokio::test]
+async fn clear_and_delete_forget_the_requeued_stamp() {
+    let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
     let clear_store = MemoryResponseStorage::with_config(&MemoryConfig {
         max_responses: 1,
         retention_secs: Some(60),
@@ -2392,4 +2444,27 @@ async fn multiple_requeued_running_responses_evict_in_stamp_order_across_sweeps(
     assert_eq!(clear_store.store.read().order.requeued_earliest, Some(t0));
     clear_store.clear();
     assert_eq!(clear_store.store.read().order.requeued_earliest, None);
+
+    let del_store = MemoryResponseStorage::with_config(&MemoryConfig {
+        max_responses: 2,
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    assert!(del_store
+        .store_response_if_absent_at(tenant_record("resp_d1", Some("a"), "open"), t0)
+        .is_ok());
+    for (secs, id) in [(10, "resp_d2"), (20, "resp_d3")] {
+        let mut done = tenant_record(id, Some("a"), "done");
+        done.raw_response["status"] = json!("completed");
+        assert!(del_store
+            .store_response_if_absent_at(done, t0 + TimeDelta::seconds(secs))
+            .is_ok());
+    }
+    assert_eq!(del_store.store.read().order.requeued_earliest, Some(t0));
+    del_store
+        .delete_response(&ResponseId::from("resp_d1"))
+        .await
+        .unwrap();
+    assert_eq!(del_store.evict_at(t0 + TimeDelta::seconds(70)), 0);
+    assert_eq!(del_store.store.read().order.requeued_earliest, None);
 }
