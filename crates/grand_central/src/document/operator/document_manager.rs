@@ -347,8 +347,8 @@ pub fn dry_run_against(
     })
 }
 
-/// Even a matching digest needs a new generation if `share: auto` assumed a lone host and `stages`
-/// now states a host count.
+/// Even a matching digest needs a new generation if `share: auto` stood alone or the engine
+/// estimated its own share and `stages` now states a host count.
 #[cfg(feature = "follower")]
 pub(crate) fn pushed_against(
     standing: &AppliedSpec,
@@ -359,8 +359,10 @@ pub(crate) fn pushed_against(
 ) -> Result<(Option<AppliedSpec>, PolicySpec), SpecRejected> {
     let validator: (Validate, &StageRegistry, &[&str]) =
         (AppliedSpec::validate_digested, stages, denied_headers);
-    let admitted = standing.engine().admitted();
-    let alone = stages.states_hosts() && admitted.is_some_and(|admitted| admitted.alone());
+    let engine = standing.engine();
+    let admitted = engine.admitted();
+    let alone = stages.states_hosts()
+        && (engine.finds_share || admitted.is_some_and(|admitted| admitted.alone()));
     let stands = (standing.generation(), standing.digest().filter(|_| !alone));
     let (checked, read) = holding(|| {
         check_keeping(

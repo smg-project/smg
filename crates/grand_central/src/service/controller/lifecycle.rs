@@ -321,6 +321,7 @@ fn told(
     if lease_words::told(store, world, found, said, by, listed) {
         error!(
             lease = found.record.lease.id.0,
+            mirror = found.record.picked.is_mirror(),
             "a lease's lifecycle call panicked: held, and the lease's event stands as applied"
         );
     }

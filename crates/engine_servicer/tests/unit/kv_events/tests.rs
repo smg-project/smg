@@ -5509,6 +5509,12 @@ async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
     const BUILDS: usize = 3;
     let lab = start_rank_lab(RANKS, 50).await;
     lab.relay.preload(ranked_batches(RANKS, BATCHES, PER_BATCH));
+    for r in 0..RANKS as usize {
+        assert!(
+            lab.relay.shared.rank(r).state.blocks() > 0,
+            "rank {r} must be populated before probing"
+        );
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let worst_us = Arc::new(AtomicU64::new(0));
     let prober = std::thread::spawn({
@@ -5520,11 +5526,13 @@ async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
         move || {
             let mut taken = 0u32;
             while !stop.load(Ordering::Relaxed) {
-                let started = Instant::now();
-                drop(shared.global());
-                let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                worst_us.fetch_max(waited, Ordering::Relaxed);
-                taken += 1;
+                for r in 0..RANKS as usize {
+                    let started = Instant::now();
+                    drop(shared.rank(r));
+                    let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    worst_us.fetch_max(waited, Ordering::Relaxed);
+                    taken += 1;
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
             taken
