@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     config::RlConfig,
     router,
-    testing::{worker, FakeEngine, FakeView},
+    testing::{capture_warnings, worker, FakeEngine, FakeView},
 };
 
 fn state(workers: Vec<RlWorkerInfo>, concurrency: usize) -> Arc<RlState> {
@@ -463,42 +463,12 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
 
 #[test]
 fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
-    use std::{fmt, future::pending, sync::Mutex, time::Duration};
+    use std::{future::pending, sync::Mutex, time::Duration};
 
     use async_trait::async_trait;
     use tokio::sync::Notify;
-    use tracing::{
-        field::{Field, Visit},
-        span::{Attributes, Id, Record},
-        Event, Metadata, Subscriber,
-    };
 
     use crate::calls::{CallFailure, RankReply, RlControlCalls};
-
-    struct Capture(Arc<Mutex<Vec<String>>>);
-    struct Msg(String);
-    impl Visit for Msg {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            self.0.push_str(&format!(" {}={value:?}", field.name()));
-        }
-    }
-    impl Subscriber for Capture {
-        fn enabled(&self, meta: &Metadata<'_>) -> bool {
-            *meta.level() <= tracing::Level::WARN
-        }
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut m = Msg(String::new());
-            event.record(&mut m);
-            self.0.lock().unwrap().push(m.0);
-        }
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-    }
 
     #[derive(Debug)]
     struct ParkCall(Arc<Notify>);
@@ -519,7 +489,6 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
         .enable_all()
         .build()
         .unwrap();
-    let logs = Arc::new(Mutex::new(Vec::new()));
     let ok_url = rt.block_on(async { FakeEngine::start(StatusCode::OK, json!({}), 0).await.url });
 
     let mut cred = worker(
@@ -539,9 +508,7 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     fail_st.set_cache_flush_hook(Arc::new(|_| {
         Box::pin(async { Err("controller unavailable".to_owned()) })
     }));
-    static BESIDE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-    tracing::subscriber::with_default(Capture(Arc::clone(&logs)), || {
+    let joined = capture_warnings(|| {
         rt.block_on(async {
             let resp = router::<()>(fail_st)
                 .oneshot(
@@ -554,7 +521,6 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
             assert_eq!(resp.status(), StatusCode::OK);
         });
     });
-    let joined = logs.lock().unwrap().join("\n");
     assert!(
         joined.contains("w-secret"),
         "cleanup warning must name the worker id, got: {joined}"

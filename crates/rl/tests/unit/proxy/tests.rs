@@ -11,7 +11,7 @@ use crate::{
     calls::{CallFailure, RankReply},
     config::RlConfig,
     router,
-    testing::{test_client, worker, zmq_worker, FakeCalls, FakeEngine, FakeView},
+    testing::{capture_warnings, test_client, worker, zmq_worker, FakeCalls, FakeEngine, FakeView},
 };
 
 fn state(workers: Vec<RlWorkerInfo>, timeout_secs: u64) -> Arc<RlState> {
@@ -730,41 +730,9 @@ async fn multi_rank_engine_connection_partial_flush_clears_only_succeeded_dp_ran
 
 #[test]
 fn partial_flush_cleanup_warning_names_confirmed_dp_rank() {
-    use std::{fmt, sync::Mutex};
-
     use async_trait::async_trait;
-    use tracing::{
-        field::{Field, Visit},
-        span::{Attributes, Id, Record},
-        Event, Metadata, Subscriber,
-    };
 
     use crate::calls::RlControlCalls;
-
-    struct Capture(Arc<Mutex<Vec<String>>>);
-    struct Msg(String);
-    impl Visit for Msg {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            self.0.push_str(&format!(" {}={value:?}", field.name()));
-        }
-    }
-    impl Subscriber for Capture {
-        fn enabled(&self, meta: &Metadata<'_>) -> bool {
-            *meta.level() <= tracing::Level::WARN
-        }
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut m = Msg(String::new());
-            event.record(&mut m);
-            self.0.lock().unwrap().push(m.0);
-        }
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-    }
 
     #[derive(Debug)]
     struct Rank0Ok;
@@ -823,10 +791,7 @@ fn partial_flush_cleanup_warning_names_confirmed_dp_rank() {
     st.set_cache_flush_hook(Arc::new(|_| {
         Box::pin(async { Err("cleanup boom".to_string()) })
     }));
-    let logs = Arc::new(Mutex::new(Vec::new()));
-    static BESIDE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-    tracing::subscriber::with_default(Capture(Arc::clone(&logs)), || {
+    let joined = capture_warnings(|| {
         rt.block_on(async {
             let resp = router::<()>(st)
                 .oneshot(
@@ -840,7 +805,6 @@ fn partial_flush_cleanup_warning_names_confirmed_dp_rank() {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         });
     });
-    let joined = logs.lock().unwrap().join("\n");
     assert!(
         joined.contains("r1@rank0") && !joined.contains("ipc://"),
         "cleanup failure warning must identify confirmed rank without leaking URL: {joined}"

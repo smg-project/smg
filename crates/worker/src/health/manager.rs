@@ -2654,7 +2654,9 @@ impl WorkerManager {
             }
             rest.push(pair);
         }
-        let miss = Err(tonic::Status::unknown("no response from rank"));
+        let miss = Err(tonic::Status::unknown(
+            "every engine confirmed the flush, but none is attributed to this DP rank",
+        ));
         let (_, err) = Self::map_grpc_admin(rest, "flush_cache", if all_ok { miss } else { out });
         (ok, err)
     }

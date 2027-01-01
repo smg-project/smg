@@ -209,3 +209,48 @@ pub fn zmq_worker(id: &str, calls: Arc<FakeCalls>) -> RlWorkerInfo {
     w.control_calls = Some(calls);
     w
 }
+
+/// Runs `f` under a subscriber that records each WARN or ERROR event's fields, one line each.
+pub fn capture_warnings(f: impl FnOnce()) -> String {
+    use std::fmt;
+
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        Event, Metadata, Subscriber,
+    };
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Msg(String);
+    impl Visit for Msg {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0.lock().unwrap().push(m.0);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    // Keep a second live dispatcher so tracing-core cannot cache a callsite as disabled on another
+    // parallel test thread before `with_default` installs `Capture`.
+    static BESIDE: OnceLock<tracing::Dispatch> = OnceLock::new();
+    BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Capture(Arc::clone(&logs)), f);
+    let lines = logs.lock().unwrap().join("\n");
+    lines
+}

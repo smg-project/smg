@@ -2764,6 +2764,8 @@ async fn control_on_every_rank<P: EngineProtocol>(
     args: Vec<OpaqueValue>,
     wait: Duration,
 ) -> Vec<Result<(bool, String), tonic::Status>> {
+    // Unbounded callers (e.g. FlushCache) pass Duration::MAX; omit the outer
+    // timer on overflow instead of panicking, matching tokio::time::timeout.
     let deadline = Instant::now().checked_add(wait);
     let calls = client.engines().iter().map(|engine| {
         let call = client.call_utility(&engine.engine_id, method, args.clone(), wait);
@@ -5841,6 +5843,14 @@ mod tests {
         assert_eq!(res.unwrap().iter().filter(|(ok, _)| *ok).count(), 0);
         assert_eq!(ok, Some(vec![]));
 
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.flush_cache_ranks(0.0, Duration::MAX, &mut ok),
+            answer(&mut engines, [Some((true, None)), Some((true, None))]),
+        );
+        assert!(res.unwrap().0);
+        assert_eq!(ok, Some(vec![Some(1), Some(0)]));
+
         // Non-contiguous / defaulted declared ranks: both peers declare dp_rank=0, so routing
         // rank must come from the handshake rank table (engine index 1 -> rank 1), not declared 0.
         let dir2 = tempfile::tempdir().unwrap();
@@ -5922,15 +5932,21 @@ mod tests {
         let ZmqBackend::TokenSpeed(ref inner) = client.backend else {
             panic!("expected TokenSpeed backend");
         };
-        let stall = vec![OpaqueValue::Binary(vec![0u8; 32 << 20])];
         let rank0_id = inner.engines()[0].engine_id.clone();
+        // Admission-only writes (no engine reply awaited) prove backpressure actually blocks the
+        // input writer before `rl_control_ranks` starts.
         let stalls = futures::future::join_all((0..3).map(|_| {
-            inner.call_utility(&rank0_id, "stall", stall.clone(), Duration::from_secs(5))
+            inner.send_typed(
+                &rank0_id,
+                TokenSpeedRequestType::Control.to_frame(),
+                vec![0u8; 32 << 20],
+                Vec::new(),
+            )
         }));
         tokio::pin!(stalls);
         tokio::select! {
             biased;
-            _ = &mut stalls => panic!("stall calls returned while rank 0 was unread"),
+            _ = &mut stalls => panic!("stall writes must block on backpressure while rank 0 is unread"),
             () = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
 
@@ -5950,7 +5966,7 @@ mod tests {
             async {
                 tokio::select! {
                     biased;
-                    _ = &mut stalls => panic!("stall calls returned before rank 0 drained"),
+                    _ = &mut stalls => panic!("stall writes must stay blocked until rank 0 drains"),
                     () = tokio::time::sleep(queue_delay) => {}
                 }
                 for _ in 0..3 {
@@ -5959,6 +5975,12 @@ mod tests {
                         TokenSpeedRequestType::from_frame(frames[0].as_ref()),
                         Some(TokenSpeedRequestType::Control)
                     );
+                }
+                for res in tokio::time::timeout(Duration::from_secs(2), &mut stalls)
+                    .await
+                    .expect("stall writes must finish once rank 0 drains")
+                {
+                    res.expect("stall write ok");
                 }
                 let frames1 = engines[1].recv_request().await.unwrap();
                 let (call_id1, _, _): (i64, String, Vec<OpaqueValue>) =

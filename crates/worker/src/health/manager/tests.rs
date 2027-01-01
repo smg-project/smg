@@ -4567,6 +4567,13 @@ async fn flush_cache_all_with_keys_maps_per_rank_zmq_outcomes_independently() {
         2,
         "one unattributed confirmation must not credit two missing ranks as succeeded"
     );
+    assert!(
+        res.failed
+            .iter()
+            .all(|(_, msg)| msg.contains("none is attributed to this DP rank")),
+        "unexpected error wording: {:?}",
+        res.failed
+    );
     assert_eq!(
         keys,
         vec!["ipc:///tmp/ua3@0", "ipc:///tmp/ua3@1", "ipc:///tmp/ua3@2"],

@@ -35,8 +35,9 @@ pub(crate) type ConnectionSlot = Weak<ArcSwap<ConnectionCell>>;
 /// cached reports.
 pub type LoadRecordStream =
     Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
-/// Confirmed DP ranks: `None` when no per-rank report exists (use aggregate); `Some` when every
-/// rank's outcome is known, with `None` entries for unattributed confirmations.
+/// Confirmed DP ranks from an admin call: `None` when no per-rank report exists (use aggregate);
+/// `Some` lists the confirmed ranks observed (possibly partial, even on error), with each `None`
+/// entry naming one unattributed confirmation.
 pub type RankSet = Option<Vec<Option<usize>>>;
 /// The outcome of one admin RPC.
 pub type AdminResult = Result<AdminAnswer, tonic::Status>;
