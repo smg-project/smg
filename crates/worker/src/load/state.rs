@@ -2355,18 +2355,24 @@ impl<G: Generation> LoadState<G> {
                     } else {
                         None
                     };
-                    let earlier = snapshot
+                    let earlier_entry = snapshot
                         .entries
                         .get(url)
-                        .filter(|old| old.came_from(&worker))
-                        .and_then(|old| old.sample.as_ref());
+                        .filter(|old| old.came_from(&worker));
+                    let earlier = earlier_entry.and_then(|old| old.sample.as_ref());
                     if report.keep_demoted {
-                        if let Some(old) = earlier {
-                            if old.state == SampleState::AdmissionOnly {
+                        match earlier_entry.map(|old| &old.sample) {
+                            Some(None) => {
+                                skipped += report.load.loads.len();
+                                continue;
+                            }
+                            Some(Some(old)) if old.state == SampleState::AdmissionOnly => {
                                 report.state = SampleState::AdmissionOnly;
-                            } else if old.state == SampleState::KeptForScoring {
+                            }
+                            Some(Some(old)) if old.state == SampleState::KeptForScoring => {
                                 report.retain(Some(now));
                             }
+                            _ => {}
                         }
                     }
                     if report.replayed

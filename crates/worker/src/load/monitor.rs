@@ -633,6 +633,8 @@ struct MergedPoll {
     dropped_from_verdict: bool,
     replayed_push: bool,
     keep_demoted: bool,
+    placeholder_preserved: bool,
+    unpublished_ranks: Vec<i32>,
     pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -1994,9 +1996,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut replayed_push = true;
         let mut placeholder_preserved = false;
-        let mut had_unpublished_push = false;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
+        let mut unpublished_ranks = Vec::new();
         let mut pushed_ranks = Vec::new();
         let mut placeholder_observe = Vec::new();
         file.retain_rows(|row, sample| {
@@ -2051,7 +2053,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     return !leaving;
                 }
             }
-            had_unpublished_push |= sample.unpublished;
+            if placeholder_only_poll && sample.unpublished && !sample.is_excluded() {
+                unpublished_ranks.push(row.dp_rank);
+            }
             replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.is_excluded();
@@ -2158,7 +2162,9 @@ impl<G: Generation> WorkerMonitor<G> {
             added_pushed: !same_members,
             dropped_from_verdict: excluded || departed,
             replayed_push,
-            keep_demoted: placeholder_preserved && !had_unpublished_push,
+            keep_demoted: placeholder_preserved && unpublished_ranks.is_empty(),
+            placeholder_preserved,
+            unpublished_ranks,
             pushed_ranks,
             placeholder_observe,
         }
@@ -2339,8 +2345,10 @@ impl<G: Generation> WorkerMonitor<G> {
         // Kept under `pushed_reports`: a retirement either fences this poll above or forgets
         // these ranks after the write, so the classic sink's tick below gets no reports.
         if let Some(classic) = &self.classic {
+            let snap = self.load_state.snapshot();
             let polled: Vec<_> = group_loads
                 .iter()
+                .filter(|(w, _, _)| snap.sample_for(w).is_some())
                 .map(|(w, r, cap)| PolledReport {
                     worker: w,
                     report: r,
@@ -2517,6 +2525,13 @@ impl<G: Generation> WorkerMonitor<G> {
                                         sampled_at,
                                     ));
                                 }
+                            }
+                            if merged.placeholder_preserved && !merged.unpublished_ranks.is_empty()
+                            {
+                                let any_current = merged.unpublished_ranks.iter().any(|&rank| {
+                                    load.current_ranks().any(|row| row.dp_rank == rank)
+                                });
+                                merged.keep_demoted = !any_current;
                             }
                         }
                         has_pushed =
