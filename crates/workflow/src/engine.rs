@@ -327,7 +327,7 @@ struct LinearBackoff {
 impl LinearBackoff {
     fn new(increment: Duration, max: Duration) -> Self {
         Self {
-            current: increment,
+            current: increment.min(max),
             increment,
             max,
         }
@@ -353,7 +353,7 @@ impl ExponentialBackoff {
 
     fn new(initial: Duration, max: Duration) -> Self {
         Self {
-            current: initial,
+            current: initial.min(max),
             max,
         }
     }
@@ -1278,7 +1278,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             .publish(WorkflowEvent::StepRetrying {
                 instance_id,
                 step_id: step.id.clone(),
-                attempt: attempt + 1,
+                attempt: attempt.saturating_add(1),
                 delay,
             })
             .await;

@@ -1,6 +1,8 @@
 //! Structured control plane events on `smg::audit`; `control_plane_audit` records admission or
 //! refusal before the handler, and [`AuditLogger::log_outcome`] the mutation result.
 
+use std::fmt::Write as _;
+
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use http::StatusCode;
@@ -13,21 +15,22 @@ const MAX_SANITIZED_LENGTH: usize = 1024;
 
 fn sanitize_for_log(input: &str) -> String {
     let mut result = String::with_capacity(input.len().min(MAX_SANITIZED_LENGTH));
+    let mut chars = input.chars();
 
-    for ch in input.chars().take(MAX_SANITIZED_LENGTH) {
+    for ch in (&mut chars).take(MAX_SANITIZED_LENGTH) {
         match ch {
             '\n' => result.push_str("\\n"),
             '\r' => result.push_str("\\r"),
             '\t' => result.push_str("\\t"),
             '\\' => result.push_str("\\\\"),
             c if c.is_control() => {
-                result.push_str(&format!("\\x{:02x}", c as u32));
+                let _ = write!(result, "\\x{:02x}", c as u32);
             }
             c => result.push(c),
         }
     }
 
-    if input.len() > MAX_SANITIZED_LENGTH {
+    if chars.next().is_some() {
         result.push_str("...[TRUNCATED]");
     }
 

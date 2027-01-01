@@ -119,17 +119,59 @@ async fn wait_before_retry_handles_zero_finite_and_overflowing_delays() {
 
     let mut huge_backoff =
         WorkflowEngine::<TimerData>::create_backoff(&BackoffStrategy::Fixed(Duration::MAX));
-    let t2 = tokio::time::Instant::now();
-    tokio::join!(
-        engine.wait_before_retry(instance_id, &step, &mut huge_backoff, 0),
-        async {
-            tokio::time::advance(Duration::from_millis(300)).await;
-            tokio::task::yield_now().await;
-            engine.cancel_workflow(instance_id).await.unwrap();
-            tokio::time::advance(Duration::from_millis(300)).await;
-        }
+    let wait_fut = engine.wait_before_retry(instance_id, &step, &mut huge_backoff, 0);
+    tokio::pin!(wait_fut);
+    assert!(
+        timeout(Duration::from_millis(600), &mut wait_fut)
+            .await
+            .is_err(),
+        "overflowing retry delay must remain pending before cancellation"
     );
-    assert!(t2.elapsed() >= CANCELLATION_READ_INTERVAL);
+    engine.cancel_workflow(instance_id).await.unwrap();
+    timeout(Duration::from_secs(1), &mut wait_fut)
+        .await
+        .expect("cancelled overflowing retry wait must complete within bounded time");
+
+    let live_state = WorkflowState::new(
+        WorkflowInstanceId::new(),
+        WorkflowId::new("wf-lin"),
+        TimerData,
+    );
+    let live_id = live_state.instance_id;
+    engine.state_store.save(live_state).await.unwrap();
+    let mut capped_linear = WorkflowEngine::<TimerData>::create_backoff(&BackoffStrategy::Linear {
+        increment: Duration::MAX,
+        max: Duration::from_secs(10),
+    });
+    let t3 = tokio::time::Instant::now();
+    timeout(
+        Duration::from_secs(15),
+        engine.wait_before_retry(live_id, &step, &mut capped_linear, 0),
+    )
+    .await
+    .expect("linear backoff with finite max must not wait indefinitely");
+    assert!(t3.elapsed() >= Duration::from_secs(10));
+
+    let mut capped_exp =
+        WorkflowEngine::<TimerData>::create_backoff(&BackoffStrategy::Exponential {
+            base: Duration::MAX,
+            max: Duration::from_secs(10),
+        });
+    let t4 = tokio::time::Instant::now();
+    timeout(
+        Duration::from_secs(20),
+        engine.wait_before_retry(live_id, &step, &mut capped_exp, 0),
+    )
+    .await
+    .expect("exponential backoff with finite max must not wait indefinitely");
+    assert!(
+        t4.elapsed() >= Duration::from_secs(5)
+            && t4.elapsed() <= Duration::from_secs(15) + Duration::from_millis(1)
+    );
+
+    engine
+        .wait_before_retry(live_id, &step, &mut zero_backoff, u32::MAX)
+        .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -189,8 +231,39 @@ fn linear_backoff_saturates_instead_of_overflowing() {
         Duration::from_secs(u64::MAX / 2 + 1),
         Duration::from_secs(10),
     );
-    let _ = capped.next_backoff();
     assert_eq!(capped.next_backoff(), Duration::from_secs(10));
+    assert_eq!(capped.next_backoff(), Duration::from_secs(10));
+
+    let mut max_inc = LinearBackoff::new(Duration::MAX, Duration::from_secs(10));
+    assert_eq!(max_inc.next_backoff(), Duration::from_secs(10));
+    assert_eq!(max_inc.next_backoff(), Duration::from_secs(10));
+
+    let mut normal = LinearBackoff::new(Duration::from_secs(3), Duration::from_secs(10));
+    assert_eq!(normal.next_backoff(), Duration::from_secs(3));
+    assert_eq!(normal.next_backoff(), Duration::from_secs(6));
+    assert_eq!(normal.next_backoff(), Duration::from_secs(9));
+    assert_eq!(normal.next_backoff(), Duration::from_secs(10));
+    assert_eq!(normal.next_backoff(), Duration::from_secs(10));
+}
+
+#[test]
+fn exponential_backoff_caps_initial_interval_to_max() {
+    let max = Duration::from_secs(10);
+    let upper = Duration::from_secs(15) + Duration::from_nanos(1);
+    for initial in [Duration::from_secs(60), Duration::MAX] {
+        let mut low = ExponentialBackoff::new(initial, max);
+        assert_eq!(low.next_delay(0.0), Duration::from_secs(5));
+        assert_eq!(low.next_delay(0.0), Duration::from_secs(5));
+
+        let mut high = ExponentialBackoff::new(initial, max);
+        let first = high.next_delay(1.0 - f64::EPSILON);
+        assert!(
+            first >= Duration::from_secs(5) && first <= upper,
+            "initial={initial:?} produced first delay {first:?} above {upper:?}"
+        );
+        let second = high.next_delay(1.0 - f64::EPSILON);
+        assert!(second >= Duration::from_secs(5) && second <= upper);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -216,10 +289,19 @@ async fn step_delay_and_schedule_wait_overflow_do_not_panic_and_cancel_cleanly()
 
     tokio::time::advance(Duration::from_millis(250)).await;
     tokio::task::yield_now().await;
+    assert_eq!(
+        engine.active_workflows.load(Ordering::Acquire),
+        1,
+        "delayed workflow task must remain active before cancellation"
+    );
     let state = engine.state_store.load(id).await.expect("state present");
     assert_eq!(state.status, WorkflowStatus::Running);
 
     engine.cancel_workflow(id).await.unwrap();
+    assert!(
+        engine.wait_for_shutdown(Duration::from_secs(5)).await,
+        "delayed workflow task must exit within timeout after cancellation"
+    );
     let outcome = engine
         .wait_for_completion(id, "max-delay", Duration::from_secs(5))
         .await;
