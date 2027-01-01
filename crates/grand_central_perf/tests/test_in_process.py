@@ -156,6 +156,18 @@ class Workloads(unittest.TestCase):
         seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("ttl_s = u32::MAX", seed_spec)
 
+    def test_least_load_unread_publishes_with_workers_and_seeds_within_lead_window(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        main = source.split("fn main() {", 1)[1]
+        self.assertNotIn('"least_load_unread"', main)
+        self.assertIn("run.cell.unread", main)
+        self.assertIn("publish_with_workers(&workers, &loads)", main)
+        self.assertIn("has_unread_for_model(MODEL)", main)
+        self.assertIn("unread_table()", main)
+        unread_fn = source.split("fn unread_reports(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("LoadReportSource::Events", unread_fn)
+        self.assertIn("prefill_pending_tokens", unread_fn)
+
     def test_bare_best_draw_exception_requires_draw_from_workers(self):
         measure = BENCH.with_suffix(".rs").read_text().split("fn measure(", 1)[1]
         draws = measure.split("let draws =", 1)[1].split("let check_list =", 1)[0]
@@ -653,6 +665,28 @@ class InProcess(unittest.TestCase):
         self.refuses(
             "--new-keys", "1", "--cell", "session_affinity_pinned", "--entry", "place_keyed"
         )
+
+    def test_least_load_unread_runs_stating_fleet_and_refuses_incompatible_switches(self):
+        run = self.bench("--cell", "least_load_unread", "--entry", "place")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        words = run.stdout.split()
+        self.assertIn("cell=least_load_unread", words)
+        self.assertIn("decisions=2", words)
+        self.assertIn("warmup_conversions=1", words)
+        self.assertIn("conversions=0", words)
+        self.assertIn("entry=place", words)
+        for switch, value in [
+            ("--unready", "1"),
+            ("--labels", "2"),
+            ("--window", "1"),
+            ("--overloaded", "1"),
+            ("--rebuild", "list"),
+            ("--engines", "2"),
+            ("--admission", "held"),
+            ("--limit", "tenant"),
+        ]:
+            with self.subTest(switch=switch, value=value):
+                self.refuses(switch, value, "--cell", "least_load_unread", "--entry", "place")
 
 
 if __name__ == "__main__":

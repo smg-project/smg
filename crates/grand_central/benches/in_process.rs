@@ -117,11 +117,15 @@ use smg_grand_central::{
     tracking::{DecisionGuard, Outcome, Side, TransportClass},
 };
 use smg_worker::{
-    identity::basic::Worker,
+    identity::{
+        basic::{ConnectionMode, Worker},
+        builder::BasicWorkerBuilder,
+    },
     load::state::{one_rank_load, TestFeed},
+    model_card::ModelCard,
     runtime::PoolRoutingSummary,
-    test_support::ready_worker,
-    worker::{WorkerLoadResponse, WorkerStatus},
+    test_support::{no_health_check, ready_worker},
+    worker::{LoadReportSource, WorkerLoadResponse, WorkerStatus, WorkerType},
 };
 // Match the gateway's allocator on the same targets because it affects decision cost.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
@@ -164,6 +168,7 @@ struct Cell {
     /// Seeding spec whose pins are placed before `document` is applied.
     seeds: Option<fn() -> PolicySpec>,
     stores: fn(&Run, &InProcess),
+    unread: bool,
     words: fn() -> String,
 }
 
@@ -178,6 +183,7 @@ impl Cell {
         request: plain,
         seeds: None,
         stores: |_, _| (),
+        unread: false,
         words: String::new,
     };
 
@@ -601,6 +607,13 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "least_load",
         document: || preset("least_load"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "least_load_unread",
+        document: || preset("least_load"),
+        fits: fits_least_load_unread,
+        unread: true,
         ..Cell::PLAIN
     },
     Cell {
@@ -2179,6 +2192,99 @@ fn reports(
     loads
 }
 
+fn fits_least_load_unread(run: &Run) {
+    assert!(
+        rebuilt::word().is_empty(),
+        "--rebuild: least_load_unread does not rebuild specs"
+    );
+    assert!(
+        run.engines == 1,
+        "--engines: least_load_unread seeds one engine"
+    );
+    assert!(
+        run.unready == 0,
+        "--unready: least_load_unread expects every worker ready"
+    );
+    assert!(
+        run.labels == 0,
+        "--labels: least_load_unread states unread across the full pool"
+    );
+    assert!(
+        !run.window,
+        "--window: least_load_unread uses plain gRPC workers"
+    );
+    assert!(
+        !run.overloaded,
+        "--overloaded: least_load_unread expects healthy workers"
+    );
+    assert!(
+        run.admission.is_none(),
+        "--admission: least_load_unread runs without admissions"
+    );
+    assert!(
+        run.limit.is_none(),
+        "--limit: least_load_unread runs without rate limits"
+    );
+}
+
+fn grpc_worker(at: usize) -> Arc<dyn Worker> {
+    let worker = <BasicWorkerBuilder>::new(format!("grpc://worker-{at:04}:8000"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+fn seed_unread_sends(engine: &'static InProcess, workers: &[Arc<dyn Worker>], at: Instant) {
+    for worker in workers {
+        let one: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(worker)]);
+        let host = Host {
+            engine,
+            list: published(&one),
+            request: plain,
+            plain: plain(0).plain(),
+        };
+        let stated = Stated {
+            host: &host,
+            seed: 0,
+            prompt: None,
+        };
+        let Decided::Whole(decided, later) = engine
+            .decide_at(&stated, || at)
+            .expect("seed unread send decides")
+        else {
+            panic!("unread cell must issue leased decisions");
+        };
+        let target = *decided
+            .decision
+            .pick()
+            .expect("seed unread pick")
+            .targets
+            .first()
+            .expect("seed unread target");
+        assert!(decided.lease.is_some(), "unread cell must issue a lease");
+        let mut held = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, at);
+        Host::told(&mut held, target.id, at);
+    }
+}
+
+fn unread_reports(
+    workers: &[Arc<dyn Worker>],
+    loads: &mut HashMap<String, WorkerLoadResponse>,
+    sampled_at: Instant,
+) {
+    for (at, worker) in workers.iter().enumerate() {
+        let report = loads.get_mut(worker.url()).expect("a report a worker");
+        report.source = LoadReportSource::Events;
+        report.sampled_at = Some(sampled_at);
+        // Keep spread below RANK_CREDIT_KEPT at 8 workers over 60k turns while exceeding queued tokens.
+        report.loads[0].prefill_pending_tokens = Some((mix(at as u64 * 16 + 6) % 16_384) as u32);
+    }
+}
+
 fn resident(loads: &mut HashMap<String, WorkerLoadResponse>) {
     for report in loads.values_mut() {
         let rank = &mut report.loads[0];
@@ -2424,6 +2530,7 @@ fn main() {
         .map(|at| match run.labels {
             every if every != 0 && at % every == 0 => labelled::worker(at, labelled::LABEL),
             _ if run.window => labelled::worker(at, admitted::WINDOW),
+            _ if run.cell.unread => grpc_worker(at),
             _ => ready_worker(&address(at), MODEL),
         })
         .collect();
@@ -2519,9 +2626,41 @@ fn main() {
     });
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
-    let loads = signals::stated(&document, &workers, reports(&document, &workers));
-    feed.publish(&loads);
-    engine.set_loads(receiver.expect("the feed's channel"));
+    let mut loads = signals::stated(&document, &workers, reports(&document, &workers));
+    let receiver = receiver.expect("the feed's channel");
+    if run.cell.unread {
+        // Place `origin < sampled_at < seed_at <= hi < now` even on a host with < 1h uptime.
+        thread::sleep(Duration::from_millis(1));
+        let sampled_at = Instant::now();
+        let seed_at = sampled_at + Duration::from_millis(5);
+        thread::sleep(Duration::from_millis(25));
+        seed_unread_sends(engine, &workers, seed_at);
+        unread_reports(&workers, &mut loads, sampled_at);
+        feed.publish_with_workers(&workers, &loads);
+        let snap = receiver.borrow();
+        assert!(
+            snap.has_unread() && snap.has_unread_for_model(MODEL),
+            "unread cell snapshot must state unread tokens for {MODEL}"
+        );
+        let table = snap.unread_table();
+        let mut max_lead = 0u8;
+        for worker in &*workers {
+            let state = worker.runtime_state().expect("worker runtime state");
+            let (_, lead) = table
+                .get(state.load_key(), worker.as_ref())
+                .expect("worker must carry eligible unread row");
+            assert!(lead > 0, "gRPC pushed unread row must carry positive lead");
+            max_lead = max_lead.max(lead);
+        }
+        let hi = sampled_at + Duration::from_millis(u64::from(max_lead));
+        assert!(
+            seed_at > sampled_at && seed_at <= hi && Instant::now() > hi,
+            "seeded unread send must sit inside the arrival window before warm-up"
+        );
+    } else {
+        feed.publish(&loads);
+    }
+    engine.set_loads(receiver);
     let publish_list = || Host {
         engine,
         list: published(&workers),
@@ -2535,7 +2674,14 @@ fn main() {
         host
     };
     let _pooled = admitted::pooled(&run, engine, || published(&workers));
-    let (publish, converted) = (|| feed.publish(&loads), Some(|| host.conversions()));
+    let publish = || {
+        if run.cell.unread {
+            feed.publish_with_workers(&workers, &loads);
+        } else {
+            feed.publish(&loads);
+        }
+    };
+    let converted = Some(|| host.conversions());
     if rebuilt::measured(&run, &host, publish, &document, validate, &workers) {
         return;
     }
