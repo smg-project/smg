@@ -3064,20 +3064,36 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
 }
 
 #[tokio::test]
-async fn remote_kv_waiting_load_is_reported_per_rank() {
+async fn deferred_waiting_is_excluded_from_runnable_waiting_load_per_rank() {
     let mut model = model_info();
     model.data_parallel_size = 2;
     let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model).await;
     let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
-    for (runnable, deferred) in [(0_u64, 4_u64), (3, 4), (0, 0)] {
-        let expected_total = i32::try_from(runnable + deferred).unwrap();
-        let expected_record_total = u32::try_from(expected_total).unwrap();
+    h.server
+        .state
+        .shared
+        .loads
+        .submitted(1, &Arc::from("older-unstarted"), 4_000);
+    h.server
+        .state
+        .shared
+        .loads
+        .submitted(1, &Arc::from("newer-unstarted"), 500);
+    for (runnable, deferred, usage, expected_queued_tokens) in [
+        (0_u64, 4_u64, 0.25_f64, 0_i32),
+        (1, 4, 0.50, 500),
+        (0, 0, 0.125, 0),
+    ] {
+        let expected_waiting = i32::try_from(runnable).unwrap();
+        let expected_record_waiting = u32::try_from(runnable).unwrap();
+        let expected_record_tokens = u32::try_from(expected_queued_tokens).unwrap();
         rank1_out
             .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
                 engine_index: 1,
                 scheduler_stats: Some(SchedulerStats {
                     num_waiting_reqs: runnable,
                     num_skipped_waiting_reqs: deferred,
+                    kv_cache_usage: usage,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3090,7 +3106,7 @@ async fn remote_kv_waiting_load_is_reported_per_rank() {
                     .get_loads()
                     .loads
                     .iter()
-                    .any(|load| load.dp_rank == 1 && load.num_waiting_reqs == expected_total)
+                    .any(|load| load.dp_rank == 1 && (load.token_usage - usage).abs() < 1e-9)
             })
         })
         .await;
@@ -3108,9 +3124,15 @@ async fn remote_kv_waiting_load_is_reported_per_rank() {
                 .find(|load| load.dp_rank == rank)
                 .unwrap_or_else(|| panic!("rank {rank}'s entry: {loads:?}"))
         };
-        assert_eq!(by_rank(1).num_waiting_reqs, expected_total);
+        assert_eq!(by_rank(1).num_waiting_reqs, expected_waiting);
+        assert_eq!(by_rank(1).num_total_reqs, expected_waiting);
+        assert_eq!(
+            by_rank(1).num_waiting_uncached_tokens,
+            expected_queued_tokens
+        );
         let record = kv_events::LoadSource::load(&source, Some(1)).unwrap();
-        assert_eq!(record.waiting_requests, expected_record_total);
+        assert_eq!(record.waiting_requests, expected_record_waiting);
+        assert_eq!(record.waiting_uncached_tokens, Some(expected_record_tokens));
         assert_eq!(by_rank(0).num_waiting_reqs, 0);
         assert_eq!(
             kv_events::LoadSource::load(&source, Some(0)).map(|record| record.waiting_requests),
