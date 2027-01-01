@@ -8,7 +8,7 @@ import os
 import threading
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -21,24 +21,40 @@ _FLAG = "--prefill-decode-interval"
 _SKIP_FLAGS = ("encoder_only", "is_embedding", "prefill_single_round")
 _GATE_FIELDS = ("prefill_attempt_interval", "prefill_any_attempt_interval")
 _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for long prompts)"
-_State = dict[str, bool]
+
+
+@dataclasses.dataclass(slots=True)
+class _Entry:
+    stated: bool | None = None
+    decided: bool = False
+    lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
+
+
 _STATE_LOCK = threading.RLock()
-_WEAK_STATE: dict[int, tuple[weakref.ref[Any], _State]] = {}
-_LAUNCH_STATE: ContextVar[tuple[tuple[Any, _State], ...]] = ContextVar("_LAUNCH_STATE", default=())
+_WEAK_STATE: dict[int, tuple[weakref.ref[Any], _Entry]] = {}
+_LAUNCH_STATE: ContextVar[tuple[tuple[Any, _Entry, _Entry | None], ...]] = ContextVar(
+    "_LAUNCH_STATE", default=()
+)
 
 
 class StartDefaultsState:
-    """Caller-owned start-default state for non-weakrefable argument objects."""
+    """Caller-owned start-default state for non-weakrefable argument objects.
+
+    Keeps each non-weakrefable args object passed with it alive until the state is dropped, so
+    keep one per launch. Weakrefable args never use it. Inside a ``launch_context`` for the same
+    args, CLI provenance stays scoped to the context while completed decisions are shared with any
+    state passed to the context or to ``apply_start_defaults``.
+    """
 
     def __init__(self) -> None:
-        self._entries: dict[int, tuple[Any, _State]] = {}
+        self._entries: dict[int, tuple[Any, _Entry]] = {}
 
-    def _for_args(self, args: Any) -> _State:
+    def _for_args(self, args: Any) -> _Entry:
         with _STATE_LOCK:
             key = id(args)
-            if (entry := self._entries.get(key)) is not None and entry[0] is args:
+            if (entry := self._entries.get(key)) is not None:
                 return entry[1]
-            self._entries[key] = (args, state := {})
+            self._entries[key] = (args, state := _Entry())
             return state
 
 
@@ -48,22 +64,40 @@ def _drop_weak(key: int, ref: weakref.ref[Any]) -> None:
             del _WEAK_STATE[key]
 
 
-def _tracked_state(args: Any, state: StartDefaultsState | None = None) -> _State | None:
+def _weak_entry(args: Any) -> _Entry | None:
     with _STATE_LOCK:
         if (entry := _WEAK_STATE.get(key := id(args))) is not None and entry[0]() is args:
             return entry[1]
         try:
             _WEAK_STATE[key] = (
                 weakref.ref(args, lambda r, k=key: _drop_weak(k, r)),
-                entry_state := {},
+                entry_state := _Entry(),
             )
             return entry_state
         except TypeError:
-            if (
-                found := next((s for obj, s in reversed(_LAUNCH_STATE.get()) if obj is args), None)
-            ) is not None:
-                return found
-            return None if state is None else state._for_args(args)
+            return None
+
+
+def _argv_states_flag(argv: Sequence[str]) -> bool:
+    head = argv[: argv.index("--")] if "--" in argv else argv
+    return any(t.startswith("--") and t.split("=", 1)[0].replace("_", "-") == _FLAG for t in head)
+
+
+def _tracked_entries(args: Any, state: StartDefaultsState | None = None) -> tuple[_Entry, ...]:
+    if (weak := _weak_entry(args)) is not None:
+        return (weak,)
+    frames: list[_Entry] = []
+    owners: list[_Entry] = []
+    seen: set[int] = set()
+    for obj, frame, owner in reversed(_LAUNCH_STATE.get()):
+        if obj is args:
+            frames.append(frame)
+            if owner is not None and id(owner) not in seen:
+                seen.add(id(owner))
+                owners.append(owner)
+    if state is not None and id(supplied := state._for_args(args)) not in seen:
+        owners.append(supplied)
+    return (*frames, *owners)
 
 
 @contextmanager
@@ -73,26 +107,24 @@ def launch_context(
     *,
     state: StartDefaultsState | None = None,
 ) -> Iterator[None]:
-    existing = _tracked_state(server_args)
-    if existing is None:
-        entry_state: _State = {} if state is None else state._for_args(server_args)
-        token = _LAUNCH_STATE.set((*_LAUNCH_STATE.get(), (server_args, entry_state)))
-    else:
-        entry_state, token = existing, None
-    with _STATE_LOCK:
-        prev_stated = entry_state.get("stated")
+    stated = None if argv is None else _argv_states_flag(argv)
+    if (weak := _weak_entry(server_args)) is not None:
+        with _STATE_LOCK:
+            prev_stated = weak.stated
+            if stated is not None:
+                weak.stated = stated
+        try:
+            yield
+        finally:
+            with _STATE_LOCK:
+                weak.stated = prev_stated
+        return
+    owner = None if state is None else state._for_args(server_args)
+    token = _LAUNCH_STATE.set((*_LAUNCH_STATE.get(), (server_args, _Entry(stated=stated), owner)))
     try:
-        if argv is not None:
-            remember_cli_argv(server_args, argv)
         yield
     finally:
-        with _STATE_LOCK:
-            if prev_stated is None:
-                entry_state.pop("stated", None)
-            else:
-                entry_state["stated"] = prev_stated
-        if token is not None:
-            _LAUNCH_STATE.reset(token)
+        _LAUNCH_STATE.reset(token)
 
 
 def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -107,13 +139,19 @@ def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
 def remember_cli_argv(
     server_args: Any, argv: Sequence[str], *, state: StartDefaultsState | None = None
 ) -> None:
-    if (tracked := _tracked_state(server_args, state)) is not None:
-        head = argv[: argv.index("--")] if "--" in argv else argv
-        stated = any(
-            t.startswith("--") and t.split("=", 1)[0].replace("_", "-") == _FLAG for t in head
+    if (weak := _weak_entry(server_args)) is not None:
+        target: _Entry | None = weak
+    elif state is not None:
+        target = state._for_args(server_args)
+    else:
+        target = next(
+            (frame for obj, frame, _ in reversed(_LAUNCH_STATE.get()) if obj is server_args),
+            None,
         )
+    if target is not None:
+        stated = _argv_states_flag(argv)
         with _STATE_LOCK:
-            tracked["stated"] = stated
+            target.stated = stated
 
 
 def _should_default_interval(args: Any, cur: Any, stated: bool | None) -> bool:
@@ -146,33 +184,40 @@ def apply_start_defaults(
     log: logging.Logger = logger,
     state: StartDefaultsState | None = None,
 ) -> dict[str, Any]:
-    enabled, tracked = start_defaults_enabled(environ), _tracked_state(args, state)
-    with _STATE_LOCK:
-        entry: _State = {} if tracked is None else tracked
-        if entry.get("decided"):
-            return {}
-        stated = entry.get("stated")
-    cur, applied = getattr(args, "prefill_decode_interval", False), {}
-    if enabled and _should_default_interval(args, cur, stated):
-        val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
-        try:
-            args.prefill_decode_interval = val
-        except (AttributeError, TypeError):
-            cls = type(args).__name__
-            log.warning("Start default %s %s cannot be set on %s; keeping %r", _FLAG, val, cls, cur)
-        else:
+    enabled, entries = start_defaults_enabled(environ), _tracked_entries(args, state)
+    with ExitStack() as stack:
+        for entry in sorted(entries, key=id):
+            stack.enter_context(entry.lock)
+        with _STATE_LOCK:
+            if any(entry.decided for entry in entries):
+                for entry in entries:
+                    entry.decided = True
+                return {}
+            stated = next((entry.stated for entry in entries if entry.stated is not None), None)
+        cur, applied = getattr(args, "prefill_decode_interval", False), {}
+        if enabled and _should_default_interval(args, cur, stated):
+            val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
             try:
-                if callable(validate := getattr(args, "validate_prefill_delay", None)):
-                    validate()
-            except BaseException as error:
-                args.prefill_decode_interval = cur
-                if not isinstance(error, ValueError):
-                    raise
-                log.info("Skipping start default %s %s: %s", _FLAG, val, error)
+                args.prefill_decode_interval = val
+            except (AttributeError, TypeError):
+                cls = type(args).__name__
+                log.warning(
+                    "Start default %s %s cannot be set on %s; keeping %r", _FLAG, val, cls, cur
+                )
             else:
-                opt = f"pass {_FLAG} {kept} to override or {START_DEFAULTS_ENV}=off to opt out"
-                log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
-                applied["prefill_decode_interval"] = val
-    with _STATE_LOCK:
-        entry["decided"] = True
-    return applied
+                try:
+                    if callable(validate := getattr(args, "validate_prefill_delay", None)):
+                        validate()
+                except BaseException as error:
+                    args.prefill_decode_interval = cur
+                    if not isinstance(error, ValueError):
+                        raise
+                    log.info("Skipping start default %s %s: %s", _FLAG, val, error)
+                else:
+                    opt = f"pass {_FLAG} {kept} to override or {START_DEFAULTS_ENV}=off to opt out"
+                    log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
+                    applied["prefill_decode_interval"] = val
+        with _STATE_LOCK:
+            for entry in entries:
+                entry.decided = True
+        return applied

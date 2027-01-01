@@ -11,6 +11,7 @@ import json
 import logging
 import pickle
 import sys
+import threading
 import weakref
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
@@ -607,10 +608,11 @@ def test_non_weakref_idempotency_survives_many_intervening_preparations(monkeypa
     )
     assert args.prefill_decode_interval is None
 
-    # 70 ephemeral SimpleNamespace calls neither evict caller-owned state nor retain global entries.
+    # 70 intervening preparations sharing state neither evict earlier entries nor leak globally.
     for _ in range(70):
         assert start_defaults.apply_start_defaults(
-            SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+            SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None),
+            state=state,
         ) == {"prefill_decode_interval": 2}
 
     assert (
@@ -623,12 +625,14 @@ def test_non_weakref_idempotency_survives_many_intervening_preparations(monkeypa
     assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
     assert start_defaults._LAUNCH_STATE.get() == ()
 
-    # 70 simultaneously live SimpleNamespace objects also keep the earlier decision intact.
+    # 70 simultaneously live SimpleNamespace objects in the same state keep the decision intact.
     live_others = [
         SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None) for _ in range(70)
     ]
     for other in live_others:
-        assert start_defaults.apply_start_defaults(other) == {"prefill_decode_interval": 2}
+        assert start_defaults.apply_start_defaults(other, state=state) == {
+            "prefill_decode_interval": 2
+        }
     assert (
         start_defaults.apply_start_defaults(
             args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
@@ -651,8 +655,11 @@ def test_non_weakref_idempotency_survives_many_intervening_preparations(monkeypa
     )
     for _ in range(70):
         other_slot = _SlottedServerArgs(prefill_decode_interval=0)
-        with start_defaults.launch_context(other_slot, ["--model", "org/m"]):
-            assert start_defaults.apply_start_defaults(other_slot) == {"prefill_decode_interval": 2}
+        with start_defaults.launch_context(other_slot, ["--model", "org/m"], state=state):
+            assert start_defaults.apply_start_defaults(other_slot, state=state) == {
+                "prefill_decode_interval": 2
+            }
+    assert len(state._entries) == 213
     assert start_defaults.apply_start_defaults(remembered, state=state) == {
         "prefill_decode_interval": 2
     }
@@ -772,6 +779,189 @@ def test_nested_launch_context_preserves_outer_provenance_and_shares_decision(
     assert start_defaults.apply_start_defaults(pre, state=pre_state) == {}
     assert pre.prefill_decode_interval == 0
     assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize(
+    "args_factory",
+    [
+        lambda interval: SimpleNamespace(
+            disaggregation_mode="null", prefill_decode_interval=interval
+        ),
+        lambda interval: _SlottedServerArgs(prefill_decode_interval=interval),
+    ],
+)
+def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenance(
+    monkeypatch, args_factory
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    # Decision made inside launch_context(args) reaches explicitly supplied state outside it.
+    state = start_defaults.StartDefaultsState()
+    scoped_first = args_factory(None)
+    with start_defaults.launch_context(scoped_first):
+        assert (
+            start_defaults.apply_start_defaults(
+                scoped_first, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+            )
+            == {}
+        )
+    assert (
+        start_defaults.apply_start_defaults(
+            scoped_first, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert scoped_first.prefill_decode_interval is None
+
+    # Decision recorded in state outside launch_context is respected inside an active context.
+    unscoped_first = args_factory(None)
+    assert (
+        start_defaults.apply_start_defaults(
+            unscoped_first, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+        )
+        == {}
+    )
+    with start_defaults.launch_context(unscoped_first, ["--model", "org/m"]):
+        assert (
+            start_defaults.apply_start_defaults(
+                unscoped_first, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+            )
+            == {}
+        )
+        assert (
+            start_defaults.apply_start_defaults(
+                unscoped_first, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
+        )
+    assert unscoped_first.prefill_decode_interval is None
+
+    # CLI omission provenance stays scoped to launch_context and never leaks into supplied state.
+    scoped_only = args_factory(0)
+    with start_defaults.launch_context(scoped_only, ["--model", "org/m"], state=state):
+        pass
+    assert start_defaults.apply_start_defaults(scoped_only, state=state) == {}
+    assert scoped_only.prefill_decode_interval == 0
+
+    pre_explicit = args_factory(0)
+    start_defaults.remember_cli_argv(pre_explicit, ["--prefill-decode-interval=0"], state=state)
+    with start_defaults.launch_context(pre_explicit, ["--model", "org/m"]):
+        pass
+    assert start_defaults.apply_start_defaults(pre_explicit, state=state) == {}
+    assert pre_explicit.prefill_decode_interval == 0
+
+    # Validation failure inside launch_context leaves supplied state undecided and unscoped.
+    def fail_once() -> None:
+        raise RuntimeError("boom")
+
+    failing = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=0,
+        validate_prefill_delay=fail_once,
+    )
+    with (
+        start_defaults.launch_context(failing, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        start_defaults.apply_start_defaults(failing, state=state)
+    assert failing.prefill_decode_interval == 0
+    assert start_defaults.apply_start_defaults(failing, state=state) == {}
+    assert failing.prefill_decode_interval == 0
+
+    # Weakrefable args never populate StartDefaultsState.
+    weak_state = start_defaults.StartDefaultsState()
+    weak_args = _ServerArgs(prefill_decode_interval=0)
+    with start_defaults.launch_context(weak_args, ["--model", "org/m"], state=weak_state):
+        assert start_defaults.apply_start_defaults(weak_args, state=weak_state) == {
+            "prefill_decode_interval": 2
+        }
+    assert weak_state._entries == {}
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize("mode", ["weakref", "state", "cross_scope"])
+def test_concurrent_apply_serializes_per_argument_through_validation_rollback(monkeypatch, mode):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise RuntimeError("transient validation error")
+
+    if mode == "weakref":
+
+        @dataclasses.dataclass
+        class _ConcurrentArgs(_NullableIntervalArgs):
+            def validate_prefill_delay(self) -> None:
+                validate()
+
+        args: object = _ConcurrentArgs(prefill_decode_interval=None)
+        state = None
+    else:
+        args = SimpleNamespace(
+            disaggregation_mode="null",
+            prefill_decode_interval=None,
+            validate_prefill_delay=validate,
+        )
+        state = start_defaults.StartDefaultsState()
+
+    other = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    first_error: list[BaseException] = []
+    second_result: list[dict[str, object]] = []
+    second_started = threading.Event()
+    second_done = threading.Event()
+
+    def run_first() -> None:
+        try:
+            if mode == "cross_scope":
+                with start_defaults.launch_context(args):
+                    start_defaults.apply_start_defaults(args, state=state)
+            else:
+                start_defaults.apply_start_defaults(args, state=state)
+        except BaseException as exc:  # noqa: BLE001
+            first_error.append(exc)
+
+    def run_second() -> None:
+        second_started.set()
+        second_result.append(start_defaults.apply_start_defaults(args, state=state))
+        second_done.set()
+
+    t1 = threading.Thread(target=run_first)
+    t2 = threading.Thread(target=run_second)
+    try:
+        t1.start()
+        assert entered.wait(timeout=5.0)
+        # Disjoint argument sharing the same state proceeds without waiting on args.
+        assert start_defaults.apply_start_defaults(other, state=state) == {
+            "prefill_decode_interval": 2
+        }
+        t2.start()
+        assert second_started.wait(timeout=5.0)
+        assert not second_done.wait(timeout=0.05)
+    finally:
+        release.set()
+        t1.join(timeout=5.0)
+        if t2.ident is not None:
+            t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(first_error) == 1 and isinstance(first_error[0], RuntimeError)
+    assert second_result == [{"prefill_decode_interval": 2}]
+    assert args.prefill_decode_interval == 2
+    assert calls == 2
+    assert start_defaults.apply_start_defaults(args, state=state) == {}
+    assert calls == 2
 
 
 def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
