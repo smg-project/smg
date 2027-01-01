@@ -253,6 +253,16 @@ const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 const STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+const MAX_TIMER_DURATION: Duration = Duration::from_secs(31_536_000);
+
+fn bounded_delay(delay: Duration) -> Duration {
+    delay.min(MAX_TIMER_DURATION)
+}
+
+fn deadline_after(now: Instant, delay: Duration) -> Instant {
+    now.checked_add(bounded_delay(delay)).unwrap_or(now)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     debounce: Duration,
@@ -263,7 +273,10 @@ struct Timing {
 
 impl Timing {
     fn retry_delay(&self, failures: u32) -> Duration {
-        let cap = self.resync_period.max(self.min_retry_delay);
+        let cap = self
+            .resync_period
+            .max(self.min_retry_delay)
+            .min(MAX_TIMER_DURATION);
         self.min_retry_delay
             .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
             .min(cap)
@@ -388,8 +401,10 @@ async fn drive<E, R>(
     R: FnMut(bool) -> Reconciled,
 {
     let mut listed = vec![false; watches];
-    let period = timing.resync_period.max(Duration::from_millis(1));
-    let mut resync = tokio::time::interval_at(Instant::now() + period, period);
+    let period = timing
+        .resync_period
+        .clamp(Duration::from_millis(1), MAX_TIMER_DURATION);
+    let mut resync = tokio::time::interval_at(deadline_after(Instant::now(), period), period);
     resync.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut pending: Option<Instant> = None;
     // The status pass in flight; at most one runs at a time.
@@ -415,7 +430,8 @@ async fn drive<E, R>(
                             *listed = true;
                         }
                     }
-                    pending.get_or_insert_with(|| Instant::now() + timing.debounce);
+                    pending
+                        .get_or_insert_with(|| deadline_after(Instant::now(), timing.debounce));
                 }
                 None => {
                     warn!("gateway API watches ended; the compiled state is no longer updated");
@@ -427,12 +443,14 @@ async fn drive<E, R>(
                 if ok {
                     failures = 0;
                     if rewrite {
-                        pending.get_or_insert_with(|| Instant::now() + timing.debounce);
+                        pending.get_or_insert_with(|| {
+                            deadline_after(Instant::now(), timing.debounce)
+                        });
                     }
                 } else {
                     failures = failures.saturating_add(1);
                     let delay = timing.retry_delay(failures);
-                    retry_at = Some(Instant::now() + delay);
+                    retry_at = Some(deadline_after(Instant::now(), delay));
                     debug!(failures, ?delay, "status pass failed; retrying after backoff");
                 }
                 rewrite = false;
@@ -840,6 +858,105 @@ mod tests {
             timing(MIN_RETRY_DELAY, Duration::ZERO).retry_delay(4),
             MIN_RETRY_DELAY
         );
+    }
+
+    #[test]
+    fn bounded_delay_and_retry_delay_clamp_extreme_durations() {
+        assert_eq!(
+            bounded_delay(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(bounded_delay(Duration::MAX), MAX_TIMER_DURATION);
+        assert_eq!(
+            timing(MIN_RETRY_DELAY, Duration::MAX).retry_delay(u32::MAX),
+            MAX_TIMER_DURATION
+        );
+        assert_eq!(
+            timing(Duration::MAX, Duration::MAX).retry_delay(1),
+            MAX_TIMER_DURATION
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_bounds_extreme_resync_debounce_and_retry_durations_without_panicking() {
+        let (polled_tx, polled_rx) = oneshot::channel::<()>();
+        let mut polled_tx = Some(polled_tx);
+        let mut step = 0u8;
+        let (shutdown, stop) = oneshot::channel::<()>();
+        let driver = drive(
+            stream::poll_fn(move |_cx| match step {
+                0 => {
+                    step = 1;
+                    std::task::Poll::Ready(Some(Change::Listed(0)))
+                }
+                1 => {
+                    step = 2;
+                    std::task::Poll::Ready(Some(Change::Changed))
+                }
+                _ => {
+                    if let Some(tx) = polled_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    std::task::Poll::Pending
+                }
+            }),
+            1,
+            Timing {
+                debounce: Duration::MAX,
+                resync_period: Duration::MAX,
+                write_timeout: Duration::from_secs(3600),
+                min_retry_delay: Duration::MAX,
+            },
+            Arc::new(AlwaysLeader),
+            |_| Reconciled {
+                changed: true,
+                writes: Vec::new(),
+            },
+            async move {
+                let _ = stop.await;
+            },
+        );
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(driver, async move {
+                polled_rx.await.unwrap();
+                shutdown.send(()).unwrap();
+            })
+        })
+        .await
+        .expect("the loop did not shut down");
+
+        let (failed_tx, failed_rx) = oneshot::channel::<()>();
+        let failed_tx = std::sync::Mutex::new(Some(failed_tx));
+        run_script(
+            Timing {
+                debounce: Duration::ZERO,
+                resync_period: Duration::MAX,
+                write_timeout: Duration::from_secs(3600),
+                min_retry_delay: Duration::MAX,
+            },
+            move || {
+                let tx = failed_tx.lock().unwrap().take();
+                vec![write(async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    Err(conflict())
+                })]
+            },
+            |mut script| async move {
+                script.send(Change::Listed(0));
+                assert!(script.next_reconcile().await.0);
+                failed_rx.await.unwrap();
+                tokio::task::yield_now().await;
+                script.send(Change::Changed);
+                assert!(
+                    !script.next_reconcile().await.0,
+                    "backoff keeps retry_at armed without panicking"
+                );
+                script.stop();
+            },
+        )
+        .await;
     }
 
     #[test]
