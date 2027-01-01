@@ -710,6 +710,26 @@ fn enforce_bounds_scans_once_in_bounds_and_respects_exact_caps() {
         0,
         "count eviction drops old, byte eviction then drops oversized big"
     );
+
+    // Count eviction alone clears the byte cap, so the refreshed total must spare the survivor.
+    let refresh_asm = ChunkAssembler::with_limits(1, 2 * size_of::<Option<Bytes>>() + 10);
+    refresh_asm.assemblies.insert(
+        ("peer".into(), "old".into()),
+        AssemblyState {
+            generation: 1,
+            received_count: 1,
+            payload_bytes: 100,
+            chunks: vec![Some(Bytes::from(vec![0u8; 100])), None],
+            created_at: Instant::now() - Duration::from_secs(10),
+        },
+    );
+    assert!(refresh_asm
+        .receive_chunk("peer", "new", 1, 0, 2, Bytes::from(vec![0u8; 10]))
+        .is_none());
+    assert_eq!(refresh_asm.in_flight(), 1);
+    assert!(refresh_asm
+        .assemblies
+        .contains_key(&("peer".into(), "new".into())));
 }
 
 #[test]

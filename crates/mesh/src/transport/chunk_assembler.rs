@@ -105,8 +105,7 @@ impl ChunkAssembler {
         }
     }
 
-    /// Returns fragments only if the generation is still complete when removed; newer generations
-    /// replace, older ones are ignored.
+    /// Returns fragments once a generation's last chunk arrives; newer replace, older are ignored.
     pub fn receive_chunk(
         &self,
         peer_id: &str,
@@ -155,8 +154,8 @@ impl ChunkAssembler {
         None
     }
 
-    /// Exclude complete entries from the bound checks and evictions here while `receive_chunk`
-    /// takes them.
+    /// `receive_chunk` removes an assembly under the shard lock that completed it, so every entry
+    /// seen here is incomplete; the `!is_complete()` checks below are defensive guards.
     fn enforce_bounds(&self) {
         let (mut count, mut bytes) = self.incomplete_stats();
         while count > self.max_concurrent {
@@ -212,8 +211,7 @@ impl ChunkAssembler {
     }
 
     /// Keys are collected first: removing during `DashMap` iteration can deadlock on a shard lock.
-    /// Recheck on removal: a concurrent receive may have started a fresh generation or completed
-    /// one that `receive_chunk` is about to take.
+    /// Recheck on removal: a concurrent receive may have started a fresh generation.
     pub fn gc(&self, timeout: Duration) {
         let expired = self.collect_expired(timeout);
         self.remove_stale(&expired, timeout);
