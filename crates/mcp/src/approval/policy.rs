@@ -54,37 +54,7 @@ impl Serialize for PolicyDecision {
 
 impl<'de> Deserialize<'de> for PolicyDecision {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{self, MapAccess, Visitor};
-
-        struct PolicyDecisionVisitor;
-
-        impl<'de> Visitor<'de> for PolicyDecisionVisitor {
-            type Value = PolicyDecision;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("\"allow\", \"deny\", or {\"deny_with_reason\": \"...\"}")
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                match v {
-                    "allow" => Ok(PolicyDecision::Allow),
-                    "deny" => Ok(PolicyDecision::Deny),
-                    _ => Err(E::unknown_variant(v, &["allow", "deny"])),
-                }
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                if let Some(key) = map.next_key::<&str>()? {
-                    if key == "deny_with_reason" {
-                        let reason: String = map.next_value()?;
-                        return Ok(PolicyDecision::DenyWithReason(Arc::from(reason)));
-                    }
-                }
-                Err(de::Error::custom("expected deny_with_reason key"))
-            }
-        }
-
-        deserializer.deserialize_any(PolicyDecisionVisitor)
+        PolicyDecisionConfig::deserialize(deserializer).map(Self::from)
     }
 }
 
