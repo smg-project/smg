@@ -421,7 +421,7 @@ impl StageRegistry {
     }
 
     /// Standalone host estimates its share from own in-flight over reported running and waiting,
-    /// warning once after 30 s below 60% beside shared workers.
+    /// warning once after 30 s below 60% beside shared workers. `share: auto` enforces it.
     #[must_use]
     pub fn finding_share(mut self) -> Self {
         self.finds_share = true;

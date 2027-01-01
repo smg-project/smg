@@ -484,14 +484,31 @@ The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that 
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
+A host that says `finding_share` finds its share instead, from its own requests in flight over the running and waiting its workers report, each summed over a 5 s window.
 The standalone service takes the word and judges at the whole share, as it does under a number, and says no such line.
 
 An SMG gateway states its count where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`).
 It counts the Ready router pods under that selector that are not terminating, else the mesh's live members once per address; never under 1.
 Its `/readiness` then answers 503 until a first count is in force, where an admission that a binding names follows the count.
-Any other gateway states none, so it is one host alone under its own spec: one with neither a mesh nor a router selector, or one under a controller's address.
+A gateway with neither finds its share as above.
+One under a controller's address is one host alone under its own spec.
 
-The gateway cases [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half) measure a rate limit across two such gateways under `auto` and a numbered share.
+A host that finds its share takes the whole until a window's reported running and waiting average 16 or more.
+Each window spans at least 5 s across two or more snapshots and sets the share to own in-flight over reported total, clamped to 1/64 through 1.
+A window with no own traffic keeps the current share, and caps shares above 0.5 to 0.5 after 30 s beside busy peers.
+A window under 16 keeps the share unless own traffic shows a higher ratio, and no single load snapshot moves it.
+
+A gateway joining saturated peers under long requests ramps its own count slowly, so it temporarily refuses more than its peers while settling.
+During that ramp, the gateways' shares stay near one, and scale-down settles faster once a peer leaves.
+The ratio is summed across all workers in the gateway's registry, so gateways fronting different model subsets should state an explicit share.
+During a lull under 16 in flight, solo sends can lift a gateway's share back toward one.
+For frequent scale-out under heavy overload, state a count with a selector or mesh, or run a controller.
+
+A standalone gateway warns once where its own requests stay under 60% of that reported total for 30 s while sending traffic.
+The warning gives the count of gateways that the ratio suggests, and names the controller that places for all of them.
+It warns again only after the ratio rises to 60%.
+
+The gateway cases [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) (under 16 in flight) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half) measure a rate limit across two standalone gateways.
 
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
 A gateway with no count yet reads not ready there, where an admission that a binding names follows the count.

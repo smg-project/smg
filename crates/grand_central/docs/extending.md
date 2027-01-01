@@ -77,8 +77,8 @@ Over any other it refuses the field as not in this build.
 | `sending_copies` | It asks `InProcess::copied_under` at a request's first send, and sends the copy to a worker that a second engine under `PolicySpec::for_copies` picks. [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) has the steps. | `shadow` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
-| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
-| `finding_share` | It counts worker load on every route (as in `counting_worker_load`), hands in its load feed (`set_loads`, publishing at least every 25 s), and runs the engine's task. | No field. Estimates share from own in-flight over reported running and waiting, warning after 30 s under 60% (gaps over 25 s reset timers); ignored beside `stating_hosts` or copies. |
+| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` or `finding_share`, the host takes the whole. |
+| `finding_share` | It counts worker load on every route (as in `counting_worker_load`), hands in its load feed (`set_loads`, publishing at least every 25 s), and runs the engine's task. | `share: auto` follows own in-flight over reported running and waiting at 16 in flight (gaps over 25 s reset timers), warning under 60%; ignored beside `stating_hosts` or copies. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `labels` on a binding. |
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
@@ -105,8 +105,10 @@ The service holds no worker load guards and clears `counting_worker_load` and `a
 `stating_tenants` is said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.
 Every catalog accepts a binding's `match.priority`, which reads the [band after the tenant's cap](policy-spec.md#tenants).
+
 The SMG gateway's own table says `stating_hosts` where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`), and the standalone service does not say it.
-The reader of a controller's pushes says it for its host: [A pushed policy spec](service.md#a-pushed-policy-spec) has the rule.
+With neither and no controller address, the gateway says `finding_share` instead.
+The reader of a controller's pushes says `stating_hosts` for its host: [A pushed policy spec](service.md#a-pushed-policy-spec) has the rule.
 
 `asking_by_placing_calls` is a sum.
 It says each word the placing calls keep with nothing more asked of their host.

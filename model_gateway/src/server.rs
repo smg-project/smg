@@ -2576,10 +2576,16 @@ async fn build_app_context(
 }
 
 fn stages_of_the_count(config: &ServerConfig, own: Option<StageRegistry>) -> Option<StageRegistry> {
-    if !config.count_source().is_own() {
+    let source = config.count_source();
+    if source == CountSource::Controller {
         return own;
     }
-    Some(own.unwrap_or_else(StageRegistry::builtin).stating_hosts())
+    let stages = own.unwrap_or_else(StageRegistry::builtin);
+    Some(if source.is_own() {
+        stages.stating_hosts()
+    } else {
+        stages.finding_share()
+    })
 }
 
 pub(crate) fn policy_spec_checked(

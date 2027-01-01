@@ -44,7 +44,7 @@ fn part_of(load_limits: &LoadLimits) -> f64 {
 }
 
 fn turned(room: &Room, hosts: u32, now: Instant) {
-    room.admitted.turn(|| hosts, &room.clock, now);
+    room.admitted.turn(|| f64::from(hosts), &room.clock, now);
     room.admitted.swept(&room.clock, now);
 }
 
@@ -120,7 +120,7 @@ fn until_a_count_is_stated_the_gateway_passes_one_request() {
     let part = Part::of(&request(-100));
     assert_eq!(part_of(&room.load_limits), 0.0);
     assert_eq!(room.admitted.hosts(), 0);
-    room.admitted.turn(|| 0, &room.clock, start);
+    room.admitted.turn(|| 0.0, &room.clock, start);
     assert_eq!(room.admitted.hosts(), 0, "no count is stated");
     assert!(room.admitted.awaits_hosts());
     assert_eq!(part_of(&room.load_limits), 0.0);
@@ -271,7 +271,7 @@ fn a_pick_uses_a_smaller_share_before_the_next_restate() {
     for key in 1..=2 {
         assert!(room.pick(key, 0, sized(0)));
     }
-    room.admitted.turn(|| 4, &room.clock, start);
+    room.admitted.turn(|| 4.0, &room.clock, start);
     assert!(has_room(&room, 0));
     assert!(room.pick(3, 0, sized(0)));
     assert!(!has_room(&room, 0), "three of twelve at four hosts");

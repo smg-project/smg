@@ -126,6 +126,28 @@ fn a_turn_states_each_amount_over_the_count_itself() {
 }
 
 #[test]
+fn a_found_share_under_one_states_each_amount_at_that_part() {
+    let limit = Limit::new(RateLimitBy::Admission, Some(90), Some(64_000), 1.0);
+    let limit = limit.bursting(7).following();
+    for share in [0.5_f64, 0.875] {
+        limit.turn(share, 0);
+        let hosts = 1.0 / share;
+        for amount in &limit.budget.0 {
+            let whole = amount.stated / hosts * SLACK;
+            let bucket = amount.stated * 7.0 / (MINUTE_SECS * hosts) * SLACK;
+            assert_eq!(amount.whole.get().to_bits(), whole.to_bits(), "{share}");
+            assert_eq!(amount.bucket.get().to_bits(), bucket.to_bits(), "{share}");
+        }
+    }
+    for (share, part) in [(0.5_f64, 32_000), (0.875, 56_000)] {
+        let limit = awaiting(64_000, 60);
+        limit.turn(share, 0);
+        assert_eq!(hint(&limit, part, MINUTE), None, "the part at {share}");
+        assert!(hint(&limit, 1, MINUTE).is_some(), "and no more at {share}");
+    }
+}
+
+#[test]
 fn an_amount_that_the_count_divides_whole_holds_that_whole_number() {
     let limit = Limit::new(RateLimitBy::Admission, Some(98), None, 1.0);
     let limit = limit.enforcing(true).following();
@@ -247,7 +269,7 @@ fn a_bucket_among_hosts_holds_no_whole_request_over_its_part() {
         amounts[0] = Some(requests);
         let built = Budget::of(amounts, 1.0);
         for seconds in 1..=60_u32 {
-            let bucket = built.among(hosts, seconds).0[0].bucket.get();
+            let bucket = built.among(f64::from(hosts), seconds).0[0].bucket.get();
             let (sixtieths, over) = if seconds < 60 {
                 (
                     u64::from(requests) * u64::from(seconds),

@@ -1,7 +1,7 @@
 //! Self-found `share: auto` estimator for standalone gateways without a host count.
 
 use std::{
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::Ordering::{Relaxed, Release},
     time::{Duration, Instant},
 };
 
@@ -178,7 +178,9 @@ impl InProcess {
             return;
         }
         found.last_pub = latest_pub;
-        let _ = found.read(own, reported, partial, now);
+        if let Some(share) = found.read(own, reported, partial, now) {
+            self.found_share.store(share.to_bits(), Release);
+        }
     }
 
     #[cfg(test)]

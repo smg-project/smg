@@ -240,6 +240,7 @@ pub struct InProcess {
     #[cfg(feature = "follower")]
     digest: Arc<DigestInForce>,
     sheds: Box<sheds::Sheds>,
+    found_share: AtomicU64,
     found_seen: AtomicU64,
     found: Mutex<found_share::FoundShare>,
 }
@@ -727,10 +728,15 @@ impl InProcess {
             #[cfg(feature = "follower")]
             digest,
             sheds: sheds::Sheds::new(),
+            found_share: AtomicU64::new(1.0_f64.to_bits()),
             found_seen: AtomicU64::new(task::UNSEEN),
             found: Mutex::default(),
         };
         engine.keep_bookings(&engine.document.load());
+        let first = engine.document.load_full();
+        if first.spec.engine().admitted().is_some_and(|on| on.finds) {
+            engine.follow_hosts(&first, Instant::now());
+        }
         engine
     }
 

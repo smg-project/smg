@@ -1207,7 +1207,17 @@ impl InProcess {
     pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.share_first(&self.first);
-            admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
+            admitted.turn(
+                || {
+                    if admitted.finds {
+                        f64::from_bits(self.found_share.load(Acquire))
+                    } else {
+                        f64::from(self.hosts.load(Acquire))
+                    }
+                },
+                &self.clock,
+                now,
+            );
         }
     }
 

@@ -398,8 +398,8 @@ A gateway counts the Ready gateway pods, not terminating, that its `--router-sel
 Without a selector it counts its mesh's live members once per address, itself among them.
 
 A gateway with neither a router selector nor a mesh states no count.
-It is then one gateway alone: it takes the whole, and it says so in one line when it starts.
-Its operator writes a number where several such gateways run.
+In the target design it takes the whole; here it finds its share from workers' load at 16 in flight and logs that at start.
+Its operator writes a number where several such gateways must hold fixed parts.
 
 Under a controller, the controller tells each gateway the count.
 
@@ -1111,7 +1111,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Eviction | `preemptible` sets how far eviction reaches, and an embedded host requeues eligible requests before first byte. The SMG gateway and controller never requeue and read `always` as `before_first_byte`. | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | A rate limit | A named tenant may override any amount that its limit states. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It counts under one shared fallback budget of the limit's default amounts (and tenants past 65,536 share another). | It counts under one budget that such requests share. |
-| Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
+| Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other finds it from its workers' load. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`, or `refuse_when_all_overloaded` on the filter `has-capacity`. | `refuse_when_all_overloaded`, on the filter alone. |
 | A request that is sent anyway, where every worker is overloaded | Past the overload veto the profile's scorers and picker choose; fewest requests in flight remains past the liveness veto, for a sessions rule, or under an assignment picker. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. Beside `--policy-spec` the gateway refuses the prefill line's three. The decode line stands, so a request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
