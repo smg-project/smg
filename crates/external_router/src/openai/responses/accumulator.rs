@@ -1,10 +1,29 @@
 use std::{borrow::Cow, collections::HashSet};
 
 use openai_protocol::event_types::{OutputItemEvent, ResponseEvent};
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
 use super::common::{extract_output_index, get_event_type, parse_sse_block};
+
+#[cfg(test)]
+thread_local! {
+    static DOM_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Deserialize)]
+struct EventTypeProbe<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Option<&'a str>,
+}
+
+fn take_field(parsed: &mut Cow<'_, Value>, key: &str) -> Option<Value> {
+    match parsed {
+        Cow::Owned(value) => value.get_mut(key).map(Value::take),
+        Cow::Borrowed(value) => value.get(key).cloned(),
+    }
+}
 
 pub(crate) struct StreamingResponseAccumulator {
     initial_response: Option<Value>,
@@ -42,6 +61,19 @@ impl StreamingResponseAccumulator {
         if data.trim().is_empty() {
             return;
         }
+        match event_name {
+            Some(name) if !self.wants_event(name) => return,
+            None => {
+                if let Ok(probe) = serde_json::from_str::<EventTypeProbe>(data) {
+                    if !probe.event_type.is_some_and(|t| self.wants_event(t)) {
+                        return;
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        #[cfg(test)]
+        DOM_PARSES.set(DOM_PARSES.get() + 1);
         match serde_json::from_str::<Value>(data) {
             Ok(parsed) => self.record_event(event_name, Cow::Owned(parsed)),
             Err(err) => warn!("Failed to parse streaming event JSON: {}", err),
@@ -168,23 +200,30 @@ impl StreamingResponseAccumulator {
         self.ingest_event(event_name, &data);
     }
 
-    fn record_event(&mut self, event_name: Option<&str>, parsed: Cow<'_, Value>) {
+    fn wants_event(&self, event_type: &str) -> bool {
+        matches!(
+            event_type,
+            ResponseEvent::COMPLETED | OutputItemEvent::DONE | "response.error"
+        ) || (event_type == ResponseEvent::CREATED && self.initial_response.is_none())
+    }
+
+    fn record_event(&mut self, event_name: Option<&str>, mut parsed: Cow<'_, Value>) {
         match get_event_type(event_name, &parsed) {
             ResponseEvent::CREATED if self.initial_response.is_none() => {
-                if let Some(response) = parsed.get("response") {
-                    self.initial_response = Some(response.clone());
+                if let Some(response) = take_field(&mut parsed, "response") {
+                    self.initial_response = Some(response);
                 }
             }
             ResponseEvent::COMPLETED => {
-                if let Some(response) = parsed.get("response") {
-                    self.completed_response = Some(response.clone());
+                if let Some(response) = take_field(&mut parsed, "response") {
+                    self.completed_response = Some(response);
                 }
             }
             OutputItemEvent::DONE => {
-                if let (Some(index), Some(item)) =
-                    (extract_output_index(&parsed), parsed.get("item"))
-                {
-                    self.output_items.push((index, item.clone()));
+                if let Some(index) = extract_output_index(&parsed) {
+                    if let Some(item) = take_field(&mut parsed, "item") {
+                        self.output_items.push((index, item));
+                    }
                 }
             }
             "response.error" => {
@@ -195,7 +234,7 @@ impl StreamingResponseAccumulator {
     }
 
     fn build_fallback_response(&mut self) -> Option<Value> {
-        let mut response = self.initial_response.clone()?;
+        let mut response = self.initial_response.take()?;
 
         if let Some(obj) = response.as_object_mut() {
             obj.insert("status".to_string(), Value::String("completed".to_string()));
@@ -212,3 +251,7 @@ impl StreamingResponseAccumulator {
         Some(response)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/openai/responses/accumulator/tests.rs"]
+mod tests;
