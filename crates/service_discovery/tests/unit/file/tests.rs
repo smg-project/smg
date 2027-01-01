@@ -708,3 +708,34 @@ fn export_manifest_preserves_operator_bootstrap_port_label_without_pinning_disco
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn timers_clamp_zero_check_interval_and_tick_cleanly() {
+    let min = Duration::from_millis(1);
+    for input in [Duration::ZERO, Duration::from_nanos(1), min] {
+        let mut timers = Timers::new(input);
+        assert_eq!(timers.tick.period(), min, "{input:?}");
+        let start = time::Instant::now();
+        timers.tick.tick().await;
+        timers.tick.tick().await;
+        assert_eq!(start.elapsed(), min, "{input:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timers_clamp_huge_check_interval_and_preserve_in_range_periods() {
+    let max = Duration::from_secs(31_536_000);
+    for (input, expected) in [
+        (Duration::MAX, max),
+        (max + Duration::from_nanos(1), max),
+        (max, max),
+        (Duration::from_secs(5), Duration::from_secs(5)),
+    ] {
+        let mut timers = Timers::new(input);
+        assert_eq!(timers.tick.period(), expected, "{input:?}");
+        let start = time::Instant::now();
+        timers.tick.tick().await;
+        timers.tick.tick().await;
+        assert_eq!(start.elapsed(), expected, "{input:?}");
+    }
+}

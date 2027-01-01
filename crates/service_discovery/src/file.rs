@@ -302,6 +302,12 @@ async fn read_manifest(config: &FileProviderConfig) -> Result<DesiredState, Mani
 }
 
 const REWATCH: Duration = Duration::from_secs(1);
+const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(31_536_000);
+
+fn clamp_check_interval(check_interval: Duration) -> Duration {
+    check_interval.clamp(MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL)
+}
 
 /// The tick stays because a change notification can be lost or never come, such as a manifest
 /// behind a symlink or on a network filesystem.
@@ -343,7 +349,7 @@ struct Timers {
 
 impl Timers {
     fn new(check_interval: Duration) -> Self {
-        let mut tick = time::interval(check_interval);
+        let mut tick = time::interval(clamp_check_interval(check_interval));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         let mut rewatch = time::interval(REWATCH);
         rewatch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
