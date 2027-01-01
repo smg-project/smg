@@ -122,6 +122,18 @@ impl VllmLayout {
 /// decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
 
+/// Whether a JSON object sets `"do_remote_prefill": true`, skipping other fields without
+/// allocating a `serde_json::Value` DOM.
+pub fn kv_transfer_json_has_remote_prefill(json: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RemotePrefillFlag {
+        #[serde(default)]
+        do_remote_prefill: bool,
+    }
+    json.trim_start().starts_with('{')
+        && serde_json::from_str::<RemotePrefillFlag>(json).is_ok_and(|flag| flag.do_remote_prefill)
+}
+
 fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
     request
         .sampling_params
@@ -147,10 +159,21 @@ impl EngineProtocol for VllmProtocol {
     }
 
     fn prompt_tokens(request: &Self::Request) -> u64 {
-        request
+        if request.abort_immediately {
+            return 0;
+        }
+        let len = request
             .prompt_token_ids
             .as_ref()
-            .map_or(0, |ids| ids.len() as u64)
+            .map_or(0, |ids| ids.len() as u64);
+        let skips_kv = request.sampling_params.as_ref().is_some_and(|params| {
+            params.prompt_logprobs.is_some() || params.skip_reading_prefix_cache == Some(true)
+        });
+        if transfer_flag(request, "do_remote_prefill") && !skips_kv {
+            len.min(1)
+        } else {
+            len
+        }
     }
 
     fn reported_every_step(_request: &Self::Request) -> bool {
@@ -533,6 +556,117 @@ mod tests {
                 served,
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn prompt_tokens_bounds_pd_decode_and_immediate_abort() {
+        use std::collections::HashMap;
+
+        use crate::protocol::vllm::sampling::EngineCoreSamplingParams;
+
+        let with_kv = |len: Option<usize>,
+                       kv: serde_json::Value,
+                       prompt_logprobs: Option<i32>,
+                       skip_cache: Option<bool>,
+                       abort_immediately: bool| EngineCoreRequest {
+            request_id: "r".to_string(),
+            prompt_token_ids: len.map(|n| vec![1; n]),
+            sampling_params: Some(EngineCoreSamplingParams {
+                prompt_logprobs,
+                skip_reading_prefix_cache: skip_cache,
+                extra_args: Some(HashMap::from([("kv_transfer_params".to_string(), kv)])),
+                ..EngineCoreSamplingParams::default()
+            }),
+            abort_immediately,
+            ..EngineCoreRequest::default()
+        };
+
+        let regular = EngineCoreRequest {
+            request_id: "plain".to_string(),
+            prompt_token_ids: Some(vec![1; 500]),
+            ..EngineCoreRequest::default()
+        };
+        assert_eq!(VllmProtocol::prompt_tokens(&regular), 500);
+
+        let prefill = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_decode": true, "do_remote_prefill": false }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&prefill), 500);
+
+        let decode = with_kv(
+            Some(32_000),
+            serde_json::json!({ "do_remote_prefill": true, "do_remote_decode": false }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&decode), 1);
+
+        let empty_decode = with_kv(
+            Some(0),
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&empty_decode), 0);
+
+        let none_decode = with_kv(
+            None,
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&none_decode), 0);
+
+        let scored_decode = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_prefill": true }),
+            Some(0),
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&scored_decode), 500);
+
+        let skip_cache_decode = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            Some(true),
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&skip_cache_decode), 500);
+
+        let notice = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&notice), 0);
+
+        assert!(kv_transfer_json_has_remote_prefill(
+            r#"  {"do_remote_prefill":true,"remote_block_ids":[1,2,3]}"#
+        ));
+        for rejected in [
+            "",
+            "[true]",
+            "true",
+            "{}",
+            r#"{"do_remote_prefill":false}"#,
+            r#"{"do_remote_prefill":"true"}"#,
+            r#"{"do_remote_prefill":null}"#,
+            r#"{"do_remote_prefill":true,"bad":"#,
+            r#"{"do_remote_prefill":true} trailing"#,
+        ] {
+            assert!(!kv_transfer_json_has_remote_prefill(rejected), "{rejected}");
         }
     }
 }

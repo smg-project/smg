@@ -9,6 +9,7 @@ mod model_label;
 mod outcome;
 mod pair_outcome;
 mod partition;
+mod prefill_connect_tried;
 mod pretokenized;
 mod rate_limit_reserve;
 mod refusal_lines;

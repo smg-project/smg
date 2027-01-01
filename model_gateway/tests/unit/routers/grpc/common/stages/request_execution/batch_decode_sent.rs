@@ -364,6 +364,7 @@ async fn unkeyed_stated_sequential_pd_batch_consumes_behind_when_prefill_owes_no
             headers: None,
             wire: wire_constraint(RuntimeType::Vllm),
             tried: &[],
+            attempt: None,
             guards: &mut guards,
             moved: &mut moved,
         });
@@ -486,6 +487,7 @@ async fn unkeyed_stated_sequential_pd_batch_preserves_per_subrequest_refusal_and
             headers: None,
             wire: wire_constraint(runtime),
             tried: &[],
+            attempt: None,
             guards: &mut guards,
             moved: &mut moved,
         });
@@ -550,6 +552,7 @@ async fn owed_send_sequential_pd_batch_sends_decode_once_without_double_charging
         headers: None,
         wire: wire_constraint(RuntimeType::Vllm),
         tried: &[],
+        attempt: None,
         guards: &mut guards,
         moved: &mut moved,
     });
@@ -665,6 +668,7 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         headers: None,
         wire: wire_constraint(RuntimeType::Vllm),
         tried: &[],
+        attempt: None,
         guards: &mut guards,
         moved: &mut moved,
     });
@@ -729,6 +733,7 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         headers: None,
         wire: wire_constraint(RuntimeType::Vllm),
         tried: &[],
+        attempt: None,
         guards: &mut guards,
         moved: &mut moved,
     });
@@ -821,6 +826,7 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
             headers: None,
             wire: wire_constraint(RuntimeType::Vllm),
             tried: &[],
+            attempt: None,
             guards: &mut guards,
             moved: &mut moved,
         });
