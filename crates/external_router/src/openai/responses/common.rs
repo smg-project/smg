@@ -98,11 +98,14 @@ impl ChunkProcessor {
             s = stripped;
         }
         self.pending.reserve(s.len());
+        let bytes = s.as_bytes();
         let mut start = 0;
-        for pos in memchr::memmem::find_iter(s.as_bytes(), b"\r\n") {
-            self.pending.push_str(&s[start..pos]);
-            self.pending.push('\n');
-            start = pos + 2;
+        for pos in memchr::memchr_iter(b'\r', bytes) {
+            if bytes.get(pos + 1) == Some(&b'\n') {
+                self.pending.push_str(&s[start..pos]);
+                self.pending.push('\n');
+                start = pos + 2;
+            }
         }
         self.pending.push_str(&s[start..]);
     }

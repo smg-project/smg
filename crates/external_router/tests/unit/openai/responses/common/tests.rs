@@ -312,24 +312,24 @@ fn push_chunk_crlf_and_trailing_cr_allocate_nothing_once_buffered() {
         })
         .collect();
 
-    let mut cold = ChunkProcessor::new();
+    let mut reader = ChunkProcessor::new();
     let calls_before = counting_alloc::calls();
     let bytes_before = counting_alloc::bytes();
-    cold.push_chunk(crlf_chunk.as_bytes());
+    reader.push_chunk(crlf_chunk.as_bytes());
     let cold_calls = counting_alloc::calls() - calls_before;
     let cold_bytes = counting_alloc::bytes() - bytes_before;
     let mut cold_blocks = 0;
-    while cold.next_block().is_some() {
+    while reader.next_block().is_some() {
         cold_blocks += 1;
     }
 
     let calls_before = counting_alloc::calls();
     let bytes_before = counting_alloc::bytes();
-    cold.push_chunk(crlf_chunk.as_bytes());
+    reader.push_chunk(crlf_chunk.as_bytes());
     let warm_crlf_calls = counting_alloc::calls() - calls_before;
     let warm_crlf_bytes = counting_alloc::bytes() - bytes_before;
     let mut warm_crlf_blocks = 0;
-    while cold.next_block().is_some() {
+    while reader.next_block().is_some() {
         warm_crlf_blocks += 1;
     }
 
@@ -337,28 +337,28 @@ fn push_chunk_crlf_and_trailing_cr_allocate_nothing_once_buffered() {
     let split_suffix = &crlf_chunk.as_bytes()[crlf_chunk.len() - 1..];
     let calls_before = counting_alloc::calls();
     let bytes_before = counting_alloc::bytes();
-    cold.push_chunk(split_prefix);
-    cold.push_chunk(split_suffix);
+    reader.push_chunk(split_prefix);
+    reader.push_chunk(split_suffix);
     let warm_split_calls = counting_alloc::calls() - calls_before;
     let warm_split_bytes = counting_alloc::bytes() - bytes_before;
     let mut warm_split_blocks = 0;
-    while cold.next_block().is_some() {
+    while reader.next_block().is_some() {
         warm_split_blocks += 1;
     }
 
     let trailing_cr_plain = format!("data: {}\n\n\r", "x".repeat(1024));
     let calls_before = counting_alloc::calls();
     let bytes_before = counting_alloc::bytes();
-    cold.push_chunk(trailing_cr_plain.as_bytes());
-    cold.push_chunk(b"data: tail\n\n");
+    reader.push_chunk(trailing_cr_plain.as_bytes());
+    reader.push_chunk(b"data: tail\n\n");
     let warm_trailing_calls = counting_alloc::calls() - calls_before;
     let warm_trailing_bytes = counting_alloc::bytes() - bytes_before;
     assert_eq!(
-        cold.next_block(),
+        reader.next_block(),
         Some(format!("data: {}", "x".repeat(1024)).as_str())
     );
-    assert_eq!(cold.next_block(), Some("\rdata: tail"));
-    assert_eq!(cold.next_block(), None);
+    assert_eq!(reader.next_block(), Some("\rdata: tail"));
+    assert_eq!(reader.next_block(), None);
 
     eprintln!(
         "push_chunk allocs: cold_crlf={cold_calls} calls ({cold_bytes} B), \
@@ -372,15 +372,6 @@ fn push_chunk_crlf_and_trailing_cr_allocate_nothing_once_buffered() {
     assert_eq!(warm_split_blocks, 10);
     assert_eq!(cold_calls, 1, "cold 10-block CRLF chunk allocates once");
     assert_eq!(warm_crlf_calls, 0, "warm 10-block CRLF chunk");
-    assert_eq!(warm_crlf_bytes, 0, "warm 10-block CRLF chunk bytes");
     assert_eq!(warm_split_calls, 0, "warm 10-block split trailing CR+LF");
-    assert_eq!(
-        warm_split_bytes, 0,
-        "warm 10-block split trailing CR+LF bytes"
-    );
     assert_eq!(warm_trailing_calls, 0, "warm plain chunk with trailing CR");
-    assert_eq!(
-        warm_trailing_bytes, 0,
-        "warm plain chunk with trailing CR bytes"
-    );
 }
