@@ -8747,6 +8747,18 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
     mut y: TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    if let Some(table) = y.norm_table {
+        debug_assert!(
+            !y.identity_band,
+            "norm_table and identity_band are mutually exclusive"
+        );
+        debug_assert!(
+            (0..=u8::MAX).all(|b| {
+                (0..3).all(|c| sample(c, b).to_bits() == table[c][usize::from(b)].to_bits())
+            }),
+            "norm_table requires the table sample"
+        );
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
@@ -9096,21 +9108,18 @@ const TORCH_AA_HORIZ_TILE_MIN_WIDTH: usize = (4 * 32 * 1024) / (8 * 4 * size_of:
 /// via `torch_aa_plain_until`), the break-even where unrolling repays tile-boundary and ring work.
 #[cfg(target_arch = "x86_64")]
 const TORCH_AA_HORIZ_TILE_MIN_TAPS: usize = 1 + 2 * 4;
-// Lower tap and width thresholds for normalized table-lookup bands, where tiling replaces a
-// full-width column-major band fill with an L1D-resident row-major ring fill.
+/// Minimum horizontal tap count to tile normalized table-lookup bands: 5 taps gives one 4-tap
+/// unrolled plain quad, repaying ring work once the source width passes `TORCH_AA_HORIZ_TILE_MIN_WIDTH`.
 #[cfg(target_arch = "x86_64")]
 const TORCH_AA_HORIZ_TILE_MIN_TAPS_NORM: usize = 1 + 4;
-#[cfg(target_arch = "x86_64")]
-const TORCH_AA_HORIZ_TILE_MIN_WIDTH_NORM: usize = 512;
 
 #[cfg(target_arch = "x86_64")]
 fn torch_aa_horiz_tile_width_min(
     bounds: &[(usize, usize)],
     in_w: usize,
-    min_width: usize,
     min_taps: usize,
 ) -> Option<(usize, usize)> {
-    if in_w < min_width || bounds.len() < SUMS_PACK_MIN_WIDTH {
+    if in_w < TORCH_AA_HORIZ_TILE_MIN_WIDTH || bounds.len() < SUMS_PACK_MIN_WIDTH {
         return None;
     }
     let mut prev_s = 0_usize;
@@ -9255,13 +9264,6 @@ fn torch_aa_horiz_band_tiled(
                                         table[2][usize::from(blue)],
                                         0.0,
                                     ];
-                                }
-                            }
-                            if rows < 8 {
-                                for dst_col in ring_slice.iter_mut() {
-                                    for slot_row in &mut dst_col[rows..8] {
-                                        *slot_row = [0.0; 4];
-                                    }
                                 }
                             }
                         } else {
@@ -10035,18 +10037,15 @@ fn torch_aa_passes_fma<F: FnMut(&[f32])>(
         && band_fill_avx2_available()
         && torch_aa_horiz_sums_avx2_enabled()
     {
-        let (min_w, min_taps) = if y.norm_table.is_some() {
-            (
-                TORCH_AA_HORIZ_TILE_MIN_WIDTH_NORM,
-                TORCH_AA_HORIZ_TILE_MIN_TAPS_NORM,
-            )
+        let min_taps = if y.norm_table.is_some() {
+            TORCH_AA_HORIZ_TILE_MIN_TAPS_NORM
         } else {
-            (TORCH_AA_HORIZ_TILE_MIN_WIDTH, TORCH_AA_HORIZ_TILE_MIN_TAPS)
+            TORCH_AA_HORIZ_TILE_MIN_TAPS
         };
         if let (Some(row_bytes), Some((tile_out, mirror))) = (
             in_w.checked_mul(3)
                 .filter(|&rb| rb > 0 && data.len().is_multiple_of(rb)),
-            torch_aa_horiz_tile_width_min(x.bounds, in_w, min_w, min_taps),
+            torch_aa_horiz_tile_width_min(x.bounds, in_w, min_taps),
         ) {
             if y.identity_band {
                 debug_assert!(
@@ -18853,12 +18852,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     fn torch_aa_horiz_tile_width(bounds: &[(usize, usize)], in_w: usize) -> Option<(usize, usize)> {
-        torch_aa_horiz_tile_width_min(
-            bounds,
-            in_w,
-            TORCH_AA_HORIZ_TILE_MIN_WIDTH,
-            TORCH_AA_HORIZ_TILE_MIN_TAPS,
-        )
+        torch_aa_horiz_tile_width_min(bounds, in_w, TORCH_AA_HORIZ_TILE_MIN_TAPS)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -19187,22 +19181,27 @@ mod tests {
             planar
         };
 
-        // Pin threshold borders (in_w 511/512, max_taps 4/5 and 16/17), tile borders
-        // (111/112/113, partial last tile 731), partial bands, and shipped 1024/1920->728 shapes.
-        let cases: [(u32, u32, u32, u32, usize, bool); 13] = [
-            (511, 9, 128, 5, 8, false),
-            (512, 9, 128, 5, 8, true),
-            (512, 9, 256, 5, 4, false),
-            (512, 9, 255, 5, 5, true),
-            (512, 9, 64, 5, 16, true),
-            (512, 9, 63, 5, 17, false),
+        // Pin threshold borders (in_w 1024/1025, max_taps 4/5 and 16/17), tile borders
+        // (223/224/225, partial last tile 731), partial bands, shipped 1024/1280/1920/2268->728
+        // shapes, and off-16-grid / 1-column mirror fills (1025->200, 513->100 declined).
+        let cases: [(u32, u32, u32, u32, usize, bool); 17] = [
+            (1024, 9, 270, 5, 8, false),
+            (1025, 9, 270, 5, 8, true),
+            (1025, 9, 513, 5, 4, false),
+            (1025, 9, 512, 5, 5, true),
+            (1025, 9, 129, 5, 16, true),
+            (1025, 9, 128, 5, 17, false),
             (1024, 9, 728, 5, 3, false),
-            (512, 5, 7, 3, 146, false),
-            (512, 11, 111, 5, 10, true),
-            (512, 11, 112, 5, 10, true),
-            (512, 11, 113, 5, 10, true),
+            (1280, 9, 728, 5, 4, false),
+            (1025, 5, 7, 3, 293, false),
+            (1025, 11, 223, 5, 10, true),
+            (1025, 11, 224, 5, 10, true),
+            (1025, 11, 225, 5, 10, true),
             (1920, 11, 728, 5, 6, true),
             (1920, 5, 731, 3, 6, true),
+            (513, 9, 100, 5, 11, false),
+            (1025, 9, 200, 5, 11, true),
+            (2268, 9, 728, 5, 7, true),
         ];
 
         for (w, h, ow, oh, expected_taps, expect_tiled) in cases {
@@ -19266,10 +19265,10 @@ mod tests {
             }
         }
 
-        // Table absent (`norm_table: None`, `identity_band: false`) on a qualifying 6-tap shape
-        // must decline horizontal tiling (`HORIZ_TILES == 0` and `HORIZ_NORM_TILES == 0`).
+        // Table absent (`norm_table: None`, `identity_band: false`) on a qualifying 12-tap shape
+        // (>= TORCH_AA_HORIZ_TILE_MIN_TAPS) must decline horizontal tiling (`HORIZ_TILES == 0`).
         {
-            let (w, h, ow, oh) = (1920_usize, 9_usize, 728_usize, 5_usize);
+            let (w, h, ow, oh) = (1920_usize, 9_usize, 320_usize, 5_usize);
             let data: Vec<u8> = (0..w * h * 3)
                 .map(|i| ((i * 37 + 5) & 0xFF) as u8)
                 .collect();
@@ -19303,8 +19302,8 @@ mod tests {
             // Pin `out_w` 7 vs 8 (`SUMS_PACK_MIN_WIDTH = 8`) directly on valid 5-tap bounds.
             let bounds_7: Vec<(usize, usize)> = (0..7).map(|i| (i * 2, 5)).collect();
             let bounds_8: Vec<(usize, usize)> = (0..8).map(|i| (i * 2, 5)).collect();
-            assert_eq!(torch_aa_horiz_tile_width_min(&bounds_7, 512, 512, 5), None);
-            assert!(torch_aa_horiz_tile_width_min(&bounds_8, 512, 512, 5).is_some());
+            assert_eq!(torch_aa_horiz_tile_width_min(&bounds_7, 1025, 5), None);
+            assert!(torch_aa_horiz_tile_width_min(&bounds_8, 1025, 5).is_some());
 
             // Direct normalized scalar band parity (covers static +avx2 / non-AVX2 scalar path).
             let (in_w, rows, out_w) = (512_usize, 5_usize, 57_usize);
@@ -19391,7 +19390,84 @@ mod tests {
             for (i, (&g, &e)) in sm_got.iter().zip(&sm_want).enumerate() {
                 assert_eq!(g.to_bits(), e.to_bits(), "sub-tile norm mismatch at {i}");
             }
+
+            // Direct 513->100 tiled band (11 taps, 1-column last fill read through mirror slot 128).
+            let (m_in_w, m_rows, m_out_w) = (513_usize, 5_usize, 100_usize);
+            let m_row_bytes = m_in_w * 3;
+            let m_row = m_out_w * 3;
+            let m_src: Vec<u8> = (0..m_rows * m_row_bytes)
+                .map(|i| ((i * 67 + 29) & 0xFF) as u8)
+                .collect();
+            let (m_bounds, m_weights) = torch_aa_weights(m_in_w, m_out_w, TorchAaFilter::Bilinear);
+            let m_taps = m_bounds.iter().map(|&(_, c)| c).max().unwrap_or(0);
+            assert_eq!(m_taps, 11);
+            let mut m_want = vec![0.0_f32; m_rows * m_row];
+            for r in 0..m_rows {
+                let src_row = &m_src[r * m_row_bytes..(r + 1) * m_row_bytes];
+                let dst_row = &mut m_want[r * m_row..(r + 1) * m_row];
+                for (ox, &(start, count)) in m_bounds.iter().enumerate() {
+                    let w_row = &m_weights[ox][..count];
+                    for (c, chan_table) in table.iter().enumerate() {
+                        dst_row[ox * 3 + c] = torch_aa_reference(
+                            w_row,
+                            (start..start + count)
+                                .map(|sx| chan_table[usize::from(src_row[sx * 3 + c])]),
+                        );
+                    }
+                }
+            }
+            let mut m_ring = Box::new([[[poison; 4]; 8]; TORCH_AA_HORIZ_SLOTS]);
+            let mut m_sums = vec![[[poison; 4]; 8]; 16];
+            let mut m_got = vec![poison; m_rows * m_row];
+            torch_aa_horiz_band_tiled(
+                &m_src,
+                m_in_w,
+                m_row_bytes,
+                16,
+                m_taps,
+                &m_bounds,
+                &m_weights.values,
+                m_weights.stride,
+                Some(&table),
+                &mut m_ring,
+                &mut m_sums,
+                &mut m_got,
+                m_row,
+            );
+            for (i, (&g, &e)) in m_got.iter().zip(&m_want).enumerate() {
+                assert_eq!(g.to_bits(), e.to_bits(), "513->100 mirror mismatch at {i}");
+            }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "norm_table requires the table sample")]
+    fn torch_aa_norm_table_mismatch_panics_in_debug() {
+        let table = to_tensor_then_normalize_table(
+            &[0.48145466, 0.4578275, 0.40821073],
+            &[0.26862954, 0.26130258, 0.27577711],
+        );
+        let data = vec![128_u8; 32 * 8 * 3];
+        let (xb, xw) = torch_aa_weights(32, 16, TorchAaFilter::Bilinear);
+        let (yb, yw) = torch_aa_weights(8, 4, TorchAaFilter::Bilinear);
+        let x = TorchAaAxis {
+            bounds: &xb,
+            weights: &xw,
+        };
+        let rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &yb,
+                weights: &yw,
+            },
+            strip: 4,
+            full: |_: &[f32]| (),
+            out: Vec::new(),
+            scratch: None,
+            identity_band: false,
+            norm_table: Some(&table),
+        };
+        let _ = torch_aa_resize(&data, 32, &x, rows, |_, b| f32::from(b));
     }
     fn generated_rgba(width: u32, height: u32, seed: u32) -> image::RgbaImage {
         let mut state = seed;
