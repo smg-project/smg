@@ -1,6 +1,8 @@
 #[cfg(feature = "in-process")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(feature = "in-process")]
+use std::sync::OnceLock;
 
 #[cfg(feature = "in-process")]
 use smg_worker::identity::basic::Worker;
@@ -29,7 +31,7 @@ use crate::{
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
-    stages::registry::{ClaimTrack, StageRegistry},
+    stages::registry::{ClaimMap, ClaimTrack, StageRegistry},
 };
 
 #[cfg(feature = "in-process")]
@@ -98,6 +100,15 @@ impl OverloadRoles {
     }
 }
 
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+struct SpecShared {
+    refusals: Refusals,
+    // Kept behind `Arc` (not inline on `AppliedSpec`) so `AppliedSpec` stays `Freeze` and
+    // `&AppliedSpec` keeps LLVM `readonly` across virtual calls on the hot path.
+    membership_claims: OnceLock<MembershipClaims>,
+}
+
 /// A decision must load the gateway's vetoes, engine and generation number together from one
 /// [snapshot](crate::store::StoreSnapshot::spec) so the engine and rows agree.
 #[derive(Debug)]
@@ -139,13 +150,9 @@ pub struct AppliedSpec {
     overload_roles: OverloadRoles,
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
-    refusals: Arc<Refusals>,
+    shared: Arc<SpecShared>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
-    // Kept behind `Option<Arc<_>>` instead of `OnceLock` so `AppliedSpec` stays `Freeze` and
-    // `&AppliedSpec` keeps LLVM `readonly` across virtual calls on the hot path.
-    #[cfg(feature = "in-process")]
-    membership_claims: Option<MembershipClaims>,
     #[cfg(feature = "controller")]
     copies: Option<Box<AppliedSpec>>,
 }
@@ -189,7 +196,7 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
         digest: Option<Digest>,
-        prior: Option<&mut rustc_hash::FxHashSet<usize>>,
+        prior: Option<&mut ClaimMap>,
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
         let track = (cfg!(feature = "in-process") && !document.plugins.is_empty())
@@ -236,7 +243,7 @@ impl AppliedSpec {
                 });
             }
             spec.copies = Some(Box::new(built));
-            if !document.plugins.is_empty() {
+            if !claims.is_empty() {
                 added = Some(claims);
             }
         }
@@ -253,33 +260,29 @@ impl AppliedSpec {
 
     #[cold]
     #[inline(never)]
-    fn finish_claims(
-        &mut self,
-        added: rustc_hash::FxHashSet<usize>,
-        prior: Option<&mut rustc_hash::FxHashSet<usize>>,
-    ) {
+    fn finish_claims(&mut self, added: ClaimMap, prior: Option<&mut ClaimMap>) {
         if let Some(shared) = prior {
+            shared.retain(|_, w| w.strong_count() > 0);
             shared.extend(added);
         } else {
             #[cfg(feature = "in-process")]
-            {
-                self.membership_claims = Some(Arc::new(added.into()));
+            if !added.is_empty() {
+                let _ = self.shared.membership_claims.set(Arc::new(added.into()));
             }
             #[cfg(not(feature = "in-process"))]
-            let _ = self;
+            let _ = (self, added);
         }
     }
 
-    /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership claims. A
-    /// successful build keeps its claims for the closure's life: run dry checks with
-    /// [`Self::validate_in`] and build here only engines that will run and hear this engine's
-    /// membership, while later live generations still bind every plugin claimed here.
+    /// Validator for [`PolicySpec::for_copies`] sharing this spec's live plugin membership claims.
+    /// Each claim lasts while its built stage is alive (dropping a copy engine releases its
+    /// shadow-only claims), while later live generations still bind every plugin claimed here.
     #[cfg(feature = "in-process")]
     pub fn copies_validator(
         &self,
     ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
     {
-        let claims = self.membership_claims.clone().unwrap_or_default();
+        let claims = Arc::clone(self.shared.membership_claims.get_or_init(Arc::default));
         move |doc, catalog, denied| {
             // Held across the build, so only the first of two overlapping builds claims a plugin.
             Self::build(doc, catalog, denied, None, Some(&mut claims.lock()))
@@ -352,11 +355,12 @@ impl AppliedSpec {
             held_base: 0,
             key_sources,
             #[cfg(feature = "in-process")]
-            refusals: Arc::new(Refusals::of(document)),
+            shared: Arc::new(SpecShared {
+                refusals: Refusals::of(document),
+                membership_claims: OnceLock::new(),
+            }),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
-            #[cfg(feature = "in-process")]
-            membership_claims: None,
             #[cfg(feature = "controller")]
             copies: None,
         }
@@ -390,7 +394,7 @@ impl AppliedSpec {
                     };
                     built.0.inherit_overload_rules(&self.engine);
                     let mut variant = Self::of(&rewritten, digest, built);
-                    variant.refusals = Arc::clone(&self.refusals);
+                    variant.shared = Arc::clone(&self.shared);
                     Some(variant)
                 };
                 named.push(NamedProfile {
@@ -446,11 +450,9 @@ impl AppliedSpec {
             overload_switch: OverloadSwitch::On,
             overload_roles: OverloadRoles::ALL,
             #[cfg(feature = "in-process")]
-            refusals: Arc::default(),
+            shared: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
-            #[cfg(feature = "in-process")]
-            membership_claims: None,
             #[cfg(feature = "controller")]
             copies: None,
         }
@@ -463,7 +465,7 @@ impl AppliedSpec {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn refusals(&self) -> &Refusals {
-        &self.refusals
+        &self.shared.refusals
     }
 
     /// The resolved signals, for building cells in the order expected by
@@ -566,6 +568,32 @@ impl AppliedSpec {
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
         self.engine.keep_from(&standing.engine, same, true);
+        self.carry_kept_claims(standing);
+    }
+
+    #[cfg(feature = "in-process")]
+    fn carry_kept_claims(&self, standing: &Self) {
+        let (Some(own), Some(prev)) = (
+            self.shared.membership_claims.get(),
+            standing.shared.membership_claims.get(),
+        ) else {
+            return;
+        };
+        if Arc::ptr_eq(own, prev) {
+            return;
+        }
+        let prev_live: Vec<_> = prev
+            .lock()
+            .iter()
+            .filter(|(_, w)| w.strong_count() > 0)
+            .map(|(&id, w)| (id, w.clone()))
+            .collect();
+        let mut own = own.lock();
+        for (id, w) in prev_live {
+            if own.get(&id).is_some_and(|cur| cur.strong_count() == 0) {
+                own.insert(id, w);
+            }
+        }
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.

@@ -166,6 +166,7 @@ fn stage_needs<B: BoundPlugin>(bound: &B, fallback: Option<Needs>) -> Needs {
 struct Forwards<B> {
     bound: Arc<B>,
     observes: EventSet,
+    _membership_claim: Option<Arc<()>>,
 }
 
 impl<B: BoundPlugin> Forwards<B> {
@@ -178,14 +179,21 @@ impl<B: BoundPlugin> Forwards<B> {
         Self {
             bound: Arc::clone(bound),
             observes,
+            _membership_claim: None,
         }
     }
 
     fn deduplicate_membership(&mut self, claims: Option<&ClaimTrack>) {
-        if self.observes.contains(EventKind::Membership)
-            && claims.is_some_and(|c| !c.claim(self.bound.plugin_id()))
-        {
-            self.observes = self.observes.without(EventSet::of([EventKind::Membership]));
+        if !self.observes.contains(EventKind::Membership) {
+            return;
+        }
+        if let Some(claims) = claims {
+            match claims.claim(self.bound.plugin_id()) {
+                Some(token) => self._membership_claim = Some(token),
+                None => {
+                    self.observes = self.observes.without(EventSet::of([EventKind::Membership]));
+                }
+            }
         }
     }
 }

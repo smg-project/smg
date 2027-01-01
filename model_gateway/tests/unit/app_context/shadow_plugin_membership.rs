@@ -488,3 +488,145 @@ bindings:
         "shared plugin must observe each new worker once across live and shadow after reload"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_gateway_same_registry_reload_retains_shared_plugin_without_reannouncing_worker() {
+    let served = ServedGrpcPlugin::start();
+    let runtime = GrpcRuntime::new(&OpenDecisions::new()).expect("gRPC plugin runtime");
+    let shared = served.load(&runtime, "shared-p");
+    let live_a = served.load(&runtime, "live-a");
+    let live_b = served.load(&runtime, "live-b");
+    let probe = ProbeCounters::new();
+
+    let mut stages = StageRegistry::builtin();
+    stages.plugin(&shared).expect("register shared-p");
+    stages.plugin(&live_a).expect("register live-a");
+    stages.plugin(&live_b).expect("register live-b");
+    let probe_ref = Arc::clone(&probe);
+    stages
+        .scorer("probe-scorer", move || {
+            Box::new(ProbeScorer(Arc::clone(&probe_ref)))
+        })
+        .expect("register probe scorer");
+
+    let doc_yaml = |live_plugin: &str| {
+        format!(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {{}}
+  {live_plugin}: {{}}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  live-only:
+    score: [{live_plugin}]
+    pick: best
+  shadowed:
+    score: [shared-p, probe-scorer]
+    pick: best
+bindings:
+  - match: {{ model: \"small-*\" }}
+    labels: [lane=live]
+    profile: live-only
+  - match: {{ model: \"*\" }}
+    labels: [lane=live]
+    profile: shadowed
+    shadow: {{ labels: [lane=trial], percent: 100 }}
+"
+        )
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec_path = dir.path().join("policy.yaml");
+    let yaml1 = doc_yaml("live-a");
+    std::fs::write(&spec_path, &yaml1).expect("write gen 1");
+    let doc1: PolicySpec = serde_yaml::from_str(&yaml1).expect("valid gen 1");
+
+    let mut config = RouterConfig {
+        grand_central: true,
+        policy_spec_path: Some(spec_path.display().to_string()),
+        policy_spec: Some(doc1),
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+
+    let app = Box::pin(AppContextBuilder::from_config_with_extensions(
+        config,
+        30,
+        None,
+        None,
+        None,
+        Some(stages),
+    ))
+    .await
+    .expect("gateway starts")
+    .build()
+    .expect("app context builds");
+
+    probe.wait_snapshots(2).await;
+    app.worker_registry
+        .register(test_worker("http://127.0.0.1:18021", "live"))
+        .expect("register w1");
+    probe.wait_added(2).await;
+    assert_eq!(shared.stats().observed, 2);
+    assert_eq!(live_a.stats().observed, 2);
+    assert_eq!(live_b.stats().observed, 0);
+    let snapshots_before = probe.snapshots.load(Ordering::Acquire);
+    let added_before = probe.added.load(Ordering::Acquire);
+
+    // Atomically replace the watched spec file so the gateway reloads with its startup registry.
+    let staged = dir.path().join("staged.yaml");
+    std::fs::write(&staged, doc_yaml("live-b")).expect("write staged gen 2");
+    std::fs::rename(&staged, &spec_path).expect("rename gen 2 into place");
+
+    let engine = app.policy_registry.engine().expect("live engine");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if engine.spec().generation() >= 2 && live_b.stats().observed >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("same-registry reload applies gen 2 and notifies live-b");
+
+    assert_eq!(
+        live_b.stats().observed,
+        2,
+        "newly added live-b must receive Added(w1) and Snapshot([w1]) on reload"
+    );
+    assert_eq!(
+        shared.stats().observed,
+        2,
+        "retained shared-p must not be announced the existing worker again during reload"
+    );
+    assert_eq!(
+        probe.snapshots.load(Ordering::Acquire),
+        snapshots_before,
+        "unchanged shadowed profile must be kept across same-registry reload without re-snapshot"
+    );
+
+    for port in 18022..18027 {
+        app.worker_registry
+            .register(test_worker(&format!("http://127.0.0.1:{port}"), "live"))
+            .expect("register worker");
+    }
+    probe.wait_added(added_before + 10).await;
+
+    assert_eq!(
+        live_a.stats().observed,
+        2,
+        "swapped-out live-a must receive no further membership events"
+    );
+    assert_eq!(
+        live_b.stats().observed,
+        7,
+        "swapped-in live-b must observe reload catch-up plus each new worker once"
+    );
+    assert_eq!(
+        shared.stats().observed,
+        7,
+        "retained shared-p must observe each new worker once across live and shadow after reload"
+    );
+}

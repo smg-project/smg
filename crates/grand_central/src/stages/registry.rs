@@ -53,31 +53,49 @@ pub(crate) type PickerFactory =
     dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
-#[cfg(feature = "in-process")]
-pub(crate) type MembershipClaims = Arc<parking_lot::Mutex<rustc_hash::FxHashSet<usize>>>;
+pub(crate) type ClaimMap = rustc_hash::FxHashMap<usize, std::sync::Weak<()>>;
 
-/// Holds prior membership claims and collects new ones until the build commits.
+#[cfg(feature = "in-process")]
+pub(crate) type MembershipClaims = Arc<parking_lot::Mutex<ClaimMap>>;
+
+/// Holds live prior membership claims and collects new ones until the build commits.
 pub(crate) struct ClaimTrack(
-    #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
-    rustc_hash::FxHashSet<usize>,
-    parking_lot::Mutex<rustc_hash::FxHashSet<usize>>,
+    #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))] ClaimMap,
+    parking_lot::Mutex<ClaimMap>,
 );
 
 impl ClaimTrack {
     #[cold]
     #[inline(never)]
-    pub(crate) fn new(prior: Option<&rustc_hash::FxHashSet<usize>>) -> Arc<Self> {
-        Arc::new(Self(prior.cloned().unwrap_or_default(), Default::default()))
+    pub(crate) fn new(prior: Option<&ClaimMap>) -> Arc<Self> {
+        let kept = prior
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, w)| w.strong_count() > 0)
+                    .map(|(&id, w)| (id, w.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Arc::new(Self(kept, Default::default()))
     }
 
     #[cfg(any(feature = "wasm", feature = "controller"))]
-    pub(crate) fn claim(&self, plugin_id: usize) -> bool {
-        !self.0.contains(&plugin_id) && self.1.lock().insert(plugin_id)
+    pub(crate) fn claim(&self, plugin_id: usize) -> Option<Arc<()>> {
+        if self.0.get(&plugin_id).is_some_and(|w| w.strong_count() > 0) {
+            return None;
+        }
+        let mut added = self.1.lock();
+        if added.get(&plugin_id).is_some_and(|w| w.strong_count() > 0) {
+            return None;
+        }
+        let token = Arc::new(());
+        added.insert(plugin_id, Arc::downgrade(&token));
+        Some(token)
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn take_added(&self) -> rustc_hash::FxHashSet<usize> {
+    pub(crate) fn take_added(&self) -> ClaimMap {
         std::mem::take(&mut *self.1.lock())
     }
 }

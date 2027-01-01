@@ -1111,7 +1111,12 @@ bindings:
         assert_eq!(picker_p.counts(), (1, 2, 0));
     }
 
-    fn shadow_only_copies() -> (Arc<StageRegistry>, PolicySpec, PolicySpec) {
+    fn shadow_only_copies() -> (
+        Arc<SharedPlugin>,
+        Arc<StageRegistry>,
+        PolicySpec,
+        PolicySpec,
+    ) {
         let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
         let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
         catalog.plugin(&shadow_only).expect("register shadow-b");
@@ -1141,12 +1146,12 @@ bindings:
 ",
         )
         .expect("parse valid spec");
-        (Arc::new(catalog), live_doc, valid_doc)
+        (shadow_only, Arc::new(catalog), live_doc, valid_doc)
     }
 
     #[test]
     fn concurrent_failing_and_succeeding_copies_builds_keep_shadow_only_observer() {
-        let (catalog, live_doc, valid_doc) = shadow_only_copies();
+        let (_, catalog, live_doc, valid_doc) = shadow_only_copies();
         let broken_doc: PolicySpec = serde_yaml::from_str(
             "\
 apiVersion: smg.policy/v1
@@ -1166,22 +1171,18 @@ bindings:
         for _ in 0..8 {
             let live_spec =
                 AppliedSpec::validate_in(&live_doc, &catalog, &[]).expect("valid live spec");
-            let validate = Arc::new(live_spec.copies_validator());
+            let v_a = live_spec.copies_validator();
+            let v_b = live_spec.copies_validator();
             let gate = Arc::new(std::sync::Barrier::new(2));
 
-            let (v_a, c_a, g_a, d_a) = (
-                Arc::clone(&validate),
-                Arc::clone(&catalog),
-                Arc::clone(&gate),
-                broken_doc.clone(),
-            );
+            let (c_a, g_a, d_a) = (Arc::clone(&catalog), Arc::clone(&gate), broken_doc.clone());
             let failing = std::thread::spawn(move || {
                 g_a.wait();
                 assert!(v_a(&d_a, &c_a, &[]).is_err());
             });
 
             gate.wait();
-            let valid = validate(&valid_doc, &catalog, &[]).expect("valid copies spec");
+            let valid = v_b(&valid_doc, &catalog, &[]).expect("valid copies spec");
             failing.join().expect("failing thread");
             assert!(
                 valid.engine().hears().contains(EventKind::Membership),
@@ -1192,33 +1193,181 @@ bindings:
 
     #[test]
     fn concurrent_succeeding_copies_builds_keep_one_shadow_only_observer() {
-        let (catalog, live_doc, valid_doc) = shadow_only_copies();
+        let (shadow_only, catalog, live_doc, valid_doc) = shadow_only_copies();
 
-        for _ in 0..8 {
+        for i in 1..=8 {
             let live_spec =
                 AppliedSpec::validate_in(&live_doc, &catalog, &[]).expect("valid live spec");
-            let validate = Arc::new(live_spec.copies_validator());
+            let v_a = live_spec.copies_validator();
+            let v_b = live_spec.copies_validator();
             let gate = Arc::new(std::sync::Barrier::new(2));
 
-            let (v_b, c_b, g_b, d_b) = (
-                Arc::clone(&validate),
-                Arc::clone(&catalog),
-                Arc::clone(&gate),
-                valid_doc.clone(),
-            );
+            let (c_b, g_b, d_b) = (Arc::clone(&catalog), Arc::clone(&gate), valid_doc.clone());
             let other = std::thread::spawn(move || {
                 g_b.wait();
-                let spec = v_b(&d_b, &c_b, &[]).expect("valid copies spec");
-                spec.engine().hears().contains(EventKind::Membership)
+                v_b(&d_b, &c_b, &[]).expect("valid copies spec")
             });
 
             gate.wait();
-            let here = validate(&valid_doc, &catalog, &[]).expect("valid copies spec");
+            let here = v_a(&valid_doc, &catalog, &[]).expect("valid copies spec");
             let there = other.join().expect("other thread");
             assert!(
-                here.engine().hears().contains(EventKind::Membership) ^ there,
-                "exactly one of two overlapping successful builds observes membership"
+                here.engine().hears().contains(EventKind::Membership)
+                    ^ there.engine().hears().contains(EventKind::Membership),
+                "exactly one of two live copies from independent validators observes membership"
             );
+            let word = Membership::Added(WorkerId(i));
+            here.engine().on_membership(&word);
+            there.engine().on_membership(&word);
+            assert_eq!(shadow_only.counts(), (0, i as usize, 0));
         }
+    }
+
+    #[test]
+    fn shadow_only_copy_teardown_and_rebuild_from_same_live_spec_reclaims_membership() {
+        let live_only = SharedPlugin::new("live-a", EventSet::of([EventKind::Membership]));
+        let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&live_only).expect("register live-a");
+        catalog.plugin(&shadow_only).expect("register shadow-b");
+
+        let plugin_live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  live-a: {}
+profiles:
+  live-p:
+    score: [live-a]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: live-p
+",
+        )
+        .expect("parse plugin live spec");
+        let plain_live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    profile: p
+",
+        )
+        .expect("parse plugin-free live spec");
+        let shadow_only_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadow-p
+",
+        )
+        .expect("parse shadow-only spec");
+
+        let mut expected_added = 0;
+        for live_doc in [&plugin_live_doc, &plain_live_doc] {
+            let live_spec =
+                AppliedSpec::validate_in(live_doc, &catalog, &[]).expect("valid live spec");
+            let v1 = live_spec.copies_validator();
+            let copy1 = v1(&shadow_only_doc, &catalog, &[]).expect("initial copy build");
+            assert!(copy1.engine().hears().contains(EventKind::Membership));
+            expected_added += 1;
+            copy1
+                .engine()
+                .on_membership(&Membership::Added(WorkerId(expected_added as u64)));
+            assert_eq!(shadow_only.counts(), (0, expected_added, 0));
+
+            // Retire both the copy engine and its validator, then rebuild from the same live spec.
+            drop(copy1);
+            drop(v1);
+
+            let v2 = live_spec.copies_validator();
+            let copy2 = v2(&shadow_only_doc, &catalog, &[]).expect("rebuilt copy build");
+            assert!(
+                copy2.engine().hears().contains(EventKind::Membership),
+                "replacement copy after teardown must reclaim shadow-only membership observer"
+            );
+            let v3 = live_spec.copies_validator();
+            let copy3 = v3(&shadow_only_doc, &catalog, &[]).expect("second concurrent copy");
+            assert!(
+                !copy3.engine().hears().contains(EventKind::Membership),
+                "second live copy must still deduplicate while rebuilt copy holds the claim"
+            );
+            expected_added += 1;
+            let word = Membership::Added(WorkerId(expected_added as u64));
+            copy2.engine().on_membership(&word);
+            copy3.engine().on_membership(&word);
+            assert_eq!(shadow_only.counts(), (0, expected_added, 0));
+        }
+    }
+
+    #[test]
+    fn kept_profile_reload_preserves_live_membership_claim_for_copies_validator() {
+        let shared = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let live_a = SharedPlugin::new("live-a", EventSet::of([EventKind::Membership]));
+        let live_b = SharedPlugin::new("live-b", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shared).expect("register shared-p");
+        catalog.plugin(&live_a).expect("register live-a");
+        catalog.plugin(&live_b).expect("register live-b");
+
+        let make_doc = |live_plugin: &str, generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(&format!(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {{}}
+  {live_plugin}: {{}}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  live-only:
+    score: [{live_plugin}]
+    pick: best
+  shadowed:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: {{ model: \"small-*\" }}
+    labels: [lane=live]
+    profile: live-only
+  - match: {{ model: \"*\" }}
+    labels: [lane=live]
+    profile: shadowed
+    shadow: {{ labels: [lane=trial], percent: 100 }}
+"
+            ))
+            .expect("parse policy");
+            doc.generation = generation;
+            doc
+        };
+
+        let doc1 = make_doc("live-a", 1);
+        let doc2 = make_doc("live-b", 2);
+        let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("gen 1");
+        let engine = crate::engine::InProcess::new(spec1);
+        let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
+        let validate_copies = spec2.copies_validator();
+        engine.apply(spec2).expect("apply gen 2 keeping shadowed");
+
+        let copies_doc = doc2.for_copies().expect("for_copies");
+        let copy = validate_copies(&copies_doc, &catalog, &[]).expect("copies build");
+        assert!(
+            !copy.engine().hears().contains(EventKind::Membership),
+            "copy built after kept-profile reload must not duplicate retained live observer"
+        );
+        let word = Membership::Added(WorkerId(42));
+        engine.spec().engine().on_membership(&word);
+        copy.engine().on_membership(&word);
+        assert_eq!(shared.counts(), (0, 1, 0));
     }
 }
