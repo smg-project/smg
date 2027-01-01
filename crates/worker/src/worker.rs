@@ -2492,12 +2492,12 @@ impl WorkerLoadResponse {
     }
 
     /// Active KV comparable at one decode rank's configured drain rate. Grouped
-    /// multi-rank workers aggregate ranks behind one endpoint; TokenSpeed uses
-    /// allocator blocks whose token equivalents depend on packing.
+    /// multi-rank workers aggregate ranks behind one endpoint. TokenSpeed reads
+    /// `num_resident_tokens` directly instead of scaling allocator blocks.
     ///
-    /// Returns `None` for those workers, mismatched [`WorkerSpec::dp_rank`],
+    /// Returns `None` for grouped workers, mismatched [`WorkerSpec::dp_rank`],
     /// unverified or incomplete reports, excluded ranks, negative running
-    /// counts, missing capacity, and non-finite or out-of-range ratios. Native
+    /// counts, invalid resident counts, missing capacity, or bad ratios. Native
     /// HTTP polls lack verified coverage and metrics scrapes lack capacity. Legacy
     /// usage must agree with running work (`0.0` when idle gives `Some(0)`);
     /// explicit active usage can measure zero or a transfer before decode.
@@ -2509,12 +2509,12 @@ impl WorkerLoadResponse {
             Some(expected) => usize::try_from(rank.dp_rank) == Ok(expected),
             None => spec.dp_size.unwrap_or(1) == 1,
         };
-        if spec.runtime_type == RuntimeType::TokenSpeed
-            || !rank_matches
-            || rank.verdict_excluded
-            || rank.num_running_reqs < 0
-        {
+        if !rank_matches || rank.verdict_excluded || rank.num_running_reqs < 0 {
             return None;
+        }
+        if spec.runtime_type == RuntimeType::TokenSpeed {
+            self.verified_dp_rank_count()?;
+            return u32::try_from(rank.num_resident_tokens?).ok();
         }
         // Active usage counts transfers before decode starts; legacy usage can include reclaimable
         // cache when idle or default to zero when omitted, so only it must agree with the running
@@ -3796,7 +3796,7 @@ mod active_kv_and_rank_coverage_tests {
         );
 
         // Wrong rank, unprojected dp_rank_count, placeholder, unverified, excluded, fleet rollup,
-        // and TokenSpeed all stay rejected on pinned DP workers.
+        // and TokenSpeed without resident tokens all stay rejected on pinned DP workers.
         let mut mismatch_spec = global_spec.clone();
         mismatch_spec.dp_rank = Some(1);
         assert_eq!(
@@ -3827,6 +3827,163 @@ mod active_kv_and_rank_coverage_tests {
         let mut tokenspeed = global_spec;
         tokenspeed.runtime_type = RuntimeType::TokenSpeed;
         assert_eq!(projected_rank2.decode_active_kv_tokens(&tokenspeed), None);
+    }
+
+    #[test]
+    fn tokenspeed_decode_active_kv_reads_resident_tokens_and_guards_bounds() {
+        let mut spec = WorkerSpec::new("grpc://decode:50051");
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        let mut load = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2,
+                num_resident_tokens: Some(12_345),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(12_345));
+
+        load.loads[0].num_running_reqs = 0;
+        load.loads[0].num_resident_tokens = Some(0);
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+
+        load.loads[0].num_running_reqs = 2;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+
+        load.loads[0].num_running_reqs = 0;
+        load.loads[0].num_resident_tokens = Some(4_096);
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(4_096));
+
+        load.loads[0].num_resident_tokens = Some(i64::from(u32::MAX));
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(u32::MAX));
+
+        for invalid in [
+            None,
+            Some(-1),
+            Some(i64::MIN),
+            Some(i64::from(u32::MAX) + 1),
+            Some(i64::MAX),
+        ] {
+            load.loads[0].num_resident_tokens = invalid;
+            load.loads[0].max_total_num_tokens = 100_000;
+            load.loads[0].token_usage = 0.75;
+            load.loads[0].active_token_usage = Some(0.5);
+            assert_eq!(
+                load.decode_active_kv_tokens(&spec),
+                None,
+                "invalid resident tokens: {invalid:?}"
+            );
+        }
+
+        load.loads[0].num_resident_tokens = Some(12_345);
+        load.loads[0].num_running_reqs = -1;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].num_running_reqs = 1;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(12_345));
+
+        load.dp_rank_count_unverified = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.dp_rank_count_unverified = false;
+
+        load.dp_rank_count = 0;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.dp_rank_count = 2;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.dp_rank_count = 1;
+
+        load.loads[0].is_placeholder = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].is_placeholder = false;
+
+        load.loads[0].verdict_excluded = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].verdict_excluded = false;
+
+        load.loads[0].dp_rank = -1;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].dp_rank = 0;
+
+        load.loads[0].worker = Some("grpc://downstream:50051".to_string());
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].worker = None;
+
+        assert_eq!(
+            WorkerLoadResponse::default().decode_active_kv_tokens(&spec),
+            None
+        );
+
+        for runtime in [RuntimeType::Sglang, RuntimeType::Vllm, RuntimeType::Trtllm] {
+            let mut other = WorkerSpec::new("grpc://decode:50051");
+            other.runtime_type = runtime;
+            assert_eq!(load.decode_active_kv_tokens(&other), Some(50_000));
+            let mut no_cap = load.clone();
+            no_cap.loads[0].max_total_num_tokens = 0;
+            assert_eq!(no_cap.decode_active_kv_tokens(&other), None);
+        }
+    }
+
+    #[test]
+    fn tokenspeed_decode_active_kv_measures_pinned_dp_ranks_and_rejects_partial_or_grouped() {
+        let mut whole = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: vec![
+                rank(0, 0, 0, 0.40, None),
+                rank(1, 0, 0, 0.0, None),
+                rank(2, 0, 0, 0.25, None),
+                rank(3, 128_000, 32_000, 0.25, Some(0.25)),
+            ],
+            ..Default::default()
+        };
+        let residents = [Some(83_200), Some(0), Some(32_000), None];
+        for (snap, resident) in whole.loads.iter_mut().zip(residents) {
+            snap.num_resident_tokens = resident;
+        }
+
+        let expected = [Some(83_200), Some(0), Some(32_000), None];
+        for (dp_rank, tokens) in expected.into_iter().enumerate() {
+            let mut spec = WorkerSpec::new(format!("grpc://decode:50051@{dp_rank}"));
+            spec.runtime_type = RuntimeType::TokenSpeed;
+            spec.dp_rank = Some(dp_rank);
+            spec.dp_size = Some(4);
+            let projected = whole.clone().for_dp_rank(Some(dp_rank)).unwrap();
+            assert_eq!(projected.decode_active_kv_tokens(&spec), tokens);
+            assert_eq!(whole.decode_active_kv_tokens(&spec), None);
+        }
+
+        let mut global_spec = WorkerSpec::new("grpc://decode:50051@2");
+        global_spec.runtime_type = RuntimeType::TokenSpeed;
+        global_spec.dp_rank = Some(2);
+        global_spec.dp_size = Some(2);
+        let projected_rank2 = whole.clone().for_dp_rank(Some(2)).unwrap();
+        assert_eq!(
+            projected_rank2.decode_active_kv_tokens(&global_spec),
+            Some(32_000)
+        );
+
+        let mut grouped = WorkerSpec::new("grpc://decode:50051");
+        grouped.runtime_type = RuntimeType::TokenSpeed;
+        grouped.dp_size = Some(4);
+        assert_eq!(projected_rank2.decode_active_kv_tokens(&grouped), None);
+        assert_eq!(whole.decode_active_kv_tokens(&grouped), None);
+
+        let mut mismatch = global_spec.clone();
+        mismatch.dp_rank = Some(1);
+        assert_eq!(projected_rank2.decode_active_kv_tokens(&mismatch), None);
+
+        let mut wide_count = projected_rank2.clone();
+        wide_count.dp_rank_count = 4;
+        assert_eq!(wide_count.decode_active_kv_tokens(&global_spec), None);
+
+        let mut unverified = whole.clone();
+        unverified.dp_rank_count_unverified = true;
+        let unverified_rank2 = unverified.for_dp_rank(Some(2)).unwrap();
+        assert_eq!(unverified_rank2.decode_active_kv_tokens(&global_spec), None);
+
+        let mut partial = whole;
+        partial.loads.pop();
+        assert!(partial.for_dp_rank(Some(3)).is_none());
     }
 
     fn rank(

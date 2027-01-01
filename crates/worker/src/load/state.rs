@@ -3653,6 +3653,73 @@ mod tests {
     }
 
     #[test]
+    fn tokenspeed_decode_ranks_publish_resident_decode_slots() {
+        use crate::{model_card::ModelCard, worker::RuntimeType};
+
+        let (registry, state) = setup();
+        let make_worker = |url: &str| -> Arc<dyn Worker> {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(vec![ModelCard::new("m")])
+                    .worker_type(WorkerType::Decode)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .build(),
+            );
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&worker)).expect("registered");
+            worker
+        };
+        let heavy = make_worker("grpc://ts-heavy:50051");
+        let light = make_worker("grpc://ts-light:50051");
+        let idle = make_worker("grpc://ts-idle:50051");
+        let report = |running: i32, resident: Option<i64>| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: running,
+                    num_resident_tokens: resident,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        state.publish(vec![
+            (
+                Arc::clone(&heavy),
+                LoadOutcome::report(report(1, Some(32_000))),
+            ),
+            (
+                Arc::clone(&light),
+                LoadOutcome::report(report(2, Some(2_000))),
+            ),
+            (Arc::clone(&idle), LoadOutcome::report(report(0, Some(0)))),
+        ]);
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.all_decodes_measured());
+        for (worker, expected) in [(&heavy, 32_000), (&light, 2_000), (&idle, 0)] {
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
+            let idx = (slot.expect("tokenspeed decode measured").get() - 1) as usize;
+            assert_eq!(
+                snapshot.decode_pages()[idx / 256][idx % 256].active_tokens(),
+                expected
+            );
+        }
+        assert_eq!(snapshot.decode_active_kv_mean("m"), 11_333);
+
+        let legacy = make_worker("grpc://ts-legacy:50051");
+        state.publish(vec![(
+            Arc::clone(&legacy),
+            LoadOutcome::report(report(1, None)),
+        )]);
+        let mixed = state.snapshot();
+        assert!(!mixed.all_decodes_measured());
+        let (_, _, slot) = mixed.decode_report(legacy.as_ref()).unwrap();
+        assert!(slot.is_none());
+    }
+
+    #[test]
     fn decode_active_kv_mean_prefers_clean_workers_isolates_models_and_prunes_on_eviction() {
         use std::time::Duration;
 
