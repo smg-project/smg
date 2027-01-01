@@ -986,6 +986,7 @@ pub struct WorkerRuntime {
     processed_counter: AtomicUsize,
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
+    registration_generation: AtomicU64,
     drained_at: AtomicU64,
     /// When the transport cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while
     /// none stands. Moves with the fact, under `liveness_lock`.
@@ -1681,6 +1682,7 @@ impl WorkerRuntime {
             processed_counter: AtomicUsize::new(0),
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
+            registration_generation: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             cooldown_until_ms: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
@@ -2616,6 +2618,14 @@ impl WorkerRuntime {
 
     pub fn bump_revision(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn registration_generation(&self) -> u64 {
+        self.registration_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_registration_generation(&self) {
+        self.registration_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// A mesh import's claim publishes at this revision, which restarts at zero with the process,

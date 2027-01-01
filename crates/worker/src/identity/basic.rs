@@ -195,6 +195,13 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         0
     }
 
+    /// Monotonic count of full registrations under this worker's id (unchanged across in-place
+    /// `PATCH` and label-refresh rebuilds).
+    fn registration_generation(&self) -> u64 {
+        self.runtime_state()
+            .map_or(0, |rt| rt.registration_generation())
+    }
+
     /// Raise the revision to at least `floor`; a worker whose revision is always `0` ignores it.
     fn raise_revision_to(&self, _floor: u64) {}
 
@@ -1932,6 +1939,10 @@ impl Worker for BasicWorker {
 
     fn revision(&self) -> u64 {
         self.runtime.load().revision()
+    }
+
+    fn registration_generation(&self) -> u64 {
+        self.runtime.load().registration_generation()
     }
 
     fn raise_revision_to(&self, floor: u64) {

@@ -184,6 +184,251 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
 }
 
 #[test]
+fn registration_generation_increments_on_registration_and_holds_across_carry_rebuilds() {
+    let registry = WorkerRegistry::new();
+    let url = "http://gen-test:8000";
+    let build = || Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>;
+
+    let id = registry.register(build()).expect("initial register");
+    assert_eq!(registry.get(&id).unwrap().revision(), 0);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 0);
+
+    assert!(registry.replace_claiming_local(&id, build(), 0));
+    assert_eq!(registry.get(&id).unwrap().revision(), 1);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 0);
+
+    assert!(registry.replace(&id, build()));
+    assert_eq!(registry.get(&id).unwrap().revision(), 2);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 0);
+
+    assert_eq!(registry.register_or_replace_clearing_drain(build()), id);
+    assert_eq!(registry.get(&id).unwrap().revision(), 3);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 1);
+
+    assert!(registry.replace_claiming_local(&id, build(), 3));
+    assert_eq!(registry.get(&id).unwrap().revision(), 4);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 1);
+
+    assert_eq!(registry.register_or_replace(build()), id);
+    assert_eq!(registry.get(&id).unwrap().revision(), 5);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 2);
+
+    assert!(registry.replace_claiming_local_unless_draining(&id, build(), 5));
+    assert_eq!(registry.get(&id).unwrap().revision(), 6);
+    assert_eq!(registry.get(&id).unwrap().registration_generation(), 3);
+}
+
+#[test]
+fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
+    use std::sync::Mutex;
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::resilience::ResolvedResilience,
+        identity::{error::WorkerResult, metadata::WorkerMetadata},
+        runtime::WorkerRuntime,
+    };
+
+    struct ObserveOnInherit {
+        inner: Arc<dyn Worker>,
+        adopt: bool,
+        on_after_inherit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for ObserveOnInherit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.inner, f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for ObserveOnInherit {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            self.inner.revision()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+            let adopted = self.adopt && self.inner.inherit_shared_state_from(other);
+            if let Some(hook) = self.on_after_inherit.lock().unwrap().take() {
+                hook();
+            }
+            adopted
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let url = "http://gen-order:8000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let initial: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+    let id = registry.register(initial).expect("initial register");
+
+    let seen = Arc::new(Mutex::new(None));
+    let seen_hook = Arc::clone(&seen);
+    let reg_hook = Arc::clone(&registry);
+    let id_hook = id.clone();
+    #[cfg(feature = "workflow")]
+    let seen_pin = Arc::new(Mutex::new(None));
+    #[cfg(feature = "workflow")]
+    let seen_pin_hook = Arc::clone(&seen_pin);
+
+    let upsert: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
+        inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+        adopt: true,
+        on_after_inherit: Mutex::new(Some(Box::new(move || {
+            let live = reg_hook.get(&id_hook).expect("old worker still live");
+            let rev = live.revision();
+            let gen = live.registration_generation();
+            *seen_hook.lock().unwrap() = Some((rev, gen));
+            #[cfg(feature = "workflow")]
+            {
+                use crate::workflow::{pin, WorkerRemovalRequest};
+                let pins =
+                    HashMap::from([(WorkerRemovalRequest::generation_pin(&id_hook), Some(0))]);
+                *seen_pin_hook.lock().unwrap() = Some(pin(&reg_hook, Some(&pins), url));
+            }
+        }))),
+    });
+    assert_eq!(registry.register_or_replace_clearing_drain(upsert), id);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((1, 1)),
+        "generation must already be bumped when revision 1 becomes visible"
+    );
+    #[cfg(feature = "workflow")]
+    {
+        use crate::workflow::Pin;
+        assert_eq!(
+            *seen_pin.lock().unwrap(),
+            Some(Pin::LeftAlone),
+            "concurrent pin() must not see revision 1 under generation 0"
+        );
+    }
+    let installed = registry.get(&id).expect("wrapper installed");
+    assert_eq!(
+        installed.registration_generation(),
+        1,
+        "default Worker::registration_generation forwards through runtime_state without double-bump"
+    );
+
+    let carry_seen = Arc::new(Mutex::new(None));
+    let carry_seen_hook = Arc::clone(&carry_seen);
+    let reg_hook = Arc::clone(&registry);
+    let id_hook = id.clone();
+    let carry: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
+        inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+        adopt: true,
+        on_after_inherit: Mutex::new(Some(Box::new(move || {
+            let live = reg_hook.get(&id_hook).expect("worker live");
+            *carry_seen_hook.lock().unwrap() =
+                Some((live.revision(), live.registration_generation()));
+        }))),
+    });
+    assert!(registry.replace_claiming_local(&id, carry, 1));
+    assert_eq!(*carry_seen.lock().unwrap(), Some((2, 1)));
+
+    let old_rt = registry
+        .get(&id)
+        .expect("worker standing")
+        .runtime_state()
+        .expect("runtime state");
+    let non_adopting: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
+        inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+        adopt: false,
+        on_after_inherit: Mutex::new(None),
+    });
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(non_adopting),
+        id
+    );
+    assert_eq!(
+        old_rt.registration_generation(),
+        2,
+        "old runtime bumped before non-adopting inherit"
+    );
+    assert_eq!(
+        registry.get(&id).unwrap().registration_generation(),
+        1,
+        "non-adopting new runtime falls back to bumping its own generation"
+    );
+}
+
+#[test]
 fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_swap() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -55,8 +55,8 @@ pub trait WorkerRegistrationData: WorkflowData {
         None
     }
 
-    /// Ids that a `POST` (`CreateOnly`, `Api`) run of [`crate::workflow::RegisterWorkersStep`]
-    /// acquired, pushed as each lands (other modes/askers push none); clones share the list.
+    /// Ids that a `CreateOnly` run of [`crate::workflow::RegisterWorkersStep`] acquired, pushed as
+    /// each lands (other modes push none); clones share the list.
     fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
         None
     }

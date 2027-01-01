@@ -2205,12 +2205,23 @@ impl<G: Generation> WorkerRegistry<G> {
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
         let prepare = || {
+            let bumped = (replacement == Replacement::Registration)
+                .then(|| old_worker.runtime_state())
+                .flatten()
+                .inspect(|state| state.bump_registration_generation());
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
+            }
+            if let Some(state) = (replacement == Replacement::Registration)
+                .then(|| new_worker.runtime_state())
+                .flatten()
+                .filter(|s| !bumped.as_ref().is_some_and(|old| Arc::ptr_eq(old, s)))
+            {
+                state.bump_registration_generation();
             }
             let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {

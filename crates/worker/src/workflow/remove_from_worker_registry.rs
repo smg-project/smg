@@ -7,6 +7,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::WorkerRemovalWorkflowData,
+    find_workers_to_remove::{pin_matches, WorkerRemovalRequest},
     host::{require_host, WorkflowHost},
 };
 use crate::{
@@ -17,7 +18,7 @@ use crate::{
     worker::WorkerStatus,
 };
 
-/// A pinned removal takes only the incarnation it selected: the pinned revision, or a rebuild still
+/// A pinned removal takes only its pinned revision or generation, or a rebuild still
 /// `Draining` under a mark at or below the pin; an id pinned at no revision goes as it stands.
 pub struct RemoveFromWorkerRegistryStep;
 
@@ -49,7 +50,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                         let Some(worker_id) = registry.get_id_by_url(worker_url) else {
                             continue;
                         };
-                        match pins.get(worker_id.as_str()) {
+                        match pins.get(worker_id.as_str()).or_else(|| {
+                            pins.get(&WorkerRemovalRequest::generation_pin(&worker_id))
+                        }) {
                             // A registration under the URL since the selection.
                             None => {
                                 debug!(
@@ -63,20 +66,23 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                             // A replacement that read neither the revision nor the mark stands on
                             // its own; so does one a later removal drains (a mark above the pin),
                             // whose window still runs.
-                            Some(Some(pinned)) => {
-                                let pinned = *pinned;
+                            Some(Some(_)) => {
+                                let pinned = pins.get(worker_id.as_str()).copied().flatten();
                                 let removed = registry.remove_if(&worker_id, |worker| {
-                                    worker.revision() == pinned
+                                    pin_matches(pins, &worker_id, worker.as_ref())
                                         || (worker.status() == WorkerStatus::Draining
+                                            && pinned.is_some()
                                             && worker
                                                 .as_any()
                                                 .downcast_ref::<BasicWorker>()
-                                                .is_none_or(|basic| basic.drained_at() <= pinned))
+                                                .is_none_or(|basic| {
+                                                    Some(basic.drained_at()) <= pinned
+                                                }))
                                 });
                                 if removed.is_none() && registry.get(&worker_id).is_some() {
                                     debug!(
                                         worker_url = %Endpoint::redacted_str(worker_url),
-                                        pinned_revision = pinned,
+                                        pinned_revision = ?pinned,
                                         "Worker was replaced after the removal's selection and stands on its own, left alone"
                                     );
                                     standing.push(worker_url);
@@ -167,7 +173,7 @@ mod tests {
         model_card::ModelCard,
         test_support::{BasicWorkerBuilder, WorkerRegistry},
         worker::WorkerType,
-        workflow::{data::WorkerList, host::testing::RegistryHost, WorkerRemovalRequest},
+        workflow::{data::WorkerList, host::testing::RegistryHost},
     };
 
     type WorkerRemovalWorkflowData = super::WorkerRemovalWorkflowData<RegistryHost>;
@@ -558,6 +564,52 @@ mod tests {
             let kept = not_standing(&workers, &standing);
             let kept: Vec<&str> = kept.iter().map(|w| w.url()).collect();
             assert_eq!(kept, ["http://b:8080"], "{} URLs standing", standing.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_pin_removes_a_carry_rebuild_and_keeps_a_registration_upsert() {
+        for (label, is_registration) in [("carry rebuild", false), ("registration upsert", true)] {
+            let url = "http://w-gen:8080";
+            let registry = Arc::new(WorkerRegistry::new());
+            let found = build_worker(url);
+            found.set_status(WorkerStatus::NotReady);
+            let found_id = registry
+                .register(Arc::clone(&found))
+                .expect("the worker registers");
+            let mut ctx = make_context(
+                make_host(Arc::clone(&registry)),
+                url,
+                vec![Arc::clone(&found)],
+                Some(HashMap::from([(
+                    WorkerRemovalRequest::generation_pin(&found_id),
+                    Some(0),
+                )])),
+            );
+            let next = build_worker(url);
+            if is_registration {
+                assert_eq!(
+                    registry.register_or_replace_clearing_drain(Arc::clone(&next)),
+                    found_id
+                );
+            } else {
+                assert!(registry.replace(&found_id, Arc::clone(&next)));
+            }
+
+            let result = RemoveFromWorkerRegistryStep
+                .execute(&mut ctx)
+                .await
+                .unwrap();
+
+            assert_eq!(result, StepResult::Success, "{label}");
+            if is_registration {
+                assert!(registry.get(&found_id).is_some(), "{label}");
+                assert!(ctx.data.removed_workers.is_empty(), "{label}");
+                assert!(ctx.data.worker_urls.is_empty(), "{label}");
+            } else {
+                assert!(registry.get(&found_id).is_none(), "{label}");
+                assert_eq!(ctx.data.removed_workers.len(), 1, "{label}");
+            }
         }
     }
 }

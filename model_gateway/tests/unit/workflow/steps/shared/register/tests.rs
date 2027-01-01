@@ -111,6 +111,65 @@ async fn registered_entries_keeps_same_id_rebuilds_and_excludes_fresh_ids() {
     );
 }
 
+#[tokio::test]
+async fn registered_entries_guards_discovery_create_only_by_generation() {
+    use openai_protocol::worker::WorkerSpec;
+    use wfaas::{WorkflowContext, WorkflowId, WorkflowInstanceId};
+
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry, workflow::steps::create_worker_workflow_data,
+    };
+    let base = "http://worker-disc:8080";
+    let make_rank = |rank| -> Arc<dyn Worker> {
+        Arc::new(BasicWorkerBuilder::new(base).dp_config(rank, 2).build())
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(base),
+        WorkerRegistrationMode::CreateOnly,
+        app_context,
+        WorkerJobAsker::Discovery,
+    );
+    data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    RegisterWorkersStep
+        .execute(&mut ctx)
+        .await
+        .expect("both ranks register");
+    let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
+    let r1 = registry.get_id_by_url(&format!("{base}@1")).unwrap();
+    let state = WorkflowState::new(
+        WorkflowInstanceId::new(),
+        WorkflowId::new("worker_registration"),
+        ctx.data,
+    );
+
+    assert!(registry.replace_claiming_local(&r0, make_rank(0), 0));
+    assert_eq!(
+        registered_entries(&registry, &state),
+        HashMap::from([
+            (WorkerRemovalRequest::generation_pin(&r0), Some(0)),
+            (WorkerRemovalRequest::generation_pin(&r1), Some(0)),
+        ])
+    );
+
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(make_rank(0)),
+        r0
+    );
+    assert_eq!(
+        registered_entries(&registry, &state),
+        HashMap::from([(WorkerRemovalRequest::generation_pin(&r1), Some(0))])
+    );
+
+    registry.remove(&r1);
+    let r1_fresh = registry.register(make_rank(1)).expect("fresh owner claims");
+    assert_ne!(r1_fresh, r1);
+    assert!(registered_entries(&registry, &state).is_empty());
+}
+
 #[test]
 fn a_terminal_state_says_whether_its_registry_step_landed() {
     use openai_protocol::worker::WorkerSpec;

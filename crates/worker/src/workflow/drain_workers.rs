@@ -6,6 +6,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::WorkerRemovalWorkflowData,
+    find_workers_to_remove::{pin_matches, WorkerRemovalRequest},
     host::{require_host, WorkflowHost},
 };
 use crate::{
@@ -32,7 +33,16 @@ pub fn pin<G: Generation>(
     let Some(id) = registry.get_id_by_url(url) else {
         return Pin::Absent;
     };
+    let Some(worker) = registry.get(&id) else {
+        return Pin::Absent;
+    };
+    // Read revision before generation (paired with replace_as) so gen == g never sees a newer rev.
+    let revision = worker.revision();
     if let Some(pins) = pins {
+        let gen_pin = pins.get(&WorkerRemovalRequest::generation_pin(&id));
+        if gen_pin.is_some_and(|g| g.is_none_or(|g| g == worker.registration_generation())) {
+            return Pin::Held { id, revision };
+        }
         match pins.get(id.as_str()) {
             None => return Pin::LeftAlone,
             Some(Some(revision)) => {
@@ -44,13 +54,7 @@ pub fn pin<G: Generation>(
             Some(None) => {}
         }
     }
-    match registry.get(&id) {
-        Some(worker) => Pin::Held {
-            id,
-            revision: worker.revision(),
-        },
-        None => Pin::Absent,
-    }
+    Pin::Held { id, revision }
 }
 
 /// Moves the job's `Ready` workers to `Draining` and waits out their drain settle window before
@@ -133,16 +137,16 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 }
                 Pin::Held { id, .. } => id,
             };
-            let pinned = pins.and_then(|p| p.get(worker_id.as_str()).copied().flatten());
             // Check Ready under the same lock as the write so a probe's demotion stands.
-            let drained = registry.transition_under_lock(&worker_id, pinned, |worker| {
+            let drained = registry.transition_under_lock(&worker_id, None, |worker| {
                 let status = worker.status();
+                let keep = pins.is_none_or(|p| pin_matches(p, &worker_id, worker.as_ref()));
                 (
-                    (Arc::clone(worker), status == WorkerStatus::Draining),
-                    (status == WorkerStatus::Ready).then_some(WorkerStatus::Draining),
+                    keep.then(|| (Arc::clone(worker), status == WorkerStatus::Draining)),
+                    (keep && status == WorkerStatus::Ready).then_some(WorkerStatus::Draining),
                 )
             });
-            match drained {
+            match drained.and_then(|(hit, t)| hit.map(|h| (h, t))) {
                 Some(((worker, draining), transition)) => {
                     // Another removal may already be settling this worker; waiting keeps this job
                     // from removing it inside that removal's drain window.
@@ -153,10 +157,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 }
                 // A revision the request pinned that no longer holds means a replacement, which the
                 // job leaves alone; otherwise the worker stays the job's.
-                None => match (pinned, registry.get(&worker_id)) {
-                    (Some(pinned), Some(current)) => debug!(
+                None => match (pins, registry.get(&worker_id)) {
+                    (Some(_), Some(current)) => debug!(
                         worker_url = %Endpoint::redacted_str(url),
-                        pinned_revision = pinned,
                         current_revision = current.revision(),
                         "Worker was replaced after the removal's selection, left alone"
                     ),
@@ -232,6 +235,223 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pin_honors_generation_pins_when_merged_with_revision_pins() {
+        let url = "http://worker-merged:8000";
+        let host = make_host(&[build_worker(url, 0, WorkerStatus::Ready)]);
+        let registry = host.worker_registry();
+        let id = registry.get_id_by_url(url).expect("registered");
+        let gen_key = WorkerRemovalRequest::generation_pin(&id);
+
+        let merged = HashMap::from([
+            (id.as_str().to_owned(), Some(0)),
+            (gen_key.clone(), Some(0)),
+        ]);
+        let merged_any_gen =
+            HashMap::from([(id.as_str().to_owned(), Some(0)), (gen_key.clone(), None)]);
+        let gen_only = HashMap::from([(gen_key.clone(), Some(0))]);
+
+        assert!(registry.replace_claiming_local(&id, build_worker(url, 0, WorkerStatus::Ready), 0));
+        assert_eq!(
+            pin(registry, Some(&merged), url),
+            Pin::Held {
+                id: id.clone(),
+                revision: 1,
+            },
+            "merged exact-revision + generation pin follows carry PATCH revision"
+        );
+        assert_eq!(
+            pin(registry, Some(&merged_any_gen), url),
+            Pin::Held {
+                id: id.clone(),
+                revision: 1,
+            },
+            "merged exact-revision + unguarded generation pin follows live revision"
+        );
+        assert_eq!(
+            pin(registry, Some(&gen_only), url),
+            Pin::Held {
+                id: id.clone(),
+                revision: 1,
+            }
+        );
+
+        assert_eq!(
+            registry.register_or_replace_clearing_drain(build_worker(url, 0, WorkerStatus::Ready)),
+            id
+        );
+        assert_eq!(
+            pin(registry, Some(&merged), url),
+            Pin::Held {
+                id: id.clone(),
+                revision: 0,
+            },
+            "mismatched generation pin falls back to exact revision pin"
+        );
+        let merged_current_rev = HashMap::from([
+            (id.as_str().to_owned(), Some(2)),
+            (gen_key.clone(), Some(0)),
+        ]);
+        assert_eq!(
+            pin(registry, Some(&merged_current_rev), url),
+            Pin::Held {
+                id: id.clone(),
+                revision: 2,
+            }
+        );
+        assert_eq!(
+            pin(registry, Some(&merged_any_gen), url),
+            Pin::Held {
+                id: id.clone(),
+                revision: 2,
+            }
+        );
+        assert_eq!(pin(registry, Some(&gen_only), url), Pin::LeftAlone);
+    }
+
+    #[test]
+    fn pin_does_not_leak_concurrent_upsert_revision_on_generation_pin() {
+        use std::sync::Mutex;
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{basic::ConnectionMode, error::WorkerResult, metadata::WorkerMetadata},
+            runtime::WorkerRuntime,
+        };
+
+        struct ReplaceOnGenRead {
+            inner: Arc<dyn Worker>,
+            on_gen_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl std::fmt::Debug for ReplaceOnGenRead {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Debug::fmt(&self.inner, f)
+            }
+        }
+
+        #[async_trait]
+        impl Worker for ReplaceOnGenRead {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self.inner.as_any()
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn revision(&self) -> u64 {
+                self.inner.revision()
+            }
+            fn registration_generation(&self) -> u64 {
+                let before = self.inner.registration_generation();
+                if let Some(hook) = self.on_gen_read.lock().unwrap().take() {
+                    hook();
+                }
+                before
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+                self.inner.runtime_state()
+            }
+            fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+                self.inner.inherit_shared_state_from(other)
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.inner.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.inner.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.inner.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let race_url = "http://worker-toctou:8000";
+        let race_registry = Arc::new(WorkerRegistry::new());
+        let reg_for_hook = Arc::clone(&race_registry);
+        let wrapped: Arc<dyn Worker> = Arc::new(ReplaceOnGenRead {
+            inner: build_worker(race_url, 0, WorkerStatus::Ready),
+            on_gen_read: Mutex::new(Some(Box::new(move || {
+                reg_for_hook.register_or_replace_clearing_drain(build_worker(
+                    race_url,
+                    0,
+                    WorkerStatus::Ready,
+                ));
+            }))),
+        });
+        let race_id = race_registry.register(wrapped).expect("registered");
+        let race_pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&race_id), Some(0))]);
+        assert_eq!(
+            pin(&race_registry, Some(&race_pins), race_url),
+            Pin::Held {
+                id: race_id.clone(),
+                revision: 0,
+            },
+            "pin must not re-read a concurrent upsert's revision after checking generation"
+        );
+        assert_eq!(race_registry.get(&race_id).unwrap().revision(), 1);
+    }
+
     fn build_worker(url: &str, drain_secs: u64, status: WorkerStatus) -> Arc<dyn Worker> {
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(url)
@@ -264,7 +484,7 @@ mod tests {
         let worker_urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
         let data = WorkerRemovalWorkflowData {
             asker: WorkerJobAsker::Api,
-            config: crate::workflow::WorkerRemovalRequest {
+            config: WorkerRemovalRequest {
                 url: worker_urls.first().cloned().unwrap_or_default(),
                 expected_revisions: None,
             },
@@ -574,6 +794,68 @@ mod tests {
                         .as_ref()
                         .is_some_and(Vec::is_empty),
                     "{label}: exact-revision pin drops replacement from removal"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_pin_drains_a_carry_rebuild_and_skips_a_registration_before_the_lock() {
+        for (label, is_registration) in [("carry PATCH rebuild", false), ("upsert reclaim", true)] {
+            let url = "http://w-gen:8080";
+            let worker = build_worker(url, 0, WorkerStatus::Ready);
+            let host = make_host(&[Arc::clone(&worker)]);
+            let registry = &host.worker_registry;
+            let worker_id = registry.get_id_by_url(url).expect("registered");
+            let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
+            ctx.data.config.expected_revisions = Some(HashMap::from([(
+                WorkerRemovalRequest::generation_pin(&worker_id),
+                Some(0),
+            )]));
+
+            let result = registry.with_another_write_before_the_lock(
+                |_| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime for the step")
+                        .block_on(DrainWorkersStep.execute(&mut ctx))
+                },
+                |registry| {
+                    let rebuilt = build_worker(url, 0, WorkerStatus::Ready);
+                    if is_registration {
+                        assert_eq!(
+                            registry.register_or_replace_clearing_drain(rebuilt),
+                            worker_id
+                        );
+                    } else {
+                        assert!(registry.replace_claiming_local(&worker_id, rebuilt, 0));
+                    }
+                },
+            );
+
+            assert_eq!(result.expect("the step succeeds"), StepResult::Success);
+            let current = registry.get(&worker_id).expect("rebuilt worker stands");
+            assert_eq!(current.revision(), 1, "{label}");
+            if is_registration {
+                assert_eq!(current.registration_generation(), 1, "{label}");
+                assert_eq!(current.status(), WorkerStatus::Ready, "{label}");
+                assert!(ctx.data.drained_workers.is_empty(), "{label}");
+                assert!(
+                    ctx.data
+                        .actual_workers_to_remove
+                        .as_ref()
+                        .is_some_and(Vec::is_empty),
+                    "{label}"
+                );
+            } else {
+                assert_eq!(current.registration_generation(), 0, "{label}");
+                assert_eq!(current.status(), WorkerStatus::Draining, "{label}");
+                assert_eq!(ctx.data.drained_workers.len(), 1, "{label}");
+                assert_eq!(
+                    ctx.data.actual_workers_to_remove.as_ref().map(Vec::len),
+                    Some(1),
+                    "{label}"
                 );
             }
         }

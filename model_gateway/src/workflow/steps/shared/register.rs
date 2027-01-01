@@ -12,6 +12,7 @@ use smg_worker::{
     jobs::WorkerJobAsker,
     labels::shadow_set,
     registry::WorkerId,
+    workflow::WorkerRemovalRequest,
 };
 use tracing::debug;
 use wfaas::{
@@ -43,8 +44,8 @@ pub fn registered_in<D: WorkflowData>(state: &WorkflowState<D>) -> bool {
 }
 
 /// Read from the registry, not from the step state, which a cancellation written while the step ran
-/// may not record as succeeded. Recorded ids are pinned at `None` (matching same-id rebuilds, not
-/// fresh ids); runs without recorded ids fall back to pointer matches pinned at their revision.
+/// may not record as succeeded. Recorded `Api` ids pin `None`; other `CreateOnly` runs pin
+/// `generation_pin`, and runs without recorded ids fall back to pointer matches at their revision.
 pub fn registered_entries<D: WorkerRegistrationData>(
     registry: &WorkerRegistry,
     state: &WorkflowState<D>,
@@ -52,10 +53,18 @@ pub fn registered_entries<D: WorkerRegistrationData>(
     if let Some(ids) = state.context.data.registered_ids() {
         let ids = ids.lock();
         if !ids.is_empty() {
+            let is_api = state.context.data.asker() == WorkerJobAsker::Api;
             return ids
                 .iter()
-                .filter(|id| registry.get(id).is_some())
-                .map(|id| (id.as_str().to_string(), None))
+                .filter_map(|id| {
+                    let entry = registry.get(id)?;
+                    if is_api {
+                        Some((id.as_str().to_string(), None))
+                    } else {
+                        (entry.registration_generation() == 0)
+                            .then(|| (WorkerRemovalRequest::generation_pin(id), Some(0)))
+                    }
+                })
                 .collect();
         }
     }
@@ -298,8 +307,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Read before the write: only the registry as it is now knows the replaced workers.
         let left_models = models_left(&app_context.worker_registry, workers);
 
-        let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
-            && context.data.asker() == WorkerJobAsker::Api;
+        let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
         write_batch(
             &app_context,
             workers,
