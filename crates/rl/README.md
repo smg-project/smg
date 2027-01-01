@@ -37,7 +37,9 @@ control calls named after them (`pause_generation`,
 none) as the call's argument, on every rank the worker drives. The answer
 keeps the route's shape: `{"success", "message"}` with 200 when every rank
 succeeded, 400 with the failing ranks' words otherwise. GET routes and routes
-below one path segment have no call. Discovery reports such a worker with
+below one path segment have no call. `sleep` with a query `level` has no call
+either (answered `no_control_endpoint`, HTTP 422) because a control call
+carries no query. Discovery reports such a worker with
 `control_url: null` and `engine_control_calls: true`; a label, when set, wins.
 An engine whose handshake declares no control reply (its wire carries generate
 and abort only) is reported with `engine_control_calls: false` once connected,
