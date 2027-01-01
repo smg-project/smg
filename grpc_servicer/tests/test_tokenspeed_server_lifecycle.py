@@ -217,6 +217,16 @@ def _wire(monkeypatch, server_mod, events):
     return SimpleNamespace(host="127.0.0.1", port=50051, disaggregation_mode="null")
 
 
+async def _until_started(task, events):
+    """Wait for ``server.start()``; if ``serve_grpc`` ended first, re-raise
+    what it raised instead of spinning."""
+    while "server-start" not in events:
+        if task.done():
+            await task
+            raise AssertionError("serve_grpc exited before server.start()")
+        await asyncio.sleep(0)
+
+
 def test_an_engine_that_exits_after_start_up_ends_the_server_with_exit_code_1(
     monkeypatch, server_mod, caplog
 ):
@@ -230,8 +240,7 @@ def test_an_engine_that_exits_after_start_up_ends_the_server_with_exit_code_1(
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         watch = _FakeWatch.instances[0]
         assert watch.started
         # The watch thread reports from outside the loop; here from inside,
@@ -256,8 +265,7 @@ def test_a_signal_shutdown_still_returns_normally(monkeypatch, server_mod):
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         # What the signal handler does.
         for handler_task in asyncio.all_tasks():
             pass
@@ -294,8 +302,7 @@ def test_an_encode_worker_shuts_its_encoder_servicer_down(monkeypatch, server_mo
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         _stop_event_of(task).set()
         return await task
 
@@ -312,8 +319,7 @@ def test_a_generation_worker_hands_its_servicer_the_drain_bound(monkeypatch, ser
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         _stop_event_of(task).set()
         return await task
 
@@ -405,11 +411,7 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
 
         async def exercise():
             task = asyncio.create_task(server_mod.serve_grpc(server_args))
-            while "server-start" not in events:
-                if task.done():
-                    await task
-                    raise AssertionError("serve_grpc exited before server.start()")
-                await asyncio.sleep(0)
+            await _until_started(task, events)
             _stop_event_of(task).set()
             return await task
 
