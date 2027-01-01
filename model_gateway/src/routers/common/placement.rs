@@ -70,8 +70,9 @@ use crate::{
     },
     policies::{
         as_consistent_hashing, policy_filters_unavailable_workers,
-        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
-        PolicyRegistry, SelectWorkerInfo, SinglePoolHold, SinglePoolHolds, UnderController,
+        policy_misses_only_on_availability, policy_reads_hash_ring, ArmedSlot, LoadBalancingPolicy,
+        NamedList, PolicyRegistry, SelectWorkerInfo, SinglePoolHold, SinglePoolHolds,
+        UnderController,
     },
     routers::{
         common::{
@@ -919,20 +920,15 @@ fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
     Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
-pub(crate) struct ArmedPoolHold<'a>(
-    &'a RequestHold,
-    &'a Arc<SinglePoolHolds>,
-    Option<(Arc<str>, usize)>,
-);
+pub(crate) struct ArmedPoolHold<'a>(&'a RequestHold, &'a Arc<SinglePoolHolds>, Option<ArmedSlot>);
 
 impl Drop for ArmedPoolHold<'_> {
     fn drop(&mut self) {
-        if let Some((model, slot)) = self.2.take() {
+        if let Some(armed) = self.2.take() {
             if self.0.waits() {
-                self.0
-                    .keep_pool_hold(SinglePoolHold(Arc::clone(self.1), model, slot));
+                self.0.keep_pool_hold(self.1.keep(armed));
             } else {
-                self.1.release(&model, slot);
+                self.1.release(armed);
             }
         }
     }

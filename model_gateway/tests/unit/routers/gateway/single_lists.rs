@@ -1149,14 +1149,10 @@ async fn mixed_transport_held_request_retries_when_its_transport_leaves_while_ot
 
 #[test]
 fn a_model_stays_held_until_its_last_pool_hold_drops() {
-    use crate::policies::{SinglePoolHold, SinglePoolHolds};
+    use crate::policies::SinglePoolHolds;
 
     let holds = Arc::new(SinglePoolHolds::default());
-    let hold = |m, p| {
-        holds
-            .arm(m, p)
-            .map(|(k, s)| SinglePoolHold(Arc::clone(&holds), k, s))
-    };
+    let hold = |m, p| holds.arm(m, p).map(|armed| holds.keep(armed));
     assert!(hold("m", RoutingPool::HttpPrefill).is_none());
     holds.set_enabled(true);
 
@@ -1230,8 +1226,8 @@ fn single_router_gateways_skip_pool_hold_tracking() {
             armed.is_some(),
             "{first:?} + {second:?} must enable SinglePoolHolds tracking"
         );
-        if let Some((model, slot)) = armed {
-            policies.single_pool_holds().release(&model, slot);
+        if let Some(armed) = armed {
+            policies.single_pool_holds().release(armed);
         }
         assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
     }

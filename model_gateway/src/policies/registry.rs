@@ -274,12 +274,12 @@ pub(crate) struct SinglePoolHolds {
     counts: DashMap<Arc<str>, [usize; 3], FxBuildHasher>,
 }
 
+#[must_use]
 #[derive(Debug)]
-pub(crate) struct SinglePoolHold(
-    pub(crate) Arc<SinglePoolHolds>,
-    pub(crate) Arc<str>,
-    pub(crate) usize,
-);
+pub(crate) struct ArmedSlot(Arc<str>, usize);
+
+#[derive(Debug)]
+pub(crate) struct SinglePoolHold(Arc<SinglePoolHolds>, ArmedSlot);
 
 impl SinglePoolHolds {
     fn slot(pool: RoutingPool) -> Option<usize> {
@@ -295,7 +295,7 @@ impl SinglePoolHolds {
         self.enabled.store(enabled, Ordering::Release);
     }
 
-    pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<(Arc<str>, usize)> {
+    pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<ArmedSlot> {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
@@ -311,10 +311,18 @@ impl SinglePoolHolds {
         // Pairs with `has_other`'s fence so this shard write cannot reorder past the caller's
         // snapshot read while upkeep sees the post-removal snapshot and an absent map entry.
         fence(Ordering::SeqCst);
-        Some((key, slot))
+        Some(ArmedSlot(key, slot))
     }
 
-    pub(crate) fn release(&self, model: &str, slot: usize) {
+    pub(crate) fn keep(self: &Arc<Self>, armed: ArmedSlot) -> SinglePoolHold {
+        SinglePoolHold(Arc::clone(self), armed)
+    }
+
+    pub(crate) fn release(&self, ArmedSlot(model, slot): ArmedSlot) {
+        self.unarm(&model, slot);
+    }
+
+    fn unarm(&self, model: &str, slot: usize) {
         let removed = self.counts.remove_if_mut(model, |_, counts| {
             counts[slot] -= 1;
             counts == &[0; 3]
@@ -344,7 +352,7 @@ impl SinglePoolHolds {
 
 impl Drop for SinglePoolHold {
     fn drop(&mut self) {
-        self.0.release(&self.1, self.2);
+        self.0.unarm(&self.1 .0, self.1 .1);
     }
 }
 
