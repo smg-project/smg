@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import enum
+import gc
 import importlib.util
 import json
 import logging
 import pickle
 import sys
+import weakref
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -432,6 +434,7 @@ def test_slotted_dataclass_cli_provenance_preserves_explicit_zero_and_defaults_o
         _run_cli(monkeypatch, argv, args, serve_rust_cb=fake_serve_rust)
     assert exc.value.code == 0
     assert args.prefill_decode_interval == want
+    assert start_defaults._LAUNCH_STATE.get() == ()
 
     direct = _SlottedServerArgs(prefill_decode_interval=0)
     assert start_defaults.apply_start_defaults(direct) == {}
@@ -484,8 +487,7 @@ def test_disaggregated_pd_and_non_generation_modes_skip_default(overrides, caplo
     args = SimpleNamespace(
         **{"disaggregation_mode": "null", "prefill_decode_interval": 0, **overrides}
     )
-    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
-    with caplog.at_level(logging.INFO):
+    with start_defaults.launch_context(args, ["--model", "org/m"]), caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
 
     assert applied == {}
@@ -590,74 +592,162 @@ def test_validate_prefill_delay_runtime_error_restores_and_retries(initial, capl
         assert args.calls == 3
 
 
-def test_non_weakref_idempotency_survives_many_intervening_preparations():
+def test_non_weakref_idempotency_survives_many_intervening_preparations(monkeypatch):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
     args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
-    assert (
-        start_defaults.apply_start_defaults(
-            args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+    with start_defaults.launch_context(args):
+        assert (
+            start_defaults.apply_start_defaults(
+                args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+            )
+            == {}
         )
-        == {}
-    )
-    assert args.prefill_decode_interval is None
+        assert args.prefill_decode_interval is None
 
-    # 70 ephemeral SimpleNamespace calls must neither evict live state nor leak dead entries.
-    for _ in range(70):
-        assert start_defaults.apply_start_defaults(
+        # 70 ephemeral SimpleNamespace calls neither evict launch state nor retain global entries.
+        for _ in range(70):
+            assert start_defaults.apply_start_defaults(
+                SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+            ) == {"prefill_decode_interval": 2}
+
+        assert (
+            start_defaults.apply_start_defaults(
+                args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
+        )
+        assert args.prefill_decode_interval is None
+        assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
+        assert len(start_defaults._LAUNCH_STATE.get()) == 1
+
+        # 70 simultaneously live SimpleNamespace objects also keep the earlier decision intact.
+        live_others = [
             SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
-        ) == {"prefill_decode_interval": 2}
-
-    assert (
-        start_defaults.apply_start_defaults(
-            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            for _ in range(70)
+        ]
+        for other in live_others:
+            assert start_defaults.apply_start_defaults(other) == {"prefill_decode_interval": 2}
+        assert (
+            start_defaults.apply_start_defaults(
+                args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
         )
-        == {}
-    )
-    assert args.prefill_decode_interval is None
-    assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
-    assert len(start_defaults._STRONG_STATE) < 64
+        assert args.prefill_decode_interval is None
+        live_others.clear()
+    assert start_defaults._LAUNCH_STATE.get() == ()
 
-    # 70 simultaneously live SimpleNamespace objects must also keep the earlier decision intact.
-    live_others = [
-        SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None) for _ in range(70)
-    ]
-    for other in live_others:
-        assert start_defaults.apply_start_defaults(other) == {"prefill_decode_interval": 2}
-    assert (
-        start_defaults.apply_start_defaults(
-            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
-        )
-        == {}
-    )
-    assert args.prefill_decode_interval is None
-    live_others.clear()
-
-    # CLI provenance on a live SimpleNamespace and idempotency on slotted args survive 70 calls too.
+    # CLI provenance on a live SimpleNamespace and idempotency on slotted args survive 70 launches.
     remembered = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0)
-    start_defaults.remember_cli_argv(remembered, ["--model", "org/m"])
     slotted = _SlottedServerArgs(prefill_decode_interval=0)
-    start_defaults.remember_cli_argv(slotted, ["--model", "org/m"])
-    assert (
-        start_defaults.apply_start_defaults(
-            slotted, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+    with (
+        start_defaults.launch_context(remembered, ["--model", "org/m"]),
+        start_defaults.launch_context(slotted, ["--model", "org/m"]),
+    ):
+        assert (
+            start_defaults.apply_start_defaults(
+                slotted, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+            )
+            == {}
         )
-        == {}
-    )
-    for _ in range(70):
-        other_slot = _SlottedServerArgs(prefill_decode_interval=0)
-        start_defaults.remember_cli_argv(other_slot, ["--model", "org/m"])
-        assert start_defaults.apply_start_defaults(other_slot) == {"prefill_decode_interval": 2}
-    assert start_defaults.apply_start_defaults(remembered) == {"prefill_decode_interval": 2}
-    assert remembered.prefill_decode_interval == 2
-    assert (
-        start_defaults.apply_start_defaults(
-            slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+        for _ in range(70):
+            other_slot = _SlottedServerArgs(prefill_decode_interval=0)
+            with start_defaults.launch_context(other_slot, ["--model", "org/m"]):
+                assert start_defaults.apply_start_defaults(other_slot) == {
+                    "prefill_decode_interval": 2
+                }
+        assert start_defaults.apply_start_defaults(remembered) == {"prefill_decode_interval": 2}
+        assert remembered.prefill_decode_interval == 2
+        # Re-record omitted CLI flag before retrying so losing the cached decision would apply 2.
+        with start_defaults.launch_context(slotted, ["--model", "org/m"]):
+            assert (
+                start_defaults.apply_start_defaults(
+                    slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+                )
+                == {}
+            )
+        assert slotted.prefill_decode_interval == 0
+        assert len(start_defaults._LAUNCH_STATE.get()) == 2
+    assert start_defaults._LAUNCH_STATE.get() == ()
+    assert start_defaults._WEAK_STATE == {}
+
+
+def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    class _Marker:
+        pass
+
+    validated = 0
+
+    def _validate(self) -> None:
+        nonlocal validated
+        assert self.prefill_decode_interval == 2
+        validated += 1
+
+    def _make_cyclic(initial: int | None) -> tuple[SimpleNamespace, weakref.ref[_Marker]]:
+        marker = _Marker()
+        ns = SimpleNamespace(
+            disaggregation_mode="null", prefill_decode_interval=initial, marker=marker
         )
-        == {}
-    )
-    assert slotted.prefill_decode_interval == 0
-    assert len(start_defaults._STRONG_STATE) < 64
+        ns.validate_prefill_delay = MethodType(_validate, ns)
+        return ns, weakref.ref(marker)
+
+    def _run_direct() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            ns, ref = _make_cyclic(None)
+            refs.append(ref)
+            assert start_defaults.apply_start_defaults(ns) == {"prefill_decode_interval": 2}
+        return refs
+
+    def _run_scoped() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            ns, ref = _make_cyclic(0)
+            refs.append(ref)
+            with start_defaults.launch_context(ns, ["--model", "org/m"]):
+                assert start_defaults.apply_start_defaults(ns) == {"prefill_decode_interval": 2}
+        return refs
+
+    def _run_cli_cyclic() -> weakref.ref[_Marker]:
+        ns, ref = _make_cyclic(0)
+
+        async def fake_serve_rust(parsed):
+            rust.TokenSpeedLauncher().prepare(parsed)
+            return 0
+
+        with pytest.MonkeyPatch.context() as cli_mp, pytest.raises(SystemExit) as exc:
+            _run_cli(cli_mp, ["--model", "org/m"], ns, serve_rust_cb=fake_serve_rust)
+        assert exc.value.code == 0
+        assert ns.prefill_decode_interval == 2
+        return ref
+
+    def _run_cyclic_dataclass() -> weakref.ref[_Marker]:
+        @dataclasses.dataclass
+        class _CyclicArgs(_ServerArgs):
+            marker: object = None
+            validate_prefill_delay: object = None
+
+        marker = _Marker()
+        dc = _CyclicArgs(marker=marker)
+        dc.validate_prefill_delay = MethodType(_validate, dc)
+        start_defaults.remember_cli_argv(dc, ["--model", "org/m"])
+        assert start_defaults.apply_start_defaults(dc) == {"prefill_decode_interval": 2}
+        return weakref.ref(marker)
+
+    refs = [*_run_direct(), *_run_scoped(), _run_cli_cyclic(), _run_cyclic_dataclass()]
+    gc.collect()
+
+    assert validated == 258
+    assert sum(r() is not None for r in refs) == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+    assert start_defaults._WEAK_STATE == {}
 
 
 @pytest.mark.parametrize(
@@ -830,8 +920,10 @@ def test_missing_prefill_decode_interval_degrades_gracefully(caplog):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     for legacy in (_LegacyServerArgs(), SimpleNamespace(model="org/m", disaggregation_mode="null")):
-        start_defaults.remember_cli_argv(legacy, ["--model", "org/m"])
-        with caplog.at_level(logging.INFO):
+        with (
+            start_defaults.launch_context(legacy, ["--model", "org/m"]),
+            caplog.at_level(logging.INFO),
+        ):
             applied = start_defaults.apply_start_defaults(legacy)
         assert applied == {}
         assert not hasattr(legacy, "prefill_decode_interval")
@@ -855,8 +947,10 @@ def test_frozen_server_args_and_bool_interval_degrade_without_error(caplog):
 
     caplog.clear()
     bool_args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=False)
-    start_defaults.remember_cli_argv(bool_args, ["--model", "org/m"])
-    with caplog.at_level(logging.INFO):
+    with (
+        start_defaults.launch_context(bool_args, ["--model", "org/m"]),
+        caplog.at_level(logging.INFO),
+    ):
         assert start_defaults.apply_start_defaults(bool_args) == {}
     assert bool_args.prefill_decode_interval is False
     assert not any("Start default:" in r.message for r in caplog.records)
