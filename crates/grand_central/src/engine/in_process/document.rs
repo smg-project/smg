@@ -198,6 +198,22 @@ impl InForce {
         );
     }
 
+    fn warn_of_non_prefill_buckets(spec: &AppliedSpec) {
+        let places = spec.non_prefill_buckets();
+        if places.is_empty() {
+            return;
+        }
+        let places: Vec<String> = places
+            .iter()
+            .map(|(at, side)| format!("{at} ({side})"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a non-prefill binding or side names a `bucket` scorer, which only scores `prefill` and returns `0.0` for every worker there (degrading to random routing when it is the sole scorer under `best`)"
+        );
+    }
+
     fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
         let unclaimed: Vec<String> = spec
             .engine()
@@ -730,6 +746,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_non_prefill_buckets(spec);
         InForce::warn_of_pairs_behind_singles(spec);
         InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);

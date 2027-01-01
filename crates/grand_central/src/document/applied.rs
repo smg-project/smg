@@ -75,6 +75,8 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
     #[cfg(feature = "in-process")]
+    non_prefill_buckets: Box<[(u32, &'static str)]>,
+    #[cfg(feature = "in-process")]
     unreached_preemptible: Box<[Box<str>]>,
     #[cfg(feature = "in-process")]
     held_under: u64,
@@ -237,6 +239,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
+            non_prefill_buckets: non_prefill_buckets(document),
+            #[cfg(feature = "in-process")]
             unreached_preemptible: document.unreached_preemptible(),
             #[cfg(feature = "in-process")]
             held_under: 0,
@@ -321,6 +325,8 @@ impl AppliedSpec {
             names_key_source: false,
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
+            #[cfg(feature = "in-process")]
+            non_prefill_buckets: Box::default(),
             #[cfg(feature = "in-process")]
             unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
@@ -652,6 +658,12 @@ impl AppliedSpec {
         &self.keyless_rings
     }
 
+    /// `bucket` scores `prefill` alone and returns `0.0` for every worker elsewhere.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn non_prefill_buckets(&self) -> &[(u32, &'static str)] {
+        &self.non_prefill_buckets
+    }
+
     #[cfg(feature = "in-process")]
     pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
         &self.unreached_preemptible
@@ -835,6 +847,60 @@ fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> B
     places
         .filter_map(|(at, _)| u32::try_from(at).ok())
         .collect()
+}
+
+#[cfg(feature = "in-process")]
+fn non_prefill_buckets(document: &PolicySpec) -> Box<[(u32, &'static str)]> {
+    let has_bucket = |profile: &ProfileSpec| profile.score.iter().any(|s| s.name() == "bucket");
+    if document.is_for_copies() || !document.profiles.values().any(has_bucket) {
+        return Box::default();
+    }
+    if document.bindings.is_empty() {
+        return Box::from([(0, "single")]);
+    }
+    let uses_bucket = |name: &str| document.profiles.get(name).is_some_and(has_bucket);
+    let mut places = Vec::new();
+    for (at, binding) in document.bindings.iter().enumerate() {
+        let Ok(at) = u32::try_from(at) else { break };
+        let (mut single, mut decode, mut encode) = (false, false, false);
+        let mut mark = |side: &str, name: &str| {
+            if uses_bucket(name) {
+                match side {
+                    "single" => single = true,
+                    "decode" => decode = true,
+                    "encode" => encode = true,
+                    _ => {}
+                }
+            }
+        };
+        for names in binding
+            .profile
+            .iter()
+            .chain(binding.canary.iter().map(|canary| &canary.profile))
+        {
+            if let Some(name) = names.one() {
+                mark("single", name);
+            }
+            for (side, name) in names.sides() {
+                mark(side, name);
+            }
+        }
+        match &binding.compare {
+            Some(ShadowSpec::Profile(name)) => mark("single", name),
+            Some(ShadowSpec::Sides(sides)) => {
+                for (side, name) in sides {
+                    mark(side, name);
+                }
+            }
+            None => {}
+        }
+        for (hit, side) in [(single, "single"), (decode, "decode"), (encode, "encode")] {
+            if hit {
+                places.push((at, side));
+            }
+        }
+    }
+    places.into_boxed_slice()
 }
 
 #[cfg(test)]
