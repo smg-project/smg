@@ -713,6 +713,7 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 struct MergedPoll {
     pushed: usize,
     added_pushed: bool,
+    added_current: bool,
     replayed_push: bool,
     placeholder_preserved: bool,
     pushed_ranks: Vec<i32>,
@@ -2181,7 +2182,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let placeholder_only_poll = is_placeholder_only_poll(load);
         let mut pushed = 0;
-        let mut added_pushed = false;
+        let mut added_current = false;
         let mut replayed_push = true;
         let mut placeholder_preserved = false;
         let mut excluded = false;
@@ -2256,7 +2257,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
-                added_pushed |= !row.verdict_excluded;
+                added_current |= !row.verdict_excluded;
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
                 load.loads
                     .insert(at.unwrap_or(load.loads.len()), row.clone());
@@ -2346,7 +2347,8 @@ impl<G: Generation> WorkerMonitor<G> {
         replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
-            added_pushed,
+            added_pushed: !same_members,
+            added_current,
             replayed_push,
             placeholder_preserved,
             pushed_ranks,
@@ -2730,14 +2732,15 @@ impl<G: Generation> WorkerMonitor<G> {
                             load.dp_rank_count_unverified = false;
                         }
                         let all_pushed = merged.pushed > 0 && merged.pushed == load.loads.len();
-                        let union_push =
-                            merged.added_pushed || all_pushed || merged.placeholder_preserved;
-                        remap_poll = union_push && load.dp_rank_count_unverified;
-                        transient_window = remap_poll
+                        let remap_union =
+                            merged.added_current || all_pushed || merged.placeholder_preserved;
+                        remap_poll = remap_union && load.dp_rank_count_unverified;
+                        let conflicting = load.dp_rank_count_unverified
                             && file
                                 .as_deref()
                                 .is_some_and(|file| file.is_conflicting_remap_union(load));
-                        if transient_window {
+                        transient_window = conflicting && (remap_union || merged.added_pushed);
+                        if remap_poll && conflicting {
                             if let Some(file) = file.as_deref() {
                                 let at = Some((version, asked));
                                 file.exclude_superseded_remap_ranks(load, at, None);

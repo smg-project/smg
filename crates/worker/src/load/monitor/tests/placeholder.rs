@@ -7155,8 +7155,16 @@ async fn empty_versioned_poll_recomputes_all_pushed_sampled_at_from_current_rank
     let (report, at) = snap
         .report(w.url())
         .expect("empty versioned poll published");
-    let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
-    assert_eq!(current, [1], "omitted deferred rank 0 must stay absent");
+    let ranks: Vec<(i32, bool)> = report
+        .loads
+        .iter()
+        .map(|r| (r.dp_rank, r.verdict_excluded))
+        .collect();
+    assert_eq!(
+        ranks,
+        [(1, false)],
+        "empty versioned poll must omit deferred rank 0 rather than remap-excluding it"
+    );
     assert_eq!(
         report.sampled_at,
         Some(expected_r1),
@@ -7174,4 +7182,82 @@ async fn empty_versioned_poll_recomputes_all_pushed_sampled_at_from_current_rank
         baseline.sampled_at, expected_r1,
         "idle-load baseline must be taken at surviving rank 1's timestamp, not omitted rank 0's"
     );
+}
+
+#[tokio::test]
+async fn excluded_append_keeps_transient_admission_window_across_flush_orders() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let push = common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: 8,
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    let poll_answer =
+        |count: i32, ranks: &[i32], window: i32, cap: i32, at: Instant| WorkerLoadResponse {
+            dp_rank_count: count,
+            source: LoadReportSource::Poll,
+            sampled_at: Some(at),
+            loads: ranks
+                .iter()
+                .map(|&dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: 8,
+                    max_running_requests: window,
+                    max_total_num_tokens: cap,
+                    sampled_at: Some(at),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+    for flush_step in [0_u8, 1, 2] {
+        let url = format!("grpc://ph-excl-transient-window-{flush_step}.invalid:50051");
+        let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+
+        publish_poll_at(&monitor, &w, t0, poll_answer(2, &[0, 1], 64, 1_000, t0));
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .sample_for(&w)
+                .expect("initial complete poll published")
+                .running_window,
+            Some(128)
+        );
+
+        monitor.apply_pushed_load(&w, 0, &push, t0 + Duration::from_millis(10));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+        monitor.apply_pushed_load(&w, 1, &push, t0 + Duration::from_millis(30));
+        if flush_step == 2 {
+            monitor.flush_pushed();
+        }
+
+        let asked = t0 + Duration::from_millis(20);
+        publish_poll_at(&monitor, &w, asked, poll_answer(2, &[1, 2], 8, 0, asked));
+
+        let snap = monitor.load_snapshot();
+        let sample = snap.sample_for(&w).expect("remapped poll published");
+        let raw: Vec<(i32, bool)> = sample
+            .load
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.verdict_excluded))
+            .collect();
+        if flush_step == 0 {
+            assert_eq!(raw, [(0, true), (1, false), (2, false)]);
+        } else {
+            assert_eq!(raw, [(1, false), (2, false)]);
+        }
+        assert_eq!(
+            sample.running_window,
+            Some(16),
+            "excluded rank 0 append must not disable transient admission window (flush_step={flush_step})"
+        );
+    }
 }
