@@ -432,7 +432,7 @@ def _engine_registers_peer_prefix() -> bool:
     try:
         zmq_wire = importlib.import_module("tokenspeed.runtime.engine.zmq_wire")
     except ImportError as error:
-        if getattr(error, "name", None) == "tokenspeed":
+        if isinstance(error, ModuleNotFoundError) and error.name == "tokenspeed":
             return False  # no engine installed (the launcher's unit tests)
         raise ServicerConfigError(
             f"The Rust servicer cannot read the peer prefix capability off this engine "

@@ -2573,6 +2573,15 @@ def test_server_facts_refuse_broken_wire_import_for_peer_prefix_fallback(monkeyp
     ):
         rust.server_facts(args)
 
+    def missing_export(name):
+        raise ImportError("cannot import name 'Wire' from 'tokenspeed'", name="tokenspeed")
+
+    monkeypatch.setattr(rust.importlib, "import_module", missing_export)
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="cannot read the peer prefix capability"
+    ):
+        rust.server_facts(args)
+
     def no_engine(name):
         raise ModuleNotFoundError("No module named 'tokenspeed'", name="tokenspeed")
 
