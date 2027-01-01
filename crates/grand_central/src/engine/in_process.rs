@@ -206,7 +206,7 @@ pub struct InProcess {
     keeper_dispatch: told_loads::KeeperDispatch,
     epochs: AtomicU64,
     clock: DecisionClock,
-    held: HeldFaults,
+    held: Arc<HeldFaults>,
     band_cuts: AtomicU64,
     spec_applies: series::SpecApplies,
     /// Set permanently under `telling` after notifying the current spec. A controller client hears
@@ -644,7 +644,11 @@ impl PoolMembers {
 impl InProcess {
     /// An engine under `spec` with no host data; [`Self::start`] makes one with it.
     #[must_use]
-    pub fn new(mut spec: AppliedSpec) -> Self {
+    pub fn new(spec: AppliedSpec) -> Self {
+        Self::built(spec, DecisionClock::new(), Arc::default())
+    }
+
+    fn built(mut spec: AppliedSpec, clock: DecisionClock, held: Arc<HeldFaults>) -> Self {
         // Sharing sets both session times from the spec.
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
@@ -701,8 +705,8 @@ impl InProcess {
             #[cfg(feature = "controller")]
             keeper_dispatch: told_loads::KeeperDispatch::default(),
             epochs: AtomicU64::new(0),
-            clock: DecisionClock::new(),
-            held: HeldFaults::default(),
+            clock,
+            held,
             band_cuts: AtomicU64::new(0),
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
@@ -768,10 +772,17 @@ impl InProcess {
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
     #[must_use]
     pub(crate) fn with_origin(spec: AppliedSpec, origin: Instant) -> Self {
-        Self {
-            clock: DecisionClock::from_origin(origin),
-            ..Self::new(spec)
-        }
+        Self::built(spec, DecisionClock::from_origin(origin), Arc::default())
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn with_origin_and_faults(
+        spec: AppliedSpec,
+        origin: Instant,
+        held: Arc<HeldFaults>,
+    ) -> Self {
+        Self::built(spec, DecisionClock::from_origin(origin), held)
     }
 
     #[must_use]

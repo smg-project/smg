@@ -405,3 +405,181 @@ async fn the_scrape_tells_an_unproven_list_from_the_take_until_the_drain() {
     );
     assert_eq!(scraped(app).await, read(0), "it drains");
 }
+
+#[tokio::test]
+async fn the_scrape_exports_copies_faults_independently_across_shadow_removal() {
+    use crate::{
+        engine::{
+            decision::Targets,
+            decision_engine::{DecisionRefused, Request, RequestMaker},
+            framework::{Picker, TieBand},
+            in_process::{LendsLists, RevisionChange, WorkerLists},
+            view::{Candidate, RequestFacts, WorkerId},
+        },
+        stages::Lifecycle,
+        tracking::lease::Membership,
+    };
+
+    struct PanicDecision;
+
+    impl RequestMaker for PanicDecision {
+        fn model(&self) -> &str {
+            "model-a"
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            panic!("intentional copies decision panic")
+        }
+    }
+
+    impl LendsLists for PanicDecision {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::None
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanicAdd;
+
+    impl Lifecycle for PanicAdd {
+        fn on_membership(&self, change: &Membership<'_>) {
+            assert!(
+                !matches!(change, Membership::Added(_)),
+                "intentional copies membership panic"
+            );
+        }
+    }
+
+    impl Picker for PanicAdd {
+        fn name(&self) -> &'static str {
+            "panic-add"
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            _: &[f32],
+            _: TieBand,
+            _: &mut Targets,
+        ) {
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    catalog
+        .picker("panic-add", || -> Box<dyn Picker> { Box::new(PanicAdd) })
+        .expect("free picker name");
+    let shadow_doc = |generation: u64| {
+        let mut doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  faulty: { pick: panic-add }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: faulty
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("shadow spec");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec")
+    };
+    let plain_doc = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid plain spec")
+    };
+
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let read_family = |app: axum::Router, family: &'static str| async move {
+        let (_, _, body) = get(app, "/metrics").await;
+        ["decision", "event", "upkeep"].map(|kind| {
+            let prefix = format!("{family}{{kind=\"{kind}\"}} ");
+            let line = body
+                .lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing {prefix} in /metrics:\n{body}"));
+            line.rsplit(' ')
+                .next()
+                .expect("counter value")
+                .parse::<u64>()
+                .expect("u64")
+        })
+    };
+
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_copies_faults_total").await,
+        [0, 0, 0]
+    );
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_faults_total").await,
+        [0, 0, 0]
+    );
+
+    store.apply(shadow_doc(1)).expect("apply shadow gen 1");
+    store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world stands");
+        let err = copies
+            .front()
+            .decide_without_lease(&PanicDecision, Instant::now())
+            .err();
+        assert_eq!(err, Some(DecisionRefused::Faulted));
+        copies.applied().on_membership_revised(
+            &Membership::Added(WorkerId(1)),
+            RevisionChange::Set(WorkerId(1), 1),
+        );
+    });
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_copies_faults_total").await,
+        [1, 1, 0]
+    );
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_faults_total").await,
+        [0, 0, 0]
+    );
+
+    store.apply(plain_doc(2)).expect("remove shadow gen 2");
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_copies_faults_total").await,
+        [1, 1, 0],
+        "copies faults must stay monotonic after shadow leaves"
+    );
+
+    store.apply(shadow_doc(3)).expect("re-add shadow gen 3");
+    store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world returns");
+        let err = copies
+            .front()
+            .decide_without_lease(&PanicDecision, Instant::now())
+            .err();
+        assert_eq!(err, Some(DecisionRefused::Faulted));
+        let live_err = world
+            .front()
+            .decide_without_lease(&PanicDecision, Instant::now())
+            .err();
+        assert_eq!(live_err, Some(DecisionRefused::Faulted));
+    });
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_copies_faults_total").await,
+        [2, 1, 0]
+    );
+    assert_eq!(read_family(app, "smg_policy_faults_total").await, [1, 0, 0]);
+}
