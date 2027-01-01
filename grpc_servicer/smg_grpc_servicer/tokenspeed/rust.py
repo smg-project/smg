@@ -431,9 +431,19 @@ def _arg_str(server_args: Any, name: str, default: str = "") -> str:
 def _engine_registers_peer_prefix() -> bool:
     try:
         zmq_wire = importlib.import_module("tokenspeed.runtime.engine.zmq_wire")
-    except ImportError:
-        return False
+    except ImportError as error:
+        if getattr(error, "name", None) == "tokenspeed":
+            return False  # no engine installed (the launcher's unit tests)
+        raise ServicerConfigError(
+            f"The Rust servicer cannot read the peer prefix capability off this engine "
+            f"build ({error}): its wire module does not import"
+        ) from None
     ready = getattr(zmq_wire, "WireEngineCoreReadyResponse", None)
+    if ready is None:
+        raise ServicerConfigError(
+            "The Rust servicer cannot read the peer prefix capability off this engine "
+            "build: tokenspeed.runtime.engine.zmq_wire lacks WireEngineCoreReadyResponse"
+        )
     fields = getattr(ready, "__struct_fields__", None)
     if fields is not None:
         return "peer_prefix_endpoint" in fields and "peer_prefix_identity" in fields
@@ -465,17 +475,13 @@ def peer_prefix_fallback(server_args: Any, *, model_dtype: Any = None) -> dict[s
     resolved_dtype = _dtype_name(model_dtype).strip()
     if resolved_dtype == "auto":
         resolved_dtype = ""
-    effective_dtype = resolved_dtype or _dtype_name(_arg_str(server_args, "dtype", "auto"))
-    kv_cache_dtype = _dtype_name(_arg_str(server_args, "kv_cache_dtype", "auto"))
-    if kv_cache_dtype == "auto" and effective_dtype != "auto":
-        kv_cache_dtype = effective_dtype
     payload = {
         "source": "server_args_v1",
         "model": view.model,
         "revision": str(view.revision or "").strip(),
         "weight_version": "" if weight_version == "default" else weight_version,
-        "dtype": effective_dtype,
-        "kv_cache_dtype": kv_cache_dtype,
+        "dtype": resolved_dtype or _dtype_name(_arg_str(server_args, "dtype", "auto")),
+        "kv_cache_dtype": _dtype_name(_arg_str(server_args, "kv_cache_dtype", "auto")),
         "kv_cache_quant_method": _arg_str(server_args, "kv_cache_quant_method", "none"),
         "quantization": _arg_str(server_args, "quantization"),
         "tp_size": _first_positive_int(
@@ -1066,9 +1072,7 @@ class TokenSpeedLauncher(RustLauncher):
 
     def facts(self, args: Any) -> dict[str, Any]:
         model = model_facts(args, self.model_config(args))
-        model_dtype = model.get("model_dtype")
-        server = server_facts(args, model_dtype=model_dtype) if model_dtype else server_facts(args)
-        facts = {**model, **server}
+        facts = {**model, **server_facts(args, model_dtype=model.get("model_dtype"))}
         if self._kv_events_left_off:
             # One more launcher-derived entry of the server args: the Rust
             # servicer refuses SubscribeKvEvents with it in place of its
