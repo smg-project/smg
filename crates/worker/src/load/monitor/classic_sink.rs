@@ -154,19 +154,19 @@ impl<G: Generation> ClassicLoadSink<G> {
         &self,
         worker: &Arc<dyn Worker>,
         report: &WorkerLoadResponse,
-        file: Option<&PushedFile>,
+        file: Option<&mut PushedFile>,
         merged: &MergedPoll,
-        (version, remap_at, demoted_entry): (Option<(u64, u64)>, Option<Instant>, bool),
-    ) -> bool {
+        (version, remap_at, stays_demoted): (Option<(u64, u64)>, Option<Instant>, bool),
+    ) {
         if !worker.metadata().overload.is_enabled() {
-            return false;
+            return;
         }
         let versioned = self.load_consumer.overload_writer().is_some();
         if versioned && (version.is_none() || merged.pushed == report.loads.len()) {
-            return false;
+            return;
         }
         let remap_stamp = remap_at.map(|asked| (version, asked));
-        let mut reading = match file {
+        let mut reading = match file.as_deref() {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version, remap_stamp),
             _ => Cow::Borrowed(report),
         };
@@ -176,21 +176,22 @@ impl<G: Generation> ClassicLoadSink<G> {
                 .iter()
                 .all(|r| merged.pushed_ranks.contains(&r.dp_rank))
         {
-            return false;
+            return;
         }
-        let has_unpub = merged
-            .unpublished_ranks
-            .iter()
-            .any(|&rank| reading.loads.iter().any(|r| r.dp_rank == rank));
-        let demoted = demoted_entry && merged.placeholder_preserved && !has_unpub;
+        let has_unpub = file
+            .as_deref()
+            .is_some_and(|f| f.has_deferred(&reading.loads, super::DEFER_VERDICT));
+        let demoted = stays_demoted && merged.placeholder_preserved && !has_unpub;
         if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
             reading.to_mut().loads.sort_by_key(|row| row.dp_rank);
         }
         if demoted && (versioned || worker.metadata().overload.is_overloaded(&reading)) {
-            return false;
+            return;
         }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
-        has_unpub
+        if let Some(f) = file {
+            f.clear_deferred_for(&reading.loads, super::DEFER_VERDICT);
+        }
     }
 
     /// A missing report clears the default sink's veto. A host that writes

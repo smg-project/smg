@@ -582,6 +582,8 @@ fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
 }
 
 pub(super) type PollStamp = (Option<(u64, u64)>, Instant);
+const DEFER_SNAPSHOT: u8 = 1;
+pub(super) const DEFER_VERDICT: u8 = 2;
 type RemapKey = ((Option<(u64, u64)>, Option<Instant>), u64);
 type BatchDemoted = FxHashMap<usize, Option<bool>>;
 type PolledRankWidth = (Weak<dyn Worker>, RankCoverage);
@@ -673,9 +675,9 @@ fn is_placeholder_only_poll(load: &WorkerLoadResponse) -> bool {
     !load.loads.is_empty() && load.loads.iter().all(|row| row.is_placeholder)
 }
 
-fn clear_unpublished(reports: &mut FxHashMap<String, PushedFile>, w: &Arc<dyn Worker>) {
+fn clear_deferred(reports: &mut FxHashMap<String, PushedFile>, w: &Arc<dyn Worker>) {
     if let Some(f) = reports.get_mut(w.url()).filter(|f| f.pushed_by(w)) {
-        f.samples.iter_mut().for_each(|s| s.unpublished = false);
+        f.samples.iter_mut().for_each(|s| s.deferred = 0);
     }
 }
 
@@ -712,9 +714,7 @@ struct MergedPoll {
     pushed: usize,
     added_pushed: bool,
     replayed_push: bool,
-    keep_demoted: bool,
     placeholder_preserved: bool,
-    unpublished_ranks: Vec<i32>,
     pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -1042,6 +1042,9 @@ impl PushedFile {
         if self.report.loads.is_empty() {
             return None;
         }
+        for sample in &mut self.samples {
+            sample.unpublished = false;
+        }
         self.sync_rank_count();
         let mut load = self.report.clone();
         for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
@@ -1057,9 +1060,9 @@ impl PushedFile {
         }
         let mut any_published = false;
         for (row, sample) in load.loads.iter().zip(&mut self.samples) {
-            if !row.verdict_excluded && sample.unpublished {
-                any_published = true;
-                sample.unpublished = false;
+            if !row.verdict_excluded {
+                any_published |= sample.deferred & DEFER_SNAPSHOT != 0;
+                sample.deferred = 0;
             }
         }
         let keep_demoted = transient && !any_published;
@@ -1160,6 +1163,22 @@ impl PushedFile {
     fn row_counts(&self, dp_rank: i32, version: Option<(u64, u64)>) -> bool {
         self.rank_idx(dp_rank)
             .is_none_or(|i| self.samples[i].counts_for_verdict(version))
+    }
+
+    pub(super) fn has_deferred(&self, rows: &[SchedulerLoadSnapshot], mask: u8) -> bool {
+        rows.iter().filter(|r| !r.verdict_excluded).any(|r| {
+            self.rank_idx(r.dp_rank).is_some_and(|i| {
+                !self.samples[i].is_excluded() && self.samples[i].deferred & mask != 0
+            })
+        })
+    }
+
+    pub(super) fn clear_deferred_for(&mut self, rows: &[SchedulerLoadSnapshot], mask: u8) {
+        for row in rows.iter().filter(|r| !r.verdict_excluded) {
+            if let Some(i) = self.rank_idx(row.dp_rank) {
+                self.samples[i].deferred &= !mask;
+            }
+        }
     }
 
     fn for_verdict<'a>(
@@ -1368,6 +1387,7 @@ struct RankSample {
     asked: Option<Instant>,
     seq: u64,
     unpublished: bool,
+    deferred: u8,
     used: Option<Instant>,
     total: Option<Instant>,
     observe_at: Option<Instant>,
@@ -1429,6 +1449,7 @@ impl RankSample {
             asked: Some(asked),
             seq: 0,
             unpublished: false,
+            deferred: 0,
             used: Some(at),
             total: Some(at),
             observe_at: None,
@@ -1451,6 +1472,7 @@ impl RankSample {
         self.fresh = (fresh > at).then_some(fresh);
         self.asked = None;
         self.unpublished = true;
+        self.deferred = DEFER_SNAPSHOT | DEFER_VERDICT;
         self.excluded = None;
         self.remap_key = None;
         let kept = entry.kept;
@@ -1831,11 +1853,7 @@ impl<G: Generation> WorkerMonitor<G> {
             } else {
                 Cow::Borrowed(&file.report)
             };
-            let demoted = !reading.loads.iter().any(|row| row.dp_rank == dp_rank)
-                && !reading.loads.iter().any(|r| {
-                    file.rank_idx(r.dp_rank)
-                        .is_some_and(|i| file.samples[i].unpublished)
-                })
+            let demoted = !file.has_deferred(&reading.loads, DEFER_VERDICT)
                 && self.published_demoted(worker, None) == Some(true);
             classic.record_at(worker, dp_rank, &reading, received_at, (version, demoted));
         } else {
@@ -2165,7 +2183,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut placeholder_preserved = false;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
-        let mut unpublished_ranks = Vec::new();
         let mut pushed_ranks = Vec::new();
         let mut placeholder_observe = Vec::new();
         file.retain_rows(|row, sample| {
@@ -2227,9 +2244,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 if !newer && (leaving || !sample.unpublished) {
                     return !leaving;
                 }
-            }
-            if sample.unpublished && !sample.is_excluded() {
-                unpublished_ranks.push(row.dp_rank);
             }
             replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
@@ -2336,9 +2350,7 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed,
             added_pushed: !same_members,
             replayed_push,
-            keep_demoted: placeholder_preserved && unpublished_ranks.is_empty(),
             placeholder_preserved,
-            unpublished_ranks,
             pushed_ranks,
             placeholder_observe,
         }
@@ -2485,7 +2497,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let key = Arc::as_ptr(&worker).addr();
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
-                    clear_unpublished(&mut reports, &worker);
+                    clear_deferred(&mut reports, &worker);
                     if track_batch {
                         let next = push.is_some().then_some(true).or_else(|| {
                             self.published_demoted(&worker, Some(&batch_demoted))
@@ -2498,7 +2510,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     continue;
                 };
                 if load.current_ranks().next().is_none() {
-                    clear_unpublished(&mut reports, &worker);
+                    clear_deferred(&mut reports, &worker);
                     if track_batch {
                         batch_demoted.insert(key, Some(true));
                     }
@@ -2680,6 +2692,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut carries_capacity = false;
             let mut transient_window = false;
             let mut remap_poll = false;
+            let mut keep_demoted = false;
             let mut has_pushed = false;
             let mut poll_sampled_at = received;
             if let Some(load) = response {
@@ -2743,12 +2756,11 @@ impl<G: Generation> WorkerMonitor<G> {
                                     ));
                                 }
                             }
-                            if merged.placeholder_preserved && !merged.unpublished_ranks.is_empty()
-                            {
-                                let cur = |&r| load.current_ranks().any(|row| row.dp_rank == r);
-                                merged.keep_demoted = !merged.unpublished_ranks.iter().any(cur);
-                            }
                         }
+                        keep_demoted = merged.placeholder_preserved
+                            && file
+                                .as_deref()
+                                .is_none_or(|f| !f.has_deferred(&load.loads, DEFER_SNAPSHOT));
                         has_pushed =
                             file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
                     }
@@ -2779,7 +2791,7 @@ impl<G: Generation> WorkerMonitor<G> {
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
-                keep_demoted: merged.keep_demoted,
+                keep_demoted,
                 revision,
                 freshness,
                 report_fresh,
@@ -2804,25 +2816,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 let waiting = load.total_waiting_reqs();
                 liveness::on_load_poll(worker, state.as_deref(), waiting);
             }
-            let mut used_unpub = false;
+            let key = Arc::as_ptr(worker).addr();
+            let is_retired = retired.contains_key(&key);
             if let Some(classic) = &self.classic {
-                let key = Arc::as_ptr(worker).addr();
-                if version.is_some() || !retired.contains_key(&key) {
-                    let demoted = retired.contains_key(&key)
-                        || self.published_demoted(worker, batch_demoted) == Some(true);
-                    let stamp = (version, remap_poll.then_some(asked), demoted);
-                    used_unpub = classic.judge_poll(worker, load, file.as_deref(), &merged, stamp);
+                if version.is_some() || !is_retired {
+                    let kept =
+                        keep_demoted && self.published_demoted(worker, batch_demoted) == Some(true);
+                    let stamp = (version, remap_poll.then_some(asked), is_retired || kept);
+                    classic.judge_poll(worker, load, file.as_deref_mut(), &merged, stamp);
                 }
             }
-            if transient_window && !used_unpub {
-                if let Some(file) = file {
-                    for &rank in &merged.unpublished_ranks {
-                        if !load.current_ranks().any(|r| r.dp_rank == rank) {
-                            if let Some(i) = file.rank_idx(rank) {
-                                file.samples[i].unpublished = true;
-                            }
-                        }
-                    }
+            if !is_retired {
+                if let Some(f) = file {
+                    f.clear_deferred_for(&load.loads, !0);
                 }
             }
         }
@@ -2877,6 +2883,13 @@ impl<G: Generation> WorkerMonitor<G> {
     /// A join takes its own queued push under the same lock as the flusher.
     fn publish_ready(&self, workers: impl IntoIterator<Item = Arc<dyn Worker>>, rebuild: bool) {
         let mut reports = self.pushed_reports.lock();
+        if rebuild {
+            for s in reports.values_mut().flat_map(|f| &mut f.samples) {
+                if !s.unpublished {
+                    s.deferred = 0;
+                }
+            }
+        }
         let mut timestamp = None;
         let starts = workers
             .into_iter()
