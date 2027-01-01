@@ -2485,9 +2485,17 @@ async fn active_registration_ids_track_each_admission_independently() {
     let ids = queue.active_registration_ids(url);
     assert_eq!(ids.len(), 2);
     let id2 = *ids.iter().find(|&&id| id != id1).expect("second admission");
-    drop(first);
-    assert_eq!(queue.active_registration_ids(url), vec![id2]);
     drop(overlap);
+    assert_eq!(queue.active_registration_ids(url), [id1]);
+
+    let third = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 2);
+    let id3 = *ids.iter().find(|&&id| id != id1).expect("third admission");
+    assert_ne!(id3, id2);
+    drop(first);
+    assert_eq!(queue.active_registration_ids(url), [id3]);
+    drop(third);
     assert!(queue.active_registration_ids(url).is_empty());
 
     let next = ActiveRegGuard::acquire(&queue.active_registrations, url);
@@ -2495,6 +2503,7 @@ async fn active_registration_ids_track_each_admission_independently() {
     assert_eq!(ids.len(), 1);
     assert_ne!(ids[0], id1);
     assert_ne!(ids[0], id2);
+    assert_ne!(ids[0], id3);
     drop(next);
     assert!(queue.active_registration_ids(url).is_empty());
 
@@ -2505,9 +2514,9 @@ async fn active_registration_ids_track_each_admission_independently() {
     let post_id = claimed_ids[0];
 
     queue
-        .submit(Work::Other("startup"))
+        .submit_and_wait(Work::Other("startup"), Duration::from_secs(5))
         .await
-        .expect("overlapping startup submit succeeds");
+        .expect("overlapping startup completes");
     let (first_name, first_admission) =
         tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
             .await
@@ -2518,6 +2527,11 @@ async fn active_registration_ids_track_each_admission_independently() {
     assert_ne!(
         startup_id, post_id,
         "overlapping submit must not inherit the idle-claimed registration's admission id"
+    );
+    assert_eq!(
+        queue.active_registration_ids(key),
+        [post_id],
+        "completing the overlapping startup must retire its own admission and keep post_id active"
     );
 
     queue

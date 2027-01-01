@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -107,7 +107,7 @@ static NEXT_REGISTRATION_ADMISSION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct ActiveKey {
-    admissions: Vec<u64>,
+    admissions: HashSet<u64>,
     unclaimed: Option<u64>,
 }
 
@@ -120,8 +120,12 @@ fn admit_registration(
 ) -> u64 {
     let id = NEXT_REGISTRATION_ADMISSION.fetch_add(1, Ordering::Relaxed);
     let mut active = active_registrations.entry(key.to_string()).or_default();
-    active.admissions.push(id);
+    active.admissions.insert(id);
     if store_unclaimed {
+        debug_assert!(
+            active.unclaimed.is_none(),
+            "a claimed registration must not overwrite an unclaimed admission"
+        );
         active.unclaimed = Some(id);
     }
     id
@@ -161,9 +165,18 @@ impl ActiveRegGuard {
         }
     }
 
-    /// Takes over the admission that [`JobQueue::place_claim`] placed.
+    /// Takes over the admission that [`JobQueue::place_claim`] placed. [`JobQueue::holds`] refuses
+    /// a registration's claim while another registration is counted, so the one left unclaimed is
+    /// this claim's; `None` would leave it counted for good.
     fn of_claim(active_registrations: &Arc<ActiveRegistrations>, key: &str) -> Option<Self> {
-        let id = active_registrations.get_mut(key)?.unclaimed.take()?;
+        let id = active_registrations
+            .get_mut(key)
+            .and_then(|mut active| active.unclaimed.take());
+        debug_assert!(
+            id.is_some(),
+            "a claimed registration finds its admission unclaimed"
+        );
+        let id = id?;
         Some(Self {
             active_registrations: Arc::clone(active_registrations),
             key: key.to_string(),
@@ -177,9 +190,7 @@ impl Drop for ActiveRegGuard {
         let key = std::mem::take(&mut self.key);
         if let Entry::Occupied(mut active) = self.active_registrations.entry(key) {
             let entry = active.get_mut();
-            if let Some(pos) = entry.admissions.iter().position(|&id| id == self.id) {
-                entry.admissions.swap_remove(pos);
-            }
+            entry.admissions.remove(&self.id);
             if entry.admissions.is_empty() {
                 active.remove();
             }
@@ -535,7 +546,7 @@ impl<H: JobHost> JobQueue<H> {
     pub fn active_registration_ids(&self, key: &str) -> Vec<u64> {
         self.active_registrations
             .get(key)
-            .map(|active| active.admissions.clone())
+            .map(|active| active.admissions.iter().copied().collect())
             .unwrap_or_default()
     }
 
