@@ -88,10 +88,19 @@ fn warm_generation(
             return;
         };
         if !lent.workers.is_empty() {
-            let _ = front.members_of(lent);
+            let reach = objects.reach(generation, role);
+            let live = front.members_of(lent);
+            if reach.is_staged() {
+                live.records(world.spec(), front.clock())
+                    .prepare_wire_cuts(reach);
+            }
             if role == Role::Single {
                 if let Some(copies) = world.copies_world() {
-                    let _ = copies.front().members_of(lent);
+                    let m = copies.front().members_of(lent);
+                    if reach.is_staged() {
+                        m.records(copies.spec(), copies.front().clock())
+                            .prepare_wire_cuts(reach);
+                    }
                 }
             }
         }

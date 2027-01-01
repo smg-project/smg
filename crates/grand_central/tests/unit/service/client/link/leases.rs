@@ -106,7 +106,7 @@ fn pinned(link: &Link, offered: u32) -> (u32, Vec<(u64, u64, u32)>) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_mirror_dispatch_updates_no_live_pin_and_is_omitted_from_hello_pages() {
+async fn a_mirror_dispatch_updates_no_live_pin_and_lists_chosen_in_hello_pages() {
     let mut peer = Peer::speaking(4, 4);
     peer.read_hello().await;
 
@@ -131,16 +131,20 @@ async fn a_mirror_dispatch_updates_no_live_pin_and_is_omitted_from_hello_pages()
     let ((lease_count, pin_count), leases, pins) = paged(&peer.link, 4);
     assert_eq!(
         (lease_count, pin_count),
-        (1, 1),
-        "HelloPage must list only the live lease and live pin"
+        (2, 1),
+        "HelloPage lists live and chosen mirror lease with only the live pin"
     );
+    let summary: Vec<_> = leases
+        .iter()
+        .map(|a| {
+            let l = a.lease.as_ref().expect("lease");
+            (l.id, l.session_key, a.chosen, a.dispatched)
+        })
+        .collect();
     assert_eq!(
-        leases
-            .iter()
-            .filter_map(|a| a.lease.as_ref().map(|l| l.id))
-            .collect::<Vec<_>>(),
-        vec![10],
-        "mirror lease must be omitted from HelloPage"
+        summary,
+        vec![(10, 42, false, true), (20, 0, true, true)],
+        "mirror lease is listed as chosen with no session key"
     );
     assert_eq!(
         pins.iter()

@@ -3442,10 +3442,8 @@ fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
 impl Router {
     pub(crate) fn active_copies(&self) -> Option<&'static Copies> {
         let p = &self.policy_registry;
-        p.copies
-            .get()
-            .copied()
-            .filter(|_| p.engine().is_none_or(|e| e.has_copies()))
+        let on = p.engine().is_none_or(|e| e.has_copies());
+        on.then(|| p.copies.get().copied()).flatten()
     }
 
     fn request_body_path(&self, headers: &HeaderMap, wasm_request_hooks: bool) -> BodyPath {
@@ -11523,13 +11521,6 @@ mod upstream_span_tests {
             during_body, 0,
             "the connection task entered the request span {during_body} times while the body streamed"
         );
-    }
-}
-
-#[cfg(test)]
-impl Router {
-    pub(crate) fn test_request_body_path(&self, headers: &HeaderMap) -> BodyPath {
-        self.request_body_path(headers, false)
     }
 }
 

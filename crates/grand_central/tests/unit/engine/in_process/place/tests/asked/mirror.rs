@@ -413,3 +413,54 @@ async fn a_delayed_mirror_answer_rejects_a_worker_relabeled_to_live_and_releases
     assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_mirror_ask_with_an_open_breaker_target_sends_no_veto_and_counts_label_reads() {
+    let mut peer = Peer::speaking(8, 4);
+    peer.read_hello().await;
+    let host = shadow_host(&peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[1]);
+
+    let mut ask = pin!(host.engine.place_mirror_asked(
+        &host.link,
+        &host.objects,
+        &host.request(),
+        WireModes::HTTP,
+        WAIT,
+    ));
+    assert!(poll(ask.as_mut()).is_pending());
+    let sent = timeout(PATIENCE, peer.requests.next())
+        .await
+        .expect("mirror frame")
+        .expect("frame");
+    peer.answer_id(
+        sent.request_id,
+        host.link.term_floor(),
+        pick_of(&[host.rows[1]]),
+    );
+    let asked = timeout(PATIENCE, ask).await.expect("answer");
+
+    let reads_before = crate::tests::label_reads();
+    let (placed, gave_up) = asked.place_saying_without_fallback(&host.request());
+    let reads_after = crate::tests::label_reads();
+    assert!(
+        placed.is_err(),
+        "open-breaker trial worker must not be sent"
+    );
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert!(
+        !host.link.vetoed(host.rows[1]),
+        "mirror holds must not run breaker veto discovery"
+    );
+    assert_eq!(
+        report(&mut peer).await,
+        released(Reason::CommitFailed),
+        "expected CommitFailed with no preceding GatewayVeto"
+    );
+    assert!(silent(&mut peer));
+    assert!(
+        reads_after > reads_before,
+        "shadow_admits must count label reads through shared matcher"
+    );
+}

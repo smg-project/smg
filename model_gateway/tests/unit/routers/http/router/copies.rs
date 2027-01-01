@@ -1,5 +1,13 @@
 //! A request over a binding with a `shadow`: its live answer, and what its copy does and touches.
 
+use super::{BodyPath, Router};
+
+impl Router {
+    pub(crate) fn test_request_body_path(&self, headers: &HeaderMap) -> BodyPath {
+        self.request_body_path(headers, false)
+    }
+}
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{

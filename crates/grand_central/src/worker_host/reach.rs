@@ -220,7 +220,7 @@ mod cache {
             self.miss |= wire_miss(wires);
         }
 
-        fn build_index(&self, workers: &[Reach]) -> WireIndex {
+        pub(super) fn build_index(&self, workers: &[Reach]) -> WireIndex {
             let places = self.all.iter().map(|&p| (p, workers[p as usize].wires));
             WireIndex::build(self.or, self.miss, places)
         }
@@ -484,6 +484,27 @@ impl ListReach {
         self.local
             .as_ref()
             .map_or_else(|| self.by_wire.is_staged(), |l| l.is_staged())
+    }
+
+    pub(crate) fn shared_slices(&self) -> Vec<&[u32]> {
+        fn slots(w: &cache::WireSlices, b: impl FnOnce() -> cache::WireIndex) -> &[Box<[u32]>] {
+            let i = match w {
+                cache::WireSlices::Staged(i) => i,
+                cache::WireSlices::Lazy(c) => c.get_or_init(b),
+            };
+            i.slots.as_deref().map_or(&[], |s| &s[..])
+        }
+        let mut out = Vec::new();
+        let s = match &self.local {
+            Some(l) if !l.any.all.is_empty() => {
+                out.push(&*l.any.all);
+                slots(&l.any.index, || l.any.build_index(&self.workers))
+            }
+            None if !self.workers.is_empty() => slots(&self.by_wire, || self.shared_index()),
+            _ => &[],
+        };
+        out.extend(s.iter().map(Box::as_ref).filter(|s| !s.is_empty()));
+        out
     }
 
     #[inline]

@@ -694,12 +694,11 @@ impl InProcess {
         #[cfg(feature = "follower")]
         let digest = Arc::new(DigestInForce(Mutex::new(document.load().spec.digest())));
         let applied = document.load().applied;
-        let has_copies = document.load().spec.has_copies();
         let words = document.load().words();
         let engine = Self {
             applied: AtomicU64::new(applied),
             reads_in_flight: AtomicBool::new(reads_in_flight),
-            has_copies: AtomicBool::new(has_copies),
+            has_copies: AtomicBool::new(document.load().spec.has_copies()),
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,

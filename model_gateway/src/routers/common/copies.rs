@@ -231,12 +231,11 @@ impl Copies {
     }
 
     pub(crate) fn for_controller(workers: Arc<WorkerRegistry>) -> Self {
-        let (engine, sets, to_named_sets) = (Box::new(|| None), RwLock::default(), false);
         let copies = Self {
-            engine,
+            engine: Box::new(|| None),
             workers,
-            sets,
-            to_named_sets,
+            sets: RwLock::default(),
+            to_named_sets: false,
         };
         let _ = copies.set(&Arc::default());
         copies
@@ -545,31 +544,28 @@ impl RequestCopy {
             self.body = named.into();
             drop(bytes.split(self.edit.saturating_sub(added)));
         }
-        let asked = match &under {
-            None => None,
-            Some(under) => {
-                let (to, p, s) = ((&*self.model, wire), policies, self.stated);
-                let wires = wire.map_or(WireModes::HTTP, |w| WireModes::from(w.connection));
-                let w = placement::copy_controller_wait(p);
-                let ask = placement::with_copy_request(engine, &list, p, to, &inputs, s, |r| {
-                    engine.place_mirror_asked(&under.link, &under.objects, r, wires, w)
-                });
-                drop(list);
-                let asked = tokio::select! {
-                    biased;
-                    _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
-                    asked = ask => asked,
-                };
-                if asked.by_host().is_some() {
-                    return Err("refused");
-                }
-                list = if wire.is_some() {
-                    copies.workers.get_canonical_routing_snapshot(&self.model)
-                } else {
-                    copies.workers.get_routing_snapshot(&self.model)
-                };
-                Some(asked)
-            }
+        let asked = if let Some(under) = &under {
+            let (to, p, s) = ((&*self.model, wire), policies, self.stated);
+            let wires = wire.map_or(WireModes::HTTP, |w| WireModes::from(w.connection));
+            let w = placement::copy_controller_wait(p);
+            let ask = placement::with_copy_request(engine, &list, p, to, &inputs, s, |r| {
+                engine.place_mirror_asked(&under.link, &under.objects, r, wires, w)
+            });
+            drop(list);
+            let asked = tokio::select! {
+                biased;
+                _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
+                asked = ask => asked,
+            };
+            asked.by_host().is_none().then_some(()).ok_or("refused")?;
+            list = if wire.is_some() {
+                copies.workers.get_canonical_routing_snapshot(&self.model)
+            } else {
+                copies.workers.get_routing_snapshot(&self.model)
+            };
+            Some(asked)
+        } else {
+            None
         };
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);

@@ -200,6 +200,113 @@ fn a_fact_of_the_request_chooses_a_pairs_labels_through_a_served_controller() {
 }
 
 #[test]
+fn a_wire_filtered_labelled_frame_in_a_mixed_transport_pool_borrows_precomputed_cuts_without_scanning(
+) {
+    use crate::{engine::records::PoolRecords, service::controller::warm_lists};
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let add = |name: &str, tier: &str, wire: WireModes| {
+        let scheme = if wire == WireModes::HTTP {
+            "http"
+        } else {
+            "grpc"
+        };
+        let key = format!("{scheme}://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: wire,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            labels: [("tier".to_owned(), tier.to_owned())].into(),
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let http_gold = [
+        add("hg0", "gold", WireModes::HTTP),
+        add("hg1", "gold", WireModes::HTTP),
+    ];
+    let grpc_gold = [
+        add("gg0", "gold", WireModes::GRPC),
+        add("gg1", "gold", WireModes::GRPC),
+        add("gg2", "gold", WireModes::GRPC),
+    ];
+    add("hs0", "silver", WireModes::HTTP);
+    add("gs0", "silver", WireModes::GRPC);
+
+    store
+        .apply(held_to("gold", 1))
+        .expect("apply labelled spec");
+    warm_lists::warm_all(&store, &objects);
+    let now = Instant::now();
+    let decide_wire = |id: u8, wire: WireModes| {
+        let mut frame = frame_for(MODEL, id, u64::from(id));
+        frame.constraints = Some(proto::Constraints {
+            wire_modes: u32::from(wire.bits()),
+            ..proto::Constraints::default()
+        });
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut picked_http = BTreeSet::new();
+    for id in 1..=8 {
+        let decision = decide_wire(id, WireModes::HTTP);
+        let pick = decision.pick().expect("HTTP pick");
+        picked_http.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(picked_http, BTreeSet::from(http_gold));
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "HTTP wire-filtered labelled decisions must borrow precomputed wire/label cuts"
+    );
+
+    let mut picked_grpc = BTreeSet::new();
+    for id in 9..=18 {
+        let decision = decide_wire(id, WireModes::GRPC);
+        let pick = decision.pick().expect("gRPC pick");
+        picked_grpc.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(picked_grpc, BTreeSet::from(grpc_gold));
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "gRPC wire-filtered labelled decisions must borrow precomputed wire/label cuts"
+    );
+
+    // Membership change adds another HTTP gold worker; warm rebuilds wire cuts.
+    let hg2 = add("hg2", "gold", WireModes::HTTP);
+    warm_lists::warm_all(&store, &objects);
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut expanded = BTreeSet::new();
+    for id in 19..=30 {
+        let decision = decide_wire(id, WireModes::HTTP);
+        let pick = decision.pick().expect("expanded HTTP pick");
+        expanded.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(expanded, BTreeSet::from([http_gold[0], http_gold[1], hg2]));
+    assert_eq!(PoolRecords::take_carrying_among_scans(), 0);
+
+    // Policy change to empty intersection still sheds under binding-labels with zero scans.
+    store
+        .apply(held_to("bronze", 2))
+        .expect("apply empty-intersection spec");
+    warm_lists::warm_all(&store, &objects);
+    let _ = PoolRecords::take_carrying_among_scans();
+    assert_eq!(
+        shed_of(&decide_wire(31, WireModes::HTTP)),
+        Some((ShedReason::NoEndpoints, "binding-labels"))
+    );
+    assert_eq!(PoolRecords::take_carrying_among_scans(), 0);
+}
+
+#[test]
 fn a_veto_sheds_the_frame_its_bindings_one_worker_alone_can_take_until_the_veto_ends() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);

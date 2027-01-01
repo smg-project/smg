@@ -526,24 +526,14 @@ impl AppliedSpec {
         self.copied
             .0
             .first()
-            .is_some_and(|(_, shadow)| shadow.percent != Some(0))
+            .is_some_and(|(_, s)| s.percent != Some(0))
     }
 
     /// Whether `worker` satisfies the active `shadow` labels for `model`.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(feature = "in-process", feature = "follower"))]
     pub(crate) fn shadow_admits(&self, model: &str, worker: &dyn Worker) -> bool {
-        let Some((_, shadow)) = self.copied_under(model) else {
-            return false;
-        };
-        if shadow.labels.is_empty() {
-            return false;
-        }
-        let held = &worker.metadata().spec.labels;
-        shadow.labels.iter().all(|label| {
-            let (key, value) = selector(label);
-            held.get(key)
-                .is_some_and(|held| value.is_none_or(|value| value == held))
-        })
+        self.copied_under(model)
+            .is_some_and(|(_, shadow)| Self::carries(&shadow.labels, worker))
     }
 
     /// What tells the sets of workers that the `shadow`s name from another document's.
@@ -556,6 +546,12 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn side_of(&self, worker: &dyn Worker) -> Option<(Digest, bool)> {
         let (copied, sets) = &self.copied;
+        let of_one = |(_, shadow): &(u32, CopySpec)| Self::carries(&shadow.labels, worker);
+        sets.map(|sets| (sets, copied.iter().any(of_one)))
+    }
+
+    #[cfg(feature = "in-process")]
+    fn carries(labels: &[String], worker: &dyn Worker) -> bool {
         let held = &worker.metadata().spec.labels;
         let met = |label: &String| {
             #[cfg(test)]
@@ -564,10 +560,7 @@ impl AppliedSpec {
             held.get(key)
                 .is_some_and(|held| value.is_none_or(|value| value == held))
         };
-        let of_one = |(_, shadow): &(u32, CopySpec)| {
-            !shadow.labels.is_empty() && shadow.labels.iter().all(met)
-        };
-        sets.map(|sets| (sets, copied.iter().any(of_one)))
+        !labels.is_empty() && labels.iter().all(met)
     }
 
     /// The peer reads of `model`'s index settings, or the default where they write none.

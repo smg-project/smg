@@ -229,8 +229,10 @@ pub(super) fn holds<G: Generation>(
         if mirror_spec.is_some_and(|spec| !spec.shadow_admits(request.model, object.as_ref())) {
             return None;
         }
-        let sent = sends(found, request, target.id, object.as_ref())
-            && on_held_runtime(request, Role::Single, place);
+        let sent = mirror_spec.map_or_else(
+            || sends(found, request, target.id, object.as_ref()),
+            |_| super::super::sendable(request, object.as_ref()),
+        ) && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
     })
 }

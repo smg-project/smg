@@ -6,6 +6,8 @@ mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
+#[cfg(feature = "controller")]
+use std::sync::OnceLock;
 use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
@@ -50,6 +52,8 @@ use super::{
         PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
+#[cfg(feature = "controller")]
+use crate::worker_host::reach::ListReach;
 use crate::{
     document::spec::AppliedSpec,
     load::{
@@ -207,6 +211,8 @@ impl RowWords {
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
     static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
+    #[cfg(feature = "controller")]
+    static CARRYING_AMONG_SCANS: Cell<u64> = const { Cell::new(0) };
 }
 
 macro_rules! with_unread {
@@ -800,6 +806,9 @@ struct Cut {
     key: u64,
 }
 
+#[cfg(feature = "controller")]
+type WireCut = (u64, usize, usize, Box<[u32]>, Box<[u64]>);
+
 #[cold]
 #[inline(never)]
 fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
@@ -848,6 +857,8 @@ pub struct PoolRecords {
     kinds: Option<Kinds>,
     places: Places,
     carrying: Box<[Cut]>,
+    #[cfg(feature = "controller")]
+    wire_cuts: OnceLock<Box<[WireCut]>>,
     engine_rows: Box<[u32]>,
     engine_ends: Box<[u32]>,
     number: u32,
@@ -988,6 +999,8 @@ impl PoolRecords {
             kinds,
             places,
             carrying,
+            #[cfg(feature = "controller")]
+            wire_cuts: OnceLock::new(),
             engine_rows,
             engine_ends,
             number: number as u32,
@@ -1278,6 +1291,35 @@ impl PoolRecords {
         met
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn prepare_wire_cuts(&self, reach: &ListReach) {
+        if self.carrying.is_empty() || self.wire_cuts.get().is_some() {
+            return;
+        }
+        let _ = self.wire_cuts.get_or_init(|| {
+            let (slices, words) = (reach.shared_slices(), self.fixed.len().div_ceil(64));
+            let mut out = Vec::new();
+            for c in &self.carrying {
+                for &s in &slices {
+                    let has = |&r: &u32| {
+                        c.bits
+                            .get(r as usize / 64)
+                            .is_some_and(|w| (w >> (r % 64)) & 1 != 0)
+                    };
+                    let p: Box<[u32]> = s.iter().copied().filter(has).collect();
+                    let mut b = vec![0u64; words];
+                    for &r in &p {
+                        if let Some(w) = b.get_mut(r as usize / 64) {
+                            *w |= 1 << (r % 64);
+                        }
+                    }
+                    out.push((c.mask, s.as_ptr().addr(), s.len(), p, b.into()));
+                }
+            }
+            out.into_boxed_slice()
+        });
+    }
+
     pub(crate) fn carrying_among<'a>(
         &'a self,
         mask: u64,
@@ -1288,6 +1330,15 @@ impl PoolRecords {
         let Some(among) = among else {
             return cut;
         };
+        #[cfg(feature = "controller")]
+        if let Some(cuts) = self.wire_cuts.get() {
+            let key = (mask, among.as_ptr().addr(), among.len());
+            if let Some(w) = cuts.iter().find(|w| (w.0, w.1, w.2) == key) {
+                return &w.3;
+            }
+        }
+        #[cfg(all(test, feature = "controller"))]
+        CARRYING_AMONG_SCANS.with(|n| n.set(n.get() + 1));
         kept.clear();
         let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
         kept.extend(among.iter().copied().filter(of_the_cut));
@@ -1304,12 +1355,21 @@ impl PoolRecords {
         if places.is_empty() {
             return Some(&[]);
         }
-        self.carrying
+        let found = self
+            .carrying
             .iter()
             .find(|cut| {
                 ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
             })
-            .map(|cut| &*cut.bits)
+            .map(|cut| &*cut.bits);
+        #[cfg(feature = "controller")]
+        if found.is_none() {
+            let mut w = self.wire_cuts.get()?.iter();
+            return w
+                .find(|w| ptr::eq(w.3.as_ptr(), places.as_ptr()) && w.3.len() == places.len())
+                .map(|w| &*w.4);
+        }
+        found
     }
 
     pub(crate) fn cut_at(&self, at: u8) -> Option<(&[u32], u64)> {

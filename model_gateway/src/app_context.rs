@@ -865,10 +865,9 @@ impl AppContextBuilder {
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let under_controller = router_config.grand_central_address.is_some();
         let mut copies = None;
-        if let Some(document) = policy
-            .as_ref()
-            .filter(|_| !under_controller)
-            .and_then(|(spec, _)| spec.for_copies())
+        if let Some(document) = (!under_controller)
+            .then(|| policy.as_ref().and_then(|(s, _)| s.for_copies()))
+            .flatten()
         {
             let stock = || Arc::new(router_config.stage_table(None));
             let stages = policy_stages.clone().unwrap_or_else(stock);
@@ -1380,10 +1379,9 @@ impl AppContextBuilder {
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 if spec.has_copies() {
-                    let w = Arc::clone(&workers);
-                    policies
-                        .copies
-                        .get_or_init(|| Box::leak(Box::new(Copies::for_controller(w))));
+                    let init =
+                        || &*Box::leak(Box::new(Copies::for_controller(Arc::clone(&workers))));
+                    policies.copies.get_or_init(init);
                 }
                 policies.put_pushed(engine, &workers, document, spec)
             });

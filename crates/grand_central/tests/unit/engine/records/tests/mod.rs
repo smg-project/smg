@@ -28,6 +28,13 @@ mod carrying;
 mod claims;
 mod conversion;
 mod counted;
+
+#[cfg(feature = "controller")]
+impl PoolRecords {
+    pub(crate) fn take_carrying_among_scans() -> u64 {
+        CARRYING_AMONG_SCANS.with(|n| n.replace(0))
+    }
+}
 mod draw_reads;
 mod draws;
 mod held_to_places;

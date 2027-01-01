@@ -64,16 +64,11 @@ static MINTED: AtomicU64 = AtomicU64::new(0);
 fn next_mirror_id() -> [u8; 17] {
     static THREAD: AtomicU64 = AtomicU64::new(1);
     thread_local! {
-        static SEQ: Cell<(u64, u64)> = Cell::new((THREAD.fetch_add(1, Ordering::Relaxed), 0));
+        static SEQ: Cell<u128> = Cell::new(u128::from(THREAD.fetch_add(1, Ordering::Relaxed)) << 64);
     }
-    let (t, s) = SEQ.with(|c| {
-        let (t, s) = c.get();
-        c.set((t, s.wrapping_add(1)));
-        (t, s.wrapping_add(1))
-    });
+    let n = SEQ.with(|c| c.replace(c.get().wrapping_add(1)).wrapping_add(1));
     let mut id = [0u8; 17];
-    id[1..9].copy_from_slice(&t.to_be_bytes());
-    id[9..17].copy_from_slice(&s.to_be_bytes());
+    id[1..].copy_from_slice(&n.to_be_bytes());
     id
 }
 
@@ -186,13 +181,11 @@ impl InProcess {
         cancelled: Option<(Instant, fn(Instant))>,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         let names = Names::Stated(profile);
-        self.ask_controller(link, objects, request, names, wait, cancelled)
+        self.ask_controller((link, objects), (request, names), wait, cancelled)
     }
 
-    /// Asks the controller for a worker of the request's `shadow` (`DecideRequest.mirror`), with no
-    /// ticket or local fallback; `wire_modes` constrains the candidate transport (use
-    /// [`WireModes::NONE`] to leave unrestricted), and controllers below protocol 4 are refused
-    /// unsent.
+    /// Asks the controller for a worker of the request's `shadow` (`DecideRequest.mirror`) with no
+    /// ticket or local fallback, constrained to `wire_modes`; refused unsent below protocol 4.
     pub fn place_mirror_asked<'k, G: Generation>(
         &'static self,
         link: &'k Link,
@@ -201,22 +194,14 @@ impl InProcess {
         wire_modes: WireModes,
         wait: Duration,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
-        self.ask_controller(
-            link,
-            objects,
-            request,
-            Names::Mirror(wire_modes),
-            wait,
-            None,
-        )
+        let names = Names::Mirror(wire_modes);
+        self.ask_controller((link, objects), (request, names), wait, None)
     }
 
     fn ask_controller<'k, G: Generation>(
         &'static self,
-        link: &'k Link,
-        objects: &'k Objects<G>,
-        request: &PlaceRequest<'_>,
-        names: Names<'_>,
+        (link, objects): (&'k Link, &'k Objects<G>),
+        (request, names): (&PlaceRequest<'_>, Names<'_>),
         wait: Duration,
         cancelled: Option<(Instant, fn(Instant))>,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
@@ -441,11 +426,7 @@ fn frame<G: Generation>(
     decode_of: Option<LeaseId>,
     profile: Names<'_>,
 ) -> Result<Frame, Option<DecisionUnavailable>> {
-    let mirror_wires = match profile {
-        Names::Mirror(wires) => Some(wires),
-        _ => None,
-    };
-    let mirror = mirror_wires.is_some();
+    let mirror = matches!(profile, Names::Mirror(_));
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
         WorkerLists::Pair(pair) if !mirror => [Some(pair.prefill), Some(pair.decode), None],
@@ -559,7 +540,7 @@ fn frame<G: Generation>(
             &digest
         }
     };
-    if let Some(wires) = mirror_wires {
+    if let Names::Mirror(wires) = profile {
         stated.constraints.wire_modes = wires;
     }
     let number = named.map(|(number, _)| number);
@@ -999,10 +980,8 @@ impl<G: Generation> Asked<'_, G> {
         let picks = pick.is_ok();
         let taken = match (pick, &request.lists) {
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
+            (Err(unplaced), _) if mirror => return Err(unplaced),
             (Err(unplaced), _) => {
-                if mirror {
-                    return Err(unplaced);
-                }
                 return Err(match held.decision() {
                     Decision::Queue(queue) => {
                         if let Some(guard) = &mut unfiled {
@@ -1033,8 +1012,15 @@ impl<G: Generation> Asked<'_, G> {
             }
             (Ok(pick), WorkerLists::Single(list)) => {
                 let doc = mirror.then(|| engine.in_force());
-                let spec = doc.as_deref().map(|d| &d.spec);
-                holds(objects, link, request, *list, pick, spec).map(no_item)
+                holds(
+                    objects,
+                    link,
+                    request,
+                    *list,
+                    pick,
+                    doc.as_deref().map(|d| &d.spec),
+                )
+                .map(no_item)
             }
             (Ok(pick), WorkerLists::Pair(lists)) => {
                 let pair = pair_holds(objects, link, request, lists, pick);
