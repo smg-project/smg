@@ -314,6 +314,18 @@ vllm:kv_cache_usage_perc{dp_rank=\"3\"} 0.5
     let many_snap = vllm(&many_series).expect("2000-series scrape pairs cleanly");
     assert_eq!(many_snap.token_usage, 0.5);
     assert_eq!(many_snap.active_token_usage, Some(0.5));
+
+    let mut wide_labels = String::new();
+    for i in 0..5_000 {
+        let _ = write!(wide_labels, ",k{i:04}=\"1\"");
+    }
+    let wide = format!(
+        "vllm:kv_cache_usage_perc{{dp_rank=\"0\"{wide_labels}}} 0.85\n\
+         vllm:gpu_cache_usage_perc{{dp_rank=\"0\"{wide_labels},model_name=\"m\"}} 0.15\n"
+    );
+    let wide_snap = vllm(&wide).expect("wide label set pairs in linear time");
+    assert_eq!(wide_snap.token_usage, 0.85);
+    assert_eq!(wide_snap.active_token_usage, Some(0.85));
 }
 
 #[test]
