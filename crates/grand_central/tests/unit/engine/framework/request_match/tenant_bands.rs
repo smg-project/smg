@@ -50,21 +50,23 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     let admitted = admitted.expect("the document validates");
     assert!(admitted.cuts_bands());
     assert_eq!(admitted.asks_of_callers(), (false, true));
-    assert_eq!(admitted.cut_band(Identity::NONE, 3), 0, "the default");
+    assert_eq!(admitted.cut_band(Identity::NONE, 3), 3, "no cap written");
     let bound = engine("", r#","tenants":{"acme":{"max_priority":-1}}"#);
     assert!(bound.cuts_bands());
     assert_eq!(bound.cut_band(Identity::plain("acme"), 3), -1);
     assert_eq!(
         bound.cut_band(Identity::plain("other"), 3),
-        0,
-        "the default"
+        3,
+        "no wildcard cap"
     );
     let tabled = engine("", r#","view":{"priority":{"default":2}}"#);
     assert!(tabled.cuts_bands());
-    assert_eq!(tabled.cut_band(Identity::NONE, 3), 2);
+    assert_eq!(tabled.cut_band(Identity::NONE, 3), 3);
+    let none: &dyn HeaderRead = &();
+    assert_eq!(tabled.asked_and_cut_band(Identity::NONE, 0, &none), (2, 2));
     let matched = engine(r#","priority":{"max":-1}"#, "");
     assert!(matched.cuts_bands());
-    assert_eq!(matched.cut_band(Identity::NONE, 3), 0);
+    assert_eq!(matched.cut_band(Identity::NONE, 3), 3);
     let plain = r#"{"apiVersion":"smg.policy/v1",
         "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
         "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#;
@@ -196,17 +198,18 @@ fn a_band_is_cut_to_its_tenants_cap_and_every_other_to_the_stars() {
 }
 
 #[test]
-fn a_tenant_with_no_cap_is_held_at_the_tables_default() {
+fn a_tenant_with_no_cap_is_not_cut_by_the_tables_default() {
     let named = bands(r#"{"acme":{"max_priority":4}}"#);
     assert_eq!(named.cut(Identity::plain("acme"), 9), 4);
-    assert_eq!(named.cut(Identity::plain("other"), 9), 0);
-    assert_eq!(named.cut(Identity::NONE, 9), 0);
+    assert_eq!(named.cut(Identity::plain("other"), 9), 9);
+    assert_eq!(named.cut(Identity::NONE, 9), 9);
     assert_eq!(named.cut(Identity::NONE, -3), -3, "a lower band stands");
     let none = TenantBands::of(&BTreeMap::new(), &PrioritySpec::default());
-    assert_eq!(none.cut(Identity::plain("acme"), 9), 0);
+    assert_eq!(none.cut(Identity::plain("acme"), 9), 9);
     let raised: PrioritySpec = serde_json::from_str(r#"{"default":2}"#).expect("a table");
     let raised = TenantBands::of(&BTreeMap::new(), &raised);
-    assert_eq!(raised.cut(Identity::NONE, 9), 2);
+    assert_eq!(raised.cut(Identity::NONE, 9), 9);
+    assert_eq!(raised.asked_and_cut(Identity::NONE, 0, None), (2, 2));
 }
 
 #[test]
@@ -313,9 +316,21 @@ fn the_values_no_request_can_claim_stand_above_every_cap() {
             .map(|(value, _)| value.to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(unclaimed("{}"), ["interactive", "system"]);
+    assert_eq!(unclaimed("{}"), [""; 0]);
+    assert_eq!(
+        unclaimed(r#"{"*":{"max_priority":0}}"#),
+        ["interactive", "system"]
+    );
     assert_eq!(unclaimed(r#"{"*":{"max_priority":100}}"#), ["system"]);
-    assert_eq!(unclaimed(r#"{"acme":{"max_priority":200}}"#), [""; 0]);
+    assert_eq!(
+        unclaimed(r#"{"*":{"max_priority":0},"acme":{"max_priority":200}}"#),
+        [""; 0]
+    );
+    assert_eq!(
+        unclaimed(r#"{"*":{"max_priority":0},"acme":{"max_priority":100}}"#),
+        ["system"]
+    );
+    assert_eq!(unclaimed(r#"{"acme":{"max_priority":-100}}"#), [""; 0]);
     assert_eq!(
         unclaimed(r#"{"*":{"max_priority":-100}}"#),
         ["default", "interactive", "system"]
@@ -341,7 +356,7 @@ fn a_tenant_is_found_by_its_fingerprint_alone_among_the_most_ids() {
         assert_eq!(bands.cut(hashed, i32::MAX), at, "{id} by its fingerprint");
     }
     let past = format!("tenant-{most}");
-    assert_eq!(bands.cut(Identity::plain(&past), 7), 0, "the default");
+    assert_eq!(bands.cut(Identity::plain(&past), 7), 7, "no wildcard cap");
 }
 
 #[test]
@@ -366,4 +381,90 @@ fn two_ids_of_one_fingerprint_are_told_apart_by_their_text() {
     assert_eq!(bands.cut(stated(7, Some("other")), 9), 8, "another text");
     assert_eq!(bands.cut(stated(9, Some("third")), 9), 3);
     assert_eq!(bands.cut(stated(8, None), 9), 8, "between two fingerprints");
+}
+
+#[test]
+fn omitted_tenants_leaves_declared_priorities_uncapped_and_keeps_explicit_caps() {
+    let of = Identity::plain;
+    let open = bands("{}");
+    assert_eq!(open.least_cap(), i32::MAX);
+    assert_eq!(open.unclaimed().count(), 0);
+    for (header, expected) in [
+        (Some(&b"interactive"[..]), 100),
+        (Some(&b"system"[..]), 200),
+        (Some(&b"bulk"[..]), -100),
+        (Some(&b"99999"[..]), 0),
+        (None, 0),
+    ] {
+        assert_eq!(
+            open.asked_and_cut(Identity::NONE, 0, header),
+            (expected, expected),
+            "{header:?}"
+        );
+    }
+
+    let neg: PrioritySpec = serde_json::from_str(r#"{"default":-50}"#).expect("a table");
+    let neg = TenantBands::of(&BTreeMap::new(), &neg);
+    assert_eq!(neg.asked_and_cut(Identity::NONE, 0, None), (-50, -50));
+    assert_eq!(
+        neg.asked_and_cut(Identity::NONE, 0, Some(b"default")),
+        (0, 0)
+    );
+    assert_eq!(
+        neg.asked_and_cut(Identity::NONE, 0, Some(b"interactive")),
+        (100, 100)
+    );
+    assert_eq!(
+        neg.asked_and_cut(Identity::NONE, 0, Some(b"bulk")),
+        (-100, -100)
+    );
+
+    let custom: PrioritySpec =
+        serde_json::from_str(r#"{"values":{"vip":500,"low":-50},"default":10}"#).expect("a table");
+    let custom = TenantBands::of(&BTreeMap::new(), &custom);
+    assert_eq!(
+        custom.asked_and_cut(Identity::NONE, 0, Some(b"vip")),
+        (500, 500)
+    );
+    assert_eq!(
+        custom.asked_and_cut(Identity::NONE, 0, Some(b"bogus")),
+        (10, 10)
+    );
+    assert_eq!(custom.asked_and_cut(Identity::NONE, 0, None), (10, 10));
+
+    let named_only = bands(r#"{"acme":{"max_priority":0}}"#);
+    assert_eq!(named_only.least_cap(), 0);
+    assert_eq!(named_only.unclaimed().count(), 0);
+    assert_eq!(
+        named_only.asked_and_cut(of("acme"), 0, Some(b"interactive")),
+        (100, 0)
+    );
+    assert_eq!(
+        named_only.asked_and_cut(of("acme"), 0, Some(b"bulk")),
+        (-100, -100)
+    );
+    assert_eq!(
+        named_only.asked_and_cut(of("other"), 0, Some(b"interactive")),
+        (100, 100)
+    );
+    assert_eq!(
+        named_only.asked_and_cut(Identity::NONE, 0, Some(b"system")),
+        (200, 200)
+    );
+
+    let capped = bands(r#"{"acme":{"max_priority":0},"*":{"max_priority":100}}"#);
+    assert_eq!(
+        capped.asked_and_cut(of("acme"), 0, Some(b"interactive")),
+        (100, 0)
+    );
+    assert_eq!(
+        capped.asked_and_cut(of("other"), 0, Some(b"interactive")),
+        (100, 100)
+    );
+    assert_eq!(
+        capped.asked_and_cut(of("other"), 0, Some(b"system")),
+        (200, 100)
+    );
+    let unclaimed: Vec<_> = capped.unclaimed().collect();
+    assert_eq!(unclaimed, [("system", 200)]);
 }

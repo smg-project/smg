@@ -574,6 +574,60 @@ fn test_policy_decision_config_serde() {
 }
 
 #[test]
+fn test_policy_decision_config_serde_non_borrowing_and_strict_map() {
+    let cases = [
+        PolicyDecisionConfig::Allow,
+        PolicyDecisionConfig::Deny,
+        PolicyDecisionConfig::DenyWithReason("blocked".to_string()),
+    ];
+    for expected in cases {
+        let json = serde_json::to_string(&expected).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PolicyDecisionConfig>(&json).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::from_reader::<_, PolicyDecisionConfig>(json.as_bytes()).unwrap(),
+            expected
+        );
+        let value = serde_json::to_value(&expected).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PolicyDecisionConfig>(value).unwrap(),
+            expected
+        );
+    }
+
+    let expected = PolicyDecisionConfig::DenyWithReason("blocked".to_string());
+    assert_eq!(
+        serde_json::from_str::<PolicyDecisionConfig>(r#"{"\u0064eny_with_reason":"blocked"}"#)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        serde_yaml::from_reader::<_, PolicyDecisionConfig>(
+            "deny_with_reason: blocked\n".as_bytes()
+        )
+        .unwrap(),
+        expected
+    );
+
+    for bad in [
+        "{}",
+        r#"{"other":"blocked"}"#,
+        r#"{"deny_with_reason":"blocked","extra":1}"#,
+        r#"{"deny_with_reason":"a","deny_with_reason":"b"}"#,
+        r#""unknown""#,
+        "123",
+        r#"{"deny_with_reason":123}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<PolicyDecisionConfig>(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn test_builtin_tool_type_serde() {
     let types = vec![
         (BuiltinToolType::WebSearchPreview, "\"web_search_preview\""),

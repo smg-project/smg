@@ -83,12 +83,12 @@ impl ToolInventory {
             }
         }
 
-        self.tools_by_category
-            .entry(entry.category)
-            .or_default()
-            .insert(qualified.clone());
-
-        self.tools_by_qualified.insert(qualified.clone(), entry);
+        let category = entry.category;
+        let prev = self.tools_by_qualified.insert(qualified.clone(), entry);
+        self.add_to_category(category, qualified.clone());
+        if let Some(old) = prev.filter(|old| old.category != category) {
+            self.remove_from_category(old.category, &qualified);
+        }
 
         self.tools_by_simple_name
             .entry(tool_name)
@@ -139,12 +139,22 @@ impl ToolInventory {
         F: FnOnce(&mut ToolEntry),
     {
         let qualified = QualifiedToolName::new(server_key, tool_name);
-        if let Some(mut entry) = self.tools_by_qualified.get_mut(&qualified) {
-            f(&mut entry);
-            true
-        } else {
-            false
+        let Some((old, new)) = self
+            .tools_by_qualified
+            .get_mut(&qualified)
+            .map(|mut entry| {
+                let old = entry.category;
+                f(&mut entry);
+                (old, entry.category)
+            })
+        else {
+            return false;
+        };
+        if old != new {
+            self.add_to_category(new, qualified.clone());
+            self.remove_from_category(old, &qualified);
         }
+        true
     }
 
     pub fn register_alias(&self, alias_name: String, target: QualifiedToolName) {
@@ -174,7 +184,12 @@ impl ToolInventory {
             .map(|qualified_names| {
                 qualified_names
                     .iter()
-                    .filter_map(|q| self.tools_by_qualified.get(q).map(|e| e.clone()))
+                    .filter_map(|q| {
+                        self.tools_by_qualified
+                            .get(q)
+                            .filter(|e| e.category == category)
+                            .map(|e| e.clone())
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -398,13 +413,40 @@ impl ToolInventory {
             .retain(|_, cached| cached.server_name != server_key);
     }
 
+    fn add_to_category(&self, category: ToolCategory, qualified: QualifiedToolName) {
+        if self
+            .tools_by_qualified
+            .get(&qualified)
+            .is_some_and(|e| e.category == category)
+        {
+            self.tools_by_category
+                .entry(category)
+                .or_default()
+                .insert(qualified.clone());
+            self.remove_from_category(category, &qualified);
+        }
+    }
+
+    /// Lock order matches `list_by_category`: `tools_by_category` before `tools_by_qualified`.
+    fn remove_from_category(&self, category: ToolCategory, qualified: &QualifiedToolName) {
+        if let Some(mut cat_set) = self.tools_by_category.get_mut(&category) {
+            if self
+                .tools_by_qualified
+                .get(qualified)
+                .is_none_or(|e| e.category != category)
+            {
+                cat_set.remove(qualified);
+            }
+        }
+        self.tools_by_category
+            .remove_if(&category, |_, set| set.is_empty());
+    }
+
     /// The caller must update the server index separately.
     fn remove_entry(&self, qualified: &QualifiedToolName) {
         let tool_name = qualified.tool_name().to_string();
         if let Some((_, entry)) = self.tools_by_qualified.remove(qualified) {
-            if let Some(mut cat_set) = self.tools_by_category.get_mut(&entry.category) {
-                cat_set.remove(qualified);
-            }
+            self.remove_from_category(entry.category, qualified);
         }
 
         if let Some(mut entry) = self.tools_by_simple_name.get_mut(&tool_name) {

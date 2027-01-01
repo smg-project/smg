@@ -12,7 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use engine_servicer::{
-    kv_events::{RankSource, RelayCounts},
+    kv_events::{RankSource, RelayCounts, DEFAULT_HISTORY_BYTES},
     FrameMessage, KvEventRelay, LoadSource, RelayConfig, ReplayFrameStream, SubFrameStream,
     ZmqFrameTransport,
 };
@@ -385,6 +385,7 @@ impl RelayServer {
         };
         let mut config = RelayConfig::from_sources(vec![source], TOPIC);
         config.history_batches = history_batches;
+        config.history_bytes = DEFAULT_HISTORY_BYTES;
         let transport = Arc::clone(hub) as Arc<dyn ZmqFrameTransport>;
         let relay = KvEventRelay::with_transport(config, None, transport);
         assert!(relay.set_load_source(Arc::new(IdleLoads)));
@@ -586,6 +587,14 @@ impl Central {
     fn blocks(&self) -> usize {
         self.tables.indexed_blocks(self.row, 0)
     }
+
+    fn score(&self, hashes: &[u64]) -> u32 {
+        self.tables
+            .overlaps(MODEL, hashes)
+            .into_iter()
+            .find_map(|(row, blocks)| (row == self.row).then_some(blocks))
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -605,10 +614,11 @@ impl Default for Setup {
     }
 }
 
-/// The gateway's score of every prompt served so far, and how many blocks Grand Central holds.
+/// Both followers' scores of every prompt served so far, and how many blocks Grand Central holds.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Lookups {
     scores: Vec<u32>,
+    central_scores: Vec<u32>,
     central: usize,
 }
 
@@ -815,19 +825,32 @@ impl Bed {
         wait_for(&self.central.moved, LIMIT, &what, central).await;
     }
 
-    fn cached(&self, id: u32) -> u32 {
+    pub(super) fn served(&self) -> u32 {
+        self.served
+    }
+
+    pub(super) fn cached(&self, id: u32) -> u32 {
         self.engine.cached_tokens_for(&prompt(id)).cached_blocks
     }
 
-    fn score(&self, id: u32) -> u32 {
+    pub(super) fn score(&self, id: u32) -> u32 {
         let query = compute_request_content_hashes(&prompt(id), BLOCK);
         let scores = self.gateway.host.index().find_matches(&query, false).scores;
         scores.into_values().max().unwrap_or(0)
     }
 
+    pub(super) fn central_score(&self, id: u32) -> u32 {
+        let query: Vec<u64> = compute_request_content_hashes(&prompt(id), BLOCK)
+            .into_iter()
+            .map(|hash| hash.0)
+            .collect();
+        self.central.score(&query)
+    }
+
     pub(super) fn lookups(&self) -> Lookups {
         Lookups {
             scores: (0..self.served).map(|id| self.score(id)).collect(),
+            central_scores: (0..self.served).map(|id| self.central_score(id)).collect(),
             central: self.central.blocks(),
         }
     }
@@ -836,6 +859,7 @@ impl Bed {
     pub(super) fn assert_still_answers(&self, before: &Lookups) {
         let mut now = self.lookups();
         now.scores.truncate(before.scores.len());
+        now.central_scores.truncate(before.central_scores.len());
         assert_eq!(&now, before, "lookups during the fault");
     }
 
@@ -875,7 +899,12 @@ impl Bed {
     pub(super) fn assert_no_phantom(&self) {
         assert_eq!(self.phantoms(), 0, "blocks the engine does not hold");
         for id in 0..=self.served {
-            assert!(self.score(id) <= self.cached(id), "prompt {id} overrated");
+            let cached = self.cached(id);
+            assert!(self.score(id) <= cached, "prompt {id} overrated");
+            assert!(
+                self.central_score(id) <= cached,
+                "Grand Central prompt {id} overrated"
+            );
         }
         assert!(self.central.blocks() <= self.truth().len());
     }
@@ -883,7 +912,12 @@ impl Bed {
     pub(super) fn assert_none_missing(&self) {
         assert_eq!(self.missing(), 0, "blocks only the engine holds");
         for id in 0..=self.served {
-            assert!(self.score(id) >= self.cached(id), "prompt {id} underrated");
+            let cached = self.cached(id);
+            assert!(self.score(id) >= cached, "prompt {id} underrated");
+            assert!(
+                self.central_score(id) >= cached,
+                "Grand Central prompt {id} underrated"
+            );
         }
         assert!(self.central.blocks() >= self.truth().len());
     }
@@ -914,5 +948,6 @@ impl Bed {
         let stats = index.chain_stats().expect("the chain index");
         assert_eq!((stats.blocks_live, stats.runs_live), (0, 0));
         assert_eq!(self.central.blocks(), 0);
+        assert!((0..self.served).all(|id| self.central_score(id) == 0));
     }
 }

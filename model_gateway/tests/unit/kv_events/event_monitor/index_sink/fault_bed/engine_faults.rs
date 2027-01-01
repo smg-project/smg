@@ -49,6 +49,9 @@ async fn lost_batches_the_publisher_still_holds_are_replayed_page_by_page() {
 async fn assert_a_loss_degrades(lose: impl Fn(&Engine)) {
     on_both_wires(Setup::default(), async |bed| {
         let before = bed.lookups();
+        let live_before: Vec<u32> = (0..bed.served())
+            .filter(|&id| bed.cached(id) == 4)
+            .collect();
         lose(&bed.engine);
         bed.hold_replay();
         bed.serve(3).await;
@@ -59,8 +62,23 @@ async fn assert_a_loss_degrades(lose: impl Fn(&Engine)) {
         bed.relay_counted("the gap given up", |c| c.gap_batches_lost, 2)
             .await;
         bed.settle().await;
-        // The lost batches evicted blocks and stored others.
-        assert!(bed.phantoms() > 0 && bed.missing() > 0);
+        // The lost batches evicted blocks and stored others; the third batch applied.
+        assert_eq!((bed.phantoms(), bed.missing()), (4, 4));
+        let surviving = bed.served() - 1;
+        assert_eq!(bed.score(surviving), 4);
+        assert_eq!(bed.central_score(surviving), 4);
+        let newly_evicted: Vec<u32> = live_before
+            .into_iter()
+            .filter(|&id| bed.cached(id) < 4)
+            .collect();
+        assert_eq!(newly_evicted.len(), 3);
+        let applied_evictions = newly_evicted
+            .iter()
+            .filter(|&&id| {
+                bed.score(id) == bed.cached(id) && bed.central_score(id) == bed.cached(id)
+            })
+            .count();
+        assert_eq!(applied_evictions, 2);
         bed.assert_degraded(true, true);
         assert_a_clear_repairs(bed).await;
     })
