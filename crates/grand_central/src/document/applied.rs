@@ -158,13 +158,27 @@ impl AppliedSpec {
             .flatten()
         {
             let mut added = added;
-            let copies = Some(Box::new(Self::build(
-                &copies,
-                catalog,
-                denied_headers,
-                None,
-                Some(&mut added),
-            )?));
+            let built = Self::build(&copies, catalog, denied_headers, None, Some(&mut added))?;
+            for (at, b) in document.bindings.iter().enumerate() {
+                let Some(shadow) = &b.shadow else {
+                    continue;
+                };
+                let what = if shadow.labels.is_empty() {
+                    "a `shadow` with no `labels`"
+                } else if b.profile.as_ref().is_some_and(|p| {
+                    p.names()
+                        .any(|n| built.engine().keeper_profile_names().any(|k| k == n))
+                }) {
+                    "a `shadow` whose profile has a stage that keeps worker load reports"
+                } else {
+                    continue;
+                };
+                return Err(SpecError::NotInBuild {
+                    path: format!("bindings[{at}].shadow"),
+                    what,
+                });
+            }
+            let copies = Some(Box::new(built));
             (Self { copies, ..spec }, added)
         } else {
             (spec, added)

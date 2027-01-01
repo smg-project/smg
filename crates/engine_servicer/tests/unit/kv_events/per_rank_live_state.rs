@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
     sync::{mpsc as sync_mpsc, Arc, Barrier},
     thread,
     time::Duration,
@@ -772,36 +771,17 @@ async fn per_rank_state_counts_blocks_entries_log_summary_and_sorted_snapshot_me
 
     // Exercise `live_ranks`, `log_summary` (with INFO captured), and `AllRanks` aggregators.
     assert_eq!(relay.live_ranks(), 2);
-    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let make_writer = {
-        let log_buf = Arc::clone(&log_buf);
-        move || {
-            struct BufWriter(Arc<Mutex<Vec<u8>>>);
-            impl Write for BufWriter {
-                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                    self.0.lock().expect("buf").extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> io::Result<()> {
-                    Ok(())
-                }
-            }
-            BufWriter(Arc::clone(&log_buf))
-        }
-    };
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_ansi(false)
-        .with_writer(make_writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    {
+        let (logs, _subscribed) = crate::testing::thread_logs(tracing::Level::INFO);
         relay.shared.log_summary("per-rank-test");
-    });
-    let summary_log = String::from_utf8(log_buf.lock().expect("buf").clone()).expect("utf8");
-    assert!(
-        summary_log.contains("live_blocks=21") && summary_log.contains("live_entries=7"),
-        "expected summary live counts in log: {summary_log}"
-    );
+        let summary_lines = logs.lines_containing("live_blocks=21");
+        assert!(
+            summary_lines
+                .iter()
+                .any(|line| line.contains("live_entries=7")),
+            "expected summary live counts in log: {summary_lines:?}"
+        );
+    }
 
     {
         let mut all = relay.shared.lock_all();
@@ -889,19 +869,14 @@ async fn per_rank_state_counts_blocks_entries_log_summary_and_sorted_snapshot_me
     drop(sub);
     drop(r2);
     drop(r0);
-    let drop_subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_ansi(false)
-        .with_writer(make_writer)
-        .finish();
-    tracing::subscriber::with_default(drop_subscriber, || {
+    {
+        let (logs, _subscribed) = crate::testing::thread_logs(tracing::Level::INFO);
         drop(relay);
-    });
-    let all_logs = String::from_utf8(log_buf.lock().expect("buf").clone()).expect("utf8");
-    assert!(
-        all_logs.contains("KV event relay closed"),
-        "expected Drop summary log: {all_logs}"
-    );
+        assert!(
+            !logs.lines_containing("KV event relay closed").is_empty(),
+            "expected Drop summary log"
+        );
+    }
 }
 
 #[tokio::test]

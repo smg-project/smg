@@ -4612,10 +4612,10 @@ fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
     assert_eq!(index.worker_block_count(a), 12);
     assert!(!index.apply_removals(
         a,
-        vec![BlockRef {
+        vec![packed(BlockRef {
             run: GONE,
             offset: 0
-        }]
+        })]
     ));
     assert_eq!(index.worker_block_count(a), 12);
 
@@ -4644,44 +4644,31 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut work = Vec::new();
-    let mut freed = FreedRuns::Empty;
-    let mut wrong_gen_offsets = vec![0];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        Some(live_gen.wrapping_add(1)),
-        &mut wrong_gen_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(index.worker_block_count(holder), 6);
-
-    let mut bystander_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        bystander,
-        run_id,
-        None,
-        &mut bystander_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(bystander_offsets, vec![3, 1]);
+    let named = [1, 3].map(|offset| {
+        packed(BlockRef {
+            run: run_id,
+            offset,
+        })
+    });
+    let not_removed = |worker: u32, generation: u32| {
+        let removal = Removal {
+            run: run_id,
+            generation,
+            base: 0,
+            blocks: &named,
+        };
+        let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
+        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed));
+        assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty());
+    };
+    not_removed(holder, live_gen.wrapping_add(1));
+    not_removed(bystander, live_gen);
     assert_eq!(index.worker_block_count(holder), 6);
 
     let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(holder, &all, &mut map);
     assert!(index.slab.writer(run_id).meta.lock().dead);
-    let mut dead_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        None,
-        &mut dead_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(dead_offsets, vec![3, 1]);
+    not_removed(holder, index.slab.run(run_id).generation());
 }
 
 #[test]
@@ -6839,6 +6826,7 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 
 mod arena_and_slab_invariants;
 mod internal_invariants;
+mod removal_and_hop_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {

@@ -90,6 +90,7 @@ fn a_cell_file_reads_into_its_words() {
         cell.script[1],
         Step::Until(Until {
             condition: Condition::ReportRead(ReportRead::Worker(LoadRead {
+                of: None,
                 worker: "busy".to_string(),
                 running: Some(Bound::exactly(1)),
                 waiting: Some(Bound {
@@ -2108,6 +2109,34 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         check(until(&format!("{word}: ~")), &format!("`{word}`"));
     }
     check(received("- peak: null"), "`peak`");
+}
+
+#[test]
+fn report_read_of_targets_a_named_gateway_on_multi_gateway_cells() {
+    let ok = CELL
+        .replacen("workers:", "gateways: [g1, g2]\nworkers:", 1)
+        .replacen("worker: busy", "of: g2, worker: busy", 1);
+    let cell = parse(&ok).expect("named report_read.of accepted");
+    assert_eq!(
+        cell.script[1],
+        Step::Until(Until {
+            condition: Condition::ReportRead(ReportRead::Worker(LoadRead {
+                of: Some("g2".to_string()),
+                worker: "busy".to_string(),
+                running: Some(Bound::exactly(1)),
+                waiting: Some(Bound {
+                    min: Some(5),
+                    max: None,
+                }),
+            })),
+            within_ms: 2000,
+        })
+    );
+    let bad = CELL
+        .replacen("workers:", "gateways: [g1, g2]\nworkers:", 1)
+        .replacen("worker: busy", "of: g9, worker: busy", 1);
+    let err = refusal(&bad);
+    assert!(err.contains("`report_read.of` names `g9`"), "{err}");
 }
 
 #[test]
