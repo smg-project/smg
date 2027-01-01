@@ -279,7 +279,7 @@ impl ManualPolicy {
         self.assignment_mode
     }
 
-    /// Refreshes `last_access` when an entry exists, so probing counts as use.
+    /// Touches `last_access_ns` (coalesced to 1 ms) when an entry exists, so probing counts as use.
     pub(crate) fn peek_pin(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -372,9 +372,6 @@ impl ManualPolicy {
         healthy_indices: &[usize],
     ) -> (usize, ExecutionBranch) {
         let eligible = |idx: usize| healthy_indices.contains(&idx);
-        if let Some(idx) = self.try_occupied_hit(workers, routing_id, eligible) {
-            return (idx, ExecutionBranch::OccupiedHit);
-        }
         let now_ns = self.now_ns();
         let occupied = |node: &mut Node| {
             node.touch_mut(now_ns);

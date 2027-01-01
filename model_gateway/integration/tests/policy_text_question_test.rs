@@ -350,7 +350,7 @@ fn a_power_of_two_random_or_passthrough_pick_allocates_nothing() {
 
 const OVERRIDE_HIT_BUDGET: usize = 5;
 
-const MANUAL_HIT_BUDGET: usize = 3;
+const MANUAL_HIT_BUDGET: usize = 1;
 
 #[test]
 fn a_keyed_hit_pays_its_key_under_the_override_and_its_eligible_list_in_manual() {

@@ -58,10 +58,6 @@ fn concurrent_hits_peek_pin_and_same_front_pin_do_not_block_under_shard_read_gua
             policy_t.peek_pin(&workers_t, "hot-key", |_| true),
             PinState::Pinned(pinned)
         );
-        assert_eq!(
-            policy_t.assign_pin(&workers_t, "hot-key", &[0, 1, 2]),
-            (pinned, ExecutionBranch::OccupiedHit)
-        );
         policy_t.pin_front("hot-key", &url_t);
         let _ = done_tx.send(());
     });
@@ -261,6 +257,14 @@ fn concurrent_hot_key_readers_with_eviction_and_failover_stay_consistent() {
             self.0.store(true, Ordering::Release);
         }
     }
+    struct StopOnUnwind(Arc<AtomicBool>);
+    impl Drop for StopOnUnwind {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+    }
 
     let policy = Arc::new(ManualPolicy::with_config(ManualConfig {
         eviction_interval_secs: 0,
@@ -296,7 +300,7 @@ fn concurrent_hot_key_readers_with_eviction_and_failover_stay_consistent() {
         }
     };
     thread::scope(|scope| {
-        let _scope_stop = StopOnDrop(Arc::clone(&stop));
+        let _scope_stop = StopOnUnwind(Arc::clone(&stop));
         // 6 reader threads hammering hot keys concurrently via `select_worker` and `peek_pin`.
         for tid in 0..6usize {
             let (policy, workers, arrived, stop) = (
@@ -306,7 +310,7 @@ fn concurrent_hot_key_readers_with_eviction_and_failover_stay_consistent() {
                 Arc::clone(&stop),
             );
             scope.spawn(move || {
-                let _abort = StopOnDrop(Arc::clone(&stop));
+                let _abort = StopOnUnwind(Arc::clone(&stop));
                 wait_start(&arrived, &stop);
                 let mut iter = 0usize;
                 let mut max_seen_ns = 0u64;
@@ -376,7 +380,7 @@ fn concurrent_hot_key_readers_with_eviction_and_failover_stay_consistent() {
             let (policy, arrived, stop) =
                 (Arc::clone(&policy), Arc::clone(&arrived), Arc::clone(&stop));
             scope.spawn(move || {
-                let _abort = StopOnDrop(Arc::clone(&stop));
+                let _abort = StopOnUnwind(Arc::clone(&stop));
                 wait_start(&arrived, &stop);
                 let mut passes = 0usize;
                 while !stop.load(Ordering::Acquire) || passes < 16 {
