@@ -521,7 +521,10 @@ def test_validate_prefill_delay_rejection_rolls_back_default(initial, caplog):
 
     @dataclasses.dataclass
     class _ValidatingArgs(_ServerArgs):
+        calls: int = 0
+
         def validate_prefill_delay(self) -> None:
+            self.calls += 1
             if self.prefill_decode_interval:
                 raise ValueError("--prefill-decode-interval cannot be combined with gate")
 
@@ -529,13 +532,132 @@ def test_validate_prefill_delay_rejection_rolls_back_default(initial, caplog):
     start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     with caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
+        # Explicitly handled ValueError marks the decision complete; retry does not revalidate.
+        retry = start_defaults.apply_start_defaults(args)
 
     assert applied == {}
+    assert retry == {}
+    assert args.calls == 1
     assert args.prefill_decode_interval == initial
     assert not any("Start default:" in r.message for r in caplog.records)
-    assert any(
-        "Skipping start default --prefill-decode-interval 2" in r.message for r in caplog.records
+    assert (
+        len(
+            [
+                r
+                for r in caplog.records
+                if "Skipping start default --prefill-decode-interval 2" in r.message
+            ]
+        )
+        == 1
     )
+
+
+@pytest.mark.parametrize("initial", [0, None])
+def test_validate_prefill_delay_runtime_error_restores_and_retries(initial, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    @dataclasses.dataclass
+    class _FlakyValidatingArgs(_ServerArgs):
+        failures_left: int = 2
+        calls: int = 0
+
+        def validate_prefill_delay(self) -> None:
+            self.calls += 1
+            if self.failures_left > 0:
+                self.failures_left -= 1
+                raise RuntimeError("transient validation error")
+
+    args = _FlakyValidatingArgs(prefill_decode_interval=initial)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(RuntimeError, match="transient validation error"):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_decode_interval == initial
+        assert args.calls == 1
+
+        # Second call must retry and revalidate rather than returning with an unvalidated value.
+        with pytest.raises(RuntimeError, match="transient validation error"):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_decode_interval == initial
+        assert args.calls == 2
+        assert not any("Start default:" in r.message for r in caplog.records)
+
+        # Once validation succeeds, the default applies and subsequent calls become idempotent.
+        assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+        assert args.prefill_decode_interval == 2
+        assert args.calls == 3
+        assert start_defaults.apply_start_defaults(args) == {}
+        assert args.calls == 3
+
+
+def test_non_weakref_idempotency_survives_many_intervening_preparations():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+
+    # 70 ephemeral SimpleNamespace calls must neither evict live state nor leak dead entries.
+    for _ in range(70):
+        assert start_defaults.apply_start_defaults(
+            SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+        ) == {"prefill_decode_interval": 2}
+
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+    assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
+    assert len(start_defaults._STRONG_STATE) < 64
+
+    # 70 simultaneously live SimpleNamespace objects must also keep the earlier decision intact.
+    live_others = [
+        SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None) for _ in range(70)
+    ]
+    for other in live_others:
+        assert start_defaults.apply_start_defaults(other) == {"prefill_decode_interval": 2}
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+    live_others.clear()
+
+    # CLI provenance on a live SimpleNamespace and idempotency on slotted args survive 70 calls too.
+    remembered = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0)
+    start_defaults.remember_cli_argv(remembered, ["--model", "org/m"])
+    slotted = _SlottedServerArgs(prefill_decode_interval=0)
+    start_defaults.remember_cli_argv(slotted, ["--model", "org/m"])
+    assert (
+        start_defaults.apply_start_defaults(
+            slotted, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+        == {}
+    )
+    for _ in range(70):
+        other_slot = _SlottedServerArgs(prefill_decode_interval=0)
+        start_defaults.remember_cli_argv(other_slot, ["--model", "org/m"])
+        assert start_defaults.apply_start_defaults(other_slot) == {"prefill_decode_interval": 2}
+    assert start_defaults.apply_start_defaults(remembered) == {"prefill_decode_interval": 2}
+    assert remembered.prefill_decode_interval == 2
+    assert (
+        start_defaults.apply_start_defaults(
+            slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+        )
+        == {}
+    )
+    assert slotted.prefill_decode_interval == 0
+    assert len(start_defaults._STRONG_STATE) < 64
 
 
 @pytest.mark.parametrize(
