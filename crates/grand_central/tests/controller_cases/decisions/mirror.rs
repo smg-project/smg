@@ -1293,18 +1293,70 @@ bindings:
 
 #[tokio::test]
 async fn a_least_load_shadow_places_and_completes_mirror_leases_without_moving_live_counts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{http::StatusCode, routing::get, Router};
+    use openai_protocol::worker::RuntimeType;
     use smg_grand_central::{
-        engine::fingerprint,
+        engine::{fingerprint, WireModes},
         service::proto::{completed::Class, Completed, Dispatched, Side},
         store::{GatewayId, MemoryStore},
         tracking::LeaseId,
     };
+    use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+
+    use crate::net::loopback;
 
     const GATEWAY: &str = "gateway-mirror-least-load";
     const MODEL: &str = "model-ll";
+    const METRICS: &str = "# HELP vllm:num_requests_running Requests running.\n\
+                           vllm:num_requests_running{model_name=\"model-ll\"} 1\n\
+                           vllm:num_requests_waiting{model_name=\"model-ll\"} 0\n\
+                           vllm:kv_cache_usage_perc{model_name=\"model-ll\"} 0.25\n";
+
+    // Gate states: 0 = fail early scrapes fast with 503 so the first successful poll starts
+    // strictly after m2 is dispatched, 1 = serve one snapshot and hold later scrapes so no fresh
+    // poll clears Completed(l2)'s credit before m3, 2 = release for shutdown.
+    let (scrape_stage, scrape_gate) = watch::channel(0u8);
+    let serve_metrics = |gate: watch::Receiver<u8>| async move {
+        let listener = TcpListener::bind(loopback()).await.expect("bind metrics");
+        let addr = listener.local_addr().expect("metrics addr");
+        let served = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/metrics",
+            get(move || {
+                let mut gate = gate.clone();
+                let served = Arc::clone(&served);
+                async move {
+                    if *gate.borrow() == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "");
+                    }
+                    if served.swap(true, Ordering::Relaxed) {
+                        let _ = gate.wait_for(|&stage| stage >= 2).await;
+                    }
+                    (StatusCode::OK, METRICS)
+                }
+            }),
+        );
+        let (stop, stopped) = oneshot::channel::<()>();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        tasks.detach_all();
+        (format!("http://{addr}"), stop)
+    };
+    let (trial_0_url, stop_t0) = serve_metrics(scrape_gate.clone()).await;
+    let (trial_1_url, stop_t1) = serve_metrics(scrape_gate).await;
 
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let mut controller = Controller::bind(config()).await.expect("bind");
+    let mut cfg = config();
+    cfg.load_poll_interval = Duration::from_secs(1);
+    let mut controller = Controller::bind(cfg).await.expect("bind");
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");
@@ -1332,13 +1384,15 @@ bindings:
         .spec_file(&spec_path)
         .await
         .expect("controller accepts built-in least-load shadow spec");
-    let (store, holder) = (controller.store(), controller.workers());
-    let add = |key: &str, lane: &str| {
+    let (store, holder, loads) = (controller.store(), controller.workers(), controller.loads());
+    let add = |key: &str, lane: &str, wires: WireModes, engine_kind: &str| {
         let mut facts = WorkerFacts {
             key: key.to_owned(),
             engine: key.to_owned(),
             incarnation: 1,
             role: Role::Single,
+            wire_modes: wires,
+            engine_kind: engine_kind.to_owned(),
             models: vec![MODEL.to_owned()],
             dp_size: 1,
             ..WorkerFacts::default()
@@ -1346,10 +1400,20 @@ bindings:
         facts.labels.insert("lane".to_owned(), lane.to_owned());
         ready(&holder, &store, facts).expect("ready worker")
     };
-    let live_0 = add("http://live-ll-0:8000", "live");
-    let live_1 = add("http://live-ll-1:8000", "live");
-    let trial_0 = add("http://trial-ll-0:8000", "trial");
-    let trial_1 = add("http://trial-ll-1:8000", "trial");
+    let live_0 = add("http://live-ll-0:8000", "live", WireModes::default(), "");
+    let live_1 = add("http://live-ll-1:8000", "live", WireModes::default(), "");
+    let trial_0 = add(
+        &trial_0_url,
+        "trial",
+        WireModes::HTTP,
+        RuntimeType::Vllm.as_str(),
+    );
+    let trial_1 = add(
+        &trial_1_url,
+        "trial",
+        WireModes::HTTP,
+        RuntimeType::Vllm.as_str(),
+    );
 
     let addresses = controller.addresses();
     let mut readiness = controller.readiness();
@@ -1432,41 +1496,93 @@ bindings:
             "in-flight mirror lease must steer second ask to peer"
         );
 
-        // Complete m1 and release m2 via `Released`: both clear from the store cleanly.
+        // Dispatch m2 (on tie-breaker loser w2), then publish one stale running=1 load report for
+        // both trial workers after dispatch so Completed(l2) credits w2 in the copies engine.
+        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
         let mut d = Dispatched::default();
-        d.lease_id = l1;
+        d.lease_id = l2;
         d.side = Side::Single.into();
         d.since_decision_micros = 50;
+        let mut df = GatewayFrame::default();
+        df.frame = Some(gateway_frame::Frame::Dispatched(d));
+        tx.send(df).await.expect("send m2 dispatch");
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store, gw, LeaseId(l2)).is_none_or(|r| r.state.is_issued()) {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for lease {l2} dispatch"));
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = scrape_stage.send(1);
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let ready_reports = {
+                    let snap = loads.borrow();
+                    snap.report(&trial_0_url).is_some() && snap.report(&trial_1_url).is_some()
+                };
+                if ready_reports {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for trial load reports");
+
         let mut c = Completed::default();
-        c.lease_id = l1;
+        c.lease_id = l2;
         c.side = Side::Single.into();
-        c.served = w1;
+        c.served = w2;
         c.status = 200;
         c.class = Class::Ok.into();
-        c.duration_micros = 1_000;
+        c.duration_micros = 10_000_000;
+        let mut cf = GatewayFrame::default();
+        cf.frame = Some(gateway_frame::Frame::Completed(c));
+        tx.send(cf).await.expect("send m2 completion");
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store, gw, LeaseId(l2)).is_some() {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for lease {l2} to complete"));
+
+        // m1 proved seed=0 breaks ties toward w1; m3 (also seed=0) lands on w2 only because
+        // Completed(l2) credited w2 in the copies engine while m1 still holds w1.
+        ask_tx.send(ask(b"m3", true)).await.expect("send m3");
+        let m3 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("m3")
+            .expect("ok")
+            .expect("frame");
+        let w3 = match m3.answer {
+            Some(decide_answer::Answer::Decision(d)) => match d.outcome {
+                Some(decision::Outcome::Pick(p)) => p.targets[0].id,
+                other => panic!("expected Pick, got {other:?}"),
+            },
+            other => panic!("expected Decision, got {other:?}"),
+        };
+        assert_eq!(
+            w3, w2,
+            "m2's completion must free w2 in the copies least-load"
+        );
+
         let mut rel = proto::Released::default();
-        rel.what = Some(proto::released::What::LeaseId(l2));
+        rel.what = Some(proto::released::What::LeaseId(l1));
         rel.side = Side::Single.into();
         rel.reason = proto::released::Reason::ClientGone.into();
-        for f in [
-            gateway_frame::Frame::Dispatched(d),
-            gateway_frame::Frame::Completed(c),
-            gateway_frame::Frame::Released(rel),
-        ] {
-            let mut gf = GatewayFrame::default();
-            gf.frame = Some(f);
-            tx.send(gf).await.expect("send mirror lifecycle event");
-        }
-        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
-        for lease_id in [l1, l2] {
-            timeout(Duration::from_secs(10), async {
-                while MemoryStore::get(&store, gw, LeaseId(lease_id)).is_some() {
-                    tokio::time::sleep(Duration::from_millis(3)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for lease {lease_id} to end"));
-        }
+        let mut rf = GatewayFrame::default();
+        rf.frame = Some(gateway_frame::Frame::Released(rel));
+        tx.send(rf).await.expect("send m1 release");
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store, gw, LeaseId(l1)).is_some() {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for lease {l1} to release"));
 
         // Two in-flight live asks spread across live_0 and live_1 independently of mirror traffic.
         ask_tx.send(ask(b"live1", false)).await.expect("send live1");
@@ -1502,6 +1618,9 @@ bindings:
             lw1, lw2,
             "two live asks must spread across live_0 and live_1"
         );
+        let _ = scrape_stage.send(2);
+        let _ = stop_t0.send(());
+        let _ = stop_t1.send(());
         stop.send(()).expect("stop");
     };
     let (served, ()) = tokio::join!(serve, probe);
