@@ -540,6 +540,10 @@ impl InProcess {
                 self.asked_ended(id, None);
                 Turn::Closed { retry_after_secs }
             }
+            Wait::Expired { retry_after_secs } => {
+                self.asked_ended(id, None);
+                Turn::Waited { retry_after_secs }
+            }
             Wait::Late => {
                 // A wait that ended ahead of the ticket's longest one ended for an ask.
                 let again = {

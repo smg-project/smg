@@ -2350,9 +2350,12 @@ fn deferred_wake_excludes_expired_local_waiters_and_preserves_already_granted_tu
     assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
 
     tickets.wake_deferred_orders(&spec, now + Duration::from_millis(11));
-    assert!(
-        tickets.waiter(expired_head).is_none(),
-        "deferred wake must exclude expired local waiter instead of granting a new turn"
+    assert_eq!(
+        stands(&tickets, expired_head),
+        Some(Wait::Expired {
+            retry_after_secs: TERMS.hint(2)
+        }),
+        "deferred wake must mark expired local waiter timed out instead of removing or turning it"
     );
     assert_eq!(
         stands(&tickets, live_second),
@@ -2364,14 +2367,30 @@ fn deferred_wake_excludes_expired_local_waiters_and_preserves_already_granted_tu
         Some(Wait::Now),
         "turn already granted before expiry must stay preserved"
     );
-    assert!(
+    let waited_count = || {
         spec.pool()
             .ended
             .borrow()
-            .contains(&(-100, TicketEnd::Waited, Duration::from_millis(10))),
-        "expired local waiter must record TicketEnd::Waited at its deadline"
+            .iter()
+            .filter(|entry| **entry == (-100, TicketEnd::Waited, Duration::from_millis(10)))
+            .count()
+    };
+    assert_eq!(
+        waited_count(),
+        1,
+        "expired local waiter must record TicketEnd::Waited once at its deadline"
     );
     assert!(tickets.waiting().is_empty());
+    tickets.sweep(&spec, now + Duration::from_millis(10) + DISPATCH_TTL);
+    assert!(
+        tickets.waiter(expired_head).is_none(),
+        "unconsumed expired local waiter is swept after DISPATCH_TTL"
+    );
+    assert_eq!(
+        waited_count(),
+        1,
+        "sweeping expired waiter must not double-count"
+    );
 
     let remote_spec = make_spec();
     let remote_tickets = Tickets::default();

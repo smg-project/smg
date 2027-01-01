@@ -1977,7 +1977,8 @@ fn two_returning_sized_turns_hold_back_when_request_limit_refuses_one_of_two_wor
 }
 
 #[test]
-fn returning_sized_turn_behind_request_limit_refusal_respects_full_queue_and_skips_worker_scans() {
+fn returning_sized_turn_behind_request_limit_refusal_waits_past_full_queue_and_skips_worker_scans()
+{
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     use smg_worker::{
@@ -1994,7 +1995,7 @@ fn returning_sized_turn_behind_request_limit_refusal_respects_full_queue_and_ski
         .holding_requests()
         .counting_worker_load();
     for order in ["first-fit", "best-fit"] {
-        for (queue_size, expect_full) in [(4_u16, false), (1, true)] {
+        for (queue_size, at_cap) in [(4_u16, false), (1, true)] {
             let doc = cap_spec(
                 json!({
                     "load_limits": {
@@ -2070,51 +2071,49 @@ fn returning_sized_turn_behind_request_limit_refusal_respects_full_queue_and_ski
             reads.store(0, SeqCst);
             let first_ret = place_guard(Some(t1));
             let return_reads = reads.load(SeqCst);
-            if expect_full {
-                match first_ret {
+            let Err(Unplaced::Held(t1_again)) = first_ret else {
+                panic!("{order} (at_cap={at_cap}): returning sized turn must wait again");
+            };
+            assert_eq!(t1_again.id, t1.id);
+            assert_eq!(
+                return_reads, 0,
+                "{order} (at_cap={at_cap}): returning turn requeue must not scan workers"
+            );
+            if at_cap {
+                match place_guard(None) {
                     Err(Unplaced::Shed {
                         reason: ShedReason::FlowLimit,
                         ..
                     }) => {}
                     Ok((w, _)) => {
                         panic!(
-                            "{order}: full queue must shed returning turn, placed on {}",
+                            "{order}: new arrival at full queue must shed, placed on {}",
                             w.url()
                         )
                     }
                     Err(other) => {
-                        panic!("{order}: full queue must shed with FlowLimit, got {other:?}")
+                        panic!("{order}: new arrival at full queue must shed with FlowLimit, got {other:?}")
                     }
                 }
-            } else {
-                let Err(Unplaced::Held(t1_again)) = first_ret else {
-                    panic!("{order}: non-full queue must hold returning turn again");
-                };
-                assert_eq!(t1_again.id, t1.id);
             }
-            assert_eq!(
-                return_reads, 0,
-                "{order} (full={expect_full}): returning turn refusal must not scan workers"
-            );
             reads.store(0, SeqCst);
             engine.wake_tickets(Instant::now());
             assert_eq!(
                 reads.load(SeqCst),
                 0,
-                "{order} (full={expect_full}): deferred wake with usable=1, turns_out=1 must not scan workers"
+                "{order} (at_cap={at_cap}): deferred wake with usable=1, turns_out=1 must not scan workers"
             );
             assert!(
                 !engine.tickets.turned_for(t3.id, MODEL, 1),
-                "{order} (full={expect_full}): t3 stays queued while t2 holds the one usable worker"
+                "{order} (at_cap={at_cap}): t3 stays queued while t2 holds the one usable worker"
             );
 
             let (w2, g2) = place_guard(Some(t2)).expect("t2 places on usable worker 1");
             assert_eq!(w2.url(), list[1].url());
             report([0, 0]);
-            let next_id = if expect_full { t3.id } else { t1.id };
-            assert!(engine.tickets.turned_for(next_id, MODEL, 1));
-            let (w_next, g_next) = place_guard(Some(if expect_full { t3 } else { t1 }))
-                .expect("reopened worker places next ticket");
+            assert!(engine.tickets.turned_for(t1.id, MODEL, 1));
+            let (w_next, g_next) =
+                place_guard(Some(t1)).expect("reopened worker places returning ticket first");
             assert_eq!(w_next.url(), list[0].url());
             drop((g2, g_next));
         }

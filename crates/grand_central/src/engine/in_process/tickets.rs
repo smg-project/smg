@@ -512,6 +512,9 @@ pub(crate) enum Wait {
     Closed {
         retry_after_secs: u16,
     },
+    Expired {
+        retry_after_secs: u16,
+    },
     /// Its longest wait passed.
     Late,
 }
@@ -524,8 +527,9 @@ pub(crate) enum Waited {
 }
 
 const NOW: u32 = 1;
-/// Waiter state: the close ended the wait; the retry hint is stored above the low byte.
+/// Waiter state: close or deferred expiry ended the wait; the retry hint sits above the low byte.
 const CLOSED: u32 = 2;
+const EXPIRED: u32 = 3;
 
 #[derive(Debug)]
 pub(crate) struct Waiter {
@@ -578,12 +582,13 @@ impl Waiter {
     }
 
     fn read(&self) -> Option<Wait> {
-        match self.end.load(Ordering::Acquire) {
+        let word = self.end.load(Ordering::Acquire);
+        let retry_after_secs = u16::try_from(word >> 8).unwrap_or(u16::MAX);
+        match word & 0xff {
             0 => None,
             NOW => Some(Wait::Now),
-            closed => Some(Wait::Closed {
-                retry_after_secs: u16::try_from(closed >> 8).unwrap_or(u16::MAX),
-            }),
+            CLOSED => Some(Wait::Closed { retry_after_secs }),
+            _ => Some(Wait::Expired { retry_after_secs }),
         }
     }
 
@@ -2307,6 +2312,9 @@ impl File {
         (end, until): (TicketEnd, Instant),
         (rooms, defer): (&'a R, bool),
     ) -> Option<R::Room<'a>> {
+        if !emptied && ticket.stands == Stands::Closed {
+            return None;
+        }
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         // A turn survives a push even if its admission does not.
         if let Some(on) = ticket.booked_room() {
@@ -2501,6 +2509,7 @@ impl File {
     #[inline(never)]
     fn expire_local_waiting(
         tickets: &mut FxHashMap<u64, Ticket>,
+        told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
@@ -2519,13 +2528,21 @@ impl File {
         if expired.is_empty() {
             return;
         }
+        let terms = room.terms();
         for id in expired {
-            let Some(ticket) = tickets.remove(&id) else {
+            let Some(ticket) = tickets.get_mut(&id) else {
                 continue;
             };
-            order.leave(&(Reverse(ticket.band), id), &ticket);
+            order.leave(&(Reverse(ticket.band), id), ticket);
             *waiting = waiting.saturating_sub(1);
             ticket.ended(room, TicketEnd::Waited, ticket.waiter.deadline);
+            ticket.counts = Counts::Nothing;
+            ticket.stands = Stands::Closed;
+            let hint = u32::from(terms.hint(ticket.waiter.seed));
+            ticket.waiter.mark(EXPIRED | hint << 8);
+            if Arc::strong_count(&ticket.waiter) > 1 {
+                told.wakes.push(WakeOne::Waiter(Arc::clone(&ticket.waiter)));
+            }
         }
         if order.is_empty() {
             room.waits(false);
@@ -2549,20 +2566,30 @@ impl File {
             Some(StaleRooms::default())
         };
         let stale_all = stale.is_none();
-        let only = if wake == WakeOrders::Deferred {
+        let (only, expire) = if wake == WakeOrders::Deferred {
             let only = locked.turned.take_deferred();
             if only.as_ref().is_some_and(FxHashSet::is_empty)
                 && stale.as_ref().is_some_and(FxHashSet::is_empty)
             {
                 return deferred;
             }
-            only
+            (only, Some(None))
+        } else if wake.off_path() {
+            let taken = locked.turned.take_deferred();
+            let expire = match taken {
+                None => Some(None),
+                Some(set) if !set.is_empty() => Some(Some(set)),
+                Some(_) => None,
+            };
+            (None, expire)
         } else {
             // A report can run inline. Leave pending scans for the notified upkeep task.
-            if wake.off_path() {
-                let _ = locked.turned.take_deferred();
-            }
-            None
+            (None, None)
+        };
+        let should_expire = |adm: &str, model: &str| match &expire {
+            None => false,
+            Some(None) => true,
+            Some(Some(set)) => set.iter().any(|(a, m)| &**a == adm && &**m == model),
         };
         let under = locked.under;
         let mut emptied = false;
@@ -2576,8 +2603,13 @@ impl File {
                     }
                     return;
                 }
-                if wake == WakeOrders::Deferred {
-                    Self::expire_local_waiting(tickets, (order, waiting), &room, now);
+                if expire.is_some()
+                    && order
+                        .first()
+                        .and_then(|(_, id)| tickets.get(id))
+                        .is_some_and(|t| should_expire(&t.admission, &t.model))
+                {
+                    Self::expire_local_waiting(tickets, told, (order, waiting), &room, now);
                 }
                 Self::hand_owed_of(&room, |handed, passes| {
                     let prev = order.first().copied();
@@ -2647,12 +2679,13 @@ impl File {
                 });
             }
             for (adm, model, room) in to_refresh {
-                if wake == WakeOrders::Deferred {
+                if should_expire(&adm, &model) {
                     let file = &mut **locked;
                     if let Some(held) = file.held.get_mut(&adm) {
                         if let Some(order) = held.orders.get_mut(&model) {
                             Self::expire_local_waiting(
                                 &mut file.tickets,
+                                &mut file.turned,
                                 (order, &mut held.waiting),
                                 &room,
                                 now,
@@ -4168,12 +4201,15 @@ impl Tickets {
             if rooms.number() < file.under {
                 return Waited::Earlier;
             }
-            if file
-                .tickets
-                .get(&id)
-                .is_none_or(|ticket| ticket.stands != Stands::Waiting)
-            {
-                return Waited::Gone;
+            match file.tickets.get(&id).map(|t| (t.stands, t.waiter.read())) {
+                Some((Stands::Waiting, _)) => {}
+                Some((Stands::Closed, Some(Wait::Expired { retry_after_secs }))) => {
+                    if let Some((ticket, _)) = file.leave(id) {
+                        file.spare_waiters.keep(ticket.waiter);
+                    }
+                    return Waited::Hint(retry_after_secs);
+                }
+                _ => return Waited::Gone,
             }
             let Some((ticket, emptied)) = file.leave(id) else {
                 return Waited::Gone;
@@ -4674,6 +4710,10 @@ impl InProcess {
                     self.given_up(id);
                     Turn::Closed { retry_after_secs }
                 }
+                Wait::Expired { retry_after_secs } => {
+                    self.given_up(id);
+                    Turn::Waited { retry_after_secs }
+                }
                 Wait::Late => match self.waited(id) {
                     Some(retry_after_secs) => Turn::Waited { retry_after_secs },
                     None => match waiter.read() {
@@ -4685,6 +4725,10 @@ impl InProcess {
                         Some(Wait::Closed { retry_after_secs }) => {
                             self.given_up(id);
                             Turn::Closed { retry_after_secs }
+                        }
+                        Some(Wait::Expired { retry_after_secs }) => {
+                            self.given_up(id);
+                            Turn::Waited { retry_after_secs }
                         }
                         None | Some(Wait::Late) => Turn::Waited {
                             retry_after_secs: waiter.hint(),
