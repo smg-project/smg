@@ -336,11 +336,20 @@ fn a_replica_that_joins_late_learns_who_wrote_the_terms_before_its_leaders() {
     );
     let joins = log.join_at(place, 3, &take_b, Some(&take_a));
     assert_eq!(joins, JoinPlace::Held(place), "a standby that A led");
+}
 
-    // When `taken` returns false (store or log already follows term 1), the scoped take stays unset.
-    for follow_store in [true, false] {
-        let (store_f, log_f, _, _, follower_f) = replica();
+#[test]
+fn a_promotion_into_a_term_already_followed_records_no_take() {
+    let take = Take {
+        holder: "local-leader@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let at = Instant::now();
+    for (case, follow_store) in [("store-and-log", true), ("log-only", false)] {
+        let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
         if follow_store {
+            let objects = holder(&store);
+            let follower = standby::Follower::new(Arc::clone(&store), Arc::clone(&log), objects);
             let unstamped = proto::ReplicationBatch {
                 first_seq: 1,
                 term: 1,
@@ -350,21 +359,23 @@ fn a_replica_that_joins_late_learns_who_wrote_the_terms_before_its_leaders() {
                 head_seq: 1,
                 ..Default::default()
             };
-            follower_f.apply(&unstamped, at).expect("follows term 1");
+            follower.apply(&unstamped, at).expect("follows term 1");
         } else {
-            log_f
-                .join(Position { seq: 1, term: 1 })
+            log.join(Position { seq: 1, term: 1 })
                 .expect("log follows term 1");
         }
-        let restarts = log_f.head_and_restarts().1;
-        let started = log_f.restoring_as(Some(&(take_b.clone(), 1)), || {
-            election::taken(&store_f, 1, true)
+        let restarts = log.head_and_restarts().1;
+        let started = log.restoring_as(Some(&(take.clone(), 1)), || {
+            election::taken(&store, 1, true)
         });
-        assert!(!started, "follow_store={follow_store}");
+        assert!(
+            !started,
+            "{case}: promotion into an already-followed term must return false"
+        );
         assert_eq!(
-            log_f.writer(restarts, 1),
+            log.writer(restarts, 1),
             Some(None),
-            "follow_store={follow_store}"
+            "{case}: taken returned false, so term 1 keeps no take"
         );
     }
 }
