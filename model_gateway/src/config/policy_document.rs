@@ -293,8 +293,17 @@ impl RouterConfig {
         document: &PolicySpec,
         stages: &StageRegistry,
     ) -> Result<AppliedSpec, SpecError> {
+        self.hosted_policy_with(document, stages, AppliedSpec::validate_in)
+    }
+
+    pub(crate) fn hosted_policy_with(
+        &self,
+        document: &PolicySpec,
+        stages: &StageRegistry,
+        validate: impl FnOnce(&PolicySpec, &StageRegistry, &[&str]) -> Result<AppliedSpec, SpecError>,
+    ) -> Result<AppliedSpec, SpecError> {
         document.writes_no_audit_profile()?;
-        AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
+        validate(document, stages, &self.denied_view_headers())
     }
 
     pub(crate) fn overload_warnings(

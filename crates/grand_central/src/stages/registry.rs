@@ -55,37 +55,25 @@ type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
 pub(crate) type MembershipClaims = Arc<parking_lot::Mutex<rustc_hash::FxHashSet<usize>>>;
 
-/// Tracks plugin membership claims made during one build and rolls them back unless committed.
-pub(crate) struct ClaimTrack(MembershipClaims, parking_lot::Mutex<Vec<usize>>);
+/// Holds prior membership claims and collects new ones until the build commits.
+pub(crate) struct ClaimTrack(
+    #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
+    rustc_hash::FxHashSet<usize>,
+    parking_lot::Mutex<rustc_hash::FxHashSet<usize>>,
+);
 
 impl ClaimTrack {
-    pub(crate) fn new(shared: &MembershipClaims) -> Arc<Self> {
-        Arc::new(Self(Arc::clone(shared), Default::default()))
+    pub(crate) fn new(prior: Option<&rustc_hash::FxHashSet<usize>>) -> Arc<Self> {
+        Arc::new(Self(prior.cloned().unwrap_or_default(), Default::default()))
     }
 
     #[cfg(any(feature = "wasm", feature = "controller"))]
     pub(crate) fn claim(&self, plugin_id: usize) -> bool {
-        let fresh = self.0.lock().insert(plugin_id);
-        if fresh {
-            self.1.lock().push(plugin_id);
-        }
-        fresh
+        !self.0.contains(&plugin_id) && self.1.lock().insert(plugin_id)
     }
 
-    pub(crate) fn commit(&self) {
-        self.1.lock().clear();
-    }
-}
-
-impl Drop for ClaimTrack {
-    fn drop(&mut self) {
-        let added = self.1.get_mut();
-        if !added.is_empty() {
-            let mut shared = self.0.lock();
-            for id in added.drain(..) {
-                shared.remove(&id);
-            }
-        }
+    pub(crate) fn take_added(&self) -> rustc_hash::FxHashSet<usize> {
+        std::mem::take(&mut *self.1.lock())
     }
 }
 

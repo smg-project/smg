@@ -136,13 +136,10 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
         digest: Option<Digest>,
-        shared: Option<&MembershipClaims>,
+        prior: Option<&mut rustc_hash::FxHashSet<usize>>,
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
-        let owned =
-            (shared.is_none() && !document.plugins.is_empty()).then(MembershipClaims::default);
-        let active = shared.or(owned.as_ref());
-        let track = active.map(ClaimTrack::new);
+        let track = (!document.plugins.is_empty()).then(|| ClaimTrack::new(prior.as_deref()));
         let purpose = if cfg!(feature = "in-process") {
             BuildFor::Application(&mut checked, track.as_ref())
         } else {
@@ -151,43 +148,48 @@ impl AppliedSpec {
         let built = document.build_for(catalog, denied_headers, purpose)?;
         let digest = digest.map_or_else(|| document.digest(), Ok)?;
         let spec = Self::of(document, digest, built);
-        if let Some(claims) = active {
-            let _ = spec.membership_claims.set(Arc::clone(claims));
-        }
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
+        let added = track.map_or_default(|track| track.take_added());
         #[cfg(feature = "controller")]
-        let spec = if let Some(copies) = catalog
+        let (spec, added) = if let Some(copies) = catalog
             .states_places_by_frames()
             .then(|| document.for_copies())
             .flatten()
         {
-            let claims = Arc::clone(spec.membership_claims.get_or_init(Arc::default));
+            let mut added = added;
             let copies = Some(Box::new(Self::build(
                 &copies,
                 catalog,
                 denied_headers,
                 None,
-                Some(&claims),
+                Some(&mut added),
             )?));
-            Self { copies, ..spec }
+            (Self { copies, ..spec }, added)
         } else {
-            spec
+            (spec, added)
         };
-        if let Some(track) = track {
-            track.commit();
+        if let Some(shared) = prior {
+            shared.extend(added);
+        } else if !added.is_empty() {
+            let _ = spec.membership_claims.set(Arc::new(added.into()));
         }
         Ok(spec)
     }
 
-    /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership claims.
+    /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership claims. A
+    /// successful build keeps its claims for the closure's life: run dry checks with
+    /// [`Self::validate_in`] and build here only engines that will run and hear this engine's
+    /// membership, while later live generations still bind every plugin claimed here.
     #[cfg(feature = "in-process")]
     pub fn copies_validator(
         &self,
     ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
     {
         let claims = Arc::clone(self.membership_claims.get_or_init(Arc::default));
-        move |doc, catalog, denied| Self::build(doc, catalog, denied, None, Some(&claims))
+        move |doc, catalog, denied| {
+            Self::build(doc, catalog, denied, None, Some(&mut claims.lock()))
+        }
     }
 
     fn of(
