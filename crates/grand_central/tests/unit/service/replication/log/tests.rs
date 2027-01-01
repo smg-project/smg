@@ -5,6 +5,8 @@ use std::{
 };
 
 use super::*;
+
+mod seq_overflow;
 #[cfg(feature = "controller")]
 use crate::service::elector::{ElectionSettings, Elector, TickOutcome};
 use crate::{
