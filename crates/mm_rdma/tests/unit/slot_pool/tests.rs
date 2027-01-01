@@ -184,43 +184,126 @@ fn slot_smaller_than_frame_overhead_rejects_empty_payload() {
 }
 
 #[test]
-fn duplicate_slot_key_returns_displaced_slot_to_free_pool() {
-    let pool = test_pool(2, 64);
+fn duplicate_slot_key_preserves_live_slot_and_recycles_unused_slot() {
     let t0 = Instant::now();
-    let (slot_a, addr_a, gen_a) = pool.lease_and_write(42, b"FIRST", t0).expect("lease 1");
-    let (slot_b, addr_b, gen_b) = pool
-        .lease_and_write(42, b"SECOND", t0 + Duration::from_secs(1))
-        .expect("lease 2 with duplicate key");
-    assert_ne!(slot_a, slot_b);
-    assert_ne!(addr_a, addr_b);
-    assert_ne!(gen_a, gen_b);
 
-    let (slot_c, addr_c, _gen_c) = pool
-        .lease_and_write(43, b"THIRD", t0 + Duration::from_secs(2))
-        .expect("displaced slot from duplicate key must return to free pool");
-    assert_eq!(slot_c, slot_a, "displaced slot is recycled FIFO");
-    assert_eq!(addr_c, addr_a);
-    assert_eq!(
-        bytes_at(addr_b + GEN_BYTES as u64, 6),
-        b"SECOND",
-        "key 42's newer slot remains intact"
-    );
-    assert_eq!(bytes_at(addr_c + GEN_BYTES as u64, 5), b"THIRD");
+    let single = test_pool(1, 64);
+    let (_s0, addr0, gen0) = single.lease_and_write(42, b"ONLY", t0).expect("lease 1");
     assert!(
-        pool.lease_and_write(44, b"FOURTH", t0 + Duration::from_secs(3))
+        single
+            .lease_and_write(42, b"DUP", t0 + Duration::from_secs(1))
             .is_none(),
-        "both arena slots are now occupied"
+        "duplicate key on full 1-slot pool returns None"
+    );
+    assert_eq!(bytes_at(addr0 + GEN_BYTES as u64, 4), b"ONLY");
+    assert_eq!(
+        u64::from_le_bytes(bytes_at(addr0, GEN_BYTES).try_into().unwrap()),
+        gen0
+    );
+
+    let pool = test_pool(3, 64);
+    let (slot_a, addr_a, gen_a) = pool.lease_and_write(42, b"FIRST", t0).expect("lease 1");
+    assert!(
+        pool.lease_and_write(42, b"SECOND", t0 + Duration::from_secs(1))
+            .is_none(),
+        "duplicate key must preserve the live lease and return None for inline fallback"
+    );
+
+    let (slot_b, addr_b, _gen_b) = pool
+        .lease_and_write(43, b"THIRD", t0 + Duration::from_secs(2))
+        .expect("second free slot available");
+    let (slot_c, addr_c, _gen_c) = pool
+        .lease_and_write(44, b"FOURTH", t0 + Duration::from_secs(3))
+        .expect("unused slot from duplicate key must return to free pool");
+    assert_ne!(slot_a, slot_b);
+    assert_ne!(slot_a, slot_c);
+    assert_ne!(slot_b, slot_c);
+    assert_eq!(slot_b, 2, "unopened slot 2 precedes recycled slot 1 FIFO");
+    assert_eq!(slot_c, 1, "unused slot 1 recycled at back of free queue");
+    assert!(
+        pool.lease_and_write(45, b"FIFTH", t0 + Duration::from_secs(4))
+            .is_none(),
+        "all three arena slots are now occupied"
+    );
+
+    assert_eq!(
+        u64::from_le_bytes(bytes_at(addr_a, GEN_BYTES).try_into().unwrap()),
+        gen_a,
+        "original header generation stays intact until release"
+    );
+    assert_eq!(
+        bytes_at(addr_a + GEN_BYTES as u64, 5),
+        b"FIRST",
+        "original payload stays intact until release"
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            bytes_at(addr_a + (GEN_BYTES + 5) as u64, GEN_BYTES)
+                .try_into()
+                .unwrap()
+        ),
+        gen_a,
+        "original trailer generation stays intact until release"
+    );
+    assert_eq!(bytes_at(addr_b + GEN_BYTES as u64, 5), b"THIRD");
+    assert_eq!(bytes_at(addr_c + GEN_BYTES as u64, 6), b"FOURTH");
+    assert_eq!(
+        pool.occupied.get(&42).expect("key 42 still occupied").at,
+        t0,
+        "original lease timestamp is preserved"
     );
 
     pool.free_slot_key(42);
-    pool.free_slot_key(43);
-    let (slot_d, _, _) = pool
-        .lease_and_write(44, b"FOURTH", t0 + Duration::from_secs(4))
-        .expect("first slot back");
-    let (slot_e, _, _) = pool
+    let (slot_d, addr_d, _gen_d) = pool
         .lease_and_write(45, b"FIFTH", t0 + Duration::from_secs(5))
-        .expect("second slot back");
-    assert_ne!(slot_d, slot_e, "no duplicate slot index in free queue");
+        .expect("released original slot is reusable");
+    assert_eq!(slot_d, slot_a);
+    assert_eq!(addr_d, addr_a);
+
+    for key in [43, 44, 45] {
+        pool.free_slot_key(key);
+    }
+    let mut free_slots: Vec<u32> = pool.free.lock().iter().copied().collect();
+    free_slots.sort_unstable();
+    assert_eq!(free_slots, vec![0, 1, 2]);
+
+    let raced = test_pool(4, 64);
+    for round in 0..50 {
+        let start = std::sync::Barrier::new(2);
+        let (r1, r2) = std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                start.wait();
+                raced.lease_and_write(99, b"ALPHA", t0)
+            });
+            start.wait();
+            let r2 = raced.lease_and_write(99, b"BETA!", t0);
+            (t1.join().expect("t1"), r2)
+        });
+        let (payload, (_slot, addr, gen)) = match (r1, r2) {
+            (Some(desc), None) => (b"ALPHA", desc),
+            (None, Some(desc)) => (b"BETA!", desc),
+            other => panic!("round {round}: expected exactly one winner, got {other:?}"),
+        };
+        assert_eq!(
+            u64::from_le_bytes(bytes_at(addr, GEN_BYTES).try_into().unwrap()),
+            gen
+        );
+        assert_eq!(bytes_at(addr + GEN_BYTES as u64, 5), payload);
+        assert_eq!(
+            u64::from_le_bytes(
+                bytes_at(addr + (GEN_BYTES + 5) as u64, GEN_BYTES)
+                    .try_into()
+                    .unwrap()
+            ),
+            gen
+        );
+        assert_eq!(raced.occupied.len(), 1);
+        assert_eq!(raced.free.lock().len(), 3);
+        raced.free_slot_key(99);
+        let mut all_free: Vec<u32> = raced.free.lock().iter().copied().collect();
+        all_free.sort_unstable();
+        assert_eq!(all_free, vec![0, 1, 2, 3]);
+    }
 }
 
 #[test]

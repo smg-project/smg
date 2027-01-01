@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::Mutex;
 
 use crate::{FRAME_OVERHEAD, GEN_BYTES};
@@ -36,8 +36,8 @@ impl SlotPool {
         }
     }
 
-    /// Returns `None` if the framed image exceeds `slot_bytes` or no slot is free (caller ->
-    /// inline).
+    /// Returns `None` if the framed image exceeds `slot_bytes`, `slot_key` is already occupied, or
+    /// no slot is free (caller -> inline).
     pub(crate) fn lease_and_write(
         &self,
         slot_key: i64,
@@ -73,9 +73,16 @@ impl SlotPool {
                 GEN_BYTES,
             );
         }
-        let prev = self.occupied.insert(slot_key, OccSlot { slot, at: now });
-        if let Some(prev) = prev {
-            self.free.lock().push_back(prev.slot);
+        let inserted = match self.occupied.entry(slot_key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(OccSlot { slot, at: now });
+                true
+            }
+            Entry::Occupied(_) => false,
+        };
+        if !inserted {
+            self.free.lock().push_back(slot);
+            return None;
         }
         Some((slot, addr as u64, gen))
     }
