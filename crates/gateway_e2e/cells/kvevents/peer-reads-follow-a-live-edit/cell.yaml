@@ -74,15 +74,16 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &back "w108 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w107 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w106 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w105 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w104 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w103 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w102 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w101 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w100 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100" }] }
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 20 }
+  - mark: before-joined
+  # Run `joined` before `protocol-apart` so `a` is the only holder of `*back`.
+  - send:
+      as: joined
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *back }] }
   - mark: before-protocol-apart
-  # `b` has a distinct `pairing_protocol` from `a`, so dropping `domain_label` isolates it.
+  # `b` has a distinct `pairing_protocol` from `a` and `c`, so dropping `domain_label` isolates it.
   - send:
       as: protocol-apart
       headers: { x-pin: b }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *back }] }
-  - mark: before-joined
-  - send:
-      as: joined
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *back }] }
 
 expect:
@@ -90,12 +91,12 @@ expect:
   - answers: { of: read, status: 200, worker: { b: 1 } }
   - answers: { of: apart, status: 200, worker: { c: 1 } }
   - answers: { of: prime-again, status: 200, worker: { a: 1 } }
-  - answers: { of: protocol-apart, status: 200, worker: { b: 1 } }
   - answers: { of: joined, status: 200, worker: { c: 1 } }
+  - answers: { of: protocol-apart, status: 200, worker: { b: 1 } }
   - received: { a: 2, b: 2, c: 2 }
   - metric: { name: smg_peer_prefix_sources_total, since: before-read, until: before-apart, rose: 1 }
-  - metric: { name: smg_peer_prefix_sources_total, since: before-apart, until: before-protocol-apart, rose: 0 }
-  - metric: { name: smg_peer_prefix_sources_total, since: before-protocol-apart, until: before-joined, rose: 0 }
-  - metric: { name: smg_peer_prefix_sources_total, since: before-joined, rose: 1 }
+  - metric: { name: smg_peer_prefix_sources_total, since: before-apart, until: before-joined, rose: 0 }
+  - metric: { name: smg_peer_prefix_sources_total, since: before-joined, until: before-protocol-apart, rose: 1 }
+  - metric: { name: smg_peer_prefix_sources_total, since: before-protocol-apart, rose: 0 }
   - metric: { name: smg_peer_prefix_source_tokens_total, is: 320 }
   - metric: { name: smg_policy_spec_apply_total, labels: { result: rejected }, is: 0 }
