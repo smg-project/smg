@@ -496,7 +496,7 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         "0-hop miss allocated {miss_calls} times ({miss_bytes} bytes), expected 0"
     );
 
-    // Build an 8-hop chain (inline ceiling) and a 12-hop chain (overflow).
+    // Build single-page chains covering the 2-hop inline cap and the 18-hop single-spill ceiling.
     let make_chain = |hops: usize, branch_base: u32| -> (TokenTree, Vec<u32>) {
         let tree = TokenTree::new();
         let mut prompt = Vec::with_capacity(hops * 16);
@@ -545,17 +545,20 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         "2-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
     );
 
-    // 17-hop warm hit spills once at cap 16 (2 allocs total: matched_tenants + single overflow Vec).
-    let (deep_tree, deep_prompt) = make_chain(17, 3000);
-    let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-    let (deep_calls, _) = counted_bytes(|| {
-        let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-        assert_eq!(deep.matched_token_count, 17 * 16);
-    });
-    assert!(
-        deep_calls <= 2,
-        "17-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
-    );
+    // 17- and 18-hop warm hits stay within the 2 + 16 single-spill ceiling (<= 2 allocs total:
+    // matched_tenants + one overflow Vec without reallocation).
+    for (hops, branch_base) in [(17usize, 3000u32), (18, 4000)] {
+        let (deep_tree, deep_prompt) = make_chain(hops, branch_base);
+        let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        let (deep_calls, _) = counted_bytes(|| {
+            let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+            assert_eq!(deep.matched_token_count, hops * 16);
+        });
+        assert!(
+            deep_calls <= 2,
+            "{hops}-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
+        );
+    }
 }
 
 #[test]
@@ -699,8 +702,8 @@ fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
     })
     .0;
     assert!(
-        single <= 3 && capped <= 3,
-        "string fused hit asked the heap ({single}, {capped}) times, expected <= 3"
+        single <= 1 && capped <= 1,
+        "string fused hit asked the heap ({single}, {capped}) times, expected <= 1"
     );
 
     let cached = tree.match_prefix_with_counts(shared).tenant;
@@ -722,6 +725,62 @@ fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
         stale_hit <= 1 && stale_root == 0,
         "string stale cached owner asked the heap ({stale_hit}, {stale_root}) times, expected (<= 1, 0)"
     );
+}
+
+#[test]
+fn a_string_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
+    let _alone = alone();
+    let owner = "http://str-inline-pin-0:8000";
+
+    let empty = Tree::new();
+    let _ = empty.match_and_insert_with("unseen prompt", |_| None);
+    let (miss_calls, miss_bytes) = counted_bytes(|| {
+        let res = empty.match_and_insert_with("unseen prompt", |_| None);
+        assert_eq!(res.matched_char_count, 0);
+    });
+    assert_eq!(
+        (miss_calls, miss_bytes),
+        (0, 0),
+        "0-hop miss allocated {miss_calls} times ({miss_bytes} B), expected 0"
+    );
+
+    let make_chain = |hops: usize, tag: &str| -> (Tree, String) {
+        let tree = Tree::new();
+        let mut prompt = String::new();
+        for h in 0..hops {
+            let branch = format!("{prompt}{tag}{h:02}");
+            prompt.push_str(&format!("p{h:02}_"));
+            tree.insert_text(&prompt, owner);
+            tree.insert_text(&branch, owner);
+        }
+        (tree, prompt)
+    };
+
+    for hops in [1usize, 2, 4, 8] {
+        let (tree, prompt) = make_chain(hops, "b");
+        let _ = tree.match_and_insert_with(&prompt, |_| Some(owner));
+        let (calls, bytes) = counted_bytes(|| {
+            let res = tree.match_and_insert_with(&prompt, |_| Some(owner));
+            assert_eq!(res.matched_char_count, prompt.len());
+        });
+        assert!(
+            calls <= 1 && bytes < 256,
+            "{hops}-hop warm hit allocated {calls} times ({bytes} B), expected <= 1 call and < 256 B"
+        );
+    }
+
+    for (hops, tag) in [(9usize, "s"), (24, "d")] {
+        let (deep_tree, deep_prompt) = make_chain(hops, tag);
+        let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        let (deep_calls, _) = counted_bytes(|| {
+            let res = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+            assert_eq!(res.matched_char_count, deep_prompt.len());
+        });
+        assert!(
+            deep_calls <= 2,
+            "{hops}-hop warm hit allocated {deep_calls} times, expected <= 2 (matched_tenants + single spill Vec)"
+        );
+    }
 }
 
 #[test]

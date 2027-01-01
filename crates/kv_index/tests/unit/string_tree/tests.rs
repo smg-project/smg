@@ -22,6 +22,8 @@ use crate::common::{
 mod fused_hit_state_tests;
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
+#[path = "inline_path_tests.rs"]
+mod inline_path_tests;
 #[path = "quiesce_hit_tests.rs"]
 mod quiesce_hit_tests;
 pub(super) use hit_state_tests::{

@@ -19,8 +19,8 @@ use super::common::MATCHED_TENANTS_CAP;
 use super::{
     common::{
         acquire_leaf_state, credit_size_row, ensure_root_rows, intern_tenant, EvictGuard,
-        MatchResult, NodeTenants, SizeMap, TenantBitset, TenantHashBuilder, TenantId, TenantKey,
-        TenantsReadGuard, FIRST_STAMP, MAX_HIT_RETRIES,
+        MatchResult, NodeTenants, SizeKey, SizeMap, TenantBitset, TenantHashBuilder, TenantId,
+        TenantKey, TenantsReadGuard, FIRST_STAMP, MAX_HIT_RETRIES,
     },
     RadixTree,
 };
@@ -380,6 +380,79 @@ type ParentFilter<'a> = Option<(&'a NodeRef, &'a TenantHashMap<u64>)>;
 const LOCK_CHUNK_BUDGET: usize = 16;
 
 struct LockedMatch(NodeRef, TenantKey, Vec<TenantId>, bool, usize, bool);
+
+const INLINE_PATH_CAP: usize = 8;
+const OVERFLOW_INITIAL_CAP: usize = 16;
+
+/// Stack-inline path for `match_and_insert_dyn`: `0..=8` hops stay inline; `9+` spill once at 16.
+#[derive(Default)]
+struct InlinePath {
+    len: usize,
+    nodes: [Option<NodeRef>; INLINE_PATH_CAP],
+    keys: [char; INLINE_PATH_CAP],
+    overflow: Vec<(NodeRef, char)>,
+}
+
+impl InlinePath {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[inline(always)]
+    fn node(&self, idx: usize) -> Option<&NodeRef> {
+        if idx < INLINE_PATH_CAP {
+            self.nodes[idx].as_ref()
+        } else {
+            self.overflow_node(idx)
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn overflow_node(&self, idx: usize) -> Option<&NodeRef> {
+        self.overflow.get(idx - INLINE_PATH_CAP).map(|(n, _)| n)
+    }
+    fn key(&self, idx: usize) -> char {
+        if idx < INLINE_PATH_CAP {
+            self.keys[idx]
+        } else {
+            self.overflow[idx - INLINE_PATH_CAP].1
+        }
+    }
+    fn parent<'a>(&'a self, root: &'a NodeRef, idx: usize) -> &'a NodeRef {
+        idx.checked_sub(1)
+            .and_then(|p| self.node(p))
+            .unwrap_or(root)
+    }
+    #[inline(always)]
+    fn last_node<'a>(&'a self, root: &'a NodeRef) -> &'a NodeRef {
+        match self.len {
+            1..=INLINE_PATH_CAP => self.nodes[self.len - 1].as_ref().unwrap_or(root),
+            _ => self.overflow.last().map_or(root, |(n, _)| n),
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, node: NodeRef, key: char) {
+        if self.len < INLINE_PATH_CAP {
+            self.nodes[self.len] = Some(node);
+            self.keys[self.len] = key;
+            self.len += 1;
+        } else {
+            self.push_overflow(node, key);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, node: NodeRef, key: char) {
+        if self.overflow.len() == self.overflow.capacity() {
+            self.overflow
+                .reserve(self.overflow.len().max(OVERFLOW_INITIAL_CAP));
+        }
+        self.overflow.push((node, key));
+        self.len += 1;
+    }
+}
 
 fn lost_on_parent(pf: ParentFilter<'_>, t: &TenantKey) -> bool {
     pf.is_some_and(|(p, pt)| pt.contains_key(t) && !p.tenant_last_access_time.contains_key(t))
@@ -952,8 +1025,14 @@ impl Tree {
                         let mut matched_node_text_write = matched_node.text.write();
                         let mut tenant_map = matched_node.tenant_last_access_time.clone();
                         // The prefix node counts one node weight more per cloned tenant, before any
-                        // walker can reach it.
-                        tenant_map.for_each_key_mut(|k| self.add_tenant_chars(k, NODE_WEIGHT));
+                        // walker can reach it; only the inserting tenant may restore its root row.
+                        tenant_map.for_each_key_mut(|k| {
+                            if k == &tenant_id {
+                                self.add_tenant_chars(k, NODE_WEIGHT);
+                            } else {
+                                self.credit_tenant_chars(k, NODE_WEIGHT);
+                            }
+                        });
                         let last_tenant = matched_node.last_tenant.read().clone();
                         let new_node = Arc::new(Node {
                             text: RwLock::new(matched_text),
@@ -1531,15 +1610,11 @@ impl Tree {
         let mut remaining = text;
         let mut matched_chars = 0usize;
         let mut consumed_chars = 0usize;
-        let mut path: Vec<(NodeRef, char)> = Vec::with_capacity(16);
-        let mut current: Option<usize> = None;
+        let mut path = InlinePath::default();
         let mut partial: Option<NodeRef> = None;
 
         while let Some(first_char) = remaining.chars().next() {
-            let current_node = match current {
-                Some(i) => &path[i].0,
-                None => &self.root,
-            };
+            let current_node = path.last_node(&self.root);
             let child_node = current_node
                 .children
                 .get(&first_char)
@@ -1565,8 +1640,7 @@ impl Tree {
                     matched_chars += matched_node_text_count;
                     consumed_chars += matched_node_text_count;
                     remaining = &remaining[matched_node_text_len..];
-                    path.push((matched_node, first_char));
-                    current = Some(path.len() - 1);
+                    path.push(matched_node, first_char);
                 }
                 Some(shared) => {
                     drop(matched_text_guard);
@@ -1578,13 +1652,15 @@ impl Tree {
             }
         }
         let mut missing_child_epoch = None;
+        let last_node = path.last_node(&self.root);
+        let current = path.len().checked_sub(1);
         match (&partial, current) {
             (Some(p), _) if p.tenant_last_access_time.is_empty() => {
                 return self.match_and_insert_held(text, path_hash, select);
             }
-            (None, Some(i)) => {
+            (None, Some(_)) => {
                 if let Some(first_char) = remaining.chars().next() {
-                    let Some(e0) = Self::held_without_child(&path[i].0, first_char) else {
+                    let Some(e0) = Self::held_without_child(last_node, first_char) else {
                         return self.match_and_insert_held(text, path_hash, select);
                     };
                     missing_child_epoch = Some(e0);
@@ -1596,12 +1672,12 @@ impl Tree {
 
         let match_curr: &NodeRef = match (&partial, current) {
             (Some(node), _) => node,
-            (None, Some(i)) => &path[i].0,
+            (None, Some(_)) => last_node,
             (None, None) => &self.root,
         };
-        let partial_parent = partial.as_ref().map_or(0, |_| {
-            Arc::as_ptr(current.map_or(&self.root, |i| &path[i].0)) as usize
-        });
+        let partial_parent = partial
+            .as_ref()
+            .map_or(0, |_| Arc::as_ptr(last_node) as usize);
         let Some((result, matched_key)) = self.finish_fast_hit(
             match_curr,
             partial_parent,
@@ -1643,7 +1719,10 @@ impl Tree {
         let end = path.len().wrapping_sub(usize::from(remaining.is_empty()));
         let end_stamp = if remaining.is_empty() { get_epoch() } else { 0 };
         let mut parent_ptr = Arc::as_ptr(&self.root) as usize;
-        for (i, (node, key)) in path.iter().enumerate() {
+        for i in 0..path.len() {
+            let Some(node) = path.node(i) else {
+                break;
+            };
             if i == end {
                 // Check `parent_ptr` under `node.text.read()` before touching tenants so a split
                 // cannot reparent `node` between `touch_drawn` and the parent check.
@@ -1664,14 +1743,14 @@ impl Tree {
                 parent_ptr = Arc::as_ptr(node) as usize;
                 continue;
             }
-            let parent = i.checked_sub(1).map_or(&self.root, |p| &path[p].0);
+            let parent = path.parent(&self.root, i);
             let _extend = (i > 0).then(|| ExtendGuard::lock(parent));
             if i > 0 && !parent.tenant_last_access_time.contains_key(&tenant_id) {
                 lost_edge = true;
                 break;
             }
             hook!(on_extend_publish(i > 0));
-            let edge = parent.children.get(key);
+            let edge = parent.children.get(&path.key(i));
             if !edge
                 .as_ref()
                 .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
@@ -1705,7 +1784,7 @@ impl Tree {
         } else if remaining.is_empty() {
             hook!(on_insert_end);
             let leaf = match current {
-                Some(i) => &path[i].0,
+                Some(_) => last_node,
                 None => &self.root,
             };
             if path.is_empty() {
@@ -1714,11 +1793,11 @@ impl Tree {
             self.record_if_live(leaf, path_hash.map_or(sent, Naming::Newest));
         } else {
             let resume = current.map(|i| {
-                let parent = i.checked_sub(1).map_or(&self.root, |p| &path[p].0);
+                let parent = path.parent(&self.root, i);
                 (
                     Arc::clone(parent),
-                    path[i].1,
-                    Arc::clone(&path[i].0),
+                    path.key(i),
+                    Arc::clone(last_node),
                     text.len() - remaining.len(),
                 )
             });
@@ -2030,11 +2109,11 @@ impl Tree {
     /// emptied, and drop the tenant's char-count entry once it reads zero.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
         let _mutation = self.enter_mutation();
-        let expected_chars = self.tenant_char_size(tenant_id);
 
-        // collect_tenant_nodes skips root (root is never LRU-evicted),
-        // but global removal must include it.
+        // Strip root before reading `expected_chars` so an insert that already credited before
+        // root removal cannot trigger the zero-count early return with a stripped root.
         self.remove_tenant_from_node(&self.root, tenant_id);
+        let expected_chars = self.tenant_char_size(tenant_id);
         if expected_chars == 0 {
             self.drop_count_at_zero(tenant_id);
             return;
@@ -2238,6 +2317,41 @@ impl Tree {
         if chars == 0 {
             return;
         }
+        let rows = &self.tenant_char_count;
+        let mut size = rows.get_mut(tenant_id).unwrap_or_else(|| {
+            rows.entry(SizeKey::from(TenantKey::clone(tenant_id)))
+                .or_insert(0)
+        });
+        *size += chars;
+        self.total_char_count.fetch_add(chars, Ordering::Relaxed);
+        // A concurrent `remove_tenant_all` can strip the root row after `ensure_root_rows` ran;
+        // restore both under this count guard, preserving `ensure_root_rows_cold` lock order.
+        if !self.root_tenants.contains(tenant_id.slot()) {
+            self.restore_root_row(tenant_id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_root_row(&self, tenant: &TenantKey) {
+        let _root = self.root.tenant_last_access_time.ensure_zero_guard(tenant);
+        self.root_tenants.insert(tenant.slot());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_root_row_if_counted(&self, tenant: &TenantKey) {
+        if let Some(count) = self.tenant_char_count.get(tenant) {
+            if *count > 0 {
+                self.restore_root_row(tenant);
+            }
+        }
+    }
+
+    fn credit_tenant_chars(&self, tenant_id: &TenantKey, chars: usize) {
+        if chars == 0 {
+            return;
+        }
         credit_size_row(&self.tenant_char_count, tenant_id, chars);
         self.total_char_count.fetch_add(chars, Ordering::Relaxed);
     }
@@ -2248,10 +2362,13 @@ impl Tree {
         if node.tenant_last_access_time.contains_key(tenant_id) {
             return false;
         }
-        self.add_tenant_chars(tenant_id, size);
+        self.credit_tenant_chars(tenant_id, size);
         if !node.attach_tenant_if_absent(tenant_id, stamp) {
             self.sub_tenant_chars(tenant_id, size);
             return false;
+        }
+        if !self.root_tenants.contains(tenant_id.slot()) {
+            self.restore_root_row_if_counted(tenant_id);
         }
         true
     }
@@ -2262,9 +2379,11 @@ impl Tree {
     fn attach_end(&self, node: &Node, tenant_id: &TenantKey, size: usize, epoch: u64) {
         if !node.touch_drawn(tenant_id, epoch) {
             hook!(on_end_attach);
-            self.add_tenant_chars(tenant_id, size);
+            self.credit_tenant_chars(tenant_id, size);
             if !node.tenant_last_access_time.upsert_max(tenant_id, epoch) {
                 self.sub_tenant_chars(tenant_id, size);
+            } else if !self.root_tenants.contains(tenant_id.slot()) {
+                self.restore_root_row_if_counted(tenant_id);
             }
         }
     }
@@ -2943,7 +3062,7 @@ impl Tree {
                 .is_some();
 
             if !listed_before {
-                self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+                self.credit_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
             }
         }
 
@@ -3273,7 +3392,8 @@ impl Tree {
 
                             let mut local_child_text_write = local_child.text.write();
                             let mut tenant_map = local_child.tenant_last_access_time.clone();
-                            tenant_map.for_each_key_mut(|k| self.add_tenant_chars(k, NODE_WEIGHT));
+                            tenant_map
+                                .for_each_key_mut(|k| self.credit_tenant_chars(k, NODE_WEIGHT));
                             let split_node = Arc::new(Node {
                                 children: new_children_map(),
                                 text: RwLock::new(split_text),
