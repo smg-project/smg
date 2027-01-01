@@ -2118,11 +2118,41 @@ fn ts_frame(response: Option<ts::generate_response::Response>) -> ts::GenerateRe
 #[test]
 fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
     use ts::generate_response::Response as GenResp;
-    const HELD: Duration = Duration::from_millis(300);
+    const HELD: Duration = Duration::from_millis(150);
     const GAP: Duration = Duration::from_millis(100);
+    let probe_cb = || CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::ZERO,
+        ..CircuitBreakerConfig::DEFAULT
+    };
 
-    // 1. Streaming clean pair held after its control frame and empty chunk, with frames a gap
-    //    apart; the live side finishes before the copy.
+    let assert_clean_stream = |page: &str| {
+        assert!(dropped(page).is_empty(), "{page}");
+        assert_eq!(
+            mirror_rows(page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", 1),
+                mirror_answer("shadow", "ok", 1)
+            ]
+        );
+        assert_eq!(
+            mirror_rows(page, "smg_mirror_first_token_seconds_count{"),
+            [
+                mirror_count("smg_mirror_first_token_seconds", "live", 1),
+                mirror_count("smg_mirror_first_token_seconds", "shadow", 1),
+            ]
+        );
+        assert_eq!(
+            mirror_rows(page, "smg_mirror_duration_seconds_count{"),
+            [
+                mirror_count("smg_mirror_duration_seconds", "live", 1),
+                mirror_count("smg_mirror_duration_seconds", "shadow", 1),
+            ]
+        );
+    };
+
+    // 1a. Control frame and empty chunk before a held token chunk must not stamp shadow TTFT.
     let page = page_of(async {
         let arrived = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -2150,11 +2180,69 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
         ];
         let trial = GatedScheduler {
             scripted_frames: Some(frames),
-            frame_gap: Some(GAP),
             pause_after: Some((1, Arc::clone(&arrived), Arc::clone(&release))),
             ..Default::default()
         };
         let h = setup_transport(trial, None).await;
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(probe_cb())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let w = h.registry.get_by_url(&trial_url).expect("w");
+        w.record_outcome(503);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let mirror = start_copy_opts(
+            &h,
+            grpc_req("req-stream-skip-non-token", true),
+            (None, 64),
+            false,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("empty chunk sent");
+        until("leading control frame consumed by copy", || {
+            w.circuit_breaker_state() == CircuitState::Closed
+        })
+        .await;
+        mirror.finish((
+            "ok",
+            Some((Some(Duration::from_millis(12)), Duration::from_millis(45))),
+        ));
+        tokio::time::sleep(HELD).await;
+        release.notify_one();
+        until("streamed copy settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_clean_stream(&page);
+    let shadow_ttft = mirror_sum(&page, "smg_mirror_first_token_seconds", "shadow");
+    assert!(
+        shadow_ttft >= HELD.as_secs_f64(),
+        "shadow ttft {shadow_ttft} must skip the control frame and the empty chunk"
+    );
+
+    // 1b. Confirm token-chunk consumption before sleeping GAP, then release Complete so a reader
+    //     stall cannot collapse `shadow_dur - shadow_ttft`; also proves live finish never cuts copy.
+    let page = page_of(async {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let trial = GatedScheduler {
+            pause_after: Some((0, Arc::clone(&arrived), Arc::clone(&release))),
+            ..Default::default()
+        };
+        let h = setup_transport(trial, None).await;
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(probe_cb())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let w = h.registry.get_by_url(&trial_url).expect("w");
+        w.record_outcome(503);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
         let mirror = start_copy_opts(
             &h,
             grpc_req("req-stream-ok", true),
@@ -2165,7 +2253,11 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
         .expect("live mirror");
         tokio::time::timeout(Duration::from_secs(5), arrived.notified())
             .await
-            .expect("empty chunk sent");
+            .expect("token chunk sent");
+        until("token chunk consumed by copy", || {
+            w.circuit_breaker_state() == CircuitState::Closed
+        })
+        .await;
         mirror.finish((
             "ok",
             Some((Some(Duration::from_millis(12)), Duration::from_millis(45))),
@@ -2175,42 +2267,16 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
             1023,
             "normal live finish must not cut copy"
         );
-        tokio::time::sleep(HELD).await;
+        tokio::time::sleep(GAP).await;
         release.notify_one();
         until("streamed copy settled", || {
             free(h.copies) == (1024, 64 << 20)
         })
         .await;
     });
-    assert!(dropped(&page).is_empty(), "{page}");
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_answers_total{"),
-        [
-            mirror_answer("live", "ok", 1),
-            mirror_answer("shadow", "ok", 1)
-        ]
-    );
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
-        [
-            mirror_count("smg_mirror_first_token_seconds", "live", 1),
-            mirror_count("smg_mirror_first_token_seconds", "shadow", 1),
-        ]
-    );
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
-        [
-            mirror_count("smg_mirror_duration_seconds", "live", 1),
-            mirror_count("smg_mirror_duration_seconds", "shadow", 1),
-        ]
-    );
+    assert_clean_stream(&page);
     let shadow_ttft = mirror_sum(&page, "smg_mirror_first_token_seconds", "shadow");
     let shadow_dur = mirror_sum(&page, "smg_mirror_duration_seconds", "shadow");
-    // Lower bounds only: the token chunk leaves after the hold, and the Complete a gap after it.
-    assert!(
-        shadow_ttft >= HELD.as_secs_f64(),
-        "shadow ttft {shadow_ttft} must skip the control frame and the empty chunk"
-    );
     assert!(
         shadow_dur - shadow_ttft >= GAP.as_secs_f64() / 2.0,
         "shadow ttft {shadow_ttft} must be the first token's, not the last (duration {shadow_dur})"

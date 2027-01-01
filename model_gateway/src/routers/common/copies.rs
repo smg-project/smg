@@ -375,7 +375,7 @@ impl Copies {
                 own.state.lock().dropped = true;
                 set.dropped(binding, reason);
             }
-            // Ahead of `_place`: the pair's last drop publishes before its place returns.
+            // Ahead of `_place`: when the live side has let go, this publishes before the place returns.
             drop(own);
         });
         Ok(pair)

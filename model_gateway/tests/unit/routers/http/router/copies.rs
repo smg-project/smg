@@ -523,9 +523,7 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
         ("flags", "live"),
         ("flags", "shadow"),
     ] {
-        let row = format!(
-            r#"smg_mirror_answers_total{{model="m",binding="0",set="{set}",side="{side}",outcome="ok"}} 2"#
-        );
+        let row = mirror_answer_in(("m", set), side, "ok", 2);
         assert!(page.contains(&row), "{row}\n{page}");
     }
 }
@@ -2217,8 +2215,8 @@ fn collected_comparison_is_independent_across_named_shadow_sets() {
     assert_eq!(
         mirror_rows(&page, "smg_mirror_answers_total{"),
         [
-            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="live",outcome="ok"} 1"#,
-            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="shadow",outcome="ok"} 1"#,
+            mirror_answer_in(("m", "small"), "live", "ok", 1),
+            mirror_answer_in(("m", "small"), "shadow", "ok", 1),
         ]
     );
 
