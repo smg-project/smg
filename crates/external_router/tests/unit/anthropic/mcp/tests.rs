@@ -675,3 +675,24 @@ async fn a_failed_tool_call_is_logged_without_the_servers_text_or_name() {
         }
     });
 }
+
+#[test]
+fn managed_mcp_detects_foreign_toolsets_and_removes_replayed_listings() {
+    let mut request:CreateMessageRequest = serde_json::from_value(json!({
+        "model":"m","max_tokens":64,"tools":[{"type":"mcp_toolset","mcp_server_name":"srv"},{"type":"browser_toolset_20260801"}],
+        "messages":[
+            {"role":"user","content":"start"},
+            {"role":"assistant","content":[{"type":"mcp_tool_listing","mcp_server_name":"srv","tools":[]}]},
+            {"role":"assistant","content":[{"type":"mcp_tool_listing","mcp_server_name":"srv","tools":[]},{"type":"text","text":"ok"}]}
+        ]
+    })).expect("request");
+    assert!(has_foreign_toolsets(&request));
+    request.tools.as_mut().expect("tools").pop();
+    assert!(!has_foreign_toolsets(&request));
+    plain_tool_pairs(&mut request.messages);
+    assert_eq!(request.messages.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&request.messages[1]).expect("message")["content"],
+        json!([{"type":"text","text":"ok"}])
+    );
+}

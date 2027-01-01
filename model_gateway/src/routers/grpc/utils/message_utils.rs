@@ -89,6 +89,13 @@ pub fn process_messages(
     media_order: MediaPartOrder,
     provider: ProviderProfile,
 ) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
+    // This low-level entry takes a caller-prepared tool list. Only the router can
+    // settle inline controls before selecting tools and constraining generation.
+    if request.messages.iter().any(|message| {
+        message.output_config.is_some() || matches!(&message.content, InputContent::Blocks(blocks) if blocks.iter().any(is_tool_change))
+    }) {
+        return Err(PromptError::Refused("Inline controls require the Messages routing pipeline".into()));
+    }
     process_messages_with_kept_calls(
         request,
         tokenizer,
@@ -390,6 +397,71 @@ pub(crate) async fn count_input_tokens(
     })
 }
 
+/// Apply turn-local settings before the engine validates effort and takes its tool list.
+/// Both generation and token counting must see the same conversation.
+pub(crate) fn apply_inline_settings(
+    history: &[InputMessage],
+    config: &mut Option<Box<messages::OutputConfig>>,
+    tools: &mut Option<Vec<messages::Tool>>,
+) -> Result<(), Response> {
+    let active = messages::resolve_inline_tools(history, tools.as_deref().unwrap_or_default())
+        .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
+    let changed = active.is_some();
+    if let Some(resolved) = active {
+        *tools = (!resolved.is_empty()).then_some(resolved);
+    }
+    for tool in tools.iter().flatten() {
+        let reason = match tool {
+            messages::Tool::Custom(tool) => {
+                let Some(callers) = tool.extra.get("allowed_callers").and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                if callers.iter().any(|caller| caller == "direct") {
+                    continue;
+                }
+                format!(
+                    "Tool '{}' must allow the direct caller on an engine route",
+                    tool.name
+                )
+            }
+            messages::Tool::BuiltinToolset(_) => {
+                "Built-in toolsets require a provider route".into()
+            }
+            _ if changed => "Inline provider tools require a provider route".into(),
+            _ => continue,
+        };
+        return Err(PromptError::Refused(reason).answer());
+    }
+
+    let last_user = history.iter().rposition(|m| m.role == messages::Role::User);
+    for (index, message) in history.iter().enumerate() {
+        let Some(inline) = &message.output_config else {
+            continue;
+        };
+        if message.expired(index, last_user) {
+            continue;
+        }
+        if inline.format.is_some() || !inline.other.is_empty() {
+            return Err(PromptError::Refused(format!(
+                "messages.{index}.output_config: engine routes support only inline effort"
+            ))
+            .answer());
+        }
+        if let Some(value) = &inline.effort {
+            config.get_or_insert_with(Default::default).effort = Some(value.clone());
+        }
+    }
+    Ok(())
+}
+
+fn is_tool_change(block: &InputContentBlock) -> bool {
+    matches!(
+        block,
+        InputContentBlock::ToolAddition(_) | InputContentBlock::ToolRemoval(_)
+    )
+}
+
 fn process_message_content_format_keyed(
     messages: &[InputMessage],
     content_format: ChatTemplateContentFormat,
@@ -400,12 +472,25 @@ fn process_message_content_format_keyed(
     anchors: &mut Vec<ControlSpan>,
 ) -> Result<Vec<Value>, PromptError> {
     let table = std::cell::OnceCell::new();
+    let last_user = messages
+        .iter()
+        .rposition(|m| m.role == messages::Role::User);
     let mut several_calls = false;
     let values =
         messages
             .iter()
             .enumerate()
             .try_fold(Vec::new(), |mut result, (index, message)| {
+                if message.expired(index, last_user) {
+                    return Ok(result);
+                }
+                if let InputContent::Blocks(blocks) = &message.content {
+                    if (message.output_config.is_some() || !blocks.is_empty())
+                        && blocks.iter().all(is_tool_change)
+                    {
+                        return Ok(result);
+                    }
+                }
                 match message.role {
                     messages::Role::User => {
                         convert_user_message(
@@ -494,14 +579,7 @@ fn convert_system_message(index: usize, content: &InputContent) -> Result<Value,
                     InputContentBlock::Document(_) => {
                         return Err(user_turn_only_refusal("document", index, position));
                     }
-                    InputContentBlock::WebFetchToolResult(_)
-                    | InputContentBlock::CodeExecutionToolResult(_)
-                    | InputContentBlock::BashCodeExecutionToolResult(_)
-                    | InputContentBlock::TextEditorCodeExecutionToolResult(_)
-                    | InputContentBlock::ContainerUpload(_) => {
-                        return Err(server_tool_block_refusal(block, index, position));
-                    }
-                    _ => {}
+                    _ => refuse_provider_block(block, index, position)?,
                 }
             }
             texts.join("\n")
@@ -573,10 +651,17 @@ fn convert_user_message(
                         user_parts.push(json!({"type": "text", "text": text}));
                     }
                     InputContentBlock::ToolResult(tr) => {
+                        refuse_provider_block(block, index, position)?;
+                        let text = extract_tool_result_text(tr);
+                        let text = if tr.status == Some(messages::ToolResultStatus::Running) {
+                            format!("[tool status: running]\n{text}")
+                        } else {
+                            text
+                        };
                         tool_msgs.push(json!({
                             "role": "tool",
                             "tool_call_id": tr.tool_use_id,
-                            "content": extract_tool_result_text(tr)
+                            "content": text
                         }));
                         // A tool result's images join the run's user content in block order;
                         // `media_plan_messages` lists them at the same position, keeping the plan
@@ -592,14 +677,7 @@ fn convert_user_message(
                     // Server tool results and container uploads are refused by name; the older
                     // server tool blocks are dropped, since refusing them would turn answered
                     // requests into 400s.
-                    InputContentBlock::WebFetchToolResult(_)
-                    | InputContentBlock::CodeExecutionToolResult(_)
-                    | InputContentBlock::BashCodeExecutionToolResult(_)
-                    | InputContentBlock::TextEditorCodeExecutionToolResult(_)
-                    | InputContentBlock::ContainerUpload(_) => {
-                        return Err(server_tool_block_refusal(block, index, position));
-                    }
-                    _ => {}
+                    _ => refuse_provider_block(block, index, position)?,
                 }
             }
 
@@ -624,7 +702,7 @@ fn convert_user_message(
 
 fn render_document(document: &messages::DocumentBlock, at: &str) -> Result<String, PromptError> {
     let text = match &document.source {
-        messages::DocumentSource::Text { data }
+        messages::DocumentSource::Text { data, .. }
         | messages::DocumentSource::Content {
             content: messages::DocumentContent::String(data),
         } => data.as_str(),
@@ -760,24 +838,40 @@ fn user_turn_only_refusal(kind: &str, index: usize, position: usize) -> PromptEr
     ))
 }
 
-fn server_tool_block_refusal(
+fn refuse_provider_block(
     block: &InputContentBlock,
     index: usize,
     position: usize,
-) -> PromptError {
+) -> Result<(), PromptError> {
     let kind = match block {
+        InputContentBlock::Compaction(_) => "compaction",
+        InputContentBlock::Fallback(_) => "fallback",
+        InputContentBlock::AdvisorToolResult(_) => "advisor_tool_result",
+        InputContentBlock::McpToolListing(_) => "mcp_tool_listing",
+        InputContentBlock::ToolResult(tr) => {
+            let Some(ToolResultContent::Blocks(parts)) = &tr.content else {
+                return Ok(());
+            };
+            if !parts
+                .iter()
+                .any(|part| matches!(part, messages::ToolResultContentBlock::BrowserState(_)))
+            {
+                return Ok(());
+            }
+            "browser_state"
+        }
         InputContentBlock::WebFetchToolResult(_) => "web_fetch_tool_result",
         InputContentBlock::CodeExecutionToolResult(_) => "code_execution_tool_result",
         InputContentBlock::BashCodeExecutionToolResult(_) => "bash_code_execution_tool_result",
         InputContentBlock::TextEditorCodeExecutionToolResult(_) => {
             "text_editor_code_execution_tool_result"
         }
-        _ => "container_upload",
+        InputContentBlock::ContainerUpload(_) => "container_upload",
+        _ => return Ok(()),
     };
-    PromptError::Refused(format!(
-        "messages.{index}.content.{position}: block type '{kind}' is not supported on an engine \
-         route, which runs no server tools; send the turn to a provider route or drop the block"
-    ))
+    Err(PromptError::Refused(format!(
+        "messages.{index}.content.{position}: block type '{kind}' is not supported on an engine route; send the turn to a provider route"
+    )))
 }
 
 fn convert_assistant_message(
@@ -809,14 +903,7 @@ fn convert_assistant_message(
             InputContentBlock::McpToolUse(_) | InputContentBlock::McpToolResult(_) => {
                 return Err(mcp_block_refusal(block, index, position));
             }
-            InputContentBlock::WebFetchToolResult(_)
-            | InputContentBlock::CodeExecutionToolResult(_)
-            | InputContentBlock::BashCodeExecutionToolResult(_)
-            | InputContentBlock::TextEditorCodeExecutionToolResult(_)
-            | InputContentBlock::ContainerUpload(_) => {
-                return Err(server_tool_block_refusal(block, index, position));
-            }
-            _ => {}
+            _ => refuse_provider_block(block, index, position)?,
         }
     }
 

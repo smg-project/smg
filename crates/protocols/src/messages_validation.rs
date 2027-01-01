@@ -85,7 +85,11 @@ fn validate_thinking_budget(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
 ) -> Result<(), ValidationError> {
-    let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &req.thinking else {
+    let Some(ThinkingConfig::Enabled {
+        budget_tokens: Some(budget_tokens),
+        ..
+    }) = &req.thinking
+    else {
         return Ok(());
     };
     if betas.interleaved_thinking() || *budget_tokens < req.max_tokens {
@@ -375,6 +379,14 @@ fn validate_message_contents<const CHECK_PAIRING: bool>(
                         InputContentBlock::ToolResult(result)
                             if CHECK_PAIRING
                                 && !is_assistant
+                                && result.status
+                                    == Some(crate::messages::ToolResultStatus::Running) =>
+                        {
+                            slow_start = 0;
+                        }
+                        InputContentBlock::ToolResult(result)
+                            if CHECK_PAIRING
+                                && !is_assistant
                                 && phase != PairPhase::UserMany
                                 && slow_start == usize::MAX =>
                         {
@@ -614,14 +626,24 @@ fn validate_tool_pairing(
 ) -> Result<(), ValidationError> {
     let slice = messages.get(..end_pos).unwrap_or(messages);
     let mut pending_turn: Option<(usize, &[InputMessage])> = None;
+    let mut running: HashSet<&str> = HashSet::new();
     let mut pos = start_pos;
     while let Some((role, start, turn)) = next_turn(slice, pos) {
         pos = start + turn.len();
         match role {
             TurnRole::Assistant => {
+                if !running.is_empty() {
+                    if let Some(id) = turn_tool_use_ids(turn).find(|id| running.contains(id)) {
+                        return Err(invalid(
+                            "duplicate_tool_use_id",
+                            format!("messages.{start}: tool use '{id}' is still running"),
+                        ));
+                    }
+                }
                 pending_turn = Some((start, turn));
             }
             TurnRole::User => {
+                let mut next_running = Vec::new();
                 let prev = pending_turn.take();
                 let mut pending = prev.map_or(PendingToolUses::None, |(_, assistant_turn)| {
                     PendingToolUses::from_ids(turn_tool_use_ids(assistant_turn))
@@ -639,6 +661,15 @@ fn validate_tool_pairing(
                             continue;
                         };
                         let id = result.tool_use_id.as_str();
+                        // Only an earlier running result may reopen a previously
+                        // answered id. The first report still needs a matching call.
+                        let continuing = running.remove(id);
+                        if result.status == Some(crate::messages::ToolResultStatus::Running) {
+                            next_running.push(id);
+                        }
+                        if continuing {
+                            continue;
+                        }
                         #[cfg(test)]
                         count_pending_ids_read(1);
                         match pending.mark_answered(id) {
@@ -652,6 +683,7 @@ fn validate_tool_pairing(
                         }
                     }
                 }
+                running.extend(next_running);
                 if let Some((pending_at, assistant_turn)) = prev.filter(|_| pending.is_open()) {
                     return Err(unanswered_tool_uses(
                         pending_at,
@@ -711,25 +743,28 @@ fn validate_stop_sequences(sequences: &[String]) -> Result<(), ValidationError> 
         .try_for_each(|sequence| validate_stop_sequence_len("stop_sequences", sequence))
 }
 
-fn tool_name(tool: &Tool) -> Option<&str> {
+pub(crate) fn tool_name(tool: &Tool) -> Option<&str> {
     match tool {
         Tool::Custom(tool) => Some(&tool.name),
         Tool::ToolSearch(tool) => Some(&tool.name),
         Tool::Bash(tool) => Some(&tool.name),
         Tool::TextEditor(tool) => Some(&tool.name),
         Tool::WebSearch(tool) => Some(&tool.name),
-        Tool::McpToolset(_) => None,
+        Tool::McpToolset(_) | Tool::BuiltinToolset(_) => None,
     }
 }
 
-fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError> {
+pub(crate) fn validate_single_tool(
+    at: impl std::fmt::Display,
+    tool: &Tool,
+) -> Result<(), ValidationError> {
     let Tool::Custom(custom) = tool else {
         return Ok(());
     };
     if custom.name.len() > 128 && custom.name.chars().count() > 128 {
         return Err(invalid(
             "tool_name_too_long",
-            format!("tools.{index}.custom.name: String should have at most 128 characters"),
+            format!("{at}.name: String should have at most 128 characters"),
         ));
     }
     let well_formed = !custom.name.is_empty()
@@ -741,15 +776,13 @@ fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError
     if !well_formed {
         return Err(invalid(
             "invalid_tool_name",
-            format!(
-                "tools.{index}.custom.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"
-            ),
+            format!("{at}.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"),
         ));
     }
     if custom.input_schema.schema_type != "object" {
         return Err(invalid(
             "invalid_input_schema_type",
-            format!("tools.{index}.custom.input_schema.type: Input should be 'object'"),
+            format!("{at}.input_schema.type: Input should be 'object'"),
         ));
     }
     if let Some(field) = custom
@@ -759,7 +792,7 @@ fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError
     {
         return Err(invalid(
             "unknown_tool_field",
-            format!("tools.{index}.custom.{field}: Extra inputs are not permitted"),
+            format!("{at}.{field}: Extra inputs are not permitted"),
         ));
     }
     Ok(())
@@ -769,9 +802,9 @@ fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError
 fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
     match tools {
         [] => Ok(()),
-        [only] => validate_single_tool(0, only),
+        [only] => validate_single_tool("tools.0.custom", only),
         [first, second] => {
-            validate_single_tool(0, first)?;
+            validate_single_tool("tools.0.custom", first)?;
             if let (Some(a), Some(b)) = (tool_name(first), tool_name(second)) {
                 if a == b {
                     return Err(invalid(
@@ -780,7 +813,7 @@ fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
                     ));
                 }
             }
-            validate_single_tool(1, second)
+            validate_single_tool("tools.1.custom", second)
         }
         _ => {
             let mut names: HashSet<&str> = HashSet::with_capacity(tools.len());
@@ -793,7 +826,7 @@ fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
                         ));
                     }
                 }
-                validate_single_tool(index, tool)?;
+                validate_single_tool(format_args!("tools.{index}.custom"), tool)?;
             }
             Ok(())
         }
@@ -829,13 +862,14 @@ fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationEr
 #[inline(never)]
 fn validate_thinking(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     match &req.thinking {
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) if *budget_tokens < 1024 => {
-            Err(invalid(
-                "thinking_budget_too_small",
-                "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
-                    .to_owned(),
-            ))
-        }
+        Some(ThinkingConfig::Enabled {
+            budget_tokens: Some(budget_tokens),
+            ..
+        }) if *budget_tokens < 1024 => Err(invalid(
+            "thinking_budget_too_small",
+            "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
+                .to_owned(),
+        )),
         Some(ThinkingConfig::BetweenTools { other }) if !other.is_empty() => {
             let mut fields: Vec<&str> = other.keys().map(String::as_str).collect();
             fields.sort_unstable();

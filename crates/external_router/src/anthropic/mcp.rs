@@ -119,6 +119,8 @@ pub(crate) fn extract_tool_calls(content: &[ContentBlock]) -> Vec<ToolUseBlock> 
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => Some(ToolUseBlock {
+                caller: None,
+                toolset_name: None,
                 id: id.clone(),
                 name: name.clone(),
                 input: input.clone(),
@@ -175,6 +177,25 @@ pub(crate) fn inject_mcp_tools_into_request(
     }
 }
 
+pub(crate) fn has_foreign_toolsets(request: &CreateMessageRequest) -> bool {
+    request
+        .tools
+        .iter()
+        .flatten()
+        .any(|tool| matches!(tool, Tool::BuiltinToolset(_)))
+        || request.messages.iter().any(|message| {
+            let InputContent::Blocks(blocks) = &message.content else {
+                return false;
+            };
+            blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    InputContentBlock::ToolAddition(_) | InputContentBlock::ToolRemoval(_)
+                )
+            })
+        })
+}
+
 /// Rewrites replayed mcp_tool_use/mcp_tool_result blocks into plain tool_use/tool_result pairs: the
 /// upstream runs no MCP and refuses a result inside an assistant turn.
 fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
@@ -185,10 +206,22 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
     for message in messages.drain(..) {
         match message.content {
             InputContent::Blocks(blocks) if blocks.iter().any(is_mcp_block) => {
+                let mut blocks = blocks;
+                blocks.retain(|block| !matches!(block, InputContentBlock::McpToolListing(_)));
+                if blocks.is_empty()
+                    && message
+                        .output_config
+                        .as_ref()
+                        .is_none_or(|cfg| cfg.effort.is_none())
+                {
+                    continue;
+                }
                 if matches!(message.role, Role::Assistant) {
                     split_assistant_turn(blocks, &mut plain);
                 } else {
                     plain.push(InputMessage {
+                        output_config: message.output_config,
+                        clear_at: message.clear_at,
                         role: message.role,
                         content: InputContent::Blocks(
                             blocks.into_iter().map(plain_block).collect(),
@@ -197,6 +230,8 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
                 }
             }
             content => plain.push(InputMessage {
+                output_config: message.output_config,
+                clear_at: message.clear_at,
                 role: message.role,
                 content,
             }),
@@ -208,7 +243,9 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
 fn is_mcp_block(block: &InputContentBlock) -> bool {
     matches!(
         block,
-        InputContentBlock::McpToolUse(_) | InputContentBlock::McpToolResult(_)
+        InputContentBlock::McpToolUse(_)
+            | InputContentBlock::McpToolResult(_)
+            | InputContentBlock::McpToolListing(_)
     )
 }
 
@@ -222,12 +259,16 @@ fn carries_mcp_block(message: &InputMessage) -> bool {
 fn plain_block(block: InputContentBlock) -> InputContentBlock {
     match block {
         InputContentBlock::McpToolUse(mcp) => InputContentBlock::ToolUse(ToolUseBlock {
+            caller: None,
+            toolset_name: None,
             id: mcp.id,
             name: mcp.name,
             input: mcp.input,
             cache_control: mcp.cache_control,
         }),
         InputContentBlock::McpToolResult(mcp) => InputContentBlock::ToolResult(ToolResultBlock {
+            status: None,
+            toolset_name: None,
             tool_use_id: mcp.tool_use_id,
             content: mcp.content,
             is_error: mcp.is_error,
@@ -239,6 +280,8 @@ fn plain_block(block: InputContentBlock) -> InputContentBlock {
 
 fn split_assistant_turn(blocks: Vec<InputContentBlock>, out: &mut Vec<InputMessage>) {
     let turn = |role: Role, blocks: Vec<InputContentBlock>| InputMessage {
+        output_config: None,
+        clear_at: None,
         role,
         content: InputContent::Blocks(blocks),
     };
@@ -348,6 +391,8 @@ async fn execute_mcp_tool_calls(
         });
 
         tool_result_blocks.push(InputContentBlock::ToolResult(ToolResultBlock {
+            status: None,
+            toolset_name: None,
             tool_use_id: tool_call.id.clone(),
             content: Some(ToolResultContent::String(result_content)),
             is_error: is_error.then_some(true),
@@ -563,6 +608,8 @@ fn build_assistant_content_blocks(
                 id, name, input, ..
             } => {
                 blocks.push(InputContentBlock::ToolUse(ToolUseBlock {
+                    caller: None,
+                    toolset_name: None,
                     id: id.clone(),
                     name: name.clone(),
                     input: input.clone(),
@@ -585,6 +632,7 @@ fn build_assistant_content_blocks(
             }
             ContentBlock::ServerToolUse { id, name, input } => {
                 blocks.push(InputContentBlock::ServerToolUse(ServerToolUseBlock {
+                    caller: None,
                     id: id.clone(),
                     name: name.clone(),
                     input: input.clone(),
@@ -597,6 +645,7 @@ fn build_assistant_content_blocks(
             } => {
                 blocks.push(InputContentBlock::WebSearchToolResult(
                     WebSearchToolResultBlock {
+                        caller: None,
                         tool_use_id: tool_use_id.clone(),
                         content: content.clone(),
                         cache_control: None,

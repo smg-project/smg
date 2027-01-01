@@ -62,10 +62,14 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
                 prior_content_blocks.extend(result.content_blocks);
                 all_mcp_calls.extend(cont.mcp_calls);
                 req_ctx.request.messages.push(InputMessage {
+                    output_config: None,
+                    clear_at: None,
                     role: Role::Assistant,
                     content: InputContent::Blocks(cont.assistant_blocks),
                 });
                 req_ctx.request.messages.push(InputMessage {
+                    output_config: None,
+                    clear_at: None,
                     role: Role::User,
                     content: InputContent::Blocks(cont.tool_result_blocks),
                 });

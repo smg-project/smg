@@ -354,6 +354,8 @@ impl BlockAccumulator {
                     Value::Object(serde_json::Map::new())
                 });
                 let tool_use = ToolUseBlock {
+                    caller: None,
+                    toolset_name: None,
                     id: id.clone(),
                     name: name.clone(),
                     input: input.clone(),

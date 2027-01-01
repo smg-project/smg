@@ -3672,7 +3672,8 @@ mod tests {
         assert!(matches!(
             accepted.thinking,
             Some(ThinkingConfig::Adaptive {
-                display: Some(ThinkingDisplay::Updates)
+                display: Some(ThinkingDisplay::Updates),
+                ..
             })
         ));
         let Err(refused) = extract("full").await else {
@@ -3688,7 +3689,7 @@ mod tests {
         let message = json["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(
-                "thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`"
+                "thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`, `titles`"
             ),
             "{message}"
         );
@@ -4669,7 +4670,7 @@ mod tests {
                 "invalid_value",
             ),
             (
-                "Invalid JSON data: Failed to deserialize the JSON body into the target type: thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates` at line 1 column 71",
+                "Invalid JSON data: Failed to deserialize the JSON body into the target type: thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`, `titles` at line 1 column 71",
                 "invalid_value",
             ),
             (
@@ -4770,7 +4771,7 @@ mod tests {
                 Some("messages[0].content"),
             ),
             (
-                "Failed to deserialize the JSON body into the target type: thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates` at line 1 column 71",
+                "Failed to deserialize the JSON body into the target type: thinking: unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`, `titles` at line 1 column 71",
                 Some("thinking"),
             ),
             (

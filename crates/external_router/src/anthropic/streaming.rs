@@ -233,10 +233,14 @@ async fn run_tool_loop(
                 }
 
                 req_ctx.request.messages.push(InputMessage {
+                    output_config: None,
+                    clear_at: None,
                     role: Role::Assistant,
                     content: InputContent::Blocks(cont.assistant_blocks),
                 });
                 req_ctx.request.messages.push(InputMessage {
+                    output_config: None,
+                    clear_at: None,
                     role: Role::User,
                     content: InputContent::Blocks(cont.tool_result_blocks),
                 });
