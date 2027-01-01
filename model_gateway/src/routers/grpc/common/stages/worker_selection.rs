@@ -274,7 +274,7 @@ impl WorkerSelectionStage {
                         return false;
                     }
                     if engine && w.worker_type() == &WorkerType::Decode {
-                        states_runtime(w) && prepared_decode_is_served(serving, w)
+                        states_runtime(w) && snapshot.routing().prepared_decode_is_served(w)
                     } else {
                         encoders.iter().any(|e| encoder_feeds(*e, w))
                     }
@@ -3624,7 +3624,7 @@ impl WorkerSelectionStage {
             missed: Some(inputs.missed.unwrap_or(&local)),
             ..inputs
         };
-        let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let routing = snapshot.routing();
         let partition = demand.partition;
         // Its word is kept a generation and a partition demand
         // (`encode_rule` below): every clause reads a worker's
@@ -3632,7 +3632,7 @@ impl WorkerSelectionStage {
         // that reads anything else needs a cell of its own, or none.
         let ruled = |worker: &dyn Worker| {
             states_runtime(worker)
-                && prepared_decode_is_served(serving, worker)
+                && routing.prepared_decode_is_served(worker)
                 && partition.met_by(worker)
         };
         let mut kept = EncodeKeys::default();
@@ -4392,15 +4392,6 @@ fn placement_answers(failure: &PairFailure) -> bool {
 fn states_runtime(worker: &dyn Worker) -> bool {
     worker.worker_type() != &WorkerType::Decode
         || worker.metadata().spec.runtime_type.is_specified()
-}
-
-fn prepared_decode_is_served(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) -> bool {
-    worker.worker_type() != &WorkerType::Decode
-        || PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-            != Some(EncodeHandoff::PreparedInput)
-        || encoders
-            .iter()
-            .any(|encoder| prepared_input::compatible(encoder.as_ref(), worker))
 }
 
 fn prepared_contract(worker: &dyn Worker) -> Option<String> {

@@ -1,4 +1,17 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use smg_worker::{
+    connection::engine::EngineConnection,
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    identity::{basic::WorkerMetadata, error::WorkerResult},
+    model_card::ModelCard,
+    pd::pairing::PdPairing,
+    runtime::{StallReason, WorkerRuntime},
+    test_support::no_health_check,
+};
 
 use super::{
     super::tests::{refs_plan, windowed_worker_on},
@@ -634,5 +647,287 @@ async fn a_registration_with_no_demand_facts_takes_references_by_its_labels() {
     let mode = WorkerSelectionMode::Regular;
     let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
     placed_by_controller(&stage, || reference_request(&app, 4)).await;
+    served.stopped().await;
+}
+
+#[derive(Debug)]
+struct CountingPreparedWorker {
+    inner: Arc<dyn Worker>,
+    prepared_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Worker for CountingPreparedWorker {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+
+    fn is_overloaded(&self) -> bool {
+        self.inner.is_overloaded()
+    }
+
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        self.inner.set_overloaded(overloaded)
+    }
+
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        self.inner.routing_state()
+    }
+
+    fn published_available(&self) -> bool {
+        self.inner.published_available()
+    }
+
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+
+    fn pd_pairing(&self) -> &PdPairing {
+        self.inner.pd_pairing()
+    }
+
+    fn prepared_input(&self) -> Option<&prepared_input::PreparedInputCapability> {
+        self.prepared_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.prepared_input()
+    }
+
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+fn prepared_sglang_worker(port: u16, role: WorkerType, revision: &str) -> Arc<dyn Worker> {
+    let mut cap = test_capability(role, 2);
+    cap.model_revision = revision.into();
+    Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("supports_vision", "true")
+            .label(
+                "sglang_prepared",
+                serde_json::to_string(&cap).expect("prepared capability json"),
+            )
+            .label("sglang_prepared_key", "same-pd-contract")
+            .label("cache_partition_fields", "cache_salt")
+            .label(
+                "mm_processor",
+                if role == WorkerType::Encode {
+                    "smg"
+                } else {
+                    ""
+                },
+            )
+            .label("mm_media_ref_schemes", "http,https,data")
+            .build(),
+    )
+}
+
+#[tokio::test]
+async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_path() {
+    let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("epd round-robin presets");
+    let pushed = spec.digest().expect("spec digest");
+    let served = served_under(spec).await;
+    for (port, role, revision) in [
+        (8970, WorkerType::Encode, "rev-a"),
+        (8971, WorkerType::Prefill, "rev-a"),
+        (8972, WorkerType::Decode, "rev-unserved"),
+        (8973, WorkerType::Decode, "rev-a"),
+    ] {
+        served.tell(prepared_sglang_worker(port, role, revision).as_ref());
+    }
+    let (app, stage) = stage_under(
+        &served,
+        encode_config(None),
+        pushed,
+        4,
+        WorkerSelectionMode::EncodePrefillDecode,
+    )
+    .await;
+
+    let encoder_reads = Arc::new(AtomicUsize::new(0));
+    for port in 8980..8984 {
+        let wrapped: Arc<dyn Worker> = Arc::new(CountingPreparedWorker {
+            inner: prepared_sglang_worker(port, WorkerType::Encode, "rev-other"),
+            prepared_reads: Arc::clone(&encoder_reads),
+        });
+        hold_here(&app, wrapped);
+    }
+    assert_eq!(
+        app.worker_registry
+            .get_routing_snapshot(MODEL)
+            .pool(RoutingPool::GrpcEncode)
+            .len(),
+        5
+    );
+
+    let place_once = |demand: EpdDemands| {
+        let stage = &stage;
+        async move {
+            let (selected, (_, mut ahead)) =
+                the_controller_places_of(stage, &[vec![7]], demand, None).await;
+            ahead.take_count().count();
+            assert_eq!(selected.placed, (1, 0), "controller must place the request");
+            selected.pair.1
+        }
+    };
+
+    // Warm lazy encode_columns for this generation, then measure steady-state controller checks.
+    assert_eq!(place_once(one_image(None)).await, "grpc://127.0.0.1:8973");
+    encoder_reads.store(0, Ordering::SeqCst);
+
+    for _ in 0..4 {
+        assert_eq!(place_once(one_image(None)).await, "grpc://127.0.0.1:8973");
+    }
+    assert_eq!(
+        encoder_reads.load(Ordering::SeqCst),
+        0,
+        "checking controller answers must not scan the encode pool"
+    );
+
+    // Cold partition demand (different encode_rule slot) must also do zero encode-pool scans.
+    let salted = EpdDemands {
+        partition: CachePartitionDemand::of(&CachePartition {
+            cache_salt: Some("tenant-a"),
+            ..CachePartition::default()
+        }),
+        ..one_image(None)
+    };
+    for _ in 0..2 {
+        assert_eq!(place_once(salted).await, "grpc://127.0.0.1:8973");
+    }
+    assert_eq!(
+        encoder_reads.load(Ordering::SeqCst),
+        0,
+        "checking controller answers under a cold partition demand must not scan the encode pool"
+    );
+
+    // Generation change: adding a compatible encoder admits the previously unserved decode.
+    hold_here(
+        &app,
+        Arc::new(CountingPreparedWorker {
+            inner: prepared_sglang_worker(8985, WorkerType::Encode, "rev-unserved"),
+            prepared_reads: Arc::clone(&encoder_reads),
+        }),
+    );
+    let _ = place_once(one_image(None)).await;
+    encoder_reads.store(0, Ordering::SeqCst);
+    let mut seen = BTreeSet::new();
+    for _ in 0..4 {
+        seen.insert(place_once(one_image(None)).await);
+    }
+    assert_eq!(
+        encoder_reads.load(Ordering::SeqCst),
+        0,
+        "after a generation change, controller checks must still not scan the encode pool"
+    );
+    assert!(
+        seen.contains("grpc://127.0.0.1:8972") && seen.contains("grpc://127.0.0.1:8973"),
+        "both decodes should be served after adding a matching encoder: {seen:?}"
+    );
     served.stopped().await;
 }
