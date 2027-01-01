@@ -54,7 +54,8 @@ class ServerArgsSection:
     # Speculative decoding: the algorithm when one is set, and its draft window.
     speculative_algorithm: Any
     speculative_num_draft_tokens: int | None
-    # The admission window, under TokenSpeed's spelling or the frontend's; 0 when unset.
+    # The group-wide admission window (on decode, includes each attention-DP
+    # rank's extra resident slots, not only execution concurrency); 0 when unset.
     running_window: int
     # The scheduler's step budget in prompt tokens, when the args carry one as
     # a count: the chunk size under chunked prefill, else the prefill budget.
@@ -121,6 +122,7 @@ class ServerArgsSection:
 
 
 def _running_window(server_args: Any, dp_size: int | None, disaggregation_mode: str) -> int:
+    """Group-wide resident window; on decode adds each rank's extra slots."""
     base = (
         positive_int(getattr(server_args, "max_num_seqs", None))
         or positive_int(getattr(server_args, "max_running_requests", None))
@@ -129,7 +131,10 @@ def _running_window(server_args: Any, dp_size: int | None, disaggregation_mode: 
     if base <= 0 or disaggregation_mode != "decode":
         return base
     extra = positive_int(getattr(server_args, "disaggregation_decode_extra_slots", None)) or 0
-    return base + extra * (dp_size or 1)
+    if extra <= 0:
+        return base
+    width = dp_size or 1
+    return (base // width + extra) * width
 
 
 def advertise_running_window(args_dict: dict[str, Any], args: ServerArgsSection) -> None:

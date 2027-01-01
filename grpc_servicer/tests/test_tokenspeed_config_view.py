@@ -169,7 +169,9 @@ def test_the_running_window_takes_either_spelling_and_reads_zero_when_unset():
     [
         ("decode", {"max_num_seqs": 160}, 160, 1, 320),
         ("decode", {"max_num_seqs": 160}, 80, 2, 320),
-        ("decode", {"max_num_seqs": 163}, 40, 4, 323),
+        ("decode", {"max_num_seqs": 160}, 16, 2, 192),
+        ("decode", {"max_num_seqs": 163}, 40, 4, 320),
+        ("decode", {"max_num_seqs": 163}, 0, 4, 163),
         ("decode", {"max_running_requests": 160}, 160, 1, 320),
         ("decode", {"max_num_seqs": 160}, 0, 1, 160),
         ("decode", {"max_num_seqs": 160}, None, 1, 160),

@@ -441,6 +441,8 @@ class _DecodeExtraSlotsServerArgs(FakeServerArgs):
     [
         ("decode", 160, 160, 1, 320, 320),
         ("decode", 160, 80, 2, 160, 320),
+        ("decode", 160, 16, 2, 96, 192),
+        ("decode", 163, 40, 4, 80, 320),
         ("decode", 160, 0, 1, 160, 160),
         ("decode", 160, None, 1, 160, 160),
         ("decode", None, 160, 1, 0, None),

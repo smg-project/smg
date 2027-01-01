@@ -95,6 +95,8 @@ def test_server_info_reports_the_engines_constrained_decoding_policy(
     [
         ("decode", 160, 160, 1, 320),
         ("decode", 160, 80, 2, 320),
+        ("decode", 160, 16, 2, 192),
+        ("decode", 163, 40, 4, 320),
         ("decode", 160, 0, 1, 160),
         ("decode", 160, None, 1, 160),
         ("prefill", 160, 160, 1, 160),
