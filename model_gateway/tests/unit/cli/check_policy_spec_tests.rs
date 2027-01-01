@@ -189,7 +189,10 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
     for expected in ["outside `prefill`", "0.0", "random routing"] {
         assert!(row.contains(expected), "{expected}: {row}");
     }
-    assert!(row.ends_with("generation=1 bindings=0 (single)"), "{row}");
+    assert!(
+        row.ends_with("generation=1 bindings=0 (single: b)"),
+        "{row}"
+    );
 
     let implicit = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -198,7 +201,10 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
     let said = check(implicit, regular);
     let row = one_bucket_row(&said, "implicit single warns once");
     assert!(row.starts_with("WARNING:"), "{row}");
-    assert!(row.ends_with("generation=1 bindings=0 (single)"), "{row}");
+    assert!(
+        row.ends_with("generation=1 bindings=0 (single: b)"),
+        "{row}"
+    );
 
     let decode_bucket = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -212,7 +218,10 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
     let said = check(decode_bucket, pair_mode.clone());
     let row = one_bucket_row(&said, "pd-pair decode warns once");
     assert!(row.starts_with("WARNING:"), "{row}");
-    assert!(row.ends_with("generation=1 bindings=0 (decode)"), "{row}");
+    assert!(
+        row.ends_with("generation=1 bindings=0 (decode: b)"),
+        "{row}"
+    );
 
     let prefill_bucket = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,

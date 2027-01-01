@@ -40,6 +40,16 @@ struct BuiltFrom {
 }
 
 #[cfg(feature = "in-process")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnorderingScorer {
+    pub(crate) binding: u32,
+    pub(crate) phase: Phase,
+    pub(crate) profile: Box<str>,
+    pub(crate) scorer: &'static str,
+    pub(crate) by_override: bool,
+}
+
+#[cfg(feature = "in-process")]
 #[derive(Debug)]
 pub(crate) struct NamedProfile {
     pub(crate) binding: u32,
@@ -122,7 +132,7 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
     #[cfg(feature = "in-process")]
-    unordering_scorers: Box<[(u32, &'static str, &'static str)]>,
+    unordering_scorers: Box<[UnorderingScorer]>,
     #[cfg(feature = "in-process")]
     unreached_preemptible: Box<[Box<str>]>,
     #[cfg(feature = "in-process")]
@@ -712,7 +722,7 @@ impl AppliedSpec {
 
     /// Bindings and sides whose scorer returns `false` from `Scorer::orders_at` for that phase.
     #[cfg(feature = "in-process")]
-    pub(crate) fn unordering_scorers(&self) -> &[(u32, &'static str, &'static str)] {
+    pub(crate) fn unordering_scorers(&self) -> &[UnorderingScorer] {
         &self.unordering_scorers
     }
 
@@ -913,65 +923,81 @@ fn unordering_scorers(
     document: &PolicySpec,
     engine: &Engine,
     named: &[NamedProfile],
-) -> Box<[(u32, &'static str, &'static str)]> {
-    const SIDES: [(&str, Phase); 4] = [
-        ("single", Phase::Single),
-        ("prefill", Phase::Prefill),
-        ("decode", Phase::Decode),
-        ("encode", Phase::Encode),
-    ];
+) -> Box<[UnorderingScorer]> {
+    const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
     let profiles = engine.profiles();
     let inert = |p: &Arc<Profile>| {
         p.scorers
             .iter()
-            .any(|s| SIDES.iter().any(|&(_, phase)| !s.scorer.orders_at(phase)))
+            .any(|s| PHASES.iter().any(|&phase| !s.scorer.orders_at(phase)))
     };
     if document.is_for_copies() || !profiles.iter().any(inert) {
         return Box::default();
     }
     let mut places = Vec::new();
-    let mut push = |at: u32, side: &'static str, phase: Phase, p: &Profile| {
-        for s in p.scorers.iter().filter(|s| !s.scorer.orders_at(phase)) {
-            places.push((at, side, s.scorer.name()));
+    let side_phase = |side: &str| PHASES.into_iter().find(|phase| phase.name() == side);
+    let mut mark = |binding: u32, phase: Phase, name: &str, by_override: bool| {
+        if let Some(p) = profiles.iter().find(|p| p.name == name) {
+            for s in p.scorers.iter().filter(|s| !s.scorer.orders_at(phase)) {
+                places.push(UnorderingScorer {
+                    binding,
+                    phase,
+                    profile: p.name.as_str().into(),
+                    scorer: s.scorer.name(),
+                    by_override,
+                });
+            }
         }
     };
     if document.bindings.is_empty() {
         if let Some(p) = profiles.first() {
-            push(0, "single", Phase::Single, p);
+            mark(0, Phase::Single, &p.name, false);
         }
     }
-    let by_name = |name: &str| profiles.iter().find(|p| p.name == name);
     for (at, b) in document.bindings.iter().enumerate() {
         let Ok(at) = u32::try_from(at) else { break };
-        let mut mark = |side: &str, name: &str| {
-            let found = SIDES.into_iter().find(|&(s, _)| s == side);
-            if let (Some((side, phase)), Some(p)) = (found, by_name(name)) {
-                push(at, side, phase, p);
-            }
-        };
         for names in b.profile.iter().chain(b.canary.iter().map(|c| &c.profile)) {
-            names.one().into_iter().for_each(|n| mark("single", n));
-            names.sides().for_each(|(s, n)| mark(s, n));
+            if let Some(n) = names.one() {
+                mark(at, Phase::Single, n, false);
+            }
+            for (p, n) in names.sides().filter_map(|(s, n)| Some((side_phase(s)?, n))) {
+                mark(at, p, n, false);
+            }
         }
         match &b.compare {
-            Some(ShadowSpec::Profile(name)) => mark("single", name),
-            Some(ShadowSpec::Sides(sides)) => sides.iter().for_each(|(s, n)| mark(s, n)),
+            Some(ShadowSpec::Profile(n)) => mark(at, Phase::Single, n, false),
+            Some(ShadowSpec::Sides(sides)) => {
+                for (p, n) in sides.iter().filter_map(|(s, n)| Some((side_phase(s)?, n))) {
+                    mark(at, p, n, false);
+                }
+            }
             None => {}
         }
         let first = named.partition_point(|e| e.binding < at);
-        let sides: &[&str] = if b.plan.unwrap_or_default() == PlanName::Single {
-            &["single"]
+        let phases: &[Phase] = if b.plan.unwrap_or_default() == PlanName::Single {
+            &[Phase::Single]
         } else {
-            &["prefill", "decode"]
+            &[Phase::Prefill, Phase::Decode]
         };
         for entry in named[first..].iter().take_while(|e| e.binding == at) {
             if entry.spec.is_some() {
-                sides.iter().for_each(|side| mark(side, &entry.name));
+                phases.iter().for_each(|&p| mark(at, p, &entry.name, true));
             }
         }
     }
-    places.sort_unstable();
-    places.dedup();
+    fn order_key(h: &UnorderingScorer) -> (u32, &'static str, &str, &'static str, bool) {
+        (
+            h.binding,
+            h.phase.name(),
+            &h.profile,
+            h.scorer,
+            h.by_override,
+        )
+    }
+    places.sort_unstable_by(|a, b| order_key(a).cmp(&order_key(b)));
+    places.dedup_by(|a, b| {
+        (a.binding, a.phase, &a.profile, a.scorer) == (b.binding, b.phase, &b.profile, b.scorer)
+    });
     places.into_boxed_slice()
 }
 

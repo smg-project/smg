@@ -24,7 +24,7 @@ use crate::{
             ShadowRows, Stood, CANARIES, SHADOWS,
         },
         sticky_sessions::SessionVerdict,
-        view::fingerprint,
+        view::{fingerprint, Phase},
     },
     names::{numbered, ProfileCollapses},
     stages::Lifecycle,
@@ -201,25 +201,31 @@ impl InForce {
     fn warn_of_unordering_scorers(spec: &AppliedSpec) {
         let mut bucket = Vec::new();
         let mut other = Vec::new();
-        for &(at, side, scorer) in spec.unordering_scorers() {
-            if scorer == "bucket" && side != "prefill" {
-                bucket.push(format!("{at} ({side})"));
+        for hit in spec.unordering_scorers() {
+            let at = hit.binding;
+            let side = hit.phase.name();
+            let tag = if hit.by_override { ", override" } else { "" };
+            if hit.scorer == "bucket" && hit.phase != Phase::Prefill {
+                bucket.push(format!("{at} ({side}{tag}: {})", hit.profile));
             } else {
-                other.push(format!("{at} ({side}: {scorer})"));
+                other.push(format!(
+                    "{at} ({side}{tag}: {} via {})",
+                    hit.scorer, hit.profile
+                ));
             }
         }
         if !bucket.is_empty() {
             warn!(
                 generation = spec.generation(),
                 bindings = %bucket.join(", "),
-                "a non-prefill binding or side names a `bucket` scorer, which only scores `prefill` and returns `0.0` for every worker outside `prefill` (degrading to random routing when it is the sole scorer under `best`)"
+                "a non-prefill binding or side can run a `bucket` scorer, which only scores `prefill` and returns `0.0` for every worker outside `prefill` (degrading to random routing when it is the sole scorer under `best`)"
             );
         }
         if !other.is_empty() {
             warn!(
                 generation = spec.generation(),
                 bindings = %other.join(", "),
-                "a binding or side names a scorer whose `orders_at` is false for that phase, so it returns an equal score for every worker on that side (degrading to random routing when it is the sole scorer under `best`)"
+                "a binding or side can run a scorer whose `orders_at` is false for that phase, so it returns an equal score for every worker on that side (degrading to random routing when it is the sole scorer under `best`)"
             );
         }
     }
