@@ -1251,8 +1251,8 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
-    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    /// Leaf lock held across each judgment of marks and room, taken after a booking shard, `kept`,
+    /// sizing, or preemption shard. Reentrant: `Held::restate` holds it across `Since::restated`.
     judging: ReentrantMutex<()>,
 }
 
@@ -4521,8 +4521,8 @@ impl Admitted {
                 RetireStaffed::Asked(asked) => !asked.contains(&entry.load_limits.number()),
             };
             if defer && entry.load_limits.was_staffed() {
-                // Kept for the sweep: take its ended listings now, or a request reusing the room
-                // before then drops their host wakers in `List::list_as` under `shard.listed`.
+                // Kept for the next sweep. A join runs none (a sweep drained it above), so drain
+                // ended listings now: their wakers drop with the deferred drops, outside `kept`.
                 entry.load_limits.sweep_put_out(deferred_listings, false);
             } else {
                 candidates.push(idx);

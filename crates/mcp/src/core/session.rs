@@ -795,22 +795,19 @@ impl<'a> McpToolSession<'a> {
 }
 
 fn sanitize_tool_token(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().max(1));
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if ch == '_' {
-            out.push(ch);
+    let trimmed = input.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if trimmed.is_empty() {
+        return "tool".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        out.push(if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
         } else {
-            out.push('_');
-        }
+            '_'
+        });
     }
-    let out = out.trim_matches('_');
-    if out.is_empty() {
-        "tool".to_string()
-    } else {
-        out.to_string()
-    }
+    out
 }
 
 fn append_new_names<T, K: Eq + Hash>(

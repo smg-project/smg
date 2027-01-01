@@ -63,7 +63,49 @@ Two modes:
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
   `sampling_params.max_new_tokens` that holds a non-negative integer that fits
-  in 32 bits (canned answers keep `--output-tokens`), and scripted answers read
+  in 32 bits (canned answers keep `--output-tokens`); following vLLM `v0.35.0`
+  (`vllm/sampling_params.py:726-731`, `chat_completion/serving.py:363-383`,
+  `completion/protocol.py:400,423`, `error_response.py:43-46`), `/v1/chat/completions`
+  refuses a limit `<= 0` read from `max_completion_tokens` when it is a JSON
+  integer at most `u32::MAX` and otherwise from `max_tokens` (the limit
+  reader's fall-through, except that a negative `max_completion_tokens` is
+  refused, as vLLM does, where the reader skips it) and `/v1/completions` refuses
+  `max_tokens < 0` or `max_tokens == 0` unless `echo` is `true` (the mock does
+  not echo the prompt: `echo: true` only lifts the refusal of a zero limit on
+  `/v1/completions`; on a realistic or scripted answer whose read limit is 0 the
+  text is empty where vLLM returns the prompt, whereas a canned answer keeps its
+  fixed `"mock"` / `"x"` text and `--output-tokens` length because canned
+  answers ignore the request's token limit for every limit) with HTTP 400
+  `{"error": {"message": "max_tokens must be at least 1, got N.", "type": "BadRequestError", "param": "max_tokens", "code": 400}}`
+  ahead of prefill, scripted, realistic, and canned handling (stated difference
+  from SGLang `v0.5.21`: SGLang's chat route reads `0` as unset at
+  `python/sglang/srt/entrypoints/openai/protocol.py:862-871,1132`, and its
+  completions route refuses `max_tokens <= 0` even when `echo` is `true` at
+  `protocol.py:416-421`; `/generate` and `/v1/messages` are unchanged; known
+  limit: like the mock's limit reader everywhere, this check reads a limit only
+  when it is a JSON integer, so any other JSON value is treated as unset and
+  served with the worker's default length, whereas vLLM `v0.35.0` uses Pydantic
+  v2 lax mode (`OpenAIBaseModel` in
+  `vllm/entrypoints/serve/engine/protocol.py:37-39`, `chat_completion/protocol.py:271-276`,
+  `completion/protocol.py:68`) and coerces integral floats, numeric strings,
+  and booleans to an integer first — refusing `0.0`, `"0"`, and `false` as a
+  zero limit at `vllm/sampling_params.py:726-731` — and refuses a non-integral
+  float such as `1.5` via `validation_exception_handler` at
+  `vllm/entrypoints/serve/exception_handling/handlers/validation.py:158-195`;
+  the gateway refuses all of those non-integer values on its buffered, typed
+  request path before a worker sees them, whereas a request body the gateway
+  streams through unchanged (retries disabled, or a body above its buffer
+  limit) reaches the worker as sent; also, because the mock's limit reader is
+  route-blind — checking `max_completion_tokens`, `max_tokens`, `max_new_tokens`,
+  and `sampling_params.max_new_tokens` on every route — a `/v1/completions`
+  request carrying `max_completion_tokens: 0` passes the `max_tokens`-only
+  validation check and is then answered with 0 tokens (`length`), whereas vLLM
+  `v0.35.0`'s `CompletionRequest` (`vllm/entrypoints/openai/completion/protocol.py:68`,
+  `completion/serving.py:243`) has no `max_completion_tokens` field and ignores
+  it as an extra field; likewise, a `/v1/chat/completions` request whose limit
+  the reader takes from `max_new_tokens: 0` (top-level or under
+  `sampling_params`) passes validation and is answered with 0 tokens
+  (`length`)), and scripted answers read
   the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)
@@ -474,9 +516,10 @@ answer reports `prefill_stats` on its first output by the same rule:
 saturating difference, and omits `prefill_stats` when it has no output tokens
 and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
 rank under `--prefill-engine true`) keys its prefix cache by the request's
-`cache_salt` as opaque bytes and stamps it on stored KV events; no salt and an
-empty salt share the unsalted cache, and `POST /admin/truth/{worker}` queries
-the unsalted cache.
+`cache_salt` as opaque bytes, by its adapter's name (`lora_request`) and by its
+typed media (`mm_features`), and stamps the salt on stored KV events; no salt
+and an empty salt share the unsalted cache, and `POST /admin/truth/{worker}`
+queries the unsalted cache with no adapter and no media.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -918,7 +961,11 @@ engines on `Wire::Sglang`), or hand a pre-bound publisher to
 `zmq::serve_until_with_kv` (which additionally rejects canned mode,
 `engine_index > u16::MAX`, and mismatched `dp_rank`, derives missing `dp_rank`
 from the automatic rank rules, and synchronously unbinds sockets on failure or
-exit). `grpc::serve_until` and `grpc::serve_with_listener_until` reject
+exit). `kv_zmq::run_frames` binds no sockets, sends live `[topic, seq, payload]`
+messages on an `mpsc` channel, answers `kv_zmq::ReplayRequest`s with DEALER
+framing, and refuses the same engines as `run_on` synchronously at the call
+rather than when awaited. `grpc::serve_until` and
+`grpc::serve_with_listener_until` reject
 realistic KV publishing when the listener port is below `--grpc-base-port` and
 pre-bind all `grpc_dp_size` rank publishers before registering (rolling back
 earlier ranks on partial bind failure), `zmq::serve_until` /
@@ -937,10 +984,11 @@ cancellation.
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
   `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when any block carries
-  extra keys (on a salted request, sequence block 0 alone carries `[salt]` as
-  its extra key and later blocks in that store carry `nil`; stores without
-  sequence block 0 omit `extra_keys`, so the relay takes a child store's salt
-  from its parent and forwards a parentless store without block 0 unsalted),
+  extra keys (for each block, in vLLM's order: the adapter's name,
+  `[identifier, offset]` for each media item the block overlaps, and the salt
+  on sequence block 0 alone; a block with none carries `nil` and a store with
+  none omits the field, so the relay takes a child store's salt from its parent
+  and forwards a parentless store without block 0 unsalted),
   `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
   one store per cache group of `--kv-cache-groups` (split when a sparse group
@@ -952,8 +1000,8 @@ cancellation.
   name only the retained blocks the group does not yet hold, as the engine's
   `cache_full_blocks` writes a masked group, while a Mamba group's on-free
   decode store is emitted as a dense single-block `BlockStored` carrying that
-  block's `token_ids` and the preceding block as `parent_block_hash`, or nil at
-  block 0 with `extra_keys` salt when salted), `BlockRemoved` (`type`,
+  block's `token_ids`, its own `extra_keys` and adapter fields, and the
+  preceding block as `parent_block_hash`, or nil at block 0), `BlockRemoved` (`type`,
   `block_hashes`, `medium`, `group_idx`), `AllBlocksCleared` (`type`). Block
   hashes are unsigned 64-bit integers (vLLM's int form of the same bits the
   gRPC stream carries signed).
@@ -992,7 +1040,8 @@ engines do not expose:
   cached blocks and preemptions under `"engine": "realistic"` and, in a
   canned process, each listener with its name under `"engine": "canned"`
   and, on an HTTP or gRPC worker, `requests`: the generation requests that
-  reached it since the process started, one it refused for its rendezvous or
+  reached it since the process started, one it refused for its rendezvous,
+  HTTP OpenAI non-positive `max_tokens`, or
   failed by a fault hook included, one its server could not read (a message
   the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
   of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
@@ -1021,9 +1070,12 @@ engines do not expose:
   record) and the streams it cut;
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
-  as the request arrives, by the counting rule of `requests` above (so vLLM
+  as the request arrives, by the counting rule of `requests` above (so an HTTP
+  OpenAI non-positive `max_tokens` 400 counts as an arrival and files a receipt
+  like the HTTP rendezvous 400 without moving any serving counter, whereas vLLM
   gRPC entry refusals of `kv_transfer_params_json` or legacy
-  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  `kv_transfer_params` never reach the counters and leave no receipt in any
+  role, while a decode worker's
   missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
@@ -1484,8 +1536,9 @@ otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
 cuts an answer with `output_ids` whose non-empty `output_text` is not one piece
 per id is refused
 on the HTTP wire with 412 and the reason (the answers taken for the refused
-request are spent; give one piece per id to have the text cut); a limit of 0
-answers no text.
+request are spent; give one piece per id to have the text cut); on routes that
+accept a limit of 0 (`/v1/completions` with `echo: true`, `/generate`,
+`/v1/messages`), a limit of 0 answers no text.
 
 A worker that stalls is scripted with the same fields:
 

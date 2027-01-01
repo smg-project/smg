@@ -279,14 +279,13 @@ impl Cursor<'_> {
 
     /// Four hex digits, consumed, as a number; `None` when fewer than four were there.
     fn hex_unit(&mut self) -> Option<u32> {
-        let mut hex = String::new();
-        while hex.len() < 4 && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-            hex.push(self.peek().unwrap_or_default());
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let digit = self.peek().and_then(|c| c.to_digit(16))?;
+            value = value * 16 + digit;
             self.advance();
         }
-        (hex.len() == 4)
-            .then(|| u32::from_str_radix(&hex, 16).ok())
-            .flatten()
+        Some(value)
     }
 
     fn unfinished_escape(&self) -> Parsed<char> {
@@ -596,5 +595,69 @@ mod tests {
     fn trailing_commas_are_accepted_as_the_original_did() {
         assert_eq!(prefix(r#"{"a": 1,}"#).0, json!({"a": 1}));
         assert_eq!(prefix("[1,]").0, json!([1]));
+    }
+
+    #[test]
+    fn unicode_hex_escapes_cover_bmp_mixed_case_surrogates_and_invalid_forms() {
+        let strict = PartialJson::new(8, false);
+        for (input, expected) in [
+            (r#""\u0000""#, "\u{0000}"),
+            (r#""\u0041""#, "A"),
+            (r#""\u00e9""#, "é"),
+            (r#""\u00E9""#, "é"),
+            (r#""\uAbCd""#, "\u{ABCD}"),
+            (r#""\uffff""#, "\u{FFFF}"),
+            (r#""\u0000\u0041\u00e9\uAbCd""#, "\u{0000}Aé\u{ABCD}"),
+            (r#""\uD83D\uDE00""#, "😀"),
+            (r#""\ud83d\ude00""#, "😀"),
+            (r#""\uD83d\udE00""#, "😀"),
+        ] {
+            assert_eq!(prefix(input), (json!(expected), input.len()), "{input}");
+            assert_eq!(
+                strict.parse(input, true),
+                Ok((json!(expected), input.len())),
+                "{input}"
+            );
+        }
+
+        for truncated in [
+            r#""\u"#,
+            r#""\u1"#,
+            r#""\u12"#,
+            r#""\u123"#,
+            r#""\uD83D\uDE"#,
+        ] {
+            assert_eq!(
+                prefix(truncated),
+                (json!("\u{FFFD}"), truncated.len()),
+                "{truncated}"
+            );
+            assert_eq!(
+                strict.parse(truncated, true),
+                Err(PartialJsonError::Invalid("incomplete unicode escape")),
+                "{truncated}"
+            );
+        }
+
+        for (invalid, expected) in [
+            (r#""\ug""#, "\u{FFFD}g"),
+            (r#""\u1g""#, "\u{FFFD}g"),
+            (r#""\u12g4""#, "\u{FFFD}g4"),
+            (r#""\u123g""#, "\u{FFFD}g"),
+            (r#""\u+041""#, "\u{FFFD}+041"),
+            (r#""\u12é4""#, "\u{FFFD}é4"),
+            (r#""\u12""#, "\u{FFFD}"),
+        ] {
+            assert_eq!(
+                prefix(invalid),
+                (json!(expected), invalid.len()),
+                "{invalid}"
+            );
+            assert_eq!(
+                strict.parse(invalid, true),
+                Err(PartialJsonError::Invalid("incomplete unicode escape")),
+                "{invalid}"
+            );
+        }
     }
 }

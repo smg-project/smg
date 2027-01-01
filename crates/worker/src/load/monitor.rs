@@ -190,13 +190,53 @@ impl RankLoads {
         }
     }
 
-    fn is_of(&self, worker: &dyn Worker) -> bool {
+    fn is_laid_by(&self, worker: &dyn Worker) -> bool {
         std::ptr::addr_eq(self.layer.as_ptr(), std::ptr::from_ref(worker))
+    }
+
+    fn is_of(&self, worker: &dyn Worker) -> bool {
+        self.is_laid_by(worker)
             || self.runtime.as_ref().is_some_and(|laid| {
                 worker
                     .runtime_state()
                     .is_some_and(|runtime| std::ptr::eq(laid.as_ptr(), Arc::as_ptr(&runtime)))
             })
+    }
+
+    fn matches_removal(
+        &self,
+        worker: &dyn Worker,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) -> bool {
+        self.is_of(worker)
+            && (self.is_laid_by(worker)
+                || !self.layer.upgrade().is_some_and(|owner| is_current(&owner)))
+    }
+
+    fn select_and_increment(
+        &mut self,
+        worker: &dyn Worker,
+        increment: isize,
+        width: Option<usize>,
+    ) -> Option<isize> {
+        let (&dp_rank, _) = self
+            .loads
+            .iter()
+            .filter(|(rank, _)| {
+                width.is_none_or(|width| usize::try_from(**rank).is_ok_and(|r| r < width))
+                    && worker
+                        .dp_rank()
+                        .is_none_or(|pinned| **rank == pinned as isize)
+            })
+            .min_by_key(|&(rank, load)| (*load, *rank))?;
+        if let Some(v) = self.loads.get_mut(&dp_rank) {
+            *v += increment;
+        }
+        Some(dp_rank)
+    }
+
+    fn remove_rank(&mut self, rank: isize) {
+        self.loads.remove(&rank);
     }
 }
 
@@ -214,14 +254,25 @@ impl WorkerLoadManager {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_dp_loads(&self, loads: Vec<PolledRankLoads<'_>>) {
+        self.update_dp_loads_if(loads, |_| true);
+    }
+
+    pub(crate) fn update_dp_loads_if(
+        &self,
+        loads: Vec<PolledRankLoads<'_>>,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
         debug!(
             "WorkerLoadManager update_dp_loads map:{:?}",
             MaskedLoads(&loads)
         );
         let mut cached = self.dp_cached_loads.write();
         for (worker, loads) in loads {
-            cached.insert(worker.url().to_string(), RankLoads::laid_by(worker, loads));
+            if is_current(worker) {
+                cached.insert(worker.url().to_string(), RankLoads::laid_by(worker, loads));
+            }
         }
     }
 
@@ -244,29 +295,26 @@ impl WorkerLoadManager {
         width: Option<usize>,
     ) -> Option<isize> {
         let mut cached = self.dp_cached_loads.write();
-        let loads = &mut cached
+        cached
             .get_mut(worker.url())
             .filter(|laid| laid.is_of(worker))?
-            .loads;
-        let (&dp_rank, _) = loads
-            .iter()
-            .filter(|(rank, _)| {
-                width.is_none_or(|width| usize::try_from(**rank).is_ok_and(|r| r < width))
-                    && worker
-                        .dp_rank()
-                        .is_none_or(|pinned| **rank == pinned as isize)
-            })
-            .min_by_key(|&(rank, load)| (*load, *rank))?;
-        if let Some(v) = loads.get_mut(&dp_rank) {
-            *v += increment;
-        }
-        Some(dp_rank)
+            .select_and_increment(worker, increment, width)
     }
 
-    pub(crate) fn remove_workers(&self, urls: &[String]) {
+    pub(crate) fn remove_workers_for(
+        &self,
+        workers: &[&Arc<dyn Worker>],
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
         let mut cached = self.dp_cached_loads.write();
-        for url in urls {
-            cached.remove(url);
+        for worker in workers {
+            let url = worker.url();
+            if cached
+                .get(url)
+                .is_some_and(|laid| laid.matches_removal(worker.as_ref(), &is_current))
+            {
+                cached.remove(url);
+            }
         }
     }
 
@@ -275,12 +323,37 @@ impl WorkerLoadManager {
         self.dp_cached_loads.write().remove(url);
     }
 
-    fn remove_rank(&self, url: &str, rank: usize) {
+    pub(crate) fn remove_worker_for(
+        &self,
+        worker: &dyn Worker,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
+        let url = worker.url();
+        let mut cached = self.dp_cached_loads.write();
+        if cached
+            .get(url)
+            .is_some_and(|laid| laid.matches_removal(worker, &is_current))
+        {
+            cached.remove(url);
+        }
+    }
+
+    pub(crate) fn remove_rank_for(
+        &self,
+        worker: &dyn Worker,
+        rank: usize,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
         let Ok(rank) = isize::try_from(rank) else {
             return;
         };
-        if let Some(laid) = self.dp_cached_loads.write().get_mut(url) {
-            laid.loads.remove(&rank);
+        if let Some(laid) = self
+            .dp_cached_loads
+            .write()
+            .get_mut(worker.url())
+            .filter(|laid| laid.matches_removal(worker, &is_current))
+        {
+            laid.remove_rank(rank);
         }
     }
 
@@ -1647,7 +1720,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     || self
                         .classic
                         .as_ref()
-                        .is_some_and(|c| c.newer_receipt(url, dp_rank, stamp)) =>
+                        .is_some_and(|c| c.newer_receipt(worker, dp_rank, stamp)) =>
             {
                 return;
             }
@@ -1686,7 +1759,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     };
                     if file.restart_at(next, dp_rank, reset_width) {
                         if let Some(classic) = &self.classic {
-                            classic.retain_receipts(url, &file.report, ranks.unwrap_or(0));
+                            classic.retain_receipts(worker, &file.report, ranks.unwrap_or(0));
                         }
                     }
                 }
@@ -1836,9 +1909,11 @@ impl<G: Generation> WorkerMonitor<G> {
         else {
             return PollMode::Poll;
         };
-        if self.classic.as_ref().is_some_and(|c| {
-            c.missing_receipt(worker.url(), &file.report, file.rank_set().unwrap_or(0))
-        }) {
+        if self
+            .classic
+            .as_ref()
+            .is_some_and(|c| c.missing_receipt(worker, &file.report, file.rank_set().unwrap_or(0)))
+        {
             return PollMode::Fallback;
         }
         let advertised = file.advertised_pushed_dp_ranks();
@@ -1865,10 +1940,10 @@ impl<G: Generation> WorkerMonitor<G> {
             .is_some_and(|classic| classic.has_receipt(url, rank))
     }
 
-    fn receipts_since(&self, url: &str, since: PollStamp) -> u64 {
+    fn receipts_since(&self, worker: &Arc<dyn Worker>, since: PollStamp) -> u64 {
         self.classic
             .as_ref()
-            .map_or(0, |c| c.receipts_since(url, since))
+            .map_or(0, |c| c.receipts_since(worker, since))
     }
 
     fn note_polled_width(
@@ -2002,8 +2077,13 @@ impl<G: Generation> WorkerMonitor<G> {
     ) -> MergedPoll {
         let mut local = PolledRanks::default();
         if let Some(classic) = &self.classic {
-            let url = file.pusher.url();
-            classic.merge(url, load, Some(&file.report), (version, asked), &mut local);
+            classic.merge(
+                &file.pusher,
+                load,
+                Some(&file.report),
+                (version, asked),
+                &mut local,
+            );
         }
         let width = PolledWidth::of(&file.pusher, load, (version, asked));
         let stale_version = file.samples.iter().any(|sample| {
@@ -2155,7 +2235,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if !stale_version {
-            let newer = self.receipts_since(file.pusher.url(), (version, asked));
+            let newer = self.receipts_since(&file.pusher, (version, asked));
             file.restore_polled(
                 load,
                 ((version, asked), received),
@@ -2168,7 +2248,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let report = &mut file.report;
         if departed || authoritative {
             if let Some(classic) = &self.classic {
-                classic.retain_receipts(file.pusher.url(), report, keep);
+                classic.retain_receipts(&file.pusher, report, keep);
             }
         }
         if pushed > 0 {
@@ -2315,7 +2395,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 let file = reports.get(worker.url()).filter(|f| f.pushed_by(worker));
                 if let (Some(file), Some(load)) = (file, response.as_ref()) {
-                    let newer = self.receipts_since(worker.url(), (answer.version, answer.asked));
+                    let newer = self.receipts_since(worker, (answer.version, answer.asked));
                     if file.overrules(load, (answer.version, answer.asked), newer) {
                         return false;
                     }

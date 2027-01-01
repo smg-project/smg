@@ -1189,24 +1189,54 @@ async fn http_refuses_cutting_unmatched_text_above_zero_and_cuts_at_zero() {
         body
     };
     let chat_url = format!("{base}/v1/chat/completions");
+    let cmpl_url = format!("{base}/v1/completions");
 
     script::enqueue(&worker, vec![answer(false), answer(false)]).expect("started worker");
-    let plain: Value = http
+    let refused = http
         .post(&chat_url)
         .json(&chat(Some(0), false, false))
+        .send()
+        .await
+        .expect("resp");
+    assert_eq!(refused.status(), 400);
+    assert_eq!(
+        refused.json::<Value>().await.expect("json"),
+        json!({
+            "error": {
+                "message": "max_tokens must be at least 1, got 0.",
+                "type": "BadRequestError",
+                "param": "max_tokens",
+                "code": 400,
+            }
+        })
+    );
+
+    let echo_zero = |stream: bool| {
+        json!({
+            "model": MODEL,
+            "prompt": "count",
+            "max_tokens": 0,
+            "echo": true,
+            "stream": stream,
+            "stream_options": {"include_usage": true},
+        })
+    };
+    let plain: Value = http
+        .post(&cmpl_url)
+        .json(&echo_zero(false))
         .send()
         .await
         .expect("resp")
         .json()
         .await
         .expect("json");
-    assert_eq!(plain["choices"][0]["message"]["content"], "", "{plain}");
+    assert_eq!(plain["choices"][0]["text"], "", "{plain}");
     assert_eq!(plain["choices"][0]["finish_reason"], "length", "{plain}");
     assert_eq!(plain["usage"]["completion_tokens"], 0, "{plain}");
 
     let body = http
-        .post(&chat_url)
-        .json(&chat(Some(0), true, false))
+        .post(&cmpl_url)
+        .json(&echo_zero(true))
         .send()
         .await
         .expect("stream")
@@ -1214,23 +1244,18 @@ async fn http_refuses_cutting_unmatched_text_above_zero_and_cuts_at_zero() {
         .await
         .expect("body");
     let frames = sse_data(&body).expect("SSE data");
-    assert_eq!(frames.len(), 4, "role, finish, usage, [DONE]: {frames:?}");
-    let role: Value = serde_json::from_str(&frames[0]).expect("role");
-    assert_eq!(
-        role["choices"][0],
-        json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null})
-    );
-    let finish: Value = serde_json::from_str(&frames[1]).expect("finish");
+    assert_eq!(frames.len(), 3, "finish, usage, [DONE]: {frames:?}");
+    let finish: Value = serde_json::from_str(&frames[0]).expect("finish");
     assert_eq!(
         (
-            &finish["choices"][0]["delta"],
+            &finish["choices"][0]["text"],
             &finish["choices"][0]["finish_reason"]
         ),
-        (&json!({}), &json!("length"))
+        (&json!(""), &json!("length"))
     );
-    let usage: Value = serde_json::from_str(&frames[2]).expect("usage");
+    let usage: Value = serde_json::from_str(&frames[1]).expect("usage");
     assert_eq!(usage["usage"]["completion_tokens"], 0, "{usage}");
-    assert_eq!(frames[3], "[DONE]");
+    assert_eq!(frames[2], "[DONE]");
 
     for (limit, stream, with_lp) in [
         (1, false, true),

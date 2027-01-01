@@ -138,6 +138,14 @@ impl L0Cache {
         add_special_tokens: bool,
         read: impl FnOnce(&Arc<Encoding>) -> T,
     ) -> L0Lookup<T> {
+        if self.max_entries == 0 {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            L0.miss();
+            return L0Lookup::Miss(L0Miss {
+                hash: 0,
+                add_special_tokens,
+            });
+        }
         let hash = self.key(text, add_special_tokens);
         if let Some(entry) = self.map.get(&hash) {
             if entry.add_special_tokens == add_special_tokens && *entry.text == *text {
@@ -200,6 +208,9 @@ impl L0Cache {
     /// `text` must be the text given to the lookup that produced `miss`; an entry over a quarter of
     /// the byte budget is not cached.
     pub(crate) fn fill(&self, miss: L0Miss, text: &str, ids: Vec<TokenIdType>) {
+        if self.max_entries == 0 {
+            return;
+        }
         let L0Miss {
             hash,
             add_special_tokens,
@@ -252,6 +263,9 @@ impl L0Cache {
 
     /// Caches the ids of `value`; nothing else is kept.
     pub fn insert(&self, key: String, add_special_tokens: bool, value: Encoding) {
+        if self.max_entries == 0 {
+            return;
+        }
         let ids = value.into_token_ids();
         let miss = L0Miss {
             hash: self.key(&key, add_special_tokens),
@@ -805,5 +819,86 @@ mod tests {
             .map(|i| format!("prompt {i}").len() + 16 + ENTRY_OVERHEAD_BYTES)
             .sum();
         assert_eq!(cache.bytes(), expected);
+    }
+
+    #[test]
+    fn zero_max_entries_stores_nothing_via_insert_or_fill() {
+        for cache in [
+            L0Cache::new(0),
+            L0Cache::with_limits(0, 100_000),
+            L0Cache::with_limits(0, 0),
+        ] {
+            cache.insert("hello".to_string(), false, mock_encoding(vec![1, 2]));
+            cache.insert("hello".to_string(), true, mock_encoding(vec![3, 4]));
+            cache.insert("world".to_string(), false, mock_encoding(vec![5, 6]));
+
+            assert_eq!(cache.len(), 0);
+            assert!(cache.is_empty());
+            assert_eq!(cache.bytes(), 0);
+            assert!(cache.map.is_empty());
+            assert!(cache.index.lock().unwrap().is_empty());
+            assert_eq!(cache.access_counter.load(Ordering::Relaxed), 0);
+
+            assert!(cache.get("hello", false).is_none());
+            assert!(cache.get("hello", true).is_none());
+            assert!(cache.get("world", false).is_none());
+
+            let L0Lookup::Miss(miss) = cache.lookup("hello", false, Arc::clone) else {
+                panic!("zero-capacity cache must miss");
+            };
+            cache.fill(miss, "hello", vec![1, 2]);
+            cache.fill(
+                L0Miss {
+                    hash: 42,
+                    add_special_tokens: false,
+                },
+                "forged",
+                vec![7, 8],
+            );
+
+            assert_eq!(cache.len(), 0);
+            assert!(cache.is_empty());
+            assert_eq!(cache.bytes(), 0);
+            assert!(cache.map.is_empty());
+            assert!(cache.index.lock().unwrap().is_empty());
+            assert_eq!(cache.access_counter.load(Ordering::Relaxed), 0);
+            assert!(cache.get("hello", false).is_none());
+
+            let stats = cache.stats();
+            assert_eq!((stats.hits, stats.misses, stats.entries), (0, 5, 0));
+            assert_eq!(stats.hit_rate, 0.0);
+        }
+    }
+
+    #[test]
+    fn max_entries_one_still_stores_and_evicts_to_one() {
+        let cache = L0Cache::with_limits(1, 100_000);
+        cache.insert("a".to_string(), false, mock_encoding(vec![1]));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("a", false).unwrap().token_ids(), &[1]);
+
+        cache.insert("b".to_string(), false, mock_encoding(vec![2]));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("b", false).unwrap().token_ids(), &[2]);
+        assert!(cache.get("a", false).is_none());
+    }
+
+    #[test]
+    fn cached_tokenizer_with_zero_l0_max_entries_stores_no_entries() {
+        let cached = CachedTokenizer::new(
+            Arc::new(MockTokenizer::new()),
+            CacheConfig {
+                enable_l0: true,
+                l0_max_entries: 0,
+                enable_l1: false,
+                ..CacheConfig::default()
+            },
+        );
+        let first = cached.encode("hello world", false).unwrap();
+        let second = cached.encode("hello world", false).unwrap();
+        assert_eq!(first.token_ids(), second.token_ids());
+
+        let stats = cached.cache_stats().expect("l0 enabled");
+        assert_eq!((stats.hits, stats.misses, stats.entries), (0, 2, 0));
     }
 }

@@ -106,13 +106,22 @@ impl<'de> Deserialize<'de> for PolicyDecisionConfig {
             }
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                if let Some(key) = map.next_key::<&str>()? {
-                    if key == "deny_with_reason" {
-                        let reason: String = map.next_value()?;
-                        return Ok(PolicyDecisionConfig::DenyWithReason(reason));
-                    }
+                #[derive(Deserialize)]
+                #[serde(field_identifier, rename_all = "snake_case")]
+                enum Field {
+                    DenyWithReason,
                 }
-                Err(de::Error::custom("expected deny_with_reason key"))
+
+                let Some(Field::DenyWithReason) = map.next_key()? else {
+                    return Err(de::Error::missing_field("deny_with_reason"));
+                };
+                let reason: String = map.next_value()?;
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "unexpected trailing key; expected only deny_with_reason",
+                    ));
+                }
+                Ok(PolicyDecisionConfig::DenyWithReason(reason))
             }
         }
 

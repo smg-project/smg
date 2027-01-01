@@ -2,6 +2,8 @@ use serde_json::json;
 
 use super::*;
 
+mod load_and_warmup_bounds;
+
 fn test_config() -> EncoderConfig {
     EncoderConfig {
         max_active: 4,

@@ -1442,7 +1442,7 @@ fn the_print_refuses_a_spec_larger_than_the_reader_takes() {
     };
     assert!(refusal.contains("131072 bytes at the most"), "{refusal}");
     assert!(
-        refusal.contains("4000 entries under `tenants`"),
+        refusal.contains("4001 entries under `tenants`"),
         "{refusal}"
     );
 }

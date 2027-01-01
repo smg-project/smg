@@ -28,6 +28,15 @@ use crate::{
     worker::EngineDial,
 };
 
+const MAX_DETECT_TIMEOUT_SECS: u64 = 946_080_000;
+
+fn add_deadline(start: Instant, delta: Duration) -> Instant {
+    start
+        .checked_add(delta)
+        .or_else(|| start.checked_add(Duration::from_secs(MAX_DETECT_TIMEOUT_SECS)))
+        .unwrap_or(start)
+}
+
 fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
     if policy_guard.is_some_and(|guard| !guard.is_current()) {
         return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
@@ -56,9 +65,13 @@ async fn detect_grpc_runtime_with(
 ) -> Result<RuntimeType, String> {
     dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let mut errors = Vec::new();
+    let timeout_secs = timeout_secs.min(MAX_DETECT_TIMEOUT_SECS);
     let budget = Duration::from_secs(timeout_secs);
     let n = GRPC_DETECTION_ORDER.len();
-    let (deadline, hedge) = (Instant::now() + budget, budget / (n * 2) as u32);
+    let (deadline, hedge) = (
+        add_deadline(Instant::now(), budget),
+        budget / (n * 2) as u32,
+    );
     let mut errs = [const { None }; GRPC_DETECTION_ORDER.len()];
     let mut pending = FuturesUnordered::new();
     let (mut next, mut latest, mut hedge_at) = (0usize, None, deadline);
@@ -66,7 +79,8 @@ async fn detect_grpc_runtime_with(
         loop {
             if latest.is_none() && next < n {
                 let (i, rt) = (next, GRPC_DETECTION_ORDER[next]);
-                (next, latest, hedge_at) = (i + 1, Some(i), (Instant::now() + hedge).min(deadline));
+                let at = add_deadline(Instant::now(), hedge).min(deadline);
+                (next, latest, hedge_at) = (i + 1, Some(i), at);
                 let fut = grpc_health_answer_guarded(connector, url, timeout_secs, rt, dial);
                 pending.push(async move { (i, fut.await) });
             }
@@ -126,9 +140,9 @@ async fn probe_models_endpoint(
     let models_url = http_route_url(&http_base_url(url), "/v1/models");
     let shown = Endpoint::redacted_str(&models_url);
 
-    let mut req = client
-        .get(&models_url)
-        .timeout(Duration::from_secs(timeout_secs));
+    let mut req = client.get(&models_url).timeout(Duration::from_secs(
+        timeout_secs.min(MAX_DETECT_TIMEOUT_SECS),
+    ));
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
@@ -231,13 +245,14 @@ async fn detect_http_runtime(
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
     ensure_policy_current(policy_guard)?;
+    let timeout_secs = timeout_secs.min(MAX_DETECT_TIMEOUT_SECS);
     let (budget, now) = (Duration::from_secs(timeout_secs), Instant::now());
-    let deadline = now + budget;
+    let deadline = add_deadline(now, budget);
     let mut models_fut = Box::pin(probe_models_endpoint(url, timeout_secs, client, api_key));
     let mut models_probe = tokio::select! {
         biased;
         probe = &mut models_fut => Some(probe),
-        () = sleep_until(now + budget / 2) => None,
+        () = sleep_until(add_deadline(now, budget / 2)) => None,
     };
     match &models_probe {
         Some(ModelsProbe::Detected(runtime)) => {
@@ -279,7 +294,8 @@ async fn detect_http_runtime(
     }
     let mut probes = [const { None }; HTTP_RUNTIMES.len()];
     // Hold a legacy-only answer for a slow `/v1/models` until one tenth of the budget remains.
-    let (legacy_deadline, mut legacy_only_winner) = (deadline - budget / 10, false);
+    let (legacy_deadline, mut legacy_only_winner) =
+        (deadline.checked_sub(budget / 10).unwrap_or(now), false);
     while !pending.is_empty() || models_probe.is_none() {
         tokio::select! {
             biased;
