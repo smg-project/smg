@@ -23,7 +23,9 @@ pub enum KvTransferSeries {
 
 impl KvTransferStats {
     /// The stats as the engine sent them: a map of sample lists (a lone number counts as one
-    /// sample) or of named connectors' maps; any value but a map reads as empty.
+    /// sample) or of named connectors' maps; any value but a map reads as empty. Non-finite
+    /// samples are dropped, and `transfer_duration`/`bytes_transferred` stay paired by position
+    /// (an invalid entry in either drops both, and bytes past the last duration are dropped).
     pub fn from_wire(value: &OpaqueValue) -> Self {
         let OpaqueValue::Map(entries) = value else {
             return Self::default();
@@ -56,9 +58,12 @@ impl KvTransferStats {
                 v => Some(vec![nan(v)]),
             }
         };
-        if let (Some(d), Some(b)) = (raw("transfer_duration"), raw("bytes_transferred")) {
-            let (durs, bytes) = pair_finite_transfers(&d, &b);
-            series.insert("transfer_duration".into(), KvTransferSeries::Samples(durs));
+        if let Some(b) = raw("bytes_transferred") {
+            let d = raw("transfer_duration");
+            let (durs, bytes) = pair_finite_transfers(d.as_deref().unwrap_or(&[]), &b);
+            if d.is_some() {
+                series.insert("transfer_duration".into(), KvTransferSeries::Samples(durs));
+            }
             series.insert("bytes_transferred".into(), KvTransferSeries::Samples(bytes));
         }
         Self { series }
@@ -231,7 +236,10 @@ fn mean(samples: &[f64]) -> f64 {
     match count {
         0 => 0.0,
         n if sum.is_finite() => sum / n as f64,
-        n => finite().map(|v| v / n as f64).sum(),
+        n => {
+            let max = finite().map(f64::abs).fold(0.0_f64, f64::max);
+            (finite().map(|v| v / max).sum::<f64>() / n as f64) * max
+        }
     }
 }
 
@@ -589,6 +597,25 @@ mod tests {
              Avg MB per transfer=1.0, Throughput (MB/s)=1.0, Avg number of descriptors=0.0, \
              Num failed transfers=0, Num KV expired reqs=0"
         );
+
+        let bytes_only =
+            KvTransferStats::from_wire(&map(vec![("bytes_transferred", numbers(&[0.0]))]));
+        assert_eq!(bytes_only.samples("transfer_duration"), None);
+        assert_eq!(bytes_only.samples("bytes_transferred"), Some(&[][..]));
+        let valid_report = KvTransferStats::from_wire(&map(vec![
+            ("transfer_duration", numbers(&[1.0])),
+            ("bytes_transferred", numbers(&[MIB])),
+        ]));
+        let expected_merged = "Num successful transfers=1, Avg xfer time (ms)=1000.0, \
+                               P90 xfer time (ms)=1000.0, Avg MB per transfer=1.0, \
+                               Throughput (MB/s)=1.0, Avg number of descriptors=0.0, \
+                               Num failed transfers=0, Num KV expired reqs=0";
+        let mut bytes_first = bytes_only.clone();
+        bytes_first.merge(valid_report.clone());
+        assert_eq!(bytes_first.summary(), expected_merged);
+        let mut valid_first = valid_report;
+        valid_first.merge(bytes_only);
+        assert_eq!(valid_first.summary(), expected_merged);
     }
 
     #[test]
@@ -612,8 +639,14 @@ mod tests {
         assert!(s1.summary().contains("Avg number of descriptors=1.8"));
         assert_eq!(s1.summary(), s2.summary());
 
+        assert_eq!(mean(&[0.0]), 0.0);
+        assert_eq!(mean(&[3.0, 1.0, 1.0]), 5.0 / 3.0);
         assert_eq!(mean(&[f64::MAX, f64::MAX]), f64::MAX);
         assert_eq!(mean(&[f64::MAX, f64::NAN, f64::MAX]), f64::MAX);
+        assert_eq!(mean(&[f64::MAX; 3]), f64::MAX);
+        assert_eq!(mean(&[-f64::MAX; 3]), -f64::MAX);
+        assert_eq!(mean(&[f64::MAX, f64::MAX, 0.0]), (2.0 / 3.0) * f64::MAX);
+        assert_eq!(mean(&[-f64::MAX, -f64::MAX, 1.0]), (-2.0 / 3.0) * f64::MAX);
         assert_eq!(mean(&[1e308, 1e308]), 1e308);
     }
 
