@@ -1476,49 +1476,32 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
 
 #[test]
 fn admission_queue_log_emits_only_in_legacy_mode() {
-    use std::{
-        io::{self, Write},
-        sync::Mutex,
-    };
-
     use tokio::runtime::Builder;
     use tracing_subscriber::{filter::LevelFilter, Layer};
 
     use crate::{
-        middleware::AuthConfig, observability::logging::test_support::test_subscriber,
+        middleware::AuthConfig,
+        observability::logging::test_support::{test_subscriber, Capture},
         server::build_app,
     };
 
-    #[derive(Clone)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let capture = Capture(Arc::clone(&bytes));
+    let capture = Capture::default();
     let _subscriber = test_subscriber(
         tracing_subscriber::fmt::layer()
             .without_time()
             .with_ansi(false)
             .with_target(false)
-            .with_writer(move || capture.clone())
+            .with_writer(capture.clone())
             .with_filter(LevelFilter::INFO),
     );
 
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let run_startup = |mut config: RouterConfig| {
-            let bytes = Arc::clone(&bytes);
+            let capture = capture.clone();
             async move {
                 config.health_check.disable_health_check = true;
-                bytes.lock().unwrap().clear();
+                let start = capture.text().len();
                 let context = Arc::new(
                     AppContext::from_config(config, 30, None, None)
                         .await
@@ -1549,7 +1532,7 @@ fn admission_queue_log_emits_only_in_legacy_mode() {
                     vec![],
                 )
                 .expect("app");
-                String::from_utf8(bytes.lock().unwrap().clone()).unwrap()
+                capture.text()[start..].to_owned()
             }
         };
 
