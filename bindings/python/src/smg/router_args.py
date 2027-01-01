@@ -2683,8 +2683,8 @@ class RouterArgs:
                 " responses. -1 (default) bounds single-model standalone fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
                 " (unstated peers take the reporting mean; fallback 1024/core,"
-                " min 4096, when none reports, multi-model, holding spec, or"
-                " controller); 0 disables it."
+                " min 4096, when none reports, multi-model, labeled pools,"
+                " holding spec, or controller); 0 disables it."
             ),
         )
         rate_limit_group.add_argument(
