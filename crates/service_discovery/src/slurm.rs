@@ -735,6 +735,13 @@ pub(super) fn start_slurm_discovery(
     Ok(handle)
 }
 
+const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(31_536_000);
+
+fn clamp_check_interval(interval: Duration) -> Duration {
+    interval.clamp(MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL)
+}
+
 struct SlurmDiscovery {
     config: SlurmProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -759,7 +766,7 @@ impl SlurmDiscovery {
     }
 
     async fn run(mut self) {
-        let mut interval = time::interval(self.config.check_interval);
+        let mut interval = time::interval(clamp_check_interval(self.config.check_interval));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;

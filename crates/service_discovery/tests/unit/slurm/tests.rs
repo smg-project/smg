@@ -725,3 +725,110 @@ async fn an_unusable_answer_is_invalid() {
     assert!(error.to_string().contains("Invalid hostlist"), "{error}");
     assert_eq!(error.metric_reason(), series::SNAPSHOT_ERROR_INVALID);
 }
+
+#[test]
+fn clamp_check_interval_bounds_zero_and_extreme_values() {
+    assert_eq!(
+        clamp_check_interval(Duration::ZERO),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        clamp_check_interval(Duration::from_nanos(1)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        clamp_check_interval(Duration::from_millis(1)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        clamp_check_interval(Duration::from_secs(30)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        clamp_check_interval(Duration::from_secs(31_536_000)),
+        Duration::from_secs(31_536_000)
+    );
+    assert_eq!(
+        clamp_check_interval(Duration::from_secs(31_536_001)),
+        Duration::from_secs(31_536_000)
+    );
+    assert_eq!(
+        clamp_check_interval(Duration::MAX),
+        Duration::from_secs(31_536_000)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slurm_discovery_run_clamps_zero_and_max_intervals_without_panicking() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::{
+        identity::basic::Worker,
+        jobs::WorkerJobs,
+        registry::{WorkerId, WorkerOrigin},
+    };
+    use tokio::sync::Notify;
+
+    struct CountingHost {
+        polls: Arc<AtomicUsize>,
+        polled: Arc<Notify>,
+    }
+
+    impl DiscoveryHost for CountingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            self.polled.notify_one();
+            Vec::new()
+        }
+
+        fn origin_of(&self, _worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            None
+        }
+
+        fn stamp(&self, _spec: &mut WorkerSpec) {}
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            None
+        }
+    }
+
+    for (secs, expect_second_tick) in [(0_u64, true), (u64::MAX, false)] {
+        let mut raw = discovery_config(&["smg-decode"]);
+        raw.check_interval_secs = secs;
+        let cfg = SlurmProviderConfig::new(&raw, Some(Roles::Regular)).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(Notify::new());
+        let host: Arc<dyn DiscoveryHost> = Arc::new(CountingHost {
+            polls: Arc::clone(&polls),
+            polled: Arc::clone(&polled),
+        });
+        let client = FakeSlurm::recorded();
+
+        tokio::select! {
+            () = SlurmDiscovery::new(cfg, host, Box::new(client)).run() => {
+                panic!("SlurmDiscovery::run exited unexpectedly for check_interval_secs={secs}");
+            }
+            () = async {
+                polled.notified().await;
+                if expect_second_tick {
+                    time::advance(Duration::from_millis(2)).await;
+                    polled.notified().await;
+                } else {
+                    time::advance(Duration::from_secs(60)).await;
+                    task::yield_now().await;
+                }
+            } => {}
+        }
+
+        let count = polls.load(Ordering::SeqCst);
+        if expect_second_tick {
+            assert!(count >= 2, "zero interval clamped to 1ms should tick again");
+        } else {
+            assert_eq!(
+                count, 1,
+                "u64::MAX interval clamped to 1yr should not re-tick after 60s"
+            );
+        }
+    }
+}
