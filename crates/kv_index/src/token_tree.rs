@@ -769,11 +769,16 @@ fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(not(test))]
+type LastTenantLock<T> = ParkingLotRwLock<T>;
+#[cfg(test)]
+use tests::LastTenantLock;
+
 struct Node {
     tokens: ParkingLotRwLock<TokenSpan>,
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
     tenant_last_access_time: NodeTenants,
-    last_tenant: ParkingLotRwLock<Option<TenantKey>>,
+    last_tenant: LastTenantLock<Option<TenantKey>>,
     parent: ParkingLotRwLock<Weak<Node>>,
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
     parent_ptr: AtomicUsize,
@@ -820,7 +825,7 @@ impl Node {
             tokens: ParkingLotRwLock::new(TokenSpan::from_slice(tokens.as_ref())),
             children: new_children_map(),
             tenant_last_access_time: new_tenant_map(),
-            last_tenant: ParkingLotRwLock::new(None),
+            last_tenant: LastTenantLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
             parent_ptr: AtomicUsize::new(0),
             page_key: ParkingLotRwLock::new(None),
@@ -840,7 +845,7 @@ impl Node {
                 ROOT_SHARD_COUNT,
             ),
             tenant_last_access_time: NodeTenants::new(),
-            last_tenant: ParkingLotRwLock::new(None),
+            last_tenant: LastTenantLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
             parent_ptr: AtomicUsize::new(0),
             page_key: ParkingLotRwLock::new(None),
@@ -1798,7 +1803,7 @@ impl TokenTree {
             tokens: ParkingLotRwLock::new(prefix_tokens),
             children: new_children_map(),
             tenant_last_access_time: tenant_map,
-            last_tenant: ParkingLotRwLock::new(last_tenant),
+            last_tenant: LastTenantLock::new(last_tenant),
             parent: ParkingLotRwLock::new(Arc::downgrade(current)),
             parent_ptr: AtomicUsize::new(Arc::as_ptr(current) as usize),
             page_key: ParkingLotRwLock::new(Some(page_key)),

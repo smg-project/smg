@@ -832,6 +832,12 @@ impl RoutingState {
         }
         (load, received.received_at)
     }
+
+    fn clear_active_kv_usage(&mut self, index: u32) {
+        if let Some(ReceivedLoad { load, .. }) = self.load.get_mut(&index) {
+            load.active_kv_usage = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1023,6 +1029,7 @@ struct ClientInner<P: EngineProtocol> {
     next_call_id: AtomicI64,
     output_clock: Instant,
     last_output_ms: AtomicU64,
+    last_scheduler_output_ms: AtomicU64,
     last_progress_ms: AtomicU64,
     step_reports_since_ms: AtomicU64,
     steps_reported: AtomicBool,
@@ -1114,10 +1121,14 @@ impl<P: EngineProtocol> ClientInner<P> {
         u64::try_from(self.output_clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Never 0, which [`Client::last_output_at`] reads as no output yet.
-    fn note_output(&self) {
-        self.last_output_ms
-            .store(self.clock_ms().max(1), Ordering::Relaxed);
+    /// Never 0, which [`Client::last_output_at`] and [`Client::last_scheduler_output_at`] read as
+    /// no output yet.
+    fn note_output(&self, scheduler: bool) {
+        let now = self.clock_ms().max(1);
+        self.last_output_ms.store(now, Ordering::Relaxed);
+        if scheduler {
+            self.last_scheduler_output_ms.store(now, Ordering::Relaxed);
+        }
     }
 
     fn loads_moved(&self) {
@@ -1265,8 +1276,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         if zero_kv && !retains_kv {
             rank.release_leases();
         }
+        let mut cleared_idle = false;
         if retains_kv {
             rank.kv_pinned_by_transfer = true;
+            cleared_idle = rank.idle == Idle::Confirmed && raw_counts.is_none();
             rank.idle = Idle::Unknown;
         }
         if handed_empty && !live_aborted && (matched_finish || raw_counts == Some((0, 0))) {
@@ -1276,6 +1289,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&engine_index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(engine_index);
         }
     }
 
@@ -1293,8 +1309,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             return AbortRecorded::None;
         };
         let mut recorded = AbortRecorded::None;
+        let mut cleared_idle = false;
         if let Some(entry) = rank.inflight.remove(request_id) {
             if let Some(progress) = progress {
+                cleared_idle = rank.idle == Idle::Confirmed;
                 recorded = rank.record_abort(request_id, entry, progress, Instant::now());
             }
         }
@@ -1307,6 +1325,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(index);
         }
         recorded
     }
@@ -1376,6 +1397,9 @@ impl<P: EngineProtocol> ClientInner<P> {
                             rank.last_idle_report = None;
                         }
                     }
+                }
+                if cleared_idle {
+                    routing.clear_active_kv_usage(index);
                 }
             }
         }
@@ -1928,6 +1952,7 @@ impl<P: EngineProtocol> Client<P> {
             next_call_id: AtomicI64::new(1),
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
+            last_scheduler_output_ms: AtomicU64::new(0),
             last_progress_ms: AtomicU64::new(0),
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
@@ -2214,6 +2239,14 @@ impl<P: EngineProtocol> Client<P> {
     /// step), to the millisecond; `None` before the first.
     pub fn last_output_at(&self) -> Option<Instant> {
         let millis = self.inner.last_output_ms.load(Ordering::Relaxed);
+        (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
+    }
+
+    /// When the engine last sent a scheduler output batch (a token, a completion, or a stats-only
+    /// step), to the millisecond; `None` before the first. Control-only frames (utility replies,
+    /// DP wave notices) do not advance it.
+    pub fn last_scheduler_output_at(&self) -> Option<Instant> {
+        let millis = self.inner.last_scheduler_output_ms.load(Ordering::Relaxed);
         (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
     }
 
@@ -2759,7 +2792,11 @@ impl<P: EngineProtocol> Dispatcher<P> {
     fn route_batch(&mut self, batch: EngineBatch<P::Output>, received_at: Instant) -> Instant {
         self.consecutive_decode_errors = 0;
         let inner = &self.inner;
-        inner.note_output();
+        let control_only = (batch.utility.is_some() || batch.wave.is_some())
+            && batch.outputs.is_empty()
+            && batch.finished_request_ids.is_empty()
+            && batch.load.is_none();
+        inner.note_output(!control_only);
         // An empty batch is a stats-only step report only with a load tail; without one it is the
         // engine's bare liveness signal, an output but no step report.
         if batch.outputs.is_empty() && batch.finished_request_ids.is_empty() && batch.load.is_some()

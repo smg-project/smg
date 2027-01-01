@@ -334,10 +334,11 @@ Only gRPC workers stream them.
 |---|---|---|
 | `enabled` | `false` names no peer. | `true` |
 | `min_tokens` | The fewest tokens a peer must hold past the request's own worker. | `2048` |
-| `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: no label is asked for |
+| `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: grouped by `pairing_protocol` when set |
 
-Set `domain_label` where some workers cannot reach others over RDMA.
-A worker without the label then takes no part.
+When `domain_label` is unset, workers that state a `pairing_protocol` read only within that protocol, and workers without one share a default group.
+Set `domain_label` to override `pairing_protocol` or isolate workers by another label where some cannot reach others over RDMA.
+A worker without the named label then takes no part.
 
 The default `min_tokens` suits a dense model, where a shorter read saves nothing.
 On an idle pool, a model with a small KV cache computes a short prompt faster than it fetches one.

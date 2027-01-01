@@ -23,8 +23,8 @@ pub struct TierParams {
     pub host_cache_blocks: usize,
     /// Copy each block to Host as a request computes it too, even one the device already holds.
     pub host_write_through: bool,
-    /// Device blocks each cache group may hold, by group index. When a pass ends, a group past it
-    /// evicts idle blocks that the other groups keep. The main group's entry is not read.
+    /// Device blocks each cache group may hold, by group index. When blocks become idle, a group
+    /// past its cap evicts its oldest idle blocks that other groups keep. Main groups are skipped.
     pub group_cache_blocks: Vec<Option<usize>>,
 }
 
@@ -35,11 +35,7 @@ pub struct BlockCopies {
     pub host: u8,
 }
 
-struct HostBlock {
-    tick: u64,
-    groups: u8,
-    stored: Arc<KvBlocksStored>,
-}
+struct HostBlock(u64, u8, Arc<KvBlocksStored>);
 
 #[derive(Default)]
 pub(crate) struct HostTier {
@@ -61,57 +57,48 @@ impl HostTier {
     }
 
     pub(crate) fn groups_of(&self, key: u64) -> u8 {
-        self.blocks.get(&key).map_or(0, |block| block.groups)
+        self.blocks.get(&key).map_or(0, |b| b.1)
     }
 
     /// Marks blocks as used, the first of `keys` to be evicted first.
     pub(crate) fn touch(&mut self, keys: impl Iterator<Item = u64>) {
         for key in keys {
-            if let Some(block) = self.blocks.get_mut(&key) {
-                self.lru.remove(&(block.tick, key));
+            if let Some(b) = self.blocks.get_mut(&key) {
+                self.lru.remove(&(b.0, key));
                 self.tick += 1;
-                block.tick = self.tick;
+                b.0 = self.tick;
                 self.lru.insert((self.tick, key));
             }
         }
     }
 
     /// Copies blocks (each with its groups, oldest first) from the device, then evicts past
-    /// `capacity`. `spec` gives a group's kind and window.
+    /// `cap`. `spec` gives a group's kind and window.
     pub(crate) fn copy(
         &mut self,
         lanes: &[(u64, u8)],
-        capacity: usize,
+        cap: usize,
         spec: impl Fn(u32) -> (String, Option<u32>),
     ) -> Vec<Data> {
         let mut events = Vec::new();
         // Newest first puts parents first: a relay takes a child's salt from its parent.
-        for &(key, groups) in lanes.iter().rev().filter(|(_, groups)| *groups != 0) {
-            let Some(stored) = self.device.get(&key) else {
-                continue;
-            };
-            let block = self.blocks.entry(key).or_insert_with(|| HostBlock {
-                tick: 0,
-                groups: 0,
-                stored: Arc::clone(stored),
-            });
-            for group in groups_in(groups & !block.groups) {
-                events.push(Data::Stored(host_stored(&block.stored, group, spec(group))));
+        for &(key, groups) in lanes.iter().rev().filter(|l| l.1 != 0) {
+            if let Some(stored) = self.device.get(&key) {
+                let init = || HostBlock(0, 0, Arc::clone(stored));
+                let b = self.blocks.entry(key).or_insert_with(init);
+                for g in groups_in(groups & !b.1) {
+                    events.push(Data::Stored(host_stored(&b.2, g, spec(g))));
+                }
+                b.1 |= groups;
+                self.changed.insert(key);
             }
-            block.groups |= groups;
-            self.changed.insert(key);
         }
-        self.touch(
-            lanes
-                .iter()
-                .filter(|(_, groups)| *groups != 0)
-                .map(|&(key, _)| key),
-        );
-        while self.blocks.len() > capacity {
-            let Some((_, key)) = self.lru.pop_first() else {
-                break;
-            };
-            events.extend(groups_in(self.groups_of(key)).map(|group| host_removed(key, group)));
+        self.touch(lanes.iter().filter(|l| l.1 != 0).map(|l| l.0));
+        while let Some((_, key)) = (self.blocks.len() > cap)
+            .then(|| self.lru.pop_first())
+            .flatten()
+        {
+            events.extend(groups_in(self.groups_of(key)).map(|g| host_removed(key, g)));
             self.blocks.remove(&key);
             self.changed.insert(key);
         }
@@ -120,11 +107,14 @@ impl HostTier {
 
     /// The blocks evicted and the groups of those copied since the last call.
     pub(crate) fn take_changes(&mut self) -> (Vec<u64>, Vec<(u64, u8)>) {
-        let (held, evicted): (Vec<u64>, Vec<u64>) = mem::take(&mut self.changed)
-            .into_iter()
-            .partition(|key| self.blocks.contains_key(key));
-        let copied = held.into_iter().map(|key| (key, self.groups_of(key)));
-        (evicted, copied.collect())
+        let (mut evicted, mut copied) = (Vec::new(), Vec::new());
+        for k in mem::take(&mut self.changed) {
+            match self.blocks.get(&k) {
+                Some(b) => copied.push((k, b.1)),
+                None => evicted.push(k),
+            }
+        }
+        (evicted, copied)
     }
 }
 
@@ -132,21 +122,16 @@ fn groups_in(groups: u8) -> impl Iterator<Item = u32> {
     (0..u8::BITS).filter(move |group| groups & (1 << group) != 0)
 }
 
-fn host_stored(
-    stored: &KvBlocksStored,
-    group: u32,
-    (kind, window): (String, Option<u32>),
-) -> KvBlocksStored {
-    let mut stored = stored.clone();
-    for block in &mut stored.blocks {
-        block.cache_level = Some(HOST_CACHE_LEVEL);
-    }
-    stored.tier = Some(KvCacheTier::Host as i32);
-    stored.medium = Some(HOST_MEDIUM.to_string());
-    stored.group_idx = Some(group);
-    stored.kv_cache_spec_kind = Some(kind);
-    stored.kv_cache_spec_sliding_window = window;
-    stored
+fn host_stored(base: &KvBlocksStored, group: u32, spec: (String, Option<u32>)) -> KvBlocksStored {
+    let mut s = base.clone();
+    s.blocks
+        .iter_mut()
+        .for_each(|b| b.cache_level = Some(HOST_CACHE_LEVEL));
+    s.tier = Some(KvCacheTier::Host as i32);
+    s.medium = Some(HOST_MEDIUM.to_string());
+    s.group_idx = Some(group);
+    (s.kv_cache_spec_kind, s.kv_cache_spec_sliding_window) = (Some(spec.0), spec.1);
+    s
 }
 
 fn host_removed(key: u64, group: u32) -> Data {

@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use crate::worker::EngineConnectError;
+use crate::{connection::engine::RankSet, worker::EngineConnectError};
 
 #[test]
 fn the_engine_id_is_re_read_after_a_failure_while_pending_without_one_or_until_confirmed() {
@@ -4388,6 +4388,219 @@ fn zmq_rank_workers_on(base: &str, shared: &Arc<EngineConnectionCache>) -> [Arc<
 /// between them, as a registration builds them.
 fn zmq_rank_workers<E: EngineConnection + Clone>(base: &str, engine: &E) -> [Arc<dyn Worker>; 2] {
     zmq_rank_workers_on(base, &shared_zmq_slot(engine))
+}
+
+#[derive(Clone)]
+struct PerRankFlushEngine {
+    outcome: Result<AdminAnswer, tonic::Status>,
+    ok_ranks: Option<Vec<Option<usize>>>,
+}
+
+#[async_trait]
+impl EngineConnection for PerRankFlushEngine {
+    fn carries_admin_calls(&self) -> bool {
+        true
+    }
+    fn is_alive(&self) -> bool {
+        true
+    }
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        unasked()
+    }
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        unasked()
+    }
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        self.outcome.clone()
+    }
+    async fn flush_cache_ranks(
+        &self,
+        _timeout_s: f32,
+        ok: &mut RankSet,
+    ) -> Result<AdminAnswer, tonic::Status> {
+        *ok = self.ok_ranks.clone();
+        self.outcome.clone()
+    }
+    async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+    async fn subscribe_kv_events(
+        &self,
+        _: u64,
+    ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+        unasked()
+    }
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        unasked()
+    }
+}
+
+#[tokio::test]
+async fn flush_cache_all_with_keys_maps_per_rank_zmq_outcomes_independently() {
+    let base = "tcp://user:secret@127.0.0.1:9100";
+    let partial = PerRankFlushEngine {
+        outcome: Ok(AdminAnswer {
+            success: false,
+            message: "rank 1 busy".into(),
+        }),
+        ok_ranks: Some(vec![Some(0)]),
+    };
+    let reg = WorkerRegistry::new();
+    for w in zmq_rank_workers(base, &partial) {
+        reg.register(w).unwrap();
+    }
+    let (res, keys) = WorkerManager::flush_cache_all_with_keys(&reg).await;
+    assert_eq!(res.successful, vec!["tcp://***@127.0.0.1:9100@0"]);
+    assert_eq!(keys, vec![format!("{base}@0")]);
+    assert_eq!(res.failed.len(), 1);
+    assert_eq!(res.failed[0].0, "tcp://***@127.0.0.1:9100@1");
+    assert!(res.failed[0].1.contains("rank 1 busy") && !res.failed[0].1.contains("secret"));
+
+    let timeout = PerRankFlushEngine {
+        outcome: Err(tonic::Status::deadline_exceeded("rank 1 timed out")),
+        ok_ranks: Some(vec![Some(0)]),
+    };
+    let reg_to = WorkerRegistry::new();
+    for w in zmq_rank_workers("ipc:///tmp/to", &timeout) {
+        reg_to.register(w).unwrap();
+    }
+    let (res, keys) = WorkerManager::flush_cache_all_with_keys(&reg_to).await;
+    assert_eq!(res.successful, vec!["ipc:///tmp/to@0"]);
+    assert_eq!(keys, vec!["ipc:///tmp/to@0"]);
+    assert_eq!(res.failed.len(), 1);
+    assert_eq!(res.failed[0].0, "ipc:///tmp/to@1");
+
+    let all_fail = PerRankFlushEngine {
+        outcome: Ok(AdminAnswer {
+            success: false,
+            message: "all busy".into(),
+        }),
+        ok_ranks: Some(vec![]),
+    };
+    let reg_fail = WorkerRegistry::new();
+    for w in zmq_rank_workers("ipc:///tmp/af", &all_fail) {
+        reg_fail.register(w).unwrap();
+    }
+    let (res, keys) = WorkerManager::flush_cache_all_with_keys(&reg_fail).await;
+    assert!(res.successful.is_empty() && keys.is_empty());
+    assert_eq!(res.failed.len(), 2);
+
+    let missing_rank = PerRankFlushEngine {
+        outcome: Ok(AdminAnswer {
+            success: true,
+            message: String::new(),
+        }),
+        ok_ranks: Some(vec![Some(0), Some(1)]),
+    };
+    let shared = shared_zmq_slot(&missing_rank);
+    let reg_miss = WorkerRegistry::new();
+    for w in zmq_rank_workers_on("ipc:///tmp/ms", &shared) {
+        reg_miss.register(w).unwrap();
+    }
+    let w2 = BasicWorkerBuilder::new("ipc:///tmp/ms")
+        .connection_mode(ConnectionMode::Zmq)
+        .dp_config(2, 3)
+        .shared_engine_connection(Arc::clone(&shared))
+        .build();
+    reg_miss.register(Arc::new(w2)).unwrap();
+    let (res, mut keys) = WorkerManager::flush_cache_all_with_keys(&reg_miss).await;
+    keys.sort();
+    assert_eq!(keys, vec!["ipc:///tmp/ms@0", "ipc:///tmp/ms@1"]);
+    assert_eq!(res.failed.len(), 1);
+    assert_eq!(res.failed[0].0, "ipc:///tmp/ms@2");
+
+    let reg_unranked = WorkerRegistry::new();
+    let u = BasicWorkerBuilder::new("ipc:///tmp/ur")
+        .connection_mode(ConnectionMode::Zmq)
+        .zmq_engine_group(2)
+        .shared_engine_connection(shared_zmq_slot(&partial))
+        .build();
+    reg_unranked.register(Arc::new(u)).unwrap();
+    let (res, keys) = WorkerManager::flush_cache_all_with_keys(&reg_unranked).await;
+    assert!(res.successful.is_empty() && res.failed.len() == 1);
+    assert_eq!(keys, vec!["ipc:///tmp/ur"]);
+
+    // One unattributed confirmation covers 1 unmatched rank on aggregate success, not 2.
+    let one_unattributed_ok = PerRankFlushEngine {
+        outcome: Ok(AdminAnswer {
+            success: true,
+            message: String::new(),
+        }),
+        ok_ranks: Some(vec![Some(0), None]),
+    };
+    let shared_2 = shared_zmq_slot(&one_unattributed_ok);
+    let reg_2 = WorkerRegistry::new();
+    for w in zmq_rank_workers_on("ipc:///tmp/ua2", &shared_2) {
+        reg_2.register(w).unwrap();
+    }
+    let (res, mut keys) = WorkerManager::flush_cache_all_with_keys(&reg_2).await;
+    keys.sort();
+    assert_eq!(keys, vec!["ipc:///tmp/ua2@0", "ipc:///tmp/ua2@1"]);
+    assert_eq!(res.successful.len(), 2);
+    assert!(res.failed.is_empty());
+
+    let shared_3 = shared_zmq_slot(&one_unattributed_ok);
+    let reg_3 = WorkerRegistry::new();
+    for w in zmq_rank_workers_on("ipc:///tmp/ua3", &shared_3) {
+        reg_3.register(w).unwrap();
+    }
+    let w2 = BasicWorkerBuilder::new("ipc:///tmp/ua3")
+        .connection_mode(ConnectionMode::Zmq)
+        .dp_config(2, 3)
+        .shared_engine_connection(Arc::clone(&shared_3))
+        .build();
+    reg_3.register(Arc::new(w2)).unwrap();
+    let (res, mut keys) = WorkerManager::flush_cache_all_with_keys(&reg_3).await;
+    keys.sort();
+    assert_eq!(res.successful, vec!["ipc:///tmp/ua3@0"]);
+    assert_eq!(
+        res.failed.len(),
+        2,
+        "one unattributed confirmation must not credit two missing ranks as succeeded"
+    );
+    assert!(
+        res.failed
+            .iter()
+            .all(|(_, msg)| msg.contains("none is attributed to this DP rank")),
+        "unexpected error wording: {:?}",
+        res.failed
+    );
+    assert_eq!(
+        keys,
+        vec!["ipc:///tmp/ua3@0", "ipc:///tmp/ua3@1", "ipc:///tmp/ua3@2"],
+        "ambiguous ranks still conservatively clear their cache keys"
+    );
+
+    let one_unattributed_partial = PerRankFlushEngine {
+        outcome: Ok(AdminAnswer {
+            success: false,
+            message: "rank 2 busy".into(),
+        }),
+        ok_ranks: Some(vec![Some(0), None]),
+    };
+    let reg_uap = WorkerRegistry::new();
+    for w in zmq_rank_workers("ipc:///tmp/uap", &one_unattributed_partial) {
+        reg_uap.register(w).unwrap();
+    }
+    let (res, mut keys) = WorkerManager::flush_cache_all_with_keys(&reg_uap).await;
+    keys.sort();
+    assert_eq!(res.successful, vec!["ipc:///tmp/uap@0"]);
+    assert_eq!(res.failed.len(), 1);
+    assert_eq!(res.failed[0].0, "ipc:///tmp/uap@1");
+    assert_eq!(
+        keys,
+        vec!["ipc:///tmp/uap@0", "ipc:///tmp/uap@1"],
+        "partial failure with unattributed confirmation conservatively clears unmatched rank"
+    );
 }
 
 /// A flush on a DP engine reaches every rank: each ZMQ and gRPC DP engine is asked once,

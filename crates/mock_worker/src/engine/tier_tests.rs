@@ -4,7 +4,7 @@ use anyhow::{ensure, Context as _, Result};
 use engine_servicer::{
     kv_events::{KvEventRelay, RankSource, RelayConfig},
     kv_state::LiveState,
-    kv_wire::{Normalizer, WireBatch},
+    kv_wire::{Normalizer, WireBatch, WireEvent, WireTokens},
 };
 use futures::stream::BoxStream;
 use rmpv::Value;
@@ -283,29 +283,42 @@ impl Bed {
             heartbeat_backoff: Duration::from_secs(60),
         });
         relay.start();
-        // A subscriber can join late: clear the empty engine until a batch arrives live.
-        timeout(BOUND, async {
-            loop {
-                let before = last_batch(&engine);
+        let mut live = relay
+            .subscribe(SubscribeKvEventsRequest::default())?
+            .boxed();
+        let seen = timeout(BOUND, async {
+            let mut read = None;
+            while read.is_none() {
                 clear(&engine).await;
-                let counts = relay.counts();
-                if before > 2 && counts.relayed > counts.primed_batches {
-                    break;
-                }
-                yield_now().await;
+                read = timeout(Duration::from_millis(50), async {
+                    loop {
+                        let batch = live.next().await.context("the relay ended the stream")??;
+                        if !batch.replayed {
+                            return anyhow::Ok(batch.sequence_number);
+                        }
+                    }
+                })
+                .await
+                .ok()
+                .transpose()?;
             }
-            while relay.counts().relayed < last_batch(&engine) {
-                yield_now().await;
+            if last_batch(&engine) <= 1 {
+                clear(&engine).await;
             }
+            let target = last_batch(&engine) - 1;
+            while read < Some(target) {
+                let batch = live.next().await.context("the relay ended the stream")??;
+                read = Some(read.unwrap_or(0).max(batch.sequence_number));
+            }
+            anyhow::Ok(read.unwrap_or(0))
         })
-        .await?;
-        let live = relay.subscribe(SubscribeKvEventsRequest::default())?;
+        .await??;
         Ok(Self {
             engine,
             groups,
             relay,
-            live: live.boxed(),
-            seen: 0,
+            live,
+            seen,
             state: LiveState::new(),
             stop,
             publisher,
@@ -1038,7 +1051,76 @@ async fn the_shared_tier_and_the_arrival_oracle_go_on_from_host_blocks() -> Resu
         (12, 12),
         "one block of Host, two of the shared tier"
     );
+    let before = global_l3_stats().1;
     assert_eq!(run(&shared, &longer).await?, 12);
+    assert!(global_l3_stats().1 >= before + 8);
+
+    // Exact L3 counter check on an isolated tier: 4 Host + 8 L3 credits L3 with 8, keeps 12 for timing.
+    let run_pass = |st: &mut SchedulerState, p: &EngineParams, ids: &[u32]| {
+        let (req, _rx) = request(ids, 1);
+        st.enqueue(req, p);
+        let mut step = st.step(p);
+        finish_pass(st, &mut step, p);
+        step
+    };
+    let tier: &'static Mutex<GlobalL3> = Box::leak(Box::new(Mutex::new(GlobalL3::default())));
+    let mut st = SchedulerState::new();
+    st.l3 = tier;
+    let p_mix = EngineParams {
+        global_l3_blocks: 1024,
+        global_l3_ms_per_token: 10.0,
+        ..params(6, host(1, false))
+    };
+    run_pass(&mut st, &p_mix, &a);
+    run_pass(&mut st, &p_mix, &prompt(886_001, 5));
+    let step = run_pass(&mut st, &p_mix, &longer);
+    assert_eq!(step.admitted[0].restored_tokens, 12);
+    assert_eq!(step.restored_tokens, 8);
+    assert_eq!(tier.lock().unwrap_or_else(|e| e.into_inner()).stats().1, 8);
+    assert!(
+        step.duration >= Duration::from_millis(120) && step.duration < Duration::from_millis(125),
+        "timing keeps all 12 restored tokens: {:?}",
+        step.duration
+    );
+
+    // Aligned (sparse-group) Host restore credits L3 with 0 while keeping restore timing.
+    let aligned_tier: &'static Mutex<GlobalL3> =
+        Box::leak(Box::new(Mutex::new(GlobalL3::default())));
+    let mut st_aligned = SchedulerState::new();
+    st_aligned.l3 = aligned_tier;
+    let p_aligned = EngineParams {
+        global_l3_blocks: 1024,
+        global_l3_ms_per_token: 10.0,
+        ..hybrid(3, host(2, false))
+    };
+    let p2 = prompt(887_001, 2);
+    run_pass(&mut st_aligned, &p_aligned, &p2);
+    run_pass(&mut st_aligned, &p_aligned, &prompt(887_101, 2));
+    let aligned_step = run_pass(&mut st_aligned, &p_aligned, &p2);
+    assert_eq!(aligned_step.admitted[0].restored_tokens, 8);
+    assert_eq!(aligned_step.restored_tokens, 0);
+    assert_eq!(
+        aligned_tier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
+            .1,
+        0
+    );
+    assert!(
+        aligned_step.duration >= Duration::from_millis(80)
+            && aligned_step.duration < Duration::from_millis(85),
+        "aligned timing keeps all 8 Host tokens: {:?}",
+        aligned_step.duration
+    );
+    let no_cache = EngineParams {
+        prefix_cache: false,
+        ..p_mix
+    };
+    assert_eq!(
+        st.match_reusable(&keys(&a), a.len() as u32, &no_cache),
+        [0, 0, 0]
+    );
 
     let near = Engine::spawn_named(params(3, host(2, false)), "tiers-near".to_string(), true);
     run(&near, &prompt(888_001, 2)).await?;
@@ -1053,6 +1135,412 @@ async fn the_shared_tier_and_the_arrival_oracle_go_on_from_host_blocks() -> Resu
         (0, 8),
         "the near engine's Host tier holds it"
     );
+    Ok(())
+}
+
+/// Applies one batch with `crates/worker/src/kv_events/apply.rs`'s deferred non-main store order.
+fn apply_deferred(state: &mut LiveState, batch: &KvEventBatch) {
+    let is_group_store = |event: &KvCacheEvent| {
+        matches!(
+            &event.data,
+            Some(Data::Stored(s))
+                if s.kv_cache_spec_kind
+                    .as_deref()
+                    .is_some_and(|k| !KvCacheGroup::MAIN_KINDS.contains(&k))
+        )
+    };
+    let (deferred, immediate): (Vec<_>, Vec<_>) = batch
+        .events
+        .iter()
+        .cloned()
+        .partition(|ev| is_group_store(ev));
+    for events in [immediate, deferred] {
+        let mut part = batch.clone();
+        part.events = events;
+        state.apply(&part);
+    }
+}
+
+async fn wait_tokens(rx: &mut mpsc::UnboundedReceiver<GenEvent>, count: usize) -> Result<()> {
+    let mut got = 0;
+    while got < count {
+        let event = timeout(BOUND, rx.recv())
+            .await?
+            .context("the request ended early")?;
+        if matches!(event, GenEvent::Token { .. }) {
+            got += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn wait_idle(engine: &Engine) -> Result<()> {
+    timeout(BOUND, async {
+        while engine.load().num_running_reqs > 0 {
+            yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mamba_write_through_copies_free_time_decode_blocks_across_release_paths() -> Result<()> {
+    let groups = vec![KvCacheGroup::full_attention(), mamba()];
+    let slow_mamba = || EngineParams {
+        kv_cache_groups: groups.clone(),
+        timing: TimingModel::Linear {
+            prefill_tps: 1e9,
+            decode_base_ms: 50.0,
+            decode_per_req_ms: 0.0,
+        },
+        ..params(64, host(8, true))
+    };
+
+    // Finish path.
+    let mut bed = Bed::start(EngineParams {
+        kv_cache_groups: groups.clone(),
+        ..params(64, host(8, true))
+    })
+    .await?;
+    let p0 = whole(1, 1);
+    let b0 = keys(&p0)[0];
+    let start = last_batch(&bed.engine);
+    finish(submit(&bed.engine, &p0, 5, None, None)).await?;
+    let published = batches(&bed.engine, start).await?;
+    let finish_events = describe(std::slice::from_ref(
+        published.last().context("no finish batch")?,
+    ));
+    let b1 = bed
+        .engine
+        .tier_truth()
+        .into_keys()
+        .find(|&k| k != b0)
+        .context("missing decode block b1")?;
+    assert_eq!(held(&bed.engine, b1), (0b11, 0b11), "{finish_events:?}");
+    assert!(
+        finish_events.contains(&event("+CPU/1", &[b1])),
+        "{finish_events:?}"
+    );
+    bed.check("mamba write-through finish").await?;
+    bed.stop().await?;
+
+    // Abort and reap paths.
+    for (first, do_abort) in [(1u32, true), (101u32, false)] {
+        let mut bed = Bed::start(slow_mamba()).await?;
+        let p = whole(first, 1);
+        let b0 = keys(&p)[0];
+        let mut rx = submit(&bed.engine, &p, 10, None, None);
+        wait_tokens(&mut rx, 5).await?;
+        bed.engine.pause();
+        assert_eq!(bed.engine.load().num_running_reqs, 1);
+        let b1 = bed
+            .engine
+            .tier_truth()
+            .into_keys()
+            .find(|&k| k != b0)
+            .context("missing flushed decode block")?;
+        assert_eq!(held(&bed.engine, b1), (0b01, 0b01));
+
+        let start = last_batch(&bed.engine);
+        if do_abort {
+            bed.engine.abort(format!("{first}-10"));
+            loop {
+                let ev = timeout(BOUND, rx.recv()).await?.context("abort event")?;
+                if let GenEvent::Done { finish_reason, .. } = ev {
+                    assert_eq!(finish_reason, "abort");
+                    break;
+                }
+            }
+        } else {
+            drop(rx);
+            bed.engine.reap_closed();
+        }
+        wait_idle(&bed.engine).await?;
+        let events = describe(&batches(&bed.engine, start).await?);
+        assert_eq!(
+            events,
+            [event("+unset/1", &[b1]), event("+CPU/1", &[b1])],
+            "do_abort={do_abort}"
+        );
+        assert_eq!(held(&bed.engine, b1), (0b11, 0b11));
+        bed.check(if do_abort {
+            "mamba wt abort"
+        } else {
+            "mamba wt reap"
+        })
+        .await?;
+        bed.stop().await?;
+    }
+
+    // Preemption path (non-evicting): victim's decode block gets device 0b11 and Host 0b11.
+    let p_preempt = EngineParams {
+        kv_cache_groups: groups,
+        ..params(7, host(8, true))
+    };
+    let mut st = SchedulerState::new();
+    let (r0, _rx0) = request(&whole(1, 1), 9);
+    let (r1, _rx1) = request(&whole(101, 1), 9);
+    st.enqueue(r0, &p_preempt);
+    st.enqueue(r1, &p_preempt);
+    let (mut normalizer, mut state) = (Normalizer::new(), LiveState::new());
+    let mut host_truth = BTreeMap::<u64, u8>::new();
+    let unrec = unrecorded_mask(&p_preempt.kv_cache_groups);
+    let mut victim_b1 = None;
+    let mut saw_preempt = false;
+    for pass in 1..=12 {
+        if pass == 6 {
+            victim_b1 = Some(st.running[1].held[1]);
+        }
+        let step = st.step(&p_preempt);
+        for key in &step.host.0 {
+            host_truth.remove(key);
+        }
+        for &(key, mask) in &step.host.1 {
+            host_truth.insert(key, mask);
+        }
+        if let Some(batch) = &step.batch {
+            for rb in relayed(&mut normalizer, std::slice::from_ref(batch))? {
+                state.apply(&rb);
+            }
+        }
+        if !saw_preempt && st.preemptions == 1 {
+            saw_preempt = true;
+            let b1 = victim_b1.context("victim decode block")?;
+            assert!(step.evicted.is_empty(), "preemption frees without evicting");
+            assert_eq!(st.pool.groups_of(b1, unrec), 0b11);
+            assert_eq!(host_truth.get(&b1).copied(), Some(0b11));
+            let ev = describe(std::slice::from_ref(
+                step.batch.as_ref().context("preempt batch")?,
+            ));
+            assert!(ev.contains(&event("+CPU/1", &[b1])), "{ev:?}");
+        }
+        let mut truth = BTreeMap::<u64, BlockCopies>::new();
+        for &key in st.pool.refs.keys() {
+            truth.entry(key).or_default().device = st.pool.groups_of(key, unrec);
+        }
+        for (&key, &mask) in &host_truth {
+            truth.entry(key).or_default().host = mask;
+        }
+        truth.retain(|_, copies| *copies != BlockCopies::default());
+        assert_truth(&state, &truth, &p_preempt.kv_cache_groups, "preempt wt");
+    }
+    assert!(saw_preempt);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_pass_window_trim_coalesces_transient_group_store_for_deferred_apply() -> Result<()> {
+    let p2 = prompt(1, 2);
+    let k2 = keys(&p2);
+    for (host_blocks, want_b1_host) in [(0usize, 0u8), (8, 0b10)] {
+        let tiers = TierParams {
+            host_cache_blocks: host_blocks,
+            group_cache_blocks: vec![None, Some(1)],
+            ..TierParams::default()
+        };
+        let mut bed = Bed::start(hybrid(64, tiers)).await?;
+        let start = last_batch(&bed.engine);
+        run(&bed.engine, &p2).await?;
+        let published = batches(&bed.engine, start).await?;
+        let mut want = vec![event("+unset/0", &k2), event("+unset/1", &k2[..1])];
+        if host_blocks > 0 {
+            want.push(event("+CPU/1", &k2[1..]));
+        }
+        assert_eq!(describe(&published), want, "host_blocks={host_blocks}");
+        assert_eq!(held(&bed.engine, k2[0]), (0b11, 0));
+        assert_eq!(held(&bed.engine, k2[1]), (0b01, want_b1_host));
+        if host_blocks == 0 {
+            assert_eq!(hit(&bed.engine, &p2), (4, 0));
+        }
+
+        let mut deferred_state = LiveState::new();
+        for batch in relayed(&mut Normalizer::new(), &published)? {
+            apply_deferred(&mut deferred_state, &batch);
+        }
+        assert_state(
+            &deferred_state,
+            &bed.engine,
+            &bed.groups,
+            "deferred apply matches engine",
+        );
+        bed.check("same-pass trim").await?;
+        bed.stop().await?;
+    }
+
+    // Spanned partial trim: truncates the wire token_ids span so tail alignment stays exact.
+    let p3 = prompt(1, 3);
+    let k3 = keys(&p3);
+    let p_span = hybrid(64, capped(1));
+    let mut st = SchedulerState::new();
+    let (req, _rx) = request(&p3, 1);
+    st.enqueue(req, &p_span);
+    let step = st.step(&p_span);
+    let batch = step.batch.as_ref().context("spanned batch")?;
+    assert_eq!(step.spans, vec![(1, (1..=8u32).collect())]);
+    let payload = encode_batch(batch, Some(0), Wire::Vllm, &step.spans);
+    let decoded: WireBatch = rmp_serde::from_slice(&payload)?;
+    let wire_g1_tokens = decoded.events.iter().find_map(|ev| match ev {
+        WireEvent::BlockStored(s) if s.tail.group_idx == Some(1) => Some(s.token_ids.clone()),
+        _ => None,
+    });
+    assert_eq!(wire_g1_tokens, Some(WireTokens::Ids((1..=8u32).collect())));
+    let mut normalizer = Normalizer::new();
+    let norm = normalizer.normalize_batch(decoded, batch.sequence_number, &mut 0);
+    let group1 = norm
+        .events
+        .iter()
+        .find_map(|ev| match &ev.data {
+            Some(Data::Stored(s)) if s.group_idx == Some(1) => Some(s),
+            _ => None,
+        })
+        .context("group 1 store")?;
+    assert_eq!(group1.blocks.len(), 1);
+    assert_eq!(group1.blocks[0].block_hash, k3[1] as i64);
+    let mut deferred_state = LiveState::new();
+    apply_deferred(&mut deferred_state, &norm);
+    assert_eq!(
+        deferred_state.group_copies(Some(0), KvCacheTier::Device, 1, k3[1] as i64),
+        1
+    );
+    assert_eq!(
+        deferred_state.group_copies(Some(0), KvCacheTier::Device, 1, k3[2] as i64),
+        0
+    );
+
+    // Full removal of a middle spanned store shifts later span indices and event_ids cleanly.
+    let p_multi = hybrid(64, capped(4));
+    let mut st = SchedulerState::new();
+    let (r0, _rx0) = request(&prompt(1, 3), 2);
+    let (r1, _rx1) = request(&prompt(101, 3), 1);
+    let (r2, _rx2) = request(&prompt(201, 3), 2);
+    st.enqueue(r0, &p_multi);
+    st.enqueue(r1, &p_multi);
+    st.enqueue(r2, &p_multi);
+    let step1 = st.step(&p_multi);
+    let b1 = step1.batch.as_ref().context("multi pass 1")?;
+    assert_eq!(
+        step1.spans.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        vec![1, 4],
+        "span before pos stays at 1, span at 3 removed, span after 3 shifts 5 -> 4"
+    );
+    let ids1: Vec<u64> = b1.events.iter().map(|ev| ev.event_id).collect();
+    assert_eq!(ids1, vec![1, 2, 3, 4, 5]);
+    let payload1 = encode_batch(b1, Some(0), Wire::Vllm, &step1.spans);
+    let decoded1: WireBatch = rmp_serde::from_slice(&payload1)?;
+    let wire_spans: Vec<_> = decoded1
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            WireEvent::BlockStored(s) if s.tail.group_idx == Some(1) => Some(s.token_ids.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        wire_spans,
+        vec![
+            WireTokens::Ids((1..=12u32).collect()),
+            WireTokens::Ids((201..=212u32).collect()),
+        ]
+    );
+    let mut normalizer = Normalizer::new();
+    let norm1 = normalizer.normalize_batch(decoded1, b1.sequence_number, &mut 0);
+    let g1_hashes: Vec<i64> = norm1
+        .events
+        .iter()
+        .filter_map(|ev| match &ev.data {
+            Some(Data::Stored(s)) if s.group_idx == Some(1) => Some(&s.blocks),
+            _ => None,
+        })
+        .flatten()
+        .map(|b| b.block_hash)
+        .collect();
+    assert_eq!(
+        g1_hashes,
+        [
+            keys(&prompt(1, 3))[1] as i64,
+            keys(&prompt(1, 3))[2] as i64,
+            keys(&prompt(201, 3))[1] as i64,
+            keys(&prompt(201, 3))[2] as i64,
+        ]
+    );
+    let step2 = st.step(&p_multi);
+    assert_eq!(step2.batch, None);
+    let (r3, _rx3) = request(&prompt(301, 2), 1);
+    st.enqueue(r3, &p_multi);
+    let step3 = st.step(&p_multi);
+    let b3 = step3.batch.as_ref().context("multi pass 3")?;
+    assert_eq!(b3.events[0].event_id, 6);
+    Ok(())
+}
+
+#[tokio::test]
+async fn abort_and_reap_trim_capped_window_groups_immediately() -> Result<()> {
+    let p = prompt(1, 2);
+    let kp = keys(&p);
+    for (do_abort, host_blocks) in [(true, 0usize), (false, 0), (true, 8), (false, 8)] {
+        let tiers = TierParams {
+            host_cache_blocks: host_blocks,
+            group_cache_blocks: vec![None, Some(0)],
+            ..TierParams::default()
+        };
+        let cfg = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 50.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..hybrid(64, tiers)
+        };
+        let mut bed = Bed::start(cfg).await?;
+        let mut rx = submit(&bed.engine, &p, 10, None, None);
+        wait_tokens(&mut rx, 1).await?;
+        bed.engine.pause();
+        assert_eq!(bed.engine.load().num_running_reqs, 1);
+        assert_eq!(
+            [held(&bed.engine, kp[0]), held(&bed.engine, kp[1])],
+            [(0b11, 0), (0b11, 0)]
+        );
+
+        let start = last_batch(&bed.engine);
+        if do_abort {
+            bed.engine.abort("1-10".to_string());
+            loop {
+                let ev = timeout(BOUND, rx.recv()).await?.context("abort done")?;
+                if let GenEvent::Done { finish_reason, .. } = ev {
+                    assert_eq!(finish_reason, "abort");
+                    break;
+                }
+            }
+        } else {
+            drop(rx);
+            bed.engine.reap_closed();
+        }
+        wait_idle(&bed.engine).await?;
+
+        let want_host = if host_blocks > 0 { 0b10 } else { 0 };
+        assert_eq!(
+            [held(&bed.engine, kp[0]), held(&bed.engine, kp[1])],
+            [(0b01, want_host), (0b01, want_host)],
+            "do_abort={do_abort}, host={host_blocks}"
+        );
+        let events = describe(&batches(&bed.engine, start).await?);
+        let mut want = vec![event("-unset/1", &[kp[1], kp[0]])];
+        if host_blocks > 0 {
+            want.splice(0..0, [event("+CPU/1", &kp[..1]), event("+CPU/1", &kp[1..])]);
+        }
+        assert_eq!(events, want, "do_abort={do_abort}, host={host_blocks}");
+        if host_blocks == 0 {
+            assert_eq!(hit(&bed.engine, &p), (0, 0));
+        }
+        bed.check("post-cancel trim").await?;
+
+        bed.engine.resume();
+        if host_blocks == 0 {
+            assert_eq!(run(&bed.engine, &p).await?, 0);
+        }
+        bed.stop().await?;
+    }
     Ok(())
 }
 
