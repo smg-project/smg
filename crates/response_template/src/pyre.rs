@@ -85,13 +85,15 @@ const WORD_ADDED: [(u32, u32); 60] = [
 
 /// Python `regex` uses Unicode 17 decimal digits for `\d`.
 pub(crate) fn is_digit(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_digit();
+    }
     let code = u32::from(c);
     let i = DIGIT.partition_point(|&(lo, _)| lo <= code);
     i > 0 && code <= DIGIT[i - 1].1
 }
 
-const DIGIT: [(u32, u32); 72] = [
-    (0x30, 0x39),
+const DIGIT: [(u32, u32); 71] = [
     (0x660, 0x669),
     (0x6f0, 0x6f9),
     (0x7c0, 0x7c9),

@@ -780,3 +780,74 @@ fn character_tables_match_python() {
         );
     }
 }
+
+#[test]
+fn is_digit_matches_ascii_and_unicode_decimal_digit_ranges_across_all_chars() {
+    let rows = read_jsonl(&fixtures_dir(), "units");
+    let digit_table = rows
+        .iter()
+        .find(|row| row["kind"] == "table" && row["name"] == "regex_digit")
+        .expect("regex_digit fixture row");
+    let mut expected = vec![false; 0x11_0000];
+    for range in digit_table["ranges"].as_array().unwrap() {
+        let lo = range[0].as_u64().unwrap() as usize;
+        let hi = range[1].as_u64().unwrap() as usize;
+        expected[lo..=hi].fill(true);
+    }
+
+    let mut ascii_digits = 0usize;
+    let mut non_ascii_digits = 0usize;
+    for c in '\0'..=char::MAX {
+        let got = pyre::is_digit(c);
+        assert_eq!(got, expected[c as usize], "U+{:04X}", c as u32);
+        if c.is_ascii() {
+            assert_eq!(got, c.is_ascii_digit(), "ASCII U+{:04X}", c as u32);
+            ascii_digits += usize::from(got);
+        } else {
+            non_ascii_digits += usize::from(got);
+        }
+    }
+    assert_eq!(ascii_digits, 10);
+    assert!(non_ascii_digits > 0);
+
+    for (ch, want) in [
+        ('/', false),
+        ('0', true),
+        ('9', true),
+        (':', false),
+        ('\u{065F}', false),
+        ('\u{0660}', true),
+        ('\u{0669}', true),
+        ('\u{066A}', false),
+        ('\u{FF10}', true),
+        ('\u{FF19}', true),
+        ('\u{1FBF0}', true),
+        ('\u{1FBF9}', true),
+        ('\u{1FBFA}', false),
+    ] {
+        assert_eq!(pyre::is_digit(ch), want, "U+{:04X}", ch as u32);
+    }
+
+    let hay =
+        "/0123456789:\u{065F}\u{0660}\u{0669}\u{066A}\u{FF10}\u{FF19}\u{1FBF0}\u{1FBF9}\u{1FBFA}";
+    let digits: Vec<&str> = Pattern::new(r"\d+", Role::Finditer)
+        .unwrap()
+        .finditer(hay)
+        .map(|m| &hay[m.start..m.end])
+        .collect();
+    assert_eq!(
+        digits,
+        vec![
+            "0123456789",
+            "\u{0660}\u{0669}",
+            "\u{FF10}\u{FF19}\u{1FBF0}\u{1FBF9}",
+        ]
+    );
+
+    let non_digits: Vec<&str> = Pattern::new(r"\D+", Role::Finditer)
+        .unwrap()
+        .finditer(hay)
+        .map(|m| &hay[m.start..m.end])
+        .collect();
+    assert_eq!(non_digits, vec!["/", ":\u{065F}", "\u{066A}", "\u{1FBFA}"]);
+}
