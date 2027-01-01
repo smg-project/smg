@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
 
 use crate::{transport::Transport, SmgError};
@@ -20,10 +22,7 @@ impl Responses {
 
     /// Retrieve an existing response by ID.
     pub async fn get(&self, response_id: &str) -> Result<ResponsesResponse, SmgError> {
-        let resp = self
-            .transport
-            .get(&format!("/v1/responses/{response_id}"))
-            .await?;
+        let resp = self.transport.get(&response_path(response_id, "")?).await?;
         let body = resp.text().await.map_err(SmgError::Connection)?;
         serde_json::from_str(&body).map_err(SmgError::from)
     }
@@ -31,7 +30,7 @@ impl Responses {
     /// Delete a response by ID.
     pub async fn delete(&self, response_id: &str) -> Result<(), SmgError> {
         self.transport
-            .delete(&format!("/v1/responses/{response_id}"))
+            .delete(&response_path(response_id, "")?)
             .await?;
         Ok(())
     }
@@ -41,7 +40,7 @@ impl Responses {
         let resp = self
             .transport
             .post(
-                &format!("/v1/responses/{response_id}/cancel"),
+                &response_path(response_id, "/cancel")?,
                 &serde_json::json!({}),
             )
             .await?;
@@ -64,14 +63,29 @@ impl Responses {
     ) -> Result<serde_json::Value, SmgError> {
         let resp = self
             .transport
-            .get_with_query(
-                &format!("/v1/responses/{response_id}/input_items"),
-                &query.pairs(),
-            )
+            .get_with_query(&response_path(response_id, "/input_items")?, &query.pairs())
             .await?;
         let body = resp.text().await.map_err(SmgError::Connection)?;
         serde_json::from_str(&body).map_err(SmgError::from)
     }
+}
+
+fn response_path(response_id: &str, suffix: &str) -> Result<String, SmgError> {
+    if matches!(response_id, "" | "." | "..") {
+        return Err(SmgError::Stream(format!(
+            "invalid response_id: {response_id:?}"
+        )));
+    }
+    let mut path = String::from("/v1/responses/");
+    for byte in response_id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            path.push(char::from(byte));
+        } else {
+            let _ = write!(path, "%{byte:02X}");
+        }
+    }
+    path.push_str(suffix);
+    Ok(path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
