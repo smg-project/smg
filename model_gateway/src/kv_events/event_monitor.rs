@@ -31,12 +31,22 @@ use smg_worker::kv_events::{
 
 const STATS_INTERVAL_SECS: u64 = 30;
 
-/// Hybrid engines publish partial entries at a fraction of the block, so the size of record is the
-/// largest block the events carried; a seed is replaced by the first stored block.
+/// Provenance of a model's learned block size: confirmed main stores supersede provisional
+/// window/state-only signal stores, which supersede registration seeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BlockSizeSource {
+    Seed,
+    Signal,
+    Main,
+}
+
+/// Model-level KV block size used to chunk lookup prompts. Confirmed main stores supersede
+/// provisional window/state-only signal stores and registration seeds; within a source, the size
+/// only grows so partial entries never lower a full block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvBlockSize {
     pub(crate) tokens: usize,
-    pub(crate) from_events: bool,
+    pub(crate) source: BlockSizeSource,
 }
 
 /// Manages KV cache event subscriptions: one tokio task per gRPC engine feeds the
@@ -364,7 +374,7 @@ impl KvEventMonitor {
             .entry(model_id.to_string())
             .or_insert(KvBlockSize {
                 tokens: block_size,
-                from_events: false,
+                source: BlockSizeSource::Seed,
             });
     }
 }

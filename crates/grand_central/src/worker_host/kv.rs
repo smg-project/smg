@@ -65,7 +65,9 @@ pub struct Shared {
     /// Lock-free snapshot of `rows.written`, published on every mutation under `rows`.
     written_view: ArcSwap<FxHashMap<WorkerId, WrittenEntry>>,
     left: Condvar,
-    sizes: Mutex<HashMap<Arc<str>, u32>>,
+    /// Each model's learned `(confirmed_main, width)`; tuple order ranks a confirmed main width
+    /// above any signal width, then the wider width.
+    sizes: Mutex<HashMap<Arc<str>, (bool, u32)>>,
     /// Each row's [`Feed`] record. Taken alone, under `sizes` or under the rows' lock; while it is
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
     feeds: Mutex<FxHashMap<WorkerId, Arc<Feed>>>,
@@ -306,10 +308,33 @@ struct Feed {
     /// The row's open feeds, this record's own among them; read and written under `feeds` only.
     open: AtomicU32,
     generation: u64,
-    /// Epoch and size last confirmed with [`KvAdapter::learn`], packed as `learn` stores them; `0`
-    /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
+    /// Packed `(valid=bit 63, confirmed_main=bit 62, epoch=bits 61..32, width=bits 31..0)` last
+    /// confirmed with [`KvAdapter::learn`]; `0` until then. Single-atomic reads skip `sizes`,
+    /// `feeds` and `tables` locks on steady-state stores without tearing.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
+}
+
+const LEARNED_EPOCH_MASK: u32 = 0x3fff_ffff;
+const LEARNED_VALID_BIT: u32 = 1 << 31;
+const LEARNED_MAIN_BIT: u32 = 1 << 30;
+
+fn pack_learned_size(confirmed_main: bool, epoch: u32, width: u32) -> u64 {
+    let hi = LEARNED_VALID_BIT
+        + if confirmed_main { LEARNED_MAIN_BIT } else { 0 }
+        + (epoch & LEARNED_EPOCH_MASK);
+    (u64::from(hi) << 32) + u64::from(width)
+}
+
+fn unpack_learned_size(learned: u64) -> Option<(bool, u32, u32)> {
+    let hi = (learned >> 32) as u32;
+    if hi < LEARNED_VALID_BIT {
+        return None;
+    }
+    let rem = hi - LEARNED_VALID_BIT;
+    let main = rem >= LEARNED_MAIN_BIT;
+    let epoch = if main { rem - LEARNED_MAIN_BIT } else { rem };
+    Some((main, epoch, learned as u32))
 }
 
 impl KvAdapter {
@@ -654,7 +679,7 @@ impl KvAdapter {
         self.tables.forget_block_size(model);
     }
 
-    fn learn(&self, row: WorkerId, feed: &Arc<Feed>, size: u32) {
+    fn learn(&self, row: WorkerId, feed: &Arc<Feed>, next: (bool, u32)) {
         let mut sizes = self.sizes.lock();
         // Read under that hold, so a departure behind the stream's removal
         // finds this write done or never made.
@@ -664,7 +689,8 @@ impl KvAdapter {
         }
         let model = &feed.model;
         let last = sizes.get(model).copied();
-        let word = last.map_or(size, |last| last.max(size));
+        let entry = last.map_or(next, |last| last.max(next));
+        let (confirmed_main, word) = entry;
         // Seqlock order: capture the epoch ahead of validating `block_size` so any external
         // update landing after validation forces a re-check instead of being folded into the cache.
         let epoch = self.tables.block_sizes_epoch();
@@ -678,11 +704,11 @@ impl KvAdapter {
             }
             self.tables.set_block_size(model, word);
         }
-        if last != Some(word) {
-            sizes.insert(Arc::clone(model), word);
+        if last != Some(entry) {
+            sizes.insert(Arc::clone(model), entry);
         }
         feed.learned_size.store(
-            (1u64 << 63) | (u64::from(epoch & 0x7fff_ffff) << 32) | u64::from(word),
+            pack_learned_size(confirmed_main, epoch, word),
             Ordering::Release,
         );
         // Said with the lock let go: a subscriber's handler may name a size
@@ -773,7 +799,10 @@ impl KvAdapter {
                         row_blocks = count;
                     }
                     *emptied = Some(lane.emptied());
-                    record = state.block_of_record();
+                    record = state
+                        .main_block_of_record()
+                        .map(|width| (true, width))
+                        .or_else(|| state.block_of_record().map(|width| (false, width)));
                 });
         if outcome == BatchOutcome::Applied {
             applied.blocks.store(row_blocks, Ordering::Release);
@@ -805,12 +834,17 @@ impl KvAdapter {
                         runtime.record_kv_event_gap(gap, missed);
                     }
                 }
-                if let Some(width) = record.filter(|_| stores) {
-                    let epoch = self.tables.block_sizes_epoch() & 0x7fff_ffff;
+                if let Some((confirmed_main, width)) = record.filter(|_| stores) {
+                    let epoch = self.tables.block_sizes_epoch() & LEARNED_EPOCH_MASK;
                     let learned = feed.learned_size.load(Ordering::Acquire);
-                    let cached_epoch = ((learned >> 32) as u32) & 0x7fff_ffff;
-                    if (learned >> 63) == 0 || cached_epoch != epoch || width > (learned as u32) {
-                        self.learn(id, feed, width);
+                    let hit = unpack_learned_size(learned).is_some_and(
+                        |(cached_main, cached_epoch, cached_width)| {
+                            cached_epoch == epoch
+                                && (confirmed_main, width) <= (cached_main, cached_width)
+                        },
+                    );
+                    if !hit {
+                        self.learn(id, feed, (confirmed_main, width));
                     }
                 }
                 // Read the current count at publication time so a batch delayed in `learn`

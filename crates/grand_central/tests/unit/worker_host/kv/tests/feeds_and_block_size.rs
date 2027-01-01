@@ -315,14 +315,14 @@ fn a_model_that_left_takes_its_own_block_size_alone() {
     let (host, sink) = opened(&f);
     let first = sink.admit(f.row, 0, facts(1), &wide(1, 32));
     assert_eq!(first, BatchOutcome::Applied);
-    sink.sizes.lock().insert(Arc::from(OTHER_MODEL), 64);
+    sink.sizes.lock().insert(Arc::from(OTHER_MODEL), (true, 64));
     f.tables.set_block_size(OTHER_MODEL, 64);
     host.model_left(MODEL);
     assert_eq!(f.tables.block_size(MODEL), None);
     assert_eq!(f.tables.block_size(OTHER_MODEL), Some(64));
     let words = sink.sizes.lock();
     assert_eq!(words.get(MODEL), None);
-    assert_eq!(words.get(OTHER_MODEL), Some(&64));
+    assert_eq!(words.get(OTHER_MODEL), Some(&(true, 64)));
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn a_learning_behind_its_streams_removal_names_no_block_size() {
     let began = of_row(&sink).expect("the feed the batch found open");
     sink.removed(f.row);
     host.model_left(MODEL);
-    sink.learn(f.row, &began, 32);
+    sink.learn(f.row, &began, (true, 32));
     assert_eq!(f.tables.block_size(MODEL), None);
     assert!(sink.sizes.lock().is_empty());
     let worker = host
@@ -688,10 +688,10 @@ fn a_learning_behind_its_streams_removal_names_no_block_size() {
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
     let (sink, _) = host.open(ticket, &worker, MODEL).expect("the row's feed");
-    sink.learn(f.row, &began, 32);
+    sink.learn(f.row, &began, (true, 32));
     assert_eq!(f.tables.block_size(MODEL), None);
     let anew = of_row(&sink).expect("the feed opened anew");
-    sink.learn(f.row, &anew, 16);
+    sink.learn(f.row, &anew, (true, 16));
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
 
@@ -826,4 +826,106 @@ fn removed_count_clears_the_stream_and_reports_zero_freed_ids() {
     assert_eq!(sink.removed_count(f.row), 0);
     assert_eq!(f.tables.indexed_blocks(f.row, 0), 0);
     assert_eq!(sink.cursor(f.row, 0), None);
+}
+
+#[test]
+fn main_block_size_supersedes_wider_signal_width_through_fast_path() {
+    let f = Fixture::single(None);
+    let (_host, sink) = opened(&f);
+    let wide_signal = |hash: i64| {
+        let mut stored = window_store(&[hash], 1, true);
+        stored.blocks[0].block_size = 32;
+        batch([Data::Stored(stored)])
+    };
+    let narrow_main = |hash: i64| {
+        let mut stored = main_store(hash, 0);
+        stored.blocks[0].block_size = 16;
+        batch([Data::Stored(stored)])
+    };
+
+    // Kind-less grouped 16-token store stays provisional so a later 32-token sliding_window store
+    // on the same group raises the learned signal width to 32.
+    let kindless_16 = KvBlocksStored {
+        blocks: vec![KvBlock {
+            block_size: 16,
+            ..block(1, &tokens_of(1))
+        }],
+        group_idx: Some(1),
+        ..KvBlocksStored::default()
+    };
+    assert_eq!(
+        sink.admit(f.row, 0, facts(1), &batch([Data::Stored(kindless_16)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.block_size(MODEL), Some(16));
+
+    // Two 32-token signal batches warm `feed.learned_size` at Signal(32) on the current epoch.
+    assert_eq!(
+        sink.admit(f.row, 0, facts(2), &wide_signal(2)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sink.admit(f.row, 0, facts(3), &wide_signal(3)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.block_size(MODEL), Some(32));
+
+    // A narrower 16-token confirmed main store must supersede Signal(32) even when `learned_size`
+    // already cached 32 on the current epoch, and must index the 16-token main block.
+    assert_eq!(
+        sink.admit(f.row, 0, facts(4), &narrow_main(4)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.tables.block_size(MODEL),
+        Some(16),
+        "confirmed main (16) must supersede cached Signal(32)"
+    );
+    assert_eq!(f.tables.indexed_blocks(f.row, 0), 1);
+
+    // Subsequent 32-token window stores on group 1 must not raise the model size back to 32.
+    assert_eq!(
+        sink.admit(f.row, 0, facts(5), &wide_signal(5)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.block_size(MODEL), Some(16));
+
+    // Confirm single-atomic `learned_size` packs `(valid=1, main=1, epoch, width=16)` and the
+    // fast path skips `learn` on steady-state main/signal stores without taking `sizes`.
+    assert_eq!(
+        sink.admit(f.row, 0, facts(6), &narrow_main(6)),
+        BatchOutcome::Applied
+    );
+    let epoch = f.tables.block_sizes_epoch() & LEARNED_EPOCH_MASK;
+    let feed = Arc::clone(sink.feeds.lock().get(&f.row).expect("open feed"));
+    let learned = feed.learned_size.load(Ordering::Acquire);
+    assert_eq!(unpack_learned_size(learned), Some((true, epoch, 16)));
+    assert_eq!(unpack_learned_size(0), None);
+    assert_eq!(
+        unpack_learned_size(pack_learned_size(false, 0, 16)),
+        Some((false, 0, 16))
+    );
+    assert_eq!(
+        unpack_learned_size(pack_learned_size(true, 0, 32)),
+        Some((true, 0, 32))
+    );
+    assert_eq!(
+        unpack_learned_size(pack_learned_size(true, LEARNED_EPOCH_MASK + 5, 64)),
+        Some((true, 4, 64))
+    );
+
+    sink.sizes.lock().insert(Arc::from(MODEL), (true, 999));
+    assert_eq!(
+        sink.admit(f.row, 0, facts(7), &narrow_main(7)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sink.admit(f.row, 0, facts(8), &wide_signal(8)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.tables.block_size(MODEL),
+        Some(16),
+        "steady-state main/signal batches must skip learn via learned_size fast path"
+    );
 }
