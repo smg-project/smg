@@ -813,6 +813,8 @@ fn filed<'m>(
     let (admitted, extra) = own
         .tickets
         .admit_with_aged(&asked, room, own.document, now, charge);
+    #[cfg(test)]
+    tests::run_after_admit();
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -1634,4 +1636,4 @@ pub(super) fn decode_taken_charged(
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/hold/tests.rs"]
-mod tests;
+pub(super) mod tests;

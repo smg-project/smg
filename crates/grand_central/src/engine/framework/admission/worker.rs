@@ -5,7 +5,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
+            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
@@ -21,7 +21,7 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, WorkerLoad,
-    NOT_READY, OVER, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    NOT_READY, OVER_MASK, POOLS, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
     USAGE_WARNED,
 };
 use crate::{
@@ -195,18 +195,20 @@ impl WorkerVerdict for RequestVerdicts<'_> {
         if lim.request_pools & (1 << pool) == 0 {
             return Some(false);
         }
-        let mut over = false;
-        let mut auto_send = false;
+        let track = lim.binding.is_some();
+        let (mut over, mut auto_send) = (false, false);
         for (rule, st) in lim.readings(&member.load) {
-            if rule.pool == pool
-                && !lim.counts_nothing(rule)
-                && !rule.room_for(self.0.level, st, (self.1, self.2))
-            {
-                over = true;
-                if rule.reads_sends() {
-                    auto_send = true;
-                    break;
-                }
+            if rule.pool != pool || lim.counts_nothing(rule) {
+                continue;
+            }
+            let room = st.room(self.0.level);
+            if rule.fits_room(room, (self.1, self.2)) {
+                continue;
+            }
+            over = true;
+            auto_send |= track && rule.reads_sends() && room.is_finite();
+            if !track || auto_send {
+                break;
             }
         }
         if auto_send && member.load.over.load(Relaxed) & (RETIRED | NOT_READY) == 0 {
@@ -408,6 +410,9 @@ impl LoadLimits {
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
         let mut lost = false;
+        if let Some(slots) = self.binding_levels.as_deref() {
+            self.update_binding_levels(slots, pool, (was, is), true, None);
+        }
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
@@ -429,8 +434,45 @@ impl LoadLimits {
         if lost {
             self.close(pool);
         }
+        if let Some(slots) = self.binding_levels.as_deref() {
+            self.update_binding_levels(slots, pool, (was, is), false, None);
+        }
         self.moved_counted(pool, was, is);
         gained
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_binding_levels(
+        &self,
+        slots: &[[AtomicI32; BandEntries::LEVELS]; POOLS],
+        pool: usize,
+        (was, is): (u64, u64),
+        enter: bool,
+        mut drops: Option<(&mut [i32; BandEntries::LEVELS], &mut bool)>,
+    ) {
+        if self.queue_pools & (1 << pool) == 0 || (was ^ is) & self.queue_rules == 0 {
+            return;
+        }
+        let levels = self.hold.entries.levels();
+        for (level, slot) in slots[pool].iter().enumerate().take(levels) {
+            let (had, has) = (
+                self.binding_over_at(was, level),
+                self.binding_over_at(is, level),
+            );
+            if had == has || has != enter {
+                continue;
+            }
+            match (enter, drops.as_mut()) {
+                (true, Some((d, _))) if d[level] > 0 => d[level] -= 1,
+                (true, _) => _ = slot.fetch_add(1, SeqCst),
+                (false, Some((d, any))) => {
+                    d[level] += 1;
+                    **any = true;
+                }
+                (false, None) => _ = slot.fetch_sub(1, SeqCst),
+            }
+        }
     }
 
     /// The marks of `over` that a verdict reads: not readiness, and no report-only rule's on a
@@ -458,34 +500,7 @@ impl LoadLimits {
             self.refused.fetch_add(by, SeqCst);
         }
         if let Some(binding) = &self.binding {
-            let at = |w: u64, level: usize| {
-                let over = w & self.queue_rules & (OVER << level);
-                w & (RETIRED | NOT_READY) == 0
-                    && over != 0
-                    && (0..super::put_out::RULES)
-                        .any(|r| over & over_bit(r, level) != 0 && w & uncounted_bit(r) == 0)
-            };
-            let (was_over, is_over) = (at(was, 0), at(is, 0));
-            if was_over != is_over {
-                if is_over {
-                    binding.hits.fetch_add(1, Relaxed);
-                    binding.over.fetch_add(1, Release);
-                } else {
-                    binding.over.fetch_sub(1, AcqRel);
-                }
-            }
-            if let Some(levels) = &self.binding_levels {
-                for (level, slot) in levels.iter().enumerate().take(self.hold.entries.levels()) {
-                    let (had, has) = if level == 0 {
-                        (was_over, is_over)
-                    } else {
-                        (at(was, level), at(is, level))
-                    };
-                    if had != has {
-                        slot.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    }
-                }
-            }
+            self.moved_binding_over(binding, was, is);
         }
         if !self.takes_ends {
             return;
@@ -493,6 +508,20 @@ impl LoadLimits {
         let on = |w: u64| i32::from(w & RETIRED == 0 && w & OVER_MASK != 0);
         if on(is) != on(was) {
             self.owes.1.fetch_add(on(is) - on(was), SeqCst);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn moved_binding_over(&self, binding: &super::Binding, was: u64, is: u64) {
+        let (was_over, is_over) = (self.binding_over_at(was, 0), self.binding_over_at(is, 0));
+        if was_over != is_over {
+            if is_over {
+                binding.hits.fetch_add(1, Relaxed);
+                binding.over.fetch_add(1, Release);
+            } else {
+                binding.over.fetch_sub(1, AcqRel);
+            }
         }
     }
 
@@ -597,6 +626,7 @@ struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
+    binding_drops: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
@@ -607,11 +637,13 @@ impl<'a> PendingFree<'a> {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
+            binding_drops: [0; BandEntries::LEVELS],
             any: false,
         }
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
+        self.sync_binding((mid, next), false);
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
@@ -629,12 +661,22 @@ impl<'a> PendingFree<'a> {
         }
     }
 
+    #[inline(always)]
+    fn sync_binding(&mut self, pair: (u64, u64), enter: bool) {
+        if let Some(slots) = self.load_limits.binding_levels.as_deref() {
+            let drops = Some((&mut self.binding_drops, &mut self.any));
+            self.load_limits
+                .update_binding_levels(slots, self.pool, pair, enter, drops);
+        }
+    }
+
     /// Applies a closing transition `(was, is)` (`is = was | added`), cancelling
     /// any `-free` delta against a previously deferred `+free` at the same level
     /// before touching `PoolRoom::free`. Returns whether any level's published
     /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
+        self.sync_binding((was, is), true);
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
             && (was ^ is) & queue_rules != 0
@@ -683,6 +725,14 @@ impl<'a> PendingFree<'a> {
                 self.load_limits.add_free(self.pool, level, amount);
                 if amount > 0 {
                     restored = true;
+                }
+            }
+        }
+        if let Some(slots) = self.load_limits.binding_levels.as_deref() {
+            for (slot, drop) in slots[self.pool].iter().zip(&mut self.binding_drops) {
+                let amount = std::mem::replace(drop, 0);
+                if amount != 0 {
+                    slot.fetch_sub(amount, SeqCst);
                 }
             }
         }

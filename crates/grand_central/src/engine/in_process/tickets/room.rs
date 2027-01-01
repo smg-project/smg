@@ -47,6 +47,10 @@ impl Room for LoadLimits {
         Self::candidate(self, Under { part, level }) && self.pass_first()
     }
 
+    fn arrives_binding(&self, _: Part, _: u8, band: i32, (ahead, record): (bool, bool)) -> bool {
+        Self::arrives_binding(self, self.entries().level_of(band), ahead, record)
+    }
+
     fn measure(&self, band: i32) -> Measure {
         Self::measure(self, self.hold().entries.level_of(band))
     }

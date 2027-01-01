@@ -2135,13 +2135,14 @@ fn binding_tracker_stays_unarmed_without_finding_share() {
     let copy_applied = AppliedSpec::validate_in(&copies, &copy_cat, &[]).expect("copy validates");
     let copy_engine = InProcess::new(copy_applied);
     let copy_doc = copy_engine.in_force();
-    if let Some(admitted) = copy_doc.spec.engine().admitted() {
-        assert_eq!(
-            admitted.binding_armed_for_test(),
-            (false, false),
-            "shadow copy engine must not arm binding tracker"
-        );
-    }
+    assert!(
+        !copy_doc.spec.engine().finds_share,
+        "a shadow copy must not enable finds_share"
+    );
+    assert!(
+        copy_doc.spec.engine().admitted().is_none(),
+        "a shadow copy carries no admission, so there is no binding tracker to arm"
+    );
 
     let standalone = StageRegistry::builtin().holding_requests().finding_share();
     let (engine, _workers, members) = admitting_engine(spec, &standalone);
@@ -2384,24 +2385,42 @@ fn request_sized_auto_load_limit_refusal_lifts_found_share_under_16() {
         "request-sized refusal by auto send-based load limit must lift under-16 share"
     );
 
-    // 2. Report-only load.running + request.prompt_tokens shed must not lift share.
+    // 2. Report-only load.running + request.prompt_tokens shed beside an armed auto send rule must not lift share.
     let report_sized = cap_spec(json!({
         "load_limits": {
-            "single": [{
-                "limit": 1000,
-                "metrics": [
-                    { "name": "load.running", "multiplier": 100 },
-                    { "name": "request.prompt_tokens" }
-                ]
-            }]
+            "single": [
+                { "limit": 100, "metrics": [{ "name": "sent.requests" }] },
+                {
+                    "limit": 1000,
+                    "metrics": [
+                        { "name": "load.running", "multiplier": 50 },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }
+            ]
         }
     }));
     let (engine, workers, members) = setup_one(report_sized, &catalog);
     feed_one(engine, &workers, 4, &one_worker_reports(16), start);
     assert_eq!(engine.found_share_for_test(), 0.25);
-    let tokens_1100 = vec![1_u32; 1100];
+    let tokens_100 = vec![1_u32; 100];
+    let fit = engine
+        .place(&sized_req(&members, &tokens_100, 0))
+        .expect("800 + 100 < 1000 must fit so standing overload is not set");
+    drop(fit);
+    assert_eq!(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .binding_armed_for_test(),
+        (true, true),
+        "nonbinding sent.requests rule must arm the binding tracker"
+    );
     assert!(matches!(
-        engine.place(&sized_req(&members, &tokens_1100, 0)),
+        engine.place(&sized_req(&members, &tokens_300, 0)),
         Err(Unplaced::Shed {
             reason: ShedReason::Saturated,
             ..
@@ -2681,5 +2700,472 @@ fn overflow_safe_accumulation_and_zero_load_reports() {
     assert_eq!(
         zero.read(0, 64, false, false, start + Duration::from_secs(12)),
         None
+    );
+}
+
+#[test]
+fn first_fit_waiting_ticket_binding_is_order_independent() {
+    let start = Instant::now();
+    let one_worker_reports = |running: i32| {
+        let mut resp = one_rank_load(0, 0.0, 0.0);
+        resp.loads[0].num_running_reqs = running;
+        HashMap::from([(url(0), resp)])
+    };
+    let make_spec = |rules: Value| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "p": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "batch": {
+                    "load_limits": { "single": rules },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{
+                            "priority": -1,
+                            "size": 4,
+                            "timeout_ms": 60_000,
+                            "starvation_threshold_ms": 50_000,
+                            "order": "first-fit"
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+        }))
+        .expect("valid spec")
+    };
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load()
+        .finding_share();
+
+    let report_rule = json!({
+        "limit": 100,
+        "metrics": [
+            { "name": "load.running", "multiplier": 10 },
+            { "name": "request.max_output_tokens" }
+        ]
+    });
+    let send_50 = json!({
+        "limit": 100,
+        "metrics": [
+            { "name": "candidate.in_flight", "multiplier": 10 },
+            { "name": "request.max_output_tokens" }
+        ]
+    });
+    let send_250 = json!({
+        "limit": 300,
+        "metrics": [
+            { "name": "candidate.in_flight", "multiplier": 10 },
+            { "name": "request.max_output_tokens" }
+        ]
+    });
+
+    for (label, rules, init_own, init_rep, expect_share) in [
+        (
+            "report-first then binding send",
+            json!([report_rule, send_50]),
+            10_usize,
+            40_i32,
+            1.0_f64,
+        ),
+        (
+            "binding send then report",
+            json!([send_50, report_rule]),
+            10_usize,
+            40_i32,
+            1.0_f64,
+        ),
+        (
+            "report-first then nonbinding send",
+            json!([report_rule, send_250]),
+            30_usize,
+            120_i32,
+            0.25_f64,
+        ),
+    ] {
+        let reg = registry(1);
+        let workers: Arc<[Arc<dyn Worker>]> = reg.get_all().into();
+        let applied =
+            AppliedSpec::validate_in(&make_spec(rules), &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        engine.set_registry(handed(&reg));
+        let members = PublishedList::new(Arc::clone(&workers));
+        let feed_one = |own: usize, rep: i32, from: Instant| {
+            while workers[0].load() < own {
+                workers[0].increment_load();
+            }
+            while workers[0].load() > own {
+                workers[0].decrement_load();
+            }
+            let reports = one_worker_reports(rep);
+            for s in 0..=5 {
+                publish_reports_with_workers(engine, &workers, &reports);
+                engine.sweep(from + Duration::from_secs(s));
+            }
+        };
+        let out_req = |max_output_tokens: u32, ticket| PlaceRequest {
+            priority: -100,
+            max_output_tokens,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+
+        assert!(engine.place(&out_req(0, None)).is_ok());
+        feed_one(init_own, init_rep, start);
+        assert_eq!(engine.found_share_for_test(), 0.25);
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&out_req(60, None)) else {
+            panic!("{label}: 60-token request must hold while worker is at ceiling");
+        };
+        // Absorb the initial hold hit before testing the 50-free wake check.
+        feed_one(init_own, init_rep, start + Duration::from_secs(6));
+        assert_eq!(engine.found_share_for_test(), 0.25);
+
+        // Both rules now clear standing overload with 50 free on report_rule and 50 (or 250) on send.
+        while workers[0].load() > 5 {
+            workers[0].decrement_load();
+        }
+        publish_reports_with_workers(engine, &workers, &one_worker_reports(5));
+        engine.sweep(start + Duration::from_secs(12));
+        assert!(
+            matches!(
+                engine.place(&out_req(60, Some(ticket))),
+                Err(Unplaced::Held(_))
+            ),
+            "{label}: 60-token ticket must remain vetoed with only 50 units free"
+        );
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+
+        feed_one(2, 2, start + Duration::from_secs(13));
+        assert_eq!(
+            engine.found_share_for_test(),
+            expect_share,
+            "{label}: waiting ticket binding accounting must match send-rule rejection"
+        );
+    }
+}
+
+#[test]
+fn concurrent_lower_band_release_between_admit_and_count_still_lifts_found_share() {
+    use super::super::hold::tests::after_admit;
+
+    let start = Instant::now();
+    let one_worker_reports = |running: i32| {
+        let mut resp = one_rank_load(0, 0.0, 0.0);
+        resp.loads[0].num_running_reqs = running;
+        HashMap::from([(url(0), resp)])
+    };
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 1, "timeout_ms": 60_000, "limit_percent": 50 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+
+    let setup = || {
+        let reg = registry(1);
+        let workers: Arc<[Arc<dyn Worker>]> = reg.get_all().into();
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        engine.set_registry(handed(&reg));
+        let members: &'static PublishedList =
+            Box::leak(Box::new(PublishedList::new(Arc::clone(&workers))));
+        (engine, workers, members)
+    };
+    let feed_one = |engine: &InProcess, workers: &[Arc<dyn Worker>], own: usize, rep: i32, from| {
+        while workers[0].load() < own {
+            workers[0].increment_load();
+        }
+        while workers[0].load() > own {
+            workers[0].decrement_load();
+        }
+        let reports = one_worker_reports(rep);
+        for s in 0..=5 {
+            publish_reports_with_workers(engine, workers, &reports);
+            engine.sweep(from + Duration::from_secs(s));
+        }
+    };
+
+    // 1. Held outcome: lowered ceiling clears after tickets::admit releases lock and before hold::count.
+    let (engine, workers, members) = setup();
+    feed_one(engine, &workers, 4, 16, start);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let mut live = engine
+        .place(&place_req(members, MODEL, 0))
+        .expect("priority 0 fits under ceiling 2");
+    live.sent(Side::Single);
+    assert_eq!(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .found_binding(),
+        (0, false),
+        "lower-only crossing must not pre-bump binding hits"
+    );
+
+    after_admit(move || drop(live));
+    let Err(Unplaced::Held(ticket)) = engine.place(&place_req(members, MODEL, -10)) else {
+        panic!("lower-band request must hold under lowered ceiling 1");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    feed_one(engine, &workers, 2, 2, start + Duration::from_secs(6));
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "concurrent release after Held must not erase lower-band binding evidence"
+    );
+
+    // 2. Full outcome: lowered ceiling clears after tickets::admit decides Full and before hold::count.
+    let full_spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 8, "metrics": [{ "name": "candidate.in_flight" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 1, "timeout_ms": 60_000, "limit_percent": 50 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let counting_cat = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load()
+        .finding_share();
+    let reg = registry(1);
+    let workers: Arc<[Arc<dyn Worker>]> = reg.get_all().into();
+    let applied = AppliedSpec::validate_in(&full_spec, &counting_cat, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    engine.set_registry(handed(&reg));
+    let members = PublishedList::new(Arc::clone(&workers));
+    assert!(engine.place(&place_req(&members, MODEL, 0)).is_ok());
+    feed_one(engine, &workers, 4, 16, start);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let Err(Unplaced::Held(first_ticket)) = engine.place(&place_req(&members, MODEL, -10)) else {
+        panic!("first lower-band request must fill size-1 queue");
+    };
+    feed_one(engine, &workers, 4, 16, start + Duration::from_secs(6));
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let w0 = Arc::clone(&workers[0]);
+    after_admit(move || {
+        while w0.load() > 0 {
+            w0.decrement_load();
+        }
+    });
+    assert!(matches!(
+        engine.place(&place_req(&members, MODEL, -10)),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+    engine.give_up(first_ticket, ReleaseReason::ClientGone);
+
+    feed_one(engine, &workers, 2, 2, start + Duration::from_secs(12));
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "concurrent release after Full must not erase lower-band binding evidence"
+    );
+}
+
+#[test]
+fn pd_lowered_prefill_with_open_peer_and_not_ready_decoders_does_not_lift_found_share() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, model_card::ModelCard,
+        test_support::no_health_check, worker::WorkerType,
+    };
+
+    use crate::engine::{PairAdmission, PairLists, PartnerClasses};
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let make_worker = |addr: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let w = Arc::new(
+            <BasicWorkerBuilder>::new(addr)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(worker_type)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let reg = registry(0);
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([
+        make_worker("http://p0:8000", WorkerType::Prefill),
+        make_worker("http://p1:8000", WorkerType::Prefill),
+    ]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
+        make_worker("http://d0:8000", WorkerType::Decode),
+        make_worker("http://d1:8000", WorkerType::Decode),
+    ]);
+    for w in prefills.iter().chain(decodes.iter()) {
+        let _ = reg.register(Arc::clone(w));
+    }
+    let all_workers: Arc<[Arc<dyn Worker>]> =
+        prefills.iter().chain(decodes.iter()).cloned().collect();
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "round-robin" },
+            "d": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 1, "timeout_ms": 1000, "limit_percent": 50 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "p", "decode": "d" },
+            "admission": "batch"
+        }]
+    }))
+    .expect("valid pd spec");
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    engine.set_registry(handed(&reg));
+
+    let pre_list = PublishedList::new(Arc::clone(&prefills));
+    let dec_list = PublishedList::new(Arc::clone(&decodes));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let pair_req = |priority: i32| PlaceRequest {
+        priority,
+        ..PlaceRequest::of(
+            MODEL,
+            WorkerLists::Pair(PairLists {
+                prefill: pre_list.lent(),
+                decode: dec_list.lent(),
+                classes: &classes,
+                admission: &Open,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            }),
+        )
+    };
+    let feed_pd = |own_each: usize, rep_each: i32, from: Instant| {
+        for w in all_workers.iter() {
+            while w.load() < own_each {
+                w.increment_load();
+            }
+            while w.load() > own_each {
+                w.decrement_load();
+            }
+        }
+        let reports: HashMap<String, WorkerLoadResponse> = all_workers
+            .iter()
+            .map(|w| {
+                let mut resp = one_rank_load(0, 0.0, 0.0);
+                resp.loads[0].num_running_reqs = rep_each;
+                (w.url().to_owned(), resp)
+            })
+            .collect();
+        for s in 0..=5 {
+            publish_reports_with_workers(engine, &all_workers, &reports);
+            engine.sweep(from + Duration::from_secs(s));
+        }
+    };
+
+    let start = Instant::now();
+    feed_pd(2, 8, start);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    // One prefill crosses lowered ceiling 1 while the second prefill still has room.
+    let mut one_pre = engine
+        .place(&pair_req(0))
+        .expect("priority 0 fits on one prefill and one decode");
+    one_pre.sent(Side::Prefill);
+    decodes[0].set_status(WorkerStatus::NotReady);
+    decodes[1].set_status(WorkerStatus::NotReady);
+    engine.sweep(start + Duration::from_secs(6));
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&pair_req(-10)) else {
+        panic!("PD request must hold when all decoders are NotReady");
+    };
+    assert!(matches!(
+        engine.place(&pair_req(-10)),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+    drop(one_pre);
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    decodes[0].set_status(WorkerStatus::Ready);
+    decodes[1].set_status(WorkerStatus::Ready);
+    engine.sweep(start + Duration::from_secs(7));
+
+    feed_pd(1, 1, start + Duration::from_secs(8));
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "one prefill over lowered ceiling must not make a NotReady-decoder hold or full shed lift share"
+    );
+
+    // Converse: both prefills cross lowered ceiling 1 while decoders stay Ready -> genuine binding hold lifts share.
+    let mut p0 = engine.place(&pair_req(0)).expect("first priority 0 fits");
+    p0.sent(Side::Prefill);
+    let mut p1 = engine.place(&pair_req(0)).expect("second priority 0 fits");
+    p1.sent(Side::Prefill);
+    let Err(Unplaced::Held(ticket)) = engine.place(&pair_req(-10)) else {
+        panic!("PD request must hold when both prefills exceed lowered ceiling");
+    };
+    drop((p0, p1));
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    feed_pd(1, 1, start + Duration::from_secs(14));
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "genuine PD hold caused by both prefills exceeding lowered ceiling must lift under-16 share"
     );
 }

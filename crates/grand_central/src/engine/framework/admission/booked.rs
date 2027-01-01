@@ -248,6 +248,40 @@ impl LoadLimits {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn arrives_binding(&self, level: usize, ahead: bool, record: bool) -> bool {
+        let levels = self.binding_levels.as_deref();
+        if (ahead && (!record || levels.is_none())) || self.waiting_for_count() {
+            return false;
+        }
+        let enforced = self.enforced_queue_pools();
+        let (mut open, mut binding) = (true, false);
+        for (pool, room) in self.pools.iter().enumerate() {
+            if enforced & (1 << pool) == 0 {
+                continue;
+            }
+            let slot = levels.and_then(|l| l[pool].get(level));
+            let before = slot.map_or(0, |s| s.load(SeqCst));
+            let out = room.turns_out.load(SeqCst);
+            let free = room.free.get(level).map_or(0, |f| f.load(SeqCst));
+            if self.unbooking_closed() || i64::from(free) <= i64::from(out) {
+                open = false;
+                binding = before > 0 || slot.is_some_and(|s| s.load(SeqCst) > 0);
+                if binding || !record || levels.is_none() {
+                    break;
+                }
+            }
+        }
+        if !ahead && open && self.pass_first() {
+            return true;
+        }
+        if record && binding {
+            self.note_binding_hit();
+        }
+        false
+    }
+
     /// Ends a turn on the pools of `pools`: the request's placing call
     /// picked its workers, or gave the request up. Where a level stands
     /// closed the latch is set by the counts again ([`Self::latched`]),
@@ -393,8 +427,7 @@ impl LoadLimits {
         if turn & 1 != 0 {
             return rejudge && self.takes_after_restate(load, pool, (level, part), turn, rejected);
         }
-        let mut hit = false;
-        let takes = self.takes_rules(load, pool, (level, part), turn, &mut hit);
+        let (takes, hit) = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {
             *rejected |= !takes && hit;
@@ -410,32 +443,42 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         turn: u32,
-        hit: &mut bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let counted = self.counted(pool, part);
-        let mut rules = self.readings(load);
-        let mut send_rejected = false;
-        let takes = rules.all(|(rule, stated)| {
+        let (track, req) = (self.binding.is_some(), (part.tokens, part.output));
+        let (mut takes, mut send_rejected) = (true, false);
+        for (rule, stated) in self.readings(load) {
             if rule.pool != pool {
-                return true;
+                continue;
             }
             let counts_request = rule.reads_request() && !self.counts_nothing(rule);
-            if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
-                send_rejected |= rule.reads_sends();
-                return false;
+            if counts_request {
+                let room = stated.room(level);
+                if !rule.fits_room(room, req) {
+                    takes = false;
+                    send_rejected |= rule.reads_sends() && room.is_finite();
+                    if send_rejected || !track {
+                        break;
+                    }
+                    continue;
+                }
             }
             if !rule.reads_sends() {
-                return true;
+                continue;
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
-            if counts_request
-                && rule.request_terms.load_of(part.tokens, part.output)
-                    >= self.room_of(marks.0, held, added)
-            {
-                send_rejected = true;
-                return false;
+            if counts_request {
+                let live_room = self.room_of(marks.0, held, added);
+                if !rule.fits_room(live_room, req) {
+                    takes = false;
+                    send_rejected |= live_room.is_finite();
+                    if send_rejected || !track {
+                        break;
+                    }
+                    continue;
+                }
             }
             let asked = rule.added(counted);
             let ok = if fits(asked, cap, 0.0) {
@@ -443,14 +486,15 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             };
-            send_rejected |= !ok;
-            ok
-        });
-        if self.closed_by_panic(load, pool) {
-            return false;
+            if !ok {
+                (takes, send_rejected) = (false, true);
+                break;
+            }
         }
-        *hit |= !takes && send_rejected;
-        takes
+        if self.closed_by_panic(load, pool) {
+            return (false, false);
+        }
+        (takes, send_rejected)
     }
 
     #[cold]
@@ -474,8 +518,7 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let mut hit = false;
-            let takes = self.takes_rules(load, pool, (level, part), turn, &mut hit);
+            let (takes, hit) = self.takes_rules(load, pool, (level, part), turn);
             let next = load.restating.load(SeqCst);
             if next == turn {
                 *rejected |= !takes && hit;
@@ -674,17 +717,14 @@ impl LoadLimits {
         }
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
         let mut rejected = false;
-        if sizing
+        let ok = sizing
             .members(Some((self, pool)))
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge, plain, &mut rejected))
-        {
-            return true;
-        }
-        if rejected {
+            .any(|member| self.takes(member, pool, asked, rejudge, plain, &mut rejected));
+        if !ok && rejected {
             self.note_binding_hit();
         }
-        false
+        ok
     }
 }
 

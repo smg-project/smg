@@ -90,6 +90,9 @@ pub(crate) trait Room {
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool;
+    fn arrives_binding(&self, part: Part, pools: u8, band: i32, flags: (bool, bool)) -> bool {
+        !flags.0 && self.arrives(part, pools, band)
+    }
     /// Ends a turn taken by [`Self::book`].
     fn unbook(&self, part: Part, pools: u8);
     fn unbook_quiet(&self, part: Part, pools: u8) {
@@ -153,6 +156,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).arrives(part, pools, band)
+    }
+
+    fn arrives_binding(&self, part: Part, pools: u8, band: i32, flags: (bool, bool)) -> bool {
+        (**self).arrives_binding(part, pools, band, flags)
     }
 
     fn measure(&self, band: i32) -> Measure {
@@ -358,6 +365,9 @@ pub(crate) trait Rooms {
     fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
     fn refresh_stale_unobservable(&self, _refreshed: &mut FxHashSet<u64>) {}
     fn reads_in_flight(&self) -> bool {
+        false
+    }
+    fn finds_share(&self) -> bool {
         false
     }
 
@@ -3167,7 +3177,12 @@ impl Tickets {
             // Set the flag first: a load report that frees capacity after the test below
             // reads it and wakes the order.
             room.waits(true);
-            if !ahead && room.arrives(asked.part, asked.pools, asked.band) {
+            let arrived = if rooms.finds_share() {
+                Self::arrives_binding(room, asked, [ahead, !file.closed, full, returned, owed])
+            } else {
+                !ahead && room.arrives(asked.part, asked.pools, asked.band)
+            };
+            if arrived {
                 room.waits(first.is_some());
                 break 'admit Admitted::Arrived {
                     booked: Some((asked.part, asked.pools)),
@@ -3348,6 +3363,16 @@ impl Tickets {
         drop(locked);
         self.seek_deferred(deferred_left, now);
         (answer, taken_paid)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arrives_binding(room: &dyn Room, asked: &Asked<'_>, f: [bool; 5]) -> bool {
+        let own = asked
+            .ticket
+            .is_some_and(|id| unanswered(id) && asked.minted_under == LeaseId::OWN);
+        let rec = f[1] && !own && !if f[2] || !asked.holds { f[3] } else { f[4] };
+        room.arrives_binding(asked.part, asked.pools, asked.band, (f[0], rec))
     }
 
     /// The rest of a filing under entries that may evict (`can_preempt`), after
@@ -4542,6 +4567,10 @@ impl Rooms for InForce {
             .engine()
             .admitted()
             .is_some_and(|admitted| admitted.reads_in_flight())
+    }
+
+    fn finds_share(&self) -> bool {
+        self.spec.engine().finds_share
     }
 
     fn number(&self) -> u64 {

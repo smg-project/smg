@@ -5195,6 +5195,132 @@ fn request_room_rejects_uncapped_request_while_invalidated_during_restate_window
     );
 }
 
+#[test]
+fn invalidated_request_rooms_preserve_refusal_without_binding_hit() {
+    use std::sync::{atomic::Ordering::SeqCst, Barrier};
+
+    use super::BandTerms;
+    use crate::document::spec::QueueOrder;
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: None,
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    }));
+    let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&sent));
+    rule.request_terms = super::RequestTerms {
+        prompt: 0.0,
+        output: 1.0,
+    };
+    let entries = BandEntries::of([BandTerms {
+        bands: (i32::MIN, -1),
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    }]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let worker = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+
+    let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let admitted_bg = Arc::clone(&admitted);
+    let worker_bg = Arc::clone(&worker);
+    let handle = thread::spawn(move || {
+        let snap = LoadSnapshot::from_loads_for_test(vec![(
+            worker_bg.url().to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        )]);
+        look::at_the_look(move || {
+            entered_bg.wait();
+            release_bg.wait();
+        });
+        admitted_bg.reported(&snap, &clock, t0 + Duration::from_millis(1));
+    });
+
+    entered.wait();
+    assert_eq!(since.load.restating.load(SeqCst) & 1, 1);
+    since.sent(
+        Part {
+            tokens: 700,
+            uncached: 0,
+            output: 0,
+        },
+        0,
+    );
+    let verdict_during = admitted
+        .verdicts(&lim, None)
+        .for_request(100, 0)
+        .overloaded(Role::Single, (id, 0));
+    let binding_after_verdict = admitted.found_binding();
+    release.wait();
+    handle.join().expect("restate thread");
+
+    assert_eq!(
+        verdict_during,
+        Some(true),
+        "invalidated room during restate must still refuse uncapped request"
+    );
+    assert_eq!(
+        binding_after_verdict,
+        (0, false),
+        "invalidated room during restate must not record binding evidence in RequestVerdicts"
+    );
+
+    // Steady even turn with invalidated room (post-restate pre-stabilize window) on booked::taken_on.
+    let small = Part {
+        tokens: 0,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(lim.taken_on(0, (0, small), false));
+    since.invalidate_rooms();
+    assert!(
+        !lim.taken_on(0, (0, small), false),
+        "invalidated room must still refuse in booked::taken_on"
+    );
+    assert_eq!(
+        admitted.found_binding(),
+        (0, false),
+        "invalidated room must not record binding evidence in booked::taken_on"
+    );
+
+    // Once finite room (300) is republished, a genuine 400-token refusal records binding evidence.
+    since.publish_request_room();
+    let over_req = Part {
+        tokens: 0,
+        uncached: 0,
+        output: 400,
+    };
+    assert!(!lim.taken_on(0, (0, over_req), false));
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "finite room exhaustion must still record binding evidence in booked::taken_on"
+    );
+}
+
 fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
     use serde_json::json;
 
