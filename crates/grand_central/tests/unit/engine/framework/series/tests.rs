@@ -343,3 +343,197 @@ fn the_sheds_are_told_by_their_reason_in_lower_case_and_by_their_name() {
         ]
     );
 }
+
+type LoadLimitRow<'a> = ((&'a str, &'a str, &'a str, usize), f64, (u32, u32));
+
+fn reference_load_limit_and_limit_page(
+    load_limits: &[LoadLimitRow<'_>],
+    limits: &[((&str, usize), &Counts)],
+) -> String {
+    let mut use_rows = String::new();
+    let mut workers_rows = String::new();
+    let mut without_rows = String::new();
+    for &((admission, model, role, load_limit), ratio_val, (workers, without_window)) in load_limits
+    {
+        let labels = format!(
+            "{{admission=\"{}\",model=\"{}\",role=\"{role}\",load_limit=\"{load_limit}\"}}",
+            escaped(admission),
+            escaped(model)
+        );
+        let _ = writeln!(use_rows, "{}{labels} {ratio_val}", LOAD_LIMIT_USE.name);
+        let _ = writeln!(
+            workers_rows,
+            "{}{labels} {workers}",
+            LOAD_LIMIT_WORKERS.name
+        );
+        let _ = writeln!(
+            without_rows,
+            "{}{labels} {without_window}",
+            LOAD_LIMIT_WITHOUT_WINDOW.name
+        );
+    }
+
+    let mut req_rows = String::new();
+    let mut counter_rows = String::new();
+    let mut token_rows = String::new();
+    for &((admission, limit), counts) in limits {
+        let admission = escaped(admission);
+        for (place, (result, count)) in RESULTS.into_iter().zip(counts.results).enumerate() {
+            let row = format!(
+                "{}{{admission=\"{admission}\",rate_limit=\"{limit}\",result=\"{result}\"",
+                LIMIT_REQUESTS.name
+            );
+            let Some(by_amount) = counts.by_amount(place) else {
+                let _ = writeln!(req_rows, "{row}}} {count}");
+                continue;
+            };
+            for (amount, count) in by_amount {
+                let amount = amount.as_str();
+                let _ = writeln!(req_rows, "{row},amount=\"{amount}\"}} {count}");
+            }
+        }
+        let _ = writeln!(
+            counter_rows,
+            "{}{{admission=\"{admission}\",rate_limit=\"{limit}\"}} {}",
+            LIMIT_COUNTERS.name, counts.counters
+        );
+        for (kind, count) in KINDS.into_iter().zip(counts.told.into_iter().flatten()) {
+            let _ = writeln!(
+                token_rows,
+                "{}{{admission=\"{admission}\",rate_limit=\"{limit}\",kind=\"{kind}\"}} {count}",
+                LIMIT_TOKENS.name
+            );
+        }
+    }
+
+    let mut out = String::new();
+    for (family, body) in [
+        (LOAD_LIMIT_USE, use_rows),
+        (LOAD_LIMIT_WORKERS, workers_rows),
+        (LOAD_LIMIT_WITHOUT_WINDOW, without_rows),
+        (LIMIT_REQUESTS, req_rows),
+        (LIMIT_COUNTERS, counter_rows),
+        (LIMIT_TOKENS, token_rows),
+    ] {
+        if body.is_empty() {
+            continue;
+        }
+        let Family { name, kind, help } = family;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        out.push_str(&body);
+    }
+    out
+}
+
+#[test]
+fn load_limit_and_limit_match_format_reference_across_interleaved_rows() {
+    let load_limits = [
+        (
+            (
+                "very-long-admission-name-for-scratch-growth",
+                "org/long-model-name-with-suffix",
+                "prefill",
+                0,
+            ),
+            0.75,
+            (8, 2),
+        ),
+        (("s", "m", "decode", 1), 1.5, (3, 0)),
+        (("a\"b\\c\nd", "mod\"x\\y\nz", "encoders", 2), 0.0, (0, 0)),
+        (("chat", "qwen", "single", 3), 1.0, (4, 4)),
+    ];
+    let counts_a = Counts {
+        results: [12, 5, 3, 1, 2],
+        refused: [1, 0, 2, 1, 0, 1],
+        would_refuse: [2, 0, 0, 1, 0, 0],
+        states: [true, false, true, true, false, true],
+        counters: 42,
+        told: Some([100, 2_000, 50]),
+    };
+    let counts_b = Counts {
+        results: [4, 0, 1, 0, 0],
+        refused: [0; 6],
+        would_refuse: [1, 0, 0, 0, 0, 0],
+        states: [true, false, false, false, false, false],
+        counters: 7,
+        told: None,
+    };
+    let counts_c = Counts {
+        results: [9, 2, 0, 4, 1],
+        refused: [1, 1, 0, 0, 0, 0],
+        would_refuse: [0; 6],
+        states: [true, true, false, false, false, false],
+        counters: 128,
+        told: Some([0, 99, 1]),
+    };
+    let limits = [
+        (
+            ("very-long-admission-name-for-scratch-growth", 0),
+            &counts_a,
+        ),
+        (("s", 1), &counts_b),
+        (("a\"b\\c\nd", 2), &counts_c),
+    ];
+
+    let mut text = Text::default();
+    text.load_limit(load_limits[0].0, load_limits[0].1, load_limits[0].2);
+    text.limit(limits[0].0, limits[0].1);
+    text.load_limit(load_limits[1].0, load_limits[1].1, load_limits[1].2);
+    text.limit(limits[1].0, limits[1].1);
+    text.load_limit(load_limits[2].0, load_limits[2].1, load_limits[2].2);
+    text.limit(limits[2].0, limits[2].1);
+    text.load_limit(load_limits[3].0, load_limits[3].1, load_limits[3].2);
+
+    let mut actual = String::new();
+    text.write(&mut actual);
+    let expected = reference_load_limit_and_limit_page(&load_limits, &limits);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn label_scratch_is_reused_without_reallocating_across_rows() {
+    let mut text = Text::default();
+    text.scratch.reserve(256);
+    let scratch_ptr = text.scratch.as_ptr();
+    let scratch_cap = text.scratch.capacity();
+    assert!(scratch_cap >= 256);
+
+    let names: Vec<String> = (0..32).map(|i| format!("adm-{i}")).collect();
+    let models: Vec<String> = (0..32).map(|i| format!("model-{i}")).collect();
+    let roles = ["single", "prefill", "decode", "encoders"];
+    let counts = Counts {
+        results: [10, 3, 2, 1, 0],
+        refused: [2, 1, 0, 0, 0, 0],
+        would_refuse: [1, 1, 0, 0, 0, 0],
+        states: [true, true, false, false, false, false],
+        counters: 16,
+        told: Some([10, 20, 30]),
+    };
+
+    let mut load_limits = Vec::with_capacity(32);
+    let mut limits = Vec::with_capacity(32);
+    for i in 0..32 {
+        let ll = (
+            (names[i].as_str(), models[i].as_str(), roles[i % 4], i),
+            i as f64 / 32.0,
+            (i as u32 + 1, (i % 3) as u32),
+        );
+        text.load_limit(ll.0, ll.1, ll.2);
+        assert!(!text.scratch.is_empty());
+        assert_eq!(text.scratch.as_ptr(), scratch_ptr);
+        assert_eq!(text.scratch.capacity(), scratch_cap);
+        load_limits.push(ll);
+
+        let lim = ((names[i].as_str(), i), &counts);
+        text.limit(lim.0, lim.1);
+        assert!(!text.scratch.is_empty());
+        assert_eq!(text.scratch.as_ptr(), scratch_ptr);
+        assert_eq!(text.scratch.capacity(), scratch_cap);
+        limits.push(lim);
+    }
+
+    let mut actual = String::new();
+    text.write(&mut actual);
+    let expected = reference_load_limit_and_limit_page(&load_limits, &limits);
+    assert_eq!(actual, expected);
+}
