@@ -224,7 +224,7 @@ pub(super) async fn gateway_app_with(
         .disable_retries()
         .build_unchecked();
     let (queue_size, queue_timeout) = (
-        config.queue_size,
+        config.effective_queue_size(),
         Duration::from_secs(config.queue_timeout_secs),
     );
     let app_context = grpc_test_context_with_tokenizer(config, model, tokenizer).await;
@@ -244,7 +244,7 @@ pub(super) async fn gateway_app_with(
         .worker_registry
         .register(Arc::clone(&worker))
         .expect("register the worker");
-    let router = RouterFactory::create_router(&app_context)
+    let router = Box::pin(RouterFactory::create_router(&app_context))
         .await
         .expect("gRPC router");
     let app_state = Arc::new(AppState {

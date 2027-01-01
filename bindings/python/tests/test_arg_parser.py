@@ -1716,6 +1716,10 @@ class TestParseRouterArgs:
         assert router_args.queue_timeout_secs == 120
         assert router_args.rate_limit_tokens_per_second == 100
 
+        assert parse_router_args([]).queue_size is None
+        assert parse_router_args(["--queue-size", "0"]).queue_size == 0
+        assert parse_router_args(["--queue-size", "100"]).queue_size == 100
+
     def test_parse_health_check_args(self):
         """Test parsing health check arguments."""
         args = [

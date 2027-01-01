@@ -1481,7 +1481,7 @@ impl ConfigValidator {
             ));
         }
 
-        if config.queue_size > 0 && config.queue_timeout_secs == 0 {
+        if config.effective_queue_size() > 0 && config.queue_timeout_secs == 0 {
             return Err(ConfigError::invalid_value(
                 "queue_timeout_secs",
                 config.queue_timeout_secs,

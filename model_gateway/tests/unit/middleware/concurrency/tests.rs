@@ -1345,3 +1345,122 @@ async fn a_request_refused_after_its_wait_leaves_the_queue_before_its_body_ends(
     let response = refused.await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test parks queued requests in background tasks while asserting shedding"
+)]
+async fn auto_bound_default_queue_sheds_past_ten_waiters() {
+    let mut config = RouterConfig::default();
+    config.health_check.disable_health_check = true;
+    let queue_size = config.effective_queue_size();
+    assert_eq!(queue_size, 10);
+    let queue_timeout = Duration::from_secs(config.queue_timeout_secs);
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    ctx.worker_registry
+        .register(ready_window_worker("http://w1:8000", Some(10)))
+        .expect("register");
+    let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
+    wait_for_tokens(bucket, 9.0).await;
+
+    let queue = (queue_size > 0).then(|| Arc::new(AdmissionQueue::new(queue_size, queue_timeout)));
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router: Arc::new(Gateway::new(ctx.worker_registry.clone())),
+        probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+        context: Arc::clone(&ctx),
+        admission_queue: queue.clone(),
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = echo_app(state);
+    let held: Vec<_> = (0..9)
+        .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("auto-bound permit"))
+        .collect();
+    assert!(TokenPermit::try_acquire(Arc::clone(bucket), 1.0).is_err());
+
+    let mut waiters = Vec::with_capacity(10);
+    for i in 0..10 {
+        let task = tokio::spawn(
+            app.clone()
+                .oneshot(echo_request(Body::from(format!("w{i}")))),
+        );
+        wait_for_bucket_waiters(bucket, i + 1).await;
+        waiters.push(task);
+    }
+
+    let overflow = tokio::time::timeout(
+        Duration::from_millis(200),
+        app.clone().oneshot(echo_request(Body::from("overflow"))),
+    )
+    .await
+    .expect("11th waiter past auto-bound default queue must shed immediately, not park")
+    .unwrap();
+    assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        overflow.headers().get(RETRY_AFTER).unwrap(),
+        &HeaderValue::from(SHED_RETRY_AFTER_SECS)
+    );
+
+    drop(held);
+    for (i, waiter) in waiters.into_iter().enumerate() {
+        let resp = waiter.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "waiter {i}");
+    }
+    wait_for_slots(queue.as_ref().unwrap(), 10).await;
+
+    let mut zero_cfg = RouterConfig {
+        queue_size: Some(0),
+        ..RouterConfig::default()
+    };
+    zero_cfg.health_check.disable_health_check = true;
+    assert_eq!(zero_cfg.effective_queue_size(), 0);
+    let zero_ctx = Arc::new(
+        AppContext::from_config(zero_cfg, 30, None, None)
+            .await
+            .expect("zero-queue context"),
+    );
+    zero_ctx
+        .worker_registry
+        .register(ready_window_worker("http://w1:8000", Some(10)))
+        .expect("register");
+    let zero_bucket = zero_ctx.rate_limiter.as_ref().expect("rate limiter");
+    wait_for_tokens(zero_bucket, 9.0).await;
+    let zero_held: Vec<_> = (0..9)
+        .map(|_| TokenPermit::try_acquire(Arc::clone(zero_bucket), 1.0).expect("permit"))
+        .collect();
+    let zero_app = echo_app(test_app_state(Arc::clone(zero_bucket), None));
+    let rejected = zero_app
+        .oneshot(echo_request(Body::from("immediate-shed")))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(zero_held);
+
+    let explicit_100 = RouterConfig {
+        queue_size: Some(100),
+        ..RouterConfig::default()
+    };
+    let q100 = AdmissionQueue::new(
+        explicit_100.effective_queue_size(),
+        Duration::from_secs(explicit_100.queue_timeout_secs),
+    );
+    assert_eq!(q100.slots.available_permits(), 100);
+
+    let fixed_bound = RouterConfig {
+        max_concurrent_requests: 500,
+        ..RouterConfig::default()
+    };
+    let q_fixed = AdmissionQueue::new(
+        fixed_bound.effective_queue_size(),
+        Duration::from_secs(fixed_bound.queue_timeout_secs),
+    );
+    assert_eq!(q_fixed.slots.available_permits(), 100);
+}

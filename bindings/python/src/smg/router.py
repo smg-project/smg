@@ -470,7 +470,8 @@ class Router:
             mean; fallback 1024/core, min 4096, when none reports, multi-model,
             labeled pools, holding spec, or controller); 0 = off. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
-            (0 = no queue, return 429 immediately). Default: 100
+            (0 = no queue, return 429 immediately; None defaults to 10 under automatic
+            admission bounding and 100 otherwise). Default: None
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue
             before timing out. Default: 60
         rate_limit_tokens_per_second: Sustained admission rate (requests per

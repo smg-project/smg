@@ -2930,13 +2930,14 @@ async fn startup_with_inner(
     }
 
     let admission_queue =
-        if app_context.rate_limiter.is_some() && config.router_config.queue_size > 0 {
+        if app_context.rate_limiter.is_some() && config.router_config.effective_queue_size() > 0 {
+            let queue_size = config.router_config.effective_queue_size();
             debug!(
                 "Admission queue enabled (size: {}, timeout: {}s)",
-                config.router_config.queue_size, config.router_config.queue_timeout_secs
+                queue_size, config.router_config.queue_timeout_secs
             );
             Some(Arc::new(AdmissionQueue::new(
-                config.router_config.queue_size,
+                queue_size,
                 Duration::from_secs(config.router_config.queue_timeout_secs),
             )))
         } else {

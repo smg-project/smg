@@ -706,7 +706,7 @@ class RouterArgs:
     prometheus_host: str | None = None
     prometheus_port: int | None = None
     # Queue size for pending requests when max concurrent limit reached
-    queue_size: int = 100
+    queue_size: int | None = None
     # Maximum time (in seconds) a request can wait in queue before timing out
     queue_timeout_secs: int = 60
     # Sustained admission rate (requests per second), bursting up to
@@ -2692,7 +2692,8 @@ class RouterArgs:
             default=RouterArgs.queue_size,
             help=(
                 "Queue size for pending requests when max concurrent limit reached"
-                " (0 = no queue, return 429 immediately)"
+                " (0 = no queue, return 429 immediately; defaults to 10 when"
+                " automatic admission bounding is enabled, 100 otherwise)"
             ),
         )
         rate_limit_group.add_argument(
