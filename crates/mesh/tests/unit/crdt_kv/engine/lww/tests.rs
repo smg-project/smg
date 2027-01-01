@@ -143,3 +143,136 @@ fn gc_tombstones_defers_purge_when_writer_arrives_before_metadata_removal() {
         );
     }
 }
+
+fn fallbacks_during<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    let lock_before = KEY_LOCK_ENTRY_FALLBACKS.with(std::cell::Cell::get);
+    let meta_before = METADATA_ENTRY_FALLBACKS.with(std::cell::Cell::get);
+    let out = f();
+    let lock_after = KEY_LOCK_ENTRY_FALLBACKS.with(std::cell::Cell::get);
+    let meta_after = METADATA_ENTRY_FALLBACKS.with(std::cell::Cell::get);
+    (out, lock_after - lock_before, meta_after - meta_before)
+}
+
+#[test]
+fn existing_key_writes_and_merges_skip_entry_fallbacks_and_preserve_lww_parity() {
+    let engine = new_engine();
+    let peer_a = ReplicaId::new();
+    let peer_b = ReplicaId::new();
+
+    let (prev, lk, md) = fallbacks_during(|| engine.put_local("k", b"v1".to_vec()));
+    assert_eq!((prev, lk, md), (None, 1, 1));
+
+    let (prev, lk, md) = fallbacks_during(|| engine.put_local("k", b"v2".to_vec()));
+    assert_eq!((prev, lk, md), (Some(b"v1".to_vec()), 0, 0));
+    assert_eq!(engine.get("k"), Some(b"v2".to_vec()));
+
+    let (diff, lk, md) = fallbacks_during(|| {
+        engine.apply_remote_ops(vec![
+            Operation::insert("k".to_string(), b"r100".to_vec(), 100, peer_a),
+            Operation::insert("k".to_string(), b"r50".to_vec(), 50, peer_b),
+        ])
+    });
+    assert_eq!((lk, md), (0, 0));
+    assert_eq!(engine.get("k"), Some(b"r100".to_vec()));
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].value, Some(b"r100".to_vec()));
+
+    let (accepted, _, md) = fallbacks_during(|| engine.record_insert_metadata("k", 100, peer_a));
+    assert_eq!((accepted, md), (false, 0));
+
+    let (accepted, _, md) = fallbacks_during(|| engine.record_remove_metadata("k", 100, peer_a));
+    assert_eq!((accepted, md), (true, 0));
+
+    let (accepted, _, md) = fallbacks_during(|| engine.record_remove_metadata("k", 100, peer_a));
+    assert_eq!((accepted, md), (false, 0));
+
+    let (accepted, _, md) = fallbacks_during(|| engine.record_remove_metadata("k", 90, peer_b));
+    assert_eq!((accepted, md), (false, 0));
+
+    let (accepted, _, md) = fallbacks_during(|| engine.record_remove_metadata("k", 120, peer_b));
+    assert_eq!((accepted, md), (true, 0));
+
+    let (accepted, _, md) = fallbacks_during(|| engine.record_insert_metadata("k", 120, peer_b));
+    assert_eq!((accepted, md), (false, 0));
+
+    let ((), lk, md) = fallbacks_during(|| engine.apply_insert("k", b"r150".to_vec(), 150, peer_b));
+    assert_eq!((lk, md), (0, 0));
+    assert_eq!(engine.get("k"), Some(b"r150".to_vec()));
+
+    engine.clock.update(150);
+    let (removed, lk, md) = fallbacks_during(|| engine.delete_local("k"));
+    assert_eq!((removed, lk, md), (Some(b"r150".to_vec()), 0, 0));
+    assert!(!engine.key_locks.contains_key("k"));
+
+    let (prev, lk, md) = fallbacks_during(|| engine.put_local("k", b"revived".to_vec()));
+    assert_eq!((prev, lk, md), (None, 1, 0));
+    assert_eq!(engine.get("k"), Some(b"revived".to_vec()));
+
+    let (removed, lk, md) = fallbacks_during(|| engine.delete_local("never-seen"));
+    assert_eq!((removed, lk, md), (None, 1, 1));
+    assert!(!engine.key_locks.contains_key("never-seen"));
+}
+
+#[test]
+fn concurrent_insert_remove_and_gc_preserve_lock_reuse_and_lww_convergence() {
+    use std::sync::Barrier;
+
+    let engine = Arc::new(new_engine());
+    engine.put_local("hot", b"init".to_vec());
+
+    let barrier = Arc::new(Barrier::new(4));
+    std::thread::scope(|scope| {
+        for tid in 0..4u64 {
+            let eng = Arc::clone(&engine);
+            let bar = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let peer = ReplicaId::new();
+                bar.wait();
+                for step in 1..=128u64 {
+                    match tid {
+                        0 => {
+                            let _ = eng.put_local("hot", format!("p{step}").into_bytes());
+                        }
+                        1 => {
+                            if step % 2 == 0 {
+                                let _ = eng.delete_local("hot");
+                            } else {
+                                let lock = eng.key_lock_for("hot");
+                                eng.try_cleanup_key_lock("hot", &lock);
+                            }
+                        }
+                        2 => {
+                            let ts = step * 3;
+                            let _ = eng.apply_remote_ops(vec![
+                                Operation::insert("hot".to_string(), b"rem".to_vec(), ts, peer),
+                                Operation::remove("hot".to_string(), ts.saturating_sub(1), peer),
+                            ]);
+                        }
+                        _ => {
+                            let _ = eng.gc_tombstones(Duration::ZERO);
+                            let _ = eng.get("hot");
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let meta_is_live = engine.metadata.get("hot").is_some_and(|versions| {
+        versions
+            .iter()
+            .max_by_key(|v| v.version_key())
+            .is_some_and(|winner| !winner.is_tombstone)
+    });
+    assert_eq!(
+        engine.store.contains_key("hot"),
+        meta_is_live,
+        "store presence must match winning LWW metadata after concurrent access"
+    );
+
+    let _ = engine.delete_local("hot");
+    assert!(!engine.key_locks.contains_key("hot"));
+    assert_eq!(engine.gc_tombstones(Duration::ZERO), 1);
+    assert!(!engine.metadata.contains_key("hot"));
+    assert!(!engine.store.contains_key("hot"));
+}

@@ -67,6 +67,12 @@ impl ValueMetadata {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static KEY_LOCK_ENTRY_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static METADATA_ENTRY_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct LwwEngine {
     store: KvStore,
     metadata: Arc<DashMap<String, Vec<ValueMetadata>>>,
@@ -89,6 +95,11 @@ impl LwwEngine {
     }
 
     fn key_lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.key_locks.get(key) {
+            return Arc::clone(lock.value());
+        }
+        #[cfg(test)]
+        KEY_LOCK_ENTRY_FALLBACKS.with(|c| c.set(c.get() + 1));
         self.key_locks
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -125,64 +136,41 @@ impl LwwEngine {
         }
     }
 
-    fn record_insert_metadata(&self, key: &str, timestamp: u64, replica_id: ReplicaId) -> bool {
-        let new_metadata = ValueMetadata::new(timestamp, replica_id);
-        match self.metadata.entry(key.to_string()) {
-            MapEntry::Occupied(mut entry) => {
-                let versions = entry.get_mut();
-                let has_existing_entry = versions
-                    .iter()
-                    .any(|v| v.matches_version(timestamp, replica_id));
-                if has_existing_entry {
-                    Self::compact_key_metadata(versions);
-                    return false;
-                }
-                let current_winner = versions.iter().max_by_key(|v| v.version_key());
-                if current_winner.is_some_and(|winner| winner.is_newer_than(timestamp, replica_id))
-                {
-                    Self::compact_key_metadata(versions);
-                    return false;
-                }
-                versions.push(new_metadata);
+    fn record_metadata(&self, key: &str, candidate: ValueMetadata) -> bool {
+        let apply = |versions: &mut Vec<ValueMetadata>, candidate: ValueMetadata| {
+            let (ts, replica_id) = candidate.version_key();
+            let duplicate = versions.iter().any(|v| {
+                (!candidate.is_tombstone || v.is_tombstone) && v.matches_version(ts, replica_id)
+            });
+            if duplicate || versions.iter().any(|v| v.is_newer_than(ts, replica_id)) {
                 Self::compact_key_metadata(versions);
-                true
+                return false;
             }
+            versions.push(candidate);
+            Self::compact_key_metadata(versions);
+            true
+        };
+        if let Some(mut versions) = self.metadata.get_mut(key) {
+            return apply(&mut versions, candidate);
+        }
+        #[cfg(test)]
+        METADATA_ENTRY_FALLBACKS.with(|c| c.set(c.get() + 1));
+        match self.metadata.entry(key.to_string()) {
+            MapEntry::Occupied(mut entry) => apply(entry.get_mut(), candidate),
             MapEntry::Vacant(entry) => {
-                entry.insert(vec![new_metadata]);
+                // Even an unseen key needs a tombstone to suppress delayed older inserts.
+                entry.insert(vec![candidate]);
                 true
             }
         }
     }
 
+    fn record_insert_metadata(&self, key: &str, timestamp: u64, replica_id: ReplicaId) -> bool {
+        self.record_metadata(key, ValueMetadata::new(timestamp, replica_id))
+    }
+
     fn record_remove_metadata(&self, key: &str, timestamp: u64, replica_id: ReplicaId) -> bool {
-        let tombstone = ValueMetadata::tombstone(timestamp, replica_id);
-        match self.metadata.entry(key.to_string()) {
-            MapEntry::Occupied(mut entry) => {
-                let versions = entry.get_mut();
-                let has_existing_entry = versions
-                    .iter()
-                    .any(|v| v.is_tombstone && v.matches_version(timestamp, replica_id));
-                if has_existing_entry {
-                    Self::compact_key_metadata(versions);
-                    return false;
-                }
-                let has_newer_version = versions
-                    .iter()
-                    .any(|v| v.is_newer_than(timestamp, replica_id));
-                if has_newer_version {
-                    Self::compact_key_metadata(versions);
-                    return false;
-                }
-                versions.push(tombstone);
-                Self::compact_key_metadata(versions);
-                true
-            }
-            MapEntry::Vacant(entry) => {
-                // Even an unseen key needs a tombstone to suppress delayed older inserts.
-                entry.insert(vec![tombstone]);
-                true
-            }
-        }
+        self.record_metadata(key, ValueMetadata::tombstone(timestamp, replica_id))
     }
 
     fn apply_insert(&self, key: &str, value: Vec<u8>, timestamp: u64, replica_id: ReplicaId) {
