@@ -18,11 +18,13 @@ use tracing::{info, warn};
 
 use super::{
     job_queue::Job,
-    steps::local::{
-        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
-        ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    steps::{
+        local::{
+            submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+            ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+        },
+        shared::sync_pd_runtime,
     },
-    steps::shared::sync_pd_runtime,
     tokenizer_registration::{
         DeferredReadyRecovery, PendingReadyRecovery, TokenizerCandidate, TokenizerConfigRequest,
     },

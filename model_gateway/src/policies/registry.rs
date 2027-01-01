@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
     sync::{
-        atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, LazyLock, OnceLock, Weak,
     },
     time::Duration,
@@ -959,6 +959,7 @@ impl EngineHost {
             warn!("Grand Central is already set: the second one is not taken");
             self.refresh_text_needs();
         } else {
+            self.labels.host().init_limits(&engine.spec());
             self.read_spec_again(engine);
         }
     }
@@ -1089,7 +1090,7 @@ impl EngineHost {
         let callers = Arc::clone(&self.callers);
         let joining = move |labels: &_, pd, generation| {
             let made = respec(labels, pd, generation);
-            made.inspect(|(_, spec)| join_needs([&text, &pairs], &callers, spec))
+            made.inspect(|(_, spec, _)| join_needs([&text, &pairs], &callers, spec))
         };
         let (trees, keep) = (
             Arc::clone(&self.lent_trees),
@@ -1350,11 +1351,13 @@ impl PolicyRegistry {
         }
     }
 
-    pub(crate) fn refresh_pd_runtime(&self) -> Option<&[AtomicU64; 2]> {
-        let gens = (!self.classic).then(|| self.host.labels.host().stream_gens())??;
-        self.host
-            .relabelled(|l, e| l.refresh(e, || l.host().pd_runtime_changed()));
-        Some(gens)
+    pub(crate) fn pd_sync(&self, refresh: bool) -> Option<&labels::StreamSync> {
+        let sync = (!self.classic).then(|| self.host.labels.host().stream_sync())??;
+        if refresh {
+            self.host
+                .relabelled(|l, e| l.refresh(e, || l.host().pd_changed()));
+        }
+        Some(sync)
     }
 
     /// The policy kept for `model_id`, or `None` when the model has none.
@@ -5515,12 +5518,12 @@ mod tests {
         let overtakes = Arc::clone(&overtaken);
         let respec: labels::Respec = Box::new(move |labels, _, generation| {
             let preset = labels.values().next();
-            let made = build(preset.map_or("round_robin", String::as_str), generation);
+            let (doc, spec) = build(preset.map_or("round_robin", String::as_str), generation);
             if overtakes.load(Ordering::Relaxed) {
                 let ahead = build("round_robin", generation + 1).1;
                 engine.apply(ahead).expect("a later generation");
             }
-            Ok(made)
+            Ok((doc, spec, None))
         });
         reg.set_respec(respec, Arc::new(WorkerRegistry::new()));
         let steps = Steps(reg.clone(), Arc::default());

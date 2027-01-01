@@ -7,6 +7,7 @@ use smg_worker::{
     labels::{shadow_set, SHADOW_LABEL},
     registry::WorkerOrigin,
 };
+use tokio::{runtime::Handle, task::JoinHandle};
 use tracing::{debug, warn};
 use wfaas::{
     StepExecutor, StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult,
@@ -93,15 +94,26 @@ pub(crate) async fn follow_spec(
     }
 }
 
-pub(crate) async fn sync_pd_runtime(app: &AppContext) {
-    if let Some([applied, reconciled]) = app.policy_registry.refresh_pd_runtime() {
-        while applied.load(Ordering::Acquire) > reconciled.load(Ordering::Acquire) {
-            let target = applied.load(Ordering::Acquire);
-            if let (Some(e), Some(l)) = (&app.kv_event_monitor, &app.worker_monitor) {
-                follow_spec(e, l, &app.policy_registry, &app.worker_registry).await;
+fn spawn_pd_sync(app: &AppContext, refresh: bool) -> Option<JoinHandle<()>> {
+    let ([a, r], _) = app.policy_registry.pd_sync(refresh)?;
+    (a.load(Ordering::Acquire) > r.load(Ordering::Acquire)).then_some(())?;
+    let (e, l) = (app.kv_event_monitor.clone()?, app.worker_monitor.clone()?);
+    let (p, w) = (app.policy_registry.clone(), app.worker_registry.clone());
+    Some(Handle::try_current().ok()?.spawn(async move {
+        if let Some(([a, r], lock)) = p.pd_sync(false) {
+            let _g = lock.lock().await;
+            while a.load(Ordering::Acquire) > r.load(Ordering::Acquire) {
+                let g = a.load(Ordering::Acquire);
+                follow_spec(&e, &l, &p, &w).await;
+                r.fetch_max(g, Ordering::Release);
             }
-            reconciled.fetch_max(target, Ordering::Release);
         }
+    }))
+}
+
+pub(crate) async fn sync_pd_runtime(app: &AppContext) {
+    if let Some(task) = spawn_pd_sync(app, true) {
+        let _ = task.await;
     }
 }
 
@@ -121,6 +133,7 @@ impl Drop for RetireUnstartedStalls<'_> {
         if !self.1.is_empty() {
             retire_unstarted_stalls(self.0, self.1);
         }
+        let _ = spawn_pd_sync(self.0, false);
     }
 }
 
@@ -260,7 +273,7 @@ impl UpdatePoliciesStep {
         retire_on_drop: bool,
     ) {
         let mut updated_models = Vec::new();
-        app_context.policy_registry.refresh_pd_runtime();
+        app_context.policy_registry.pd_sync(true);
         let slice = if retire_on_drop { workers } else { &[] };
         let mut unstarted = RetireUnstartedStalls(app_context, slice);
 

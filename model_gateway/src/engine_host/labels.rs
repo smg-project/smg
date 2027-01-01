@@ -9,22 +9,20 @@ use std::{
 
 use parking_lot::Mutex;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, OverloadSwitch, PolicySpec},
     engine::{PolicyLabelHost, PolicyLabels},
 };
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::identity::basic::WorkerType::{Decode, Encode, Prefill};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
 use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
 type Pd = Option<&'static str>;
-
+type RespecOut = Result<(PolicySpec, AppliedSpec, Option<String>), String>;
+pub(crate) type StreamSync = ([AtomicU64; 2], AsyncMutex<()>);
 /// `labels` maps exact model IDs to policy preset names; the last argument is the generation.
-pub(crate) type Respec = Box<
-    dyn Fn(&BTreeMap<String, String>, Pd, u64) -> Result<(PolicySpec, AppliedSpec), String>
-        + Send
-        + Sync,
->;
+pub(crate) type Respec = Box<dyn Fn(&BTreeMap<String, String>, Pd, u64) -> RespecOut + Send + Sync>;
 
 pub(crate) type Labels = PolicyLabels<Host>;
 
@@ -33,22 +31,26 @@ struct Maker {
     workers: Arc<WorkerRegistry>,
     trees: Arc<OnceLock<Arc<LentTrees>>>,
     keep_sent: Arc<AtomicBool>,
-    pd: Mutex<(Pd, Pd)>,
-    stream_gens: [AtomicU64; 2],
+    pd: Mutex<(Pd, Pd, bool, Option<String>)>,
+    stream_sync: StreamSync,
 }
 
 #[derive(Default)]
 pub(crate) struct Host(OnceLock<Maker>);
 
 impl Host {
-    pub(crate) fn pd_runtime_changed(&self) -> bool {
-        self.0
-            .get()
-            .is_some_and(|m| live_pd_runtime(&m.workers) != m.pd.lock().0)
+    pub(crate) fn pd_changed(&self) -> bool {
+        matches!(self.0.get(), Some(m) if pd_runtime(&m.workers) != m.pd.lock().0)
     }
 
-    pub(crate) fn stream_gens(&self) -> Option<&[AtomicU64; 2]> {
-        self.0.get().map(|m| &m.stream_gens)
+    pub(crate) fn stream_sync(&self) -> Option<&StreamSync> {
+        self.0.get().map(|m| &m.stream_sync)
+    }
+
+    pub(crate) fn init_limits(&self, spec: &AppliedSpec) {
+        if let Some(m) = self.0.get() {
+            m.pd.lock().2 = spec.overload_switch() != OverloadSwitch::Off;
+        }
     }
 
     /// A second installation leaves the first in place.
@@ -64,8 +66,8 @@ impl Host {
             workers,
             trees,
             keep_sent,
-            pd: Mutex::new((None, None)),
-            stream_gens: Default::default(),
+            pd: Mutex::new((None, None, false, None)),
+            stream_sync: Default::default(),
         };
         if self.0.set(maker).is_err() {
             warn!("a maker of policy specs is already set: the second one is not taken");
@@ -73,17 +75,12 @@ impl Host {
     }
 }
 
-fn live_pd_runtime(workers: &WorkerRegistry) -> Pd {
-    let mut seen = None;
-    for role in [WorkerType::Encode, WorkerType::Prefill, WorkerType::Decode] {
-        for w in workers.get_by_type(role).iter() {
-            let rt = w.metadata().spec.runtime_type;
-            if *seen.get_or_insert(rt) != rt {
-                return Some("mixed");
-            }
-        }
-    }
-    seen.map(|rt| rt.as_str())
+fn pd_runtime(w: &WorkerRegistry) -> Pd {
+    let lists = [Encode, Prefill, Decode].map(|r| w.get_by_type(r));
+    let mut rts = lists.iter().flat_map(|l| l.iter());
+    let first = rts.next()?.metadata().spec.runtime_type;
+    let mixed = rts.any(|w| w.metadata().spec.runtime_type != first);
+    Some(if mixed { "mixed" } else { first.as_str() })
 }
 
 impl PolicyLabelHost for Host {
@@ -98,10 +95,14 @@ impl PolicyLabelHost for Host {
             debug!("No maker of policy specs is set: a worker's policy label is not applied");
             return None;
         };
-        let pd = live_pd_runtime(&maker.workers);
-        maker.pd.lock().1 = pd;
+        let pd = pd_runtime(&maker.workers);
         let refused = match (maker.respec)(labels, pd, generation) {
-            Ok(made) => return Some(made),
+            Ok((doc, spec, warn)) => {
+                let mut st = maker.pd.lock();
+                let off = spec.overload_switch() == OverloadSwitch::Off;
+                (st.1, st.3) = (pd, warn.filter(|_| off));
+                return Some((doc, spec));
+            }
             Err(refused) => refused,
         };
         match added {
@@ -113,7 +114,7 @@ impl PolicyLabelHost for Host {
                 );
             }
             None => warn!(
-                "The policy spec could not be rebuilt after a worker change, and \
+                "The policy spec is not built again behind a model's last worker, and \
                  the spec in force stays: {refused}"
             ),
         }
@@ -129,20 +130,26 @@ impl PolicyLabelHost for Host {
 
     fn unchanged(&self) {
         if let Some(m) = self.0.get() {
-            let mut pd = m.pd.lock();
-            pd.0 = pd.1;
+            let mut st = m.pd.lock();
+            st.0 = st.1;
         }
     }
 
     fn applied(&self, generation: u64, labels: usize) {
-        self.unchanged();
         if let Some(maker) = self.0.get() {
-            maker.stream_gens[0].fetch_max(generation, Ordering::Release);
+            let mut st = maker.pd.lock();
+            let (warn, had) = (st.3.take(), st.2);
+            (st.0, st.2) = (st.1, warn.is_none());
+            drop(st);
+            if let Some(w) = warn.filter(|_| had) {
+                warn!("Grand Central: {w}");
+            }
+            maker.stream_sync.0[0].fetch_max(generation, Ordering::Release);
             maker.workers.publish_again();
         }
         info!(
             generation,
-            labels, "A policy spec is in force for the current workers"
+            labels, "A policy spec is in force with the policies the workers' labels name"
         );
     }
 

@@ -89,7 +89,7 @@ Add `--policy-spec`, and such a gateway refuses to start: no routing policy plac
 ## Turn it on with no spec
 
 Add `--grand-central on` to your current start line, and keep your routing flags.
-The gateway builds the spec those flags mean, the same one `--print-policy-spec` shows.
+The gateway builds the spec those flags mean, starting from what `--print-policy-spec` shows and updating PD defaults once HTTP or gRPC workers reveal a homogeneous runtime.
 Grand Central then places the gateway's requests.
 The spec states the rule of your flags' policy as a profile: its filters, its scorer and its picker.
 The worker that a request goes to is not promised to be the one that the built-in policy would choose.
@@ -129,7 +129,8 @@ Without one, the gateway writes active thresholds under `worker_load_<plan>`:
 - for `single`, only thresholds you state (or both with `--worker-overload-protection`);
 - for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, the same rule as its pair.
 
-`--print-policy-spec` shows these limits.
+`--print-policy-spec` reflects the runtime only when pinned at startup (ZMQ `--backend` or native SGLang EPD).
+Over HTTP or gRPC, detected runtimes update the spec after workers register, and saving the print as `--policy-spec` pins the printed defaults.
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.

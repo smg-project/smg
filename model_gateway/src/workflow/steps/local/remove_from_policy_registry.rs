@@ -12,12 +12,14 @@ use tracing::{debug, error};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::forget_cache_events::forget_cache_events;
-use crate::workflow::steps::shared::sync_pd_runtime;
 use crate::{
     app_context::AppContext,
     policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
-    workflow::data::{require_app_context, WorkerRemovalWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerRemovalWorkflowData},
+        steps::shared::sync_pd_runtime,
+    },
 };
 
 /// The worker has already left the routing registry before any task waits here.

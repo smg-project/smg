@@ -1493,7 +1493,8 @@ fn engine_aware_pd_defaults_follow_startup_runtime_without_touching_supplied_or_
         score_names(&sglang, "prefill"),
         ["prefix-affinity", "kv-pressure", "least-load"]
     );
-    assert_eq!(score_names(&sglang, "decode"), ["least-load"]);
+    assert!(!sglang.profiles.contains_key("decode"));
+    assert_eq!(score_names(&sglang, "least_load"), ["least-load"]);
 
     let tokenspeed = pd_config(Some(RuntimeType::TokenSpeed))
         .policy_document()

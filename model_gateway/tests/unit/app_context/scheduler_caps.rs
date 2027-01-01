@@ -25,7 +25,7 @@ fn a_spec_rebuilt_after_the_start_holds_the_caps_the_start_read() {
     std::fs::remove_file(&file).expect("the file goes");
     let respec = AppContextBuilder::respec(&config, None, caps);
     let labels = BTreeMap::from([("llama".to_owned(), "round_robin".to_owned())]);
-    let (rebuilt, _) = respec(&labels, None, 7).expect("the labelled spec");
+    let (rebuilt, _, _) = respec(&labels, None, 7).expect("the labelled spec");
     assert_eq!(rebuilt.tenants["auth:acme"].max_priority, Some(-100));
 }
 

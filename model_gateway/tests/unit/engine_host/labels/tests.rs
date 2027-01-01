@@ -1265,12 +1265,13 @@ async fn concurrent_on_worker_added_still_reconciles_pd_streams() {
 }
 
 #[tokio::test]
-async fn cancelled_update_policies_step_still_reconciles_pd_on_next_sync() {
-    use std::{future::Future, task::Context};
+async fn cancelled_update_policies_step_reconciles_pd_without_manual_sync() {
+    use std::{future::Future, task::Context, time::Duration};
 
     use futures::task::noop_waker_ref;
+    use tokio::{task::yield_now, time::timeout};
 
-    use crate::workflow::steps::shared::{sync_pd_runtime, UpdatePoliciesStep};
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
 
     let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
     let sd = make_grpc_worker(
@@ -1312,15 +1313,146 @@ async fn cancelled_update_policies_step_still_reconciles_pd_on_next_sync() {
         );
     }
     drop(step);
+    yield_now().await;
     drop(hold);
-    assert!(monitor.get_indexer("model-d").is_none());
 
-    sync_pd_runtime(&ctx).await;
-    assert!(
-        monitor.get_indexer("model-d").is_some(),
-        "subsequent sync_pd_runtime must reconcile the pending PD generation"
-    );
+    timeout(Duration::from_secs(1), async {
+        while monitor.get_indexer("model-d").is_none() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("detached PD sync must reconcile decode stream without manual sync or another change");
     monitor.stop().await;
+}
+
+#[tokio::test]
+async fn pd_runtime_transition_warns_when_shed_loses_default_limits() {
+    use crate::{
+        app_context::testing::started_app_context,
+        config::RoutingMode,
+        observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
+    };
+
+    let pd_cfg = |startup: Option<RuntimeType>| {
+        let mut cfg = RouterConfig::builder()
+            .mode(RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            })
+            .grpc_connection()
+            .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+            .worker_overload_shed(true)
+            .build_unchecked();
+        cfg.grand_central = true;
+        cfg.enable_igw = true;
+        cfg.startup_worker_runtime_type = startup;
+        cfg
+    };
+    let shed_lines = |logs: &LinesAtWarnOrAbove| -> Vec<String> {
+        logs.lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .filter(|line| line.contains("--worker-overload-shed has no overload limit"))
+            .collect()
+    };
+
+    let ctx = Arc::new(started_app_context(pd_cfg(None)));
+    let logs = LinesAtWarnOrAbove::default();
+    let _guard = test_subscriber(logs.clone());
+
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23101",
+        "model-shed",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sd, None).await;
+    assert_eq!(
+        shed_lines(&logs).len(),
+        1,
+        "transition to SGLang PD must warn when --worker-overload-shed loses default limits"
+    );
+
+    let reg = make_grpc_worker(
+        "grpc://127.0.0.1:23102",
+        "model-labeled",
+        WorkerType::Regular,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, reg, Some("round_robin")).await;
+    assert_eq!(
+        shed_lines(&logs).len(),
+        1,
+        "same-runtime label apply must not duplicate the shed warning"
+    );
+
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23103",
+        "model-shed",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    register_pd_worker(&ctx, Arc::clone(&vp), None).await;
+    assert_eq!(
+        shed_lines(&logs).len(),
+        1,
+        "transition to mixed PD restores default limits and must not warn"
+    );
+
+    remove_pd_worker(&ctx, vp).await;
+    assert_eq!(
+        shed_lines(&logs).len(),
+        2,
+        "returning to homogeneous SGLang PD must warn again"
+    );
+
+    let mut ts_cfg = pd_cfg(None);
+    ts_cfg.enable_igw = false;
+    let ts_ctx = Arc::new(started_app_context(ts_cfg));
+    assert_eq!(
+        shed_lines(&logs).len(),
+        2,
+        "pure PD startup with unknown runtime keeps default limits and must not warn"
+    );
+    let ts_w = make_grpc_worker(
+        "grpc://127.0.0.1:23104",
+        "model-ts",
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        false,
+    );
+    register_pd_worker(&ts_ctx, ts_w, None).await;
+    assert_eq!(
+        shed_lines(&logs).len(),
+        3,
+        "transition to TokenSpeed PD must also warn when --worker-overload-shed loses default limits"
+    );
+
+    let zmq_ctx = Arc::new(started_app_context(pd_cfg(Some(RuntimeType::Sglang))));
+    let after_zmq_start = shed_lines(&logs).len();
+    assert_eq!(
+        after_zmq_start, 4,
+        "startup-pinned SGLang runtime warns once at startup"
+    );
+    let zmq_w = make_grpc_worker(
+        "grpc://127.0.0.1:23105",
+        "model-zmq",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&zmq_ctx, zmq_w, Some("round_robin")).await;
+    assert_eq!(
+        shed_lines(&logs).len(),
+        after_zmq_start,
+        "startup-pinned SGLang runtime must not warn again when SGLang worker registers with a label"
+    );
 }
 
 #[tokio::test]

@@ -105,10 +105,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             .policy_registry
             .init_pd_cache_aware_policies(&prefill_workers, &decode_workers);
 
-        // An update that rebuilt a worker holds a new object under its URL, and the stream must
-        // follow it; last in the step because a restart waits for the old task to end.
-        app_context.policy_registry.refresh_pd_runtime();
+        app_context.policy_registry.pd_sync(true);
         let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
+        // An update that rebuilt a worker holds a new object under its URL, and the stream must
+        // follow it; run near the end because each restart waits for the old task to end.
         for worker in updated_workers {
             pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
             let needs_kv_events = app_context

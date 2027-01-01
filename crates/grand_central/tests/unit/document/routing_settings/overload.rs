@@ -407,7 +407,15 @@ fn engine_aware_pd_defaults_follow_the_pools_runtime() {
         score_names(&sglang, "prefill"),
         ["prefix-affinity", "kv-pressure", "least-load"]
     );
-    assert_eq!(score_names(&sglang, "decode"), ["least-load"]);
+    assert!(!sglang.profiles.contains_key("decode"));
+    assert_eq!(score_names(&sglang, "least_load"), ["least-load"]);
+    assert_eq!(
+        sglang.bindings[0].profile,
+        Some(ProfileNames::Sides(BTreeMap::from([
+            ("prefill".to_owned(), "prefill".to_owned()),
+            ("decode".to_owned(), "least_load".to_owned()),
+        ])))
+    );
     assert_eq!(validated(&sglang).err(), None);
 
     // Explicit --decode-policy and explicit overload flags remain honored on SGLang PD.
@@ -493,7 +501,7 @@ fn engine_aware_pd_defaults_follow_the_pools_runtime() {
         assert_eq!(single, base_single);
     }
 
-    // Non-cache_aware main policy on SGLang PD keeps its own decode profile (kills M5).
+    // Non-cache_aware main policy on SGLang PD keeps its own decode profile.
     let sglang_rr = RoutingSettings {
         policy: at_flag_defaults("round_robin"),
         ..grpc_pd(Some("sglang"))
@@ -504,6 +512,125 @@ fn engine_aware_pd_defaults_follow_the_pools_runtime() {
     assert_eq!(sglang_rr.profiles["decode"].pick, "round-robin".into());
     assert!(sglang_rr.profiles["decode"].score.is_empty());
     assert_eq!(validated(&sglang_rr).err(), None);
+
+    // Unstated defaults stay omitted under --worker-overload-shed on SGLang/TokenSpeed PD,
+    // matching plain single workers; stated thresholds still apply.
+    for runtime in [Some("sglang"), Some("tokenspeed")] {
+        let shed = RoutingSettings {
+            worker_overload_shed: true,
+            ..grpc_pd(runtime)
+        }
+        .policy_document()
+        .expect("shed only on engine-aware PD");
+        assert!(shed.admissions.is_empty());
+        assert_eq!(
+            shed.bindings[0].overload,
+            Some(OverloadSpec {
+                enabled: false,
+                shed_when_all_vetoed: true,
+                ..OverloadSpec::default()
+            })
+        );
+        assert_eq!(validated(&shed).err(), None);
+
+        let shed_stated = RoutingSettings {
+            worker_overload_shed: true,
+            worker_overload_stated: (true, false),
+            ..grpc_pd(runtime)
+        }
+        .policy_document()
+        .expect("shed with stated limit on engine-aware PD");
+        assert!(shed_stated.admissions.contains_key("worker_load_pd_pair"));
+        assert_eq!(
+            shed_stated.bindings[0].overload,
+            Some(OverloadSpec {
+                enabled: true,
+                shed_when_all_vetoed: true,
+                ..OverloadSpec::default()
+            })
+        );
+        assert_eq!(validated(&shed_stated).err(), None);
+    }
+}
+
+#[test]
+fn sglang_pd_decode_shortcut_validates_shared_and_profile_settings() {
+    let base = || RoutingSettings {
+        mode: ModeSettings::EncodePrefillDecode {
+            encode_policy: None,
+            prefill_policy: Some(at_flag_defaults("round_robin")),
+            decode_policy: None,
+        },
+        connection_mode: ConnectionModeSetting::Grpc,
+        policy: at_flag_defaults("cache_aware"),
+        pd_runtime: Some("sglang"),
+        ..RoutingSettings::default()
+    };
+
+    let mut huge_block = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware { block_size, .. } = &mut huge_block {
+        *block_size = usize::try_from(u32::MAX).expect("u32 fits usize") + 1;
+    }
+    assert!(matches!(
+        RoutingSettings {
+            policy: huge_block,
+            ..base()
+        }
+        .policy_document(),
+        Err(RoutingSettingsError::UnsupportedSetting {
+            setting: "block_size",
+            ..
+        })
+    ));
+
+    let mut hash_no_bounds = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware {
+        cache_index,
+        cache_boundaries,
+        ..
+    } = &mut hash_no_bounds
+    {
+        *cache_index = IndexKind::Hash;
+        cache_boundaries.clear();
+    }
+    assert!(RoutingSettings {
+        policy: hash_no_bounds,
+        ..base()
+    }
+    .policy_document()
+    .is_err());
+
+    let mut bad_decay = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware { overlap_decay, .. } = &mut bad_decay {
+        *overlap_decay = -1.0;
+    }
+    assert!(RoutingSettings {
+        policy: bad_decay,
+        ..base()
+    }
+    .policy_document()
+    .is_err());
+
+    let mut prefill_ca = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware { block_size, .. } = &mut prefill_ca {
+        *block_size = 16;
+    }
+    let mut main_ca = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware { block_size, .. } = &mut main_ca {
+        *block_size = 32;
+    }
+    assert!(matches!(
+        RoutingSettings {
+            mode: pair_mode(Some(prefill_ca), None),
+            policy: main_ca,
+            ..base()
+        }
+        .policy_document(),
+        Err(RoutingSettingsError::UnsupportedSetting {
+            setting: "block_size",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -542,25 +669,27 @@ fn sglang_pd_decode_shortcut_still_validates_config_policy() {
     {
         *cache_threshold = 1.5;
     }
-    let bad_thresh_doc = RoutingSettings {
-        policy: bad_threshold,
-        ..base()
-    }
-    .policy_document()
-    .expect("translation preserves invalid cache_threshold for validation");
     assert!(
-        validated(&bad_thresh_doc).is_err(),
-        "out-of-range cache_threshold must fail spec validation"
+        matches!(
+            RoutingSettings {
+                policy: bad_threshold,
+                ..base()
+            }
+            .policy_document(),
+            Err(RoutingSettingsError::Document(_))
+        ),
+        "out-of-range cache_threshold must fail validation before substituting least-load"
     );
 
-    let bad_warmup_doc = RoutingSettings {
-        worker_warmup_share: 1.5,
-        ..base()
-    }
-    .policy_document()
-    .expect("translation preserves invalid warmup share for validation");
     assert!(
-        validated(&bad_warmup_doc).is_err(),
-        "out-of-range worker_warmup_share must fail spec validation"
+        matches!(
+            RoutingSettings {
+                worker_warmup_share: 1.5,
+                ..base()
+            }
+            .policy_document(),
+            Err(RoutingSettingsError::Document(_))
+        ),
+        "out-of-range worker_warmup_share must fail validation before substituting least-load"
     );
 }
