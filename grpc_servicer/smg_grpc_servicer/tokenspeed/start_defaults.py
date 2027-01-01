@@ -8,7 +8,7 @@ import os
 import threading
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -27,7 +27,12 @@ _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for lo
 class _Entry:
     stated: bool | None = None
     decided: bool = False
+
+
+@dataclasses.dataclass(slots=True)
+class _ArgLock:
     lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
+    refs: int = 0
 
 
 class _ActiveArgs(threading.local):
@@ -36,6 +41,7 @@ class _ActiveArgs(threading.local):
 
 
 _STATE_LOCK = threading.RLock()
+_ARG_LOCKS: dict[int, _ArgLock] = {}
 _WEAK_STATE: dict[int, tuple[weakref.ref[Any], _Entry]] = {}
 _LAUNCH_STATE: ContextVar[tuple[tuple[Any, _Entry, _Entry | None], ...]] = ContextVar(
     "_LAUNCH_STATE", default=()
@@ -183,6 +189,23 @@ def _should_default_interval(args: Any, cur: Any, stated: bool | None) -> bool:
     return True
 
 
+@contextmanager
+def _arg_lock(args: Any) -> Iterator[None]:
+    key = id(args)
+    with _STATE_LOCK:
+        if (slot := _ARG_LOCKS.get(key)) is None:
+            _ARG_LOCKS[key] = (slot := _ArgLock())
+        slot.refs += 1
+    try:
+        with slot.lock:
+            yield
+    finally:
+        with _STATE_LOCK:
+            slot.refs -= 1
+            if slot.refs == 0 and _ARG_LOCKS.get(key) is slot:
+                del _ARG_LOCKS[key]
+
+
 def apply_start_defaults(
     args: Any,
     *,
@@ -191,20 +214,18 @@ def apply_start_defaults(
     state: StartDefaultsState | None = None,
 ) -> dict[str, Any]:
     enabled = start_defaults_enabled(environ)
-    if (pending := _ACTIVE.pending.get(arg_id := id(args))) is not None:
-        if _weak_entry(args) is None:
-            for obj, frame, owner in _LAUNCH_STATE.get():
-                if obj is args:
-                    pending[id(frame)] = frame
-                    if owner is not None:
-                        pending[id(owner)] = owner
-            if state is not None:
-                pending[id(state)] = state
-        return {}
-    entries = _tracked_entries(args, state)
-    with ExitStack() as stack:
-        for entry in sorted(entries, key=id):
-            stack.enter_context(entry.lock)
+    with _arg_lock(args):
+        if (pending := _ACTIVE.pending.get(arg_id := id(args))) is not None:
+            if _weak_entry(args) is None:
+                for obj, frame, owner in _LAUNCH_STATE.get():
+                    if obj is args:
+                        pending[id(frame)] = frame
+                        if owner is not None:
+                            pending[id(owner)] = owner
+                if state is not None:
+                    pending[id(state)] = state
+            return {}
+        entries = _tracked_entries(args, state)
         with _STATE_LOCK:
             if any(entry.decided for entry in entries):
                 for entry in entries:

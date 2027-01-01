@@ -1118,7 +1118,7 @@ def test_reentrant_state_shares_completed_decisions_but_not_propagated_errors(
         assert reentrant_state._entries == {}
 
 
-@pytest.mark.parametrize("mode", ["weakref", "state", "cross_scope"])
+@pytest.mark.parametrize("mode", ["weakref", "state", "cross_scope", "disjoint_scopes"])
 def test_concurrent_apply_serializes_per_argument_through_validation_rollback(monkeypatch, mode):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
@@ -1164,6 +1164,9 @@ def test_concurrent_apply_serializes_per_argument_through_validation_rollback(mo
             if mode == "cross_scope":
                 with start_defaults.launch_context(args):
                     start_defaults.apply_start_defaults(args, state=state)
+            elif mode == "disjoint_scopes":
+                with start_defaults.launch_context(args):
+                    start_defaults.apply_start_defaults(args)
             else:
                 start_defaults.apply_start_defaults(args, state=state)
         except BaseException as exc:  # noqa: BLE001
@@ -1199,6 +1202,93 @@ def test_concurrent_apply_serializes_per_argument_through_validation_rollback(mo
     assert calls == 2
     assert start_defaults.apply_start_defaults(args, state=state) == {}
     assert calls == 2
+    assert start_defaults._ARG_LOCKS == {}
+
+
+@pytest.mark.parametrize("reenter_via", ["state", "launch_context_state"])
+def test_overlapping_reentrant_state_serializes_through_concurrent_rollback(
+    monkeypatch, reenter_via
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state = start_defaults.StartDefaultsState()
+    t1_after_read = threading.Event()
+    release_t1 = threading.Event()
+    t2_started = threading.Event()
+    t2_done = threading.Event()
+    t1_error: list[BaseException] = []
+    t2_result: list[dict[str, object]] = []
+    reentrant_results: list[dict[str, object]] = []
+    calls = 0
+
+    class _PausingArgs:
+        __slots__ = ("prefill_decode_interval", "_paused_once")
+
+        def __init__(self) -> None:
+            self.prefill_decode_interval: object = None
+            self._paused_once = False
+
+        @property
+        def disaggregation_mode(self) -> str:
+            if not self._paused_once:
+                self._paused_once = True
+                t1_after_read.set()
+                assert release_t1.wait(timeout=5.0)
+            return "null"
+
+        def validate_prefill_delay(self) -> None:
+            nonlocal calls
+            calls += 1
+            if threading.current_thread() is t1:
+                raise RuntimeError("transient validation error")
+            if reenter_via == "state":
+                reentrant_results.append(start_defaults.apply_start_defaults(args, state=state))
+            else:
+                with start_defaults.launch_context(args, state=state):
+                    reentrant_results.append(start_defaults.apply_start_defaults(args))
+
+    args = _PausingArgs()
+
+    def run_first() -> None:
+        try:
+            start_defaults.apply_start_defaults(args, state=state)
+        except BaseException as exc:  # noqa: BLE001
+            t1_error.append(exc)
+
+    def run_second() -> None:
+        t2_started.set()
+        with start_defaults.launch_context(args):
+            t2_result.append(start_defaults.apply_start_defaults(args))
+        t2_done.set()
+
+    t1 = threading.Thread(target=run_first)
+    t2 = threading.Thread(target=run_second)
+    t2_interleaved = False
+    try:
+        t1.start()
+        assert t1_after_read.wait(timeout=5.0)
+        t2.start()
+        assert t2_started.wait(timeout=5.0)
+        t2_interleaved = t2_done.wait(timeout=0.05)
+    finally:
+        release_t1.set()
+        t1.join(timeout=5.0)
+        if t2.ident is not None:
+            t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not t2_interleaved
+    assert len(t1_error) == 1 and isinstance(t1_error[0], RuntimeError)
+    assert t2_result == [{"prefill_decode_interval": 2}]
+    assert reentrant_results == [{}]
+    assert args.prefill_decode_interval == 2
+    assert calls == 2
+    assert start_defaults.apply_start_defaults(args, state=state) == {}
+    assert args.prefill_decode_interval == 2
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
 
 
 def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
@@ -1299,6 +1389,7 @@ def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
     assert sum(r() is not None for r in refs) == 0
     assert start_defaults._LAUNCH_STATE.get() == ()
     assert start_defaults._WEAK_STATE == {}
+    assert start_defaults._ARG_LOCKS == {}
 
 
 @pytest.mark.parametrize(
