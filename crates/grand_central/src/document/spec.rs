@@ -3638,6 +3638,11 @@ impl PolicySpec {
         self.sessions.get(binding.sessions.as_ref()?)
     }
 
+    #[cfg(feature = "in-process")]
+    pub(in crate::document) const fn is_for_copies(&self) -> bool {
+        self.for_copies
+    }
+
     /// Whether a binding names the admission `name`. The validator checks
     /// unbound admissions for shape, but they stay inactive.
     #[must_use]
