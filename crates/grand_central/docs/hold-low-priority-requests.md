@@ -196,7 +196,8 @@ The priority scheduler is the gateway's own, set by its flags; this page's plain
 
 A queue takes a request by its priority after the [tenant's cap](policy-spec.md#tenants).
 The policy spec can name its own priority header and values, and a tenant can have a priority of its own.
-With the default table and no written cap, a caller can mark work down to `bulk`, while `interactive` and `system` both reach band 0.
+With the default table and no written cap, every value from `bulk` (-100) to `system` (200) reaches its band.
+Write `max_priority` under `tenants` to cap callers at a lower band.
 
 A queue holds its own `priority` and every lower number above the next queue's priority.
 The lowest queue holds every number below its own.
@@ -250,9 +251,9 @@ bindings:
     admission: batch
 ```
 
-The cap of 100 lets callers reach the `interactive` queue.
+The cap of 100 keeps callers at or below band 100, capping higher bands such as `system` into the first queue.
 When the workers are busy, an unmarked gateway request waits in the middle queue at 0 and a `system` request in the first at 100.
-With a cap of 200 for its tenant, a `system` request would pass all three queues.
+With a cap of 200 or no cap for its tenant, a `system` request would pass all three queues.
 
 The example leaves out the scheduler's `size`, the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
 It leaves out each queue's `starvation_threshold_ms` and `limit_percent` too, so no queue ages and each reads every load limit whole.
@@ -290,6 +291,7 @@ This admission holds band 0 too, and gives the bands below 0 a longer wait and a
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
+tenants: { "*": { max_priority: 0 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -319,9 +321,10 @@ bindings:
     admission: batch
 ```
 
-A request of a band below 0, such as `bulk`, waits ten minutes at most there, and the hold keeps 100 of them at most.
-Here an unmarked gateway request is in band 0 and waits at most a minute, the first queue's `timeout_ms`.
-This spec writes no `max_priority`, so requests marked `interactive` or `system` also reach band 0 and may wait in the first queue.
+A request of a band below 0, such as `bulk`, waits up to ten minutes and the hold keeps at most 100.
+An unmarked gateway request is in band 0 and waits up to a minute, the first queue's `timeout_ms`.
+The `"*"` cap of 0 cuts `interactive` and `system` to band 0 so they wait in the first queue.
+Without that cap, callers sending those headers would stand above both queues and skip the hold.
 The scheduler's `size`, 500, bounds both queues together.
 
 This example leaves out the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
@@ -410,7 +413,7 @@ bindings:
     admission: batch
 ```
 
-The cap of 100 lets an `interactive` request reach band 100 in the queue that can put a lower band out.
+The cap of 100 keeps callers at or below band 100, so higher bands such as `system` also enter the queue that can put a lower band out.
 
 | Field | Here | What it does |
 |---|---|---|
