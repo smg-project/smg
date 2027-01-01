@@ -757,6 +757,39 @@ fn relayed_upstream_payload(call_id: &str, binary: bool, data: Vec<u8>) -> Vec<u
     sanitized.unwrap_or(data)
 }
 
+#[derive(serde::Deserialize)]
+struct BorrowedCow<'a>(#[serde(borrow)] Cow<'a, str>);
+
+struct EventTypeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for EventTypeVisitor {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(key) = map.next_key::<BorrowedCow<'de>>()? {
+            if key.0 == "type" {
+                found = Some(map.next_value::<BorrowedCow<'de>>()?.0);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn extract_event_type(text: &str) -> Option<Cow<'_, str>> {
+    use serde::Deserializer;
+    let mut de = serde_json::Deserializer::from_str(text);
+    let found = de.deserialize_map(EventTypeVisitor).ok()?;
+    de.end().ok()?;
+    found
+}
+
 fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
     if data.binary {
         trace!(call_id, bytes = data.data.len(), "{direction} binary");
@@ -766,9 +799,7 @@ fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
         return;
     };
 
-    let et = serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|v| v.get("type")?.as_str().map(String::from));
+    let et = extract_event_type(text);
 
     log_event_type(call_id, et.as_deref(), direction);
 }
