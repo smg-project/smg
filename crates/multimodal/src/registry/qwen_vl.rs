@@ -57,7 +57,14 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        let id = metadata.model_id.to_ascii_lowercase();
+        // A local parent directory such as "vllm" does not identify a vision model.
+        let id = metadata
+            .model_id
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         // An `exaone4_5` config names this family's image processor, its patch, merge and
         // pixel bounds, and its pad ids.
         id.contains("qwen") && id.contains("vl")
@@ -401,6 +408,20 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn text_qwen_does_not_match_vl_in_parent_directory() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let registry = ModelRegistry::new();
+        for config in [json!({}), json!({"model_type": "qwen3"})] {
+            let metadata = ModelMetadata {
+                model_id: "/data/vllm/Qwen3-8B",
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            assert!(registry.lookup(&metadata).is_none());
+        }
     }
 
     #[test]
