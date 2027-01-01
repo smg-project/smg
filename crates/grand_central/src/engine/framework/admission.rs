@@ -2189,7 +2189,7 @@ impl Held {
                 if rule.reads_report() && report.is_none() {
                     is |= UNREPORTED;
                 }
-                let Some((used, cap, sends, _)) = *part else {
+                let Some((_, cap, _, _)) = *part else {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
@@ -2202,13 +2202,12 @@ impl Held {
                 {
                     to_warn |= 1 << at;
                 }
-                if rule.reads_sends() {
-                    let lowest = rule.marks(entries, entries.levels() - 1, cap).0;
-                    rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
-                }
             }
             let judging = load.judging.lock();
-            for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
+            let (reopened, mut rtrack) = (since.reopened.load(SeqCst), (0, 0));
+            for (at, ((rule, stated), part)) in
+                load_limits.readings(load).zip(&member.parts).enumerate()
+            {
                 if rule.pool != pool {
                     continue;
                 }
@@ -2219,6 +2218,10 @@ impl Held {
                     stated.sends.store(sends.to_bits(), SeqCst);
                     stated.cap.store(cap.to_bits(), SeqCst);
                     stated.reported.store(reported.to_bits(), SeqCst);
+                    if rule.reads_sends() {
+                        let lowest = since.lowest_mark(at, rule, cap, reopened);
+                        rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
+                    }
                 } else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                 }
@@ -2227,7 +2230,6 @@ impl Held {
             load.near.state(near);
             let mut freed_sized_room = false;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
-            let (reopened, mut rtrack) = (since.reopened.load(SeqCst), (0, 0));
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends, _)) = *part else {
@@ -4670,6 +4672,7 @@ impl Admitted {
     /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
         for known in &*known {
+            known.load_limits.settle_wide();
             known.load_limits.latched();
         }
         for known in known {

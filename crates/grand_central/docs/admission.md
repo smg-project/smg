@@ -970,7 +970,8 @@ Decision 57 gave the block these three parts.
   `headroom_percent` sets the percent of the limit every held band leaves free.
 
 - **Narrow lower-band reopen.**
-  When one worker or fewer than half of a multi-worker pool is open under a lowered `limit_percent`, a reopened worker closes again above its reopen mark.
+  A worker reopening while one worker or under half of a multi-worker pool is open for a lowered `limit_percent` closes again above its reopen mark.
+  That cap ends once more than one worker and at least half of the pool are open together.
 
 - **A band's level** is the count of queues at or above it that state a lower percent than every queue above them.
   A queue that states the percent of the queue above it makes no level, and a band above every such queue reads the worker's own ceiling.

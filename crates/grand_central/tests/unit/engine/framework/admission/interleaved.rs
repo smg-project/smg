@@ -1072,3 +1072,138 @@ fn stabilize_recrosses_narrow_reopen_when_pick_lands_before_remark_below_near() 
     }
     member.load.on.less((1, 0, 0));
 }
+
+#[test]
+fn narrow_reopened_worker_skips_crossed_lock_while_well_below_reopen_mark() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room = room_holding(hold, |_| vec![rule], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 50), (1, 50)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 45), (1, 50)], t1), &room.clock, t1);
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 20), (1, 50)], t2), &room.clock, t2);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 is counted");
+    let bit = over_bit(0, 1);
+
+    let crossed_calls = Arc::new(AtomicUsize::new(0));
+    for seed in 1..=20 {
+        let count = Arc::clone(&crossed_calls);
+        AT_THE_CROSSING.with(move |at| {
+            *at.borrow_mut() = Some(Box::new(move || {
+                count.fetch_add(1, SeqCst);
+            }));
+        });
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    AT_THE_CROSSING.with(|at| *at.borrow_mut() = None);
+    assert_eq!(
+        crossed_calls.load(SeqCst),
+        0,
+        "picks 20 -> 40 well below reopen mark 45 must not enter crossed() or take judging lock"
+    );
+    assert_eq!(member.load.over.load(SeqCst) & bit, 0, "still open at 40");
+
+    for seed in 21..=26 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    assert_ne!(
+        member.load.over.load(SeqCst) & bit,
+        0,
+        "pick crossing 45 -> 46 still triggers crossed() and re-closes level 1"
+    );
+    for seed in 1..=26 {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+}
+
+#[test]
+fn wide_gen_expiry_clears_narrow_cap_without_judging_reopened_worker() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 100.0, Some(&tally))
+    };
+    let room = room_holding(hold, |_| vec![rule], 4);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0), (2, 0), (3, 0)], start), start);
+    let bit = over_bit(0, 1);
+
+    // Fill all 4 workers to 50 so all 4 close at level 1.
+    for worker in 0..4_u64 {
+        for slot in 0..50_u64 {
+            assert!(room.pick(worker * 100 + slot + 1, worker as usize, Part::default()));
+        }
+    }
+    let w0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0");
+    assert_ne!(w0.load.over.load(SeqCst) & bit, 0, "W0 closed at 50");
+
+    // 1. W0 reopens while narrow (1 of 4 open).
+    for slot in 0..5_u64 {
+        room.admitted.unbook(Key::Seed(slot + 1), FIRST);
+    }
+    assert_eq!(w0.load.over.load(SeqCst) & bit, 0, "W0 reopened at 45");
+
+    // 2. W1 reopens via add_free (2 of 4 open -> wide -> bumps wide_gen); W0 is never judged.
+    for slot in 0..5_u64 {
+        room.admitted.unbook(Key::Seed(100 + slot + 1), FIRST);
+    }
+
+    // 3. W1 re-closes (1 of 4 open -> narrow again); W0 is still never judged.
+    for slot in 0..5_u64 {
+        assert!(room.pick(500 + slot, 1, Part::default()));
+    }
+
+    // 4. Picks on W0 must see expired reopen_gen and fill full 45 -> 50 ceiling (not close at 46).
+    for slot in 0..4_u64 {
+        assert!(room.pick(600 + slot, 0, Part::default()));
+        assert_eq!(
+            w0.load.over.load(SeqCst) & bit,
+            0,
+            "W0 must stay open at {} after wide_gen expiry",
+            46 + slot
+        );
+    }
+    assert!(room.pick(604, 0, Part::default()));
+    assert_ne!(
+        w0.load.over.load(SeqCst) & bit,
+        0,
+        "W0 closes at ceiling 50"
+    );
+}

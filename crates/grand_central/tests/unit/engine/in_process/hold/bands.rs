@@ -1118,7 +1118,7 @@ async fn single_worker_pool_and_multi_level_and_churn_behave_cleanly() {
     tiered.give_up(t_rec, ReleaseReason::ClientGone);
     drop(recovered);
 
-    // Departing closed workers (6 -> 4 with 2 open) bumps wide_gen so W0 keeps [45, 50) after W1 closes.
+    // Closing W4 and W5 leaves 2 of 4 open; settle_wide bumps wide_gen so W0 keeps [45, 50) after W1 closes.
     let shrink = hosted(&narrow_reopen_doc(json!({
         "single": [{
             "limit": 100,
@@ -1160,7 +1160,7 @@ async fn single_worker_pool_and_multi_level_and_churn_behave_cleanly() {
     drop(six_members);
     s_now += Duration::from_secs(1);
     shrink.sweep(s_now);
-    // Close W1 so pool is narrow again (1 of 4 open); W0's stale reopen_gen stays expired.
+    // Close W1 so pool is narrow again (1 of 4 open); W0 keeps full ceiling after settle_wide bumped wide_gen.
     s_report(&mut s_now, &four_slice, &[45, 50, 47, 47]);
     let mut survivor = Vec::new();
     for _ in 0..5 {
@@ -1182,4 +1182,193 @@ async fn single_worker_pool_and_multi_level_and_churn_behave_cleanly() {
     shrink.give_up(t_surv, ReleaseReason::ClientGone);
     drop(survivor);
     drop(members);
+}
+
+#[test]
+fn swapping_the_only_open_worker_keeps_narrow_cap_in_both_visit_orders() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    });
+    let engine = hosted(&narrow_reopen_doc(load_limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 2-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |loads: [i32; 2]| {
+        now += Duration::from_secs(1);
+        let rows = [(&list[0], loads[0]), (&list[1], loads[1])];
+        engine.admitted_loads(&running_snapshot(&rows, now), now);
+    };
+
+    // Start both closed, then open W0 only: [45, 50].
+    report([50, 50]);
+    report([45, 50]);
+
+    // Swapping in both directions covers both FxHashMap iteration orders (open-before-close and close-before-open).
+    for (swap, open_idx) in [([50, 45], 1), ([45, 50], 0)] {
+        report(swap);
+        let first = place(-100).expect("swapped open worker takes first lower-band arrival");
+        assert_eq!(first.worker.url(), list[open_idx].url());
+        let second = place(-100);
+        let Err(Unplaced::Held(t)) = second else {
+            panic!("swap {swap:?} must keep narrow cap on W{open_idx} regardless of visit order");
+        };
+        engine.give_up(t, ReleaseReason::ClientGone);
+        drop(first);
+    }
+}
+
+#[test]
+fn missing_signal_clears_uncounted_rules_reopen_bits_without_band_inversion() {
+    use smg_worker::{
+        load::state::one_rank_load_reqs_only,
+        worker::{NamedValue, WorkerLoadResponse},
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "signal.x" }, { "name": "sent.requests" }],
+        }],
+    });
+    let queues = json!([
+        { "priority": -100, "size": 32, "timeout_ms": 60_000, "limit_percent": 50 },
+        { "priority": -10, "size": 32, "timeout_ms": 60_000, "limit_percent": 54 },
+        { "priority": 0, "size": 32, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 32), queues);
+    doc.signals.insert(
+        "x".to_owned(),
+        serde_json::from_value(json!({ "unit": "reqs", "max_age_ms": 60_000 })).expect("signal"),
+    );
+    let engine = hosted(&doc);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 3-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |vals: [Option<f64>; 3]| {
+        now += Duration::from_secs(1);
+        let entries = list
+            .iter()
+            .zip(vals)
+            .map(|(w, val)| {
+                let mut load = WorkerLoadResponse {
+                    sampled_at: Some(now),
+                    ..one_rank_load_reqs_only(0, 0.0, 0.0)
+                };
+                if let Some(value) = val {
+                    load.loads[0].values.push(NamedValue {
+                        name: "x".into(),
+                        unit: "reqs".into(),
+                        value,
+                        age_ms: None,
+                    });
+                }
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+
+    // Sequence: 54 -> 48 (54% reopens narrowly) -> missing x -> 45 -> 49.
+    report([Some(54.0), Some(54.0), Some(54.0)]);
+    report([Some(48.0), Some(54.0), Some(54.0)]);
+    report([None, Some(54.0), Some(54.0)]);
+    report([Some(45.0), Some(54.0), Some(54.0)]);
+    report([Some(49.0), Some(54.0), Some(54.0)]);
+
+    // Check low (-100) before mid (-10): a mid pick at 49 -> 50 would cross level 2's ceiling.
+    let low = place(-100);
+    let low_ok = low.is_ok();
+    match low {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected low result: {other:?}"),
+    }
+    let mid = place(-10);
+    let mid_ok = mid.is_ok();
+    match mid {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected mid result: {other:?}"),
+    }
+    assert!(
+        !low_ok || mid_ok,
+        "lower 50% band must never pass where higher 54% band is closed (mid={mid_ok}, low={low_ok})"
+    );
+    assert!(
+        mid_ok && low_ok,
+        "uncounted gap clears stale reopen bit so both 54% and 50% stay open at 49"
+    );
+}
+
+#[tokio::test]
+async fn staggered_two_limit_recovery_wakes_ticket_without_ping_pong() {
+    use smg_worker::load::state::one_rank_load_reqs_only;
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 100, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let engine = hosted(&narrow_reopen_doc(load_limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32, ticket: Option<Ticket>| {
+        engine.place(&request(p, 0, ticket, WorkerLists::Single(members.lent())))
+    };
+    let turned = |t: Ticket| engine.tickets.turned_for(t.id, MODEL, FIRST);
+    drop(place(0, None).expect("staffs 2-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |rows: [(i32, i32); 2]| {
+        now += Duration::from_secs(1);
+        let entries = list
+            .iter()
+            .zip(rows)
+            .map(|(w, (running, queued))| {
+                let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+                load.loads[0].num_running_reqs = running;
+                load.sampled_at = Some(now);
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+
+    report([(50, 50), (50, 50)]);
+    let Err(Unplaced::Held(t1)) = place(-100, None) else {
+        panic!("both workers closed at (50, 50)");
+    };
+    let Err(Unplaced::Held(t2)) = place(-100, None) else {
+        panic!("second ticket queues behind t1");
+    };
+
+    // Rule 0 clears while Rule 1 still vetoes: W0 stays closed and must not arm Rule 0 early.
+    report([(45, 46), (50, 50)]);
+    assert!(!turned(t1), "Rule 1 at 46 still vetoes W0");
+
+    // Rule 1 clears while Rule 0 rises to 46 (< 50): W0 gains room under all queue rules and wakes t1.
+    report([(46, 45), (50, 50)]);
+    assert!(
+        turned(t1),
+        "staggered (45,46) -> (46,45) recovery must open W0 and wake t1"
+    );
+    assert_eq!(engine.turn(t1).await, Turn::Now);
+    let p1 = place(-100, Some(t1)).expect("t1 places on W0");
+    assert_eq!(p1.worker.url(), list[0].url());
+    assert!(
+        !turned(t2),
+        "Rule 1 armed on actual reopen closes W0 at (47, 46) after t1"
+    );
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    drop(p1);
 }
