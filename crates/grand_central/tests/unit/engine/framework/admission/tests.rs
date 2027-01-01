@@ -6324,8 +6324,8 @@ fn reusing_a_deferred_room_after_join_drops_ended_wakers_outside_locks_without_d
     };
 
     // Phase 1: Waker::drop calls `admitted.swept(...)` directly (DecisionEngine::sweep path).
-    // Without draining ended listings on B's deferred join, reusing room A across 16 same-band
-    // listings revisits shard 0 and deadlocks under `shard.listed`.
+    // Draining ended listings on B's deferred join drops them outside `kept` and `shard.listed`
+    // ahead of room A reuse.
     {
         let admitted = make_admitted();
         let clock = DecisionClock::new();
@@ -6712,7 +6712,7 @@ fn reentrant_join_from_list_as_waker_drop_does_not_deadlock_on_shard_lock() {
     let handle = thread::spawn(move || {
         // End each of the 15 intermediate listings immediately so the room is quiescent
         // (`live == 0` everywhere) before the 16th placement wraps back to shard 0 and prunes
-        // `ended` under `shard.listed` (before `live` increments at `list_as`).
+        // `ended` (dropping its waker outside `shard.listed` before `live` increments at `list_as`).
         let list_out = lim_a.put_out_list().expect("put_out list");
         for _ in 0..15 {
             let entry = admitted_bg
