@@ -13,24 +13,22 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::worker::WorkerLoadResponse;
+use crate::worker::{WorkerLoadResponse, WorkerSpec};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
-/// The running window `labels` name: the first label of [`WINDOW_LABELS`]
-/// that holds a count above zero. Whoever builds a worker's metadata reads
-/// it here once, into `WorkerMetadata::running_window`.
+/// The unscaled running window `labels` name: the first label of [`WINDOW_LABELS`]
+/// that holds a count above zero.
 pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
     first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
 }
 
-/// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
-pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
+fn first_labeled_count<'a, N: FromStr + PartialOrd + From<u8>>(
     labels: &HashMap<String, String>,
-    family: &[&str],
+    family: &[&'a str],
     worker: Option<&str>,
-) -> Option<N> {
+) -> Option<(&'a str, N)> {
     family.iter().find_map(|label| {
         let value = labels.get(*label)?;
         let window = value.parse::<N>().ok().filter(|n| *n > N::from(0));
@@ -43,8 +41,47 @@ pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
                 "skipped a window label with no count"
             );
         }
-        window
+        window.map(|window| (*label, window))
     })
+}
+
+/// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
+pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
+    labels: &HashMap<String, String>,
+    family: &[&str],
+    worker: Option<&str>,
+) -> Option<N> {
+    first_labeled_count(labels, family, worker).map(|(_, window)| window)
+}
+
+/// Scales a discovered per-rank window on a grouped DP worker by its replica count unless
+/// attention-DP spans the group; keeps operator overrides and per-rank workers verbatim.
+pub(crate) fn effective_label_window(
+    spec: &WorkerSpec,
+    discovered: &HashMap<String, String>,
+    worker: &str,
+) -> (Option<u16>, Option<u64>) {
+    let labels = &spec.labels;
+    let Some((key, window)) = first_labeled_count::<u64>(labels, &WINDOW_LABELS, Some(worker))
+    else {
+        return (None, None);
+    };
+    let attn_all = labels
+        .get("enable_dp_attention")
+        .is_some_and(|v| v == "true");
+    let effective = if spec.dp_rank.is_some() || discovered.get(key) != labels.get(key) || attn_all
+    {
+        window
+    } else {
+        let parse = |k| labels.get(k).and_then(|v| v.parse::<u64>().ok());
+        let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
+            parse("dp_size")
+        } else {
+            spec.dp_size.map(|n| n as u64).or_else(|| parse("dp_size"))
+        };
+        window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1))
+    };
+    (Some(saturated(effective)), Some(effective))
 }
 
 /// Running-window capacity bound across paired decode workers.

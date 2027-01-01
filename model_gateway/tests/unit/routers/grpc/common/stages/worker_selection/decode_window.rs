@@ -1766,3 +1766,88 @@ fn widest_decode_short_of_ignores_inflight_unsupported_runtime_move_when_support
         );
     }
 }
+
+#[test]
+fn widest_decode_short_of_uses_dp_scaled_window_for_grouped_vllm_decode() {
+    use std::collections::HashMap;
+
+    let discovered: HashMap<String, String> = [
+        ("dp_size".to_owned(), "4".to_owned()),
+        ("max_num_seqs".to_owned(), "4".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+
+    let grouped_registry = Arc::new(WorkerRegistry::new());
+    grouped_registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58201",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        )))
+        .expect("register vllm prefill");
+    let grouped_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:58202")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .labels(discovered.clone())
+            .discovered_labels(discovered.clone())
+            .health_config(no_health_check())
+            .build(),
+    );
+    grouped_registry
+        .register(grouped_decode)
+        .expect("register grouped vllm decode");
+
+    let grouped_stage = pd_stage(grouped_registry, PdPairingMode::Lenient);
+    assert_eq!(
+        grouped_stage.widest_decode_short_of(MODEL, None, |_| 8),
+        None
+    );
+    assert_eq!(
+        grouped_stage.widest_decode_short_of(MODEL, None, |_| 16),
+        None
+    );
+    assert_eq!(
+        grouped_stage.widest_decode_short_of(MODEL, None, |_| 17),
+        Some((17, 16))
+    );
+
+    let ranked_registry = Arc::new(WorkerRegistry::new());
+    ranked_registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58203",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        )))
+        .expect("register ranked vllm prefill");
+    let ranked_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:58204")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 4)
+            .labels(discovered.clone())
+            .discovered_labels(discovered)
+            .health_config(no_health_check())
+            .build(),
+    );
+    ranked_registry
+        .register(ranked_decode)
+        .expect("register ranked vllm decode");
+
+    let ranked_stage = pd_stage(ranked_registry, PdPairingMode::Lenient);
+    assert_eq!(
+        ranked_stage.widest_decode_short_of(MODEL, None, |_| 5),
+        Some((5, 4))
+    );
+}

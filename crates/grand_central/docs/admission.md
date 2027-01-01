@@ -461,9 +461,9 @@ Under `first-fit` and `best-fit`, a ticket also passes over a worker that a sepa
   A worker that is registered at a controller with `max_running` and no such label states no window until its first complete report, and again while it holds none.
   Write the window as a label to bind the worker from its registration on.
 
-- **A label states one number for the whole worker.**
-  A report states the sum of its ranks' windows, and a label is read as written.
-  So a worker of several ranks is bound alike with no report only where its label states that sum.
+- **A hand-set label states one number for the whole worker.**
+  A report states the sum of its ranks' windows, and a hand-set label is read as written.
+  A discovered per-rank label on a grouped data-parallel worker is scaled by its replica count.
 
 - **A label is a number from 1 to 65,535.**
   A label above 65,535 reads as 65,535.

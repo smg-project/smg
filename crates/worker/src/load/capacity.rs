@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::{basic::Worker, running_window::WINDOW_LABELS},
+    identity::basic::Worker,
     labels::shadow_set,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
     worker::WorkerType,
@@ -246,26 +246,13 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
 }
 
 fn worker_window(w: &dyn Worker) -> Option<u64> {
-    let window = u64::from(w.max_running_requests().filter(|&n| n > 0)?);
+    let window = w.max_running_requests().filter(|&n| n > 0)?;
     let meta = w.metadata();
-    let labels = &meta.spec.labels;
-    let parse = |k| labels.get(k).and_then(|v| v.parse::<usize>().ok());
-    let discovered = WINDOW_LABELS
-        .iter()
-        .find(|&&k| parse(k).is_some_and(|n| n > 0))
-        .is_some_and(|k| meta.discovered_labels.get(*k) == labels.get(*k));
-    let attn_all = labels
-        .get("enable_dp_attention")
-        .is_some_and(|v| v == "true");
-    if w.dp_rank().is_some() || !discovered || attn_all {
-        return Some(window);
-    }
-    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
-        parse("dp_size")
-    } else {
-        w.dp_size().or_else(|| parse("dp_size"))
-    };
-    Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
+    Some(
+        meta.running_window_u64
+            .filter(|_| meta.running_window == Some(window))
+            .unwrap_or_else(|| u64::from(window)),
+    )
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
@@ -876,6 +863,13 @@ mod tests {
                 ]))
                 .build(),
         );
+        assert_eq!(
+            recompute(
+                &CapacityTrackerSettings::default(),
+                std::slice::from_ref(&grouped_vllm)
+            ),
+            (128, CapacitySource::WorkerReported)
+        );
         assert_eq!(reported_window_sum(&[grouped_vllm]), Some(128));
 
         let operator_override: Arc<dyn Worker> = Arc::new(
@@ -966,6 +960,37 @@ mod tests {
                 .build(),
         );
         assert_eq!(reported_window_sum(&[rank0, rank1]), Some(128));
+
+        let wide_grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v4")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "4")
+                .label("max_num_seqs", "32768")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "32768".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(wide_grouped.max_running_requests(), Some(u16::MAX));
+        assert_eq!(reported_window_sum(&[wide_grouped]), Some(131_072));
+
+        let huge_dp = u64::MAX.to_string();
+        let overflow_grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v5")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", &huge_dp)
+                .label("max_num_seqs", "65535")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), huge_dp),
+                    ("max_num_seqs".to_string(), "65535".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(overflow_grouped.max_running_requests(), Some(u16::MAX));
+        assert_eq!(reported_window_sum(&[overflow_grouped]), Some(u64::MAX));
     }
 
     #[test]

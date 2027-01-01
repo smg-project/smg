@@ -1,15 +1,17 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::{identity::basic::Worker, test_support::BasicWorkerBuilder};
+use crate::{identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerSpec};
+
+fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}
 
 fn with_labels(pairs: &[(&str, &str)]) -> impl Worker {
     BasicWorkerBuilder::new("http://w:1")
-        .labels(
-            pairs
-                .iter()
-                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                .collect::<HashMap<_, _>>(),
-        )
+        .labels(map(pairs))
         .build()
 }
 
@@ -80,4 +82,154 @@ fn a_rebuilt_worker_reads_a_new_window_and_a_label_written_in_place_moves_none()
 
     let rebuilt = BasicWorkerBuilder::carrying(&(Arc::new(worker) as Arc<dyn Worker>)).build();
     assert_eq!(rebuilt.max_running_requests(), Some(32));
+}
+
+#[test]
+fn grouped_discovered_dp_window_scales_once_and_respects_rank_override_and_attention_dp() {
+    for (dp_size, expected) in [("1", 64), ("2", 128), ("4", 256), ("8", 512)] {
+        let labels = map(&[("dp_size", dp_size), ("max_num_seqs", "64")]);
+        let worker = BasicWorkerBuilder::new("grpc://vllm:30000")
+            .labels(labels.clone())
+            .discovered_labels(labels)
+            .build();
+        assert_eq!(
+            worker.max_running_requests(),
+            Some(expected),
+            "grouped vLLM dp_size={dp_size}"
+        );
+    }
+
+    let mut spec_dp = WorkerSpec::new("grpc://vllm-spec:30000");
+    spec_dp.dp_size = Some(4);
+    let discovered = map(&[("max_num_seqs", "64")]);
+    let worker = BasicWorkerBuilder::from_spec(spec_dp)
+        .labels(discovered.clone())
+        .discovered_labels(discovered)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(256));
+
+    let rank_labels = map(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+    for rank in 0..4 {
+        let worker = BasicWorkerBuilder::new("grpc://vllm-rank:30000")
+            .dp_config(rank, 4)
+            .labels(rank_labels.clone())
+            .discovered_labels(rank_labels.clone())
+            .build();
+        assert_eq!(
+            worker.max_running_requests(),
+            Some(64),
+            "per-rank DP worker rank={rank} must not scale"
+        );
+    }
+
+    let override_worker = BasicWorkerBuilder::new("grpc://vllm-override:30000")
+        .labels(map(&[("dp_size", "4"), ("max_num_seqs", "80")]))
+        .discovered_labels(map(&[("dp_size", "4"), ("max_num_seqs", "64")]))
+        .build();
+    assert_eq!(override_worker.max_running_requests(), Some(80));
+
+    let sglang_attn = map(&[
+        ("dp_size", "8"),
+        ("enable_dp_attention", "true"),
+        ("attn_dp_size", "8"),
+        ("max_running_requests", "16384"),
+    ]);
+    let worker = BasicWorkerBuilder::new("grpc://sglang-attn:30000")
+        .labels(sglang_attn.clone())
+        .discovered_labels(sglang_attn)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(16384));
+
+    let sglang_replicas = map(&[
+        ("dp_size", "2"),
+        ("attn_dp_size", "4"),
+        ("max_running_requests", "4096"),
+    ]);
+    let worker = BasicWorkerBuilder::new("grpc://sglang-rep:30000")
+        .labels(sglang_replicas.clone())
+        .discovered_labels(sglang_replicas)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(8192));
+
+    let tokenspeed_grpc = map(&[
+        ("dp_size", "4"),
+        ("enable_dp_attention", "true"),
+        ("max_running_requests", "1024"),
+    ]);
+    let worker = BasicWorkerBuilder::new("grpc://ts-grpc:30000")
+        .labels(tokenspeed_grpc.clone())
+        .discovered_labels(tokenspeed_grpc)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(1024));
+
+    let mut ts_zmq_spec = WorkerSpec::new("ipc:///tmp/ts-zmq");
+    ts_zmq_spec.dp_size = Some(4);
+    let ts_zmq = map(&[("attn_dp_size", "4"), ("max_num_seqs", "160")]);
+    let worker = BasicWorkerBuilder::from_spec(ts_zmq_spec)
+        .labels(ts_zmq.clone())
+        .discovered_labels(ts_zmq)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(160));
+
+    let fallback = map(&[
+        ("dp_size", "2"),
+        ("max_num_seqs", "0"),
+        ("max_running_requests", "64"),
+    ]);
+    let worker = BasicWorkerBuilder::new("grpc://fallback:30000")
+        .labels(fallback.clone())
+        .discovered_labels(fallback)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(128));
+
+    for bad_dp in ["0", "abc"] {
+        let labels = map(&[("dp_size", bad_dp), ("max_num_seqs", "64")]);
+        let worker = BasicWorkerBuilder::new("grpc://bad-dp:30000")
+            .labels(labels.clone())
+            .discovered_labels(labels)
+            .build();
+        assert_eq!(worker.max_running_requests(), Some(64), "{bad_dp}");
+    }
+
+    let max_u64 = u64::MAX.to_string();
+    for (window, dp_size) in [
+        ("32768", "4"),
+        ("65535", max_u64.as_str()),
+        (max_u64.as_str(), "8"),
+    ] {
+        let labels = map(&[("dp_size", dp_size), ("max_num_seqs", window)]);
+        let worker = BasicWorkerBuilder::new("grpc://sat:30000")
+            .labels(labels.clone())
+            .discovered_labels(labels)
+            .build();
+        assert_eq!(
+            worker.max_running_requests(),
+            Some(u16::MAX),
+            "window={window} dp_size={dp_size}"
+        );
+    }
+
+    let initial = map(&[("dp_size", "2"), ("max_num_seqs", "64")]);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://rebuild:30000")
+            .labels(initial.clone())
+            .discovered_labels(initial)
+            .build(),
+    );
+    assert_eq!(worker.max_running_requests(), Some(128));
+
+    let refreshed = map(&[("dp_size", "2"), ("max_num_seqs", "128")]);
+    let rebuilt: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::carrying(&worker)
+            .labels(refreshed.clone())
+            .discovered_labels(refreshed)
+            .build(),
+    );
+    assert_eq!(rebuilt.max_running_requests(), Some(256));
+
+    let patched = BasicWorkerBuilder::carrying(&rebuilt)
+        .labels(map(&[("dp_size", "2"), ("max_num_seqs", "80")]))
+        .discovered_labels(map(&[("dp_size", "2")]))
+        .build();
+    assert_eq!(patched.max_running_requests(), Some(80));
 }

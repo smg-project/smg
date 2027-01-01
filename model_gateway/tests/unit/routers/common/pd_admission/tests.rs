@@ -1434,3 +1434,182 @@ fn followed_decode_windows_drain_recovers_after_broadcast_lag() {
         }
     });
 }
+
+#[test]
+fn grouped_dp_vllm_scales_pd_admission_window_without_double_scaling_ranks() {
+    use smg_worker::worker::WorkerSpec;
+
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let labels = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    };
+    let discovered_decode = |url: &str, pairs: &[(&str, &str)]| -> Arc<dyn Worker> {
+        let map = labels(pairs);
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .labels(map.clone())
+                .discovered_labels(map)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    for (dp_size, expected) in [("1", 64), ("2", 128), ("4", 256), ("8", 512)] {
+        let decode = discovered_decode(
+            &format!("grpc://127.0.0.1:1920{dp_size}"),
+            &[("dp_size", dp_size), ("max_num_seqs", "64")],
+        );
+        assert_eq!(
+            admission_window(decode.as_ref()),
+            Some(expected),
+            "grouped vLLM PD decode dp_size={dp_size}"
+        );
+    }
+
+    let grouped_dp2 = discovered_decode(
+        "grpc://127.0.0.1:19210",
+        &[("dp_size", "2"), ("max_num_seqs", "64")],
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&grouped_dp2));
+    let rendered = render_with_recorder(|| announce_decode_window(&registry, &grouped_dp2));
+    assert!(
+        rendered.contains("smg_pd_admission_window{worker=\"grpc://127.0.0.1:19210\"} 128"),
+        "{rendered}"
+    );
+
+    let mut guards = Vec::with_capacity(128);
+    for i in 0..128 {
+        let Tried::Claimed(guard) = try_admit_decode(&grouped_dp2, 1) else {
+            panic!("grouped DP=2 decode should admit room {i} of 128");
+        };
+        guards.push(guard);
+        if i == 63 {
+            assert!(
+                has_free_room(grouped_dp2.as_ref()),
+                "64 of 128 rooms claimed must still leave room free"
+            );
+        }
+    }
+    assert!(!has_free_room(grouped_dp2.as_ref()));
+    assert!(matches!(try_admit_decode(&grouped_dp2, 1), Tried::Full));
+    drop(guards);
+    assert_eq!(grouped_dp2.pd_admitted(), 0);
+
+    let rank_map = labels(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:19211")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 4)
+            .labels(rank_map.clone())
+            .discovered_labels(rank_map)
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(rank0.as_ref()), Some(64));
+    let Tried::Claimed(full_rank) = try_admit_decode(&rank0, 64) else {
+        panic!("per-rank decode should admit its own 64 rooms");
+    };
+    assert!(matches!(try_admit_decode(&rank0, 1), Tried::Full));
+    drop(full_rank);
+
+    let override_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:19212")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .labels(labels(&[("dp_size", "4"), ("max_num_seqs", "80")]))
+            .discovered_labels(labels(&[("dp_size", "4")]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(override_decode.as_ref()), Some(80));
+
+    let sglang_attn = discovered_decode(
+        "grpc://127.0.0.1:19213",
+        &[
+            ("dp_size", "8"),
+            ("enable_dp_attention", "true"),
+            ("attn_dp_size", "8"),
+            ("max_running_requests", "16384"),
+        ],
+    );
+    assert_eq!(admission_window(sglang_attn.as_ref()), Some(16384));
+
+    let sglang_replicas = discovered_decode(
+        "grpc://127.0.0.1:19214",
+        &[
+            ("dp_size", "2"),
+            ("attn_dp_size", "4"),
+            ("max_running_requests", "4096"),
+        ],
+    );
+    assert_eq!(admission_window(sglang_replicas.as_ref()), Some(8192));
+
+    let tokenspeed_grpc = discovered_decode(
+        "grpc://127.0.0.1:19215",
+        &[
+            ("dp_size", "4"),
+            ("enable_dp_attention", "true"),
+            ("max_running_requests", "1024"),
+        ],
+    );
+    assert_eq!(admission_window(tokenspeed_grpc.as_ref()), Some(1024));
+
+    let mut ts_spec = WorkerSpec::new("ipc:///tmp/pd-ts-zmq");
+    ts_spec.dp_size = Some(4);
+    let ts_map = labels(&[("attn_dp_size", "4"), ("max_num_seqs", "160")]);
+    let tokenspeed_zmq: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(ts_spec)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Zmq)
+            .labels(ts_map.clone())
+            .discovered_labels(ts_map)
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(tokenspeed_zmq.as_ref()), Some(160));
+
+    let dynamic_dp = discovered_decode("grpc://127.0.0.1:19216", &[("dp_size", "4")]);
+    dynamic_dp.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(admission_window(dynamic_dp.as_ref()), Some(256));
+
+    let saturated = discovered_decode(
+        "grpc://127.0.0.1:19217",
+        &[("dp_size", "4"), ("max_num_seqs", "32768")],
+    );
+    assert_eq!(admission_window(saturated.as_ref()), Some(u16::MAX));
+
+    let http_map = labels(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+    let http_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:19218")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Http)
+            .labels(http_map.clone())
+            .discovered_labels(http_map)
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(http_decode.as_ref()), None);
+}

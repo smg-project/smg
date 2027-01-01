@@ -12,7 +12,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
-    running_window::running_window,
+    running_window::effective_label_window,
 };
 use crate::{
     connection::{
@@ -493,10 +493,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
         let redacted_url = self.spec.redacted_url();
+        let (running_window, running_window_u64) =
+            effective_label_window(&self.spec, &self.discovered_labels, &redacted_url);
         let mut metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
-            running_window: running_window(&self.spec.labels, &redacted_url),
+            running_window,
+            running_window_u64,
             peer_prefix: PeerPrefix::of(&self.spec),
             media_ref_schemes: MediaRefSchemes::of(&self.spec),
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),

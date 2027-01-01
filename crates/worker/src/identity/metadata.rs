@@ -87,11 +87,12 @@ pub struct WorkerMetadata {
     /// of the model on every request, so nothing on a request path looks a
     /// label up.
     pub decoding: DecodingLabels,
-    /// The running window the labels name
-    /// (`running_window::running_window`), parsed once at construction: a
+    /// The running window the labels name (discovered grouped-DP windows
+    /// scaled by replica count), parsed once at construction: a
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    pub(crate) running_window_u64: Option<u64>,
     /// The peer the labels name, parsed once at construction: a request's path reads it.
     pub peer_prefix: Option<PeerPrefix>,
     /// Parsed once at construction: a request with media references reads it.
