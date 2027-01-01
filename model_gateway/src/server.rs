@@ -1838,6 +1838,9 @@ where
                 .layer(middleware::HttpMetricsLayer::new(Arc::clone(
                     &inflight_tracker,
                 )))
+                .layer(tower::util::MapRequestLayer::new(
+                    middleware::logging::debug_request_headers(debug_headers),
+                ))
                 .layer(tower::util::MapResponseLayer::new(
                     middleware::debug_headers(debug_headers),
                 ))
@@ -4433,58 +4436,137 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_debug_headers_leave_only_under_debug_headers() {
+    #[test]
+    fn the_debug_headers_leave_only_under_debug_headers() {
+        use std::{env, process::Command};
+
         use axum::{body::Body, response::IntoResponse};
+        use tokio::runtime::Builder;
         use tower::ServiceExt;
 
-        const WORKER: &str = "grpc://10.0.0.7:8080@3";
-        for debug_headers in [false, true] {
-            let app = attach_edge_layers(
-                Router::new().route(
-                    "/v1/chat/completions",
-                    post(|| async {
-                        (
-                            [
-                                ("x-smg-routed-worker-id", WORKER),
-                                ("x-smg-parser", "upstream"),
-                            ],
-                            "ok",
-                        )
-                            .into_response()
-                    }),
-                ),
-                1024,
-                InFlightRequestTracker::new(),
-                vec![],
-                vec![],
-                middleware::AccessLogFields::NONE,
-                debug_headers,
-            );
-            let response = app
-                .oneshot(
-                    http::Request::builder()
-                        .method("POST")
-                        .uri("/v1/chat/completions")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let header = |name: &str| {
-                response
-                    .headers()
-                    .get(name)
-                    .map(|value| value.to_str().unwrap().to_owned())
-            };
-            assert_eq!(
-                header("x-smg-routed-worker-id"),
-                debug_headers.then(|| WORKER.to_owned()),
-                "debug_headers {debug_headers}"
-            );
-            assert!(header("x-smg-parser").is_none());
-        }
+        use crate::observability::cache_trace;
+
+        const CASE: &str = "SMG_TEST_DEBUG_HEADERS_CASE";
+        const TEST: &str = "server::tests::the_debug_headers_leave_only_under_debug_headers";
+
+        let Ok(case) = env::var(CASE) else {
+            for (name, trace_log, trace_header) in [
+                ("none", false, false),
+                ("log_only", true, false),
+                ("header_override", false, true),
+            ] {
+                let mut cmd = Command::new(env::current_exe().unwrap());
+                cmd.args(["--exact", TEST])
+                    .env(CASE, name)
+                    .env_remove("SMG_CACHE_TRACE")
+                    .env_remove("SMG_CACHE_TRACE_HEADER");
+                if trace_log {
+                    cmd.env("SMG_CACHE_TRACE", "1");
+                }
+                if trace_header {
+                    cmd.env("SMG_CACHE_TRACE_HEADER", "1");
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success(),
+                    "case {name} failed: {}\n{stdout}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    stdout.contains("test result: ok. 1 passed;"),
+                    "case {name} ran no test:\n{stdout}"
+                );
+            }
+            return;
+        };
+
+        let (expect_configured, on_every_response) = match case.as_str() {
+            "none" => (false, false),
+            "log_only" => (true, false),
+            "header_override" => (true, true),
+            other => panic!("unexpected {CASE}={other}"),
+        };
+        assert_eq!(cache_trace::configured(), expect_configured, "case {case}");
+        assert_eq!(
+            cache_trace::header_enabled(),
+            on_every_response,
+            "case {case}"
+        );
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            const WORKER: &str = "grpc://10.0.0.7:8080@3";
+            const TRACE: &str = r#"{"selections":[{"worker":"grpc://10.0.0.7:8080@3"}]}"#;
+            for debug_headers in [false, true] {
+                let saw_trace_request = Arc::new(AtomicBool::new(false));
+                let seen = Arc::clone(&saw_trace_request);
+                let app = attach_edge_layers(
+                    Router::new().route(
+                        "/v1/chat/completions",
+                        post(move |request: Request| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                seen.store(
+                                    cache_trace::requested(Some(request.headers())),
+                                    Ordering::Relaxed,
+                                );
+                                (
+                                    [
+                                        ("x-smg-routed-worker-id", WORKER),
+                                        ("x-smg-cache-trace", TRACE),
+                                        ("x-smg-parser", "upstream"),
+                                    ],
+                                    "ok",
+                                )
+                                    .into_response()
+                            }
+                        }),
+                    ),
+                    1024,
+                    InFlightRequestTracker::new(),
+                    vec![],
+                    vec![],
+                    middleware::AccessLogFields::NONE,
+                    debug_headers,
+                );
+                let response = app
+                    .oneshot(
+                        http::Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("x-smg-cache-trace", "1")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let header = |name: &str| {
+                    response
+                        .headers()
+                        .get(name)
+                        .map(|value| value.to_str().unwrap().to_owned())
+                };
+                assert_eq!(
+                    saw_trace_request.load(Ordering::Relaxed),
+                    debug_headers || on_every_response,
+                    "case {case}, debug_headers {debug_headers}: request opt-in"
+                );
+                assert_eq!(
+                    header("x-smg-routed-worker-id"),
+                    debug_headers.then(|| WORKER.to_owned()),
+                    "case {case}, debug_headers {debug_headers}"
+                );
+                assert_eq!(
+                    header("x-smg-cache-trace"),
+                    (debug_headers || on_every_response).then(|| TRACE.to_owned()),
+                    "case {case}, debug_headers {debug_headers}"
+                );
+                assert!(header("x-smg-parser").is_none());
+            }
+        });
     }
 
     #[tokio::test]

@@ -1330,8 +1330,10 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
-    /// Include the routed worker address in the x-smg-routed-worker-id response header.
-    /// The access log can record the worker independently with --access-log-fields worker.
+    /// Include the routed worker address in the x-smg-routed-worker-id response header, and on
+    /// gRPC routes answer x-smg-cache-trace: 1 with the routing decision, which names workers too
+    /// (HTTP routes neither generate a local trace nor forward the header). The access log can
+    /// record the worker independently with --access-log-fields worker.
     #[arg(long, default_value_t = false, help_heading = "Logging")]
     debug_headers: bool,
 

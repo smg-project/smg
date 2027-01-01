@@ -2214,8 +2214,10 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.debug_headers,
             help=(
-                "Include the routed worker address in x-smg-routed-worker-id. "
-                "Use --access-log-fields worker to record it in the access log."
+                "Include the routed worker address in x-smg-routed-worker-id, and on gRPC"
+                " routes answer x-smg-cache-trace: 1 with the routing decision, which names"
+                " workers too (HTTP routes neither generate a local trace nor forward the"
+                " header). Use --access-log-fields worker to record it in the access log."
             ),
         )
 

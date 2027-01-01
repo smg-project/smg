@@ -136,7 +136,8 @@ pub(crate) fn configured() -> bool {
     *ENABLED.get_or_init(|| log_enabled() || header_enabled())
 }
 
-/// The request header alone does not enable INFO logging.
+/// The request header alone does not enable INFO logging; the edge strips it and any response
+/// trace unless `--debug-headers` or `SMG_CACHE_TRACE_HEADER=1` is set.
 pub(crate) const REQUEST_HEADER: HeaderName = HeaderName::from_static("x-smg-cache-trace");
 
 pub(crate) fn requested(headers: Option<&HeaderMap>) -> bool {
@@ -150,7 +151,7 @@ fn log_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("SMG_CACHE_TRACE").is_ok_and(|v| v == "1"))
 }
 
-fn header_enabled() -> bool {
+pub(crate) fn header_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("SMG_CACHE_TRACE_HEADER").is_ok_and(|v| v == "1"))
 }
