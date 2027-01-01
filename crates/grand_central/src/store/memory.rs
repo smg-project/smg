@@ -3573,7 +3573,9 @@ impl MemoryStore {
             }
             return Listed::Sent([own, decode]);
         }
-        if leases.remembered.get(&key, now).is_some_and(|k| k.again()) {
+        if leases.remembered.get(&key, now).is_some_and(|k| {
+            k.again() && k.sides.record.picked.is_mirror() == page.record.picked.is_mirror()
+        }) {
             leases.remembered.forget(&key);
         }
         let known = leases.remembered.get(&key, now);

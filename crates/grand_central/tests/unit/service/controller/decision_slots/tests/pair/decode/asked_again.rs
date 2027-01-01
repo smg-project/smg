@@ -372,9 +372,11 @@ impl Controller<'_> {
         };
         let mut hello = pages::counted(1, 0);
         hello.page(&pages::page(vec![row], true)).expect("reads");
-        for step in hello.steps() {
-            hello_pages::restore(self.store, hand, |_, _| true, step, self.at);
-        }
+        let restored: u32 = hello
+            .steps()
+            .map(|step| hello_pages::restore(self.store, hand, |_, _| true, step, self.at))
+            .sum();
+        assert_eq!(restored, 1, "live Hello page must not be refused");
     }
 
     fn word(self, hand: &Hand, held: &mut Account, word: char) -> bool {
@@ -535,4 +537,119 @@ fn what_a_gateway_sends_is_counted_whatever_it_asked_again_beside_it() {
             "each is met: {found:?} {asked:?}"
         );
     }
+}
+
+#[test]
+fn a_mirror_hello_page_is_refused_and_preserves_a_remembered_repeat_lease() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let bed = bed(Some(later_spec(1, &told)), true, (1, 16), []);
+    let model = "asked-0".to_string();
+    ready(
+        &bed.store,
+        &bed.reads.objects,
+        "asked-0-single",
+        &model,
+        Role::Single,
+        WireModes::NONE,
+    );
+    let controller = Controller {
+        store: &bed.store,
+        deciders: &bed.deciders,
+        models: std::slice::from_ref(&model),
+        at: bed.script.taken,
+    };
+    let gateway = GatewayId(1);
+    let hand = Hand::new(gateway);
+    let mut seed = Seeded(42);
+
+    // 1) Repeat-ended live single lease + mismatched mirror Hello page (chosen=true, dispatched=true):
+    // must be refused (restored == 0) and preserve the remembered live repeat for a late Dispatched.
+    let first = controller.issued(gateway, b"repeat-mirror-refused".to_vec(), &mut seed);
+    let _replacement = controller.ask(gateway, &first.id, again(frame_for(&model, 1, 7)));
+    controller.all_applied();
+    assert!(bed.store.get(gateway, first.lease).is_none());
+
+    let mirror_row = proto::LeaseAssertion {
+        lease: Some(proto::Lease {
+            id: first.lease.0,
+            kind: proto::LeaseKind::Credit.into(),
+            side: proto::Side::Single.into(),
+            term: 1,
+            origin: proto::LeaseOrigin::Controller.into(),
+            ..proto::Lease::default()
+        }),
+        request_id: first.id.clone(),
+        worker_id: first.worker,
+        chosen: true,
+        dispatched: true,
+        ..proto::LeaseAssertion::default()
+    };
+    let mut mirror_hello = pages::counted(1, 0);
+    mirror_hello
+        .page(&pages::page(vec![mirror_row], true))
+        .expect("mirror page reads");
+    let mirror_restored: u32 = mirror_hello
+        .steps()
+        .map(|step| hello_pages::restore(&bed.store, &hand, |_, _| true, step, controller.at))
+        .sum();
+    assert_eq!(
+        mirror_restored, 0,
+        "mirror Hello page must be refused against a remembered live repeat lease"
+    );
+    assert!(
+        bed.store.get(gateway, first.lease).is_none(),
+        "refused mirror Hello page must not file a mirror lease"
+    );
+
+    let mut late = first;
+    controller.send(&hand, &mut late);
+    controller.all_applied();
+    let filed = bed
+        .store
+        .get(gateway, late.lease)
+        .expect("late Dispatched must still restore the preserved live repeat lease");
+    assert!(matches!(filed.state, LeaseState::Dispatched { .. }));
+    assert!(
+        !filed.picked.is_mirror(),
+        "restored lease must remain a live lease, not a mirror"
+    );
+
+    // 2) Matching live Hello page (chosen=false, dispatched=true) on a repeat-ended live lease:
+    // must forget the repeat copy and restore cleanly (restored == 1).
+    let second = controller.issued(gateway, b"repeat-live-restored".to_vec(), &mut seed);
+    let _replacement2 = controller.ask(gateway, &second.id, again(frame_for(&model, 1, 7)));
+    controller.all_applied();
+    assert!(bed.store.get(gateway, second.lease).is_none());
+
+    let live_row = proto::LeaseAssertion {
+        lease: Some(proto::Lease {
+            id: second.lease.0,
+            kind: proto::LeaseKind::Credit.into(),
+            side: proto::Side::Single.into(),
+            term: 1,
+            origin: proto::LeaseOrigin::Controller.into(),
+            ..proto::Lease::default()
+        }),
+        request_id: second.id.clone(),
+        worker_id: second.worker,
+        chosen: false,
+        dispatched: true,
+        ..proto::LeaseAssertion::default()
+    };
+    let mut live_hello = pages::counted(1, 0);
+    live_hello
+        .page(&pages::page(vec![live_row], true))
+        .expect("live page reads");
+    let live_restored: u32 = live_hello
+        .steps()
+        .map(|step| hello_pages::restore(&bed.store, &hand, |_, _| true, step, controller.at))
+        .sum();
+    assert_eq!(live_restored, 1, "matching live Hello page must restore");
+    let restored_live = bed
+        .store
+        .get(gateway, second.lease)
+        .expect("live Hello page must file the lease");
+    assert!(!restored_live.picked.is_mirror());
+
+    bed.store.hand_back(hand);
 }

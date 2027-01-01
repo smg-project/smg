@@ -488,7 +488,7 @@ A pick carries a **lease** that books its worker.
 
 - A repeat's lease never takes a place from a deadline's.
   At the bound, dead places leave first, then the oldest live repeat of the gateway with the most.
-  An off-file `Hello` page forgets a repeat's copy and restores from the page.
+  An off-file `Hello` page forgets what it remembers of a repeat's lease and restores from the page.
 
 - Like a deadline-ended lease, a repeat-ended single recovered late trues up no token-limit charge.
 
