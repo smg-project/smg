@@ -140,7 +140,7 @@ pub(crate) struct DiscoveryFlags {
     /// Seconds between periodic discovery passes. Kubernetes, file and Consul
     /// discovery apply a change as it happens and use the pass to retry and
     /// to catch what went unreported; Slurm discovery polls at this interval
-    /// (default: 30)
+    /// (positive, at most 31536000, one year; default: 30)
     #[arg(long, help_heading = "Service Discovery")]
     discovery_check_interval_secs: Option<u64>,
 
@@ -315,6 +315,14 @@ impl fmt::Debug for ClientTls {
 /// panics where it overflows.
 const MAX_START_PAUSE_SECS: u64 = 365 * 24 * 60 * 60;
 
+fn within_a_year(flag: &'static str, secs: u64) -> Result<u64, ConfigError> {
+    if secs <= MAX_START_PAUSE_SECS {
+        return Ok(secs);
+    }
+    let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
+    Err(refuse(flag, most))
+}
+
 /// How long a registration waits for a found worker that is still
 /// starting, in whole seconds: what the start's three timing flags state,
 /// under a gateway's names.
@@ -397,13 +405,6 @@ impl DiscoveryFlags {
             Some(0) => Err(refuse(flag, "must be positive")),
             stated => Ok(stated.unwrap_or(stock)),
         };
-        let within_a_year = |flag, secs: u64| {
-            if secs <= MAX_START_PAUSE_SECS {
-                return Ok(secs);
-            }
-            let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
-            Err(refuse(flag, most))
-        };
         // Check flags in their own order: the first one stated wrongly is the one refused.
         let timeout_secs = positive(
             "--worker-startup-timeout-secs",
@@ -443,6 +444,7 @@ impl DiscoveryFlags {
                 "must be positive",
             ));
         }
+        let interval = within_a_year("--discovery-check-interval-secs", interval)?;
 
         Ok(match provider {
             None => None,
