@@ -1078,7 +1078,8 @@ A binding's `match.priority`, an admission's queues and counts, a plugin's view 
 With `view.priority` unwritten, the header is `x-smg-priority` and the default is 0.
 The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
 With no `max_priority` anywhere, every value in the table can be claimed without writing `tenants`.
-To cap all tenants at a lower ceiling, write `tenants: { "*": { max_priority: 0 } }`, or give named tenants the caps they need.
+To cap all tenants at a lower ceiling, write `tenants: { "*": { max_priority: 0 } }`, and give named tenants higher caps where needed.
+A named cap binds only requests that resolve to that tenant, so also set a `"*"` cap if a caller can drop its tenant identity.
 
 At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
 No request can claim those numbers.
@@ -1405,7 +1406,7 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
 
 With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests unless a tenant cap lowers them below 100.
-Write `tenants` entries with `max_priority` to cap callers that should not reach those bands.
+Write `tenants: { "*": { max_priority: 0 } }` to cap unlisted callers below 100, and raise named tenants' `max_priority` where needed.
 
 The gateway refuses two kinds of tenant key, at its start and in a spec its controller pushes.
 Each refusal names the field's path, its value and the reason.

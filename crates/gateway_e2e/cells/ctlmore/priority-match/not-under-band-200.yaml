@@ -3,9 +3,6 @@
 apiVersion: smg.policy/v1
 view:
   labels: [max_model_len=65536, max_model_len=32768]
-tenants:
-  # Every caller may ask up to band 200.
-  "*": { max_priority: 200 }
 profiles:
   rr:
     pick: round-robin

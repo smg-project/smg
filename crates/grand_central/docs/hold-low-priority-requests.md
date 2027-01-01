@@ -291,6 +291,7 @@ This admission holds band 0 too, and gives the bands below 0 a longer wait and a
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
+tenants: { "*": { max_priority: 0 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -320,10 +321,10 @@ bindings:
     admission: batch
 ```
 
-A request of a band below 0, such as `bulk`, waits ten minutes at most there, and the hold keeps 100 of them at most.
-Here an unmarked gateway request is in band 0 and waits at most a minute, the first queue's `timeout_ms`.
-This spec writes no `max_priority`, so requests marked `interactive` or `system` stay above band 0 and pass without waiting.
-Write `tenants: { "*": { max_priority: 0 } }` to cap them at band 0 so they wait in the first queue too.
+A request of a band below 0, such as `bulk`, waits up to ten minutes and the hold keeps at most 100.
+An unmarked gateway request is in band 0 and waits up to a minute, the first queue's `timeout_ms`.
+The `"*"` cap of 0 cuts `interactive` and `system` to band 0 so they wait in the first queue.
+Without that cap, callers sending those headers would stand above both queues and skip the hold.
 The scheduler's `size`, 500, bounds both queues together.
 
 This example leaves out the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.

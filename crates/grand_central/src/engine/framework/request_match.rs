@@ -1174,8 +1174,8 @@ impl Engine {
 pub(crate) struct TenantBands {
     /// Sorted by fingerprint so ids of one fingerprint are adjacent.
     named: Box<[(Tenant, Band)]>,
-    /// The words of a request that no id names, one of no tenant too, so a caller lifts no cap
-    /// by leaving its tenant out.
+    /// The words of a request that no id names, one of no tenant too: capped when `"*"` writes
+    /// `max_priority`, and uncapped (`i32::MAX`) otherwise.
     others: Band,
     header: Box<str>,
     kept: KeptName,
