@@ -275,7 +275,9 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
                 assert!(!map.is_empty(), "is_empty was true while t0 owned node");
                 let iter_count = map.iter().filter(|entry| entry.key() == &t0).count();
                 assert_eq!(iter_count, 1, "iter saw t0 {iter_count} times");
-                let matched = map.matched_tenants();
+                let mut named = t0.clone();
+                let matched = map.tenants_of_hit(&mut named);
+                assert_eq!(named, t0);
                 let matched_count = matched
                     .iter()
                     .filter(|id| id.as_ref() == t0.as_ref())
@@ -323,6 +325,8 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
 fn a_hit_names_the_tenant_it_came_with_while_that_one_holds_the_node() {
     let key = |i: usize| intern_tenant(&format!("nt-of-hit-{i}"));
     let empty = NodeTenants::new();
+    assert!(empty.read_guard().is_empty());
+    assert!(empty.read_guard().tenants_of_hit(&mut key(0)).is_empty());
     let mut empty_out = [const { None }; MATCHED_TENANTS_CAP];
     assert_eq!(empty.capture_hit_keys(&mut key(0), &mut empty_out), 0);
     for count in [1, 2, MATCHED_TENANTS_CAP, 3 * MATCHED_TENANTS_CAP] {
@@ -330,12 +334,18 @@ fn a_hit_names_the_tenant_it_came_with_while_that_one_holds_the_node() {
         for i in 0..count {
             map.insert(key(i), 1);
         }
+        assert!(!map.read_guard().is_empty());
         for i in 0..=count {
             let mut named = key(i);
             let listed = map.tenants_of_hit(&mut named);
             assert_eq!(listed.len(), count.min(MATCHED_TENANTS_CAP));
             assert!(map.contains_key(&named), "{named} of {count}");
             assert!(i == count || named == key(i), "{named} for {i} of {count}");
+
+            let mut guard_named = key(i);
+            let guard_listed = map.read_guard().tenants_of_hit(&mut guard_named);
+            assert_eq!(guard_listed, listed);
+            assert_eq!(guard_named, named);
 
             let mut cap_named = key(i);
             let mut out = [const { None }; MATCHED_TENANTS_CAP];

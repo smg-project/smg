@@ -34,7 +34,9 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            placement::{select_pair, select_single, PlacementInputs, Stated},
+            placement::{
+                select_pair, select_single, tests::engine_registry, PlacementInputs, Stated,
+            },
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         gateway::Gateway,
@@ -179,7 +181,7 @@ fn assert_branch_metric(rendered: &str, branch: &str, count: usize) {
 }
 
 #[tokio::test]
-async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
+async fn classic_flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
     let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
 
@@ -326,7 +328,7 @@ async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
 }
 
 #[tokio::test]
-async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
+async fn classic_flush_cache_clears_pd_multi_model_and_hash_policies() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
     let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
 
@@ -535,7 +537,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
 }
 
 #[tokio::test]
-async fn flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
+async fn classic_flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
     let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
 
@@ -632,7 +634,7 @@ async fn flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
 }
 
 #[tokio::test]
-async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
+async fn flush_cache_redacts_worker_urls() {
     let ok_base = spawn_flush_stub(StatusCode::OK).await;
     let fail_base = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
     let ok_addr = ok_base.strip_prefix("http://").unwrap();
@@ -640,48 +642,11 @@ async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
     let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
     let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
 
-    let policy_config = PolicyConfig::CacheAware {
-        cache_threshold: 0.3,
-        balance_abs_threshold: 32,
-        balance_rel_threshold: 1.1,
-        eviction_interval_secs: 0,
-        max_tree_size: 10_000,
-        block_size: 16,
-        balance_token_usage_threshold: 1.0,
-        overload_token_usage_threshold: 1.0,
-        overlap_decay: 0.0,
-        selection_temperature: 0.0,
-        cache_index: CacheIndexKind::Tree,
-        cache_ttl_secs: Some(300),
-        cache_boundaries: Vec::new(),
-        selection_policy: None,
-        selection_accounting_ttl_ms: 0,
-        balance_prefix_margin_tokens: 0,
-        balance_uncached_credit: false,
-    };
-    let policy_registry = Arc::new(PolicyRegistry::new(policy_config));
-    let context = context_with_policy(Arc::clone(&policy_registry));
+    let context = context_with_policy(Arc::new(engine_registry()));
     let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
     let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
-    context
-        .worker_registry
-        .register(Arc::clone(&ok_worker))
-        .unwrap();
-    context
-        .worker_registry
-        .register(Arc::clone(&fail_worker))
-        .unwrap();
-
-    let policy = policy_registry.get_default_policy();
-    let tokens_ok: Vec<u32> = (0..32).collect();
-    let ok_only = [Arc::clone(&ok_worker)];
-    policy.select_worker(
-        &ok_only,
-        &SelectWorkerInfo {
-            tokens: Some(&tokens_ok),
-            ..Default::default()
-        },
-    );
+    context.worker_registry.register(ok_worker).unwrap();
+    context.worker_registry.register(fail_worker).unwrap();
 
     let response = app_of(context)
         .oneshot(
@@ -711,8 +676,36 @@ async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
         body["failed"][0]["worker"],
         serde_json::json!(format!("http://***@{fail_addr}"))
     );
+}
 
-    // Raw worker URL was still used to clear the approximate tree.
+#[tokio::test]
+async fn classic_flush_cache_clears_the_tree_of_a_worker_whose_url_holds_a_secret() {
+    let ok_base = spawn_flush_stub(StatusCode::OK).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+
+    let policy = gc_cache_aware_policy(CacheIndexKind::Tree, 16, Vec::new(), 0);
+    let policy_registry = Arc::new(PolicyRegistry::new(policy));
+    let context = context_with_policy(Arc::clone(&policy_registry));
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let ok_only = [Arc::clone(&ok_worker)];
+    policy.select_worker(
+        &ok_only,
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(post_flush_cache(app_of(context)).await, StatusCode::OK);
+
     let (after_rendered, after_outcome) = select_observing(
         &policy,
         &ok_only,
@@ -824,7 +817,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
 
 #[tokio::test]
 async fn flush_cache_redacts_digit_host_worker_removed_during_fan_out() {
-    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policy_registry = Arc::new(engine_registry());
     let context = context_with_policy(policy_registry);
     let digit_host_url = "http://pebble@2130706433";
     let (removed_tx, removed_rx) = watch::channel(false);
@@ -1423,6 +1416,116 @@ async fn rl_update_weights_clears_targeted_worker_unless_flush_cache_false() {
     );
 }
 
+async fn spawn_parking_rl_stub() -> (String, Arc<tokio::sync::Notify>) {
+    use std::future::pending;
+
+    use tokio::{net::TcpListener, sync::Notify};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let arrived = Arc::new(Notify::new());
+    let park = {
+        let arrived = Arc::clone(&arrived);
+        move || {
+            let arrived = Arc::clone(&arrived);
+            async move {
+                arrived.notify_one();
+                pending::<(StatusCode, Json<serde_json::Value>)>().await
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/flush_cache", get(park.clone()).post(park.clone()))
+        .route("/update_weights_from_disk", post(park));
+    #[expect(clippy::disallowed_methods, reason = "test stub server")]
+    spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), arrived)
+}
+
+#[tokio::test]
+async fn rl_inflight_cancel_clears_grand_central_prefix_tree_for_single_and_fanout() {
+    use tokio::time::Instant as TokioInstant;
+
+    let (a_url, a_arrived) = spawn_parking_rl_stub().await;
+    let b_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let (gc, tok_a) = seed_gc_pair(&a_url, &b_url).await;
+    let tree = gc.policy_registry.lent_trees().unwrap().token_tree("llama");
+    let b_before = tree.get_tenant_token_counts()[&b_url];
+    let id_a = gc.worker_registry.get_id_by_url(&a_url).unwrap();
+    let single_uri = format!(
+        "/v1/rl/workers/{}/engine/update_weights_from_disk",
+        id_a.as_str()
+    );
+
+    let mut single_fut = Box::pin(post_rl(
+        app_of(Arc::clone(&gc)),
+        &single_uri,
+        r#"{"model_path":"/m"}"#,
+    ));
+    tokio::select! {
+        _ = &mut single_fut => panic!("parking refit must stay pending"),
+        () = a_arrived.notified() => {}
+    }
+    drop(single_fut);
+
+    let deadline = TokioInstant::now() + Duration::from_secs(5);
+    while tree.get_tenant_token_counts().contains_key(&a_url) {
+        assert!(
+            TokioInstant::now() < deadline,
+            "cancelled in-flight single-worker RL refit must clear Grand Central prefix tree"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        tree.get_tenant_token_counts().get(&b_url),
+        Some(&b_before),
+        "untargeted worker must retain its exact pre-flush token count"
+    );
+    assert_eq!(
+        pick_tokens(&gc, &tok_a),
+        b_url,
+        "cancelled single-worker RL refit must drop Grand Central prefix affinity"
+    );
+
+    let (f_url, f_arrived) = spawn_parking_rl_stub().await;
+    let (gc_fan, tok_f) = seed_gc_pair(&f_url, &b_url).await;
+    let fan_tree = gc_fan
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let b_fan_before = fan_tree.get_tenant_token_counts()[&b_url];
+    let encoded_url = f_url.replace(':', "%3A").replace('/', "%2F");
+    let fan_uri = format!("/v1/rl/engine/flush_cache?selector=url%3D{encoded_url}");
+    let mut fan_fut = Box::pin(post_rl(app_of(Arc::clone(&gc_fan)), &fan_uri, "{}"));
+    tokio::select! {
+        _ = &mut fan_fut => panic!("parking fan-out flush must stay pending"),
+        () = f_arrived.notified() => {}
+    }
+    drop(fan_fut);
+
+    let deadline = TokioInstant::now() + Duration::from_secs(5);
+    while fan_tree.get_tenant_token_counts().contains_key(&f_url) {
+        assert!(
+            TokioInstant::now() < deadline,
+            "cancelled in-flight fan-out RL flush must clear Grand Central prefix tree"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        fan_tree.get_tenant_token_counts().get(&b_url),
+        Some(&b_fan_before),
+        "untargeted worker in cancelled fan-out must retain its exact pre-flush token count"
+    );
+    assert_eq!(
+        pick_tokens(&gc_fan, &tok_f),
+        b_url,
+        "cancelled fan-out RL flush must drop dispatched worker's Grand Central prefix affinity"
+    );
+}
+
 #[tokio::test]
 async fn grand_central_flush_cache_clears_lent_placement_maps_and_keeps_failed_worker() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
@@ -1762,6 +1865,7 @@ mod remote_controller_flush {
     struct StubController {
         addr: String,
         recorded: Arc<Mutex<Vec<proto::FlushWorkerCacheRequest>>>,
+        flushed: Arc<tokio::sync::Notify>,
         outcome: FlushOutcome,
     }
 
@@ -1854,6 +1958,7 @@ mod remote_controller_flush {
             let body = request.into_inner();
             let count = u32::try_from(body.worker_urls.len()).unwrap_or(u32::MAX);
             self.recorded.lock().expect("recorded lock").push(body);
+            self.flushed.notify_one();
             match self.outcome {
                 FlushOutcome::Ok => {
                     let mut reply = proto::FlushWorkerCacheResponse::default();
@@ -1935,19 +2040,26 @@ mod remote_controller_flush {
         }
     }
 
-    async fn spawn_stub_controller(
+    type RecordedControllerFlushes = Arc<Mutex<Vec<proto::FlushWorkerCacheRequest>>>;
+
+    async fn spawn_stub_controller_notifying(
         outcome: FlushOutcome,
     ) -> (
         String,
-        Arc<Mutex<Vec<proto::FlushWorkerCacheRequest>>>,
+        RecordedControllerFlushes,
+        Arc<tokio::sync::Notify>,
         tokio::task::JoinHandle<()>,
     ) {
+        use tokio::sync::Notify;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
         let recorded = Arc::new(Mutex::new(Vec::new()));
+        let flushed = Arc::new(Notify::new());
         let svc = StubController {
             addr: addr.clone(),
             recorded: Arc::clone(&recorded),
+            flushed: Arc::clone(&flushed),
             outcome,
         };
         #[expect(
@@ -1960,6 +2072,17 @@ mod remote_controller_flush {
                 .serve_with_incoming(TcpIncoming::from(listener))
                 .await;
         });
+        (addr, recorded, flushed, handle)
+    }
+
+    async fn spawn_stub_controller(
+        outcome: FlushOutcome,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<proto::FlushWorkerCacheRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (addr, recorded, _flushed, handle) = spawn_stub_controller_notifying(outcome).await;
         (addr, recorded, handle)
     }
 
@@ -1997,7 +2120,7 @@ mod remote_controller_flush {
             },
             ..RouterConfig::default()
         };
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(engine_registry());
         let worker_registry = Arc::new(WorkerRegistry::new());
         let settings = WorkerFollowerSettings::of(addr.to_owned(), None, "gateway".to_owned());
         let objects = Arc::new(Objects::new(Arc::clone(&worker_registry)));
@@ -2089,6 +2212,47 @@ mod remote_controller_flush {
             "controller must receive FlushWorkerCache after RL refit flush"
         );
         assert_eq!(calls[0].worker_urls, vec![ok_url]);
+        assert!(calls[0].model.is_empty());
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rl_inflight_cancel_propagates_flushed_urls_to_remote_controller() {
+        use tokio::time::{timeout_at, Instant as TokioInstant};
+
+        let (park_url, arrived) = spawn_parking_rl_stub().await;
+        let (addr, recorded, flushed, server) =
+            spawn_stub_controller_notifying(FlushOutcome::Ok).await;
+        let (context, keeper) = context_under_controller_rl(&addr, true).await;
+        context
+            .worker_registry
+            .register(http_worker(&park_url, "llama", WorkerType::Regular))
+            .unwrap();
+        let id = context.worker_registry.get_id_by_url(&park_url).unwrap();
+        let uri = format!("/v1/rl/workers/{}/engine/flush_cache", id.as_str());
+
+        let mut fut = Box::pin(post_rl(app_of(Arc::clone(&context)), &uri, "{}"));
+        tokio::select! {
+            _ = &mut fut => panic!("parking flush must stay pending"),
+            () = arrived.notified() => {}
+        }
+        drop(fut);
+
+        let deadline = TokioInstant::now() + Duration::from_secs(5);
+        while recorded.lock().expect("recorded").is_empty() {
+            let notified = flushed.notified();
+            if !recorded.lock().expect("recorded").is_empty() {
+                break;
+            }
+            timeout_at(deadline, notified)
+                .await
+                .expect("cancelled in-flight RL flush must notify remote controller");
+        }
+        let calls = recorded.lock().expect("recorded").clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].worker_urls, vec![park_url]);
         assert!(calls[0].model.is_empty());
 
         keeper.stop().await;

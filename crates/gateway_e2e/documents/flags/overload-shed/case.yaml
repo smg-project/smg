@@ -3,6 +3,7 @@ flags:
   - --policy
   - round_robin
   - --worker-overload-shed
+  - --worker-overload-protection
 expected: spec.yaml
 decisions:
   workers:

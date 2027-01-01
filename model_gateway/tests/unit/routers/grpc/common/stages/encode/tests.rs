@@ -2121,3 +2121,124 @@ fn item_digest_uses_blake3_and_separates_modality_url_and_detail() {
     assert_ne!(auto_none, video_auto);
     assert_ne!(auto_none, other_auto);
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded loopback h2 peer for test; ends with the test runtime"
+)]
+async fn multi_conn_peer(dies: bool) -> String {
+    use smg_grpc_client::h2;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut peer) = h2::server::handshake(socket).await else {
+                    return;
+                };
+                if let Some(Ok((_req, mut answer))) = peer.accept().await {
+                    if dies {
+                        drop((answer, peer));
+                        return;
+                    }
+                    answer.send_reset(h2::Reason::CANCEL);
+                    let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_dead_encode_worker_cools_down_and_a_reset_leaves_it_in() {
+    use std::collections::HashMap;
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_grpc_client::SglangSchedulerClient;
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerLoadGuard, WorkerType},
+        runtime::StallReason,
+        test_support::no_health_check,
+        worker::RuntimeType,
+    };
+
+    use crate::routers::grpc::proto_wrapper::{TokenSpeedModality, TokenSpeedTensor};
+
+    // SGLang encode via PreparedInputPart::dispatch.
+    for should_cool in [true, false] {
+        let url = multi_conn_peer(should_cool).await;
+        let client = SglangSchedulerClient::connect(&url).await.expect("connect");
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .engine_connection(BackendClient::Grpc(GrpcClient::Sglang(client)))
+                .build(),
+        );
+        let part = PreparedInputPart {
+            worker: Arc::clone(&encoder),
+            request: EncodeRequest::default(),
+            _load_guard: WorkerLoadGuard::with_key(Arc::clone(&encoder), None),
+        };
+        let result = part
+            .dispatch(
+                Duration::from_secs(5),
+                CountAtSend::default(),
+                &Charges::default(),
+            )
+            .await;
+        assert!(result.is_err(), "sglang cool={should_cool}");
+        assert_eq!(
+            encoder.is_available(),
+            !should_cool,
+            "sglang cool={should_cool}"
+        );
+        assert_eq!(
+            encoder.stall_reason(),
+            should_cool.then_some(StallReason::Unreachable),
+            "sglang cool={should_cool}"
+        );
+    }
+
+    // TokenSpeed gRPC encode via PreparedEncodeJob::dispatch.
+    for should_cool in [true, false] {
+        let url = multi_conn_peer(should_cool).await;
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let item = TokenSpeedMultimodalItem {
+            modality: TokenSpeedModality::Image,
+            encoder_input: TokenSpeedTensor::inline(vec![0; 4], vec![1], "float32".to_string()),
+            model_specific_tensors: HashMap::new(),
+            placeholder_token_id: None,
+            mm_placeholders: Vec::new(),
+            content_hash: Vec::new(),
+        };
+        let job = PreparedEncodeJob {
+            item: PreparedEncodeItem::tokenspeed(item, false, usize::MAX),
+            target: EncodeTarget::Grpc,
+            worker: Arc::clone(&encoder),
+            bootstrap_room: 1,
+        };
+        let result = job.dispatch(CountAtSend::default()).await;
+        assert!(result.is_err(), "tokenspeed cool={should_cool}");
+        assert_eq!(
+            encoder.is_available(),
+            !should_cool,
+            "tokenspeed cool={should_cool}"
+        );
+    }
+}

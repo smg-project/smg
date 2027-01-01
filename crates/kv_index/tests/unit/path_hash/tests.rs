@@ -1,5 +1,7 @@
 use super::*;
 
+mod bulk_slice_tests;
+
 #[test]
 fn hash_node_path_never_returns_sentinel() {
     for s in ["", "a", "hello world", "/api/v1/chat/completions"] {

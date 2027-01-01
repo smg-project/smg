@@ -20,7 +20,10 @@ use engine_zmq_client::protocol::{
     sglang::{SglangLayout, SglangProtocol},
     tokenspeed::TokenSpeedProtocol,
     trtllm::TrtllmProtocol,
-    vllm::{logprobs::Logprobs, output::decode_engine_core_outputs, VllmProtocol},
+    vllm::{
+        logprobs::Logprobs, output::decode_engine_core_outputs,
+        structured_outputs::choice_as_grammar, VllmProtocol,
+    },
     EngineProtocol,
 };
 
@@ -189,4 +192,65 @@ fn encoding_an_add_request_allocates_once_on_every_wire() {
             "allocation calls per add-request encode, {wire}"
         );
     }
+}
+
+#[test]
+fn choice_as_grammar_allocates_once() {
+    let empty: Vec<String> = Vec::new();
+    let three: Vec<String> = ["positive", "negative", "neutral"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let twenty: Vec<String> = (0..20).map(|i| format!("category_{i:02}")).collect();
+    let escaped: Vec<String> = vec![
+        "say \"hi\"\nline\\two\t\x00\x1f\x7f".to_string(),
+        "café\r\n日本語".to_string(),
+    ];
+
+    for (label, choices) in [
+        ("empty", &empty),
+        ("3 plain", &three),
+        ("20 plain", &twenty),
+        ("escaped+ctrl+utf8", &escaped),
+    ] {
+        let (grammar, allocations) = allocations_during(|| choice_as_grammar(choices));
+        assert_eq!(
+            allocations, 1,
+            "choice_as_grammar ({label}) must allocate once"
+        );
+        assert_eq!(grammar.capacity(), grammar.len(), "{label}");
+    }
+}
+
+#[test]
+fn kv_transfer_remote_prefill_flag_check_allocates_nothing() {
+    use engine_zmq_client::protocol::vllm::kv_transfer_json_has_remote_prefill;
+
+    let blocks: Vec<u32> = (0..2_000).collect();
+    let decode = serde_json::json!({
+        "do_remote_prefill": true,
+        "do_remote_decode": false,
+        "remote_host": "10.0.0.1",
+        "remote_port": 5600,
+        "remote_engine_id": "prefill-0\nline",
+        "remote_block_ids": blocks,
+    })
+    .to_string();
+    let prefill = r#"{"do_remote_decode":true,"do_remote_prefill":false}"#;
+
+    let (is_decode, allocs_decode) =
+        allocations_during(|| kv_transfer_json_has_remote_prefill(&decode));
+    assert!(is_decode);
+    assert_eq!(
+        allocs_decode, 0,
+        "PD decode JSON flag scan must not allocate"
+    );
+
+    let (is_prefill, allocs_prefill) =
+        allocations_during(|| kv_transfer_json_has_remote_prefill(prefill));
+    assert!(!is_prefill);
+    assert_eq!(
+        allocs_prefill, 0,
+        "PD prefill JSON flag scan must not allocate"
+    );
 }

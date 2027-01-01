@@ -20,8 +20,7 @@ use crate::{
     app_context::{AppContext, AppContextBuilder},
     config::RouterConfig,
     observability::logging::test_support::every_line,
-    policies::PolicyRegistry,
-    routers::common::snapshot::WorkerRegistry,
+    routers::common::{placement::hold::placing_by, snapshot::WorkerRegistry},
     server::http_client,
 };
 
@@ -94,7 +93,7 @@ fn a_context_assembled_by_hand_builds_rayons_pool_on_its_runtime() {
         .client(http_client())
         .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
         .worker_registry(Arc::new(WorkerRegistry::new()))
-        .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+        .policy_registry(Arc::new(placing_by(&config, &WorkerRegistry::new())))
         .router_config(config)
         .response_storage(Arc::new(MemoryResponseStorage::new()))
         .conversation_storage(Arc::new(MemoryConversationStorage::new()))

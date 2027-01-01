@@ -578,3 +578,247 @@ async fn a_batch_of_panicking_wakers_notifies_every_waiter_and_resumes_the_first
     assert!(sp1.ran.load(Ordering::SeqCst));
     assert!(tickets3.file.0.try_lock().is_some());
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_stale_session_attach_never_overwrites_a_newer_sessions_wake() {
+    use std::{
+        pin::pin,
+        sync::atomic::AtomicUsize,
+        task::{Context, Wake, Waker},
+    };
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Tickets::default();
+    let north = GatewayId(7);
+    let (_, old_wake) = tickets.turned_for_session(north, 1);
+    let old_wake = old_wake.expect("first session attaches");
+    let (turns, wake2) = tickets.turned_for_session(north, 2);
+    let wake2 = wake2.expect("newer session attaches");
+    assert!(
+        tickets.turned_for_session(north, 1).1.is_none(),
+        "older rejected"
+    );
+    assert!(
+        tickets.turned_for_session(north, 2).1.is_none(),
+        "equal rejected"
+    );
+
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&waker);
+    let mut waiting = pin!(wake2.notified());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+    turns.again_for(&old_wake);
+    assert_eq!(count.0.load(Ordering::SeqCst), 0, "retired wake is ignored");
+    turns.again_for(&wake2);
+    assert_eq!(count.0.load(Ordering::SeqCst), 1, "current wake fires once");
+    assert!(waiting.as_mut().poll(&mut cx).is_ready());
+    let mut again = pin!(wake2.notified());
+    assert!(
+        again.as_mut().poll(&mut cx).is_pending(),
+        "no second permit"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
+    use std::{
+        pin::pin,
+        sync::atomic::AtomicUsize,
+        task::{Context, Wake, Waker},
+    };
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Arc::new(Tickets::default());
+    let north = GatewayId(7);
+    let (turns, old_wake) = tickets.turned_for_session(north, 1);
+    let old_wake = old_wake.expect("first attach");
+
+    // Stand a named lease while session 1 is parked, then attach session 2: wake2 gets one permit.
+    assert!(turns.tell_named(41));
+    let (_, wake2) = tickets.turned_for_session(north, 2);
+    let wake2 = wake2.expect("second attach");
+
+    let probe_count = Arc::new(Count(AtomicUsize::new(0)));
+    {
+        let probe_waker = Waker::from(Arc::clone(&probe_count));
+        let mut probe_cx = Context::from_waker(&probe_waker);
+        let mut first = pin!(wake2.notified());
+        assert!(
+            first.as_mut().poll(&mut probe_cx).is_ready(),
+            "standing work wakes successor"
+        );
+        let mut second = pin!(wake2.notified());
+        assert!(
+            second.as_mut().poll(&mut probe_cx).is_pending(),
+            "woken once, not twice"
+        );
+    }
+    assert_eq!(turns.take_named(), [41]);
+
+    // Park an unpolled predecessor on `old_wake` (consume its earlier permit first so it parks).
+    let old_count = Arc::new(Count(AtomicUsize::new(0)));
+    let old_waker = Waker::from(Arc::clone(&old_count));
+    let mut old_cx = Context::from_waker(&old_waker);
+    let mut drain_old = pin!(old_wake.notified());
+    assert!(drain_old.as_mut().poll(&mut old_cx).is_ready());
+    let mut old_wait = pin!(old_wake.notified());
+    assert!(old_wait.as_mut().poll(&mut old_cx).is_pending());
+    old_count.0.store(0, Ordering::SeqCst);
+
+    // Real-thread check: first name a single lease (100) and verify that one notification wakes
+    // the consumer directly (no lingering probe on `wake2`), then stream 101..=300.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (first_tx, first_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let tickets_t = Arc::clone(&tickets);
+    let turns_t = Arc::clone(&turns);
+    let wake2_t = Arc::clone(&wake2);
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let consumer = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let mut got = Vec::new();
+            {
+                let mut first = pin!(wake2_t.notified());
+                assert!(
+                    !first.as_mut().enable(),
+                    "no stray permit ahead of producer"
+                );
+                let _ = ready_tx.send(());
+                if tokio::time::timeout(Duration::from_secs(5), first)
+                    .await
+                    .is_ok()
+                {
+                    while let Some(id) = turns_t.next_named_unless(|| false) {
+                        got.push(id);
+                    }
+                }
+            }
+            let _ = first_tx.send(got.clone());
+            while got.len() < 201 {
+                let waited = tokio::time::timeout(Duration::from_secs(5), wake2_t.notified()).await;
+                if waited.is_err() {
+                    break;
+                }
+                while let Some(id) = turns_t.next_named_unless(|| false) {
+                    got.push(id);
+                }
+            }
+            let _ = seen_tx.send(got);
+        });
+    });
+    let producer = thread::spawn(move || {
+        let turns = tickets_t.turned_of(north);
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("consumer parked on wake2");
+        assert!(turns.tell_named(100));
+        let first_seen = first_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("consumer answered first wake");
+        assert_eq!(first_seen, [100], "first notification reached consumer");
+        for id in 101..=300 {
+            assert!(turns.tell_named(id));
+            thread::yield_now();
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("producer finished");
+    producer.join().expect("producer joined");
+    let got = seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("consumer finished");
+    consumer.join().expect("consumer joined");
+    assert_eq!(got, (100..=300).collect::<Vec<_>>());
+    assert_eq!(
+        probe_count.0.load(Ordering::SeqCst),
+        0,
+        "dropped probe received zero wakes"
+    );
+    assert_eq!(
+        old_count.0.load(Ordering::SeqCst),
+        0,
+        "unpolled predecessor stole zero wakes"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_deferred_wake_from_before_attach_does_not_double_wake_the_successor() {
+    use std::{
+        pin::pin,
+        sync::atomic::AtomicUsize,
+        task::{Context, Wake, Waker},
+    };
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Tickets::default();
+    let north = GatewayId(7);
+    let (turns, old_wake) = tickets.turned_for_session(north, 1);
+    let _old = old_wake.expect("session 1 attaches");
+
+    // Queue a lease through production `File::name_out`, keeping its deferred wake across attach.
+    let mut file = tickets.file.lock();
+    assert!(file.name_out(north, 41));
+    let deferred = file.into_wakes();
+
+    let (_, wake2) = tickets.turned_for_session(north, 2);
+    let wake2 = wake2.expect("session 2 attaches");
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&waker);
+    let mut standing = pin!(wake2.notified());
+    assert!(standing.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(turns.take_named(), [41]);
+
+    let mut waiting = pin!(wake2.notified());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    count.0.store(0, Ordering::SeqCst);
+
+    drop(deferred);
+    assert_eq!(
+        count.0.load(Ordering::SeqCst),
+        0,
+        "stale deferred wake must not wake successor"
+    );
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "no extra permit from stale wake"
+    );
+}

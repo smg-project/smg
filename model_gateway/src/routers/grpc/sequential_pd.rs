@@ -49,7 +49,7 @@ use crate::{
             },
             utils::{
                 account_pd_side_failure, mark_error_reason,
-                stream_failure::UpstreamClass,
+                stream_failure::{cool_down_stream, UpstreamClass},
                 tonic_ext::{
                     is_receive_bound_refusal, is_the_engines_own_report, LogStatus, TonicStatusExt,
                 },
@@ -623,6 +623,7 @@ pub(crate) struct DecodeBehindPrefill<'a> {
     pub headers: Option<&'a HeaderMap>,
     pub wire: WireConstraint,
     pub tried: &'a [String],
+    pub attempt: Option<u32>,
     pub guards: &'a mut LoadGuards,
     pub moved: &'a mut Option<WorkerSelection>,
 }
@@ -655,9 +656,10 @@ pub(crate) async fn execute_sequential_pd(
         &sides,
         Box::pin({
             let mut client = prefill_client.clone();
+            let prefill_cooled = workers.prefill_worker().cloned();
             async move {
                 let sent = client.generate_with_cache_session(prefill_request, None, count);
-                sent.await
+                cool_down_stream(sent.await, prefill_cooled.as_ref())
             }
         }),
         prefill_guard,
@@ -677,6 +679,7 @@ pub(crate) async fn execute_sequential_pd(
             headers,
             wire,
             tried,
+            attempt,
             guards: held,
             moved: slot,
         } = behind;
@@ -689,6 +692,7 @@ pub(crate) async fn execute_sequential_pd(
                 prefill_prompt_tokens: harvest.prompt_tokens,
                 wire,
                 tried,
+                attempt,
                 ledger,
                 claimed: held.claimed(),
             };
@@ -1102,9 +1106,15 @@ async fn sequential_decode_side(
         None
     };
     let decode_worker = workers.decode_worker().cloned();
+    let decode_cooled = decode_worker.clone();
     let decode_stream = dispatch_decode_within(
         decode_bound,
-        Box::pin(async move { decode_client.generate(decode_request).await }),
+        Box::pin(async move {
+            cool_down_stream(
+                decode_client.generate(decode_request).await,
+                decode_cooled.as_ref(),
+            )
+        }),
         decode_worker.clone(),
         sides.decode_label,
         sides.request_id.clone(),

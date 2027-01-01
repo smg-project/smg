@@ -16,8 +16,10 @@ use super::*;
 use crate::{
     app_context::AppContext,
     config::RouterConfig,
-    policies::PolicyRegistry,
-    routers::{common::snapshot::WorkerRegistry, gateway::Gateway},
+    routers::{
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
+        gateway::Gateway,
+    },
     server::{health::ProbeState, http_client},
 };
 
@@ -40,7 +42,7 @@ fn documented_state(dir: &std::path::Path) -> Arc<AppState> {
             .rate_limit_manager(Some(manager))
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
             .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(router_config.policy.clone())))
+            .policy_registry(Arc::new(placing_by(&router_config, &WorkerRegistry::new())))
             .router_config(router_config)
             .response_storage(Arc::new(MemoryResponseStorage::new()))
             .conversation_storage(Arc::new(MemoryConversationStorage::new()))

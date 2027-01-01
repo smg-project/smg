@@ -263,6 +263,7 @@ impl GenerateStreamUsage {
 }
 
 struct GenerateChoice {
+    output_logprobs: Option<Box<LogprobRowsText>>,
     text: EscapedText,
     id: String,
     decoder: Sequence,
@@ -283,6 +284,7 @@ impl GenerateChoice {
         weight_version: &str,
     ) -> Self {
         Self {
+            output_logprobs: None,
             text: EscapedText::default(),
             id: format!("{request_id}-{index}"),
             decoder: Sequence::new_with_options(tokenizer, true),
@@ -326,7 +328,21 @@ impl GenerateChoice {
         chunk: &ProtoGenerateStreamChunk,
         completion_tokens: u32,
         weight_version: &str,
+        return_logprob: bool,
     ) {
+        if let Some(scores) = chunk
+            .output_logprobs()
+            .filter(|s| return_logprob && !s.is_empty())
+        {
+            // SGLang reports cumulative counts but scores only the new tokens.
+            let first = self.output_logprobs.is_none();
+            let rows = self.output_logprobs.get_or_insert_default();
+            if first || scores.len() > chunk.token_ids().len() {
+                rows.replace(scores);
+            } else {
+                rows.extend(&utils::convert_generate_output_logprobs(scores));
+            }
+        }
         self.prompt_tokens = chunk.prompt_tokens();
         self.completion_tokens = completion_tokens;
         self.cached_tokens = chunk.cached_tokens();
@@ -334,6 +350,32 @@ impl GenerateChoice {
         if self.weight_version != weight_version {
             weight_version.clone_into(&mut self.weight_version);
         }
+    }
+
+    fn record_final_logprobs(&mut self, complete: &ProtoGenerateComplete) {
+        let Some(scores) = complete.output_logprobs().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        // Complete can repeat just the last chunk. Only a full snapshot supersedes earlier rows.
+        if scores.len() == self.completion_tokens as usize
+            && scores
+                .positions()
+                .map(|row| row.token_id)
+                .eq(complete.output_ids().iter().copied())
+        {
+            self.output_logprobs.get_or_insert_default().replace(scores);
+        }
+    }
+
+    fn logprobs<'a>(&'a self, input: Option<&'a [u8]>) -> Option<GenerateLogprobs<'a>> {
+        let output = self.output_logprobs.as_deref();
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+        Some(GenerateLogprobs {
+            input_token_logprobs: input,
+            output_token_logprobs: output.map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes),
+        })
     }
 }
 
@@ -420,8 +462,10 @@ impl GenerateMetaInfo<'_> {
             output_token_logprobs,
         }) = logprobs
         {
-            buffer.extend_from_slice(b",\"input_token_logprobs\":");
-            buffer.extend_from_slice(input_token_logprobs);
+            if let Some(input) = input_token_logprobs {
+                buffer.extend_from_slice(b",\"input_token_logprobs\":");
+                buffer.extend_from_slice(input);
+            }
             buffer.extend_from_slice(b",\"output_token_logprobs\":");
             buffer.extend_from_slice(output_token_logprobs);
         }
@@ -441,7 +485,7 @@ impl GenerateMetaInfo<'_> {
 }
 
 struct GenerateLogprobs<'a> {
-    input_token_logprobs: &'a [u8],
+    input_token_logprobs: Option<&'a [u8]>,
     output_token_logprobs: &'a [u8],
 }
 
@@ -960,7 +1004,6 @@ impl StreamingProcessor {
         build_sse_response_driven(reading, rx, guards)
     }
 
-    /// TODO: add streaming logprob support
     #[cfg(any(test, feature = "test-util"))]
     async fn process_generate_streaming(
         tokenizer: Arc<dyn Tokenizer>,
@@ -1035,7 +1078,12 @@ impl StreamingProcessor {
                             )
                         });
                         choice.append_tokens(chunk.token_ids())?;
-                        choice.record_chunk(&chunk, current_completion_tokens, weight_version);
+                        choice.record_chunk(
+                            &chunk,
+                            current_completion_tokens,
+                            weight_version,
+                            ctx.return_logprob,
+                        );
 
                         let chunk_response = GenerateEvent {
                             text: &choice.text,
@@ -1045,7 +1093,7 @@ impl StreamingProcessor {
                                 finish_reason: None,
                                 prompt_tokens: chunk.prompt_tokens(),
                                 weight_version,
-                                logprobs: None,
+                                logprobs: choice.logprobs(None),
                                 completion_tokens: current_completion_tokens,
                                 cached_tokens: chunk.cached_tokens(),
                                 reasoning_tokens: chunk
@@ -1078,6 +1126,9 @@ impl StreamingProcessor {
                             )
                         });
                         choice.finish()?;
+                        if ctx.return_logprob {
+                            choice.record_final_logprobs(&complete);
+                        }
                         let e2e_latency = start_time.elapsed().as_secs_f64();
 
                         let output_ids = complete.output_ids();
@@ -1095,7 +1146,7 @@ impl StreamingProcessor {
                                     complete.weight_version(),
                                     Some(ctx.weight_version.as_str()),
                                 ),
-                                logprobs: None,
+                                logprobs: choice.logprobs(None),
                                 completion_tokens,
                                 cached_tokens: complete.cached_tokens(),
                                 reasoning_tokens: complete
@@ -1252,7 +1303,6 @@ impl StreamingProcessor {
         let mut choices: HashMap<u32, GenerateChoice> = HashMap::new();
         let input_logprobs_text = prompt_logprobs_text(input_token_logprobs.as_deref());
         drop(input_token_logprobs);
-        let mut accumulated_output_logprobs: HashMap<u32, LogprobRowsText> = HashMap::new();
         let mut usage = GenerateStreamUsage::default();
         let mut sse_buffer = BytesMut::with_capacity(4096);
         let mut room_owed = 0;
@@ -1306,22 +1356,12 @@ impl StreamingProcessor {
                             )
                         });
                         choice.append_tokens(chunk.token_ids())?;
-                        choice.record_chunk(&chunk, current_completion_tokens, weight_version);
-
-                        if let Some(output_logprobs) = chunk.output_logprobs() {
-                            let rows = accumulated_output_logprobs.entry(index).or_default();
-                            if chunk.chunk_semantics().is_delta() {
-                                rows.extend(&utils::convert_generate_output_logprobs(
-                                    output_logprobs,
-                                ));
-                            } else {
-                                rows.replace(output_logprobs);
-                            }
-                        }
-
-                        let current_output_logprobs = accumulated_output_logprobs
-                            .get(&index)
-                            .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
+                        choice.record_chunk(
+                            &chunk,
+                            current_completion_tokens,
+                            weight_version,
+                            ctx.return_logprob,
+                        );
 
                         let chunk_response = GenerateEvent {
                             text: &choice.text,
@@ -1331,10 +1371,7 @@ impl StreamingProcessor {
                                 finish_reason: None,
                                 prompt_tokens: chunk.prompt_tokens(),
                                 weight_version,
-                                logprobs: Some(GenerateLogprobs {
-                                    input_token_logprobs: &input_logprobs_text,
-                                    output_token_logprobs: current_output_logprobs,
-                                }),
+                                logprobs: choice.logprobs(Some(&input_logprobs_text)),
                                 completion_tokens: current_completion_tokens,
                                 cached_tokens: chunk.cached_tokens(),
                                 reasoning_tokens: chunk
@@ -1367,9 +1404,9 @@ impl StreamingProcessor {
                             )
                         });
                         choice.finish()?;
-                        let final_output_logprobs = accumulated_output_logprobs
-                            .get(&index)
-                            .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
+                        if ctx.return_logprob {
+                            choice.record_final_logprobs(&complete);
+                        }
                         let e2e_latency = start_time.elapsed().as_secs_f64();
 
                         let finish_reason = utils::parse_finish_reason(
@@ -1389,10 +1426,7 @@ impl StreamingProcessor {
                                     complete.weight_version(),
                                     Some(ctx.weight_version.as_str()),
                                 ),
-                                logprobs: Some(GenerateLogprobs {
-                                    input_token_logprobs: &input_logprobs_text,
-                                    output_token_logprobs: final_output_logprobs,
-                                }),
+                                logprobs: choice.logprobs(Some(&input_logprobs_text)),
                                 completion_tokens,
                                 cached_tokens: complete.cached_tokens(),
                                 reasoning_tokens: complete
@@ -1425,18 +1459,12 @@ impl StreamingProcessor {
         }
         if !stream.client_left() {
             for (&index, choice) in &mut choices {
-                let current_output_logprobs = accumulated_output_logprobs
-                    .get(&index)
-                    .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
                 let wrote_tail = match Self::write_finished_generate_choice(
                     &mut sse_buffer,
                     &mut room_owed,
                     choice,
                     index,
-                    Some(GenerateLogprobs {
-                        input_token_logprobs: &input_logprobs_text,
-                        output_token_logprobs: current_output_logprobs,
-                    }),
+                    Some(&input_logprobs_text),
                 ) {
                     Ok(wrote_tail) => wrote_tail,
                     Err(failure) => {
@@ -1574,7 +1602,7 @@ impl StreamingProcessor {
         room_owed: &mut usize,
         choice: &mut GenerateChoice,
         index: u32,
-        logprobs: Option<GenerateLogprobs<'_>>,
+        input_logprobs: Option<&[u8]>,
     ) -> Result<bool, String> {
         if !choice.finish()? {
             return Ok(false);
@@ -1587,7 +1615,7 @@ impl StreamingProcessor {
                 finish_reason: None,
                 prompt_tokens: choice.prompt_tokens,
                 weight_version: &choice.weight_version,
-                logprobs,
+                logprobs: choice.logprobs(input_logprobs),
                 completion_tokens: choice.completion_tokens,
                 cached_tokens: choice.cached_tokens,
                 reasoning_tokens: choice.reasoning_tokens,

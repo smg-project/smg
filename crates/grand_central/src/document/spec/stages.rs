@@ -1328,7 +1328,9 @@ impl<'de> Deserialize<'de> for Written {
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Written, E> {
-                Ok(Written(value.into()))
+                serde_json::Number::from_f64(value)
+                    .map(|number| Written(serde_json::Value::Number(number)))
+                    .ok_or_else(|| de::Error::custom("a stage parameter number must be finite"))
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Written, E> {
@@ -1700,3 +1702,7 @@ impl JsonSchema for PickSpec {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/document/spec/stages/tests.rs"]
+mod tests;

@@ -1069,16 +1069,17 @@ With the table, the engine takes the first number stated in this order.
 
 4. Use `view.priority.default`.
 
-The engine then cuts that number to the tenant's cap.
-The cap is the first written of the tenant's own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+The engine then cuts that number to the tenant's cap, if one is written.
+The cap is the tenant's own `max_priority`, or the `"*"` entry's `max_priority` where absent, with no cap when neither is written.
 Listing a tenant without `max_priority` leaves its cap unchanged.
 A request may lower its priority freely and may raise it only as far as its cap.
 A binding's `match.priority`, an admission's queues and counts, a plugin's view and a gateway's own ticket under a controller all use the cut number.
 
 With `view.priority` unwritten, the header is `x-smg-priority` and the default is 0.
 The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
-With no `max_priority` anywhere, the table's default caps every request, so the header can only lower a request from that default.
-To allow both `interactive` and `system`, write `tenants: { "*": { max_priority: 200 } }` for all tenants, or give named tenants the caps they need.
+With no `max_priority` anywhere, every value in the table can be claimed without writing `tenants`.
+To cap all tenants at a lower ceiling, write `tenants: { "*": { max_priority: 0 } }`, and give named tenants higher caps where needed.
+A named cap binds only requests of that tenant, so also set a `"*"` cap at or below it if a caller can drop its tenant identity.
 
 At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
 No request can claim those numbers.
@@ -1099,7 +1100,7 @@ tenants:
     max_priority: 100
 ```
 
-The wildcard cap lets `rush` reach 100 for tenants without a cap of their own.
+The wildcard cap holds tenants without a cap of their own to 100, while still allowing `rush` to reach 100.
 For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and `batch` keeps -20.
 
 - List every id a binding names in `match.tenant` or `canary.tenants` under its own key.
@@ -1404,8 +1405,8 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 
 A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
 
-With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests whose cap is at least 100.
-Write `tenants: { "*": { max_priority: 200 } }` to let requests reach both bands.
+With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests unless a tenant cap lowers them below 100.
+Write `tenants: { "*": { max_priority: 0 } }` to cap unlisted callers below 100, and raise named tenants' `max_priority` where needed.
 
 The gateway refuses two kinds of tenant key, at its start and in a spec its controller pushes.
 Each refusal names the field's path, its value and the reason.
@@ -1824,7 +1825,7 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 **Where a worker's thresholds come from.**
 
 - A gateway warns and drops a worker's own thresholds on local registration and update.
-  With protection on, it writes each configured threshold as a load limit for every role.
+  From flags it writes [load limits](run-in-the-gateway.md#turn-it-on-with-your-own-spec): both by default on pairs (and non-IGW HTTP PD token counts), and only stated thresholds on plain workers.
 
 - At a standalone controller, a worker's registration states its thresholds.
 
@@ -1850,8 +1851,8 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
-| A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
+| A gateway under a controller | The shed word and the role-scoped switch, from its start spec and each pushed spec; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
+| A standalone controller | The switch, scoped by role on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
 
@@ -1861,6 +1862,8 @@ A standalone controller builds its workers with one default set of thresholds, s
   `PolicySpec::shed_word` returns their common value or the position and value of the first binding that differs from the first.
 
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
+
+- Where a pair binding carries load limits beside a `single` binding with none, `single` workers take no default threshold while pair roles keep them.
 
 - A standalone controller's decision reads the verdict its load monitor writes on the worker.
   Its overload series count that monitor's verdicts.
@@ -2712,39 +2715,71 @@ A pair's side has rules of its own:
 
 ### A shadow
 
-A `shadow` names a second set of workers.
-One worker of the set gets a copy of a request, and the client gets the live answer alone.
+A `shadow` sends copies of a binding's requests to shadow workers, and the client gets the live answer alone.
 Use it to try a new engine version, other engine flags or other hardware on live traffic.
 To compare two profiles without a second set of workers, use [`compare`](#a-compare-profile), which sends no request.
 
 <!-- refused -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  labels: [lane=live, lane=trial]
 profiles:
   current: { pick: round-robin }
 bindings:
   - match: { model: "*" }
-    labels: [lane=live]
     profile: current
-    shadow: { labels: [lane=trial], percent: 100 }
+    shadow: { percent: 10 }
 ```
 
 ```text
 bindings[0].shadow: sending a request's copy to other workers is not in this build
 ```
 
-An SMG gateway sends the copies of requests that its HTTP router places on single workers.
+An SMG gateway sends the copies of requests that its HTTP router places on single workers, and the standalone controller places copies asked with `DecideRequest.mirror`.
 The words above are what a program that sends none answers.
-That is a gateway under a controller, one whose only router serves gRPC workers, pairs or a provider, and the standalone controller.
+That is a gateway under a controller, or one whose only router serves gRPC workers, pairs or a provider.
 A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
 So a worker of the `shadow` gets it with each copy.
 To keep it from such a worker, register the worker by `POST /workers` with a key of its own.
 
-- No worker is on both sides.
+A worker is a shadow worker when it registers with the label `smg.ai/shadow`, whose value names its set and is not empty:
+
+```json
+{ "url": "http://10.0.0.7:8000", "labels": { "smg.ai/shadow": "new-version" } }
+```
+
+- **It never serves a client**, under any spec and also under one with no `shadow`.
+  What the gateway takes from all workers of a model, such as limits, aliases and loads, leaves it out.
+
+- Give the label by `POST /workers`, once every gateway of a mesh knows it.
+  To an older gateway any worker is a live one.
+
+- **Keep the pod of a shadow worker out of the discovery's selector.**
+  Discovery does not read the label from a pod.
+  Once the worker is removed, the next pass adds its pod as a live one.
+  Until then, it leaves the address alone and counts a `conflict` in `smg_discovery_skipped_total`.
+
+- To make it a live worker, `PUT` it without the label, or remove it and register it again.
+  A `PATCH` cannot take a label out.
+
+- **Each set of the model gets one copy of the same requests**, at one of its workers.
+  So two sets, as a new version and other flags, can be compared with the live workers at once.
+
+- **The spec lists no sets.**
+  A set comes with its first worker and goes with its last one: no edit and no restart.
+  With no shadow worker, nothing is copied.
+
+- Each set has session pins, sent prompts and bounds of its own, so a slow set takes no copy from another.
+
+- The gateway keeps them for each name until it stops, and for 64 names at most.
+  So use a set's name again rather than a new one for each trial: the copies to a further name count as `too_many_sets`.
+
+A `shadow` can also name one set by `labels`, as `shadow: { labels: [lane=trial], percent: 100 }`.
+Its workers carry each of these labels, which are in `view.labels`, and not `smg.ai/shadow`.
+Then nothing else keeps them from clients, so the `labels` of every binding must.
+
+- With `labels`, no worker is on both sides.
   The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
   A binding that does not is refused at its `labels`, because one worker can serve several models.
 
@@ -2752,17 +2787,38 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   It is drawn by the routing key, so a session is copied whole or not at all.
   Each request without a key is drawn by chance.
 
+- **`live_workers: 1` copies every request of one live worker**, in place of a `percent`.
+  So a set of one worker gets the load of one live worker, however many there are.
+  `live_workers: 2` follows two, and a number over the model's live workers follows all.
+
+- For each model, a hash of its workers' addresses picks them, so each gateway picks the same ones.
+  A new worker can take the place of one, and one that leaves gives its place to the next.
+
+- Where live workers serve different models, a set that serves several models can follow another worker for each.
+
+- A followed worker that is unhealthy, starting or draining keeps its place.
+  It gets almost no requests, so the set gets almost no copies from it, until it recovers or is removed.
+  A request that reaches a followed worker only as a retry gets no copy.
+
+- A data-parallel engine counts as one worker.
+  Its requests get no copy, as under a `percent`, and count as `worker_edit`.
+
+- A `shadow` with no `labels` writes one of the two.
+  `live_workers` stands only where neither the binding nor its `shadow` has `labels`.
+
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   A session id the gateway issues for the live request reaches the copy's placement too.
   They are under no admission.
 
 - A copy is placed by its request's headers.
-  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
+  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy is refused.
 
-- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side.
+- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side, or from one whose `smg.ai/shadow` names another set.
 
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
+
+- A standalone controller requires `labels` on a `shadow`.
 
 **What a gateway does with a copy.**
 
@@ -2770,12 +2826,13 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
-  A copy past either bound is dropped at once, before its request is judged.
+- At most 1,024 copies to a set are in flight, sharing a 64 MiB bound for request data and each collected copy's 64 KiB reserve.
+  A copy past either bound is dropped before judging.
+  Until the gateway has added a missing model, the body counts twice.
 
 - The copy runs to its end, also after the live answer ends.
-  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
-  At `--request-timeout-secs`, it ends as `send_failed`, and on a stream as `error` on `shadow`.
+  When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2785,12 +2842,38 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
-- Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
-  A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+- The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
+
+- Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
+  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
+
+- To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
+  An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.
+
+- Both lines have the `request_id` that the client got back under `x-request-id`, the [times](metrics.md#the-times-of-an-answer), and the input, cached and output tokens that the gateway reads.
+  The copy's line has its `worker`, `status` and `outcome` too, and its `set` where that has a name.
+
+- A cut copy writes no line, and neither does one whose worker left or was registered again.
+  A copy that ended before the cut has its line, though both sides count `cut`.
+
+- `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
+  Where no whole answer came, `status` is 502, or 504 at the time limit.
+  A copy is sent only once, so a connection that its worker closed can cause that.
+
+- When the live request is sent again, its line is of the send that answered, while its copies went out with the first.
+
+- Where a non-streamed answer of a copy is over 64 KiB, its line has no tokens and does not show an error in a 200.
+  The line is written also where the pair counts `answer_too_large`.
+  A `/generate` has no cached tokens on either side.
+
+- The copy's `model` is the served one, where the live line has `unknown` for a request that named none.
+
+- While the log is on, up to 128 KiB of a set's request ids stay outside the 64 MiB.
+  So does the event that each streamed copy reads, up to about 2 MiB a copy.
 
 **Which requests get a copy.**
 
-- **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.
 
 - **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
@@ -2801,6 +2884,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
   Read that counter first: it says how much of the traffic the second set does not see.
+  Under a `shadow` with no `labels`, each set of the request's model counts it.
 
 - Requests with other media get no copy yet: an image named by any other URL or by an id, an image of `/generate`, and any clip or document.
   The second server would fetch a URL once more, and may not hold the file behind an id.
@@ -2812,8 +2896,9 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A field that is not on the gateway's list keeps the request on the live side too, at any depth.
   Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
 
-- A request whose body names no model or resolves to `unknown`, as a `/generate` without `model`, gets none, and counts as `unjudged`.
-  Copying a model-less request where one model is served is tracked in #14988.
+- A request whose model stays `unknown` before placement gets no copy, and counts as `unjudged`.
+  That holds for `/generate` without `model` on a multi-model or untagged fleet, and for an alias to `unknown`.
+  Under a `shadow` without `labels`, only a set of untagged workers counts it.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.
@@ -2826,7 +2911,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **When something changes.**
 
-- A live edit of `percent` takes force at the next request.
+- A live edit of `percent` or `live_workers` takes force at the next request.
   So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
 
 - A gateway reads the rest at its start: restart it to take such an edit.
@@ -2836,10 +2921,10 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
 
-- To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
+- To swap two sets that `labels` name, take the `shadow` out on every gateway first, and then write the new one.
 
 - A worker registered again with other labels gets no new copy, and the copies it runs end within about a second, with no outcome on its breaker.
-  Drain a live worker before you give it the labels of the `shadow`: its live requests may still run there.
+  Drain a live worker before you give it the labels of the `shadow`, or `smg.ai/shadow`: its live requests may still run there.
 
 ### A canary profile
 

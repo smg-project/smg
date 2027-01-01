@@ -12,6 +12,7 @@ use axum::{
     response::Response,
 };
 use futures::{future::Either, FutureExt};
+use openai_protocol::common::CachePartition;
 use parking_lot::Mutex;
 use smg_grand_central::{
     engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
@@ -78,6 +79,7 @@ use crate::{
                 RoutingSnapshot, WireConstraint, WorkerSelection,
             },
             multimodal::{self, pipeline_admits},
+            proto_wrapper::ProtoGenerateRequest,
         },
         http::router::take_paid_admission,
         inference_pool::{
@@ -808,6 +810,7 @@ impl<'a> SelectionInputs<'a> {
             prefill_image_prefix: None,
             candidate_filter,
             tried: &[],
+            attempt: None,
             hold: None,
             asked_again: false,
             missed: None,
@@ -1412,6 +1415,7 @@ impl WorkerSelectionStage {
                     prefill_image_prefix: None,
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
+                    attempt: Some(ctx.attempt),
                     hold: None,
                     asked_again: false,
                     missed: None,
@@ -1687,6 +1691,7 @@ impl WorkerSelectionStage {
             prefill_image_prefix: None,
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
+            attempt: request.attempt,
             hold: None,
             asked_again: false,
             missed: None,
@@ -2024,6 +2029,7 @@ pub(crate) struct RequestAgain<'a> {
     pub prefill_prompt_tokens: u32,
     pub wire: WireConstraint,
     pub tried: &'a [String],
+    pub attempt: Option<u32>,
     pub ledger: &'a AttemptLedger,
     pub claimed: bool,
 }
@@ -2466,6 +2472,39 @@ impl MediaDemands {
     fn accepts(self, worker: &dyn Worker) -> bool {
         self.accepts_refs(worker) && (!self.vision || vision_capable(worker))
     }
+}
+
+/// Returns a candidate filter enforcing cache-partition, vision, wire media/pipeline, and
+/// context-window checks for a gRPC copy, or `None` when none bind any candidate in `list`.
+pub(crate) fn copy_filter<'a>(
+    req: &ProtoGenerateRequest,
+    wire: WireConstraint,
+    vision: bool,
+    context: ContextRequirements,
+    list: &ModelWorkerSnapshot,
+    model_id: &'a str,
+) -> Option<impl Fn(&dyn Worker) -> bool + 'a> {
+    let (s, k) = match req {
+        ProtoGenerateRequest::Vllm(r) => (r.cache_salt.as_deref(), None),
+        ProtoGenerateRequest::Sglang(r) => r.cache_partition.as_deref().map_or((None, None), |p| {
+            (p.cache_salt.as_deref(), p.extra_key.as_deref())
+        }),
+        _ => (None, None),
+    };
+    let part = CachePartitionDemand::of(&CachePartition {
+        cache_salt: s,
+        extra_key: k,
+        lora_path: None,
+    });
+    let media = MediaDemands {
+        vision,
+        ..MediaDemands::NONE
+    }
+    .with_wire(Some(wire));
+    let left = context.left_by(list, &[RoutingPool::GrpcPipelineRegular], model_id);
+    (part.any() || media != MediaDemands::NONE || !left.binds_nobody()).then_some(
+        move |w: &dyn Worker| part.met_by(w) && media.accepts(w) && left.admits(w, model_id),
+    )
 }
 
 const fn role_entry(role: WorkerType) -> (&'static str, RoutingPool) {
@@ -3108,6 +3147,12 @@ impl WorkerSelectionStage {
         hold: Option<&placement::RequestHold>,
         paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
+        let _pool_hold = placement::arm_pool_hold(
+            hold,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::GrpcPipelineRegular,
+        );
         let snapshot = self.canonical_snapshot(model_id);
         // The demand as the request states it, not what the pool's windows leave, keeps the budget
         // Grand Central is told.
@@ -3238,6 +3283,7 @@ impl WorkerSelectionStage {
                 prefill_image_prefix: None,
                 candidate_filter,
                 tried,
+                attempt: None,
                 hold,
                 asked_again: false,
                 missed: None,
@@ -7342,6 +7388,7 @@ mod tests {
                 prefill_prompt_tokens: 0,
                 wire,
                 tried: &[],
+                attempt: None,
                 ledger,
                 claimed: false,
             }
@@ -10358,6 +10405,7 @@ mod tests {
                 prefill_prompt_tokens: 0,
                 wire: grpc_wire(RuntimeType::Sglang),
                 tried: &[],
+                attempt: None,
                 ledger: &ledger,
                 claimed: false,
             };
@@ -22606,6 +22654,104 @@ mod tests {
             0,
             "unpinned disaggregated_role_verdict must answer without scanning"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_regular_arms_single_pool_hold_while_ticket_waits() {
+        use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+        use smg_worker::{
+            identity::basic::{ConnectionMode, RuntimeType},
+            test_support::no_health_check,
+        };
+
+        use crate::routers::{
+            common::placement::hold::{engine_under, holding_spec},
+            grpc::backend_client::BasicWorkerBuilder,
+        };
+
+        const MODEL: &str = "grpc-select-regular-hold";
+        let registry = Arc::new(WorkerRegistry::new());
+        let grpc_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9711")
+            .connection_mode(ConnectionMode::Grpc)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        let grpc_id = registry.register(Arc::new(grpc_worker)).expect("grpc");
+        let http_worker = BasicWorkerBuilder::new("http://127.0.0.1:9712")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        registry.register(Arc::new(http_worker)).expect("http");
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let engine = engine_under(&registry, &holding_spec(60_000, false));
+        policies.set_engine(engine);
+        policies.single_pool_holds().set_enabled(true);
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        let ask = |hold: Option<&placement::RequestHold>| {
+            stage.select_regular(
+                MODEL,
+                ContextRequirements::default(),
+                MediaDemands::NONE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(Some(engine)),
+                None,
+                hold,
+                None,
+            )
+        };
+
+        let full = ask(None)
+            .expect("first gRPC request fills pool")
+            .into_guard(None);
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+
+        let hold = placement::RequestHold::default();
+        assert!(ask(Some(&hold)).is_err());
+        assert!(hold.waits(), "second gRPC request must hold on full pool");
+        assert_eq!(
+            policies.single_pool_holds().tracked(),
+            (1, 1),
+            "select_regular must arm SinglePoolHold while the gRPC ticket waits"
+        );
+        assert!(policies
+            .single_pool_holds()
+            .has_other(MODEL, RoutingPool::HttpRegular));
+        assert!(!policies
+            .single_pool_holds()
+            .has_other(MODEL, RoutingPool::GrpcPipelineRegular));
+
+        registry.remove(&grpc_id).expect("remove grpc worker");
+        assert!(policies
+            .single_pool_holds()
+            .has_other(MODEL, RoutingPool::HttpRegular));
+
+        let wait = placement::turn(hold, &policies).expect("ticket turn");
+        drop((wait, full));
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
     }
 }
 

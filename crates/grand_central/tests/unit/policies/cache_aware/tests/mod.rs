@@ -15,6 +15,7 @@ mod kv_limits;
 mod prefix_affinity;
 mod tempered;
 mod warmup_slice;
+mod warmup_slice_concurrency;
 
 type Held = (Candidate, AffinityFacts);
 

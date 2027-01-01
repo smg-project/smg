@@ -87,6 +87,7 @@ fn path_from_root_status_retries_past_self_similar_first_char_split() {
             last_tenant: RwLock::new(None),
             leaf_state: AtomicU32::new(0),
             path_hash: AtomicU64::new(0),
+            children_epoch: AtomicU64::new(0),
         });
         split_node.children.insert('a', Arc::clone(&leaf));
         {

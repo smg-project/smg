@@ -212,6 +212,20 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 - With no reports the scorer uses the counts of requests in flight.
 
+- A pushed gRPC or direct-ZMQ report can also state the prompt tokens of every request that has no output yet (`prefill_pending_tokens`).
+  An engine's queue leaves out the prompts that it is reading; this figure does not.
+
+- For a `single` worker of one rank stating it, work is the largest of those tokens, the queue's tokens, and sends up to the report's arrival window.
+  Sends dispatched after that window add on top, as do sends counted ahead of dispatch unless the profile sets a report delay.
+
+- Workers are compared by it only if each reporting worker in the pool states it, or if both do when a draw or pass keeps two.
+  Otherwise all of them are priced as if none stated it.
+
+- To that work each running request adds a quarter of `mean_prefill_tokens`, and so does each of this gateway's that neither the report nor those sends hold.
+
+- Those tokens are whole prompts, their cached part too, so no other stage reads them.
+  To score by the queue's tokens alone, use `least-cost` over `load.waiting_uncached_tokens`.
+
 - It reads its sends from the profile's tally of sends.
   `StageBuild::dispatch_credit` hands a registered scorer that tally, and the `sent.` terms of `least-cost` read it.
   So a profile records each send once.
@@ -234,7 +248,8 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 `default_throughput` is always used for `single` and `decode` workers, whose reports do not contribute to the peer mean.
 Other roles without a live rate drain at the eligible compared peers' mean rate, falling back to `default_throughput` when none reports one.
 On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
-Queued requests of unknown size, unsized sends, unaccounted in-flight requests and the other roles count all of `mean_prefill_tokens`.
+Queued requests of unknown size, unsized sends and the other roles count all of `mean_prefill_tokens`.
+So do unaccounted in-flight requests where the workers are not compared by their unread prompts.
 
 When active KV pricing is enabled for a decode pool, unaccounted decode requests count at the compared decoders' mean active KV per request, floored at `mean_prefill_tokens`.
 That mean uses only clean samples (`local <= reported`) when any exist, and falls back to `reported.max(local)` across reporting decoders otherwise.
@@ -253,7 +268,7 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also lets an eligible idle peer take a hit.
+The cache-aware scorer sequence (`prefix-affinity`, `kv-pressure`, `least-load`, with or without `warmup-slice` ahead of it) also lets an eligible idle peer take a hit.
 A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
 The peer must have no local requests and no backend running or queued requests, according to its complete report.
 Missing or partial reports do not trigger this rule.

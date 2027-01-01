@@ -11,7 +11,7 @@ use std::{
 
 use prost::Message as _;
 use smg_worker::load::state::LoadReceiver;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tonic::{
     codegen::http,
     metadata::AsciiMetadataValue,
@@ -488,9 +488,33 @@ impl Shared {
         self.lead.identity()
     }
 
+    #[cfg(test)]
     pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
         self.store
             .with_snapshot(|world| world.front().turned_of(gateway))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turned_for_session(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+    ) -> (Arc<Turned>, Option<Arc<Notify>>) {
+        self.store
+            .with_snapshot(|world| world.front().turned_for_session(gateway, session))
+    }
+
+    pub(crate) fn turned_for_session_unless(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+        replaced: impl FnOnce() -> bool,
+    ) -> Option<(Arc<Turned>, Arc<Notify>)> {
+        self.store.with_snapshot(|world| {
+            world
+                .front()
+                .turned_for_session_unless(gateway, session, replaced)
+        })
     }
 
     pub(crate) fn named_sent(&self, frames: usize) {
@@ -664,11 +688,11 @@ impl LeaseHand {
 
     pub(crate) fn release_unlisted(
         &self,
-        pages: &Pages,
+        pages: &mut Pages,
         states_all: bool,
         replaced: impl Fn() -> bool,
-    ) {
-        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced);
+    ) -> usize {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, states_all, replaced)
     }
 
     pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {
@@ -1115,6 +1139,7 @@ impl GrandCentral for Service {
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
+        let watching = watching.resumed_by(asked);
         let caught_up = watching.caught_up();
         let mut response = Response::new(watching);
         if caught_up {
@@ -1189,9 +1214,9 @@ impl GrandCentral for Service {
             let m = (!model.is_empty()).then_some(model.as_str());
             let (target_urls, ids) = shared.objects.flush_targets(&urls, m);
             if !ids.is_empty() {
-                shared
-                    .store
-                    .with_snapshot(|w| w.front().affinity().forget_prefixes_for_model(m, &ids));
+                shared.store.with_snapshot(|w| {
+                    w.each_world(|w| w.front().affinity().forget_prefixes_for_model(m, &ids));
+                });
             }
             if let Some(trees) = shared.objects.sent_trees() {
                 if urls.is_empty() {

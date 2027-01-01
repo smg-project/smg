@@ -184,7 +184,7 @@ pub(crate) fn resolve_request_id_stamp(
     }
 }
 
-fn suffixed_id(base: &str, uuid: uuid::Uuid) -> String {
+pub(crate) fn suffixed_id(base: &str, uuid: uuid::Uuid) -> String {
     let mut id = String::with_capacity(base.len() + 1 + uuid::fmt::Hyphenated::LENGTH);
     id.push_str(base);
     id.push('-');

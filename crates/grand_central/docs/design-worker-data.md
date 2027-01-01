@@ -215,7 +215,7 @@ The routing settings sample 16 where a head holds three addresses, and the gatew
 So a document of an operator's own with a smaller sample, or a host that lists more workers at one address, may draw a holder out untested.
 In such a document a `prefix-affinity` threshold above zero also follows a head by its share of the request, which classic's hash decision does not read: the routing settings write zero.
 
-Under either, the routing settings translate to a `prefix-affinity` threshold of zero and a `warmup-slice` that names nobody.
+Under either, the routing settings translate to a `prefix-affinity` threshold of zero and omit `warmup-slice`.
 
 Where a host lends no table, and at every phase but the single one, for a side of a pair as for a request asked alone there, the engine follows classic by its record of sent prefixes: under an index of the kind `hash` the record is keyed at `view.boundaries` alone.
 So a request of token ids can go back to the worker its head at a boundary was sent to.

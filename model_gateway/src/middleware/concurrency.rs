@@ -3,8 +3,9 @@
 use std::{
     convert::Infallible,
     future::Future,
+    num::NonZeroU32,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{ready, Context, Poll},
     time::Duration,
 };
@@ -16,13 +17,15 @@ use axum::{
     response::Response,
 };
 use futures_util::future::BoxFuture;
+use parking_lot::Mutex;
 use pin_project_lite::pin_project;
+use smg_worker::load::capacity::WorkerCapacity;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::error::Elapsed,
 };
 use tower::{Layer, Service};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     body_timeout::RequestBodyTimeouts,
@@ -34,9 +37,92 @@ use super::{
 };
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
-    routers::error::create_error,
+    routers::{common::snapshot::WorkerRegistry, error::create_error},
     server::AppState,
 };
+
+struct BoundInputs {
+    window_sum: Option<u64>,
+    gateways: NonZeroU32,
+    spec_holds: bool,
+    labeled_pools: bool,
+    applied: usize,
+}
+
+/// Keeps `TokenBucket` and `smg_admission_inflight_limit` aligned with server windows.
+pub(crate) struct AutoAdmissionBound {
+    bucket: Arc<TokenBucket>,
+    fallback: usize,
+    state: Mutex<BoundInputs>,
+    capacity: OnceLock<Arc<WorkerCapacity>>,
+}
+
+impl AutoAdmissionBound {
+    pub(crate) fn new(bucket: Arc<TokenBucket>, fallback: usize) -> Arc<Self> {
+        Arc::new(Self {
+            bucket,
+            fallback,
+            state: Mutex::new(BoundInputs {
+                window_sum: None,
+                gateways: NonZeroU32::MIN,
+                spec_holds: false,
+                labeled_pools: false,
+                applied: fallback,
+            }),
+            capacity: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn watch_workers(self: &Arc<Self>, registry: Arc<WorkerRegistry>) {
+        let weak = Arc::downgrade(self);
+        let cap = WorkerCapacity::spawn_windows(registry, move |sum| {
+            if let Some(this) = weak.upgrade() {
+                this.update(|s| s.window_sum = sum);
+            }
+        });
+        let _ = self.capacity.set(cap);
+    }
+
+    pub(crate) fn set_gateways(&self, gateways: NonZeroU32) {
+        self.update(|s| s.gateways = gateways);
+    }
+
+    pub(crate) fn set_spec(&self, spec_holds: bool, labeled_pools: bool) {
+        self.update(|s| {
+            s.spec_holds = spec_holds;
+            s.labeled_pools = labeled_pools;
+        });
+    }
+
+    fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
+        let (old, next, sum, gateways, spec_holds, labeled_pools) = {
+            let mut s = self.state.lock();
+            mutate(&mut s);
+            let next = match s.window_sum {
+                Some(sum) if !s.spec_holds && !s.labeled_pools && sum > 0 => usize::try_from(
+                    ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
+                )
+                .unwrap_or(usize::MAX),
+                _ => self.fallback,
+            };
+            if next == s.applied {
+                return;
+            }
+            let old = std::mem::replace(&mut s.applied, next);
+            self.bucket.set_capacity(next);
+            Metrics::set_admission_inflight_limit(next);
+            (
+                old,
+                next,
+                s.window_sum,
+                s.gateways.get(),
+                s.spec_holds,
+                s.labeled_pools,
+            )
+        };
+        info!(old, new = next, reported_window_sum = ?sum, gateways, spec_holds, labeled_pools, "Admission bound updated");
+    }
+}
 
 async fn shed(
     request: Request<Body>,

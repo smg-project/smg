@@ -1958,7 +1958,7 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         .submit_encoded(
             request_for(id, 0),
             Vec::new(),
-            false,
+            SHARED,
             &mut || panic!("cancelled Add was queued"),
             |req, layout, engine| {
                 client.abort(&first, id).now_or_never().unwrap()?;
@@ -1988,7 +1988,7 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         .submit_encoded(
             request_for("shutdown", 0),
             Vec::new(),
-            true,
+            (true, |_| None),
             &mut || panic!("queued after shutdown"),
             |req, layout, _| {
                 client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
@@ -5823,15 +5823,15 @@ fn an_add_the_engine_never_received_queues_no_allowance() {
         registry.work_end.saturating_duration_since(before),
         Duration::ZERO
     );
-    registry.handed("req-1", registry.attempt_of("req-1"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(500) && in_hand < Duration::from_secs(501),
         "a million tokens of prefill in hand: {in_hand:?}"
     );
-    registry.handed("req-1", registry.attempt_of("req-1"));
-    registry.handed("req-2", registry.attempt_of("req-2"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
+    registry.handed("req-2", registry.attempt_of("req-2"), None);
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     assert_eq!(registry.work_end.saturating_duration_since(before), in_hand);
     registry.retire("req-1");
@@ -5850,8 +5850,8 @@ fn the_default_prefill_allowance_is_500_s_per_million_tokens() {
     let before = Instant::now();
     let _first = registry.register("req-1".to_string(), 1_000_000, true);
     let _second = registry.register("req-2".to_string(), 1_000_000, true);
-    registry.handed("req-1", registry.attempt_of("req-1"));
-    registry.handed("req-2", registry.attempt_of("req-2"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
+    registry.handed("req-2", registry.attempt_of("req-2"), None);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(1_000) && in_hand < Duration::from_secs(1_001),
@@ -6649,4 +6649,216 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
         "reader must validate the intermediate writer generation before writer finishes"
     );
     assert!(validated > 0);
+}
+
+#[tokio::test]
+async fn pd_decode_requests_keep_prefill_pending_and_wedge_timeout_bounded() {
+    let (client, mut engine, _ns) = connect().await;
+    client.set_prefill_tokens_per_sec(2_000);
+
+    let mut streams = Vec::new();
+    for i in 0..16u32 {
+        let mut req = pd_request(&format!("pd-dec-{i}"), 0, true);
+        req.prompt_token_ids = Some(vec![1; 2_000]);
+        let stream = client.submit(req).await.unwrap();
+        engine.recv().await.unwrap();
+        streams.push(stream);
+    }
+    assert_eq!(client.prefill_pending_tokens(), 16);
+
+    // Arm the short silence window only after the setup loop so host CPU stalls during setup
+    // cannot expire the watchdog early; an empty stats tick re-arms it from `prefill_pending`.
+    let window = Duration::from_millis(400);
+    client.set_silence_death_timeout(window);
+    let started = std::time::Instant::now();
+    let tick = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        scheduler_stats: Some(SchedulerStats::default()),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&tick).unwrap())])
+        .await
+        .unwrap();
+
+    let error = streams[0]
+        .next()
+        .await
+        .expect("an item")
+        .expect_err("wedged decode engine must die near window without 16 s prompt inflation");
+    assert!(is_engine_dead(&error), "{error:?}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "decode wedge timeout inflated by remote prompt tokens: {elapsed:?}"
+    );
+    assert!(!client.is_alive());
+}
+
+#[tokio::test]
+async fn submit_with_prefill_tokens_overrides_pending_and_clears_on_output_and_cancel() {
+    let (client, mut engine, _ns) = connect().await;
+    let at_send = &mut || ();
+    let mut s0 = client
+        .submit_with_prefill_tokens(
+            long_request("fan-0", 400),
+            Vec::new(),
+            |id| {
+                assert_eq!(id.engine_index(), Some(0));
+                Some(400)
+            },
+            at_send,
+        )
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    let mut s1 = client
+        .submit_with_prefill_tokens(long_request("fan-1", 400), Vec::new(), |_| Some(0), at_send)
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    assert_eq!(client.prefill_pending_tokens(), 400);
+
+    engine.send_output(finished_output("fan-1")).await.unwrap();
+    assert!(s1.next().await.unwrap().unwrap().finished());
+    assert_eq!(client.prefill_pending_tokens(), 400);
+
+    engine.send_output(finished_output("fan-0")).await.unwrap();
+    assert!(s0.next().await.unwrap().unwrap().finished());
+    assert_eq!(client.prefill_pending_tokens(), 0);
+
+    let s2 = client
+        .submit_with_prefill_tokens(
+            long_request("tail-0", 500),
+            Vec::new(),
+            |_| Some(3),
+            at_send,
+        )
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    assert_eq!(client.prefill_pending_tokens(), 3);
+    drop(s2);
+    client.flush_aborts().await;
+    assert!(matches!(
+        engine.recv().await.unwrap(),
+        EngineInbound::Abort(ids) if ids == ["tail-0"]
+    ));
+    assert_eq!(client.prefill_pending_tokens(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn handed_preserves_unexplained_silence_across_zero_and_small_allowances() {
+    let mut registry = RequestRegistry::<<VllmProtocol as EngineProtocol>::Output> {
+        silence_window: Duration::from_secs(10),
+        prefill_tokens_per_sec: 2_000,
+        ..RequestRegistry::default()
+    };
+
+    let _r0 = registry.register("pd-0".to_string(), 1, true).unwrap();
+    let initial_work_end = registry.work_end;
+    registry.handed("pd-0", registry.attempt_of("pd-0"), None);
+    assert_eq!(registry.work_end, initial_work_end);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        registry.unexplained_for(Instant::now()),
+        Duration::from_secs(5)
+    );
+
+    let _sib = registry.register("sib-0".to_string(), 0, true).unwrap();
+    registry.handed("sib-0", registry.attempt_of("sib-0"), None);
+    let _r1 = registry.register("pd-1".to_string(), 1, true).unwrap();
+    registry.handed("pd-1", registry.attempt_of("pd-1"), None);
+    assert_eq!(registry.work_end, initial_work_end);
+    assert_eq!(
+        registry.unexplained_for(Instant::now()),
+        Duration::from_secs(5)
+    );
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let _tail = registry.register("pd-tail".to_string(), 4, true).unwrap();
+    registry.handed("pd-tail", registry.attempt_of("pd-tail"), None);
+    let at_tail = Instant::now();
+    assert_eq!(registry.unexplained_for(at_tail), Duration::from_secs(8));
+    assert_eq!(registry.work_end, at_tail + Duration::from_millis(2));
+
+    tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(2)).await;
+    assert_eq!(
+        registry.unexplained_for(Instant::now()),
+        Duration::from_secs(10)
+    );
+}
+
+#[tokio::test]
+async fn steady_zero_and_tail_arrivals_do_not_postpone_silence_death() {
+    let (client, mut engine, _ns) = connect().await;
+    let window = Duration::from_millis(400);
+    client.set_silence_death_timeout(window);
+    client.set_prefill_tokens_per_sec(2_000);
+
+    let mut pd0 = pd_request("pd-0", 0, true);
+    pd0.prompt_token_ids = Some(vec![1; 2_000]);
+    let mut first = client.submit(pd0).await.unwrap();
+    engine.recv().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let mut held = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.tick().await;
+    let mut seq = 0u32;
+    let error = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                biased;
+                item = first.next() => {
+                    break item.expect("an item").expect_err("wedged engine must die");
+                }
+                _ = tick.tick() => {
+                    seq += 1;
+                    let at_send = &mut || ();
+                    let res = match seq % 4 {
+                        0 => client
+                            .submit_with_prefill_tokens(
+                                long_request(&format!("sib-{seq}"), 500),
+                                Vec::new(),
+                                |_| Some(0),
+                                at_send,
+                            )
+                            .await,
+                        1 => {
+                            let mut notice = pd_request(&format!("notice-{seq}"), 0, true);
+                            notice.abort_immediately = true;
+                            client.submit(notice).await
+                        }
+                        2 => {
+                            let mut dec = pd_request(&format!("dec-{seq}"), 0, true);
+                            dec.prompt_token_ids = Some(vec![1; 2_000]);
+                            client.submit(dec).await
+                        }
+                        _ => client
+                            .submit_with_prefill_tokens(
+                                long_request(&format!("tail-{seq}"), 500),
+                                Vec::new(),
+                                |_| Some(4),
+                                at_send,
+                            )
+                            .await,
+                    };
+                    if let Ok(stream) = res {
+                        let _ = engine.recv().await;
+                        held.push(stream);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("steady zero/tail arrivals postponed silence death past 3 s");
+    assert!(is_engine_dead(&error), "{error:?}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wedged engine took too long under steady arrivals: {elapsed:?}"
+    );
+    assert!(!client.is_alive());
 }

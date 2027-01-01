@@ -824,8 +824,12 @@ fn a_text_is_hashed_where_a_lookup_reads_its_hashes() {
 fn a_prompt_is_hashed_where_a_column_is_filled() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let profile = document.profiles.get_mut("cache_aware");
-    profile.expect("the preset's profile").score.push(
+    let profile = document
+        .profiles
+        .get_mut("cache_aware")
+        .expect("the preset's profile");
+    profile.score.insert(0, "warmup-slice".into());
+    profile.score.push(
         ScoreStage::WarmupSlice(WarmupSliceParams {
             weight: 1.0,
             secs: Some(7),

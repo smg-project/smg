@@ -31,13 +31,15 @@ def gated_cells():
     """The pull-request cells of `in_process` whose instruction count the gate judges."""
     table = tomllib.loads((PERF / "cells.toml").read_text())
     gates = tomllib.loads((PERF / "gates.toml").read_text())["gate"]
-    counted = next(gate for gate in gates if "valgrind_instructions" in gate["pattern"])
+    counted = [gate["pattern"] for gate in gates if "valgrind_instructions" in gate["pattern"]]
     size = min(table["sizes"])
     named = set(filter(None, os.environ.get("CELLS", "").split(",")))
     found = set()
     for cell in table["cell"]:
         id_ = f"{cell['name']}/{size}/valgrind_instructions_per_decision"
-        chosen = cell["name"] in named if named else re.search(counted["pattern"], id_)
+        chosen = (
+            cell["name"] in named if named else any(re.search(pattern, id_) for pattern in counted)
+        )
         if chosen and cell["program"] == "in_process" and cell.get("set") != "nightly":
             found.add(cell["name"])
             yield cell, size, cell.get("counts", table["counts"])
@@ -86,6 +88,14 @@ class GatedCells(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CELLS": "round-robin"}):
             picked = [cell["name"] for cell, _, _ in gated_cells()]
         self.assertEqual(picked, ["round-robin"])
+
+    def test_default_gated_cells_includes_both_text_cells_and_excludes_unsteady(self):
+        env = {k: v for k, v in os.environ.items() if k != "CELLS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            picked = {cell["name"] for cell, _, _ in gated_cells()}
+        self.assertIn("cache-aware-text", picked)
+        self.assertIn("cache-aware-text-shared", picked)
+        self.assertNotIn("eviction", picked)
 
     def test_moved_line_compares_unrounded_medians_and_rounds_the_message(self):
         decisions = 40_000

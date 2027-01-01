@@ -146,6 +146,9 @@ impl MediaGate {
     /// The waiter count is checked and taken in one step and given back on every exit, a cancelled
     /// wait included: phantom waiters would refuse every request.
     async fn acquire(&self) -> Result<OwnedSemaphorePermit, Status> {
+        if let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() {
+            return Ok(permit);
+        }
         let admitted = self
             .waiting
             .try_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
@@ -367,3 +370,7 @@ pub(super) async fn process_media_refs(
     }
     Ok(Some((processed.features, processed.media_identity)))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/vllm/media/tests.rs"]
+mod tests;

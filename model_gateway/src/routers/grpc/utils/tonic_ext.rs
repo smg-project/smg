@@ -163,6 +163,7 @@ impl TonicStatusExt for tonic::Status {
             || self.code() == Code::Cancelled
             || dial_failure_without_peer(self).is_some()
             || is_keep_alive_timeout(self)
+            || engine_zmq_adapter::is_engine_lost_status(self)
     }
 
     fn client_message(&self) -> &str {
@@ -256,6 +257,9 @@ impl TonicStatusExt for tonic::Status {
     fn connection_failure(&self) -> Option<&'static str> {
         if is_keep_alive_timeout(self) {
             return Some("keep-alive timeout");
+        }
+        if engine_zmq_adapter::is_engine_lost_status(self) {
+            return Some("engine lost");
         }
         let mut cause = self.source();
         while let Some(error) = cause {

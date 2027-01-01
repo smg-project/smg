@@ -123,7 +123,14 @@ impl Values<'_> {
             },
             Some(("boolean", _)) => pinned(words(json!({"type": "boolean"}), ["True", "False"])),
             Some(("null", _)) => pinned(words_only(["null", "None"])),
-            Some(("object" | "array", value)) => match self.spelling {
+            Some(("object", value)) => match self.spelling {
+                Spelling::Json => pinned(value),
+                Spelling::Python if schema::is_closed_empty(property, definitions) => {
+                    pinned(Grammar::ConstString("{}".to_string()))
+                }
+                Spelling::Python => self.text(),
+            },
+            Some(("array", value)) => match self.spelling {
                 Spelling::Json => pinned(value),
                 Spelling::Python => self.text(),
             },
@@ -289,7 +296,7 @@ mod tests {
         ]});
         assert_eq!(
             payload,
-            value!({"format": {"type": "plus", "content": {"type": "sequence", "elements": [
+            value!({"format": {"type": "sequence", "elements": [{"type": "plus", "content": {"type": "sequence", "elements": [
                 {"type": "or", "elements": [
                     {
                         "type": "tag",
@@ -315,7 +322,7 @@ mod tests {
                 ]},
                 {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
                 {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
-            ]}}})
+            ]}}, {"type": "optional", "content": {"type": "any_text", "excludes": ["<tool_call>"]}}]}})
         );
     }
 
@@ -497,7 +504,7 @@ mod tests {
             .grammar(&weather_tools()[..1], true, false)
             .expect("a grammar")
             .payload();
-        let single = &one["format"]["tags"][0]["content"]["elements"][1];
+        let single = &one["format"]["elements"][0]["tags"][0]["content"]["elements"][1];
         assert_eq!(single["type"], "tag");
         assert_eq!(single["begin"], "<function=get_weather>");
         // Typed slots stay flat so a 110-nested-array schema parses within serde_json's depth cap.
@@ -517,7 +524,7 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(&spelled).expect("110-nested schema stays below serde_json cap");
         assert_eq!(
-            parsed["format"]["tags"][0]["content"]["elements"][1]["begin"],
+            parsed["format"]["elements"][0]["tags"][0]["content"]["elements"][1]["begin"],
             "<function=forecast>"
         );
     }
@@ -578,6 +585,9 @@ mod tests {
             payload["format"]["elements"][2],
             value!({"type": "const_string", "value": "\n\n"})
         );
-        assert_eq!(payload["format"]["elements"][3]["type"], "plus");
+        assert_eq!(
+            payload["format"]["elements"][3]["elements"][0]["type"],
+            "plus"
+        );
     }
 }
