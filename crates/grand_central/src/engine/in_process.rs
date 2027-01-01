@@ -55,7 +55,7 @@ mod tenant_cut;
 mod tickets;
 mod told_loads;
 #[cfg(feature = "controller")]
-pub(crate) use told_loads::RevisionChange;
+pub(crate) use told_loads::{GenNotify, RevisionChange};
 pub(super) mod unplaced;
 mod with_shadow;
 
@@ -74,8 +74,6 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
-#[cfg(feature = "controller")]
-use tokio::sync::watch;
 
 pub use self::document::SpecHandle;
 #[cfg(test)]
@@ -1195,6 +1193,7 @@ impl InProcess {
 
     /// The store holds its worker lock. Acquire `telling` next, then the sent-prefix record locks;
     /// decisions can take a record lock but neither outer lock.
+    #[cfg(any(test, not(feature = "controller")))]
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1222,6 +1221,7 @@ impl InProcess {
         }
     }
 
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn on_membership_built_new(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1238,7 +1238,7 @@ impl InProcess {
         word: &Membership<'_>,
         revisions: Vec<(WorkerId, u64)>,
         generation: u64,
-        notify: Arc<watch::Sender<u64>>,
+        notify: Option<GenNotify>,
     ) {
         let _held = self.telling.lock();
         let document = self.document.load_full();
@@ -1259,14 +1259,9 @@ impl InProcess {
                 self.word_caught(|| new.membership_heard_at(word, now));
             });
             self.keeper_dispatch.clear_revisions();
-            notify.send_if_modified(|cur| {
-                if generation > *cur {
-                    *cur = generation;
-                    true
-                } else {
-                    false
-                }
-            });
+            if let Some(notify) = notify {
+                notify.finish(generation);
+            }
         }
     }
 
