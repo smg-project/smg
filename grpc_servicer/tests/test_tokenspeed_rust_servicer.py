@@ -1476,7 +1476,9 @@ def test_serve_rust_starts_the_scheduler_ranks_from_this_process(
         rust, "model_facts", lambda args, model_config=None: {"model_path": args.model}
     )
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"server_args_json": "{}", "data_parallel_size": 1}
+        rust,
+        "server_facts",
+        lambda args, **_: {"server_args_json": "{}", "data_parallel_size": 1},
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -1528,7 +1530,7 @@ def test_serve_rust_wires_the_server_the_scheduler_and_the_supervisor(monkeypatc
     monkeypatch.setattr(
         rust,
         "server_facts",
-        lambda args: {"server_args_json": "{}", "data_parallel_size": 2},
+        lambda args, **_: {"server_args_json": "{}", "data_parallel_size": 2},
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -1708,7 +1710,9 @@ def _serve_rust_role(monkeypatch, tmp_path, caplog, mode: str, *, in_process: bo
         rust, "model_facts", lambda args, model_config=None: {"model_path": args.model}
     )
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"server_args_json": "{}", "data_parallel_size": 1}
+        rust,
+        "server_facts",
+        lambda args, **_: {"server_args_json": "{}", "data_parallel_size": 1},
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -2244,7 +2248,9 @@ def test_a_launch_that_fails_stops_the_already_bound_server(monkeypatch, tmp_pat
         rust, "model_facts", lambda args, model_config=None: {"model_path": args.model}
     )
     monkeypatch.setattr(
-        rust, "server_facts", lambda args: {"server_args_json": "{}", "data_parallel_size": 1}
+        rust,
+        "server_facts",
+        lambda args, **_: {"server_args_json": "{}", "data_parallel_size": 1},
     )
     monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -2481,6 +2487,420 @@ def test_the_launcher_names_the_bootstrap_port_bound_beside_the_engine(mode, por
     args = FakeServerArgs(disaggregation_mode=mode, disaggregation_bootstrap_port=port)
     assert rust.bootstrap_ports(args) == ports
     assert rust.TokenSpeedLauncher().listener_ports(args) == ports
+
+
+@dataclasses.dataclass
+class _PeerServerArgs(FakeServerArgs):
+    peer_prefix_port: int | None = None
+    peer_prefix_host: str | None = None
+    peer_prefix_landing_tier: str | None = None
+    revision: str | None = None
+    weight_version: str = "default"
+    dtype: str = "auto"
+    kv_cache_dtype: str = "auto"
+    kv_cache_quant_method: str = "none"
+    quantization: str | None = None
+    attn_tp_size: int | None = None
+    pipeline_parallel_size: int = 1
+    page_size: int | None = None
+    enforce_eager: bool = False
+
+
+class _LegacyPeerReady:
+    __struct_fields__ = ("max_model_len", "prefix_granularity")
+
+
+@pytest.fixture
+def legacy_peer_wire(monkeypatch):
+    """Stub a legacy TokenSpeed wire whose ready response omits peer prefix fields."""
+    return _install(
+        monkeypatch,
+        "tokenspeed.runtime.engine.zmq_wire",
+        WireEngineCoreReadyResponse=_LegacyPeerReady,
+    )
+
+
+def test_server_facts_advertise_peer_prefix_fallback_when_port_is_configured(
+    monkeypatch, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+    args = _PeerServerArgs(
+        host="0.0.0.0",
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+        disaggregation_mode="prefill",
+        peer_prefix_landing_tier="host",
+    )
+    scheduler_info = json.loads(rust.server_facts(args)["scheduler_info_json"])
+    assert scheduler_info["shm_namespace_id"] == "boot:7"
+    assert scheduler_info["peer_prefix_endpoints"] == ["10.4.19.50:7100"]
+    identity = scheduler_info["peer_prefix_identity"]
+    assert isinstance(identity, str) and len(identity) == 64
+    assert all(ch in "0123456789abcdef" for ch in identity)
+
+
+@pytest.mark.parametrize("port", [None, 0, -1, 65536, False, True, "7100"])
+def test_server_facts_omit_peer_prefix_fallback_when_disabled_or_invalid(
+    monkeypatch, legacy_peer_wire, port
+):
+    _stub_servicer_module(monkeypatch)
+    args = _PeerServerArgs(peer_prefix_port=port, peer_prefix_host="10.4.19.50")
+    scheduler_info = json.loads(rust.server_facts(args)["scheduler_info_json"])
+    assert scheduler_info == {"shm_namespace_id": "boot:7"}
+
+
+def test_server_facts_omit_peer_prefix_fallback_for_encode_workers(monkeypatch, legacy_peer_wire):
+    _stub_servicer_module(monkeypatch)
+    _install(
+        monkeypatch,
+        "tokenspeed.runtime.utils.network",
+        get_local_ip_by_remote=lambda: "10.4.19.50",
+    )
+    args = _PeerServerArgs(
+        disaggregation_mode="encode",
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+    )
+    scheduler_info = json.loads(rust.server_facts(args)["scheduler_info_json"])
+    assert scheduler_info == {"shm_namespace_id": "boot:7"}
+
+
+def test_server_facts_peer_prefix_endpoints_cover_multi_rank_dp_and_ipv6(
+    monkeypatch, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+    dp3 = _PeerServerArgs(
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=3, tp_size=1, has_dp=True), rank=None),
+    )
+    assert json.loads(rust.server_facts(dp3)["scheduler_info_json"])["peer_prefix_endpoints"] == [
+        "10.4.19.50:7100",
+        "10.4.19.50:7100/1",
+        "10.4.19.50:7100/2",
+    ]
+    ipv6_bare = _PeerServerArgs(
+        peer_prefix_port=7100,
+        peer_prefix_host="2001:db8::1",
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1, has_dp=True), rank=None),
+    )
+    assert json.loads(rust.server_facts(ipv6_bare)["scheduler_info_json"])[
+        "peer_prefix_endpoints"
+    ] == ["[2001:db8::1]:7100", "[2001:db8::1]:7100/1"]
+    ipv6_bracketed = _PeerServerArgs(peer_prefix_port=7100, peer_prefix_host="[2001:db8::1]")
+    assert json.loads(rust.server_facts(ipv6_bracketed)["scheduler_info_json"])[
+        "peer_prefix_endpoints"
+    ] == ["[2001:db8::1]:7100"]
+
+
+def test_server_facts_peer_prefix_host_precedence_and_unspecified_rejection(
+    monkeypatch, caplog, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+    # 1. Explicit peer_prefix_host beats local IP detection and --host.
+    _install(
+        monkeypatch,
+        "tokenspeed.runtime.utils.network",
+        get_local_ip_by_remote=lambda: "10.0.0.99",
+    )
+    explicit = _PeerServerArgs(
+        host="10.0.0.1", peer_prefix_host="10.4.19.50", peer_prefix_port=7100
+    )
+    assert json.loads(rust.server_facts(explicit)["scheduler_info_json"])[
+        "peer_prefix_endpoints"
+    ] == ["10.4.19.50:7100"]
+    scoped_v6 = _PeerServerArgs(peer_prefix_host="fe80::1%eth0", peer_prefix_port=7100)
+    assert json.loads(rust.server_facts(scoped_v6)["scheduler_info_json"])[
+        "peer_prefix_endpoints"
+    ] == ["[fe80::1%eth0]:7100"]
+    # 2. Unset, malformed, or unspecified peer_prefix_host falls back to get_local_ip_by_remote().
+    for raw_host in (
+        None,
+        "",
+        "[]",
+        "[   ]",
+        "[::1",
+        "::1]",
+        "[[::1]]",
+        "10.0.0.1:7100",
+        "[10.0.0.1:7100]",
+        "http://10.0.0.1",
+        "10.0.0.1 10.0.0.2",
+        "0.0.0.0",
+        "::",
+        "[::]",
+        "*",
+    ):
+        args = _PeerServerArgs(host="0.0.0.0", peer_prefix_host=raw_host, peer_prefix_port=7100)
+        assert json.loads(rust.server_facts(args)["scheduler_info_json"])[
+            "peer_prefix_endpoints"
+        ] == ["10.0.0.99:7100"]
+
+    # 3. When local IP detection fails, fall back to a non-unspecified --host, never wildcard.
+    def fail_local_ip():
+        raise ValueError("Can not get local ip")
+
+    _install(monkeypatch, "tokenspeed.runtime.utils.network", get_local_ip_by_remote=fail_local_ip)
+    routable = _PeerServerArgs(host="10.0.0.5", peer_prefix_port=7100)
+    assert json.loads(rust.server_facts(routable)["scheduler_info_json"])[
+        "peer_prefix_endpoints"
+    ] == ["10.0.0.5:7100"]
+    for wildcard in (
+        "0.0.0.0",
+        "::",
+        "[::]",
+        "*",
+        "[]",
+        "[   ]",
+        "[::1",
+        "::1]",
+        "[[::1]]",
+        "10.0.0.1:7100",
+    ):
+        caplog.clear()
+        unusable = _PeerServerArgs(host=wildcard, peer_prefix_port=7100)
+        with caplog.at_level(logging.WARNING, logger=rust.logger.name):
+            assert json.loads(rust.server_facts(unusable)["scheduler_info_json"]) == {
+                "shm_namespace_id": "boot:7"
+            }
+        assert "--peer-prefix-port 7100 is set but no routable host resolved" in caplog.text
+
+
+def test_server_facts_peer_prefix_identity_is_deterministic_and_isolates_incompatible_configs(
+    monkeypatch, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+
+    def identity_of(**overrides) -> str:
+        params: dict[str, object] = {"peer_prefix_port": 7100, "peer_prefix_host": "10.4.19.50"}
+        params.update(overrides)
+        args = _PeerServerArgs(**params)
+        return json.loads(rust.server_facts(args)["scheduler_info_json"])["peer_prefix_identity"]
+
+    base = identity_of(
+        disaggregation_mode="prefill",
+        peer_prefix_landing_tier="host",
+        enforce_eager=True,
+        port=21000,
+    )
+    # Compatible PD decode peer on another node/port/DP width gets the identical digest.
+    decode_peer = identity_of(
+        disaggregation_mode="decode",
+        peer_prefix_landing_tier=None,
+        enforce_eager=False,
+        port=25000,
+        peer_prefix_port=7104,
+        peer_prefix_host="10.4.4.51",
+        max_num_seqs=320,
+        weight_version="",
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1, has_dp=True), rank=None),
+    )
+    assert decode_peer == base
+
+    # Every layout/model/precision difference must produce a distinct digest.
+    incompatible = [
+        {"model": "org/other"},
+        {"revision": "abc123"},
+        {"weight_version": "v2"},
+        {"dtype": "bfloat16"},
+        {"kv_cache_dtype": "fp8_e4m3"},
+        {"kv_cache_quant_method": "fp8"},
+        {"quantization": "fp8"},
+        {"attn_tp_size": 2},
+        {
+            "mapping": SimpleNamespace(
+                attn=SimpleNamespace(dp_size=1, tp_size=4, has_dp=False), pp_size=1, rank=None
+            )
+        },
+        {"pipeline_parallel_size": 2},
+        {"page_size": 64},
+    ]
+    for diff in incompatible:
+        assert identity_of(**diff) != base, f"expected distinct identity for {diff}"
+
+    # Equivalent spellings across TokenSpeed versions produce identical digests.
+    assert identity_of(dtype="torch.bfloat16") == identity_of(dtype="bfloat16")
+    assert identity_of(dtype="   ") == base
+    assert identity_of(kv_cache_dtype="   ") == base
+    assert identity_of(kv_cache_quant_method="   ") == base
+    assert identity_of(quantization="   ") == base
+    tp2_attn = identity_of(attn_tp_size=2)
+    tp2_mapping = identity_of(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1, tp_size=2, has_dp=False), rank=None)
+    )
+    for extra in ({"tp_size": 2}, {"tensor_parallel_size": 2}):
+        ns = SimpleNamespace(
+            model_path="org/m",
+            host="10.4.19.50",
+            peer_prefix_port=7100,
+            peer_prefix_host="10.4.19.50",
+            **extra,
+        )
+        assert (
+            json.loads(rust.server_facts(ns)["scheduler_info_json"])["peer_prefix_identity"]
+            == tp2_attn
+            == tp2_mapping
+            != base
+        )
+    block64 = SimpleNamespace(
+        model="org/m",
+        host="10.4.19.50",
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+        block_size=64,
+    )
+    gran64 = SimpleNamespace(
+        model="org/m",
+        host="10.4.19.50",
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+        prefix_granularity=64,
+    )
+    gran128 = SimpleNamespace(
+        model="org/m",
+        host="10.4.19.50",
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+        prefix_granularity=128,
+    )
+    id_block64 = json.loads(rust.server_facts(block64)["scheduler_info_json"])[
+        "peer_prefix_identity"
+    ]
+    id_gran64 = json.loads(rust.server_facts(gran64)["scheduler_info_json"])["peer_prefix_identity"]
+    id_gran128 = json.loads(rust.server_facts(gran128)["scheduler_info_json"])[
+        "peer_prefix_identity"
+    ]
+    assert id_block64 == id_gran64 == identity_of(page_size=64)
+    assert id_gran64 != id_gran128 != base
+    pp2 = SimpleNamespace(
+        model="org/m",
+        host="10.4.19.50",
+        peer_prefix_port=7100,
+        peer_prefix_host="10.4.19.50",
+        pp_size=2,
+    )
+    assert json.loads(rust.server_facts(pp2)["scheduler_info_json"])[
+        "peer_prefix_identity"
+    ] == identity_of(pipeline_parallel_size=2)
+
+
+def test_launcher_facts_peer_prefix_identity_uses_resolved_model_dtype(
+    monkeypatch, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+
+    def launcher_identity(model_dtype: str, **overrides) -> str:
+        model_config = _model_config_of("full_attention")
+        model_config.dtype = model_dtype
+        launcher = rust.TokenSpeedLauncher()
+        launcher._cached_model_config = model_config
+        args = _PeerServerArgs(peer_prefix_port=7100, peer_prefix_host="10.4.19.50", **overrides)
+        return json.loads(launcher.facts(args)["scheduler_info_json"])["peer_prefix_identity"]
+
+    auto_bf16 = launcher_identity("torch.bfloat16", dtype="auto", kv_cache_dtype="auto")
+    auto_fp16 = launcher_identity("torch.float16", dtype="auto", kv_cache_dtype="auto")
+    explicit_bf16 = launcher_identity("torch.bfloat16", dtype="bfloat16", kv_cache_dtype="auto")
+    explicit_kv_bf16 = launcher_identity(
+        "torch.bfloat16", dtype="bfloat16", kv_cache_dtype="bfloat16"
+    )
+    fp8_kv = launcher_identity("torch.bfloat16", dtype="auto", kv_cache_dtype="fp8_e4m3")
+
+    assert auto_bf16 != auto_fp16
+    assert auto_bf16 == explicit_bf16
+    assert explicit_kv_bf16 != auto_bf16
+    assert fp8_kv != auto_bf16
+
+
+def test_server_facts_warns_when_peer_prefix_port_has_no_routable_host(
+    monkeypatch, caplog, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+
+    def fail_local_ip():
+        raise ValueError("Can not get local ip")
+
+    _install(monkeypatch, "tokenspeed.runtime.utils.network", get_local_ip_by_remote=fail_local_ip)
+    args = _PeerServerArgs(host="0.0.0.0", peer_prefix_port=7100)
+    with caplog.at_level(logging.WARNING, logger=rust.logger.name):
+        assert json.loads(rust.server_facts(args)["scheduler_info_json"]) == {
+            "shm_namespace_id": "boot:7"
+        }
+    assert "--peer-prefix-port 7100 is set but no routable host resolved" in caplog.text
+
+
+def test_server_facts_omit_peer_prefix_fallback_when_engine_wire_registers_peer_prefix(
+    monkeypatch, caplog, legacy_peer_wire
+):
+    _stub_servicer_module(monkeypatch)
+    args = _PeerServerArgs(host="0.0.0.0", peer_prefix_port=7100, peer_prefix_host="10.4.19.50")
+    legacy = json.loads(rust.server_facts(args)["scheduler_info_json"])
+    assert legacy["peer_prefix_endpoints"] == ["10.4.19.50:7100"]
+    assert "peer_prefix_identity" in legacy
+
+    class RegistrationReady:
+        __struct_fields__ = (
+            "max_model_len",
+            "peer_prefix_endpoint",
+            "peer_prefix_identity",
+        )
+
+    _install(
+        monkeypatch,
+        "tokenspeed.runtime.engine.zmq_wire",
+        WireEngineCoreReadyResponse=RegistrationReady,
+    )
+    with caplog.at_level(logging.WARNING, logger=rust.logger.name):
+        assert json.loads(rust.server_facts(args)["scheduler_info_json"]) == {
+            "shm_namespace_id": "boot:7"
+        }
+    assert not caplog.records
+
+
+def test_server_facts_refuse_broken_wire_import_for_peer_prefix_fallback(monkeypatch):
+    _stub_servicer_module(monkeypatch)
+    args = _PeerServerArgs(host="0.0.0.0", peer_prefix_port=7100, peer_prefix_host="10.4.19.50")
+
+    def missing_transitive_dep(name):
+        raise ModuleNotFoundError("No module named 'msgspec'", name="msgspec")
+
+    monkeypatch.setattr(rust.importlib, "import_module", missing_transitive_dep)
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="cannot read the peer prefix capability"
+    ):
+        rust.server_facts(args)
+
+    monkeypatch.undo()
+    _stub_servicer_module(monkeypatch)
+    monkeypatch.delitem(sys.modules, "tokenspeed.runtime.engine.zmq_wire", raising=False)
+    monkeypatch.setitem(sys.modules, "tokenspeed.runtime.engine", None)
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="cannot read the peer prefix capability"
+    ):
+        rust.server_facts(args)
+
+    monkeypatch.delitem(sys.modules, "tokenspeed.runtime.engine")
+    _install(monkeypatch, "tokenspeed.runtime.engine.zmq_wire")
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="lacks WireEngineCoreReadyResponse"
+    ):
+        rust.server_facts(args)
+
+    def missing_export(name):
+        raise ImportError("cannot import name 'Wire' from 'tokenspeed'", name="tokenspeed")
+
+    monkeypatch.setattr(rust.importlib, "import_module", missing_export)
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="cannot read the peer prefix capability"
+    ):
+        rust.server_facts(args)
+
+    def no_engine(name):
+        raise ModuleNotFoundError("No module named 'tokenspeed'", name="tokenspeed")
+
+    monkeypatch.setattr(rust.importlib, "import_module", no_engine)
+    fallback = json.loads(rust.server_facts(args)["scheduler_info_json"])
+    assert fallback["peer_prefix_endpoints"] == ["10.4.19.50:7100"]
+    assert "peer_prefix_identity" in fallback
 
 
 # Fake host rank pids sit above Linux's PID_MAX_LIMIT (2^22), and the stub also
@@ -3128,7 +3548,7 @@ def test_engine_metrics_port_is_excluded_from_kv_events_and_handshake_draws(monk
     monkeypatch.setattr(
         rust,
         "server_facts",
-        lambda args: {
+        lambda args, **_: {
             "server_args_json": "{}",
             "data_parallel_size": 1,
             "kv_events_endpoint": "tcp://*:29200",

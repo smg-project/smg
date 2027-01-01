@@ -234,22 +234,27 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the five below.
+A start's warning outside that check is not printed, except for the spec warnings below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start can give five more warnings when it takes a spec, and the check prints each as one row once the spec passes.
+A start can also warn when it takes a spec, and the check prints each warning as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
 One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
 
-The third is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
+Another is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
 A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
 No row is written where a binding ahead of the `single` one takes those pairs first.
 The row names both bindings by their places, and says to write the pair's bindings first.
 
-The fourth is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+Another names any binding hidden behind an earlier unconditional binding of the same plan.
 
-The fifth names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+Another is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+
+Another names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+
+Another is for a binding or side whose scorer does not order that phase, such as [`bucket`](stages.md#bucket) outside `prefill`, where it returns `0.0`.
+Profiles reachable via `override: allowed` count too.
 
 ## Edit the file while the gateway runs
 
