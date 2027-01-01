@@ -581,6 +581,10 @@ impl JobHost for AppContext {
                     asker.clone(),
                 );
                 workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
+                workflow_data.host_notes.registration_epoch = context
+                    .worker_job_queue
+                    .get()
+                    .and_then(|queue| queue.active_registration_epoch(&config.url));
                 let instance_id = engines
                     .worker_registration
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)

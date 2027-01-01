@@ -39,7 +39,7 @@ use crate::{
         provider_support,
     },
     workflow::{
-        engines::PostAcquisitionWatch,
+        engines::AcquisitionWatch,
         job_queue::{add_worker_in_flight, cancel_registration},
         Job, JobQueue, WorkerRegistrationMode,
     },
@@ -964,18 +964,16 @@ impl WorkerService {
         // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
         // job, which releases the id and the URL when it ends.
         let mut in_flight = false;
-        // Watch before the worker lookup so a POST acquiring this id and ending mid-read is not
-        // missed, without mistaking an unrelated worker adopting a reserved id for that POST's.
-        let acquisition_watch = if job_queue.has_registration_in_flight(&url) {
+        // Watch before the worker lookup so a registration acquiring this id and ending mid-read
+        // is not missed, without mistaking a later worker adopting a reserved id for it.
+        let acquisition_watch = job_queue.active_registration_epoch(&url).and_then(|epoch| {
             job_queue.host().and_then(|context| {
                 context
                     .workflow_engines
                     .get()
-                    .map(|engines| engines.watch_post_acquisition(&worker_id))
+                    .map(|engines| engines.watch_acquisition(&worker_id, epoch))
             })
-        } else {
-            None
-        };
+        });
         let mut has_worker = self.worker_registry.get(&worker_id).is_some();
         if !has_worker {
             #[cfg(test)]
@@ -992,7 +990,7 @@ impl WorkerService {
             if !in_flight
                 && acquisition_watch
                     .as_ref()
-                    .is_some_and(PostAcquisitionWatch::acquired)
+                    .is_some_and(AcquisitionWatch::acquired)
             {
                 has_worker =
                     self.worker_registry.origin_of(&worker_id) == Some(WorkerOrigin::Local);

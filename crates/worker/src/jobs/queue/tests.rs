@@ -1352,7 +1352,7 @@ async fn after_a_panic_a_removal_still_waits_for_another_counted_registration() 
     let url = Work::Other("panics").key();
     let _other = ActiveRegGuard::acquire(&queue.active_registrations, url);
     release.send(()).unwrap();
-    let count = || queue.active_registrations.get(url).map(|count| *count);
+    let count = || queue.active_registrations.get(url).map(|active| active.0);
     tokio::time::timeout(Duration::from_secs(5), async {
         while count() != Some(1) {
             tokio::task::yield_now().await;
@@ -1919,7 +1919,7 @@ fn wait_for_locked_status(
 fn race_retry_while_status_locked(
     queue: &JobQueue<Script<Work>>,
     url: &str,
-    pin_count: Ref<'_, String, usize>,
+    pin_count: Ref<'_, String, (usize, u64)>,
 ) {
     let lock_result = wait_for_locked_status(&queue.status_map, url, &["failed"]);
     assert!(
@@ -2432,4 +2432,44 @@ async fn a_dropped_host_still_delivers_its_reason_to_submit_and_wait() {
         Err(JobOutcomeError::Failed("Script dropped".to_string()))
     );
     assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn active_registration_epoch_stays_fixed_across_overlap_and_advances_after_drain() {
+    let ScriptQueue {
+        host: _host, queue, ..
+    } = ScriptQueue::<Work>::new(false);
+    let url = "http://worker:8000";
+    assert_eq!(queue.active_registration_epoch(url), None);
+
+    let first = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let epoch1 = queue
+        .active_registration_epoch(url)
+        .expect("epoch present while registration is active");
+
+    let overlap = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    assert_eq!(
+        queue.active_registration_epoch(url),
+        Some(epoch1),
+        "overlapping registration preserves the active epoch"
+    );
+    drop(first);
+    assert_eq!(
+        queue.active_registration_epoch(url),
+        Some(epoch1),
+        "epoch remains until every active registration drains"
+    );
+    drop(overlap);
+    assert_eq!(queue.active_registration_epoch(url), None);
+
+    let next = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let epoch2 = queue
+        .active_registration_epoch(url)
+        .expect("new epoch after draining to zero");
+    assert_ne!(
+        epoch1, epoch2,
+        "a later registration wave receives a fresh epoch"
+    );
+    drop(next);
+    assert_eq!(queue.active_registration_epoch(url), None);
 }
