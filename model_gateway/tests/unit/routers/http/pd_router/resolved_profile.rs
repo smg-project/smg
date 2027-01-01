@@ -131,6 +131,135 @@ async fn a_grpc_only_card_cannot_supply_an_http_validation_error() {
 }
 
 #[tokio::test]
+async fn both_http_routes_apply_the_live_stop_limit_under_a_deepseek_alias() {
+    async fn assert_stop_400(
+        router: &dyn RouterTrait,
+        tenant: &TenantRequestMeta,
+        model: &str,
+        n: usize,
+    ) {
+        let resp = send(router, tenant, model, json!({"stop": vec!["end"; n]})).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(
+            (&body["error"]["code"], &body["error"]["param"]),
+            (&json!("array_above_max_length"), &json!("stop"))
+        );
+    }
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let (regular, pair, recorded) =
+        http_workers("older-glm/glm-5.2", "older-glm/deepseek-v4-pro").await;
+    for router in [&regular as &dyn RouterTrait, &pair] {
+        for count in [5, 16] {
+            assert_stop_400(router, &tenant, "older-glm/deepseek-v4-pro", count).await;
+        }
+    }
+    assert!(recorded
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
+    for router in [&regular as &dyn RouterTrait, &pair] {
+        assert_eq!(
+            send(
+                router,
+                &tenant,
+                "older-glm/deepseek-v4-pro",
+                json!({"stop": vec!["end"; 4]})
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    let (ds_regular, ds_pair, ds_recorded) = http_workers(
+        "http-pairing/deepseek-v4-pro",
+        "partial-grpc/deepseek-v4-pro",
+    )
+    .await;
+    let sixteen: Vec<_> = (0..16).map(|i| format!("s{i}")).collect();
+    for router in [&ds_regular as &dyn RouterTrait, &ds_pair] {
+        assert_eq!(
+            send(
+                router,
+                &tenant,
+                "partial-grpc/deepseek-v4-pro",
+                json!({"stop": sixteen})
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+    for log in &ds_recorded {
+        let calls = log.lock().expect("requests");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (&calls[0].1["model"], &calls[0].1["stop"]),
+            (&json!("http-pairing/deepseek-v4-pro"), &json!(sixteen))
+        );
+    }
+
+    const SHADOWED: &str = "live-k2-override/kimi-k3";
+    const BESIDE_DEEPSEEK: &str = "served-beside-an-alias-of-deepseek";
+    ProviderProfile::register_model_aliases([
+        (SHADOWED, "live-k2-override/deepseek-v4-pro"),
+        (BESIDE_DEEPSEEK, "deepseek-v4-pro"),
+    ]);
+    let (shadow_reg, shadow_pd, shadow_rec) =
+        http_workers(SHADOWED, "http-pairing/deepseek-v4-pro").await;
+    for router in [&shadow_reg as &dyn RouterTrait, &shadow_pd] {
+        assert_stop_400(router, &tenant, SHADOWED, 5).await;
+    }
+    assert!(shadow_rec
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
+    for router in [&shadow_reg as &dyn RouterTrait, &shadow_pd] {
+        assert_eq!(
+            send(router, &tenant, SHADOWED, json!({"stop": vec!["end"; 4]}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    let (direct_reg, direct_pd, _) =
+        http_workers(BESIDE_DEEPSEEK, "http-pairing/deepseek-v4-pro").await;
+    for count in [5, 16] {
+        for router in [&direct_reg as &dyn RouterTrait, &direct_pd] {
+            assert_eq!(
+                send(
+                    router,
+                    &tenant,
+                    BESIDE_DEEPSEEK,
+                    json!({"stop": vec!["end"; count]})
+                )
+                .await
+                .status(),
+                StatusCode::OK
+            );
+        }
+    }
+
+    // Unstripped `:adapter` selector rejected by `ResolvedModel::prepare_chat` (no new labels).
+    let mut unstripped: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "deepseek-v4-pro:adapter",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": vec!["end"; 5],
+    }))
+    .expect("chat req");
+    let err_resp = ResolvedModel::new(&WorkerRegistry::new(), "deepseek-v4-pro:adapter")
+        .prepare_chat(&mut unstripped)
+        .expect_err("unstripped colon selector enforces 4-stop cap");
+    assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn both_http_routes_reject_orphan_tool_results_for_a_deepseek_card() {
     const FAST: &str = "http-pairing/fast";
     let (regular, pair, recorded) = http_workers("http-pairing/deepseek-v4-pro", FAST).await;

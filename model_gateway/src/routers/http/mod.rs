@@ -47,8 +47,7 @@ impl<'a> ResolvedModel<'a> {
         } else {
             ProviderProfile::for_model(&body.model)
         };
-        // A registered K3.1 mapping may have been shadowed by a directly served K3 id.
-        if canonical.is_some() || (provider == ProviderProfile::Kimi && body.thinking.is_some()) {
+        if canonical.is_some() || provider.needs_unaliased_chat_check(body) {
             provider
                 .prepare_resolved_chat(body, self.requested, canonical)
                 .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
