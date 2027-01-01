@@ -46,7 +46,7 @@ const HANDED: u8 = 5;
 const CUT: u8 = 6;
 const CUT_HANDED: u8 = 7;
 
-/// Replaces one poll makes before it leaves the last displacer's waker registered.
+/// Replaces one poll makes before waking the caller to re-poll if still displaced.
 const MAX_POLL_RETRIES: u8 = 4;
 
 /// [`TAKEN`] and [`SENT`] must stay the two lowest words: one compare reads either
@@ -133,12 +133,10 @@ impl Mark {
             let word = self.word.load(Acquire);
             let prev = mine.take();
             let ready = matches!(word, PUT_OUT | HANDED | CUT | CUT_HANDED);
-            let old = if ready
-                || word > SENT
-                || tries >= MAX_POLL_RETRIES
-                || (waker.is_some() && prev == Some(self.epoch.load(Relaxed)))
-                || waker.as_ref().is_some_and(|k| k.will_wake(cx.waker()))
-            {
+            let owned = (waker.is_some() && prev == Some(self.epoch.load(Relaxed)))
+                || waker.as_ref().is_some_and(|k| k.will_wake(cx.waker()));
+            let exhausted = !ready && word <= SENT && !owned && tries >= MAX_POLL_RETRIES;
+            let old = if ready || word > SENT || owned || exhausted {
                 fresh.take()
             } else if let Some(next) = fresh.take() {
                 tries += 1;
@@ -159,6 +157,13 @@ impl Mark {
             }
             if ready {
                 return Poll::Ready(());
+            } else if exhausted {
+                if std::thread::panicking() {
+                    contained(|| cx.waker().wake_by_ref());
+                } else {
+                    cx.waker().wake_by_ref();
+                }
+                return Poll::Pending;
             } else if mine.is_none() {
                 return Poll::Pending;
             }
@@ -697,11 +702,21 @@ impl List {
         serves: impl Fn(&Listed) -> bool,
         holds: impl FnOnce(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
+        struct Guarded(Option<(Arc<Listed>, u8)>);
+        impl Drop for Guarded {
+            fn drop(&mut self) {
+                if let Some(held) = self.0.take() {
+                    if std::thread::panicking() {
+                        contained(|| drop(held));
+                    }
+                }
+            }
+        }
         if !self.any_under(floor) {
             return None;
         }
         let mut reach = REACH;
-        let mut best: Option<(Arc<Listed>, u8)> = None;
+        let mut best = Guarded(None);
         for class in 0..self.under(floor) {
             let stands = |shard: &&Shard| {
                 let live = shard.live.get(class);
@@ -713,7 +728,7 @@ impl List {
             }
             let share = (reach / holding).max(2);
             for shard in self.shards.iter().filter(stands) {
-                let mut replaced = None;
+                let mut replaced = Guarded(None);
                 let classes = shard.listed.lock();
                 let Some(of_class) = classes.by_class.get(class) else {
                     continue;
@@ -728,36 +743,47 @@ impl List {
                         |listed: &Listed, word: u8| (word, listed.class, Reverse(listed.turn));
                     let better =
                         |(best, read): &(Arc<Listed>, u8)| key(listed, word) < key(best, *read);
-                    if best.as_ref().is_none_or(better) {
+                    if best.0.as_ref().is_none_or(better) {
                         // Only a shard's first swap can hand back an earlier shard's entry (maybe
                         // its last `Arc`); later swaps hand back clones `of_class` still holds.
-                        let prev = best.replace((Arc::clone(listed), word));
-                        replaced = replaced.or(prev);
+                        let prev = best.0.replace((Arc::clone(listed), word));
+                        if replaced.0.is_none() {
+                            replaced.0 = prev;
+                        }
                     }
                 }
                 drop(classes);
-                if let Some(prev) = replaced {
-                    if std::thread::panicking() {
-                        contained(|| drop(prev));
+                if let Some(prev) = replaced.0.take() {
+                    let mut panic = None;
+                    keep_first(&mut panic, || drop(prev));
+                    if let Some(payload) = panic {
+                        if let Some(held) = best.0.take() {
+                            contained(|| drop(held));
+                        }
+                        std::panic::resume_unwind(payload);
                     }
                 }
                 if reach == 0 {
                     break;
                 }
             }
-            if best.as_ref().is_some_and(|(_, word)| *word == TAKEN) || reach == 0 {
+            if best.0.as_ref().is_some_and(|(_, word)| *word == TAKEN) || reach == 0 {
                 break;
             }
         }
-        let (out, word) = best.filter(|(out, _)| holds(out))?;
+        let (out, word) = best.0.as_ref()?;
+        if !holds(out) {
+            return None;
+        }
         let names = out.named.as_ref().is_none_or(|named| {
             let took = named.compare_exchange(UNNAMED, by, Relaxed, Relaxed);
             took.is_ok()
         });
-        let to = if word == TAKEN { PUT_OUT } else { CUT };
-        if !names || !out.mark.turn(word, to) {
+        let to = if *word == TAKEN { PUT_OUT } else { CUT };
+        if !names || !out.mark.turn(*word, to) {
             return None;
         }
+        let (out, _) = best.0.take()?;
         self.left(&out);
         out.wake();
         Some(out)

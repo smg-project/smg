@@ -1448,7 +1448,12 @@ fn shard_and_mark_sizes_stay_pinned_and_staging_buffer_bounds_burst_and_clears_o
         assert!(!list.ended(&e));
     }
     let after_burst = list.list(PART, 1, -50, Carried::default()).expect("listed");
-    assert_eq!(list.shards[0].listed.lock().pruned.capacity(), 0);
+    let burst_shard = usize::from(after_burst.shard);
+    assert_eq!(burst_shard, 1);
+    let burst_classes = list.shards[burst_shard].listed.lock();
+    assert_eq!(burst_classes.by_class[0].len(), 1);
+    assert_eq!(burst_classes.pruned.capacity(), 0);
+    drop(burst_classes);
     assert!(!list.ended(&after_burst));
 }
 
@@ -1701,4 +1706,323 @@ fn put_out_held_replacing_best_during_unwind_contains_panicking_waker() {
     assert_eq!(err.downcast_ref::<&str>(), Some(&"outer unwind"));
     assert!(dropped.load(SeqCst));
     assert!(!saw_locked.load(SeqCst));
+}
+
+#[test]
+fn poll_put_out_wakes_caller_when_retry_limit_exhausted_without_ownership() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+
+    struct OuterWaker {
+        mark: Arc<Mark>,
+        wakes: AtomicUsize,
+        saw_locked: AtomicBool,
+    }
+
+    impl Wake for OuterWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if self.mark.waker.is_locked() {
+                self.saw_locked.store(true, SeqCst);
+            }
+            self.wakes.fetch_add(1, SeqCst);
+        }
+    }
+
+    struct ChainWaker {
+        mark: Arc<Mark>,
+        remaining: usize,
+        install_noop_at_end: bool,
+        drops: Arc<AtomicUsize>,
+        noop: Arc<Woken>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop re-polls Mark::poll_put_out to exhaust the retry limit"
+    )]
+    impl Wake for ChainWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for ChainWaker {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, SeqCst);
+            let next = if self.remaining > 1 {
+                Waker::from(Arc::new(ChainWaker {
+                    mark: Arc::clone(&self.mark),
+                    remaining: self.remaining - 1,
+                    install_noop_at_end: self.install_noop_at_end,
+                    drops: Arc::clone(&self.drops),
+                    noop: Arc::clone(&self.noop),
+                }))
+            } else if self.install_noop_at_end {
+                Waker::from(Arc::clone(&self.noop))
+            } else {
+                return;
+            };
+            assert!(self
+                .mark
+                .poll_put_out(&mut Context::from_waker(&next))
+                .is_pending());
+        }
+    }
+
+    // (a) Four displacing destructors leaving a noop waker registered wake the outer caller
+    // unlocked so it can re-poll instead of sleeping permanently.
+    let mark = Arc::new(Mark::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let noop = Arc::new(Woken::default());
+    let first = Waker::from(Arc::new(ChainWaker {
+        mark: Arc::clone(&mark),
+        remaining: usize::from(MAX_POLL_RETRIES),
+        install_noop_at_end: true,
+        drops: Arc::clone(&drops),
+        noop: Arc::clone(&noop),
+    }));
+    assert!(mark
+        .poll_put_out(&mut Context::from_waker(&first))
+        .is_pending());
+    drop(first);
+
+    let outer = Arc::new(OuterWaker {
+        mark: Arc::clone(&mark),
+        wakes: AtomicUsize::new(0),
+        saw_locked: AtomicBool::new(false),
+    });
+    let outer_w = Waker::from(Arc::clone(&outer));
+    assert!(mark
+        .poll_put_out(&mut Context::from_waker(&outer_w))
+        .is_pending());
+    assert_eq!(drops.load(SeqCst), usize::from(MAX_POLL_RETRIES));
+    assert_eq!(
+        outer.wakes.load(SeqCst),
+        1,
+        "caller must be woken when retry exhaustion leaves another waker registered"
+    );
+    assert!(!outer.saw_locked.load(SeqCst));
+
+    assert!(mark
+        .poll_put_out(&mut Context::from_waker(&outer_w))
+        .is_pending());
+    mark.wake();
+    assert_eq!(outer.wakes.load(SeqCst), 2);
+    assert!(!noop.0.load(Relaxed));
+
+    // (b) Reaching MAX_POLL_RETRIES while still owning the registration does not spuriously wake.
+    let mark = Arc::new(Mark::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let noop = Arc::new(Woken::default());
+    let first = Waker::from(Arc::new(ChainWaker {
+        mark: Arc::clone(&mark),
+        remaining: usize::from(MAX_POLL_RETRIES),
+        install_noop_at_end: false,
+        drops: Arc::clone(&drops),
+        noop: Arc::clone(&noop),
+    }));
+    assert!(mark
+        .poll_put_out(&mut Context::from_waker(&first))
+        .is_pending());
+    drop(first);
+
+    let outer = Arc::new(OuterWaker {
+        mark: Arc::clone(&mark),
+        wakes: AtomicUsize::new(0),
+        saw_locked: AtomicBool::new(false),
+    });
+    let outer_w = Waker::from(Arc::clone(&outer));
+    assert!(mark
+        .poll_put_out(&mut Context::from_waker(&outer_w))
+        .is_pending());
+    assert_eq!(drops.load(SeqCst), usize::from(MAX_POLL_RETRIES));
+    assert_eq!(
+        outer.wakes.load(SeqCst),
+        0,
+        "caller still owns registration on final try and must not be spuriously woken"
+    );
+    mark.wake();
+    assert_eq!(outer.wakes.load(SeqCst), 1);
+    assert!(!outer.saw_locked.load(SeqCst));
+
+    // (c) A panicking self-wake during an active unwind is contained without double-panic abort.
+    struct PanicWake(AtomicBool);
+    impl Wake for PanicWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, SeqCst);
+            panic!("exhausted wake panic");
+        }
+    }
+    struct PollExhaustedOnUnwind {
+        mark: Arc<Mark>,
+        waker: Waker,
+    }
+    impl Drop for PollExhaustedOnUnwind {
+        fn drop(&mut self) {
+            assert!(self
+                .mark
+                .poll_put_out(&mut Context::from_waker(&self.waker))
+                .is_pending());
+        }
+    }
+    let mark = Arc::new(Mark::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let noop = Arc::new(Woken::default());
+    let first = Waker::from(Arc::new(ChainWaker {
+        mark: Arc::clone(&mark),
+        remaining: usize::from(MAX_POLL_RETRIES),
+        install_noop_at_end: true,
+        drops: Arc::clone(&drops),
+        noop: Arc::clone(&noop),
+    }));
+    assert!(mark
+        .poll_put_out(&mut Context::from_waker(&first))
+        .is_pending());
+    drop(first);
+    let panic_wake = Arc::new(PanicWake(AtomicBool::new(false)));
+    let panic_w = Waker::from(Arc::clone(&panic_wake));
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = PollExhaustedOnUnwind {
+            mark: Arc::clone(&mark),
+            waker: panic_w,
+        };
+        panic!("outer unwind");
+    }))
+    .expect_err("outer panic propagates without double-panic abort");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"outer unwind"));
+    assert!(panic_wake.0.load(SeqCst));
+}
+
+#[test]
+fn put_out_held_prev_panic_after_sweeping_best_contains_best_waker_panic() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::atomic::Ordering::SeqCst,
+    };
+
+    struct PanicBest {
+        list: Arc<List>,
+        saw_locked: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop panics when put_out_held drops best after prev's waker panics"
+    )]
+    impl Wake for PanicBest {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for PanicBest {
+        fn drop(&mut self) {
+            if any_shard_locked(&self.list) {
+                self.saw_locked.store(true, SeqCst);
+            }
+            self.dropped.store(true, SeqCst);
+            panic!("best waker panic");
+        }
+    }
+
+    struct SweepBestAndPanic {
+        list: Arc<List>,
+        victim_b: Option<Arc<Listed>>,
+        saw_locked: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop sweeps victim_b so best holds its last Arc, then panics"
+    )]
+    impl Wake for SweepBestAndPanic {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for SweepBestAndPanic {
+        fn drop(&mut self) {
+            if any_shard_locked(&self.list) {
+                self.saw_locked.store(true, SeqCst);
+            }
+            if let Some(b) = self.victim_b.take() {
+                assert!(!self.list.ended(&b));
+                let mut drained = Vec::new();
+                self.list.sweep(&mut drained);
+                drop(drained);
+                assert_eq!(
+                    Arc::strong_count(&b),
+                    2,
+                    "only this handle and put_out_held's best should hold victim_b"
+                );
+                drop(b);
+            }
+            self.dropped.store(true, SeqCst);
+            panic!("prev waker panic");
+        }
+    }
+
+    let list: Arc<List> = Arc::from(list());
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let prev_dropped = Arc::new(AtomicBool::new(false));
+    let best_dropped = Arc::new(AtomicBool::new(false));
+
+    let victim_a = list
+        .list(PART, 1, -50, Carried::default())
+        .expect("shard 0");
+    let victim_b = list
+        .list(PART, 1, -50, Carried::default())
+        .expect("shard 1");
+    let victim_b_turn = victim_b.turn;
+
+    let wb = Waker::from(Arc::new(PanicBest {
+        list: Arc::clone(&list),
+        saw_locked: Arc::clone(&saw_locked),
+        dropped: Arc::clone(&best_dropped),
+    }));
+    assert!(victim_b
+        .poll_put_out(&mut Context::from_waker(&wb))
+        .is_pending());
+    drop(wb);
+
+    let wa = Waker::from(Arc::new(SweepBestAndPanic {
+        list: Arc::clone(&list),
+        victim_b: Some(victim_b),
+        saw_locked: Arc::clone(&saw_locked),
+        dropped: Arc::clone(&prev_dropped),
+    }));
+    assert!(victim_a
+        .poll_put_out(&mut Context::from_waker(&wa))
+        .is_pending());
+    drop(wa);
+
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        let holder = std::cell::RefCell::new(Some(victim_a));
+        let _ = list.put_out(100, 0, |listed| {
+            if listed.turn == victim_b_turn {
+                if let Some(a) = holder.borrow_mut().take() {
+                    assert!(!list.ended(&a));
+                    drop(a);
+                    for _ in 0..(SHARDS - 1) {
+                        let filler = list.list(PART, 1, -50, Carried::default()).expect("filler");
+                        assert!(!list.ended(&filler));
+                    }
+                }
+            }
+            true
+        });
+    }))
+    .expect_err("first panic from prev waker propagates without double-panic abort");
+
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"prev waker panic"));
+    assert!(prev_dropped.load(SeqCst));
+    assert!(best_dropped.load(SeqCst));
+    assert!(!saw_locked.load(SeqCst));
+    assert!(list.is_quiescent());
 }
