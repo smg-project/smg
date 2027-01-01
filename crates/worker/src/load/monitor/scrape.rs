@@ -1,17 +1,19 @@
 //! A table answers `None` for a body without the KV-usage gauge: `token_usage` would default to
 //! `0.0` and make an engine of unknown pressure look idle.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
-use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
+use crate::worker::{LoadReportSource, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse};
 
 pub(super) struct PromScrape<'a> {
     samples: HashMap<&'a str, (f64, usize)>,
 }
 
 impl<'a> PromScrape<'a> {
-    pub(super) fn parse(text: &'a str) -> Self {
-        let mut samples: HashMap<&'a str, (f64, usize)> = HashMap::new();
+    fn each_sample(text: &'a str, mut visit: impl FnMut(&'a str, &'a str)) {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -26,26 +28,26 @@ impl<'a> PromScrape<'a> {
                     None => continue,
                 },
             };
-            let Some(value) = tail.split_whitespace().next() else {
-                continue;
-            };
-            let Ok(value) = value.parse::<f64>() else {
-                continue;
-            };
-            // A non-finite value is no sample: kept, it would pass for a present gauge,
-            // poison a sum or mean, and a NaN KV usage converts to zero (looks idle).
-            if !value.is_finite() {
-                continue;
-            }
             let name = head.split('{').next().unwrap_or(head).trim();
-            samples
-                .entry(name)
-                .and_modify(|entry| {
-                    entry.0 += value;
-                    entry.1 += 1;
-                })
-                .or_insert((value, 1));
+            visit(name, tail);
         }
+    }
+
+    fn parse_finite(tail: &str) -> Option<f64> {
+        let value = tail.split_whitespace().next()?;
+        let value = value.parse::<f64>().ok()?;
+        // A non-finite value is no sample: kept, it would pass for a present gauge,
+        // poison a sum or mean, and a NaN KV usage converts to zero (looks idle).
+        value.is_finite().then_some(value)
+    }
+
+    pub(super) fn parse(text: &'a str) -> Self {
+        let mut samples: HashMap<&'a str, (f64, usize)> = HashMap::new();
+        Self::each_sample(text, |name, tail| {
+            if let Some(value) = Self::parse_finite(tail) {
+                fold_sample(samples.entry(name).or_insert((0.0, 0)), value);
+            }
+        });
         Self { samples }
     }
 
@@ -67,16 +69,87 @@ impl<'a> PromScrape<'a> {
     }
 }
 
+static PREEMPTIONS_LABELS: LazyLock<[Arc<str>; 2]> =
+    LazyLock::new(|| [Arc::from("num_preemptions_total"), Arc::from("preemptions")]);
+
+fn fold_sample(slot: &mut (f64, usize), value: f64) {
+    slot.0 = if slot.1 == 0 { value } else { slot.0 + value };
+    slot.1 += 1;
+}
+
+fn finite_mean((sum, count): (f64, usize)) -> Option<f64> {
+    (count > 0)
+        .then(|| sum / count as f64)
+        .filter(|value| value.is_finite())
+}
+
+fn finite_sum((sum, count): (f64, usize)) -> Option<f64> {
+    (count > 0 && sum.is_finite()).then_some(sum)
+}
+
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
-    let m = PromScrape::parse(text);
-    let kv_usage = ["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"]
-        .into_iter()
-        .find(|name| m.has(name))?;
+    let (mut running, mut waiting) = ((0.0, 0), (0.0, 0));
+    let (mut gpu_kv, mut kv, mut hit_rate) = ((0.0, 0), (0.0, 0), (0.0, 0));
+    let (mut hits, mut queries, mut preemptions) = ((0.0, 0), (0.0, 0), (0.0, 0));
+    let (mut gpu_hits, mut gpu_queries) = ((0.0, 0), (0.0, 0));
+
+    PromScrape::each_sample(text, |name, tail| {
+        let slot = match name {
+            "vllm:num_requests_running" => &mut running,
+            "vllm:num_requests_waiting" => &mut waiting,
+            "vllm:gpu_cache_usage_perc" => &mut gpu_kv,
+            "vllm:kv_cache_usage_perc" => &mut kv,
+            "vllm:gpu_prefix_cache_hit_rate" => &mut hit_rate,
+            "vllm:prefix_cache_hits_total" => &mut hits,
+            "vllm:prefix_cache_queries_total" => &mut queries,
+            "vllm:gpu_prefix_cache_hits_total" => &mut gpu_hits,
+            "vllm:gpu_prefix_cache_queries_total" => &mut gpu_queries,
+            "vllm:num_preemptions_total" => &mut preemptions,
+            _ => return,
+        };
+        if let Some(value) = PromScrape::parse_finite(tail) {
+            fold_sample(slot, value);
+        }
+    });
+
+    let (token_usage, active_token_usage) = if let Some(usage) = finite_mean(kv) {
+        (usage, (0.0..=1.0).contains(&usage).then_some(usage))
+    } else {
+        (finite_mean(gpu_kv)?, None)
+    };
+
+    // Releases that emit both name pairs count each hit in both: read one pair, not their sum.
+    let (hits, queries) = if hits.1 > 0 && queries.1 > 0 {
+        (hits, queries)
+    } else {
+        (gpu_hits, gpu_queries)
+    };
+    let cache_hit_rate =
+        finite_mean(hit_rate).unwrap_or_else(|| match (finite_sum(hits), finite_sum(queries)) {
+            (Some(hits), Some(queries)) if hits > 0.0 && queries > 0.0 => (hits / queries).min(1.0),
+            _ => 0.0,
+        });
+
+    let values = match finite_sum(preemptions) {
+        Some(total) if total >= 0.0 => {
+            let [name, unit] = &*PREEMPTIONS_LABELS;
+            vec![NamedValue {
+                name: Arc::clone(name),
+                unit: Arc::clone(unit),
+                value: total,
+                age_ms: None,
+            }]
+        }
+        _ => Vec::new(),
+    };
+
     Some(SchedulerLoadSnapshot {
-        num_running_reqs: m.sum("vllm:num_requests_running") as i32,
-        num_waiting_reqs: m.sum("vllm:num_requests_waiting") as i32,
-        token_usage: m.mean(kv_usage),
-        cache_hit_rate: m.mean("vllm:gpu_prefix_cache_hit_rate"),
+        num_running_reqs: running.0 as i32,
+        num_waiting_reqs: waiting.0 as i32,
+        token_usage,
+        active_token_usage,
+        cache_hit_rate,
+        values,
         ..Default::default()
     })
 }
@@ -245,6 +318,303 @@ sglang:utilization{model="llama"} 0.9
         assert!(resp.dp_rank_count_unverified);
         assert_eq!(resp.source, LoadReportSource::Scrape);
         assert_eq!(resp.verified_dp_rank_count(), None);
+    }
+
+    #[test]
+    fn vllm_v1_scrapes_active_kv_cache_hit_ratio_and_preemptions() {
+        use crate::worker::NamedValue;
+
+        let body = "\
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 4.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 2.0
+# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 0.45
+# HELP vllm:prefix_cache_queries Number of prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries counter
+vllm:prefix_cache_queries_total{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 4096.0
+vllm:prefix_cache_queries_created{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 1.7198496e+09
+# HELP vllm:prefix_cache_hits Number of prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits counter
+vllm:prefix_cache_hits_total{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 3072.0
+vllm:prefix_cache_hits_created{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 1.7198496e+09
+# HELP vllm:num_preemptions Cumulative number of preemption from the engine.
+# TYPE vllm:num_preemptions counter
+vllm:num_preemptions_total{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 3.0
+vllm:num_preemptions_created{engine=\"0\",model_name=\"Qwen/Qwen3.5-35B-A3B-FP8\"} 1.7198496e+09
+vllm:time_to_first_token_seconds_bucket{engine=\"0\",le=\"0.1\"} 12.0
+python_gc_collections_total{generation=\"0\"} 88.0
+";
+        let mut snap = vllm(body).expect("v1 metrics present");
+        assert_eq!(snap.num_running_reqs, 4);
+        assert_eq!(snap.num_waiting_reqs, 2);
+        assert_eq!(snap.token_usage, 0.45);
+        assert_eq!(snap.active_token_usage, Some(0.45));
+        assert_eq!(snap.cache_hit_rate, 0.75);
+        assert_eq!(
+            snap.values,
+            [NamedValue {
+                name: "num_preemptions_total".into(),
+                unit: "preemptions".into(),
+                value: 3.0,
+                age_ms: None,
+            }]
+        );
+        assert_eq!(snap.bound_values(), 0);
+
+        let idle = vllm("vllm:num_requests_running 0\nvllm:kv_cache_usage_perc 0.0\n")
+            .expect("idle v1 metrics");
+        assert_eq!(idle.token_usage, 0.0);
+        assert_eq!(idle.active_token_usage, Some(0.0));
+        assert!(idle.values.is_empty());
+
+        let transfer = vllm("vllm:num_requests_running 0\nvllm:kv_cache_usage_perc 0.25\n")
+            .expect("mid-transfer v1 metrics");
+        assert_eq!(transfer.active_token_usage, Some(0.25));
+        assert_eq!(single_rank(transfer).effective_kv_pressure(), 0.25);
+    }
+
+    #[test]
+    fn vllm_v1_multi_rank_weights_cache_hit_ratio_and_sums_preemptions() {
+        let two_rank = "\
+vllm:num_requests_running{dp_rank=\"0\"} 2.0
+vllm:num_requests_running{dp_rank=\"1\"} 5.0
+vllm:num_requests_waiting{dp_rank=\"0\"} 1.0
+vllm:num_requests_waiting{dp_rank=\"1\"} 3.0
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.2
+vllm:kv_cache_usage_perc{dp_rank=\"1\"} 0.8
+vllm:prefix_cache_hits_total{dp_rank=\"0\"} 900.0
+vllm:prefix_cache_hits_total{dp_rank=\"1\"} 100.0
+vllm:prefix_cache_queries_total{dp_rank=\"0\"} 1000.0
+vllm:prefix_cache_queries_total{dp_rank=\"1\"} 1000.0
+vllm:num_preemptions_total{dp_rank=\"0\"} 1.0
+vllm:num_preemptions_total{dp_rank=\"1\"} 4.0
+";
+        let snap = vllm(two_rank).expect("multi-rank v1 metrics");
+        assert_eq!(snap.num_running_reqs, 7);
+        assert_eq!(snap.num_waiting_reqs, 4);
+        assert_eq!(snap.token_usage, 0.5);
+        assert_eq!(snap.active_token_usage, Some(0.5));
+        assert_eq!(snap.cache_hit_rate, 0.5);
+        assert_eq!(snap.values.len(), 1);
+        assert_eq!(snap.values[0].value, 5.0);
+
+        let weighted = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.3
+vllm:kv_cache_usage_perc{dp_rank=\"1\"} 0.1
+vllm:prefix_cache_hits_total{dp_rank=\"0\"} 900.0
+vllm:prefix_cache_hits_total{dp_rank=\"1\"} 0.0
+vllm:prefix_cache_queries_total{dp_rank=\"0\"} 1000.0
+vllm:prefix_cache_queries_total{dp_rank=\"1\"} 0.0
+";
+        let weighted_snap = vllm(weighted).expect("weighted v1 metrics");
+        assert_eq!(weighted_snap.cache_hit_rate, 0.9);
+    }
+
+    #[test]
+    fn vllm_v1_handles_missing_partial_zero_and_out_of_range_fields() {
+        let cold = "\
+vllm:kv_cache_usage_perc 0.1
+vllm:prefix_cache_hits_total 0.0
+vllm:prefix_cache_queries_total 0.0
+vllm:num_preemptions_total 0.0
+";
+        let cold_snap = vllm(cold).expect("cold v1 metrics");
+        assert_eq!(cold_snap.cache_hit_rate.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(cold_snap.values.len(), 1);
+        assert_eq!(cold_snap.values[0].value, 0.0);
+
+        let hits_only = "vllm:kv_cache_usage_perc 0.2\nvllm:prefix_cache_hits_total 500\n";
+        assert_eq!(vllm(hits_only).expect("hits only").cache_hit_rate, 0.0);
+
+        let queries_only = "vllm:kv_cache_usage_perc 0.2\nvllm:prefix_cache_queries_total 500\n";
+        assert_eq!(
+            vllm(queries_only).expect("queries only").cache_hit_rate,
+            0.0
+        );
+
+        let clamped = "\
+vllm:kv_cache_usage_perc 0.2
+vllm:prefix_cache_hits_total 1200
+vllm:prefix_cache_queries_total 1000
+";
+        assert_eq!(
+            vllm(clamped).expect("over-counted hits").cache_hit_rate,
+            1.0
+        );
+
+        for invalid in [
+            "vllm:kv_cache_usage_perc 0.2\nvllm:prefix_cache_hits_total -10\nvllm:prefix_cache_queries_total 100\nvllm:num_preemptions_total -1\n",
+            "vllm:kv_cache_usage_perc 0.2\nvllm:prefix_cache_hits_total 50\nvllm:prefix_cache_queries_total -100\nvllm:num_preemptions_total NaN\n",
+            "vllm:kv_cache_usage_perc 0.2\nvllm:prefix_cache_hits_total NaN\nvllm:prefix_cache_queries_total 100\nvllm:num_preemptions_total +Inf\n",
+        ] {
+            let snap = vllm(invalid).expect("valid kv gauge with bad counters");
+            assert_eq!(snap.cache_hit_rate, 0.0);
+            assert!(snap.values.is_empty());
+        }
+
+        for out_of_range in [-0.1, 1.5] {
+            let body = format!("vllm:kv_cache_usage_perc {out_of_range}\n");
+            let snap = vllm(&body).expect("out-of-range finite kv gauge");
+            assert_eq!(snap.token_usage, out_of_range);
+            assert_eq!(snap.active_token_usage, None);
+        }
+
+        let overflow = format!(
+            "vllm:kv_cache_usage_perc{{dp=\"0\"}} {max}\nvllm:kv_cache_usage_perc{{dp=\"1\"}} {max}\n",
+            max = f64::MAX
+        );
+        assert!(vllm(&overflow).is_none());
+
+        let no_kv = "\
+vllm:num_requests_running 3
+vllm:prefix_cache_hits_total 100
+vllm:prefix_cache_queries_total 200
+vllm:num_preemptions_total 1
+";
+        assert!(vllm(no_kv).is_none());
+    }
+
+    #[test]
+    fn vllm_v0_preserves_legacy_gauge_behavior_and_fallback_precedence() {
+        let v0 = "\
+vllm:num_requests_running{model_name=\"llama\"} 3.0
+vllm:num_requests_waiting{model_name=\"llama\"} 5.0
+vllm:gpu_cache_usage_perc{model_name=\"llama\"} 0.75
+vllm:gpu_prefix_cache_hit_rate{model_name=\"llama\"} 0.65
+";
+        let v0_snap = vllm(v0).expect("v0 metrics");
+        assert_eq!(v0_snap.num_running_reqs, 3);
+        assert_eq!(v0_snap.num_waiting_reqs, 5);
+        assert_eq!(v0_snap.token_usage, 0.75);
+        assert_eq!(v0_snap.active_token_usage, None);
+        assert_eq!(v0_snap.cache_hit_rate, 0.65);
+        assert!(v0_snap.values.is_empty());
+
+        let v0_with_preemptions =
+            format!("{v0}vllm:num_preemptions_total{{model_name=\"llama\"}} 2.0\n");
+        let snap = vllm(&v0_with_preemptions).expect("v0 with preemptions");
+        assert_eq!(snap.active_token_usage, None);
+        assert_eq!(snap.cache_hit_rate, 0.65);
+        assert_eq!(snap.values.len(), 1);
+        assert_eq!(snap.values[0].value, 2.0);
+
+        let dual = "\
+vllm:gpu_cache_usage_perc 0.7
+vllm:kv_cache_usage_perc 0.4
+vllm:gpu_prefix_cache_hit_rate 0.4
+vllm:prefix_cache_hits_total 900
+vllm:prefix_cache_queries_total 1000
+";
+        let dual_snap = vllm(dual).expect("dual metrics");
+        assert_eq!(dual_snap.token_usage, 0.4);
+        assert_eq!(dual_snap.active_token_usage, Some(0.4));
+        assert_eq!(dual_snap.cache_hit_rate, 0.4);
+
+        let nan_fallback = "\
+vllm:gpu_cache_usage_perc 0.7
+vllm:kv_cache_usage_perc NaN
+vllm:gpu_prefix_cache_hit_rate NaN
+vllm:prefix_cache_hits_total 900
+vllm:prefix_cache_queries_total 1000
+";
+        let fb_snap = vllm(nan_fallback).expect("fallback metrics");
+        assert_eq!(fb_snap.token_usage, 0.7);
+        assert_eq!(fb_snap.active_token_usage, None);
+        assert_eq!(fb_snap.cache_hit_rate, 0.9);
+    }
+
+    #[test]
+    fn vllm_v1_0_9_1_reads_its_gpu_prefix_cache_counters() {
+        let body = "\
+vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 4.0
+vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 1.0
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.5
+vllm:gpu_prefix_cache_queries_total{engine=\"0\",model_name=\"m\"} 4096.0
+vllm:gpu_prefix_cache_queries_created{engine=\"0\",model_name=\"m\"} 1.7198496e+09
+vllm:gpu_prefix_cache_hits_total{engine=\"0\",model_name=\"m\"} 3072.0
+vllm:gpu_prefix_cache_hits_created{engine=\"0\",model_name=\"m\"} 1.7198496e+09
+vllm:num_preemptions_total{engine=\"0\",model_name=\"m\"} 2.0
+";
+        let snap = vllm(body).expect("v0.9.1 metrics");
+        assert_eq!(snap.num_running_reqs, 4);
+        assert_eq!(snap.token_usage, 0.5);
+        assert_eq!(snap.cache_hit_rate, 0.75);
+        assert_eq!(snap.values.len(), 1);
+        assert_eq!(snap.values[0].value, 2.0);
+    }
+
+    #[test]
+    fn vllm_v1_0_9_2_to_0_10_reads_one_prefix_cache_counter_pair() {
+        let both = "\
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.5
+vllm:gpu_prefix_cache_queries_total{engine=\"0\",model_name=\"m\"} 4096.0
+vllm:gpu_prefix_cache_hits_total{engine=\"0\",model_name=\"m\"} 3072.0
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.5
+vllm:prefix_cache_queries_total{engine=\"0\",model_name=\"m\"} 4096.0
+vllm:prefix_cache_hits_total{engine=\"0\",model_name=\"m\"} 3072.0
+";
+        assert_eq!(vllm(both).expect("both pairs").cache_hit_rate, 0.75);
+
+        let differing = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:gpu_prefix_cache_queries_total 1000.0
+vllm:gpu_prefix_cache_hits_total 100.0
+vllm:prefix_cache_queries_total 1000.0
+vllm:prefix_cache_hits_total 900.0
+";
+        assert_eq!(
+            vllm(differing).expect("differing pairs").cache_hit_rate,
+            0.9,
+            "the newer pair, not both pairs summed (0.5) or the older pair (0.1)"
+        );
+
+        let newer_incomplete = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:gpu_prefix_cache_queries_total 400.0
+vllm:gpu_prefix_cache_hits_total 300.0
+vllm:prefix_cache_hits_total 900.0
+";
+        assert_eq!(
+            vllm(newer_incomplete)
+                .expect("one newer counter")
+                .cache_hit_rate,
+            0.75,
+            "a newer pair without its queries leaves the older pair to stand"
+        );
+    }
+
+    #[test]
+    fn vllm_counter_and_gauge_parsing_handles_formats_and_shares_static_value_labels() {
+        use std::sync::Arc;
+
+        let formatted = concat!(
+            "# HELP vllm:kv_cache_usage_perc usage\r\n",
+            "  vllm:kv_cache_usage_perc{} 0.5 1719849600000\r\n",
+            "vllm:prefix_cache_hits_total{model_name=\"my model\",engine=\"0\"} 1.5e+04 1719849600000\r\n",
+            "vllm:prefix_cache_queries_total{model_name=\"my model\",engine=\"0\"} 2.0e+04 1719849600000\r\n",
+            "vllm:num_preemptions_total{model_name=\"my model\"} 1e2 1719849600000\r\n",
+            "# EOF\r\n",
+        );
+        let first = vllm(formatted).expect("formatted v1 metrics");
+        let second = vllm("vllm:kv_cache_usage_perc 0.0\nvllm:num_preemptions_total 0\n")
+            .expect("idle v1 metrics");
+
+        assert_eq!(first.token_usage, 0.5);
+        assert_eq!(first.active_token_usage, Some(0.5));
+        assert_eq!(first.cache_hit_rate, 0.75);
+        assert_eq!(first.values.len(), 1);
+        assert_eq!(first.values[0].value, 100.0);
+
+        assert_eq!(second.active_token_usage, Some(0.0));
+        assert_eq!(second.values.len(), 1);
+        assert_eq!(second.values[0].value, 0.0);
+        assert!(Arc::ptr_eq(&first.values[0].name, &second.values[0].name));
+        assert!(Arc::ptr_eq(&first.values[0].unit, &second.values[0].unit));
     }
 }
 

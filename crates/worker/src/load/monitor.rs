@@ -6964,6 +6964,83 @@ mod native_loads_tests {
     }
 
     #[tokio::test]
+    async fn fetch_http_load_vllm_v1_and_v0_end_to_end() {
+        async fn spawn_metrics(body: &'static str) -> (String, tokio::task::JoinSet<()>) {
+            let app = axum::Router::new()
+                .route(
+                    "/loads",
+                    axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route(
+                    "/v1/loads",
+                    axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+                )
+                .route("/metrics", axum::routing::get(move || async move { body }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind metrics stub");
+            let addr = listener.local_addr().expect("stub addr");
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), tasks)
+        }
+
+        let v1_body = "\
+vllm:num_requests_running{engine=\"0\",model_name=\"a\"} 4.0
+vllm:num_requests_waiting{engine=\"0\",model_name=\"a\"} 2.0
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"a\"} 0.45
+vllm:prefix_cache_hits_total{engine=\"0\",model_name=\"a\"} 3072.0
+vllm:prefix_cache_queries_total{engine=\"0\",model_name=\"a\"} 4096.0
+vllm:num_preemptions_total{engine=\"0\",model_name=\"a\"} 3.0
+";
+        let (v1_url, _v1_tasks) = spawn_metrics(v1_body).await;
+        let v1_worker = gauge_worker(&v1_url);
+        let memo = DashMap::new();
+        let mut v1_resp =
+            WorkerMonitor::fetch_http_load(&v1_worker, Some(&memo), NativeLoadsFile::next_round())
+                .await
+                .expect("v1 metrics scrape");
+        assert_eq!(v1_resp.source, LoadReportSource::Scrape);
+        let row = &mut v1_resp.loads[0];
+        assert_eq!(row.num_running_reqs, 4);
+        assert_eq!(row.num_waiting_reqs, 2);
+        assert_eq!(row.token_usage, 0.45);
+        assert_eq!(row.active_token_usage, Some(0.45));
+        assert_eq!(row.cache_hit_rate, 0.75);
+        assert_eq!(
+            row.values,
+            [NamedValue {
+                name: "num_preemptions_total".into(),
+                unit: "preemptions".into(),
+                value: 3.0,
+                age_ms: None,
+            }]
+        );
+        assert_eq!(row.bound_values(), 0);
+
+        let v0_body = "\
+vllm:num_requests_running{model_name=\"a\"} 3.0
+vllm:num_requests_waiting{model_name=\"a\"} 5.0
+vllm:gpu_cache_usage_perc{model_name=\"a\"} 0.75
+vllm:gpu_prefix_cache_hit_rate{model_name=\"a\"} 0.65
+";
+        let (v0_url, _v0_tasks) = spawn_metrics(v0_body).await;
+        let v0_worker = gauge_worker(&v0_url);
+        let v0_resp =
+            WorkerMonitor::fetch_http_load(&v0_worker, Some(&memo), NativeLoadsFile::next_round())
+                .await
+                .expect("v0 metrics scrape");
+        assert_eq!(v0_resp.source, LoadReportSource::Scrape);
+        let v0_row = &v0_resp.loads[0];
+        assert_eq!(v0_row.token_usage, 0.75);
+        assert_eq!(v0_row.active_token_usage, None);
+        assert_eq!(v0_row.cache_hit_rate, 0.65);
+        assert!(v0_row.values.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_worker_keeps_its_own_probe_memo_beside_the_worker_before_it() {
         async fn poll(worker: &Arc<dyn Worker>, store: &DashMap<String, NativeLoadsFile>) -> i32 {
             let started = NativeLoadsFile::next_round();
