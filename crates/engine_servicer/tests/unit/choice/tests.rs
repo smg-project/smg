@@ -377,3 +377,186 @@ fn direct_abort_and_finished_close_choice_on_handle_error() {
     assert_eq!(status.code(), Code::Internal);
     assert!(!wrapped.is_open());
 }
+
+type PrefillSample = (u32, f64, f64);
+type SampleItem = (Option<PrefillSample>, vllm::GenerateResponse);
+
+struct SampleEngine {
+    items: std::collections::VecDeque<SampleItem>,
+    sample: Option<PrefillSample>,
+    suppressed: bool,
+}
+
+impl Stream for SampleEngine {
+    type Item = Result<vllm::GenerateResponse, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.items.pop_front() {
+            Some((sample, item)) => {
+                this.sample = sample;
+                Poll::Ready(Some(Ok(item)))
+            }
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+impl FrontendFinish for SampleEngine {
+    fn has_parked_complete(&self) -> bool {
+        false
+    }
+
+    fn complete_aborted(&mut self) -> vllm::GenerateResponse {
+        vllm::GenerateResponse::default()
+    }
+
+    fn complete_with_matched_stop(&mut self, _matched: String) -> vllm::GenerateResponse {
+        vllm::GenerateResponse::default()
+    }
+}
+
+impl EngineChoice for SampleEngine {
+    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+        self.sample.take()
+    }
+
+    fn suppresses_prefill_probe(&self) -> bool {
+        self.suppressed
+    }
+}
+
+struct PassThroughShape;
+
+impl Shape for PassThroughShape {
+    type Engine = SampleEngine;
+    type State = FakeState;
+    type Response = vllm::GenerateResponse;
+
+    fn convert(
+        &self,
+        _request_id: &str,
+        _engine: Option<&SampleEngine>,
+        response: vllm::GenerateResponse,
+    ) -> vllm::GenerateResponse {
+        response
+    }
+}
+
+fn chunk_item(
+    token_ids: Vec<u32>,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+) -> vllm::GenerateResponse {
+    vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Chunk(
+            vllm::GenerateStreamChunk {
+                token_ids,
+                prompt_tokens,
+                cached_tokens,
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+fn complete_item(
+    finish_reason: &str,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+) -> vllm::GenerateResponse {
+    vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Complete(
+            vllm::GenerateComplete {
+                finish_reason: finish_reason.to_string(),
+                prompt_tokens,
+                cached_tokens,
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefill_probe_disarms_on_engine_sample_and_falls_back_when_absent() {
+    use std::time::Duration;
+
+    let (state, metrics) = state_with_metrics();
+    let loads = &state.shared().loads;
+
+    let start = tokio::time::Instant::now();
+    let req_metrics = metrics.request(Instant::now(), Some(0), 200, Some(4), 1);
+    let mut engine_timed = Plain::new(
+        Arc::clone(&state),
+        Arc::from("r-engine"),
+        SampleEngine {
+            items: std::collections::VecDeque::from([
+                (None, chunk_item(vec![], 200, 0)),
+                (Some((200, 10.0, 10.5)), chunk_item(vec![10], 200, 0)),
+                (None, complete_item("length", 200, 0)),
+            ]),
+            sample: None,
+            suppressed: false,
+        },
+        true,
+        req_metrics.choice(),
+        ChoiceLoad::new(0, 0, PrefillProbe::armed(start)),
+        PassThroughShape,
+    );
+    tokio::time::advance(Duration::from_millis(50)).await;
+    while engine_timed.next().await.is_some() {}
+    assert_eq!(
+        loads.prefill_samples(0),
+        1,
+        "engine sample disarms armed probe and empty chunk does not fire early"
+    );
+
+    let fallback_start = tokio::time::Instant::now();
+    let fallback_metrics = metrics.request(Instant::now(), Some(1), 100, Some(4), 1);
+    let mut fallback = Plain::new(
+        Arc::clone(&state),
+        Arc::from("r-fallback"),
+        SampleEngine {
+            items: std::collections::VecDeque::from([
+                (None, chunk_item(vec![], 100, 0)),
+                (None, chunk_item(vec![10], 100, 20)),
+                (None, complete_item("length", 100, 20)),
+            ]),
+            sample: None,
+            suppressed: false,
+        },
+        true,
+        fallback_metrics.choice(),
+        ChoiceLoad::new(1, 0, PrefillProbe::armed(fallback_start)),
+        PassThroughShape,
+    );
+    tokio::time::advance(Duration::from_millis(40)).await;
+    while fallback.next().await.is_some() {}
+    assert_eq!(loads.prefill_samples(1), 1);
+
+    let suppressed_start = tokio::time::Instant::now();
+    let suppressed_metrics = metrics.request(Instant::now(), Some(2), 100, Some(4), 1);
+    let mut suppressed = Plain::new(
+        Arc::clone(&state),
+        Arc::from("r-suppressed"),
+        SampleEngine {
+            items: std::collections::VecDeque::from([
+                (None, chunk_item(vec![10], 100, 0)),
+                (None, complete_item("length", 100, 0)),
+            ]),
+            sample: None,
+            suppressed: true,
+        },
+        true,
+        suppressed_metrics.choice(),
+        ChoiceLoad::new(2, 0, PrefillProbe::armed(suppressed_start)),
+        PassThroughShape,
+    );
+    tokio::time::advance(Duration::from_millis(40)).await;
+    while suppressed.next().await.is_some() {}
+    assert_eq!(
+        loads.prefill_samples(2),
+        0,
+        "suppressed choice must disarm armed probe"
+    );
+}

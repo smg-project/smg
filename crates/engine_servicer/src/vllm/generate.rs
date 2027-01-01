@@ -11,7 +11,7 @@ use tonic::Status;
 use super::{encoder_cache, media::process_media_refs, trace::RequestTrace, State};
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, Submission},
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
@@ -301,10 +301,20 @@ async fn submit(
         .map_or(0, |sub| {
             state.shared.engine.rank_for_engine(sub.engine_id())
         });
-    state
-        .shared
-        .loads
-        .submitted(rank, &request_id, prompt_tokens);
+    let probe = if state.model.log_stats == Some(false) {
+        state.shared.loads.submit(Submission {
+            request_id: &request_id,
+            rank,
+            prompt_tokens,
+            at: Instant::now(),
+        })
+    } else {
+        state
+            .shared
+            .loads
+            .submitted(rank, &request_id, prompt_tokens);
+        PrefillProbe::default()
+    };
     let loads = PendingGuard::new(Arc::clone(state), &request_id);
     let metrics = state.shared.metrics.request(
         arrival,
@@ -316,11 +326,11 @@ async fn submit(
     let mut choices = Choices::new();
     for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
-        // The prefill sample comes from the engine's timing, so the probe stays unarmed.
+        // Armed only when engine stats are off; otherwise engine timing supplies the sample.
         let load = ChoiceLoad::new(
             state.shared.engine.rank_for_engine(sub.engine_id()),
             sub.index(),
-            PrefillProbe::default(),
+            probe,
         );
         choices.push(StopMatched::new(
             Plain::new(

@@ -107,6 +107,7 @@ pub struct VllmGenerateStream {
     prefill_sample: Option<(u32, f64, f64)>,
     prefill_sampled: bool,
     prefill_preempted: bool,
+    prefill_aborted: bool,
 }
 
 impl VllmGenerateStream {
@@ -134,12 +135,18 @@ impl VllmGenerateStream {
             prefill_sample: None,
             prefill_sampled: false,
             prefill_preempted: false,
+            prefill_aborted: false,
         }
     }
 
     /// Initial queueing is excluded; preempted requests have no reliable interval.
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         self.prefill_sample.take()
+    }
+
+    /// Whether engine timing already covers or disqualified this choice's prefill.
+    pub fn suppresses_prefill_probe(&self) -> bool {
+        self.timing.scheduled.is_some() || self.prefill_preempted || self.prefill_aborted
     }
 
     /// The choice's timing, including the most recent engine output.
@@ -240,7 +247,7 @@ impl MappedGenerateStream for VllmGenerateStream {
         &mut self.pending
     }
 
-    /// Scheduling events require vLLM `log_stats`; missing events yield no sample.
+    /// Scheduling events require vLLM `log_stats`; without `Scheduled`, the servicer probe falls back.
     fn map_output(
         &mut self,
         output: EngineCoreOutput,
@@ -254,15 +261,16 @@ impl MappedGenerateStream for VllmGenerateStream {
                 EngineCoreEventType::Preempted => self.prefill_preempted = true,
             }
         }
+        if matches!(
+            output.finish_reason,
+            Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error)
+        ) {
+            self.prefill_aborted = true;
+        }
         if !self.prefill_sampled {
             if let Some(stats) = &output.prefill_stats {
                 self.prefill_sampled = true;
-                if !self.prefill_preempted
-                    && !matches!(
-                        output.finish_reason,
-                        Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error)
-                    )
-                {
+                if !self.prefill_preempted && !self.prefill_aborted {
                     self.prefill_sample = self
                         .timing
                         .scheduled

@@ -7975,3 +7975,231 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn prefill_throughput_falls_back_to_servicer_probe_when_scheduled_event_is_absent() {
+    use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+
+    let mut off_model = model_info();
+    off_model.log_stats = Some(false);
+    let mut h = harness(off_model, None).await;
+    let loads = &h.server.state.shared.loads;
+    for id in ["f1", "f2"] {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.5,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    new_token_ids: vec![10],
+                    finish_reason: Some(EngineCoreFinishReason::Length),
+                    prefill_stats: Some(PrefillStats {
+                        num_prompt_tokens: 3,
+                        num_cached_tokens: 1,
+                        num_computed_tokens: 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                scheduler_stats: Some(SchedulerStats::default()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("fallback probe calibrates prefill_throughput when log_stats is Some(false)");
+    assert!(rate > 0.0 && rate <= 500.0, "{rate} tokens per second");
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .unwrap()
+            .prefill_throughput,
+        Some(rate)
+    );
+
+    let mut preempted = h
+        .client
+        .generate(generate_request("f-preempt", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "f-preempt");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            timestamp: 12.0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "f-preempt".into(),
+                new_token_ids: vec![10],
+                finish_reason: Some(EngineCoreFinishReason::Length),
+                events: Some(vec![EngineCoreEvent {
+                    r#type: EngineCoreEventType::Preempted,
+                    timestamp: 11.0,
+                }]),
+                prefill_stats: Some(PrefillStats {
+                    num_prompt_tokens: 3,
+                    num_cached_tokens: 0,
+                    num_computed_tokens: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats::default()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    while preempted.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        loads.prefill_samples(0),
+        2,
+        "preempted request must not fall back to the servicer probe"
+    );
+
+    let mut aborted = h
+        .client
+        .generate(generate_request("f-abort", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "f-abort");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            timestamp: 13.0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "f-abort".into(),
+                finish_reason: Some(EngineCoreFinishReason::Abort),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats::default()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    while aborted.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        loads.prefill_samples(0),
+        2,
+        "aborted request must not fall back to the servicer probe"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let mut default_h = harness(model_info(), None).await;
+    for id in ["d1", "d2"] {
+        let mut stream = default_h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(recv_add(&mut default_h.engine_in).await.request_id, id);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        default_h
+            .engine_out
+            .send_outputs(&batch(
+                id,
+                vec![10],
+                Some(EngineCoreFinishReason::Length),
+                Some(SchedulerStats::default()),
+            ))
+            .await
+            .unwrap();
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(default_h.server.state.shared.loads.prefill_samples(0), 0);
+    let default_loads = default_h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(default_loads.loads[0].prefill_throughput, None);
+    default_h
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_stats_false_returns_immediately_from_log_engine_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut off_model = model_info();
+    off_model.log_stats = Some(false);
+    let (off_state, _, _) =
+        VllmServicerServer::build_parts(config(dir.path(), &handshake, off_model), None, None)
+            .expect("build off state");
+    tokio::time::timeout(Duration::from_secs(1), info::log_engine_stats(off_state))
+        .await
+        .expect("log_engine_stats returns immediately when log_stats is Some(false)");
+
+    let mut on_model = model_info();
+    on_model.log_stats = Some(true);
+    let (on_state, _, _) =
+        VllmServicerServer::build_parts(config(dir.path(), &handshake, on_model), None, None)
+            .expect("build on state");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), info::log_engine_stats(on_state))
+            .await
+            .is_err(),
+        "log_engine_stats keeps ticking when log_stats is Some(true)"
+    );
+}
+
+#[tokio::test]
+async fn log_stats_false_skips_kv_transfer_accumulation() {
+    use engine_zmq_client::protocol::kv_transfer::KvTransferStats;
+
+    let mut model = model_info();
+    model.log_stats = Some(false);
+    let mut h = harness(model, None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                ..Default::default()
+            }),
+            kv_transfer: Some(Box::new(
+                KvTransferStats::default().with_samples("transfer_duration", vec![0.5]),
+            )),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let client = h.server.state.shared.engine().expect("connected");
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    assert!(
+        client.take_kv_transfer().is_empty(),
+        "kv transfer samples must not accumulate when periodic stats logging is off"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

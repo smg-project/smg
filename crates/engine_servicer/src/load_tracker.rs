@@ -393,6 +393,10 @@ impl PrefillProbe {
         }
     }
 
+    pub(crate) fn disarm(&mut self) {
+        self.started = None;
+    }
+
     pub(crate) fn first_output(
         &mut self,
         loads: &LoadTracker,
@@ -466,6 +470,10 @@ impl ChoiceLoad {
 
     pub(crate) fn rank(&self) -> i32 {
         self.rank
+    }
+
+    pub(crate) fn disarm_prefill_probe(&mut self) {
+        self.probe.disarm();
     }
 
     pub(crate) fn count_prompt(
