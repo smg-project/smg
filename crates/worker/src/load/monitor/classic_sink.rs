@@ -139,7 +139,10 @@ impl<G: Generation> ClassicLoadSink<G> {
                 receipts.insert(url.to_string(), PushedReceipts::new(worker, rank, stamp));
             }
         }
-        if version.is_some() && !report.loads.iter().any(|row| row.dp_rank == rank) {
+        if !report.loads.iter().any(|row| row.dp_rank == rank)
+            && (self.load_consumer.overload_writer().is_some()
+                || worker.metadata().overload.is_overloaded(report))
+        {
             return;
         }
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
@@ -153,7 +156,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         report: &WorkerLoadResponse,
         file: Option<&PushedFile>,
         merged: &MergedPoll,
-        version: Option<(u64, u64)>,
+        (version, remap_at): (Option<(u64, u64)>, Option<Instant>),
         clear_only: bool,
     ) {
         if !worker.metadata().overload.is_enabled() {
@@ -163,8 +166,9 @@ impl<G: Generation> ClassicLoadSink<G> {
         if versioned && (version.is_none() || merged.pushed == report.loads.len()) {
             return;
         }
-        let reading = match file {
-            Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
+        let remap_stamp = remap_at.map(|asked| (version, asked));
+        let mut reading = match file {
+            Some(file) if merged.pushed > 0 => file.for_verdict(report, version, remap_stamp),
             _ => Cow::Borrowed(report),
         };
         if versioned
@@ -174,6 +178,9 @@ impl<G: Generation> ClassicLoadSink<G> {
                 .any(|row| !merged.pushed_ranks.contains(&row.dp_rank))
         {
             return;
+        }
+        if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
+            reading.to_mut().loads.sort_by_key(|row| row.dp_rank);
         }
         if clear_only && worker.metadata().overload.is_overloaded(&reading) {
             return;
