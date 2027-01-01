@@ -61,7 +61,7 @@ impl MessagePreparationStage {
 
         // count_tokens shares the narrowed chat tools so both render the same prompt; the parsers
         // read all tools from the spec.
-        let spec = Box::new(MessagesResponseSpec::with_tools(
+        let mut spec = Box::new(MessagesResponseSpec::with_tools(
             request,
             ctx.state.messages_tools.clone(),
         ));
@@ -142,6 +142,22 @@ impl MessagePreparationStage {
             processed_messages.continued_final_message,
             tokenizer.as_ref(),
         );
+        // A continuation or a closed assistant turn can start outside reasoning
+        // even when the renderer enables it. Keep the explicit zero-count detail
+        // and use the fresh-generation mode for those turns too.
+        spec.thinking_requested |= if processed_messages.generation_prompt
+            && !processed_messages.continued_final_message
+        {
+            switch
+        } else {
+            utils::messages_reasoning_starts_in_prefill_for(
+                request,
+                provider,
+                true,
+                false,
+                tokenizer.as_ref(),
+            )
+        };
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
