@@ -369,7 +369,8 @@ impl<G: Generation> Objects<G> {
             let next = row.and_then(|(standing, overload)| {
                 let (told, veto) = store.told_health(standing.row, standing.revision)?;
                 if copy_overload {
-                    let overloaded = self.overload_from_row(overload, veto);
+                    let overloaded =
+                        self.overload_from_row((*object.worker_type()).into(), overload, veto);
                     self.registry.set_worker_overloaded(object, overloaded);
                 }
                 Some(status(told))
