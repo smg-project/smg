@@ -103,6 +103,7 @@ from smg_grpc_servicer.tokenspeed import (
     METRICS_HOST_FLAG,
     METRICS_PORT_ENV,
     METRICS_PORT_FLAG,
+    start_defaults,
 )
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.tokenspeed.kv_events import resolve_kv_events_config
@@ -910,6 +911,7 @@ class TokenSpeedLauncher(RustLauncher):
         # whatever the role: a bad value is the same named exit as a bad
         # warm-up level, not a start that ignores it.
         self._remainders = read_remainders_setting()
+        start_defaults.apply_start_defaults(args)
 
     def metrics_bind_address(
         self, args: Any, environ: Mapping[str, str] | None = None

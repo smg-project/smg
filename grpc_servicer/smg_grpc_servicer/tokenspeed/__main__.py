@@ -38,6 +38,7 @@ from smg_grpc_servicer.tokenspeed.rust import (
     servicer_impl_source,
 )
 from smg_grpc_servicer.tokenspeed.server import serve_grpc
+from smg_grpc_servicer.tokenspeed.start_defaults import remember_cli_argv, start_defaults_enabled
 
 try:
     import uvloop
@@ -78,6 +79,7 @@ def main(argv: list[str] | None = None) -> None:
 
     ours, rest = split_args(argv)
     server_args = prepare_server_args(rest)
+    remember_cli_argv(server_args, rest)
     if uvloop is not None:
         asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
     # The switch picks the request path (--servicer-impl, else the environment,
@@ -86,6 +88,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         impl, origin = servicer_impl_source(ours)
         announce_servicer_impl(impl, origin, SERVICER_IMPL_ENV, logger)
+        start_defaults_enabled()
         if impl == "rust":
             raise SystemExit(asyncio.run(serve_rust(server_args)))
         # A metrics port under the Python servicer is a port nobody serves.

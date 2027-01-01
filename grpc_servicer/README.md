@@ -1318,6 +1318,14 @@ every turn the grammar of the model's response template table where that table
 spells whole turns; otherwise it constrains the calls a tool request allows under
 `auto`.
 
+#### Start settings for TokenSpeed
+
+When the operator leaves it unstated, the TokenSpeed servicer sets this engine start default on aggregated generation launches (`--disaggregation-mode` unset or `null`) and logs one `INFO` line naming the chosen setting:
+
+- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit `--prefill-decode-interval` values, disaggregated `prefill`/`decode`/`encode` roles, and TokenSpeed builds without the field are left untouched).
+
+Pass an explicit `--prefill-decode-interval` flag to override, or set `SMG_TOKENSPEED_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave servicer start defaults off. On a multi-node launch, set it the same way on every pod (or pass `--prefill-decode-interval` explicitly on every pod if worker pods do not launch through this servicer).
+
 #### Metrics (`--servicer-metrics-port`)
 
 On the Rust servicer (the default), `--servicer-metrics-port <port>` (and
