@@ -81,7 +81,9 @@ pub(super) async fn health_check_with(
         return reply(false, state.shared.health_message(PASSED).to_string());
     }
     let disaggregated = matches!(state.model.kv_role.as_str(), "kv_producer" | "kv_consumer")
-        || pulls_on_do_remote_prefill(&state.model.kv_connector, &state.model.kv_role)
+        || (state.model.kv_role == "kv_both"
+            && (state.model.runs_mooncake
+                || pulls_on_do_remote_prefill(&state.model.kv_connector, &state.model.kv_role)))
         || state.model.ec_role == "ec_producer";
     if disaggregated {
         return reply(true, health_probe::SHALLOW_MESSAGE.to_string());
@@ -90,7 +92,7 @@ pub(super) async fn health_check_with(
         return reply(false, state.shared.health_message(PASSED).to_string());
     };
     let probe = Box::pin(probe(state, client));
-    let verdict = health_probe::run(timeout, || client.last_output_at(), probe).await;
+    let verdict = health_probe::run(timeout, || client.last_scheduler_output_at(), probe).await;
     if !state.shared.is_serving() {
         return reply(false, state.shared.health_message(PASSED).to_string());
     }

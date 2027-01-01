@@ -854,39 +854,43 @@ async fn health_check_reports_draining_if_drain_begins_mid_probe() {
 
 #[tokio::test]
 async fn health_check_uses_state_health_probe_timeout() {
+    if std::env::var(HEALTH_CHECK_TIMEOUT_ENV).as_deref() != Ok("1") {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args([
+                "--exact",
+                "vllm::tests::health_check_uses_state_health_probe_timeout",
+            ])
+            .env(HEALTH_CHECK_TIMEOUT_ENV, "1")
+            .output()
+            .expect("the run with VLLM_HEALTH_CHECK_TIMEOUT=1");
+        let said = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "stdout:\n{said}\nstderr:\n{stderr}"
+        );
+        return;
+    }
+
     let mut h = harness(model_info(), None).await;
     assert_eq!(HEALTH_CHECK_TIMEOUT_ENV, "VLLM_HEALTH_CHECK_TIMEOUT");
-    assert_eq!(
-        h.server.state.health_probe_timeout,
-        health_probe::timeout_from_env(HEALTH_CHECK_TIMEOUT_ENV)
-    );
-    let shared = Shared::new(
-        servicer::KvRelayState::Disabled,
-        Arc::clone(&h.server.state.shared.metrics),
-        None,
-        None,
-    );
-    shared
-        .engine
-        .client
-        .set(h.server.state.shared.engine().expect("engine").clone())
-        .ok()
-        .expect("install engine");
-    let custom = Arc::new(State {
-        trace: OnceLock::new(),
-        model: h.server.state.model.clone(),
-        shared,
-        tokenizer: TokenizerSlot::new(),
-        media: None,
-        health_probe_timeout: Duration::from_secs(1),
-    });
+    assert_eq!(h.server.state.health_probe_timeout, Duration::from_secs(1));
+    let started = Instant::now();
     let (frozen, probe) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(3), info::health_check(&custom)),
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            h.client.health_check(vllm::HealthCheckRequest::default()),
+        ),
         recv_add(&mut h.engine_in),
     );
-    let frozen = frozen.expect("health_check must honor state.health_probe_timeout");
+    let frozen = frozen
+        .expect("HealthCheck RPC must honor VLLM_HEALTH_CHECK_TIMEOUT=1")
+        .expect("health check rpc")
+        .into_inner();
     assert!(!frozen.healthy, "{}", frozen.message);
     assert_eq!(frozen.message, "Health check timeout after 1s");
+    assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(
         recv_abort(&mut h.engine_in).bounded().await,
         vec![probe.request_id]
@@ -1067,29 +1071,40 @@ async fn embedding_vllm_health_check_probes_with_uncounted_embed_request() {
 
 #[tokio::test]
 async fn disaggregated_vllm_roles_answer_health_without_a_probe() {
-    for (kv_role, kv_connector, ec_role) in [
-        ("kv_producer", "", ""),
-        ("kv_consumer", "", ""),
-        ("kv_both", "NixlConnector", ""),
-        ("kv_both", "MooncakeConnector", ""),
-        ("kv_both", "MoRIIOConnector", ""),
-        ("", "", "ec_producer"),
+    for (kv_role, kv_connector, runs_mooncake, ec_role) in [
+        ("kv_producer", "", false, ""),
+        ("kv_consumer", "", false, ""),
+        ("kv_both", "NixlConnector", false, ""),
+        ("kv_both", "MooncakeConnector", true, ""),
+        ("kv_both", "MoRIIOConnector", false, ""),
+        ("kv_both", "MultiConnector", true, ""),
+        ("", "", false, "ec_producer"),
     ] {
         let mut model = model_info();
         model.kv_role = kv_role.to_string();
         model.kv_connector = kv_connector.to_string();
+        model.runs_mooncake = runs_mooncake;
         model.ec_role = ec_role.to_string();
         let mut h = harness(model, None).await;
-        let shallow = h
-            .client
-            .health_check(vllm::HealthCheckRequest::default())
-            .await
-            .expect("shallow health check")
-            .into_inner();
-        assert!(shallow.healthy, "{kv_role:?} {kv_connector:?} {ec_role:?}");
+        let shallow = tokio::select! {
+            res = h.client.health_check(vllm::HealthCheckRequest::default()) => {
+                res.expect("shallow health check").into_inner()
+            }
+            inbound = h.engine_in.recv() => {
+                panic!(
+                    "disaggregated worker ({kv_role:?}, {kv_connector:?}, \
+                     runs_mooncake={runs_mooncake}, {ec_role:?}) must not receive a probe: \
+                     {inbound:?}"
+                );
+            }
+        };
+        assert!(
+            shallow.healthy,
+            "{kv_role:?} {kv_connector:?} runs_mooncake={runs_mooncake} {ec_role:?}"
+        );
         assert_eq!(
             shallow.message, "Health check passed (disaggregation worker; shallow probe)",
-            "{kv_role:?} {kv_connector:?} {ec_role:?}"
+            "{kv_role:?} {kv_connector:?} runs_mooncake={runs_mooncake} {ec_role:?}"
         );
         assert_engine_idle(&mut h.engine_in).await;
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
@@ -1098,7 +1113,11 @@ async fn disaggregated_vllm_roles_answer_health_without_a_probe() {
 
 #[tokio::test]
 async fn kv_both_offload_connectors_run_active_health_probe() {
-    for kv_connector in ["LMCacheConnectorV1", "OffloadingConnector"] {
+    for kv_connector in [
+        "LMCacheConnectorV1",
+        "OffloadingConnector",
+        "MultiConnector",
+    ] {
         let mut model = model_info();
         model.kv_role = "kv_both".to_string();
         model.kv_connector = kv_connector.to_string();

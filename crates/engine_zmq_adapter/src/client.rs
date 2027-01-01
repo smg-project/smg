@@ -2192,14 +2192,25 @@ impl ZmqEngineClient {
         }
     }
 
-    /// When the engine last sent a scheduler output batch, `None` before the first; dispatches
-    /// and control-only frames (utility replies, DP wave notices) never move it.
+    /// When the engine last sent an output batch of any kind, `None` before the first; a dispatch
+    /// never moves it.
     pub fn last_output_at(&self) -> Option<Instant> {
         match &self.backend {
             ZmqBackend::Vllm(client) => client.last_output_at(),
             ZmqBackend::TokenSpeed(client) => client.last_output_at(),
             ZmqBackend::Sglang(client) => client.last_output_at(),
             ZmqBackend::Trtllm(client) => client.last_output_at(),
+        }
+    }
+
+    /// When the engine last sent a scheduler output batch, `None` before the first; dispatches
+    /// and control-only frames (utility replies, DP wave notices) never move it.
+    pub fn last_scheduler_output_at(&self) -> Option<Instant> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.last_scheduler_output_at(),
+            ZmqBackend::TokenSpeed(client) => client.last_scheduler_output_at(),
+            ZmqBackend::Sglang(client) => client.last_scheduler_output_at(),
+            ZmqBackend::Trtllm(client) => client.last_scheduler_output_at(),
         }
     }
 
