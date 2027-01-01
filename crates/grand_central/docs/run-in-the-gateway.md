@@ -38,7 +38,7 @@ A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
 A preset writes no `tenants` entries.
-Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default` or when `--priority-scheduler-config` lists any resolvable tenant.
 With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
 A supplied spec sets its own caps independently of the scheduler's settings.
 
@@ -141,9 +141,9 @@ Set the limits in the policy instead.
 
 When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
-Where a pair has limits beside a `single` binding, as under `--enable-igw`, the switch stays on, and a standalone controller judges plain workers by its own defaults.
+Where a pair has limits beside a bare `single` binding, as under `--enable-igw`, the switch stays on for pair roles while plain `single` workers omit controller defaults.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
-Under a controller, the gateway honors that switch for default-judged followed workers.
+Under a controller, the gateway applies the same role-scoped switch to default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.

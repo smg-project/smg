@@ -15,7 +15,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
+    document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, PeerGroup, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -50,7 +50,7 @@ use crate::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
         place_request::Callers,
-        snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
+        snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
     },
 };
 
@@ -266,6 +266,97 @@ pub struct PolicyRegistry {
     made_or_asked: Arc<AtomicUsize>,
 }
 
+/// Tracks in-flight and held `Phase::Single` asks per model and pool when multiple single-phase
+/// router families are mounted, so upkeep withholds conflicting pools.
+#[derive(Debug, Default)]
+pub(crate) struct SinglePoolHolds {
+    enabled: AtomicBool,
+    counts: DashMap<Arc<str>, [usize; 3], FxBuildHasher>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct ArmedSlot(Arc<str>, usize);
+
+#[derive(Debug)]
+pub(crate) struct SinglePoolHold(Arc<SinglePoolHolds>, ArmedSlot);
+
+impl SinglePoolHolds {
+    fn slot(pool: RoutingPool) -> Option<usize> {
+        match pool {
+            RoutingPool::HttpRegular => Some(0),
+            RoutingPool::GrpcPipelineRegular => Some(1),
+            RoutingPool::HttpPrefill => Some(2),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    #[must_use = "the slot stays counted until it goes to keep or release"]
+    pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<ArmedSlot> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = Self::slot(pool)?;
+        let key = if let Some(mut entry) = self.counts.get_mut(model) {
+            entry[slot] += 1;
+            Arc::clone(entry.key())
+        } else {
+            let key: Arc<str> = Arc::from(model);
+            self.counts.entry(Arc::clone(&key)).or_insert([0; 3])[slot] += 1;
+            key
+        };
+        // Pairs with `has_other`'s fence so this shard write cannot reorder past the caller's
+        // snapshot read while upkeep sees the post-removal snapshot and an absent map entry.
+        fence(Ordering::SeqCst);
+        Some(ArmedSlot(key, slot))
+    }
+
+    pub(crate) fn keep(self: &Arc<Self>, armed: ArmedSlot) -> SinglePoolHold {
+        SinglePoolHold(Arc::clone(self), armed)
+    }
+
+    pub(crate) fn release(&self, ArmedSlot(model, slot): ArmedSlot) {
+        self.unarm(&model, slot);
+    }
+
+    fn unarm(&self, model: &str, slot: usize) {
+        let removed = self.counts.remove_if_mut(model, |_, counts| {
+            counts[slot] -= 1;
+            counts == &[0; 3]
+        });
+        drop(removed);
+    }
+
+    pub(crate) fn has_other(&self, model: &str, allowed: RoutingPool) -> bool {
+        let Some(slot) = Self::slot(allowed) else {
+            return false;
+        };
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.counts
+            .get(model)
+            .is_some_and(|e| e.iter().enumerate().any(|(i, &c)| i != slot && c != 0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> (usize, usize) {
+        let sum = self.counts.iter().map(|e| e.iter().sum::<usize>()).sum();
+        (sum, self.counts.len())
+    }
+}
+
+impl Drop for SinglePoolHold {
+    fn drop(&mut self) {
+        self.0.unarm(&self.1 .0, self.1 .1);
+    }
+}
+
 /// The engine's half of the registry: what Grand Central runs on in this gateway.
 ///
 /// Where the classic policies answer a question too, both types have a method of the same name:
@@ -308,6 +399,7 @@ pub struct EngineHost {
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
     hold_room: Option<Arc<Semaphore>>,
+    single_pool_holds: Arc<SinglePoolHolds>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -523,6 +615,7 @@ impl EngineHost {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            single_pool_holds: Arc::default(),
         }
     }
 
@@ -892,6 +985,11 @@ impl EngineHost {
         &self.callers
     }
 
+    #[inline]
+    pub(crate) fn single_pool_holds(&self) -> &Arc<SinglePoolHolds> {
+        &self.single_pool_holds
+    }
+
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
     /// gateway's bound on requests in flight, and that request does not wait.
     pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
@@ -930,7 +1028,7 @@ impl EngineHost {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
-        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
+        let (prev_roles, roles) = (engine.spec().overload_roles(), spec.overload_roles());
         let trees = &self.lent_trees;
         let followed = labels::trees_under(trees, workers, document, &spec, &self.keep_lent_sent);
         let applied = {
@@ -963,12 +1061,12 @@ impl EngineHost {
         // Lower vetoes before writing the shed word and raise them after so readers never pair a
         // new shed word with vetoes the old document suppressed.
         let under = self.controller();
-        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
-            under.state_overload_switch(false);
+        if let Some(under) = under.as_deref() {
+            under.state_overload_roles(prev_roles.intersection(roles));
         }
         workers.set_overload_shed(shed);
-        if let Some(under) = under.as_deref().filter(|_| overload_on) {
-            under.state_overload_switch(true);
+        if let Some(under) = under.as_deref() {
+            under.state_overload_roles(roles);
         }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.

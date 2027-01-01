@@ -108,7 +108,7 @@ The five built-in filters:
 
 A worker is *overloaded* when it reaches a load limit of its role.
 From flags, pairs default to 8 queued requests and 0.8 KV-cache use; plain workers have neither until an overload flag asks for them.
-A standalone controller keeps both defaults for uncovered workers, and a registration can set others.
+A standalone controller keeps both defaults where enabled for the worker's role, and a registration can set others.
 
 While a binding steers, [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) lets a session stay on its overloaded ring owner even beside free workers.
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
