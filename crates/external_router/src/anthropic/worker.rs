@@ -41,7 +41,11 @@ fn propagated_headers(headers: Option<&HeaderMap>, configured_key: Option<&Strin
     if let Some(input_headers) = headers {
         for (key, value) in input_headers {
             if should_propagate_header(key.as_str()) {
-                propagated.insert(key.clone(), value.clone());
+                if key.as_str() == "anthropic-beta" {
+                    propagated.append(key.clone(), value.clone());
+                } else {
+                    propagated.insert(key.clone(), value.clone());
+                }
             }
         }
     }

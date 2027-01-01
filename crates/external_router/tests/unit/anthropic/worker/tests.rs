@@ -420,3 +420,148 @@ async fn an_error_body_with_nothing_to_show_is_logged_with_the_providers_request
         logs_assert(a_line_holds("WARN", &[line, "502", "req_upstream"]));
     }
 }
+
+fn header_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+    headers
+        .get_all(name)
+        .iter()
+        .map(|value| value.to_str().expect("ascii header value"))
+        .collect()
+}
+
+#[test]
+fn repeated_anthropic_beta_headers_all_propagate_while_single_value_headers_keep_last() {
+    let mut input = HeaderMap::new();
+    input.append(
+        "anthropic-beta",
+        HeaderValue::from_static("prompt-caching-2024-07-31"),
+    );
+    input.append(
+        "anthropic-beta",
+        HeaderValue::from_static("extended-thinking-2025-01-24"),
+    );
+    input.append(
+        "anthropic-beta",
+        HeaderValue::from_static("interleaved-thinking-2025-05-14"),
+    );
+    input.append("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    input.append("anthropic-version", HeaderValue::from_static("2024-01-01"));
+    input.append("x-api-key", HeaderValue::from_static("first-key"));
+    input.append("x-api-key", HeaderValue::from_static("second-key"));
+    input.append("authorization", HeaderValue::from_static("Bearer first"));
+    input.append("authorization", HeaderValue::from_static("Bearer second"));
+    input.insert("x-request-id", HeaderValue::from_static("r-1"));
+
+    let propagated = propagated_headers(Some(&input), None);
+    assert_eq!(
+        header_values(&propagated, "anthropic-beta"),
+        [
+            "prompt-caching-2024-07-31",
+            "extended-thinking-2025-01-24",
+            "interleaved-thinking-2025-05-14",
+        ]
+    );
+    assert_eq!(
+        header_values(&propagated, "anthropic-version"),
+        ["2024-01-01"]
+    );
+    assert_eq!(header_values(&propagated, "x-api-key"), ["second-key"]);
+    assert_eq!(
+        header_values(&propagated, "authorization"),
+        ["Bearer second"]
+    );
+    assert!(propagated.get("x-request-id").is_none());
+
+    let mut beta_only = HeaderMap::new();
+    beta_only.append(
+        "anthropic-beta",
+        HeaderValue::from_static("prompt-caching-2024-07-31"),
+    );
+    beta_only.append(
+        "anthropic-beta",
+        HeaderValue::from_static("extended-thinking-2025-01-24"),
+    );
+    let configured = "provider-key".to_string();
+    let with_fallback = propagated_headers(Some(&beta_only), Some(&configured));
+    assert_eq!(
+        header_values(&with_fallback, "anthropic-beta"),
+        ["prompt-caching-2024-07-31", "extended-thinking-2025-01-24"]
+    );
+    assert_eq!(header(&with_fallback, "x-api-key"), Some("provider-key"));
+    assert_eq!(
+        header(&with_fallback, "anthropic-version"),
+        Some("2023-06-01")
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test upstream server capturing outbound headers, aborted before the test ends"
+)]
+async fn send_request_delivers_all_appended_anthropic_beta_headers_upstream() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{routing::post, Router};
+    use tokio::sync::oneshot;
+
+    let (tx, rx) = oneshot::channel::<HeaderMap>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |headers: HeaderMap| {
+                let tx = Arc::clone(&tx);
+                async move {
+                    if let Some(sender) = tx.lock().expect("lock").take() {
+                        let _ = sender.send(headers);
+                    }
+                    (StatusCode::OK, UPSTREAM_ANSWER)
+                }
+            }),
+        );
+        axum::serve(listener, app).await.expect("test server");
+    });
+
+    let mut input = HeaderMap::new();
+    input.append(
+        "anthropic-beta",
+        HeaderValue::from_static("prompt-caching-2024-07-31"),
+    );
+    input.append(
+        "anthropic-beta",
+        HeaderValue::from_static("extended-thinking-2025-01-24"),
+    );
+    input.append("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    input.append("anthropic-version", HeaderValue::from_static("2024-01-01"));
+
+    let worker = StubWorker::at(&format!("http://{addr}"));
+    let (url, headers) = build_request(worker.as_ref(), Some(&input));
+    let response = send_request(
+        &client_with_timeout(Duration::from_secs(5)),
+        &url,
+        &headers,
+        &request(),
+        Duration::from_secs(5),
+        "m",
+        Instant::now(),
+    )
+    .await
+    .expect("upstream accepts request");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let received = rx.await.expect("captured headers");
+    assert_eq!(
+        header_values(&received, "anthropic-beta"),
+        ["prompt-caching-2024-07-31", "extended-thinking-2025-01-24"]
+    );
+    assert_eq!(
+        header_values(&received, "anthropic-version"),
+        ["2024-01-01"]
+    );
+    server.abort();
+}
