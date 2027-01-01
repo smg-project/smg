@@ -50,18 +50,6 @@ impl Starved {
 #[derive(Debug, Default)]
 struct AgedPace([Option<(i32, Instant)>; BandEntries::MOST]);
 
-impl AgedPace {
-    fn record(&mut self, band: i32, now: Instant) {
-        if let Some(slot) = self.0.iter_mut().min_by_key(|s| match s {
-            Some((b, _)) if *b == band => (0, None),
-            None => (1, None),
-            Some((_, at)) => (2, Some(*at)),
-        }) {
-            *slot = Some((band, now));
-        }
-    }
-}
-
 /// The rings stand in step with the arrivals: every way a ticket leaves the arrivals removes it
 /// from its line too.
 #[derive(Debug, Default)]
@@ -286,7 +274,14 @@ impl Order {
     }
 
     pub(super) fn record_aged(&mut self, band: i32, now: Instant) {
-        self.aged.get_or_insert_default().record(band, now);
+        let pace = self.aged.get_or_insert_default();
+        if let Some(slot) = pace.0.iter_mut().min_by_key(|s| match s {
+            Some((b, _)) if *b == band => (0, None),
+            None => (1, None),
+            Some((_, at)) => (2, Some(*at)),
+        }) {
+            *slot = Some((band, now));
+        }
     }
 
     pub(super) fn prune_aged(&mut self, mut keep: impl FnMut(i32) -> bool) {
@@ -300,8 +295,7 @@ impl Order {
 
     pub(super) fn ticket_aged(
         &self,
-        band: i32,
-        issued: Instant,
+        (band, issued): (i32, Instant),
         entries: &BandEntries,
         now: Instant,
     ) -> bool {

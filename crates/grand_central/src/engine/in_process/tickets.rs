@@ -1143,6 +1143,21 @@ impl Ticket {
         })
     }
 
+    #[inline(always)]
+    fn mark_aged_if(&mut self, check: bool, room: &dyn Room, now: Instant) {
+        if check && room.entries().ages() {
+            self.mark_aged(room, now);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_aged(&mut self, room: &dyn Room, now: Instant) {
+        if self.aged(room.entries(), now) {
+            (self.counts, self.starved) = (Counts::Aged, true);
+        }
+    }
+
     fn listed(&mut self, listed: bool) {
         self.counts = if listed && !self.starved {
             Counts::Listed
@@ -1442,6 +1457,7 @@ impl File {
                     break;
                 }
                 let booked = if booked {
+                    ticket.mark_aged_if(passes, room, now);
                     TurnBooking::Room(room.number())
                 } else {
                     TurnBooking::None
@@ -1480,6 +1496,7 @@ impl File {
                     break;
                 }
                 let booked = if booked {
+                    ticket.mark_aged_if(true, room, now);
                     TurnBooking::Room(room.number())
                 } else {
                     TurnBooking::None
@@ -1758,7 +1775,7 @@ impl File {
         {
             return None;
         }
-        let aged = order.ticket_aged(band, issued, entries, now);
+        let aged = order.ticket_aged((band, issued), entries, now);
         if let Some(ticket) = self.tickets.get_mut(&id) {
             ticket.seek = Seek::Claimed;
         }
@@ -1839,7 +1856,7 @@ impl File {
                 order.first() == Some(&(Reverse(band), id))
                     && !Self::order_has_starved(&self.tickets, order, entries, now)
             })?;
-        let aged = order.ticket_aged(band, issued, entries, now);
+        let aged = order.ticket_aged((band, issued), entries, now);
         if let Some(ticket) = self.tickets.get_mut(&id) {
             ticket.seek = Seek::Claimed;
         }
@@ -1953,6 +1970,7 @@ impl File {
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
                 break;
             }
+            ticket.mark_aged_if(true, room, now);
             ticket.turn(now, TurnBooking::Room(room.number()));
             Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
@@ -2029,6 +2047,7 @@ impl File {
                 && order
                     .by_size()
                     .is_some_and(|bs| bs.holds(Reverse(band), ticket.part, id));
+            ticket.mark_aged_if(entries.ages(), room, now);
             ticket.turn(now, TurnBooking::Room(room.number()));
             Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));

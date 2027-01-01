@@ -1156,6 +1156,151 @@ fn aged_cooldown_still_allows_normal_draining_below_limit_percent() {
 }
 
 #[test]
+fn starved_head_behind_higher_band_during_cooldown_still_ends_aged_and_stays_unlisted() {
+    for queue_order in [
+        QueueOrder::Fifo,
+        QueueOrder::FirstFit,
+        QueueOrder::SmallestFirst,
+    ] {
+        let make_spec = || {
+            let entries = [
+                BandTerms {
+                    bands: (100, 100),
+                    queue_timeout_ms: 30_000,
+                    starvation_threshold_ms: 0,
+                    queue_size: 16,
+                    queue_order: QueueOrder::Fifo,
+                    limit_percent: 100,
+                },
+                BandTerms {
+                    bands: (-100, -100),
+                    queue_timeout_ms: 30_000,
+                    starvation_threshold_ms: 500,
+                    queue_size: 16,
+                    queue_order,
+                    limit_percent: 50,
+                },
+            ];
+            let pool = Pool {
+                entries: BandEntries::of(entries).over([100, -100]),
+                top: 100,
+                terms: Terms {
+                    queue_size: 32,
+                    queue_timeout: Duration::from_secs(30),
+                    ..TERMS
+                },
+                ..Pool::with_room(4)
+            };
+            let spec = Spec::default().with(ADMISSION, MODEL, pool);
+            spec.pool().sought.set((true, false));
+            spec
+        };
+
+        // Two-wake case: H waits while -100 is in cooldown, then load drops to 0.
+        let spec = make_spec();
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        spec.pool().booked.set(2);
+        let file = |band, seed, at| {
+            let id = held(tickets.admit(&asked(band, seed), spec.pool(), &spec, at));
+            tickets.sought(id, spec.pool(), band, at);
+            id
+        };
+        let l1 = file(-100, 1, now);
+        let l2 = file(-100, 2, now);
+        let l3 = file(-100, 3, now);
+
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+        assert_eq!(stands(&tickets, l1), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(stands(&tickets, l2), None, "{queue_order:?}");
+
+        let under = now + AGE + Duration::from_millis(10);
+        spec.pool().booked.set(4);
+        let h = file(100, 4, under);
+        spec.pool().booked.set(0);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+        assert_eq!(stands(&tickets, h), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(stands(&tickets, l2), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(
+            stands(&tickets, l3),
+            None,
+            "{queue_order:?}: stops at limit_percent"
+        );
+        assert_eq!(tickets.reserved_room(l2, GatewayId::LOCAL), None);
+
+        for (band, id) in [(-100, l1), (100, h), (-100, l2)] {
+            assert!(matches!(
+                tickets.admit(&again(band, id), spec.pool(), &spec, under),
+                Admitted::Passed { booked: Some(_) }
+            ));
+        }
+        let ends: Vec<_> = ended(spec.pool())
+            .into_iter()
+            .map(|(b, end, _)| (b, end))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                (-100, TicketEnd::Aged),
+                (100, TicketEnd::Turn),
+                (-100, TicketEnd::Aged),
+            ],
+            "{queue_order:?}: starved head booked after H in cooldown must end aged"
+        );
+        assert_eq!(
+            *spec.pool().turns.borrow(),
+            [100],
+            "{queue_order:?}: starved L2 must not be listed for eviction"
+        );
+
+        // Single-wake case: [H, L1, L2] with 6-slot room (limit_percent 50% -> 3).
+        let spec = make_spec();
+        spec.pool().free.set(6);
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        spec.pool().booked.set(6);
+        let file = |band, seed| {
+            let id = held(tickets.admit(&asked(band, seed), spec.pool(), &spec, now));
+            tickets.sought(id, spec.pool(), band, now);
+            id
+        };
+        let l1 = file(-100, 11);
+        let l2 = file(-100, 12);
+        let h = file(100, 13);
+
+        spec.pool().booked.set(0);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+        assert_eq!(stands(&tickets, l1), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(stands(&tickets, h), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(stands(&tickets, l2), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(tickets.reserved_room(l2, GatewayId::LOCAL), None);
+
+        for (band, id) in [(-100, l1), (100, h), (-100, l2)] {
+            assert!(matches!(
+                tickets.admit(&again(band, id), spec.pool(), &spec, now + AGE),
+                Admitted::Passed { booked: Some(_) }
+            ));
+        }
+        let ends: Vec<_> = ended(spec.pool())
+            .into_iter()
+            .map(|(b, end, _)| (b, end))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                (-100, TicketEnd::Aged),
+                (100, TicketEnd::Turn),
+                (-100, TicketEnd::Aged),
+            ],
+            "{queue_order:?}: single-wake L2 after H must end aged"
+        );
+        assert_eq!(
+            *spec.pool().turns.borrow(),
+            [100],
+            "{queue_order:?}: single-wake L2 must not be listed for eviction"
+        );
+    }
+}
+
+#[test]
 fn spec_reload_preserves_recalculates_or_prunes_aged_cooldown() {
     let make = |starves_ms: u32| {
         let entries = [
