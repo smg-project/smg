@@ -12,7 +12,7 @@ use tonic::{Code, Status};
 
 use super::*;
 use crate::{
-    load_tracker::{ChoiceLoad, PrefillProbe},
+    load_tracker::{ChoiceLoad, PrefillProbe, Submission},
     metrics::{Identity, ServicerMetrics, Snapshot},
     requests::{RequestRegistry, SHUTDOWN_MESSAGE},
     servicer::{Shared, WireState},
@@ -533,6 +533,11 @@ async fn prefill_probe_disarms_on_engine_sample_and_falls_back_when_absent() {
     tokio::time::advance(Duration::from_millis(40)).await;
     while fallback.next().await.is_some() {}
     assert_eq!(loads.prefill_samples(1), 1);
+    let hit_rate = loads.estimate(1, 0).cache_hit_rate;
+    assert!(
+        (hit_rate - 0.2).abs() < 1e-9,
+        "prompt counted at the first token: {hit_rate}"
+    );
 
     let suppressed_start = tokio::time::Instant::now();
     let suppressed_metrics = metrics.request(Instant::now(), Some(2), 100, Some(4), 1);
@@ -559,4 +564,93 @@ async fn prefill_probe_disarms_on_engine_sample_and_falls_back_when_absent() {
         0,
         "suppressed choice must disarm armed probe"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_token_chunk_defers_first_output_pending_drop_and_probe() {
+    use std::time::Duration;
+
+    let (state, metrics) = state_with_metrics();
+    let loads = &state.shared().loads;
+
+    let token_id: Arc<str> = Arc::from("r-empty-then-token");
+    let token_probe = loads.submit(Submission {
+        request_id: &token_id,
+        rank: 0,
+        prompt_tokens: 100,
+        at: tokio::time::Instant::now(),
+    });
+    assert_eq!(loads.pending(), 1);
+    let token_metrics = metrics.request(Instant::now(), Some(0), 100, Some(4), 1);
+    let mut token_choice = Plain::new(
+        Arc::clone(&state),
+        Arc::clone(&token_id),
+        SampleEngine {
+            items: std::collections::VecDeque::from([
+                (None, chunk_item(vec![], 100, 0)),
+                (None, chunk_item(vec![10], 100, 20)),
+                (None, complete_item("length", 100, 20)),
+            ]),
+            sample: None,
+            suppressed: false,
+        },
+        true,
+        token_metrics.choice(),
+        ChoiceLoad::new(0, 0, token_probe),
+        PassThroughShape,
+    );
+    tokio::time::advance(Duration::from_millis(20)).await;
+    assert!(token_choice.next().await.unwrap().is_ok());
+    assert_eq!(loads.pending(), 1);
+    assert_eq!(loads.prefill_samples(0), 0);
+    let before_token = loads.estimate(0, 1);
+    assert_eq!(before_token.queued_token_work, 100);
+    assert_eq!(before_token.cache_hit_rate, 0.0);
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    assert!(token_choice.next().await.unwrap().is_ok());
+    assert_eq!(loads.pending(), 0);
+    assert_eq!(loads.prefill_samples(0), 1);
+    let after_token = loads.estimate(0, 1);
+    assert!((after_token.cache_hit_rate - 0.2).abs() < 1e-9);
+    assert!(token_choice.next().await.unwrap().is_ok());
+    assert!(token_choice.next().await.is_none());
+    assert_eq!(loads.prefill_samples(0), 1);
+
+    let done_id: Arc<str> = Arc::from("r-empty-then-complete");
+    let done_probe = loads.submit(Submission {
+        request_id: &done_id,
+        rank: 1,
+        prompt_tokens: 100,
+        at: tokio::time::Instant::now(),
+    });
+    assert_eq!(loads.pending(), 1);
+    let done_metrics = metrics.request(Instant::now(), Some(1), 100, Some(0), 1);
+    let mut done_choice = Plain::new(
+        Arc::clone(&state),
+        Arc::clone(&done_id),
+        SampleEngine {
+            items: std::collections::VecDeque::from([
+                (None, chunk_item(vec![], 100, 0)),
+                (None, complete_item("length", 100, 25)),
+            ]),
+            sample: None,
+            suppressed: false,
+        },
+        true,
+        done_metrics.choice(),
+        ChoiceLoad::new(1, 0, done_probe),
+        PassThroughShape,
+    );
+    tokio::time::advance(Duration::from_millis(20)).await;
+    assert!(done_choice.next().await.unwrap().is_ok());
+    assert_eq!(loads.pending(), 1);
+    assert_eq!(loads.prefill_samples(1), 0);
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    assert!(done_choice.next().await.unwrap().is_ok());
+    assert!(done_choice.next().await.is_none());
+    assert_eq!(loads.pending(), 0);
+    assert_eq!(loads.prefill_samples(1), 1);
+    assert!((loads.estimate(1, 0).cache_hit_rate - 0.25).abs() < 1e-9);
 }

@@ -247,7 +247,7 @@ impl MappedGenerateStream for VllmGenerateStream {
         &mut self.pending
     }
 
-    /// Scheduling events require vLLM `log_stats`; without `Scheduled`, the servicer probe falls back.
+    /// Scheduling events require vLLM `log_stats`; missing events yield no sample.
     fn map_output(
         &mut self,
         output: EngineCoreOutput,
