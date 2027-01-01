@@ -290,6 +290,30 @@ fn large_multi_rank_vllm_and_sglang_expositions_match_vec_oracle() {
         token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
     };
     assert!(thresholds.is_overloaded(&single_rank(sixteen_snap)));
+
+    let prepended_legacy = "\
+vllm:gpu_cache_usage_perc{dp_rank=\"3\"} 0.5
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.9
+vllm:kv_cache_usage_perc{dp_rank=\"1\"} 0.9
+vllm:kv_cache_usage_perc{dp_rank=\"2\"} 0.9
+vllm:kv_cache_usage_perc{dp_rank=\"3\"} 0.5
+";
+    let prepended_snap = vllm(prepended_legacy).expect("v1 gauge overrides prepended legacy");
+    assert_eq!(prepended_snap.token_usage.to_bits(), 0.8_f64.to_bits());
+    assert_eq!(prepended_snap.active_token_usage, Some(0.8));
+    assert!(thresholds.is_overloaded(&single_rank(prepended_snap)));
+
+    let mut many_series = String::new();
+    for i in 0..2_000 {
+        let _ = writeln!(
+            many_series,
+            "vllm:kv_cache_usage_perc{{dp_rank=\"{i}\"}} 0.5\n\
+             vllm:gpu_cache_usage_perc{{dp_rank=\"{i}\",model_name=\"m\"}} 0.25"
+        );
+    }
+    let many_snap = vllm(&many_series).expect("2000-series scrape pairs cleanly");
+    assert_eq!(many_snap.token_usage, 0.5);
+    assert_eq!(many_snap.active_token_usage, Some(0.5));
 }
 
 #[test]

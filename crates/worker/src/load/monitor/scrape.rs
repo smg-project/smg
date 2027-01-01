@@ -78,6 +78,18 @@ static PREEMPTIONS_LABELS: LazyLock<[Arc<str>; 2]> =
 
 type LabelSet<'a> = Vec<(&'a str, &'a str)>;
 type CounterPairs<'a> = BTreeMap<LabelSet<'a>, [Option<f64>; 4]>;
+type KvRow<'a> = (LabelSet<'a>, (f64, usize), usize);
+type KvIndex<'a> = HashMap<LabelSet<'a>, usize>;
+
+const MAX_KV_SCHEMA_PAIRS: usize = 64;
+
+fn add_match(slot: &mut Option<usize>, other: Option<usize>) {
+    *slot = match (*slot, other) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => Some(usize::MAX),
+    };
+}
 
 fn fold_sample(slot: &mut (f64, usize), value: f64) {
     slot.0 = if slot.1 == 0 { value } else { slot.0 + value };
@@ -115,40 +127,120 @@ fn parse_labels(mut s: &str) -> Option<LabelSet<'_>> {
     Some(out)
 }
 
-fn kv_usage(mut rows: Vec<(LabelSet<'_>, [(f64, usize); 2])>) -> Option<(f64, Option<f64>)> {
-    let mut by_rank: HashMap<Option<(&str, &str)>, Vec<usize>> = HashMap::new();
-    for (i, (full, _)) in rows.iter().enumerate() {
-        let mut rid = ["dp_rank", "dp", "engine", "rank"].into_iter();
-        let rid = rid.find_map(|k| full.iter().copied().find(|(lk, _)| *lk == k));
-        by_rank.entry(rid).or_default().push(i);
-    }
-    for ids in by_rank.values() {
-        let &[a, b] = ids.as_slice() else { continue };
-        let ((fa, sa), (fb, sb)) = (&rows[a], &rows[b]);
-        let pair = (sa[0].1 == 0) != (sb[0].1 == 0) && (sa[1].1 == 0) != (sb[1].1 == 0);
-        let clash = |&(k, v): &(&str, &str)| fb.iter().any(|&(bk, bv)| bk == k && bv != v);
-        if pair && !fa.iter().any(clash) {
-            let [kv, gpu] = rows[b].1;
-            rows[a].1[usize::from(kv.1 == 0)] = if kv.1 > 0 { kv } else { gpu };
-            rows[b].1 = [(0.0, 0); 2];
+fn project<'a>(labels: &[(&'a str, &'a str)], keys: &[&str]) -> Vec<&'a str> {
+    let mut it = labels.iter().copied();
+    keys.iter()
+        .filter_map(|&k| it.find(|&(lk, _)| lk == k).map(|(_, v)| v))
+        .collect()
+}
+
+fn pair_kv<'a>(
+    v1: &[KvRow<'a>],
+    gpu: &[KvRow<'a>],
+    gpu_idx: &KvIndex<'a>,
+) -> (Vec<Option<usize>>, Vec<bool>) {
+    let (mut paired, mut g_used) = (vec![None; v1.len()], vec![false; gpu.len()]);
+    for (vi, (labels, _, _)) in v1.iter().enumerate() {
+        if let Some(&gi) = gpu_idx.get(labels) {
+            (paired[vi], g_used[gi]) = (Some(gi), true);
         }
     }
-    let (in_range, hi) = (|u: &f64| (0.0..=1.0).contains(u), |u: &f64| *u > 1.0);
-    let (mut valid, mut fallback, mut all_v1) = ((0.0, 0), (0.0, 0), true);
-    for (_, [kv, gpu]) in rows {
-        let (kv, gpu) = (finite_mean(kv), finite_mean(gpu));
-        let pick = gpu.filter(in_range).or_else(|| kv.filter(hi));
-        if let Some(u) = kv.filter(in_range) {
-            fold_sample(&mut valid, u);
-        } else if let Some(u) = pick.or_else(|| gpu.filter(hi)) {
-            fold_sample(&mut valid, u);
+    let group = |rows: &[KvRow<'a>], skip: &dyn Fn(usize) -> bool| {
+        let mut out: HashMap<Vec<&'a str>, Vec<usize>> = HashMap::new();
+        for (i, (labels, _, _)) in rows.iter().enumerate() {
+            if !skip(i) {
+                let mut schema: Vec<&'a str> = labels.iter().map(|&(k, _)| k).collect();
+                schema.dedup();
+                out.entry(schema).or_default().push(i);
+            }
+        }
+        out
+    };
+    let (vs_map, ls_map) = (
+        group(v1, &|i| paired[i].is_some()),
+        group(gpu, &|i| g_used[i]),
+    );
+    let pairs = vs_map.len().saturating_mul(ls_map.len());
+    if pairs == 0 || pairs > MAX_KV_SCHEMA_PAIRS {
+        return (paired, g_used);
+    }
+    let has_rank = |ks: &[&str]| {
+        ks.iter()
+            .any(|k| matches!(*k, "dp_rank" | "dp" | "engine" | "rank"))
+    };
+    let (mut v_match, mut l_match) = (vec![None; v1.len()], vec![None; gpu.len()]);
+    let index_proj = |rows: &[KvRow<'a>], ids: &[usize], common: &[&str]| {
+        let mut map: HashMap<Vec<&'a str>, Option<usize>> = HashMap::new();
+        for &i in ids {
+            add_match(map.entry(project(&rows[i].0, common)).or_default(), Some(i));
+        }
+        map
+    };
+    for (vs, vis) in &vs_map {
+        for (ls, gis) in &ls_map {
+            let common: Vec<&str> = vs.iter().copied().filter(|k| ls.contains(k)).collect();
+            let rank_ok = has_rank(&common) || !(has_rank(vs) && has_rank(ls));
+            if !rank_ok || (common.is_empty() && !(v1.len() == 1 && gpu.len() == 1)) {
+                continue;
+            }
+            let (v_proj, l_proj) = (index_proj(v1, vis, &common), index_proj(gpu, gis, &common));
+            for &vi in vis {
+                if let Some(&lm) = l_proj.get(&project(&v1[vi].0, &common)) {
+                    add_match(&mut v_match[vi], lm);
+                }
+            }
+            for &gi in gis {
+                if let Some(&vm) = v_proj.get(&project(&gpu[gi].0, &common)) {
+                    add_match(&mut l_match[gi], vm);
+                }
+            }
+        }
+    }
+    for (vi, m) in v_match.into_iter().enumerate() {
+        if let Some(gi) = m.filter(|&gi| gi != usize::MAX && l_match[gi] == Some(vi)) {
+            (paired[vi], g_used[gi]) = (Some(gi), true);
+        }
+    }
+    (paired, g_used)
+}
+
+fn kv_usage(
+    v1: &[KvRow<'_>],
+    gpu: &[KvRow<'_>],
+    gpu_idx: &KvIndex<'_>,
+) -> Option<(f64, Option<f64>)> {
+    let (paired, g_used) = pair_kv(v1, gpu, gpu_idx);
+    let ok = |&(_, u): &(usize, f64)| (0.0..=1.0).contains(&u);
+    let hi = |&(_, u): &(usize, f64)| u > 1.0;
+    let (mut valid, mut fallback, mut all_v1) = (Vec::new(), Vec::new(), true);
+    let mut pick_rank = |kv: Option<(usize, f64)>, leg: Option<(usize, f64)>| {
+        let pick = leg.filter(ok).or_else(|| kv.filter(hi));
+        if let Some(entry) = kv.filter(ok) {
+            valid.push(entry);
+        } else if let Some(entry) = pick.or_else(|| leg.filter(hi)) {
+            valid.push(entry);
             all_v1 = false;
-        } else if let Some(u) = kv.or(gpu) {
-            fold_sample(&mut fallback, u);
+        } else if let Some(entry) = kv.or(leg) {
+            fallback.push(entry);
+        }
+    };
+    for (vi, &(_, slot, pos)) in v1.iter().enumerate() {
+        let leg = paired[vi].and_then(|gi| finite_mean(gpu[gi].1).map(|u| (gpu[gi].2, u)));
+        pick_rank(finite_mean(slot).map(|u| (pos, u)), leg);
+    }
+    for (gi, &(_, slot, pos)) in gpu.iter().enumerate() {
+        if !g_used[gi] {
+            pick_rank(None, finite_mean(slot).map(|u| (pos, u)));
         }
     }
-    let ok = valid.1 > 0;
-    finite_mean(if ok { valid } else { fallback }).map(|u| (u, (ok && all_v1).then_some(u)))
+    let has_valid = !valid.is_empty();
+    let mut chosen = if has_valid { valid } else { fallback };
+    chosen.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut acc = (0.0, 0);
+    for (_, u) in chosen {
+        fold_sample(&mut acc, u);
+    }
+    finite_mean(acc).map(|u| (u, (has_valid && all_v1).then_some(u)))
 }
 
 fn pair_ratio(counters: &CounterPairs<'_>, h: usize, q: usize) -> Option<f64> {
@@ -164,7 +256,8 @@ fn pair_ratio(counters: &CounterPairs<'_>, h: usize, q: usize) -> Option<f64> {
 
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let (mut running, mut waiting, mut preemptions, mut hit_rate) = Default::default();
-    let (mut kv_rows, mut counters) = (Vec::new(), CounterPairs::new());
+    let (mut kv_rows, mut kv_idx): ([Vec<KvRow<'_>>; 2], [KvIndex<'_>; 2]) = Default::default();
+    let (mut counters, mut seq) = (CounterPairs::new(), 0usize);
 
     PromScrape::each_sample(text, |name, labels, value| {
         match name.strip_prefix("vllm:") {
@@ -176,13 +269,14 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
             }
             Some(kv @ ("kv_cache_usage_perc" | "gpu_cache_usage_perc")) => {
                 if let Some(key) = labels.and_then(parse_labels) {
-                    let i = usize::from(kv == "gpu_cache_usage_perc");
-                    let p = kv_rows.iter().position(|(k, _)| k == &key);
-                    let p = p.unwrap_or_else(|| {
-                        kv_rows.push((key, [(0.0, 0); 2]));
-                        kv_rows.len() - 1
-                    });
-                    fold_sample(&mut kv_rows[p].1[i], value);
+                    let side = usize::from(kv == "gpu_cache_usage_perc");
+                    if let Some(&pos) = kv_idx[side].get(&key) {
+                        fold_sample(&mut kv_rows[side][pos].1, value);
+                    } else {
+                        kv_idx[side].insert(key.clone(), kv_rows[side].len());
+                        kv_rows[side].push((key, (value, 1), seq));
+                    }
+                    seq += 1;
                 }
             }
             Some(name) if value >= 0.0 => {
@@ -202,7 +296,7 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
         }
     });
 
-    let (token_usage, active_token_usage) = kv_usage(kv_rows)?;
+    let (token_usage, active_token_usage) = kv_usage(&kv_rows[0], &kv_rows[1], &kv_idx[1])?;
 
     // Cumulative since start (V0 parity; stateless); gRPC uses a 64-sample window.
     let cache_hit_rate = finite_mean(hit_rate)
@@ -832,6 +926,45 @@ vllm:prefix_cache_queries_total{dp_rank=\"0\",model_name=\"m\"} 100
                 .cache_hit_rate,
             0.0
         );
+
+        let multi_model_extra_engine = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\",model_name=\"a\"} 0.75
+vllm:kv_cache_usage_perc{dp_rank=\"0\",model_name=\"b\"} 0.75
+vllm:kv_cache_usage_perc{dp_rank=\"1\",model_name=\"a\"} 0.9375
+vllm:gpu_cache_usage_perc{dp_rank=\"0\",model_name=\"a\",engine=\"0\"} 0.75
+vllm:gpu_cache_usage_perc{dp_rank=\"0\",model_name=\"b\",engine=\"0\"} 0.75
+vllm:gpu_cache_usage_perc{dp_rank=\"1\",model_name=\"a\",engine=\"1\"} 0.9375
+";
+        let multi_model = vllm(multi_model_extra_engine).expect("multi-model pairs unambiguously");
+        assert_eq!(multi_model.token_usage, 0.8125);
+        assert_eq!(multi_model.active_token_usage, Some(0.8125));
+        assert!(thresholds.is_overloaded(&single_rank(multi_model)));
+    }
+
+    #[test]
+    fn vllm_out_of_range_v1_pairs_on_shared_engine_rank_label() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let body = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\"} 1.5
+vllm:gpu_cache_usage_perc{engine=\"0\"} 0.3
+";
+        let snap = vllm(body).expect("shared engine pairs high v1 with valid legacy");
+        assert_eq!(snap.token_usage, 0.3);
+        assert_eq!(snap.active_token_usage, None);
+        assert!(!thresholds.is_overloaded(&single_rank(snap)));
+
+        let disjoint_ranks = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.9
+vllm:gpu_cache_usage_perc{engine=\"1\"} 0.1
+";
+        let sep = vllm(disjoint_ranks).expect("disjoint rank keys stay separate");
+        assert_eq!(sep.token_usage, 0.5);
+        assert_eq!(sep.active_token_usage, None);
     }
 
     #[test]
