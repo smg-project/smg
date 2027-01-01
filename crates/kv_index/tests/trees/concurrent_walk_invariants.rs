@@ -1,0 +1,1332 @@
+//! Concurrent walk safety and quiesced-exactness harness for `StringTree` and `TokenTree`.
+//! Each writer owns disjoint tenants; readers bracket hits in `[done_before, begun_after]` and
+//! check sound necessary invariants: input counts, page alignment, holder/miss structure,
+//! happens-before reachability, same-`Clear`-epoch non-fabrication, unconditional holder retention,
+//! insert-only monotonic bounds, quiesced exactness, and `evict_idle` freshness.
+//! Intentionally avoids global history solving and private split/purge/eviction traversal orders.
+//! Boundaries: (1) same-tenant `insert` beside `remove_tenant_all` (`drop_count_at_zero`);
+//! (2) 2-writer `StringTree` skips `evict_idle` and routes `Step::Evict` to `remove_tenant_all`.
+
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    thread,
+};
+
+use kv_index::{StringTree, TenantId, TokenTree};
+
+const ROUNDS: u64 = 48;
+const STEPS: usize = 100;
+const READERS: usize = 4;
+const PAGE: usize = 16;
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn chance(&mut self, num: u64, den: u64) -> bool {
+        self.next() % den < num
+    }
+}
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+struct IncOnDrop<'a>(&'a AtomicUsize);
+
+impl Drop for IncOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+struct Prompt {
+    text: String,
+    chars: usize,
+    tokens: Vec<u32>,
+    tokens_unaligned: Vec<u32>,
+}
+
+fn make_prompt(text: String) -> Prompt {
+    let chars = text.chars().count();
+    let page = |c| (0..PAGE as u32).map(move |i| u32::from(c) * PAGE as u32 + i);
+    let tokens: Vec<u32> = text.chars().flat_map(page).collect();
+    let mut tokens_unaligned = tokens.clone();
+    tokens_unaligned.extend_from_slice(&[999_999, 999_998, 999_997]);
+    Prompt {
+        text,
+        chars,
+        tokens,
+        tokens_unaligned,
+    }
+}
+
+fn prompts() -> Vec<Prompt> {
+    let texts = "abcdefgh abcdefxy abcq abcdefghijkl abz m mnop abcdq";
+    // Multi-byte siblings grow child tables and verify char-vs-byte input counts.
+    let siblings = ('α'..).take(24).map(|c| format!("abc{c}z"));
+    texts
+        .split(' ')
+        .map(String::from)
+        .chain(siblings)
+        .map(make_prompt)
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Insert(usize, usize),
+    MatchAndInsert(usize, usize),
+    Remove(usize),
+    Evict(usize),
+    EvictAll,
+    Clear,
+    EvictIdle(u64),
+}
+
+#[derive(Clone, Copy)]
+enum Workload {
+    Inserts,
+    OwnRemovals,
+    RemovalsOfAll,
+}
+
+/// For each prompt, longest prefix held by each of a writer's two tenants.
+type Held = Vec<[usize; 2]>;
+
+struct Writer {
+    tenants: [TenantId; 2],
+    script: Vec<Step>,
+    held: Vec<Held>,
+    inserted_prompt: Vec<Option<(usize, usize)>>,
+    root_held: Vec<[bool; 2]>,
+    clear_epoch: Vec<usize>,
+    inserts: Vec<bool>,
+    /// Peer's progress (`done.max(min_step)`) observed before step `s - 1` started (0 for `s == 0` or 1 writer).
+    seen_before: Vec<AtomicUsize>,
+    begun: AtomicUsize,
+    done: AtomicUsize,
+}
+
+impl Writer {
+    fn from_script(
+        name: usize,
+        script: Vec<Step>,
+        live_cutoff: u64,
+        prompts: &[Prompt],
+        multi_writer: bool,
+    ) -> Self {
+        let mut now: Held = vec![[0; 2]; prompts.len()];
+        let mut root_now = [false; 2];
+        let mut clears = 0usize;
+        let mut held = vec![now.clone()];
+        let mut inserted_prompt = vec![None];
+        let mut root_held = vec![root_now];
+        let mut clear_epoch = vec![clears];
+        let mut inserts = vec![false];
+        for &step in &script {
+            let mut is_insert = false;
+            let mut ins_info = None;
+            match step {
+                Step::Insert(p, w) | Step::MatchAndInsert(p, w) => {
+                    is_insert = true;
+                    ins_info = Some((p, w));
+                    root_now[w] = true;
+                    for (probe, row) in prompts.iter().zip(&mut now) {
+                        let pairs = probe.text.chars().zip(prompts[p].text.chars());
+                        row[w] = row[w].max(pairs.take_while(|(a, b)| a == b).count());
+                    }
+                }
+                Step::EvictIdle(cutoff) if cutoff == live_cutoff => {}
+                Step::Remove(w) => {
+                    root_now[w] = false;
+                    for row in &mut now {
+                        row[w] = 0;
+                    }
+                }
+                Step::Evict(w) => {
+                    if multi_writer {
+                        root_now[w] = false;
+                    }
+                    for row in &mut now {
+                        row[w] = 0;
+                    }
+                }
+                Step::EvictAll | Step::EvictIdle(_) => {
+                    now.fill([0; 2]);
+                }
+                Step::Clear => {
+                    clears += 1;
+                    root_now = [false; 2];
+                    now.fill([0; 2]);
+                }
+            }
+            held.push(now.clone());
+            inserted_prompt.push(ins_info);
+            root_held.push(root_now);
+            clear_epoch.push(clears);
+            inserts.push(is_insert);
+        }
+        let seen_before = (0..=script.len()).map(|_| AtomicUsize::new(0)).collect();
+        Self {
+            tenants: [0, 1].map(|own| TenantId::from(format!("w{name}:t{own}"))),
+            script,
+            held,
+            inserted_prompt,
+            root_held,
+            clear_epoch,
+            inserts,
+            seen_before,
+            begun: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+        }
+    }
+
+    fn new(
+        name: usize,
+        workload: Workload,
+        live_cutoff: u64,
+        prompts: &[Prompt],
+        rng: &mut Rng,
+        multi_writer: bool,
+    ) -> Self {
+        let mut script = Vec::with_capacity(STEPS);
+        for _ in 0..STEPS {
+            let (prompt, own) = (rng.below(prompts.len()), rng.below(2));
+            let step = match (workload, rng.below(24)) {
+                (Workload::OwnRemovals, 0 | 1) => Step::Remove(own),
+                (Workload::OwnRemovals, 2 | 3) => Step::Evict(own),
+                (Workload::RemovalsOfAll, 0) if own == 0 => Step::EvictAll,
+                (Workload::RemovalsOfAll, 0) => Step::EvictIdle(u64::MAX),
+                (Workload::RemovalsOfAll, 1) => Step::Clear,
+                (Workload::RemovalsOfAll, 2) => Step::Remove(own),
+                (Workload::RemovalsOfAll, 3) => Step::Evict(own),
+                (_, 4) => Step::EvictIdle(live_cutoff),
+                (_, 5..=13) => Step::MatchAndInsert(prompt, own),
+                _ => Step::Insert(prompt, own),
+            };
+            script.push(step);
+        }
+        Self::from_script(name, script, live_cutoff, prompts, multi_writer)
+    }
+}
+
+type Answer = (usize, TenantId, Vec<TenantId>);
+
+enum TreeKind {
+    Text(StringTree),
+    Token(TokenTree),
+}
+
+impl TreeKind {
+    fn next_live_cutoff(&self) -> u64 {
+        let stamp = match self {
+            Self::Text(_) => StringTree::next_stamp(),
+            Self::Token(_) => TokenTree::next_stamp(),
+        };
+        stamp.saturating_add(1)
+    }
+
+    fn leaf_stamp(&self, prompt: &Prompt, tenant: &TenantId) -> Option<u64> {
+        match self {
+            Self::Text(tree) => tree.iter_entries().find_map(|(path, tenants)| {
+                (path == prompt.text)
+                    .then(|| {
+                        tenants
+                            .into_iter()
+                            .find_map(|(id, ts)| (id == *tenant).then_some(ts))
+                    })
+                    .flatten()
+            }),
+            Self::Token(tree) => tree.iter_entries().find_map(|(path, tenants)| {
+                (path == prompt.tokens)
+                    .then(|| {
+                        tenants
+                            .into_iter()
+                            .find_map(|(id, ts)| (id == *tenant).then_some(ts))
+                    })
+                    .flatten()
+            }),
+        }
+    }
+
+    fn hit(&self, prompt: &Prompt, insert_for: Option<Option<&str>>, unaligned: bool) -> Answer {
+        match self {
+            Self::Text(tree) => {
+                let hit = match insert_for {
+                    None => tree.match_prefix_with_counts(&prompt.text),
+                    Some(tenant) => tree.match_and_insert_with(&prompt.text, |_| tenant),
+                };
+                assert_eq!(
+                    hit.input_char_count, prompt.chars,
+                    "input_char_count mismatch for {:?}",
+                    prompt.text
+                );
+                (hit.matched_char_count, hit.tenant, hit.matched_tenants)
+            }
+            Self::Token(tree) => {
+                let query = if unaligned && insert_for.is_none() {
+                    &prompt.tokens_unaligned
+                } else {
+                    &prompt.tokens
+                };
+                let hit = match insert_for {
+                    None => tree.match_prefix_with_counts(query),
+                    Some(tenant) => tree.match_and_insert_with(query, |_| tenant),
+                };
+                assert_eq!(
+                    hit.input_token_count,
+                    query.len(),
+                    "input_token_count mismatch for {:?}",
+                    prompt.text
+                );
+                let len = hit.matched_token_count;
+                assert_eq!(len % PAGE, 0, "partial page matched: {len}");
+                (len / PAGE, hit.tenant, hit.matched_tenants)
+            }
+        }
+    }
+
+    fn match_and_insert<'t>(
+        &self,
+        prompt: &Prompt,
+        mut on_match: impl FnMut(Answer) -> Option<&'t str>,
+    ) -> Answer {
+        match self {
+            Self::Text(tree) => {
+                let hit = tree.match_and_insert_with(&prompt.text, |r| {
+                    assert_eq!(
+                        r.input_char_count, prompt.chars,
+                        "input_char_count mismatch for {:?}",
+                        prompt.text
+                    );
+                    on_match((
+                        r.matched_char_count,
+                        r.tenant.clone(),
+                        r.matched_tenants.clone(),
+                    ))
+                });
+                assert_eq!(
+                    hit.input_char_count, prompt.chars,
+                    "input_char_count mismatch for {:?}",
+                    prompt.text
+                );
+                (hit.matched_char_count, hit.tenant, hit.matched_tenants)
+            }
+            Self::Token(tree) => {
+                let hit = tree.match_and_insert_with(&prompt.tokens, |r| {
+                    assert_eq!(
+                        r.input_token_count,
+                        prompt.tokens.len(),
+                        "input_token_count mismatch for {:?}",
+                        prompt.text
+                    );
+                    let len = r.matched_token_count;
+                    assert_eq!(len % PAGE, 0, "partial page matched: {len}");
+                    on_match((len / PAGE, r.tenant.clone(), r.matched_tenants.clone()))
+                });
+                assert_eq!(
+                    hit.input_token_count,
+                    prompt.tokens.len(),
+                    "input_token_count mismatch for {:?}",
+                    prompt.text
+                );
+                let len = hit.matched_token_count;
+                assert_eq!(len % PAGE, 0, "partial page matched: {len}");
+                (len / PAGE, hit.tenant, hit.matched_tenants)
+            }
+        }
+    }
+
+    fn apply(&self, step: Step, prompts: &[Prompt], tenants: &[TenantId; 2], multi_writer: bool) {
+        match (self, step) {
+            (Self::Text(tree), Step::Insert(p, own) | Step::MatchAndInsert(p, own)) => {
+                tree.insert_text(&prompts[p].text, &tenants[own]);
+            }
+            (Self::Token(tree), Step::Insert(p, own) | Step::MatchAndInsert(p, own)) => {
+                tree.insert_tokens(&prompts[p].tokens, &tenants[own]);
+            }
+            (Self::Text(tree), Step::Remove(own)) => tree.remove_tenant_all(&tenants[own]),
+            (Self::Text(tree), Step::Evict(own)) => {
+                if multi_writer {
+                    tree.remove_tenant_all(&tenants[own]);
+                } else {
+                    tree.evict_by_tenant(&tenants[own], 0);
+                }
+            }
+            (Self::Text(tree), Step::EvictAll) => tree.evict_tenant_by_size(0),
+            (Self::Text(tree), Step::EvictIdle(cutoff)) => {
+                if cutoff == u64::MAX || !multi_writer {
+                    tree.evict_idle(cutoff);
+                }
+            }
+            (Self::Text(tree), Step::Clear) => tree.clear(),
+            (Self::Token(tree), Step::Remove(own)) => tree.remove_tenant_all(&tenants[own]),
+            (Self::Token(tree), Step::Evict(own)) => tree.evict_tenant(&tenants[own], 0),
+            (Self::Token(tree), Step::EvictAll) => tree.evict_tenant_by_size(0),
+            (Self::Token(tree), Step::EvictIdle(cutoff)) => tree.evict_idle(cutoff),
+            (Self::Token(tree), Step::Clear) => tree.clear(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Floors {
+    len: usize,
+    by_tenant: [usize; 4],
+    by_writer: [usize; 2],
+}
+
+impl Floors {
+    const ZERO: Self = Self {
+        len: 0,
+        by_tenant: [0; 4],
+        by_writer: [0; 2],
+    };
+}
+
+struct Run {
+    tree: TreeKind,
+    prompts: Vec<Prompt>,
+    lcp: Vec<Vec<usize>>,
+    writers: Vec<Writer>,
+    monotonic: bool,
+    min_seen: Vec<AtomicUsize>,
+    min_seen_by_tenant: Vec<[AtomicUsize; 4]>,
+    min_step: Vec<AtomicUsize>,
+    beside: AtomicUsize,
+    over: AtomicBool,
+}
+
+impl Run {
+    fn new(tree: TreeKind, prompts: Vec<Prompt>, writers: Vec<Writer>, monotonic: bool) -> Self {
+        assert!(
+            (1..=2).contains(&writers.len()),
+            "Run supports 1 or 2 writers"
+        );
+        let lcp = prompts
+            .iter()
+            .map(|a| {
+                prompts
+                    .iter()
+                    .map(|b| {
+                        a.text
+                            .chars()
+                            .zip(b.text.chars())
+                            .take_while(|(x, y)| x == y)
+                            .count()
+                    })
+                    .collect()
+            })
+            .collect();
+        let min_seen = (0..prompts.len()).map(|_| AtomicUsize::new(0)).collect();
+        let min_seen_by_tenant = (0..prompts.len())
+            .map(|_| std::array::from_fn(|_| AtomicUsize::new(0)))
+            .collect();
+        let min_step = (0..writers.len()).map(|_| AtomicUsize::new(0)).collect();
+        Self {
+            tree,
+            prompts,
+            lcp,
+            writers,
+            monotonic,
+            min_seen,
+            min_seen_by_tenant,
+            min_step,
+            beside: AtomicUsize::new(0),
+            over: AtomicBool::new(false),
+        }
+    }
+
+    fn floors(&self, p: usize) -> Floors {
+        if !self.monotonic {
+            return Floors::ZERO;
+        }
+        Floors {
+            len: self.min_seen[p].load(SeqCst),
+            by_tenant: std::array::from_fn(|slot| self.min_seen_by_tenant[p][slot].load(SeqCst)),
+            by_writer: std::array::from_fn(|w| self.min_step.get(w).map_or(0, |a| a.load(SeqCst))),
+        }
+    }
+
+    fn record_monotonic(&self, p: usize, answer: &Answer) {
+        let (len, matched) = (answer.0, &answer.2);
+        if !self.monotonic || len == 0 || len > self.prompts[p].chars {
+            return;
+        }
+        let mut mask = 0u8;
+        for holder in matched {
+            if let Some(bit) = self.holder_bit(holder) {
+                mask |= bit;
+            }
+        }
+        for (q, &shared) in self.lcp[p].iter().enumerate() {
+            let bound = len.min(shared);
+            if bound > 0 {
+                self.min_seen[q].fetch_max(bound, SeqCst);
+                for (slot, floor) in self.min_seen_by_tenant[q].iter().enumerate() {
+                    if (mask & (1u8 << slot)) != 0 {
+                        floor.fetch_max(bound, SeqCst);
+                    }
+                }
+            }
+        }
+        // Each writer executes steps sequentially; observing the full leaf of its first step `k`
+        // reaching `len` proves step `k` is published, while any shorter hit proves step `k - 1`.
+        for (w, writer) in self.writers.iter().enumerate() {
+            for own in 0..2 {
+                if (mask & (1u8 << (w * 2 + own))) == 0 {
+                    continue;
+                }
+                if let Some(k) = (1..writer.held.len()).find(|&s| writer.held[s][p][own] >= len) {
+                    let full_leaf = writer.inserted_prompt[k]
+                        .is_some_and(|(q, _)| len == self.prompts[q].chars);
+                    let proven = if full_leaf { k } else { k - 1 };
+                    if proven > 0 {
+                        self.min_step[w].fetch_max(proven, SeqCst);
+                    }
+                }
+            }
+        }
+    }
+
+    fn peer_progress(&self, peer: usize) -> usize {
+        self.writers[peer]
+            .done
+            .load(SeqCst)
+            .max(self.min_step[peer].load(SeqCst))
+    }
+
+    fn steps(&self, of: impl Fn(&Writer) -> &AtomicUsize) -> Vec<usize> {
+        self.writers.iter().map(|w| of(w).load(SeqCst)).collect()
+    }
+
+    fn write(&self, me: usize) {
+        let writer = &self.writers[me];
+        let multi_writer = self.writers.len() > 1;
+        for (k, &step) in writer.script.iter().enumerate() {
+            match step {
+                Step::MatchAndInsert(p, own) => {
+                    let floors = self.floors(p);
+                    let first = self.steps(|w| &w.done);
+                    let mut callback_hit: Option<(Answer, Vec<usize>)> = None;
+                    let returned = self.tree.match_and_insert(&self.prompts[p], |matched| {
+                        assert!(callback_hit.is_none(), "select called more than once");
+                        let last = self.steps(|w| &w.begun);
+                        self.record_monotonic(p, &matched);
+                        callback_hit = Some((matched, last));
+                        if multi_writer {
+                            writer.seen_before[k + 1].store(self.peer_progress(1 - me), SeqCst);
+                        }
+                        writer.begun.store(k + 1, SeqCst);
+                        Some(&*writer.tenants[own])
+                    });
+                    writer.done.store(k + 1, SeqCst);
+                    assert!(callback_hit.is_some(), "select callback did not run");
+                    if let Some((cb_answer, last)) = callback_hit {
+                        assert_eq!(
+                            returned, cb_answer,
+                            "match_and_insert return differed from select callback"
+                        );
+                        self.check(p, &first, &last, floors, &returned);
+                    }
+                }
+                _ => {
+                    if multi_writer {
+                        writer.seen_before[k + 1].store(self.peer_progress(1 - me), SeqCst);
+                    }
+                    writer.begun.store(k + 1, SeqCst);
+                    self.tree
+                        .apply(step, &self.prompts, &writer.tenants, multi_writer);
+                    writer.done.store(k + 1, SeqCst);
+                }
+            }
+        }
+    }
+
+    fn read(&self, mut rng: Rng) {
+        let mut over = false;
+        while !over {
+            over = self.over.load(SeqCst);
+            let p = rng.below(self.prompts.len());
+            let floors = self.floors(p);
+            let first = self.steps(|w| &w.done);
+            let insert_for = rng.chance(1, 2).then_some(None);
+            let unaligned = rng.chance(1, 4);
+            let answer = self.tree.hit(&self.prompts[p], insert_for, unaligned);
+            let last = self.steps(|w| &w.begun);
+            self.record_monotonic(p, &answer);
+            self.check(p, &first, &last, floors, &answer);
+            if last == first {
+                thread::yield_now();
+            } else {
+                self.beside.fetch_add(1, SeqCst);
+            }
+        }
+    }
+
+    fn holder_bit(&self, id: &TenantId) -> Option<u8> {
+        for (w, writer) in self.writers.iter().enumerate() {
+            for (own, holder) in writer.tenants.iter().enumerate() {
+                if holder == id {
+                    return Some(1u8 << (w * 2 + own));
+                }
+            }
+        }
+        None
+    }
+
+    fn validate(
+        &self,
+        p: usize,
+        first: &[usize],
+        last: &[usize],
+        floors: Floors,
+        answer: &Answer,
+    ) -> Result<(), String> {
+        let (floor, tenant_floors, step_floors) = (floors.len, floors.by_tenant, floors.by_writer);
+        let (len, tenant, matched) = (answer.0, &answer.1, &answer.2);
+        let prompt = &self.prompts[p].text;
+        if self.monotonic && len < floor {
+            return Err(format!(
+                "monotonic regression on {prompt:?}: returned {len} < prior completed {floor}"
+            ));
+        }
+        let mut returned_mask = 0u8;
+        if len == 0 {
+            if !matched.is_empty() {
+                return Err(format!(
+                    "zero-length match for {prompt:?} listed {matched:?}"
+                ));
+            }
+            if matches!(self.tree, TreeKind::Token(_)) && tenant.as_ref() != "empty" {
+                return Err(format!(
+                    "TokenTree zero-length miss for {prompt:?} named {tenant} instead of \"empty\""
+                ));
+            }
+        } else {
+            if matched.is_empty() || tenant.as_ref() == "empty" {
+                return Err(format!(
+                    "positive match ({len} units of {prompt:?}) returned empty holder: tenant={tenant}, matched={matched:?}"
+                ));
+            }
+            if !matched.contains(tenant) {
+                return Err(format!(
+                    "named tenant {tenant} missing from matched_tenants {matched:?} ({len} units of {prompt:?})"
+                ));
+            }
+            for holder in matched {
+                let Some(bit) = self.holder_bit(holder) else {
+                    return Err(format!("unknown holder {holder} for {prompt:?}"));
+                };
+                if (returned_mask & bit) != 0 {
+                    return Err(format!(
+                        "duplicate holder {holder} in matched_tenants {matched:?} for {prompt:?}"
+                    ));
+                }
+                returned_mask |= bit;
+            }
+            if self.monotonic {
+                for (slot, &bound) in tenant_floors.iter().enumerate() {
+                    if bound >= len && (returned_mask & (1u8 << slot)) == 0 {
+                        return Err(format!(
+                            "monotonic holder regression on {prompt:?}: slot {slot} seen at >= {bound} units missing from {matched:?} at {len} units"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let eff_first: Vec<usize> = first
+            .iter()
+            .enumerate()
+            .map(|(w, &f)| {
+                if self.monotonic {
+                    f.max(step_floors[w])
+                } else {
+                    f
+                }
+            })
+            .collect();
+
+        let mut shortest = usize::MAX;
+        let mut longest = 0usize;
+        let mut always_mask = (1u8 << (self.writers.len() * 2)) - 1;
+        let mut root_allowed = 0u8;
+        let mut empty_root_reachable = false;
+        let mut miss_coords: Vec<[usize; 2]> = Vec::new();
+        let mut reachable = 0usize;
+        // Per-`Clear`-epoch `(clear_epoch, shortest, longest, allowed_holders)`.
+        let mut epochs: Vec<(usize, usize, usize, u8)> = Vec::new();
+
+        let mut visit = |coords: &[usize]| {
+            reachable += 1;
+            let mut best = 0usize;
+            let mut mask = 0u8;
+            let mut state_root_mask = 0u8;
+            let mut clear_epoch = 0usize;
+            for (w, &s) in coords.iter().enumerate() {
+                let row = self.writers[w].held[s][p];
+                best = best.max(row[0]).max(row[1]);
+                if row[0] >= len {
+                    mask |= 1u8 << (w * 2);
+                }
+                if row[1] >= len {
+                    mask |= 1u8 << (w * 2 + 1);
+                }
+                let root_row = self.writers[w].root_held[s];
+                if root_row[0] {
+                    state_root_mask |= 1u8 << (w * 2);
+                }
+                if root_row[1] {
+                    state_root_mask |= 1u8 << (w * 2 + 1);
+                }
+                clear_epoch += self.writers[w].clear_epoch[s];
+            }
+            // An inserting writer may attach to existing shared prefixes before publishing its leaf;
+            // a zero-length StringTree miss reads root after observing no matching child, so its
+            // named tenant comes from a state at or after a miss-capable state or removal.
+            let mut allowed = mask;
+            let mut inflight_root = 0u8;
+            let mut min_after_removes = 0usize;
+            for (w, &s) in coords.iter().enumerate() {
+                let row = self.writers[w].held[s][p];
+                let mut after_w = row[0].max(row[1]);
+                if s < last[w] {
+                    let peer_ok = self.writers.len() == 1
+                        || coords[1 - w] >= self.writers[w].seen_before[s + 1].load(SeqCst);
+                    if peer_ok {
+                        let next_row = self.writers[w].held[s + 1][p];
+                        if self.writers[w].inserts[s + 1] {
+                            if next_row[0] >= len {
+                                allowed |= 1u8 << (w * 2);
+                            }
+                            if next_row[1] >= len {
+                                allowed |= 1u8 << (w * 2 + 1);
+                            }
+                            let next_root = self.writers[w].root_held[s + 1];
+                            if next_root[0] {
+                                inflight_root |= 1u8 << (w * 2);
+                            }
+                            if next_root[1] {
+                                inflight_root |= 1u8 << (w * 2 + 1);
+                            }
+                        } else {
+                            after_w = next_row[0].max(next_row[1]);
+                        }
+                    }
+                }
+                min_after_removes = min_after_removes.max(after_w);
+            }
+            let c = [coords[0], coords.get(1).copied().unwrap_or(0)];
+            let mut at_or_after_miss = miss_coords.iter().any(|m| m[0] <= c[0] && m[1] <= c[1]);
+            if (best == 0 || min_after_removes == 0) && !at_or_after_miss {
+                miss_coords.push(c);
+                at_or_after_miss = true;
+            }
+            if at_or_after_miss {
+                root_allowed |= state_root_mask | inflight_root;
+                empty_root_reachable |= state_root_mask == 0;
+            }
+            shortest = shortest.min(best);
+            longest = longest.max(best);
+            always_mask &= mask;
+            if let Some(entry) = epochs.iter_mut().find(|e| e.0 == clear_epoch) {
+                entry.1 = entry.1.min(best);
+                entry.2 = entry.2.max(best);
+                entry.3 |= allowed;
+            } else {
+                epochs.push((clear_epoch, best, best, allowed));
+            }
+        };
+
+        if self.writers.len() == 1 {
+            if eff_first[0] <= last[0] {
+                for s0 in eff_first[0]..=last[0] {
+                    visit(&[s0]);
+                }
+            }
+        } else if eff_first[0] <= last[0] && eff_first[1] <= last[1] {
+            let (w0, w1) = (&self.writers[0], &self.writers[1]);
+            for (o0, seen0) in w0.seen_before[eff_first[0]..=last[0]].iter().enumerate() {
+                let s0 = eff_first[0] + o0;
+                let req1 = seen0.load(SeqCst);
+                for (o1, seen1) in w1.seen_before[eff_first[1]..=last[1]].iter().enumerate() {
+                    let s1 = eff_first[1] + o1;
+                    if s1 >= req1 && s0 >= seen1.load(SeqCst) {
+                        visit(&[s0, s1]);
+                    }
+                }
+            }
+        }
+
+        if reachable == 0 {
+            return Err(format!(
+                "no reachable combined state for {prompt:?} in {eff_first:?}..={last:?}"
+            ));
+        }
+
+        if len == 0 && matches!(self.tree, TreeKind::Text(_)) {
+            if tenant.as_ref() == "empty" {
+                if !empty_root_reachable {
+                    return Err(format!(
+                        "StringTree miss for {prompt:?} returned \"empty\" while root stayed non-empty in {eff_first:?}..={last:?}"
+                    ));
+                }
+            } else {
+                let allowed_root = self
+                    .holder_bit(tenant)
+                    .is_some_and(|bit| (root_allowed & bit) != 0);
+                if !allowed_root {
+                    return Err(format!(
+                        "StringTree miss for {prompt:?} named {tenant} absent from root in {eff_first:?}..={last:?}"
+                    ));
+                }
+            }
+        }
+
+        if !(shortest <= len && len <= longest) {
+            return Err(format!(
+                "{len} units of {prompt:?}: reachable {shortest}..={longest}, steps {eff_first:?}..={last:?}"
+            ));
+        }
+        let same_epoch_ok = epochs.iter().any(|&(_, e_short, e_long, e_allowed)| {
+            e_short <= len && len <= e_long && (returned_mask & !e_allowed) == 0
+        });
+        if !same_epoch_ok {
+            return Err(format!(
+                "no single Clear epoch covered {len} units / {matched:?} of {prompt:?}, steps {eff_first:?}..={last:?}"
+            ));
+        }
+        if len > 0 && (always_mask & !returned_mask) != 0 {
+            return Err(format!(
+                "always-present holder missing from {matched:?} (always_mask={always_mask:#b}, returned={returned_mask:#b}) at {len} units of {prompt:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check(&self, p: usize, first: &[usize], last: &[usize], floors: Floors, answer: &Answer) {
+        if let Err(err) = self.validate(p, first, last, floors, answer) {
+            assert_eq!(err, "");
+        }
+    }
+}
+
+fn hits_beside(make_tree: fn() -> TreeKind, writer_count: usize, workload: Workload) {
+    let mut beside = 0;
+    for round in 0..ROUNDS {
+        let mut rng = Rng::new(round + 1);
+        let prompts = prompts();
+        let tree = make_tree();
+        let live_cutoff = tree.next_live_cutoff();
+        let writers = (0..writer_count)
+            .map(|name| {
+                Writer::new(
+                    name,
+                    workload,
+                    live_cutoff,
+                    &prompts,
+                    &mut rng,
+                    writer_count > 1,
+                )
+            })
+            .collect();
+        let run = Run::new(
+            tree,
+            prompts,
+            writers,
+            matches!(workload, Workload::Inserts),
+        );
+        let go = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let _stop = StopOnDrop(&run.over);
+            let _release = StopOnDrop(&go);
+            let (run, go) = (&run, &go);
+            for reader in 0..READERS as u64 {
+                scope.spawn(move || run.read(Rng::new((round + 1) << 8 | reader)));
+            }
+            let peers: Vec<_> = (0..writer_count.saturating_sub(1))
+                .map(|me| {
+                    scope.spawn(move || {
+                        while !go.load(SeqCst) {
+                            thread::yield_now();
+                        }
+                        if !run.over.load(SeqCst) {
+                            run.write(me);
+                        }
+                    })
+                })
+                .collect();
+            go.store(true, SeqCst);
+            run.write(writer_count - 1);
+            let failed = peers.into_iter().filter_map(|w| w.join().err()).count();
+            drop(_stop);
+            assert_eq!(failed, 0, "a writer's hit failed walk invariants");
+        });
+        let ends = vec![STEPS; writer_count];
+        for p in 0..run.prompts.len() {
+            for insert_for in [None, Some(None)] {
+                let floors = run.floors(p);
+                let answer = run.tree.hit(&run.prompts[p], insert_for, false);
+                run.record_monotonic(p, &answer);
+                run.check(p, &ends, &ends, floors, &answer);
+            }
+        }
+        beside += run.beside.load(SeqCst);
+    }
+    let parallel = thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 1);
+    assert!(beside > 0 || !parallel, "no reader hit overlapped a step");
+}
+
+fn check_idle_cutoff(make_tree: fn() -> TreeKind) {
+    let probes: Vec<Prompt> = ["abcdefgh", "abcdefxy", "abz", "mnop", "qwerty"]
+        .into_iter()
+        .map(String::from)
+        .map(make_prompt)
+        .collect();
+    let old = TenantId::from("old");
+    let fresh = TenantId::from("fresh");
+    let newest = TenantId::from("newest");
+    let pair = [old.clone(), fresh.clone()];
+
+    for round in 0..16u64 {
+        let tree = make_tree();
+        for p in [0, 3] {
+            tree.apply(Step::Insert(p, 0), &probes, &pair, false);
+        }
+        let cutoff = match &tree {
+            TreeKind::Text(_) => StringTree::next_stamp(),
+            TreeKind::Token(_) => TokenTree::next_stamp(),
+        };
+        for p in [1, 2] {
+            tree.apply(Step::Insert(p, 1), &probes, &pair, false);
+        }
+        // Readers hit only `fresh` leaves so they never refresh idle `old` leaves during the pass.
+        let over = AtomicBool::new(false);
+        let started = AtomicUsize::new(0);
+        let exited = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let _stop = StopOnDrop(&over);
+            let (tree, probes, fresh) = (&tree, &probes, &fresh);
+            let (over, started, exited) = (&over, &started, &exited);
+            for r in 0..READERS as u64 {
+                scope.spawn(move || {
+                    let _done = IncOnDrop(exited);
+                    let mut rng = Rng::new((round + 1) << 10 | r);
+                    let mut first_hit = true;
+                    loop {
+                        let (p, want) = if rng.chance(1, 2) { (1, 8) } else { (2, 3) };
+                        let insert_for = rng.chance(1, 2).then_some(None);
+                        let (len, tenant, matched) =
+                            tree.hit(&probes[p], insert_for, rng.chance(1, 4));
+                        assert_eq!(len, want, "fresh len changed during evict_idle");
+                        assert_eq!(tenant, *fresh);
+                        assert_eq!(matched, vec![fresh.clone()]);
+                        if first_hit {
+                            first_hit = false;
+                            started.fetch_add(1, SeqCst);
+                        }
+                        if over.load(SeqCst) {
+                            break;
+                        }
+                    }
+                });
+            }
+            while started.load(SeqCst) == 0 && exited.load(SeqCst) < READERS {
+                thread::yield_now();
+            }
+            tree.apply(Step::EvictIdle(cutoff), probes, &pair, false);
+        });
+        for insert_for in [None, Some(None)] {
+            let (len, tenant, matched) = tree.hit(&probes[0], insert_for, false);
+            assert_eq!(len, 6, "idle tail of {:?} must be evicted", probes[0].text);
+            if matches!(tree, TreeKind::Text(_)) {
+                assert_eq!(tenant, fresh);
+                assert_eq!(matched, vec![fresh.clone()]);
+            } else {
+                assert!(matched.contains(&fresh));
+                assert!(
+                    matched.contains(&tenant),
+                    "named tenant {tenant} missing from matched_tenants {matched:?}"
+                );
+                assert!(
+                    matched.iter().all(|h| *h == fresh || *h == old)
+                        && matched.len() <= 2
+                        && (matched.len() < 2 || matched[0] != matched[1]),
+                    "unexpected or duplicate holders in raced matched_tenants {matched:?}"
+                );
+            }
+            for (p, want) in [(1, 8), (2, 3)] {
+                let (len, tenant, matched) = tree.hit(&probes[p], insert_for, false);
+                assert_eq!(len, want, "raced fresh len for {:?}", probes[p].text);
+                assert_eq!(tenant, fresh);
+                assert_eq!(matched, vec![fresh.clone()]);
+            }
+            let (len, _, matched) = tree.hit(&probes[3], insert_for, false);
+            assert_eq!(len, 0, "idle {:?} must be evicted", probes[3].text);
+            assert!(matched.is_empty());
+        }
+
+        // Quiet pass: `old` is never refreshed, so only `fresh` remains on shared prefixes.
+        let quiet = make_tree();
+        for p in [0, 3] {
+            quiet.apply(Step::Insert(p, 0), &probes, &pair, false);
+        }
+        let quiet_cutoff = match &quiet {
+            TreeKind::Text(_) => StringTree::next_stamp(),
+            TreeKind::Token(_) => TokenTree::next_stamp(),
+        };
+        for p in [1, 2] {
+            quiet.apply(Step::Insert(p, 1), &probes, &pair, false);
+        }
+        quiet.apply(Step::EvictIdle(quiet_cutoff), &probes, &pair, false);
+        for (p, want) in [(0, 6), (1, 8), (2, 3), (3, 0)] {
+            for insert_for in [None, Some(None)] {
+                let (len, tenant, matched) = quiet.hit(&probes[p], insert_for, false);
+                assert_eq!(len, want, "post-evict_idle len for {:?}", probes[p].text);
+                if want == 0 {
+                    assert!(matched.is_empty());
+                } else {
+                    assert_eq!(tenant, fresh);
+                    assert_eq!(matched, vec![fresh.clone()]);
+                }
+            }
+        }
+        // Inspect the exact stored leaf stamp so `<` vs `<=` is deterministic under parallel tests.
+        let newest_pair = [newest.clone(), fresh.clone()];
+        quiet.apply(Step::Insert(4, 0), &probes, &newest_pair, false);
+        let stored_stamp = quiet.leaf_stamp(&probes[4], &newest);
+        assert!(stored_stamp.is_some(), "missing leaf stamp for newest");
+        if let Some(exact) = stored_stamp {
+            quiet.apply(Step::EvictIdle(exact), &probes, &newest_pair, false);
+            assert_eq!(
+                quiet.leaf_stamp(&probes[4], &newest),
+                Some(exact),
+                "entry at exact cutoff stamp must survive evict_idle"
+            );
+            let (len, tenant, matched) = quiet.hit(&probes[4], None, false);
+            assert_eq!(
+                (len, tenant, matched),
+                (6, newest.clone(), vec![newest.clone()]),
+                "surviving entry must still match"
+            );
+            let post_hit_stamp = quiet.leaf_stamp(&probes[4], &newest);
+            assert!(
+                post_hit_stamp.is_some(),
+                "missing post-hit leaf stamp for newest"
+            );
+            if let Some(after_hit) = post_hit_stamp {
+                quiet.apply(
+                    Step::EvictIdle(after_hit.saturating_add(1)),
+                    &probes,
+                    &newest_pair,
+                    false,
+                );
+                let (len, _, matched) = quiet.hit(&probes[4], None, false);
+                assert_eq!(len, 0, "entry below cutoff must be evicted");
+                assert!(matched.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn string_tree_hits_beside_two_inserting_writers_satisfy_walk_invariants() {
+    hits_beside(|| TreeKind::Text(StringTree::new()), 2, Workload::Inserts);
+}
+
+#[test]
+fn token_tree_hits_beside_two_inserting_writers_satisfy_walk_invariants() {
+    hits_beside(|| TreeKind::Token(TokenTree::new()), 2, Workload::Inserts);
+}
+
+#[test]
+fn string_tree_hits_beside_two_removing_writers_stay_in_window() {
+    hits_beside(
+        || TreeKind::Text(StringTree::new()),
+        2,
+        Workload::OwnRemovals,
+    );
+}
+
+#[test]
+fn token_tree_hits_beside_two_removing_writers_stay_in_window() {
+    hits_beside(
+        || TreeKind::Token(TokenTree::new()),
+        2,
+        Workload::OwnRemovals,
+    );
+}
+
+#[test]
+fn string_tree_hits_beside_evictions_clears_and_idle_passes_stay_in_window() {
+    hits_beside(
+        || TreeKind::Text(StringTree::new()),
+        1,
+        Workload::RemovalsOfAll,
+    );
+}
+
+#[test]
+fn token_tree_hits_beside_evictions_clears_and_idle_passes_stay_in_window() {
+    hits_beside(
+        || TreeKind::Token(TokenTree::new()),
+        1,
+        Workload::RemovalsOfAll,
+    );
+}
+
+#[test]
+fn idle_pass_cutoff_evicts_older_and_preserves_live_entries_beside_readers() {
+    check_idle_cutoff(|| TreeKind::Text(StringTree::new()));
+    check_idle_cutoff(|| TreeKind::Token(TokenTree::new()));
+}
+
+#[test]
+fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
+    let ps = prompts();
+    let idx = |name: &str| {
+        let i = ps.iter().position(|p| p.text == name).unwrap_or(0);
+        assert_eq!(ps[i].text, name);
+        i
+    };
+    let (abcq, abcdefgh, abcdefxy, abz) =
+        (idx("abcq"), idx("abcdefgh"), idx("abcdefxy"), idx("abz"));
+    let (phi, sigma, lam, m) = (idx("abcφz"), idx("abcσz"), idx("abcλz"), idx("m"));
+    let empty = TenantId::from("empty");
+    let foreign = TenantId::from("foreign");
+    let both_trees: [fn() -> TreeKind; 2] = [
+        || TreeKind::Text(StringTree::new()),
+        || TreeKind::Token(TokenTree::new()),
+    ];
+    let val =
+        |run: &Run, p, first: &[usize], last: &[usize], len, t: &TenantId, hs: &[&TenantId]| {
+            run.validate(
+                p,
+                first,
+                last,
+                Floors::ZERO,
+                &(len, t.clone(), hs.iter().map(|h| (*h).clone()).collect()),
+            )
+        };
+    let one_w = |make: fn() -> TreeKind, script, mono| {
+        let w = Writer::from_script(0, script, 1, &ps, false);
+        Run::new(make(), prompts(), vec![w], mono)
+    };
+    let two_w = |make: fn() -> TreeKind, s0, s1, seen0: &[usize], seen1: &[usize], mono| {
+        let w0 = Writer::from_script(0, s0, 1, &ps, true);
+        let w1 = Writer::from_script(1, s1, 1, &ps, true);
+        for (i, &v) in seen0.iter().enumerate() {
+            w0.seen_before[i + 1].store(v, SeqCst);
+        }
+        for (i, &v) in seen1.iter().enumerate() {
+            w1.seen_before[i + 1].store(v, SeqCst);
+        }
+        Run::new(make(), prompts(), vec![w0, w1], mono)
+    };
+
+    for make in both_trees {
+        // Structural holder, miss, and quiesced exactness checks.
+        let basic = one_w(
+            make,
+            vec![Step::Insert(lam, 0), Step::Insert(lam, 1)],
+            false,
+        );
+        let (t0, t1) = (&basic.writers[0].tenants[0], &basic.writers[0].tenants[1]);
+        assert!(val(&basic, m, &[0], &[1], 0, &empty, &[t0]).is_err());
+        assert!(val(&basic, lam, &[1], &[1], 5, &empty, &[t0]).is_err());
+        assert!(val(&basic, lam, &[1], &[1], 5, t0, &[]).is_err());
+        assert!(val(&basic, lam, &[1], &[1], 5, t0, &[t1]).is_err());
+        assert!(val(&basic, lam, &[1], &[1], 5, &foreign, &[&foreign]).is_err());
+        assert!(val(&basic, lam, &[1], &[1], 5, t0, &[t0, t0]).is_err());
+        // Quiesced exactness at [2]..=[2]: exact length and full holder set required.
+        assert!(val(&basic, lam, &[2], &[2], 4, t0, &[t0, t1]).is_err());
+        assert!(val(&basic, lam, &[2], &[2], 5, t0, &[t0]).is_err());
+        assert!(val(&basic, lam, &[2], &[2], 5, t0, &[t0, t1]).is_ok());
+
+        // Miss-tenant checks on both trees.
+        let miss = one_w(make, vec![Step::Insert(lam, 0), Step::Clear], false);
+        let (mt0, mt1) = (&miss.writers[0].tenants[0], &miss.writers[0].tenants[1]);
+        if matches!(miss.tree, TreeKind::Text(_)) {
+            assert!(val(&miss, m, &[1], &[1], 0, &empty, &[]).is_err());
+            assert!(val(&miss, m, &[1], &[1], 0, mt1, &[]).is_err());
+            assert!(val(&miss, m, &[1], &[1], 0, mt0, &[]).is_ok());
+            assert!(val(&miss, m, &[1], &[2], 0, &empty, &[]).is_ok());
+            // Root candidates on a StringTree zero-length miss exclude tenants already removed
+            // before any miss-capable state or removal transition becomes reachable.
+            let miss_scope = one_w(
+                make,
+                vec![
+                    Step::Insert(lam, 0),
+                    Step::Insert(lam, 1),
+                    Step::Remove(0),
+                    Step::Remove(1),
+                ],
+                false,
+            );
+            let (ms0, ms1) = (
+                &miss_scope.writers[0].tenants[0],
+                &miss_scope.writers[0].tenants[1],
+            );
+            assert!(val(&miss_scope, lam, &[1], &[4], 0, ms0, &[]).is_err());
+            assert!(val(&miss_scope, lam, &[1], &[4], 0, ms1, &[]).is_ok());
+            assert!(val(&miss_scope, lam, &[1], &[4], 0, &empty, &[]).is_ok());
+        } else {
+            assert!(val(&miss, m, &[1], &[1], 0, mt0, &[]).is_err());
+            assert!(val(&miss, m, &[1], &[1], 0, &empty, &[]).is_ok());
+        }
+
+        // Happens-before window reachability (`seen_before`) and `always_mask`.
+        let hb = two_w(
+            make,
+            vec![Step::Insert(abcdefgh, 0)],
+            vec![Step::Insert(abcq, 0)],
+            &[],
+            &[1],
+            true,
+        );
+        let (hb_w0, hb_w1) = (&hb.writers[0].tenants[0], &hb.writers[1].tenants[0]);
+        assert!(val(&hb, abcdefxy, &[0, 1], &[1, 1], 3, hb_w1, &[hb_w1]).is_err());
+        assert!(val(&hb, abcdefxy, &[0, 1], &[1, 1], 6, hb_w0, &[hb_w0]).is_ok());
+        let always = two_w(
+            make,
+            vec![Step::Insert(lam, 0), Step::Insert(lam, 1)],
+            vec![Step::Insert(lam, 0)],
+            &[],
+            &[],
+            false,
+        );
+        let (al_w0_t0, al_w1_t0) = (&always.writers[0].tenants[0], &always.writers[1].tenants[0]);
+        assert!(val(&always, lam, &[1, 1], &[2, 1], 5, al_w1_t0, &[al_w1_t0]).is_err());
+        assert!(val(
+            &always,
+            lam,
+            &[1, 1],
+            &[2, 1],
+            5,
+            al_w1_t0,
+            &[al_w0_t0, al_w1_t0]
+        )
+        .is_ok());
+
+        // Same-Clear-epoch non-fabrication: pre-Clear holder cannot pair with post-Clear length
+        // or post-Clear holder across [1]..=[3].
+        let epoch = one_w(
+            make,
+            vec![Step::Insert(abcq, 0), Step::Clear, Step::Insert(lam, 1)],
+            false,
+        );
+        let (et0, et1) = (&epoch.writers[0].tenants[0], &epoch.writers[0].tenants[1]);
+        assert!(val(&epoch, lam, &[1], &[3], 5, et0, &[et0]).is_err());
+        assert!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0, et1]).is_err());
+        assert!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0]).is_ok());
+        assert!(val(&epoch, lam, &[1], &[3], 0, &empty, &[]).is_ok());
+        assert!(val(&epoch, lam, &[1], &[3], 5, et1, &[et1]).is_ok());
+
+        // Monotonic insert-only floors: immediate publication, per-tenant LCP retention,
+        // zero-LCP writer step floor into `eff_first`, and `peer_progress` into `seen_before`.
+        let imm = one_w(make, vec![Step::Insert(phi, 0)], true);
+        let im_t0 = &imm.writers[0].tenants[0];
+        let r1_floors = imm.floors(phi);
+        let r1_hit = (5, im_t0.clone(), vec![im_t0.clone()]);
+        imm.record_monotonic(phi, &r1_hit);
+        let r2_floors = imm.floors(phi);
+        assert!(imm
+            .validate(phi, &[0], &[1], r2_floors, &(0, empty.clone(), vec![]))
+            .is_err());
+        assert!(imm.validate(phi, &[0], &[1], r1_floors, &r1_hit).is_ok());
+
+        let mono = one_w(make, vec![Step::Insert(phi, 0), Step::Insert(lam, 1)], true);
+        let (mn0, mn1) = (&mono.writers[0].tenants[0], &mono.writers[0].tenants[1]);
+        let pair_hit = (3, mn1.clone(), vec![mn1.clone(), mn0.clone()]);
+        mono.record_monotonic(sigma, &pair_hit);
+        let m_floors = mono.floors(sigma);
+        assert!(mono
+            .validate(
+                sigma,
+                &[1],
+                &[2],
+                m_floors,
+                &(3, mn1.clone(), vec![mn1.clone()])
+            )
+            .is_err());
+        assert!(mono
+            .validate(sigma, &[1], &[2], m_floors, &pair_hit)
+            .is_ok());
+
+        let zero_lcp = two_w(
+            make,
+            vec![Step::Insert(abz, 0)],
+            vec![Step::Insert(abcq, 0), Step::Insert(m, 1)],
+            &[],
+            &[],
+            true,
+        );
+        let (zl_w0, zl_w1_t0, zl_w1_t1) = (
+            &zero_lcp.writers[0].tenants[0],
+            &zero_lcp.writers[1].tenants[0],
+            &zero_lcp.writers[1].tenants[1],
+        );
+        zero_lcp.record_monotonic(m, &(1, zl_w1_t1.clone(), vec![zl_w1_t1.clone()]));
+        let zl_floors = zero_lcp.floors(abcq);
+        assert_eq!(
+            (zl_floors.len, zl_floors.by_tenant, zl_floors.by_writer),
+            (0, [0; 4], [0, 2])
+        );
+        assert!(zero_lcp
+            .validate(
+                abcq,
+                &[0, 0],
+                &[1, 2],
+                zl_floors,
+                &(2, zl_w0.clone(), vec![zl_w0.clone()])
+            )
+            .is_err());
+        assert!(zero_lcp
+            .validate(
+                abcq,
+                &[0, 0],
+                &[1, 2],
+                zl_floors,
+                &(4, zl_w1_t0.clone(), vec![zl_w1_t0.clone()])
+            )
+            .is_ok());
+
+        let peer = two_w(
+            make,
+            vec![Step::Insert(abcdefgh, 0)],
+            vec![Step::Insert(abcq, 0)],
+            &[],
+            &[],
+            true,
+        );
+        let (p_w0, p_w1) = (&peer.writers[0].tenants[0], &peer.writers[1].tenants[0]);
+        peer.record_monotonic(abcdefgh, &(8, p_w0.clone(), vec![p_w0.clone()]));
+        assert_eq!(peer.writers[0].done.load(SeqCst), 0);
+        assert_eq!(peer.peer_progress(0), 1);
+        peer.writers[1].seen_before[1].store(peer.peer_progress(0), SeqCst);
+        assert!(val(&peer, abcdefxy, &[0, 1], &[1, 1], 3, p_w1, &[p_w1]).is_err());
+        assert!(val(&peer, abcdefxy, &[0, 1], &[1, 1], 6, p_w0, &[p_w0]).is_ok());
+    }
+}
