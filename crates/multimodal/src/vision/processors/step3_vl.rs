@@ -22,6 +22,14 @@ use crate::{
 pub(crate) const IMAGE_SIZE: u32 = 728;
 pub(crate) const PATCH_SIZE: u32 = 504;
 const MAX_IMAGE_SIZE: u32 = 3024;
+const NORM_MEAN: [f64; 3] = CLIP_MEAN;
+const NORM_STD: [f64; 3] = CLIP_STD;
+const NORM_MEAN_F32: [f32; 3] = [
+    NORM_MEAN[0] as f32,
+    NORM_MEAN[1] as f32,
+    NORM_MEAN[2] as f32,
+];
+const NORM_STD_F32: [f32; 3] = [NORM_STD[0] as f32, NORM_STD[1] as f32, NORM_STD[2] as f32];
 /// The feature tokens of the global view.
 pub const IMAGE_FEATURE_TOKENS: usize = 169;
 pub const PATCH_FEATURE_TOKENS: usize = 81;
@@ -171,6 +179,8 @@ fn direct_crop_path_supported() -> bool {
     }
 }
 
+/// Bit-exact with `transforms::to_tensor_then_normalize_table`: keep the divide-subtract-divide
+/// order, as a reciprocal or FMA form changes `f32` bits.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
@@ -231,11 +241,9 @@ fn split_and_normalize_crop(
         clear_crop_margin(g, side, inside_w, inside_h);
         clear_crop_margin(b, side, inside_w, inside_h);
     }
-    let means = CLIP_MEAN.map(|m| m as f32);
-    let stds = CLIP_STD.map(|s| s as f32);
-    extend_normalized_channel(r, means[0], stds[0], crops);
-    extend_normalized_channel(g, means[1], stds[1], crops);
-    extend_normalized_channel(b, means[2], stds[2], crops);
+    extend_normalized_channel(r, NORM_MEAN_F32[0], NORM_STD_F32[0], crops);
+    extend_normalized_channel(g, NORM_MEAN_F32[1], NORM_STD_F32[1], crops);
+    extend_normalized_channel(b, NORM_MEAN_F32[2], NORM_STD_F32[2], crops);
 }
 
 impl Step3VLProcessor {
@@ -248,7 +256,7 @@ impl Step3VLProcessor {
         Self {
             enable_patch,
             inclusive_window: false,
-            table: transforms::to_tensor_then_normalize_table(&CLIP_MEAN, &CLIP_STD),
+            table: transforms::to_tensor_then_normalize_table(&NORM_MEAN, &NORM_STD),
         }
     }
 
@@ -395,7 +403,7 @@ impl Step3VLProcessor {
         cut_raw: &[u8],
         (cut_w, cut_h): (u32, u32),
         grid: CropGrid,
-        mut scratch: Option<&mut [u8]>,
+        scratch: Option<&mut [u8]>,
         crops: &mut Vec<f32>,
         newlines: &mut Vec<i64>,
     ) -> Result<(), TransformError> {
@@ -403,25 +411,20 @@ impl Step3VLProcessor {
         let columns = window_starts(grid.source.0, grid.window);
         let rows = window_starts(grid.source.1, grid.window);
         let side = PATCH_SIZE as usize;
-        let direct = use_direct
-            && grid.window == PATCH_SIZE
-            && scratch
-                .as_ref()
-                .is_some_and(|buf| buf.len() >= 3 * side * side);
+        let mut direct = scratch
+            .filter(|buf| use_direct && grid.window == PATCH_SIZE && buf.len() >= 3 * side * side);
         for (row, &y) in rows.iter().enumerate() {
             for (column, &x) in columns.iter().enumerate() {
-                if direct {
-                    if let Some(buf) = scratch.as_deref_mut() {
-                        split_and_normalize_crop(
-                            splitter,
-                            cut_raw,
-                            (cut_w as usize, cut_h as usize),
-                            (x as usize, y as usize),
-                            side,
-                            buf,
-                            crops,
-                        );
-                    }
+                if let Some(buf) = direct.as_deref_mut() {
+                    split_and_normalize_crop(
+                        splitter,
+                        cut_raw,
+                        (cut_w as usize, cut_h as usize),
+                        (x as usize, y as usize),
+                        side,
+                        buf,
+                        crops,
+                    );
                 } else {
                     let crop = transforms::crop_rgb_bytes(
                         cut_raw,
@@ -490,6 +493,8 @@ impl Step3VLProcessor {
             };
             let side = PATCH_SIZE as usize;
             let use_direct = direct_crop_path_supported();
+            // Deliberately fall back to the bit-identical scalar path on pool reserve refusal,
+            // matching the existing per-crop allocation path.
             let mut crop_scratch = (use_direct && grid.window == PATCH_SIZE)
                 .then(|| buffer_pool::try_take(3 * side * side).ok().map(PooledFrame))
                 .flatten();
@@ -514,11 +519,11 @@ impl VisionPreProcessor for Step3VLProcessor {
     }
 
     fn default_mean(&self) -> [f64; 3] {
-        CLIP_MEAN
+        NORM_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        CLIP_STD
+        NORM_STD
     }
 
     fn preprocess(
@@ -1037,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn pooled_cut_and_view_reuse_seeded_buffer_and_overwrite_all_crops() {
+    fn pooled_cut_view_and_crop_scratch_reuse_seeded_buffers() {
         use crate::{
             buffer_pool::{allocation_capacity, with_pool, BufferPool},
             test_support::lcg_bytes,
@@ -1272,20 +1277,25 @@ mod tests {
         let direct_supported = host_expects_direct_crop_path();
         let direct_count = || DIRECT_CROP_SPLIT_CALLS.with(std::cell::Cell::get);
 
-        // 1. Direct extend_normalized_channel check on a non-multiple-of-32 tail (32 + 5 bytes).
+        // 1. Direct extend_normalized_channel matches processor.table across all 3 channels x 256
+        // bytes and on a non-multiple-of-32 tail (32 + 5 bytes).
+        let all_bytes: Vec<u8> = (0..=255_u8).collect();
+        for c in 0..3 {
+            let mut ch_out = Vec::new();
+            extend_normalized_channel(&all_bytes, NORM_MEAN_F32[c], NORM_STD_F32[c], &mut ch_out);
+            let want: Vec<u32> = processor.table[c].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                ch_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want,
+                "channel {c} direct normalize must equal processor.table bit-for-bit"
+            );
+        }
         let tail_in: Vec<u8> = (0..37_u8).map(|i| i.wrapping_mul(7)).collect();
         let mut tail_out = Vec::new();
-        extend_normalized_channel(
-            &tail_in,
-            CLIP_MEAN[0] as f32,
-            CLIP_STD[0] as f32,
-            &mut tail_out,
-        );
+        extend_normalized_channel(&tail_in, NORM_MEAN_F32[0], NORM_STD_F32[0], &mut tail_out);
         let tail_want: Vec<u32> = tail_in
             .iter()
-            .map(|&b| {
-                ((f32::from(b) / 255.0_f32 - CLIP_MEAN[0] as f32) / CLIP_STD[0] as f32).to_bits()
-            })
+            .map(|&b| processor.table[0][usize::from(b)].to_bits())
             .collect();
         assert_eq!(
             tail_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -1475,48 +1485,60 @@ mod tests {
             0,
             "window != PATCH_SIZE must not enter direct splitter"
         );
+        assert_eq!(
+            win_crops.len(),
+            4 * 3 * side * side,
+            "fallback must still emit every planned crop"
+        );
+        assert_eq!(win_nl.len(), 4);
 
-        // 6. End-to-end poisoned-pool preprocess on 1920x1080: exact float bits match unpoisoned
-        // run, reuses seeded 1 MiB scratch, and increments counter by planned crop count on AVX2.
+        // 5b. Short scratch falls through to fallback and emits every planned crop.
+        let short_grid = CropGrid {
+            source: (1_008, 504),
+            window: PATCH_SIZE,
+            columns: 2,
+            rows: 1,
+        };
+        let short_raw = lcg_bytes(1_008 * 504 * 3, 41);
+        let mut short_buf = vec![0xA5_u8; scratch_len - 1];
+        let mut short_crops = Vec::new();
+        let mut short_nl = Vec::new();
+        let b_short = direct_count();
+        processor
+            .write_crops_with_splitter(
+                RgbSplitter::detect(),
+                true,
+                &short_raw,
+                (1_008, 504),
+                short_grid,
+                Some(&mut short_buf),
+                &mut short_crops,
+                &mut short_nl,
+            )
+            .expect("short scratch fallback ok");
+        assert_eq!(direct_count() - b_short, 0, "short scratch must use scalar");
+        assert_eq!(short_crops.len(), 2 * 3 * side * side);
+        assert_eq!(short_nl.len(), 2);
+
+        // 6. End-to-end poisoned-pool preprocess on exact 1008x1008 (zero resize takes):
+        // crop scratch is the sole byte-pool take, reusing the seeded 1 MiB frame directly.
         static POISON_CROP_POOL: BufferPool = BufferPool::new();
         static CLEAN_CROP_POOL: BufferPool = BufferPool::new();
-        let hd = DynamicImage::ImageRgb8(
-            RgbImage::from_raw(1_920, 1_080, lcg_bytes(1_920 * 1_080 * 3, 43)).expect("hd"),
+        let exact = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(1_008, 1_008, lcg_bytes(1_008 * 1_008 * 3, 43)).expect("exact"),
         );
-        let hd_grid = processor
-            .checked_plan(1_920, 1_080)
-            .expect("1080p plan")
-            .crops
-            .expect("1080p crops");
-        let hd_crops = hd_grid.columns * hd_grid.rows;
+        let exact_plan = processor
+            .checked_plan(1_008, 1_008)
+            .expect("1008x1008 plan");
+        assert!(exact_plan.square.is_none());
+        assert_eq!(exact_plan.view, (1_008, 1_008));
+        let exact_grid = exact_plan.crops.expect("1008x1008 crops");
+        assert_eq!(exact_grid.source, (1_008, 1_008));
+        let exact_crops = exact_grid.columns * exact_grid.rows;
         let clean_out = with_pool(&CLEAN_CROP_POOL, || {
-            on_caller(|| processor.preprocess(&[&hd]))
+            on_caller(|| processor.preprocess(&[&exact]))
         })
-        .expect("clean 1080p ok");
-        let seeded = vec![0xA5_u8; scratch_cap];
-        let seeded_ptr = seeded.as_ptr();
-        POISON_CROP_POOL.recycle(seeded);
-        assert_eq!(POISON_CROP_POOL.trim_if_quiet(), 0);
-        let b_hd = direct_count();
-        let hd_out = with_pool(&POISON_CROP_POOL, || {
-            on_caller(|| processor.preprocess(&[&hd]))
-        })
-        .expect("1080p preprocess ok");
-        let want_hd_calls = if direct_supported { hd_crops } else { 0 };
-        assert_eq!(
-            direct_count() - b_hd,
-            want_hd_calls,
-            "1080p preprocess must take direct splitter on AVX2 only"
-        );
-        if direct_supported {
-            let taken = POISON_CROP_POOL.take(scratch_len);
-            assert_eq!(
-                taken.as_ptr(),
-                seeded_ptr,
-                "direct path must reuse seeded 1 MiB frame"
-            );
-            POISON_CROP_POOL.recycle(taken);
-        }
+        .expect("clean 1008x1008 ok");
         let extract_crop_bits = |out: &PreprocessedEncoderInputs| -> Vec<u32> {
             match out.model_specific.get(PATCH_PIXEL_VALUES) {
                 Some(ModelSpecificValue::Tensor { data, .. }) => {
@@ -1525,11 +1547,50 @@ mod tests {
                 other => panic!("missing patch_pixel_values: {other:?}"),
             }
         };
-        assert_eq!(
-            extract_crop_bits(&hd_out),
-            extract_crop_bits(&clean_out),
-            "poisoned 1 MiB pool run must match unpoisoned crop floats bit-for-bit"
-        );
+        let clean_bits = extract_crop_bits(&clean_out);
+        for poison in [0xA5_u8, 0x5A_u8] {
+            let _ = POISON_CROP_POOL.trim_if_quiet() + POISON_CROP_POOL.trim_if_quiet();
+            let seeded = vec![poison; scratch_cap];
+            let seeded_ptr = seeded.as_ptr();
+            POISON_CROP_POOL.recycle(seeded);
+            assert_eq!(POISON_CROP_POOL.trim_if_quiet(), 0);
+            let b_ex = direct_count();
+            let ex_out = with_pool(&POISON_CROP_POOL, || {
+                on_caller(|| processor.preprocess(&[&exact]))
+            })
+            .expect("1008x1008 preprocess ok");
+            let want_ex_calls = if direct_supported { exact_crops } else { 0 };
+            assert_eq!(
+                direct_count() - b_ex,
+                want_ex_calls,
+                "1008x1008 preprocess must take direct splitter on AVX2 only"
+            );
+            if direct_supported {
+                assert_eq!(
+                    POISON_CROP_POOL.trim_if_quiet(),
+                    0,
+                    "crop scratch must take and return the seeded 1 MiB frame"
+                );
+                let taken = POISON_CROP_POOL.take(scratch_len);
+                assert_eq!(
+                    taken.as_ptr(),
+                    seeded_ptr,
+                    "direct path must reuse seeded 1 MiB frame"
+                );
+                POISON_CROP_POOL.recycle(taken);
+            } else {
+                assert_eq!(
+                    POISON_CROP_POOL.trim_if_quiet(),
+                    scratch_cap,
+                    "non-AVX2 path must leave seeded 1 MiB frame untouched"
+                );
+            }
+            assert_eq!(
+                extract_crop_bits(&ex_out),
+                clean_bits,
+                "poisoned 1 MiB pool run ({poison:#x}) must match unpoisoned crop floats bit-for-bit"
+            );
+        }
     }
 
     #[test]
@@ -1577,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn roads_without_pil_resize_do_not_touch_pool() {
+    fn roads_without_pil_resize_hold_at_most_the_crop_scratch() {
         use crate::{
             buffer_pool::{with_pool, BufferPool},
             test_support::lcg_bytes,
