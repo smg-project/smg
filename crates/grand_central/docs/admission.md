@@ -1699,9 +1699,13 @@ A number keeps its meaning.
   A gateway with neither finds its share from own in-flight over reported running and waiting once a 5 s window averages 16 or more.
   One under a controller's address is one host alone under its own spec.
 
-- **Scale-out under a found share lags while the joiner ramps.**
-  A gateway joining saturated peers under long requests starts with low in-flight count, so it temporarily refuses more than its peers.
-  Use a controller, `--router-selector`, or mesh for frequent scale-out under heavy overload.
+- **Scale-out under a found share stays skewed under full saturation.**
+  A gateway joining saturated peers starts with a low ratio, and that lower share lasts until a busier peer has slack.
+  Use a controller, `--router-selector`, or mesh for frequent scale-out under overload.
+
+- **Fan-out requests pause inferred-share updates.**
+  While a request with `n > 1`, `best_of > 1`, or batched inputs runs, the window is skipped so a lone gateway keeps its whole share.
+  Multi-gateway fan-out or unbuffered streamed fleets should write a numeric `share` or state a count.
 
 - **Beneath a controller the count is the controller's**, for a spec that the controller pushes.
   Each frame of a session states how many gateways are present at the leader, the reader among them.

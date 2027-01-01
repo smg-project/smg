@@ -1291,7 +1291,7 @@ impl Router {
         }
     }
 
-    async fn dispatch_attempt<T: GenerationRequest + serde::Serialize>(
+    async fn dispatch_attempt<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         served: &str,
@@ -1309,9 +1309,18 @@ impl Router {
             route
         };
 
-        *load_guard = Some(lease.with_view(|view| {
-            placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key))
-        }));
+        let (mut guard, fans_out) = lease.with_view(|view| {
+            (
+                placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key)),
+                view.request.fans_out(),
+            )
+        });
+        if fans_out {
+            if let Some(engine) = self.policy_registry.engine() {
+                guard = guard.keeping_with_release(Box::new(engine.hold_fan_out()));
+            }
+        }
+        *load_guard = Some(guard);
 
         events::RequestSentEvent {
             url: worker.redacted_url(),

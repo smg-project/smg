@@ -48,6 +48,10 @@ pub(crate) trait TenantCharge: GenerationRequest {
     fn samples_per_prompt(&self) -> u32 {
         1
     }
+
+    fn fans_out(&self) -> bool {
+        false
+    }
 }
 
 impl TenantCharge for ChatCompletionRequest {
@@ -100,6 +104,10 @@ impl TenantCharge for ChatCompletionRequest {
             })
             .sum()
     }
+
+    fn fans_out(&self) -> bool {
+        self.n.is_some_and(|n| n > 1)
+    }
 }
 
 /// The routing text of ids renders each id as a word, which the word estimate would charge at 1.3.
@@ -114,6 +122,12 @@ impl TenantCharge for CompletionRequest {
             return u32::try_from(ids).unwrap_or(u32::MAX);
         }
         tokens_for_words(routed_words(self, routing_text) + self.unrouted_words())
+    }
+
+    fn fans_out(&self) -> bool {
+        self.n.is_some_and(|n| n > 1)
+            || self.best_of.is_some_and(|n| n > 1)
+            || self.prompt.len() > 1
     }
 }
 
@@ -198,6 +212,20 @@ impl TenantCharge for GenerateRequest {
             .unwrap_or(1)
             .max(1)
     }
+
+    fn fans_out(&self) -> bool {
+        self.samples_per_prompt() > 1
+            || matches!(&self.input_ids, Some(InputIds::Batch(v)) if v.len() > 1)
+            || self.input_embeds.as_ref().is_some_and(|v| {
+                v.as_array().is_some_and(|rows| {
+                    rows.len() > 1
+                        && rows[0]
+                            .as_array()
+                            .and_then(|seq| seq.first())
+                            .is_some_and(Value::is_array)
+                })
+            })
+    }
 }
 
 /// The function and custom tool calls in the history with their outputs, a
@@ -244,11 +272,19 @@ impl TenantCharge for EmbeddingRequest {
     fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
         input_value_tokens(&self.input)
     }
+
+    fn fans_out(&self) -> bool {
+        input_value_is_batch(&self.input)
+    }
 }
 
 impl TenantCharge for ClassifyRequest {
     fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
         input_value_tokens(&self.input)
+    }
+
+    fn fans_out(&self) -> bool {
+        input_value_is_batch(&self.input)
     }
 }
 
@@ -295,10 +331,20 @@ impl TenantCharge for DecisionsRequest {
     }
 }
 impl TenantCharge for SystemOneRequest {}
-impl TenantCharge for RerankRequest {}
+impl TenantCharge for RerankRequest {
+    fn fans_out(&self) -> bool {
+        self.documents.len() > 1
+    }
+}
 
 #[cfg(test)]
 impl TenantCharge for DropProbeRequest {}
+
+fn input_value_is_batch(input: &Value) -> bool {
+    input
+        .as_array()
+        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| !item.is_number()))
+}
 
 fn input_value_tokens(input: &Value) -> u32 {
     let (mut words, mut ids) = (0usize, 0usize);

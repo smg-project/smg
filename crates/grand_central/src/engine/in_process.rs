@@ -10,6 +10,7 @@ mod document;
 pub(super) mod encode;
 mod first_ask;
 mod found_share;
+pub use found_share::FanOutGuard;
 mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
@@ -243,6 +244,7 @@ pub struct InProcess {
     found_share: AtomicU64,
     found_seen: AtomicU64,
     found: Mutex<found_share::FoundShare>,
+    found_fan_out: OnceLock<Arc<found_share::FanOutState>>,
 }
 
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
@@ -731,6 +733,7 @@ impl InProcess {
             found_share: AtomicU64::new(1.0_f64.to_bits()),
             found_seen: AtomicU64::new(task::UNSEEN),
             found: Mutex::default(),
+            found_fan_out: OnceLock::new(),
         };
         engine.keep_bookings(&engine.document.load());
         let first = engine.document.load_full();

@@ -498,11 +498,13 @@ Each window spans at least 5 s across two or more snapshots and sets the share t
 A window with no own traffic keeps the current share, and caps shares above 0.5 to 0.5 after 30 s beside busy peers.
 A window under 16 keeps the share unless own traffic shows a higher ratio, and no single load snapshot moves it.
 
-A gateway joining saturated peers under long requests ramps its own count slowly, so it temporarily refuses more than its peers while settling.
-During that ramp, the gateways' shares stay near one, and scale-down settles faster once a peer leaves.
-The ratio is summed across all workers in the gateway's registry, so gateways fronting different model subsets should state an explicit share.
-During a lull under 16 in flight, solo sends can lift a gateway's share back toward one.
-For frequent scale-out under heavy overload, state a count with a selector or mesh, or run a controller.
+A gateway joining saturated peers starts with a low share and keeps refusing more than its peers while every gateway stays saturated.
+The fleet's shares stay summed near one until a busier peer has slack, while scale-down rises once a departed peer's requests finish.
+The ratio sums every worker in the registry, and solo sends under 16 in flight can lift a share toward one.
+For frequent scale-out under overload or heterogeneous model pools, state a share or count, or run a controller.
+
+Requests that expand into several worker sequences (`n > 1`, `best_of > 1`, or batched prompts) pause share updates so a lone gateway does not throttle itself.
+Multi-gateway fleets serving fan-out traffic or unbuffered streamed bodies should state a numeric `share`, a count, or a controller.
 
 A standalone gateway warns once where its own requests stay under 60% of that reported total for 30 s while sending traffic.
 The warning gives the count of gateways that the ratio suggests, and names the controller that places for all of them.

@@ -35,6 +35,7 @@ use serde_json::{
     value::{to_raw_value, RawValue},
     Value,
 };
+use smg_grand_central::engine::FanOutGuard;
 use smg_worker::{
     identity::{
         basic::{RuntimeType, Worker, WorkerLoadGuard, WorkerType},
@@ -146,6 +147,7 @@ struct PdLoadGuards {
 struct DecodeAhead {
     guard: WorkerLoadGuard,
     answer: Placed,
+    fan_out: Option<FanOutGuard>,
 }
 
 impl DecodeAhead {
@@ -153,6 +155,7 @@ impl DecodeAhead {
         Self {
             guard: answer.ahead(key),
             answer,
+            fan_out: None,
         }
     }
 
@@ -185,11 +188,15 @@ impl DecodeAhead {
         Self {
             guard,
             answer: moved.unwrap_or(self.answer),
+            fan_out: self.fan_out,
         }
     }
 
     fn sent(self) -> (Arc<dyn Worker>, WorkerLoadGuard) {
-        let guard = self.answer.sent(self.guard);
+        let mut guard = self.answer.sent(self.guard);
+        if let Some(fan_out) = self.fan_out {
+            guard = guard.keeping_with_release(Box::new(fan_out));
+        }
         (self.answer.into_guarded_worker(), guard)
     }
 }
@@ -933,12 +940,13 @@ impl PDRouter {
     ) -> Response {
         // Admission may queue the request, so the selection inputs are copied
         // out of the lease's synchronous view first.
-        let (text, tokens, rid_key, cache_namespace) = lease.with_view(|view| {
+        let (text, tokens, rid_key, cache_namespace, fans_out) = lease.with_view(|view| {
             (
                 view.text.map(str::to_string),
                 view.tokens.map(Vec::from),
                 view.rid_key.map(str::to_string),
                 view.cache_namespace,
+                view.request.fans_out(),
             )
         });
         let sticky_key = self.policy_registry.sticky_key(headers, rid_key.as_deref());
@@ -986,7 +994,7 @@ impl PDRouter {
                 move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
             )
             .await;
-        let ((prefill, decode), guards) = match selected {
+        let ((prefill, decode), mut guards) = match selected {
             Ok(admitted) => admitted,
             Err(e) => {
                 return self.report_refusal(
@@ -996,6 +1004,11 @@ impl PDRouter {
                 );
             }
         };
+        if fans_out {
+            if let Some(engine) = self.policy_registry.engine() {
+                guards.decode.fan_out = Some(engine.hold_fan_out());
+            }
+        }
         let issued = placement::issued_session_header(&guards.decode.answer);
         let issuing = |mut response: Response| {
             if let Some(placement::IssuedHeader(name, value)) = issued.clone() {

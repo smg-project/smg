@@ -210,3 +210,67 @@ fn stating_hosts_and_plain_catalogs_are_unaffected_by_finding_share() {
         "stated count of 2 wins over 1/16 load ratio"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_single_gateway_serving_fanned_out_requests_keeps_whole_share() {
+    let (engine, members) = finding(64);
+    let reg = registry(2);
+    for worker in reg.get_all() {
+        (0..2).for_each(|_| worker.increment_load());
+    }
+    engine.set_registry(handed(&reg));
+
+    let guard = engine.hold_fan_out();
+    let said = logged(|| {
+        let base = tokio::time::Instant::now().into_std();
+        for second in 0..=35 {
+            publish_reports(engine, &load_reports(16, 0));
+            engine.sweep(base + Duration::from_secs(second));
+        }
+    });
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        128,
+        "lone gateway with 8x worker fan-out must keep whole share"
+    );
+    assert!(
+        !said.contains(" WARN "),
+        "fanned-out lone gateway must not emit shared-worker warning: {said}"
+    );
+
+    // A delayed report sampled before drop must still be skipped.
+    let sampled_before_drop = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(guard);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut delayed = load_reports(16, 0);
+    for resp in delayed.values_mut() {
+        resp.sampled_at = Some(sampled_before_drop);
+    }
+    let after = tokio::time::Instant::now().into_std();
+    for second in 0..=10 {
+        publish_reports(engine, &delayed);
+        engine.sweep(after + Duration::from_secs(second));
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        128,
+        "delayed report sampled during fan-out must not lower share"
+    );
+
+    // Once clean reports sampled after drop arrive, normal multi-gateway estimation resumes.
+    for worker in reg.get_all() {
+        (0..6).for_each(|_| worker.increment_load());
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let clean_base = after + Duration::from_secs(12);
+    for second in 0..=12 {
+        publish_reports(engine, &load_reports(16, 0));
+        engine.sweep(clean_base + Duration::from_secs(second));
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        64,
+        "clean post-fan-out windows resume enforcing 0.5 share"
+    );
+}

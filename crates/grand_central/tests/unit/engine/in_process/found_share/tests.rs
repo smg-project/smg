@@ -964,17 +964,48 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
 
 #[test]
 fn finding_share_declares_host_load_feed_need_without_request_path_reads_loads() {
-    let spec: PolicySpec = serde_json::from_value(json!({
+    let finding = StageRegistry::builtin().finding_share();
+
+    let plain_rr: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }))
     .expect("valid round-robin spec");
-    let finding = StageRegistry::builtin().finding_share();
-    let applied = AppliedSpec::validate_in(&spec, &finding, &[]).expect("valid");
+    let plain_applied = AppliedSpec::validate_in(&plain_rr, &finding, &[]).expect("valid");
+    assert!(
+        !plain_applied.needs().loads,
+        "admission-free round-robin spec must not force host load polling"
+    );
+    assert!(
+        plain_applied.engine().finds_share,
+        "estimator still runs for shared-worker warnings whenever loads are polled"
+    );
+
+    let numbered: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "a": { "share": 0.5, "rate_limits": [{ "by": "admission", "requests_per_minute": 16, "mode": "enforce" }] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "a" }]
+    }))
+    .expect("valid numbered spec");
+    let numbered_applied = AppliedSpec::validate_in(&numbered, &finding, &[]).expect("valid");
+    assert!(
+        !numbered_applied.needs().loads,
+        "explicit numeric share must not force host load polling"
+    );
+
+    let auto_rl: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "a": { "rate_limits": [{ "by": "admission", "requests_per_minute": 16, "mode": "enforce" }] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "a" }]
+    }))
+    .expect("valid auto rate-limit spec");
+    let applied = AppliedSpec::validate_in(&auto_rl, &finding, &[]).expect("valid");
     assert!(
         applied.needs().loads,
-        "finding_share() must declare host load-feed demand even on round-robin"
+        "bound share: auto admission under finding_share() must declare host load-feed demand"
     );
     let engine = InProcess::new(applied);
     assert!(
@@ -983,8 +1014,8 @@ fn finding_share_declares_host_load_feed_need_without_request_path_reads_loads()
     );
 
     let plain = StageRegistry::builtin();
-    let plain_applied = AppliedSpec::validate_in(&spec, &plain, &[]).expect("valid");
-    assert!(!plain_applied.needs().loads);
+    let without_finding = AppliedSpec::validate_in(&auto_rl, &plain, &[]).expect("valid");
+    assert!(!without_finding.needs().loads);
 }
 
 #[test]

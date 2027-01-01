@@ -1142,3 +1142,65 @@ fn call_arguments_are_counted_without_building_their_value() {
         "{counted} bytes allocated to count against {parsed} to parse"
     );
 }
+
+#[test]
+fn fans_out_detects_multi_sample_and_batched_http_requests() {
+    let chat_one: ChatCompletionRequest = serde_json::from_value(
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .expect("chat n=1");
+    assert!(!chat_one.fans_out());
+    let chat_many: ChatCompletionRequest = serde_json::from_value(
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "n": 8}),
+    )
+    .expect("chat n=8");
+    assert!(chat_many.fans_out());
+
+    let comp_one: CompletionRequest =
+        serde_json::from_value(json!({"model": "m", "prompt": "hi"})).expect("comp 1");
+    assert!(!comp_one.fans_out());
+    let comp_batch: CompletionRequest =
+        serde_json::from_value(json!({"model": "m", "prompt": ["a", "b"]})).expect("comp batch");
+    assert!(comp_batch.fans_out());
+    let comp_best_of: CompletionRequest =
+        serde_json::from_value(json!({"model": "m", "prompt": "hi", "best_of": 4}))
+            .expect("comp best_of");
+    assert!(comp_best_of.fans_out());
+
+    let gen_one: GenerateRequest = serde_json::from_value(json!({"text": "hi"})).expect("gen 1");
+    assert!(!gen_one.fans_out());
+    let gen_n: GenerateRequest =
+        serde_json::from_value(json!({"text": "hi", "sampling_params": {"n": 4}})).expect("gen n");
+    assert!(gen_n.fans_out());
+    let gen_batch: GenerateRequest =
+        serde_json::from_value(json!({"input_ids": [[1, 2], [3, 4]]})).expect("gen batch");
+    assert!(gen_batch.fans_out());
+    let gen_embeds_2d: GenerateRequest =
+        serde_json::from_value(json!({"input_embeds": [[0.1, 0.2], [0.3, 0.4]]}))
+            .expect("gen 2d embeds");
+    assert!(!gen_embeds_2d.fans_out());
+    let gen_embeds_3d: GenerateRequest =
+        serde_json::from_value(json!({"input_embeds": [[[0.1, 0.2]], [[0.3, 0.4]]]}))
+            .expect("gen 3d embeds");
+    assert!(gen_embeds_3d.fans_out());
+
+    let emb_ids: EmbeddingRequest =
+        serde_json::from_value(json!({"model": "m", "input": [1, 2, 3]})).expect("emb ids");
+    assert!(!emb_ids.fans_out());
+    let emb_batch: EmbeddingRequest =
+        serde_json::from_value(json!({"model": "m", "input": ["a", "b"]})).expect("emb batch");
+    assert!(emb_batch.fans_out());
+
+    let cls_batch: ClassifyRequest =
+        serde_json::from_value(json!({"model": "m", "input": ["a", "b"]})).expect("cls batch");
+    assert!(cls_batch.fans_out());
+
+    let rerank_one: RerankRequest =
+        serde_json::from_value(json!({"model": "m", "query": "q", "documents": ["d1"]}))
+            .expect("rerank 1");
+    assert!(!rerank_one.fans_out());
+    let rerank_two: RerankRequest =
+        serde_json::from_value(json!({"model": "m", "query": "q", "documents": ["d1", "d2"]}))
+            .expect("rerank 2");
+    assert!(rerank_two.fans_out());
+}

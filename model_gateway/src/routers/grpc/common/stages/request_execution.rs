@@ -137,6 +137,29 @@ fn pd_fanout_width(request: &ProtoGenerateRequest, protocol: PdProtocol) -> Opti
     (n > 1).then_some(n)
 }
 
+fn plan_fans_out(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> bool {
+    let protocol = runtime.and_then(PdProtocol::for_runtime);
+    let unsplit = |request: &ProtoGenerateRequest| {
+        request.sampling_n() > 1
+            && protocol
+                .and_then(|protocol| pd_fanout_width(request, protocol))
+                .is_none()
+    };
+    match plan {
+        ExecutionPlan::Single(ProtoRequest::Generate(req)) => req.sampling_n() > 1,
+        ExecutionPlan::Batch {
+            kind: ExecutionPlanKind::Single,
+            requests,
+            ..
+        } => requests.iter().any(|req| req.sampling_n() > 1),
+        ExecutionPlan::Batch { requests, .. } => requests.iter().any(unsplit),
+        ExecutionPlan::PrefillDecode(req) | ExecutionPlan::EncodePrefillDecode { request: req } => {
+            unsplit(req)
+        }
+        ExecutionPlan::Single(ProtoRequest::Embed(_)) | ExecutionPlan::EmbedBatch { .. } => false,
+    }
+}
+
 fn pd_sub_request_id(base_id: &str, index: u32) -> String {
     format!("{base_id}-{index}")
 }
@@ -314,9 +337,20 @@ pub(crate) fn execute_plan<'a>(
         } else {
             LoadGuards::scaled(workers, sticky_key, sub_requests)
         };
-        let guards = ctx
-            .load_guards
-            .insert(LoadGuards::admitted(admission, guards));
+        let fan_out = plan_fans_out(
+            &execution_plan,
+            workers.disaggregated_runtime_type().copied(),
+        )
+        .then(|| {
+            selection
+                .policy_engine()
+                .map(|engine| engine.hold_fan_out())
+        })
+        .flatten();
+        let guards = ctx.load_guards.insert(LoadGuards::admitted(
+            admission,
+            LoadGuards::fan_out(fan_out, guards),
+        ));
         let mut moved = None;
         let mut behind = ahead.then(|| DecodeBehindPrefill {
             stage: selection,
@@ -7550,6 +7584,59 @@ pub(crate) mod tests {
             ..Default::default()
         }));
         assert_eq!(four.sampling_n(), 4);
+    }
+
+    #[test]
+    fn plan_fans_out_matches_unsplit_multi_sample_grpc_plans() {
+        let req = |n: u32| {
+            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                sampling_params: Some(vllm::SamplingParams {
+                    n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(req(1))),
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(req(8))),
+            None,
+        ));
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "b".to_owned(),
+                requests: vec![req(1), req(1)],
+            },
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "b".to_owned(),
+                requests: vec![req(1), req(4)],
+            },
+            None,
+        ));
+        // SGLang PD splits n>1 into n load guards via plan_sub_requests_on; vLLM PD does not.
+        assert!(!plan_fans_out(
+            &ExecutionPlan::PrefillDecode(req(4)),
+            Some(RuntimeType::Sglang),
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::PrefillDecode(req(4)),
+            Some(RuntimeType::Vllm),
+        ));
+        assert!(!plan_fans_out(
+            &ExecutionPlan::EmbedBatch {
+                shared_request_id: "e".to_owned(),
+                requests: Vec::new(),
+            },
+            None,
+        ));
     }
 
     #[test]
