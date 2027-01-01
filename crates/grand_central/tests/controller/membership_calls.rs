@@ -892,6 +892,10 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
             .expect("stream ok")
             .expect("snapshot event");
         assert!(matches!(snapshot.event, Some(Event::Snapshot(_))));
+        assert!(
+            snapshot.acquired_at_micros != 0 && !snapshot.acquired_by.is_empty(),
+            "leader snapshot must carry its take: {snapshot:?}"
+        );
 
         let at = Instant::now();
         let id = WorkerId(registered.id);
@@ -933,7 +937,34 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
             .expect("status arrives")
             .expect("stream ok")
             .expect("status event");
-        assert_eq!(watched_status, draining);
+        assert_eq!(
+            (
+                watched_status.seq,
+                watched_status.term,
+                watched_status.membership_epoch,
+                &watched_status.event,
+            ),
+            (
+                draining.seq,
+                draining.term,
+                draining.membership_epoch,
+                &draining.event,
+            ),
+            "watched status must match the deregister reply"
+        );
+        assert_eq!(
+            (
+                watched_status.acquired_at_micros,
+                watched_status.acquired_by.as_str(),
+            ),
+            (snapshot.acquired_at_micros, snapshot.acquired_by.as_str()),
+            "watched status must carry the leader take"
+        );
+        assert_eq!(
+            (draining.acquired_at_micros, draining.acquired_by.as_str()),
+            (0, ""),
+            "deregister reply leaves take fields unset"
+        );
 
         let mut outcome = Outcome::reported(200, TransportClass::Ok);
         outcome.served = id;
@@ -951,6 +982,14 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
                     if removed.worker_id == registered.id && removed.draining
             ),
             "expected Removed(draining=true), got {watched_removed:?}"
+        );
+        assert_eq!(
+            (
+                watched_removed.acquired_at_micros,
+                watched_removed.acquired_by.as_str(),
+            ),
+            (snapshot.acquired_at_micros, snapshot.acquired_by.as_str()),
+            "watched auto-removal must carry the leader take"
         );
         assert_eq!(workers.read_row_under(url), None);
 
