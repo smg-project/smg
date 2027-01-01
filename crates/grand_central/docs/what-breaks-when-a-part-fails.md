@@ -279,8 +279,8 @@ The controller tells the gateway when a request's turn has come, and the gateway
 - The hold's cap is the most requests that it keeps: the admission's `scheduler.size`, or the sum of its queues' sizes where the spec writes none.
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
-- Each held request uses one of its gateway's `--max-concurrent-requests` places.
-- A gateway under a controller keeps at most one request fewer than that limit waiting: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
+- When an explicit positive `--max-concurrent-requests` is set, each held request uses one of those places; default `-1` disables that outer bound while an active `scheduler` holds requests.
+- Under a controller with an explicit positive `--max-concurrent-requests`, a gateway keeps at most one request fewer than that limit waiting: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
 
 ## A worker fails
 

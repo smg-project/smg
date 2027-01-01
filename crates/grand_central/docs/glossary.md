@@ -31,7 +31,7 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| `--grand-central on` | The gateway flag that lets Grand Central choose the workers, in place of the built-in policies. | |
+| `--grand-central on\|off` | The gateway flag that chooses Grand Central (`on`, the default) or the built-in policies (`off`, kept for this release). | |
 | `--policy-spec` | The gateway flag that names a policy spec file to run, in place of the spec that the routing flags, such as `--policy`, amount to. | |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. | |
 | explain | Keeping a sample of picks and sheds to read later. Under `explain.sample: N`, each deciding thread keeps every Nth, so a larger N keeps fewer. Zero, the default, keeps none. | |

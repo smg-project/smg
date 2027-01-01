@@ -303,6 +303,7 @@ async fn beside_a_supplied_spec_no_label_is_read() {
 #[tokio::test]
 async fn under_the_classic_policies_a_label_builds_its_policy_object() {
     let config = RouterConfig::builder()
+        .grand_central(false)
         .round_robin_policy()
         .build_unchecked();
     let policies = PolicyRegistry::of_config(&config);

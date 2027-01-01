@@ -1328,10 +1328,13 @@ impl Router {
 
         let pd_pairing_mode = self.parse_pd_pairing_mode()?;
         let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+        let grand_central = self.parse_grand_central()?;
 
         Ok(config::RouterConfig::builder()
             .mode(mode)
             .policy(policy)
+            .grand_central(grand_central)
+            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .cache_boundaries(self.cache_boundaries.clone())
             .connection_mode(connection_mode)
@@ -1366,6 +1369,9 @@ impl Router {
                     .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
                 headers: self.routing_key_headers.clone(),
             })
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
     }
 
@@ -1494,7 +1500,6 @@ impl Router {
             None
         };
 
-        let grand_central = self.parse_grand_central()?;
         let supplied_worker_urls = if self.grand_central_address.is_some() {
             self.worker_urls
                 .iter()
@@ -1624,8 +1629,6 @@ impl Router {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
-            .grand_central(grand_central)
-            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(self.grand_central_client_cert_path.as_ref())
             .maybe_grand_central_client_key_path(self.grand_central_client_key_path.as_ref())
@@ -1771,7 +1774,7 @@ impl Router {
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
-        grand_central = String::from("off"),
+        grand_central = String::from("on"),
         grand_central_address = None,
         grand_central_answer_wait_ms = 5,
         grand_central_ca_cert_path = None,
