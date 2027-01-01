@@ -620,3 +620,265 @@ fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
         r#"["tree",null,67108864,0] and ["tree",null,67108864,60]"#
     );
 }
+
+#[test]
+fn non_finite_policy_and_overload_floats_are_refused_before_planning() {
+    let assert_refused = |settings: RoutingSettings, expected: &str, shown: &str| {
+        let result = settings.policy_document();
+        assert!(
+            matches!(
+                &result,
+                Err(RoutingSettingsError::UnsupportedSetting {
+                    setting,
+                    value,
+                    reason: "must be a finite number",
+                }) if *setting == expected && value == shown
+            ),
+            "{expected} = {shown}: got {result:?}"
+        );
+    };
+    let http_pd_with = |policy: PolicySettings| RoutingSettings {
+        mode: pair_mode(
+            Some(at_flag_defaults("round_robin")),
+            Some(at_flag_defaults("round_robin")),
+        ),
+        connection_mode: ConnectionModeSetting::Http,
+        policy,
+        ..defaults()
+    };
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let shown = bad.to_string();
+        let bad32 = bad as f32;
+        for settings in [
+            RoutingSettings {
+                worker_overload_token_usage: Some(bad),
+                ..defaults()
+            },
+            RoutingSettings {
+                worker_overload_token_usage: Some(bad),
+                ..http_pd_with(at_flag_defaults("round_robin"))
+            },
+        ] {
+            assert_refused(settings, "worker_overload_token_usage", &shown);
+        }
+
+        let cases: Vec<(&str, PolicySettings)> = vec![
+            (
+                "kv_pressure_weight",
+                PolicySettings::LeastLoad {
+                    kv_pressure_weight: bad,
+                    mean_prefill_tokens: 1024,
+                    default_throughput: 2000.0,
+                },
+            ),
+            (
+                "default_throughput",
+                PolicySettings::LeastLoad {
+                    kv_pressure_weight: 0.15,
+                    mean_prefill_tokens: 1024,
+                    default_throughput: bad,
+                },
+            ),
+            (
+                "load_factor",
+                PolicySettings::PrefixHash {
+                    prefix_token_count: 256,
+                    load_factor: bad,
+                    balance_abs_threshold: 10,
+                    cache_boundaries: Vec::new(),
+                },
+            ),
+            (
+                "balance_rel_threshold",
+                PolicySettings::Bucket {
+                    balance_abs_threshold: 32,
+                    balance_rel_threshold: bad32,
+                    bucket_adjust_interval_secs: 5,
+                },
+            ),
+            (
+                "balance_rel_threshold",
+                cache_aware(0.5, 32, bad32, 30, 10_000),
+            ),
+            ("balance_token_usage_threshold", {
+                let mut p = at_flag_defaults("cache_aware");
+                if let PolicySettings::CacheAware {
+                    balance_token_usage_threshold,
+                    ..
+                } = &mut p
+                {
+                    *balance_token_usage_threshold = bad32;
+                }
+                p
+            }),
+            ("overload_token_usage_threshold", {
+                let mut p = at_flag_defaults("cache_aware");
+                if let PolicySettings::CacheAware {
+                    overload_token_usage_threshold,
+                    ..
+                } = &mut p
+                {
+                    *overload_token_usage_threshold = bad32;
+                }
+                p
+            }),
+            ("overlap_decay", {
+                let mut p = at_flag_defaults("cache_aware");
+                if let PolicySettings::CacheAware { overlap_decay, .. } = &mut p {
+                    *overlap_decay = bad32;
+                }
+                p
+            }),
+            ("overlap_decay", {
+                let mut p = at_flag_defaults("cache_aware");
+                if let PolicySettings::CacheAware {
+                    overlap_decay,
+                    cache_index,
+                    cache_boundaries,
+                    ..
+                } = &mut p
+                {
+                    *overlap_decay = bad32;
+                    *cache_index = IndexKind::Hash;
+                    *cache_boundaries = vec![512];
+                }
+                p
+            }),
+            ("selection_temperature", {
+                let mut p = at_flag_defaults("cache_aware");
+                if let PolicySettings::CacheAware {
+                    selection_temperature,
+                    ..
+                } = &mut p
+                {
+                    *selection_temperature = bad32;
+                }
+                p
+            }),
+        ];
+        let rr = at_flag_defaults("round_robin");
+        for (setting, policy) in cases {
+            assert_refused(config(policy.clone()), setting, &shown);
+            assert_refused(http_pd_with(policy.clone()), setting, &shown);
+            for mode in [
+                pair_mode(Some(policy.clone()), Some(rr.clone())),
+                pair_mode(Some(rr.clone()), Some(policy.clone())),
+                ModeSettings::EncodePrefillDecode {
+                    encode_policy: Some(policy.clone()),
+                    prefill_policy: Some(rr.clone()),
+                    decode_policy: Some(rr.clone()),
+                },
+            ] {
+                assert_refused(
+                    RoutingSettings {
+                        mode,
+                        policy: rr.clone(),
+                        ..defaults()
+                    },
+                    setting,
+                    &shown,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn least_load_f64_narrowing_refuses_overflow_and_nonzero_underflow() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+    let http_pd_with = |policy: PolicySettings| RoutingSettings {
+        mode: pair_mode(
+            Some(at_flag_defaults("round_robin")),
+            Some(at_flag_defaults("round_robin")),
+        ),
+        connection_mode: ConnectionModeSetting::Http,
+        policy,
+        ..defaults()
+    };
+    let just_over_f32_max = 3.402_823_567_797_336_6e38_f64;
+    for bad in [
+        1e40_f64,
+        -1e40_f64,
+        just_over_f32_max,
+        1e-50_f64,
+        -1e-50_f64,
+    ] {
+        let shown = bad.to_string();
+        for (expected, policy) in [
+            (
+                "kv_pressure_weight",
+                PolicySettings::LeastLoad {
+                    kv_pressure_weight: bad,
+                    mean_prefill_tokens: 1024,
+                    default_throughput: 2000.0,
+                },
+            ),
+            (
+                "default_throughput",
+                PolicySettings::LeastLoad {
+                    kv_pressure_weight: 0.15,
+                    mean_prefill_tokens: 1024,
+                    default_throughput: bad,
+                },
+            ),
+        ] {
+            for settings in [config(policy.clone()), http_pd_with(policy)] {
+                let result = settings.policy_document();
+                assert!(
+                    matches!(
+                        &result,
+                        Err(RoutingSettingsError::UnsupportedSetting {
+                            setting,
+                            value,
+                            reason: "past the document's range",
+                        }) if *setting == expected && value == &shown
+                    ),
+                    "{expected} = {shown}: got {result:?}"
+                );
+            }
+        }
+    }
+
+    let min_subnormal = f32::from_bits(1);
+    for (kv, prefill, tp) in [
+        (0.0_f64, 1024_u32, f64::from(min_subnormal)),
+        (-0.0_f64, 2048_u32, 2000.0_f64),
+        (f64::from(min_subnormal), 1024_u32, f64::from(f32::MAX)),
+        (f64::from(f32::MAX), 1024_u32, 2000.0_f64),
+    ] {
+        let doc = config(PolicySettings::LeastLoad {
+            kv_pressure_weight: kv,
+            mean_prefill_tokens: prefill,
+            default_throughput: tp,
+        })
+        .policy_document()
+        .expect("in-range f32 values must translate");
+        assert_eq!(validated(&doc).err(), None, "kv={kv}, tp={tp}");
+        let json = serde_json::to_string(&doc).expect("serializes");
+        let roundtripped: PolicySpec = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(roundtripped, doc, "kv={kv}, tp={tp}");
+        let ScoreSpec::Params(ScoreStage::LeastLoad(params)) = &doc.profiles["least_load"].score[0]
+        else {
+            panic!("expected least-load params stage");
+        };
+        assert_eq!(params.kv_pressure_weight, Some(kv as f32));
+        let expected_prefill = (prefill != 1024).then_some(prefill);
+        assert_eq!(params.mean_prefill_tokens, expected_prefill);
+        let expected_tp = (tp as f32 != 2000.0).then_some(tp as f32);
+        assert_eq!(params.default_throughput, expected_tp);
+    }
+
+    let invalid_finite = config(PolicySettings::LeastLoad {
+        kv_pressure_weight: -0.1,
+        mean_prefill_tokens: 1024,
+        default_throughput: 0.0,
+    })
+    .policy_document()
+    .expect("in-range finite invalid values defer to spec validation");
+    let err = validated(&invalid_finite).expect_err("spec validation rejects negative weight");
+    assert_eq!(
+        err.field_path(),
+        "profiles.least_load.score[0].least-load.kv_pressure_weight"
+    );
+}

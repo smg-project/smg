@@ -90,6 +90,7 @@ use crate::{
         chain_prefix_hash, ApplyError, ContentHash, OverlapScores, SequenceHash, StoredBlock,
         WorkerIdExhausted,
     },
+    lane_map::{Reborn, Twin},
     prefetch::prefetch_read,
 };
 
@@ -347,11 +348,12 @@ type PendingRuns = InlineTwo<Placed>;
 type FreedRuns = InlineTwo<u32>;
 /// A parent's name and place, and the generation of its run where the name is a twin.
 type Origin = (SequenceHash, BlockRef, Option<u32>);
+type Span<'a> = (BlockRef, &'a [StoredBlock]);
 
-const fn step(base: BlockRef, i: usize) -> BlockRef {
+const fn step(b: BlockRef, i: usize) -> BlockRef {
     BlockRef {
-        run: base.run,
-        offset: base.offset + i as u32,
+        run: b.run,
+        offset: b.offset + i as u32,
     }
 }
 
@@ -1660,15 +1662,15 @@ impl ChainIndex {
     /// its run is still in the life it was placed in.
     #[cold]
     fn after_placed(&self, blocks: &[StoredBlock], pending: &PendingRuns) -> Option<Origin> {
-        let last = pending.as_slice().iter().rfind(|p| p.count != 0)?;
+        let p = pending.as_slice().iter().rfind(|p| p.count != 0)?;
         #[cfg(test)]
         self.walks_resumed.fetch_add(1, Ordering::Relaxed);
         let at = BlockRef {
-            run: last.run,
-            offset: last.offset + last.count as u32 - 1,
+            run: p.run,
+            offset: p.offset + (p.count - 1) as u32,
         };
-        let g = self.slab.run(last.run).generation();
-        Some((blocks[last.start + last.count - 1].seq_hash, at, Some(g)))
+        let g = self.slab.run(p.run).generation();
+        Some((blocks[p.start + p.count - 1].seq_hash, at, Some(g)))
     }
 
     /// An unmoved block's new place is on the forwarding chain from its old one; comparing the two
@@ -1682,6 +1684,9 @@ impl ChainIndex {
         reconstructing: bool,
     ) -> bool {
         let (mut moved, mut moved_twins) = (Vec::new(), 0usize);
+        if map.reborn().is_some() {
+            self.note_pending(pending, map);
+        }
         for placed in pending {
             let mut first = BlockRef {
                 run: placed.run,
@@ -1694,21 +1699,28 @@ impl ChainIndex {
             }
             if placed.held != 0 {
                 let (held, rest) = range.split_at(placed.held);
-                if map.len() != map.first_name_count() {
-                    moved_twins += self.take_moved_twins(worker, first, held, map);
+                if map.reborn().is_some() {
+                    moved_twins += self.moved_twins(worker, (first, held), map);
                 }
                 if reconstructing {
-                    self.restore_first_names(first, held, map, &mut moved);
+                    self.restore_names((first, held), map, &mut moved);
                 }
-                self.name_held(first, held, map, &mut moved);
+                let g = self.slab.run(first.run).generation();
+                moved_twins +=
+                    map.name_again(held.iter().map(|s| s.seq_hash), (first, g), |o, n| {
+                        let leaves = !self.forwards_to(o, n);
+                        if leaves {
+                            moved.push(packed(o));
+                        }
+                        leaves
+                    });
                 if rest.is_empty() {
                     continue;
                 }
-                range = rest;
-                first.offset += placed.held as u32;
+                (range, first.offset) = (rest, first.offset + placed.held as u32);
             }
-            if map.len() != map.first_name_count() {
-                moved_twins += self.take_moved_twins(worker, first, range, map);
+            if map.reborn().is_some() {
+                moved_twins += self.moved_twins(worker, (first, range), map);
             }
             map.insert_run(
                 range.iter().map(|stored| stored.seq_hash),
@@ -1720,12 +1732,12 @@ impl ChainIndex {
                 },
             );
         }
-        if moved.len() + moved_twins != 0 {
-            self.moved_hashes
-                .fetch_add(moved.len() + moved_twins, Ordering::Relaxed);
+        if moved_twins != 0 {
+            self.moved_hashes.fetch_add(moved_twins, Ordering::Relaxed);
         }
         let mut evicted = 0;
         if !moved.is_empty() {
+            self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
             self.skip_moves_into_batch(&mut moved, blocks, pending, map);
             evicted = moved.len();
             if self.apply_removals(worker, moved) {
@@ -1733,90 +1745,66 @@ impl ChainIndex {
                 return true;
             }
         }
-        map.trim_twins(evicted, |at, g| self.twin_is_live(worker, at, g));
+        map.trim_twins(evicted, |t, r| self.twin_is_live(worker, t, Some(r)));
         false
     }
 
     #[cold]
-    #[inline(never)]
-    fn take_moved_twins(
-        &self,
-        w: u32,
-        b: BlockRef,
-        r: &[StoredBlock],
-        map: &mut ChainBlockMap,
-    ) -> usize {
-        r.iter()
-            .enumerate()
-            .filter(|&(i, s)| {
-                map.take_twin(s.seq_hash).is_some_and(|(o, g)| {
-                    self.twin_is_live(w, o, g) && !self.forwards_to(o, step(b, i))
-                })
-            })
-            .count()
+    fn note_pending(&self, pending: &[Placed], map: &mut ChainBlockMap) {
+        for p in pending.iter().filter(|p| p.held != p.count) {
+            let (run, offset, g) = (p.run, p.offset, self.slab.run(p.run).generation());
+            map.note_reborn((p.held..p.count).map(|i| (step(BlockRef { run, offset }, i), g)));
+        }
     }
 
     #[cold]
-    #[inline(never)]
-    fn twin_is_live(&self, worker: u32, mut at: BlockRef, mut generation: u32) -> bool {
-        while let Some((now, now_gen)) = self.resolve_from(at, Some(generation)) {
-            let (run, writer, coverage) = self.slab.run_writer_and_coverage(now.run);
-            let meta = writer.meta.lock();
-            if run.generation() != now_gen {
-                return false;
+    fn moved_twins(&self, w: u32, (b, r): Span<'_>, m: &mut ChainBlockMap) -> usize {
+        let mut n = 0;
+        for (i, s) in r.iter().enumerate() {
+            if let Some(t) = m.take_twin(s.seq_hash) {
+                let mv = !self.forwards_to(t.0, step(b, i));
+                n += usize::from(mv && self.twin_is_live(w, t, m.reborn()));
             }
-            let state = RunState::read(run, coverage);
-            if (now.offset as usize) >= state.len {
-                drop(meta);
-                (at, generation) = (now, now_gen);
-                continue;
+        }
+        n
+    }
+
+    #[cold]
+    fn twin_is_live(&self, w: u32, (mut at, mut g, born): Twin, reborn: Option<&Reborn>) -> bool {
+        while !reborn.is_some_and(|r| r.get(&(at, g)).is_some_and(|&e| born < e)) {
+            match self.hop(at, Some(g)) {
+                Hop::Next(n, ng) => (at, g) = (n, ng),
+                Hop::Gone => return false,
+                Hop::Here(ng) => {
+                    let (run, writer, cov) = self.slab.run_writer_and_coverage(at.run);
+                    let meta = writer.meta.lock();
+                    if run.generation() != ng {
+                        return false;
+                    }
+                    let state = RunState::read(run, cov);
+                    if (at.offset as usize) >= state.len {
+                        drop(meta);
+                        g = ng;
+                        continue;
+                    }
+                    return (at.offset as usize) < self.holding_of(state, w).held(state.len);
+                }
             }
-            return (now.offset as usize) < self.holding_of(state, worker).held(state.len);
         }
         false
     }
 
     /// Rebuilds first-name ownership per held position after a worker's map was replaced.
     #[cold]
-    #[inline(never)]
-    fn restore_first_names(
-        &self,
-        b: BlockRef,
-        h: &[StoredBlock],
-        map: &mut ChainBlockMap,
-        moved: &mut Vec<u64>,
-    ) {
-        let owned: FxHashSet<BlockRef> = map
-            .places()
-            .filter_map(|at| self.resolve_from(at, None).map(|(n, _)| n))
-            .collect();
+    fn restore_names(&self, (b, h): Span<'_>, m: &mut ChainBlockMap, mv: &mut Vec<u64>) {
+        let resolved = m.places().filter_map(|p| self.resolve_from(p, None));
+        let owned: FxHashSet<_> = resolved.map(|(n, _)| n).collect();
         for (i, s) in h.iter().enumerate() {
             let at = step(b, i);
-            if !self.forwards_until(at, |cur| owned.contains(&cur)) {
-                if let Some(old) = map.set_first_name(s.seq_hash, at) {
-                    moved.push(packed(old));
-                }
+            if !self.forwards_until(at, |c| owned.contains(&c)) {
+                mv.extend(m.set_first_name(s.seq_hash, at).map(packed));
             }
         }
-    }
-
-    /// Files the names of blocks that the worker held before.
-    #[inline(never)]
-    fn name_held(
-        &self,
-        b: BlockRef,
-        h: &[StoredBlock],
-        map: &mut ChainBlockMap,
-        moved: &mut Vec<u64>,
-    ) {
-        let g = self.slab.run(b.run).generation();
-        map.name_again(h.iter().map(|s| s.seq_hash), b, g, |o, n| {
-            let leaves = !self.forwards_to(o, n);
-            if leaves {
-                moved.push(packed(o));
-            }
-            leaves
-        });
     }
 
     /// Skip old places that are or forward into a slot kept by this batch so they are not evicted:
@@ -1845,18 +1833,14 @@ impl ChainIndex {
                 }
             }
         }
-        if kept.is_empty() {
-            return;
-        }
         moved.retain(|&old| {
             !self.forwards_until(unpacked(old), |at| {
-                let Some(&n) = kept.get(&at) else {
-                    return false;
-                };
-                if let Some((t, _)) = map.take_twin(n) {
-                    map.set_first_name(n, t);
-                }
-                true
+                kept.get(&at).is_some_and(|&n| {
+                    if let Some((t, ..)) = map.take_twin(n) {
+                        map.set_first_name(n, t);
+                    }
+                    true
+                })
             })
         });
     }
@@ -2455,10 +2439,8 @@ impl ChainIndex {
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        if map.len() != map.first_name_count() {
-            for &hash in hashes {
-                map.take_twin(hash);
-            }
+        if map.reborn().is_some() {
+            hashes.iter().for_each(|&h| _ = map.take_twin(h));
         }
         let mut refs: Vec<u64> = Vec::with_capacity(hashes.len().min(map.len()));
         map.remove_all(hashes, |at| refs.push(packed(at)));
@@ -2466,7 +2448,7 @@ impl ChainIndex {
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
         } else {
-            map.trim_twins(evicted, |at, g| self.twin_is_live(worker, at, g));
+            map.trim_twins(evicted, |t, r| self.twin_is_live(worker, t, Some(r)));
         }
     }
 

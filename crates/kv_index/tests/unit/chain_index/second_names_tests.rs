@@ -249,8 +249,6 @@ fn a_walk_that_placed_nothing_starts_again_under_its_parent() {
     );
 }
 
-/// Another engine hangs D below C and takes it off, so that a walk of `w` that placed C loses its
-/// way to D. Both name the blocks alike, but that the batch of `w` gives C the name of its parent.
 struct StopOnDrop<'a>(&'a AtomicBool);
 
 impl Drop for StopOnDrop<'_> {
@@ -259,6 +257,8 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// Another engine hangs D below C and takes it off, so that a walk of `w` that placed C loses its
+/// way to D. Both name the blocks alike, but that the batch of `w` gives C the name of its parent.
 #[test]
 fn a_store_that_races_with_the_end_of_a_run_leaves_no_block_without_a_name() {
     let index = ChainIndex::with_max_workers(8);
@@ -454,8 +454,8 @@ fn stale_twins_stay_bounded_across_repeated_first_name_evictions() {
             if pinned && i == 63 {
                 assert_eq!(
                     w.map.len(),
-                    1,
-                    "64th eviction sweeps stale twins including cycle 63's twin"
+                    2,
+                    "cycle 63 store-side sweep clears cycles 0..62 and resets evictions, leaving pin + cycle 63's twin"
                 );
             }
         }
@@ -838,7 +838,7 @@ fn twin_sweep_keeps_live_twins_across_splits_and_drops_live_run_evicted_twins() 
     v.remove(&index, &[2]);
     // w drops block 0 while v still keeps the run alive.
     w.remove(&index, &[1]);
-    // Drive 64 stale twins to trigger sweep_stale_twins.
+    // Drive 64 stale twins to trigger trim_twins / retain_twins.
     for i in 0..64usize {
         let b = content(886, i);
         let f = 100 + (i as u64) * 2;
@@ -974,7 +974,7 @@ fn moving_a_live_twin_increments_moved_hashes_without_evicting_its_old_block() {
 #[test]
 fn concurrent_sweep_and_run_split_never_drops_a_live_twin() {
     let index = ChainIndex::with_max_workers(8);
-    let pin = content(891, 99);
+    let pin = content(890, 0);
     let done = AtomicBool::new(false);
     let phase = AtomicUsize::new(0);
     let wait_phase = |target: usize| -> bool {
@@ -996,6 +996,7 @@ fn concurrent_sweep_and_run_split_never_drops_a_live_twin() {
         w.store(&index, None, &[(99, pin)]).expect("w pin");
 
         let splitter = scope.spawn(|| {
+            let _stop = StopOnDrop(&done);
             let mut v = v;
             for round in 0..ROUNDS {
                 let [a, b, c] = [0, 1, 2].map(|j| content(891, round * 3 + j));
@@ -1033,7 +1034,7 @@ fn concurrent_sweep_and_run_split_never_drops_a_live_twin() {
                 .expect("w live twin");
 
             let stale_block = content(892, round);
-            for _ in 0..63 {
+            for _ in 0..16 {
                 let first = next_hash;
                 let twin = next_hash + 1;
                 next_hash += 2;
@@ -1042,18 +1043,19 @@ fn concurrent_sweep_and_run_split_never_drops_a_live_twin() {
                     .expect("tmp twin");
                 w.remove(&index, &[first]);
             }
-            let trigger_first = next_hash;
-            let trigger_twin = next_hash + 1;
-            next_hash += 2;
-            w.store(&index, None, &[(trigger_first, stale_block)])
-                .expect("trigger");
-            w.store(&index, None, &[(trigger_twin, stale_block)])
-                .expect("trigger twin");
+            assert!(w.map.len() >= w.map.first_name_count() + 17);
 
+            // Trigger a full sweep directly alongside the concurrent `split_locked` on every round.
             phase.store(round * 4 + 2, Ordering::Release);
-            w.remove(&index, &[trigger_first]);
+            w.map
+                .retain_twins(|t, r| index.twin_is_live(w.id, t, Some(r)));
 
             assert!(wait_phase(round * 4 + 3), "splitter stopped mid-round");
+            assert_eq!(
+                w.map.len(),
+                w.map.first_name_count() + 1,
+                "all 16 stale twins must be swept on round {round}"
+            );
             assert!(
                 w.twin(w_twin).is_some(),
                 "live twin dropped during concurrent split_locked/sweep race at round {round}"
@@ -1099,6 +1101,7 @@ fn rebuilding_a_replaced_map_under_concurrent_splits_keeps_one_first_name_per_bl
         let v = Named::new(&index, "v");
 
         let splitter = scope.spawn(|| {
+            let _stop = StopOnDrop(&done);
             let mut v = v;
             for round in 0..ROUNDS {
                 let [a, b, c] = [0, 1, 2].map(|j| content(894, round * 3 + j));
@@ -1110,7 +1113,7 @@ fn rebuilding_a_replaced_map_under_concurrent_splits_keeps_one_first_name_per_bl
                     return;
                 }
                 // Removing `a` splits at offset 1 (SplitCause::Hole), forwarding `w`'s already-mapped
-                // `b` from `(r1, 1)` to `(r2, 0)` while `w` is inside `restore_first_names`.
+                // `b` from `(r1, 1)` to `(r2, 0)` while `w` is inside `restore_names`.
                 v.remove(&index, &[base]);
                 phase.store(round * 4 + 3, Ordering::Release);
                 if !wait_phase(round * 4 + 4) {
@@ -1154,4 +1157,259 @@ fn rebuilding_a_replaced_map_under_concurrent_splits_keeps_one_first_name_per_bl
         "test must trigger split_locked via SplitCause::Hole on every round: got {}",
         index.stats().splits_by_hole
     );
+}
+
+#[test]
+fn interleaved_evictions_and_restores_bound_stale_twins_over_5000_cycles() {
+    let index = ChainIndex::with_max_workers(8);
+    let [a, b] = [content(895, 0), content(895, 1)];
+    let mut w = Named::new(&index, "w");
+    w.store(&index, None, &[(1, a), (2, b)]).expect("A, B");
+    let mut next = 10u64;
+    for cycle in 0..5_000usize {
+        let [t1, t2, c_hash] = [next, next + 1, next + 2];
+        next += 3;
+        w.store(&index, Some(1), &[(t1, b)]).expect("B twin 1");
+        w.store(&index, Some(1), &[(t2, b)]).expect("B twin 2");
+        w.remove(&index, &[2]);
+        w.store(&index, Some(1), &[(2, b)]).expect("restore B");
+        let c = content(896, cycle);
+        w.store(&index, None, &[(c_hash, c)]).expect("unrelated C");
+        w.remove(&index, &[c_hash]);
+    }
+    assert_eq!(index.worker_block_count(w.id), 2);
+    assert!(
+        w.map.len() <= 130,
+        "stale B twins accumulated across interleaved C evictions: map.len() = {}",
+        w.map.len()
+    );
+    w.check_first_names(&index);
+}
+
+#[test]
+fn reborn_holding_lifetime_handles_splits_new_twins_unaffected_blocks_and_moves() {
+    let index = ChainIndex::with_max_workers(8);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| content(897, i));
+    let mut v = Named::new(&index, "v");
+    let mut w = Named::new(&index, "w");
+
+    // Case 1 & 3 & 4: split BEFORE re-store, unaffected A twin, new twin born AFTER re-store.
+    // Because only `insert_run` writes `reborn`, `twin_is_live` genuinely hops `(R1, 2) -> (R2, 0)`.
+    v.store(&index, None, &[(1, a), (2, b), (3, c)]).expect("v");
+    w.store(&index, None, &[(1, a), (2, b), (3, c)]).expect("w");
+    w.store(&index, None, &[(10, a)]).expect("live twin on A");
+    w.store(&index, Some(2), &[(30, c)]).expect("t1 on C");
+    w.remove(&index, &[3]);
+    v.remove(&index, &[2]); // SplitCause::Hole forwards C before w re-stores C.
+    w.store(&index, Some(2), &[(3, c)]).expect("re-store C");
+    w.store(&index, Some(2), &[(31, c)])
+        .expect("t2 born after re-store");
+    w.map
+        .retain_twins(|t, r| index.twin_is_live(w.id, t, Some(r)));
+    assert!(
+        w.twin(30).is_none(),
+        "pre-restore twin across split dropped"
+    );
+    assert!(w.twin(31).is_some(), "post-restore twin survives");
+    assert!(w.twin(10).is_some(), "unaffected A twin survives");
+
+    // Case 1b: v splits BEFORE twin `32` is born at post-split `(R2, 0)` while w's first name is
+    // still at pre-split `(R1, 2)`, then w removes and re-stores C at `(R2, 0)`.
+    let [a2, b2, c2] = [0, 1, 2].map(|i| content(902, i));
+    v.store(&index, None, &[(301, a2), (302, b2), (303, c2)])
+        .expect("v1b");
+    w.store(&index, None, &[(301, a2), (302, b2), (303, c2)])
+        .expect("w1b");
+    let pre_split_c = w.map.get(SequenceHash(303)).expect("pre-split c");
+    v.remove(&index, &[302]); // SplitCause::Hole forwards c2 to new suffix run R2.
+    w.store(&index, Some(302), &[(332, c2)])
+        .expect("twin 332 born at post-split (R2, 0)");
+    let (twin_place, _) = w.twin(332).expect("twin 332");
+    assert_ne!(twin_place, pre_split_c);
+    w.remove(&index, &[303]);
+    w.store(&index, Some(302), &[(303, c2)])
+        .expect("re-store c2 at (R2, 0)");
+    w.map
+        .retain_twins(|t, r| index.twin_is_live(w.id, t, Some(r)));
+    assert!(
+        w.twin(332).is_none(),
+        "post-split twin must be dropped after first name is removed and re-stored"
+    );
+
+    // Case 2: split AFTER re-store still drops pre-restore twin walking through old_at.
+    let [e, f, g] = [0, 1, 2].map(|i| content(898, i));
+    v.store(&index, None, &[(101, e), (102, f), (103, g)])
+        .expect("v2");
+    w.store(&index, None, &[(101, e), (102, f), (103, g)])
+        .expect("w2");
+    w.store(&index, Some(102), &[(130, g)]).expect("g twin");
+    w.remove(&index, &[103]);
+    w.store(&index, Some(102), &[(103, g)]).expect("re-store g");
+    v.remove(&index, &[102]); // Split AFTER re-store.
+    w.map
+        .retain_twins(|t, r| index.twin_is_live(w.id, t, Some(r)));
+    assert!(
+        w.twin(130).is_none(),
+        "pre-restore twin dropped when split occurs after re-store"
+    );
+
+    // Case 6: moving a stale twin of a removed-then-restored block before a sweep does NOT count
+    // in `moved_hashes` (both across batches and within the same batch that re-stores the block).
+    w.store(&index, Some(102), &[(131, g)]).expect("stale twin");
+    w.remove(&index, &[103]);
+    w.store(&index, Some(102), &[(103, g)])
+        .expect("re-store g 2");
+    let before_moves = index.stats().moved_hashes;
+    w.store(&index, None, &[(131, d)])
+        .expect("move stale twin to D");
+    assert_eq!(
+        index.stats().moved_hashes,
+        before_moves,
+        "stale twin of removed-then-restored block must not count as a live moved_hash"
+    );
+
+    // Case 6b: same-batch move of stale twin 132 from removed block onto held prefix while the
+    // batch's unheld tail re-stores that same block must NOT count in `moved_hashes`.
+    let [u, vv] = [content(903, 0), content(903, 1)];
+    v.store(&index, None, &[(401, u), (402, vv)]).expect("v uv");
+    w.store(&index, None, &[(401, u), (402, vv)]).expect("w uv");
+    w.store(&index, Some(401), &[(420, vv)])
+        .expect("twin 420 on vv");
+    w.remove(&index, &[402]);
+    let before_same_batch = index.stats().moved_hashes;
+    w.store(&index, None, &[(420, u), (402, vv)])
+        .expect("move stale twin 420 onto held u while tail re-stores vv");
+    assert_eq!(
+        index.stats().moved_hashes,
+        before_same_batch,
+        "stale twin moved in the same batch that re-stores its old block must not count in moved_hashes"
+    );
+
+    // Exact holding boundary (`offset == held`) with no `reborn` map must return false (`<`, not `<=`).
+    let [p, q] = [content(901, 0), content(901, 1)];
+    v.store(&index, None, &[(201, p), (202, q)]).expect("v pq");
+    w.store(&index, None, &[(201, p)])
+        .expect("w holds offset 0 only");
+    let p_ref = w.map.get(SequenceHash(201)).expect("p ref");
+    let p_gen = index.slab.run(p_ref.run).generation();
+    assert!(index.twin_is_live(w.id, (p_ref, p_gen, 0), None));
+    assert!(!index.twin_is_live(
+        w.id,
+        (
+            BlockRef {
+                run: p_ref.run,
+                offset: p_ref.offset + 1,
+            },
+            p_gen,
+            0,
+        ),
+        None,
+    ));
+
+    // Case 7: store-side bound prevents unbounded `reborn` growth with 0 evictions.
+    for i in 0..300usize {
+        w.store(&index, None, &[(10_000 + i as u64, content(899, i))])
+            .expect("fresh root");
+    }
+    assert!(w.twin(10).is_some(), "live twin on A survives store sweeps");
+    assert!(
+        w.map.reborn().is_some_and(|r| r.len() < 200),
+        "reborn map stays strictly below 200 across 300 store-only roots (proving store-side sweeps fired)"
+    );
+    w.check_first_names(&index);
+}
+
+#[test]
+fn intra_span_twin_move_increments_moved_hashes_without_evicting_blocks() {
+    let index = ChainIndex::with_max_workers(8);
+    let [x, y] = [content(900, 0), content(900, 1)];
+    let mut w = Named::new(&index, "w");
+    w.store(&index, None, &[(1, x), (2, y)]).expect("X, Y");
+    w.store(&index, None, &[(3, x)]).expect("twin 3 on X");
+    assert_eq!(index.stats().moved_hashes, 0);
+
+    w.store(&index, None, &[(3, x), (3, y)])
+        .expect("intra-span move of twin 3 from X to Y");
+    assert_eq!(index.stats().moved_hashes, 1);
+    assert_eq!(index.worker_block_count(w.id), 2);
+    assert_eq!(scores(&index, &[x, y]), vec![(w.id, 2)]);
+    assert_eq!(w.twin(3).map(|(at, _)| at), w.map.get(SequenceHash(2)));
+    w.check_first_names(&index);
+}
+
+#[test]
+fn reused_slab_id_into_split_suffix_keeps_live_twin_and_moved_hashes() {
+    // Part A: single-worker slab reuse into split suffix (`retain_twins` + `parent` + `moved_hashes`).
+    {
+        let index = ChainIndex::with_max_workers(8);
+        let [a, b, z, c, d] = [0, 1, 2, 3, 4].map(|i| content(910, i));
+        let mut w = Named::new(&index, "w");
+        w.store(&index, None, &[(1, a), (2, b)])
+            .expect("R1: [a, b]");
+        w.store(&index, Some(1), &[(12, b)]).expect("live twin 12");
+        w.store(&index, Some(1), &[(13, b)]).expect("live twin 13");
+        w.store(&index, None, &[(99, z)]).expect("R2: [z] at gen 0");
+        let r2 = w.map.get(SequenceHash(99)).expect("r2").run;
+        w.remove(&index, &[99]); // R2 dies -> slab.free.push(R2)
+        w.remove(&index, &[1]); // splits R1 at 1 -> pops R2 (gen 1) as suffix for B
+        let (resolved, _) = index
+            .resolve(w.map.get(SequenceHash(2)).expect("b"))
+            .expect("resolved b");
+        assert_eq!(resolved, BlockRef { run: r2, offset: 0 });
+
+        // Moving live twin 13 BEFORE sweep must increment `moved_hashes`.
+        let moves_before = index.stats().moved_hashes;
+        w.store(&index, None, &[(13, d)])
+            .expect("move live twin 13");
+        assert_eq!(
+            index.stats().moved_hashes,
+            moves_before + 1,
+            "live twin on reused suffix id must count in moved_hashes before sweep"
+        );
+
+        // Sweeping must keep live twin 12 and allow storing under it as parent.
+        w.map
+            .retain_twins(|t, r| index.twin_is_live(w.id, t, Some(r)));
+        assert!(
+            w.twin(12).is_some(),
+            "live twin 12 must survive sweep after slab id reuse into split suffix"
+        );
+        w.store(&index, Some(12), &[(5, c)])
+            .expect("live twin 12 must remain usable as parent");
+        w.check_first_names(&index);
+    }
+
+    // Part B: cross-worker `SplitCause::Hole` reuses slab id + automatic `trim_twins` sweep.
+    {
+        let index = ChainIndex::with_max_workers(8);
+        let [a, b, c, z, child] = [0, 1, 2, 3, 4].map(|i| content(911, i));
+        let mut v = Named::new(&index, "v");
+        let mut w = Named::new(&index, "w");
+        v.store(&index, None, &[(1, a), (2, b), (3, c)]).expect("v");
+        w.store(&index, None, &[(1, a), (2, b), (3, c)]).expect("w");
+        w.store(&index, Some(2), &[(30, c)]).expect("live twin 30");
+        w.store(&index, None, &[(99, z)]).expect("R2: [z] at gen 0");
+        let r2 = w.map.get(SequenceHash(99)).expect("r2").run;
+        w.remove(&index, &[99]); // R2 dies -> slab.free
+        v.remove(&index, &[2]); // SplitCause::Hole pops R2 (gen 1) as suffix for C
+        let (resolved, _) = index
+            .resolve(w.map.get(SequenceHash(3)).expect("c"))
+            .expect("resolved c");
+        assert_eq!(resolved, BlockRef { run: r2, offset: 0 });
+
+        // Drive automatic `trim_twins` via 64 unrelated evictions.
+        for i in 0..64usize {
+            let h = 1000 + i as u64;
+            let blk = content(912, i);
+            w.store(&index, None, &[(h, blk)]).expect("tmp");
+            w.remove(&index, &[h]);
+        }
+        assert!(
+            w.twin(30).is_some(),
+            "live twin 30 must survive automatic trim_twins across cross-worker split suffix reuse"
+        );
+        w.store(&index, Some(30), &[(50, child)])
+            .expect("live twin 30 usable as parent after automatic sweep");
+        w.check_first_names(&index);
+    }
 }

@@ -1453,11 +1453,15 @@ fn random_remove_at_matches_checked_oracle() {
 
 #[test]
 fn insert_and_remove_answer_for_a_twin() {
+    assert!(size_of::<ChainBlockMap>() <= 80);
     let mut map = ChainBlockMap::new();
     let [first, twin] = [1, 2].map(SequenceHash);
     map.insert(first, at(7));
     for taken in ["removed", "inserted"] {
-        map.name_again([twin].into_iter(), at(7), 3, |_, _| false);
+        assert_eq!(
+            map.name_again([twin].into_iter(), (at(7), 3), |_, _| false),
+            0
+        );
         assert_eq!(map.find(twin), Some((at(7), Some(3))));
         assert_eq!((map.len(), map.get(first)), (2, Some(at(7))));
         assert_eq!(format!("{map:?}"), "ChainBlockMap { len: 2, slots: 16 }");
@@ -1469,6 +1473,22 @@ fn insert_and_remove_answer_for_a_twin() {
             assert_eq!((map.len(), map.find(twin)), (2, Some((at(9), None))));
         }
     }
+    // Intra-span twin relocation returns move count 1.
+    let mut span = ChainBlockMap::new();
+    span.insert(SequenceHash(1), BlockRef { run: 0, offset: 0 });
+    span.insert(SequenceHash(2), BlockRef { run: 0, offset: 1 });
+    assert_eq!(
+        span.name_again(
+            [SequenceHash(3), SequenceHash(3)].into_iter(),
+            (BlockRef { run: 0, offset: 0 }, 1),
+            |_, _| false,
+        ),
+        1
+    );
+    assert_eq!(
+        span.find(SequenceHash(3)),
+        Some((BlockRef { run: 0, offset: 1 }, Some(1)))
+    );
 }
 
 #[test]
@@ -1476,41 +1496,61 @@ fn retain_twins_shrinks_capacity_and_scales_next_sweep_threshold() {
     let mut map = ChainBlockMap::new();
     map.insert(SequenceHash(1), at(0));
     let keys: Vec<SequenceHash> = (100..600).map(SequenceHash).collect();
-    map.name_again(keys.into_iter(), at(0), 1, |_, _| false);
-    assert!(map.twins.capacity() >= 512);
-    map.retain_twins(false, |loc, _| loc.offset == 0);
-    assert_eq!(map.twins.len(), 1);
-    assert!(map.twins.capacity() <= 256);
-    assert_eq!(map.twin_sweep_at, 64);
+    map.name_again(keys.into_iter(), (at(0), 1), |_, _| false);
+    assert!(map.twins.as_ref().unwrap().map.capacity() >= 512);
+    map.retain_twins(|(loc, ..), _| loc.offset == 0);
+    let ts = map.twins.as_ref().unwrap();
+    assert_eq!(ts.map.len(), 1);
+    assert!(ts.map.capacity() <= 256);
+    assert_eq!(ts.sweep_at, 64);
 
     let live: Vec<SequenceHash> = (1_000..1_100).map(SequenceHash).collect();
-    map.name_again(live.into_iter(), at(0), 1, |_, _| false);
-    map.retain_twins(false, |_, _| true);
-    assert_eq!(map.twin_sweep_at, (map.twins.len() * 2) as u32);
+    map.name_again(live.into_iter(), (at(0), 1), |_, _| false);
+    map.twins.as_mut().unwrap().evictions = 50;
+    map.retain_twins(|_, _| true);
+    let ts = map.twins.as_ref().unwrap();
+    assert_eq!(ts.sweep_at, (ts.map.len() * 2) as u32);
+    assert_eq!(ts.evictions, 0);
 
     for k in 2..=120u64 {
         map.insert(SequenceHash(k), at(k));
     }
-    map.twin_evict_budget = 0;
-    map.retain_twins(true, |loc, _| loc.offset == 0);
-    assert_eq!(map.twin_sweep_at, (map.len * 2) as u32);
-    assert_eq!(map.twin_evict_budget, map.len as u32);
+    map.twins.as_mut().unwrap().evictions = 999;
+    map.retain_twins(|(loc, ..), _| loc.offset == 0);
+    let ts = map.twins.as_ref().unwrap();
+    assert_eq!(ts.sweep_at, (map.len * 2) as u32);
+    assert_eq!(ts.evictions, 0);
 
-    map.twin_evict_budget = 0;
-    map.retain_twins(false, |_, _| false);
-    assert!(map.twins.is_empty());
-    assert_eq!(map.twin_evict_budget, map.len as u32);
+    // At sweep_at = 240, evict threshold is 240 / 2 = 120 (> 64): 64 evictions must not sweep yet,
+    // while reaching 120 evictions sweeps cleanly.
+    map.trim_twins(64, |_, _| false);
+    assert!(map.twins.is_some());
+    map.trim_twins(56, |_, _| false);
+    assert!(map.twins.is_none());
 
     let mut trimmed = ChainBlockMap::new();
     trimmed.insert(SequenceHash(1), at(0));
     let batch: Vec<SequenceHash> = (200..264).map(SequenceHash).collect();
-    trimmed.name_again(batch.into_iter(), at(0), 1, |_, _| false);
+    trimmed.name_again(batch.into_iter(), (at(0), 1), |_, _| false);
     trimmed.trim_twins(0, |_, _| false);
-    assert!(trimmed.twins.is_empty());
+    assert!(trimmed.twins.is_none());
 
-    trimmed.name_again([SequenceHash(300)].into_iter(), at(0), 1, |_, _| false);
+    trimmed.name_again([SequenceHash(300)].into_iter(), (at(0), 1), |_, _| false);
     trimmed.trim_twins(64, |_, _| false);
-    assert!(trimmed.twins.is_empty());
+    assert!(trimmed.twins.is_none());
+
+    // Store-side `reborn` growth also triggers a sweep and resets `reborn` and `evictions`.
+    trimmed.name_again([SequenceHash(301)].into_iter(), (at(0), 1), |_, _| false);
+    trimmed.twins.as_mut().unwrap().evictions = 42;
+    trimmed.note_reborn((1..=64).map(|i| (at(i), 1)));
+    let mut swept = false;
+    trimmed.trim_twins(0, |_, r| {
+        swept = r.len() == 64;
+        true
+    });
+    assert!(swept);
+    assert!(trimmed.reborn().unwrap().is_empty());
+    assert_eq!(trimmed.twins.as_ref().unwrap().evictions, 0);
 }
 
 #[test]
@@ -1518,11 +1558,13 @@ fn name_again_handles_mixed_zero_unchanged_forwarded_and_moved() {
     let mut map = ChainBlockMap::new();
     let zero_key = SequenceHash(map.key(0));
     map.insert(zero_key, at(5));
-    map.name_again([zero_key].into_iter(), at(5), 1, |_, _| panic!("unchanged"));
+    map.name_again([zero_key].into_iter(), (at(5), 1), |_, _| {
+        panic!("unchanged")
+    });
     assert_eq!(map.find(zero_key), Some((at(5), None)));
-    map.name_again([zero_key].into_iter(), at(6), 1, |_, _| false);
+    map.name_again([zero_key].into_iter(), (at(6), 1), |_, _| false);
     assert_eq!(map.find(zero_key), Some((at(6), None)));
-    map.name_again([zero_key].into_iter(), at(7), 2, |_, _| true);
+    map.name_again([zero_key].into_iter(), (at(7), 2), |_, _| true);
     assert_eq!(map.find(zero_key), Some((at(7), Some(2))));
     assert_eq!(map.len, 0);
 }
@@ -1541,11 +1583,13 @@ fn name_again_widens_at_the_exact_compact_offset_boundary() {
     );
     map.name_again(
         [k0, k1, k2].into_iter(),
-        BlockRef {
-            run: 0,
-            offset: max_compact - 2,
-        },
-        1,
+        (
+            BlockRef {
+                run: 0,
+                offset: max_compact - 2,
+            },
+            1,
+        ),
         |_, _| false,
     );
     assert!(matches!(map.vals, Vals::Compact(_)));
@@ -1560,11 +1604,13 @@ fn name_again_widens_at_the_exact_compact_offset_boundary() {
     );
     wide.name_again(
         [k0, k1, k2].into_iter(),
-        BlockRef {
-            run: 0,
-            offset: max_compact - 1,
-        },
-        1,
+        (
+            BlockRef {
+                run: 0,
+                offset: max_compact - 1,
+            },
+            1,
+        ),
         |_, _| false,
     );
     assert!(matches!(wide.vals, Vals::Wide(_)));
