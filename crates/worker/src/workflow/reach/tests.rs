@@ -20,6 +20,8 @@ use crate::{
     },
 };
 
+mod scheme_and_timeout;
+
 struct DropFlag(Arc<AtomicBool>);
 
 impl Drop for DropFlag {

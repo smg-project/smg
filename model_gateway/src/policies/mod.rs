@@ -58,7 +58,7 @@ pub use passthrough::PassthroughPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
-pub(crate) use registry::{HoldPlace, UnderController};
+pub(crate) use registry::{ArmedSlot, HoldPlace, SinglePoolHold, SinglePoolHolds, UnderController};
 pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
 pub(crate) use smg_worker::periodic_task as utils;

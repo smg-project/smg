@@ -593,6 +593,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Each pool that counts sends reserves one place for the ticket until placement.
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
+  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -720,7 +722,8 @@ Every overload check and restate reads the tally less them, and the first read o
 An arrival checks a flag for its model and band.
 With the gateway count known, an open flag lets it pass without a lock or a write.
 Each pool counts the ticket turns out against the workers with capacity.
-For `first-fit` and `best-fit`, the size check locks the list of workers in each required pool whose limits count sends, one pool at a time.
+For `first-fit` and `best-fit`, a pool whose only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric reads its maintained fit summary without locking when clean and locks only to drain dirty slots.
+Oversized parts under `share` below 1 and other pools whose limits count sends lock the list of workers, one pool at a time.
 
 ### What a load limit is not
 
@@ -808,9 +811,9 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
-  A single-router SMG gateway in regular HTTP, gRPC or ZMQ mode hands a canonical model's regular single list when the model has no provider worker.
-  Pairs, encoders, multi-router (IGW) gateways and controllers hand none yet.
-  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD; it always mounts the HTTP pair router.
+  An SMG gateway deciding for itself in single-router regular or multi-router (IGW) mode hands a canonical model's regular single list when one regular wire serves it alone.
+  The model must have no provider worker, no HTTP prefill worker, and no held HTTP prefill token count.
+  Pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers hand none yet.
 
 - **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.

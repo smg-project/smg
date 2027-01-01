@@ -1420,7 +1420,7 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
-                    let held = (held + edit, attempt.is_stream);
+                    let held = (held + edit, Some(attempt.is_stream));
                     let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
@@ -1429,6 +1429,7 @@ impl Router {
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
+                            grpc: None,
                             routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,
@@ -1954,6 +1955,12 @@ impl Router {
         inputs: PlacementInputs<'_>,
         scope: Option<&InferencePoolScope>,
     ) -> Result<placement::Placed, Response> {
+        let _pool_hold = placement::arm_pool_hold(
+            inputs.hold,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::HttpRegular,
+        );
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if let Some(pool) = scope {

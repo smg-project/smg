@@ -462,13 +462,24 @@ async fn a_host_that_states_no_count_of_hosts_takes_a_pushed_share_of_auto_as_on
 async fn a_hosts_own_document_pushed_to_it_follows_the_count_where_its_start_stood_alone() {
     let numbered = AUTO.replace("share: auto", "share: 0.5");
     assert_ne!(numbered, AUTO, "the fixture writes the word");
+    let finding = Arc::new(StageRegistry::builtin().finding_share());
+    let validated_in = |document: &str, catalog: &StageRegistry| {
+        let mut read = Format::Yaml
+            .read(document.as_bytes())
+            .expect("the fixture reads");
+        read.generation = 1;
+        AppliedSpec::validate_in(&read, catalog, &[]).expect("the catalog holds it")
+    };
     let shapes = [
-        (AUTO, true, true),
-        (AUTO, false, false),
-        (numbered.as_str(), true, false),
+        (AUTO, stock(), true, true, true),
+        (AUTO, Arc::clone(&finding), true, true, true),
+        (AUTO, stock(), false, false, false),
+        (AUTO, Arc::clone(&finding), false, false, false),
+        (numbered.as_str(), stock(), true, false, false),
+        (numbered.as_str(), finding, true, true, false),
     ];
-    for (text, stating, applied) in shapes {
-        let engine = InProcess::new(validated(text, 1));
+    for (text, start_catalog, stating, applied, awaits) in shapes {
+        let engine = InProcess::new(validated_in(text, &start_catalog));
         assert!(!engine.awaits_hosts(), "the start awaits no count");
         let catalog = if stating {
             Arc::new(StageRegistry::builtin().stating_hosts())
@@ -488,7 +499,7 @@ async fn a_hosts_own_document_pushed_to_it_follows_the_count_where_its_start_sto
         push(&peer, 5, text.as_bytes(), "yaml");
         assert_eq!(answered(&mut peer, &mut reading).await, taken(5));
         assert_eq!(runs(&engine), runs_under);
-        assert_eq!(engine.awaits_hosts(), applied, "it follows the count");
+        assert_eq!(engine.awaits_hosts(), awaits, "it follows the count");
 
         push(&peer, 6, text.as_bytes(), "yaml");
         assert_eq!(answered(&mut peer, &mut reading).await, taken(6));

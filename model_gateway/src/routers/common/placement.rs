@@ -70,8 +70,9 @@ use crate::{
     },
     policies::{
         as_consistent_hashing, policy_filters_unavailable_workers,
-        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
-        PolicyRegistry, SelectWorkerInfo, UnderController,
+        policy_misses_only_on_availability, policy_reads_hash_ring, ArmedSlot, LoadBalancingPolicy,
+        NamedList, PolicyRegistry, SelectWorkerInfo, SinglePoolHold, SinglePoolHolds,
+        UnderController,
     },
     routers::{
         common::{
@@ -919,6 +920,33 @@ fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
     Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
+pub(crate) struct ArmedPoolHold<'a>(&'a RequestHold, &'a Arc<SinglePoolHolds>, Option<ArmedSlot>);
+
+impl Drop for ArmedPoolHold<'_> {
+    fn drop(&mut self) {
+        if let Some(armed) = self.2.take() {
+            if self.0.waits() {
+                self.0.keep_pool_hold(self.1.keep(armed));
+            } else {
+                self.1.release(armed);
+            }
+        }
+    }
+}
+
+/// Armed ahead of a routing snapshot read so an upkeep pass whose snapshot lost the originating
+/// pool still finds this ask in [`SinglePoolHolds`] and withholds conflicting `Phase::Single` pools.
+pub(crate) fn arm_pool_hold<'a>(
+    hold: Option<&'a RequestHold>,
+    policies: &'a PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+) -> Option<ArmedPoolHold<'a>> {
+    let hold = hold.filter(|h| !h.has_pool_hold())?;
+    let holds = policies.single_pool_holds();
+    Some(ArmedPoolHold(hold, holds, Some(holds.arm(model_id, pool)?)))
+}
+
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -934,6 +962,7 @@ fn single_by_engine<const COUNTED: bool>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
+    let _pool_hold = arm_pool_hold(inputs.hold, policies, model_id, pool);
     let snapshot = registry.get_routing_snapshot(model_id);
     single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
@@ -2536,12 +2565,23 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<crate::policies::HoldPlace>,
+    pool_hold: OnceLock<SinglePoolHold>,
     /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
     /// `Link::session` that queued this request while candidates stood.
     wait: AtomicU64,
 }
 
 impl RequestHold {
+    fn has_pool_hold(&self) -> bool {
+        self.held.get().is_some_and(|h| h.pool_hold.get().is_some())
+    }
+
+    fn keep_pool_hold(&self, guard: SinglePoolHold) {
+        if let Some(held) = self.held.get().filter(|h| h.hold.waits()) {
+            let _ = held.pool_hold.set(guard);
+        }
+    }
+
     #[inline]
     pub(crate) fn stated(&self) -> Option<Ticket> {
         self.held.get()?.hold.stated()
