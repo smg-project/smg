@@ -4,6 +4,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     common::to_value_exact,
     model_type::Endpoint,
+    profile::ProviderProfile,
     responses::{ResponseInput, ResponseInputOutputItem, ResponsesRequest},
 };
 
@@ -91,7 +92,19 @@ pub(in crate::openai) async fn route_responses(
         );
     }
 
-    let mut request_body = body.clone();
+    let mut prepared = body.clone();
+    let served = worker.canonical_model_id(model);
+    let canonical = served.as_deref().filter(|id| *id != model);
+    let profile = ProviderProfile::for_resolved_model(model, canonical);
+    if let Err(err) = profile.prepare_resolved_responses(&mut prepared, model, canonical) {
+        super::record_error(
+            model,
+            metrics_labels::ERROR_VALIDATION,
+            metrics_labels::REASON_INVALID_REQUEST,
+        );
+        return openai_protocol::validated::validation_error_response(&err);
+    }
+    let mut request_body = prepared.clone();
     request_body.model = model_id.to_string();
     request_body.conversation = None;
 
@@ -141,7 +154,7 @@ pub(in crate::openai) async fn route_responses(
     }
 
     let mut ctx = RequestContext::for_responses(
-        Arc::new(body.clone()),
+        Arc::new(prepared),
         headers.cloned(),
         Some(model_id.to_string()),
         ComponentRefs::Responses(Arc::clone(deps.responses_components)),

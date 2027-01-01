@@ -17,9 +17,11 @@ mod invalid_tool_index;
 mod logprobs;
 
 fn profile_of(req: &ResponsesRequest) -> ResponsesProfile {
+    let provider = ProviderProfile::for_model(&req.model);
     ResponsesProfile {
-        provider: ProviderProfile::for_model(&req.model),
+        provider,
         prompt_effort: None,
+        developer_as_user: provider.uses_user_role_for_responses_developer(&req.model, None),
     }
 }
 
@@ -2614,6 +2616,136 @@ async fn deepseek_v41_responses_input_image_preserves_detail_and_resizes_low() {
             output.expanded_token_ids.len(),
             expected_tokens + 2,
             "detail {detail:?}"
+        );
+    }
+}
+
+#[test]
+fn deepseek_v4_pro_maps_developer_role_to_user_while_flash_folds_to_system() {
+    let make = |model: &str| {
+        serde_json::from_value::<ResponsesRequest>(serde_json::json!({
+            "model": model,
+            "instructions": "Base system prompt.",
+            "input": [
+                {"role": "developer", "content": "Be terse."},
+                {"role": "user", "content": "Hello"},
+            ],
+        }))
+        .expect("responses request")
+    };
+    fn text_of(msg: &ChatMessage) -> (&'static str, &str) {
+        match msg {
+            ChatMessage::System {
+                content: MessageContent::Text(t),
+                ..
+            } => ("system", t.as_str()),
+            ChatMessage::User {
+                content: MessageContent::Text(t),
+                ..
+            } => ("user", t.as_str()),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    let v4_pro = make("deepseek-v4-pro");
+    for chat in [
+        responses_to_chat(&v4_pro).expect("direct v4 pro"),
+        responses_to_chat_in_tool_loop(&v4_pro, &[], &mut FoldedInput::default()).expect("loop"),
+    ] {
+        let pairs: Vec<_> = chat.messages.iter().map(text_of).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("system", "Base system prompt."),
+                ("user", "Be terse."),
+                ("user", "Hello")
+            ]
+        );
+    }
+    for flash_model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        let flash = make(flash_model);
+        for chat in [
+            responses_to_chat(&flash).expect("direct flash"),
+            responses_to_chat_in_tool_loop(&flash, &[], &mut FoldedInput::default()).expect("loop"),
+        ] {
+            let pairs: Vec<_> = chat.messages.iter().map(text_of).collect();
+            assert_eq!(
+                pairs,
+                [
+                    (
+                        "system",
+                        "Base system prompt.\n\nDeveloper instructions:\nBe terse."
+                    ),
+                    ("user", "Hello")
+                ],
+                "{flash_model}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deepseek_top_logprobs_without_include_enables_non_streaming_output_text_logprobs() {
+    use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent, TopLogProb};
+
+    for model in ["deepseek-v4-pro", "deepseek-flash"] {
+        let mut req: ResponsesRequest = serde_json::from_value(
+            serde_json::json!({"model": model, "input": "Hi", "top_logprobs": 3}),
+        )
+        .expect("responses request");
+        ProviderProfile::for_model(model)
+            .prepare_resolved_responses(&mut req, model, None)
+            .expect("prepared");
+        let chat = responses_to_chat(&req).expect("chat request");
+        assert_eq!(
+            (chat.logprobs, chat.top_logprobs),
+            (true, Some(3)),
+            "{model}"
+        );
+        let chat_resp = ChatCompletionResponse::builder("chatcmpl_ds", model)
+            .choices(vec![ChatChoice {
+                index: 0,
+                message: ChatCompletionMessage {
+                    role: "assistant".to_string(),
+                    content: Some("Hi".to_string()),
+                    refusal: None,
+                    annotations: Vec::new(),
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+                logprobs: Some(ChatLogProbs::Detailed {
+                    content: Some(vec![ChatLogProbsContent {
+                        token: "Hi".to_string(),
+                        logprob: -0.1,
+                        bytes: Some(b"Hi".to_vec()),
+                        top_logprobs: vec![TopLogProb {
+                            token: "Hi".to_string(),
+                            logprob: -0.1,
+                            bytes: Some(b"Hi".to_vec()),
+                        }],
+                    }]),
+                    refusal: None,
+                }),
+                matched_stop: None,
+                hidden_states: None,
+            }])
+            .build();
+        let resp = chat_to_responses(&chat_resp, &req, None, None).expect("responses");
+        let ResponseOutputItem::Message { content, .. } = &resp.output[0] else {
+            panic!("message");
+        };
+        let ResponseContentPart::OutputText { logprobs, .. } = &content[0] else {
+            panic!("output_text");
+        };
+        assert!(logprobs.is_some(), "{model} attaches output_text.logprobs");
+
+        let mut stream_req = req.clone();
+        stream_req.stream = Some(true);
+        assert!(
+            !responses_to_chat(&stream_req)
+                .expect("stream chat")
+                .logprobs,
+            "{model}"
         );
     }
 }

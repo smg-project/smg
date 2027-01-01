@@ -6,6 +6,15 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- Responses requests for a DeepSeek V4 or V4.1 model accept `reasoning.effort: "ultra"`
+  (sent as `max`), `service_tier: "fast"` and `max_tool_calls: 0` (both dropped), and add
+  `message.output_text.logprobs` to `include` when `top_logprobs` is above 0. On gRPC,
+  `deepseek-v4-pro` receives a `developer` message as a `user` message; the HTTP and
+  external routes forward it as sent. Other models, and aliases whose live target is
+  another vendor's, refuse the three values with 400. On Responses, a directly served
+  opaque alias also takes its GLM-5.3 or GLM-5.4 version from the vendor aliases
+  targeting it. The `max_tool_calls` JSON Schema drops `minimum: 1`. Breaking:
+  `ReasoningEffort` gains `Ultra` and `ServiceTier` gains `Fast`.
 - Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
   `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
   Between two configured K3-family names the target determines the version. A K2 name

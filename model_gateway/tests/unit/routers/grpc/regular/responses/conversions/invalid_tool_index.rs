@@ -138,6 +138,7 @@ async fn responses_error_message(ctx: &ResponsesContext, model: &str, body: Valu
         ResponsesProfile {
             provider: ProviderProfile::for_model(model),
             prompt_effort: None,
+            developer_as_user: false,
         },
     )
     .await;
@@ -792,6 +793,7 @@ async fn responses_unmapped_history_and_mcp_generated_items_omit_bogus_index() {
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(model),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: Some("resp_mcp_gen".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
@@ -860,6 +862,7 @@ async fn responses_invalid_tool_message_classified_as_refusal() {
         ResponsesProfile {
             provider: ProviderProfile::for_model(model),
             prompt_effort: None,
+            developer_as_user: false,
         },
     )
     .await;
@@ -1011,6 +1014,7 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(model),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: Some("resp_sync_loop".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
@@ -1034,6 +1038,7 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(model),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),

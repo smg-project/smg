@@ -64,6 +64,7 @@ async fn the_tool_loop_rebuilds_on_the_loaded_history() {
         ResponsesProfile {
             provider: ProviderProfile::for_model(&loaded.model),
             prompt_effort: None,
+            developer_as_user: false,
         },
     )
     .expect("the loaded history converts");
@@ -246,6 +247,7 @@ async fn a_chain_cut_at_the_stores_depth_cap_converts_without_the_dropped_calls_
         ResponsesProfile {
             provider: ProviderProfile::for_model(&loaded.model),
             prompt_effort: None,
+            developer_as_user: false,
         },
     )
     .expect("the reloaded chain converts under the contract");
@@ -310,6 +312,7 @@ async fn a_clients_own_result_after_a_chain_keeps_its_refusal() {
         ResponsesProfile {
             provider: ProviderProfile::for_model(&loaded.model),
             prompt_effort: None,
+            developer_as_user: false,
         },
     )
     .expect_err("a result no call before it issued is a malformed history")
@@ -393,6 +396,7 @@ async fn a_stored_result_whose_call_sits_behind_a_reference_keeps_its_call() {
         ResponsesProfile {
             provider: ProviderProfile::for_model(&loaded.model),
             prompt_effort: None,
+            developer_as_user: false,
         },
     )
     .expect("the pair converts under the contract");

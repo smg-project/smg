@@ -3308,3 +3308,156 @@ async fn unsupported_chat_and_responses_scopes_never_reserve_tenant_quota() {
     assert_eq!(quota.0.load(AtomicOrdering::SeqCst), 1);
     assert!(prompt_sent(&seen).is_none());
 }
+
+#[tokio::test]
+async fn deepseek_responses_alias_enforces_resolved_profile_and_maps_developer_role() {
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("projected-thinking/kimi-k3")
+            .with_alias("projected-thinking/deepseek-v4-pro"),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for (extra, code, param) in [
+        (
+            json!({"service_tier": "fast"}),
+            "invalid_value",
+            "service_tier",
+        ),
+        (
+            json!({"max_tool_calls": 0}),
+            "integer_below_min_value",
+            "max_tool_calls",
+        ),
+        (
+            json!({"reasoning": {"effort": "ultra"}}),
+            "invalid_value",
+            "reasoning.effort",
+        ),
+    ] {
+        let mut payload = json!({"model": "projected-thinking/deepseek-v4-pro", "input": "hi"});
+        payload
+            .as_object_mut()
+            .expect("obj")
+            .extend(extra.as_object().expect("obj").clone());
+        let body: ResponsesRequest = validated(payload).await;
+        let err = assert_refused_before_dispatch(
+            router
+                .route_responses(None, &tenant, body, "projected-thinking/deepseek-v4-pro")
+                .await,
+            &seen,
+            code,
+        )
+        .await;
+        assert_eq!(err["error"]["param"], param);
+    }
+
+    let pro_ctx = grpc_ctx(regular_routing_mode()).await;
+    serve(
+        &pro_ctx,
+        &Seen::default(),
+        ModelCard::new("partial-grpc/deepseek-v4-pro").with_alias("http-pairing/deepseek-v4-pro"),
+    )
+    .await;
+    let mut pro_body: ResponsesRequest = validated(json!({
+        "model": "http-pairing/deepseek-v4-pro",
+        "input": [{"role": "developer", "content": "Be brief."}],
+        "service_tier": "fast", "max_tool_calls": 0, "reasoning": {"effort": "ultra"},
+        "top_logprobs": 2, "store": true, "previous_response_id": "resp_prev",
+    }))
+    .await;
+    let (served, profile, refusal) = canonicalize_responses_request(
+        &pro_ctx.worker_registry,
+        &mut pro_body,
+        "http-pairing/deepseek-v4-pro",
+    );
+    assert!(refusal.is_none());
+    assert_eq!(served.as_ref(), "partial-grpc/deepseek-v4-pro");
+    assert_eq!(
+        (
+            profile.provider,
+            profile.prompt_effort,
+            profile.developer_as_user
+        ),
+        (ProviderProfile::DeepSeek, Some("max"), true)
+    );
+    assert!(pro_body.service_tier.is_none() && pro_body.max_tool_calls.is_none());
+    assert_eq!(
+        (pro_body.store, pro_body.previous_response_id.as_deref()),
+        (Some(true), Some("resp_prev"))
+    );
+    assert_eq!(
+        pro_body.include,
+        Some(vec![
+            openai_protocol::responses::IncludeField::MessageOutputTextLogprobs
+        ])
+    );
+
+    let mut flash_body: ResponsesRequest = validated(json!({
+        "model": "deepseek-flash",
+        "input": [{"role": "developer", "content": "Be brief."}],
+    }))
+    .await;
+    let (_, flash_profile, flash_refusal) =
+        canonicalize_responses_request(&WorkerRegistry::new(), &mut flash_body, "deepseek-flash");
+    assert!(flash_refusal.is_none());
+    assert_eq!(
+        (flash_profile.provider, flash_profile.developer_as_user),
+        (ProviderProfile::DeepSeek, false)
+    );
+
+    // Directly served vendor model shadowing a startup V4 Pro alias keeps its own profile everywhere.
+    const SHADOW: &str = "live-k2-override/kimi-k3";
+    ProviderProfile::register_model_aliases([(SHADOW, "live-k2-override/deepseek-v4-pro")]);
+    let shadow_ctx = grpc_ctx(regular_routing_mode()).await;
+    serve(&shadow_ctx, &Seen::default(), ModelCard::new(SHADOW)).await;
+    let mut fast_shadow: ResponsesRequest =
+        validated(json!({"model": SHADOW, "input": "hi", "service_tier": "fast"})).await;
+    let (_, _, shadow_refusal) =
+        canonicalize_responses_request(&shadow_ctx.worker_registry, &mut fast_shadow, SHADOW);
+    assert_eq!(
+        shadow_refusal.expect("refused").status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut dev_shadow: ResponsesRequest = validated(json!({
+        "model": SHADOW, "input": [{"role": "developer", "content": "Be brief."}],
+    }))
+    .await;
+    let (_, shadow_profile, dev_refusal) =
+        canonicalize_responses_request(&shadow_ctx.worker_registry, &mut dev_shadow, SHADOW);
+    assert!(dev_refusal.is_none());
+    assert_eq!(
+        (shadow_profile.provider, shadow_profile.developer_as_user),
+        (ProviderProfile::Kimi, false)
+    );
+
+    const BESIDE_DEEPSEEK: &str = "served-beside-an-alias-of-deepseek";
+    ProviderProfile::register_model_aliases([(BESIDE_DEEPSEEK, "deepseek-v4-pro")]);
+    let direct_ctx = grpc_ctx(regular_routing_mode()).await;
+    serve(
+        &direct_ctx,
+        &Seen::default(),
+        ModelCard::new(BESIDE_DEEPSEEK),
+    )
+    .await;
+    let mut direct_req: ResponsesRequest = validated(json!({
+        "model": BESIDE_DEEPSEEK, "input": "hi", "service_tier": "fast", "max_tool_calls": 0,
+        "reasoning": {"effort": "ultra"},
+    }))
+    .await;
+    let (_, direct_profile, direct_refusal) = canonicalize_responses_request(
+        &direct_ctx.worker_registry,
+        &mut direct_req,
+        BESIDE_DEEPSEEK,
+    );
+    assert!(direct_refusal.is_none());
+    assert_eq!(
+        (direct_profile.provider, direct_profile.prompt_effort),
+        (ProviderProfile::DeepSeek, Some("max"))
+    );
+    assert!(direct_req.service_tier.is_none() && direct_req.max_tool_calls.is_none());
+}

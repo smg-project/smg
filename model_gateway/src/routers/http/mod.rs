@@ -16,7 +16,9 @@ pub(crate) mod usage;
 use std::sync::Arc;
 
 use axum::response::Response;
-use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+use openai_protocol::{
+    chat::ChatCompletionRequest, profile::ProviderProfile, responses::ResponsesRequest,
+};
 use serde_json::Value;
 
 use crate::routers::{common::snapshot::WorkerRegistry, error};
@@ -54,6 +56,19 @@ impl<'a> ResolvedModel<'a> {
         }
         provider.normalize_chat_for_upstream(body);
         Ok(())
+    }
+
+    fn prepare_responses(&self, body: &mut ResponsesRequest) -> Result<(), Response> {
+        let canonical = self.canonical.as_deref();
+        let provider = if canonical.is_some() {
+            ProviderProfile::for_resolved_model(self.requested, canonical)
+        } else {
+            ProviderProfile::for_model(&body.model)
+        };
+        provider
+            .prepare_resolved_responses(body, self.requested, canonical)
+            .map(|_| ())
+            .map_err(|err| openai_protocol::validated::validation_error_response(&err))
     }
 }
 

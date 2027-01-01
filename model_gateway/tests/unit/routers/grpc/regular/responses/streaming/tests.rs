@@ -2210,6 +2210,7 @@ async fn first_turn_background_refusal_records_one_terminal_error_without_server
             profile: ResponsesProfile {
                 provider: ProviderProfile::for_model(MODEL),
                 prompt_effort: None,
+                developer_as_user: false,
             },
             response_id: Some(id.to_string()),
             tenant_request_meta: tenant,
@@ -2304,6 +2305,7 @@ async fn dropped_caller_before_first_turn_refusal_closes_background_record_with_
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(MODEL),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: Some(ID.to_string()),
         tenant_request_meta: tenant,
@@ -2521,6 +2523,7 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(model),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: background_id.map(str::to_string),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
@@ -2778,6 +2781,7 @@ async fn caller_dropped_after_startup_rejection_is_queued_still_closes_backgroun
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(MODEL),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: Some(ID.to_string()),
         tenant_request_meta: tenant,
@@ -2855,6 +2859,7 @@ async fn many_mcp_bindings_do_not_deadlock_stream_startup() {
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(MODEL),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
@@ -2943,6 +2948,7 @@ async fn competing_first_turn_background_terminal_writes_commit_once_with_real_e
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(MODEL),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: Some(ID.to_string()),
         tenant_request_meta: tenant,
@@ -3026,6 +3032,7 @@ async fn foreground_oversized_startup_refusal_preserves_full_error_body() {
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(MODEL),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: None,
         tenant_request_meta: tenant,
@@ -3170,6 +3177,7 @@ async fn dropped_foreground_caller_before_spawn_skips_first_turn_dispatch() {
         profile: ResponsesProfile {
             provider: ProviderProfile::for_model(MODEL),
             prompt_effort: None,
+            developer_as_user: false,
         },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),

@@ -1106,3 +1106,332 @@ fn deepseek_chat_stop_limit_rechecks_when_resolved_to_another_provider() {
         ProviderProfile::Zai
     );
 }
+
+#[test]
+fn deepseek_responses_ingress_gates_ultra_fast_and_zero_max_tool_calls_without_mutating() {
+    use openai_protocol::responses::{ReasoningEffort, ResponsesRequest, ServiceTier};
+
+    let parse = |body: Value| -> ResponsesRequest {
+        let mut req: ResponsesRequest = serde_json::from_value(body).expect("responses request");
+        req.normalize();
+        req
+    };
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "deepseek-v4.1-flash-1214",
+    ] {
+        let req = parse(json!({
+            "model": model, "input": "hello", "service_tier": "fast", "max_tool_calls": 0,
+            "reasoning": {"effort": "ultra"}, "top_logprobs": 5,
+        }));
+        assert!(req.validate().is_ok(), "{model}");
+        assert!(matches!(req.service_tier, Some(ServiceTier::Fast)));
+        assert_eq!(req.max_tool_calls, Some(0));
+        assert_eq!(
+            req.reasoning.as_ref().and_then(|r| r.effort),
+            Some(ReasoningEffort::Ultra)
+        );
+        assert!(req.include.is_none());
+    }
+    for (extra, param, code) in [
+        (
+            json!({"service_tier": "fast"}),
+            "service_tier",
+            "invalid_value",
+        ),
+        (
+            json!({"max_tool_calls": 0}),
+            "max_tool_calls",
+            "integer_below_min_value",
+        ),
+        (
+            json!({"reasoning": {"effort": "ultra"}}),
+            "reasoning.effort",
+            "invalid_value",
+        ),
+    ] {
+        for model in ["gpt-4o", "glm-5.4", "deepseek-chat", "local-model"] {
+            let mut body = json!({"model": model, "input": "hello"});
+            body.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            let errs = parse(body)
+                .validate()
+                .expect_err("non-DeepSeek must reject");
+            let err = &errs.field_errors()["__all__"][0];
+            assert_eq!(err.code, code, "{model} {extra}");
+            assert_eq!(err.params.get("field").and_then(Value::as_str), Some(param));
+        }
+    }
+}
+
+#[test]
+fn deepseek_responses_resolved_profile_normalizes_or_rejects_and_preserves_stateful_fields() {
+    use openai_protocol::responses::{IncludeField, ReasoningEffort, ResponsesRequest};
+
+    let ds_only = [
+        (
+            json!({"service_tier": "fast"}),
+            "service_tier",
+            "invalid_value",
+        ),
+        (
+            json!({"max_tool_calls": 0}),
+            "max_tool_calls",
+            "integer_below_min_value",
+        ),
+        (
+            json!({"reasoning": {"effort": "ultra"}}),
+            "reasoning.effort",
+            "invalid_value",
+        ),
+    ];
+    for (requested, canonical) in [
+        ("deepseek-v4-pro", None),
+        ("deepseek-flash", None),
+        ("deepseek-v4.1-flash-1214", None),
+        ("prod/fast", Some("deepseek-v4-pro")),
+        ("relay/deepseek-v4-pro", Some("opaque-card")),
+    ] {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": requested, "input": "hello", "service_tier": "fast", "max_tool_calls": 0,
+            "reasoning": {"effort": "ultra"}, "top_logprobs": 5, "store": true,
+            "previous_response_id": "resp_prev",
+            "tools": [
+                {"type": "mcp", "server_label": "srv", "server_url": "https://example.com/mcp"},
+                {"type": "web_search"},
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+            ],
+        }))
+        .expect("responses request");
+        let profile = ProviderProfile::for_resolved_model(requested, canonical);
+        assert_eq!(
+            profile,
+            ProviderProfile::DeepSeek,
+            "{requested} -> {canonical:?}"
+        );
+        assert_eq!(
+            profile
+                .prepare_resolved_responses(&mut req, requested, canonical)
+                .expect("ok"),
+            Some("max")
+        );
+        assert!(req.service_tier.is_none() && req.max_tool_calls.is_none());
+        assert_eq!(
+            req.reasoning.as_ref().and_then(|r| r.effort),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(
+            req.include,
+            Some(vec![IncludeField::MessageOutputTextLogprobs])
+        );
+        assert_eq!(
+            (req.store, req.previous_response_id.as_deref()),
+            (Some(true), Some("resp_prev"))
+        );
+        assert_eq!(req.tools.as_deref().map(<[_]>::len), Some(3));
+    }
+
+    let mut zero_lp: ResponsesRequest = serde_json::from_value(
+        json!({"model": "deepseek-v4-pro", "input": "hi", "top_logprobs": 0}),
+    )
+    .expect("req");
+    ProviderProfile::DeepSeek
+        .prepare_resolved_responses(&mut zero_lp, "deepseek-v4-pro", None)
+        .expect("ok");
+    assert!(zero_lp.include.is_none());
+
+    for (extra, param, code) in &ds_only {
+        for canonical in ["glm-5.2", "kimi-k3", "minimax-m2.5"] {
+            let mut body = json!({"model": "relay/deepseek-v4-pro", "input": "hi"});
+            body.as_object_mut()
+                .expect("obj")
+                .extend(extra.as_object().expect("obj").clone());
+            let mut req: ResponsesRequest = serde_json::from_value(body).expect("req");
+            let err = ProviderProfile::for_resolved_model("relay/deepseek-v4-pro", Some(canonical))
+                .prepare_resolved_responses(&mut req, "relay/deepseek-v4-pro", Some(canonical))
+                .expect_err("cross-provider alias rejects DeepSeek-only params");
+            assert_eq!(
+                (
+                    err.code.as_ref(),
+                    err.params.get("field").and_then(Value::as_str)
+                ),
+                (*code, Some(*param))
+            );
+        }
+    }
+
+    let mut non_ds_lp: ResponsesRequest = serde_json::from_value(
+        json!({"model": "relay/deepseek-v4-pro", "input": "hi", "top_logprobs": 5}),
+    )
+    .expect("req");
+    ProviderProfile::for_resolved_model("relay/deepseek-v4-pro", Some("glm-5.2"))
+        .prepare_resolved_responses(&mut non_ds_lp, "relay/deepseek-v4-pro", Some("glm-5.2"))
+        .expect("ok");
+    assert!(non_ds_lp.include.is_none());
+
+    const SHADOWED_GLM: &str = "resp-shadow/glm-5.2";
+    ProviderProfile::register_model_aliases([(SHADOWED_GLM, "resp-shadow/deepseek-v4-pro")]);
+    let shadowed_profile = ProviderProfile::for_resolved_model(SHADOWED_GLM, None);
+    assert_eq!(
+        shadowed_profile.effective_dispatch_profile(SHADOWED_GLM, None),
+        ProviderProfile::Zai
+    );
+    assert!(!shadowed_profile.uses_user_role_for_responses_developer(SHADOWED_GLM, None));
+    for (extra, param, code) in &ds_only {
+        let mut body = json!({"model": SHADOWED_GLM, "input": "hi"});
+        body.as_object_mut()
+            .expect("obj")
+            .extend(extra.as_object().expect("obj").clone());
+        let mut req: ResponsesRequest = serde_json::from_value(body).expect("req");
+        assert!(req.validate().is_ok());
+        let err = shadowed_profile
+            .prepare_resolved_responses(&mut req, SHADOWED_GLM, None)
+            .expect_err("directly served GLM shadowing DeepSeek alias rejects");
+        assert_eq!(
+            (
+                err.code.as_ref(),
+                err.params.get("field").and_then(Value::as_str)
+            ),
+            (*code, Some(*param))
+        );
+    }
+
+    const BOUND_ALIAS: &str = "resp-ds-contract/deepseek-v4-pro";
+    const BOUND_SERVED: &str = "resp-ds-contract/gpt-4o";
+    ProviderProfile::register_model_aliases([(BOUND_ALIAS, BOUND_SERVED)]);
+    for (requested, canonical) in [(BOUND_SERVED, None), (BOUND_ALIAS, Some(BOUND_SERVED))] {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": requested, "input": "hi", "service_tier": "fast", "max_tool_calls": 0,
+            "reasoning": {"effort": "ultra"}, "top_logprobs": 2,
+        }))
+        .expect("bound req");
+        assert!(req.validate().is_ok(), "{requested}");
+        assert_eq!(
+            ProviderProfile::for_resolved_model(requested, canonical)
+                .prepare_resolved_responses(&mut req, requested, canonical)
+                .expect("bound contract"),
+            Some("max")
+        );
+        assert!(req.service_tier.is_none() && req.max_tool_calls.is_none());
+        assert_eq!(
+            req.include,
+            Some(vec![IncludeField::MessageOutputTextLogprobs])
+        );
+    }
+
+    for (requested, canonical, expected) in [
+        ("deepseek-v4-pro", None, true),
+        ("deepseek-ai/DeepSeek-V4-Pro", None, true),
+        ("prod/fast", Some("deepseek-v4-pro"), true),
+        ("relay/deepseek-v4-pro", Some("opaque-card"), true),
+        ("deepseek-flash", None, false),
+        ("deepseek-v4.1-flash-1214", None, false),
+        ("deepseek-v4-pro", Some("deepseek-v4.1-flash-1214"), false),
+        ("deepseek-v4-pro", Some("glm-5.2"), false),
+        ("gpt-4o", None, false),
+    ] {
+        assert_eq!(
+            ProviderProfile::for_resolved_model(requested, canonical)
+                .uses_user_role_for_responses_developer(requested, canonical),
+            expected,
+            "{requested} -> {canonical:?}"
+        );
+    }
+
+    const CHAIN_ALIAS: &str = "resp-chain/deepseek-v4-pro";
+    const CHAIN_PROD: &str = "resp-chain/prod";
+    const CHAIN_BACKUP: &str = "resp-chain/backup";
+    const KIMI_CHAIN_ALIAS: &str = "resp-chain/kimi-k3";
+    const KIMI_CHAIN_PROD: &str = "resp-chain/prod-chat";
+    const KIMI_CHAIN_K2: &str = "resp-chain/kimi-k2";
+    const GLM52_CHAIN_ALIAS: &str = "resp-chain/glm-5.2";
+    const GLM52_CHAIN_PROD: &str = "resp-chain/stage-a";
+    const GLM52_CHAIN_OUT: &str = "resp-chain/glm-5.3";
+    const GLM53_CHAIN_ALIAS: &str = "resp-chain-b/glm-5.3";
+    const GLM53_CHAIN_PROD: &str = "resp-chain-b/stage-b";
+    const GLM53_CHAIN_OUT: &str = "resp-chain-b/glm-5.2";
+    const FLASH_SHADOW: &str = "resp-chain/deepseek-flash";
+    ProviderProfile::register_model_aliases([
+        (CHAIN_ALIAS, CHAIN_PROD),
+        (CHAIN_PROD, CHAIN_BACKUP),
+        (KIMI_CHAIN_ALIAS, KIMI_CHAIN_PROD),
+        (KIMI_CHAIN_PROD, KIMI_CHAIN_K2),
+        (GLM52_CHAIN_ALIAS, GLM52_CHAIN_PROD),
+        (GLM52_CHAIN_PROD, GLM52_CHAIN_OUT),
+        (GLM53_CHAIN_ALIAS, GLM53_CHAIN_PROD),
+        (GLM53_CHAIN_PROD, GLM53_CHAIN_OUT),
+        (FLASH_SHADOW, "resp-chain/deepseek-v4-pro"),
+    ]);
+    for (requested, canonical) in [(CHAIN_PROD, None), (CHAIN_ALIAS, Some(CHAIN_PROD))] {
+        let profile = ProviderProfile::for_resolved_model(requested, canonical)
+            .effective_dispatch_profile(requested, canonical);
+        assert_eq!(profile, ProviderProfile::DeepSeek, "{requested}");
+        assert!(
+            profile.uses_user_role_for_responses_developer(requested, canonical),
+            "{requested} -> {canonical:?} must both map developer -> user"
+        );
+    }
+    assert!(!ProviderProfile::for_resolved_model(FLASH_SHADOW, None)
+        .uses_user_role_for_responses_developer(FLASH_SHADOW, None));
+
+    // Opaque Kimi middle name binds K3's served contract for aliased callers, while direct Chat
+    // stays on the K2 target so gRPC and HTTP agree.
+    let mut kimi_aliased = request(json!({"model": "resp-chain/opaque-caller", "top_p": 0.8}));
+    assert!(
+        ProviderProfile::for_resolved_model("resp-chain/opaque-caller", Some(KIMI_CHAIN_PROD))
+            .prepare_resolved_chat(
+                &mut kimi_aliased,
+                "resp-chain/opaque-caller",
+                Some(KIMI_CHAIN_PROD),
+            )
+            .is_err()
+    );
+    let mut kimi_chain_chat = request(json!({"model": KIMI_CHAIN_PROD, "top_p": 0.8}));
+    assert!(kimi_chain_chat.validate().is_ok());
+    assert!(ProviderProfile::for_resolved_model(KIMI_CHAIN_PROD, None)
+        .prepare_resolved_chat(&mut kimi_chain_chat, KIMI_CHAIN_PROD, None)
+        .is_ok());
+
+    // Direct GLM Responses consults the served contract ahead of any inactive outbound alias,
+    // keeping `prod` and `glm-5.2` (or `glm-5.3`) consistent across HTTP, gRPC, and External.
+    for (requested, canonical) in [
+        (GLM52_CHAIN_PROD, None),
+        (GLM52_CHAIN_ALIAS, Some(GLM52_CHAIN_PROD)),
+    ] {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": requested,
+            "input": "hi",
+            "reasoning": {"effort": "none"},
+        }))
+        .expect("responses request");
+        assert_eq!(
+            ProviderProfile::for_resolved_model(requested, canonical)
+                .prepare_resolved_responses(&mut req, requested, canonical)
+                .expect("glm-5.2 served contract accepts effort none"),
+            Some("none"),
+            "{requested} -> {canonical:?}"
+        );
+    }
+    for (requested, canonical) in [
+        (GLM53_CHAIN_PROD, None),
+        (GLM53_CHAIN_ALIAS, Some(GLM53_CHAIN_PROD)),
+    ] {
+        let mut req: ResponsesRequest = serde_json::from_value(json!({
+            "model": requested,
+            "input": "hi",
+            "reasoning": {"effort": "none"},
+        }))
+        .expect("responses request");
+        assert_eq!(
+            ProviderProfile::for_resolved_model(requested, canonical)
+                .prepare_resolved_responses(&mut req, requested, canonical)
+                .expect_err("glm-5.3 served contract rejects effort none")
+                .code,
+            "reasoning_effort_not_allowed",
+            "{requested} -> {canonical:?}"
+        );
+    }
+}

@@ -40,7 +40,8 @@ use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
-    common::{invalid, Tool, ToolChoice, ToolChoiceValue},
+    common::{invalid, invalid_at, Tool, ToolChoice, ToolChoiceValue},
+    responses::{ReasoningEffort, ResponsesRequest, ServiceTier},
 };
 
 /// Official DeepSeek Chat Completions maximum number of `stop` sequences.
@@ -89,6 +90,52 @@ pub(super) fn matches_model_bytes(segment: &[u8]) -> bool {
             && last == (b[b.len() - 1] | 0x20)
             && super::eq_ascii_ci(segment, b)
     })
+}
+
+pub(super) fn is_deepseek_name(model: &str) -> bool {
+    model
+        .split('/')
+        .any(|segment| matches_model_bytes(segment.as_bytes()))
+}
+
+pub(super) fn is_v4_pro_name(model: &str) -> bool {
+    model
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("deepseek-v4-pro"))
+}
+
+pub(super) fn has_responses_only_fields(req: &ResponsesRequest) -> bool {
+    matches!(req.service_tier, Some(ServiceTier::Fast))
+        || req.max_tool_calls == Some(0)
+        || req.reasoning.as_ref().and_then(|r| r.effort) == Some(ReasoningEffort::Ultra)
+}
+
+pub(super) fn reject_responses_only_fields(
+    req: &ResponsesRequest,
+    check_zero_max_tool_calls: bool,
+) -> Result<(), validator::ValidationError> {
+    if matches!(req.service_tier, Some(ServiceTier::Fast)) {
+        return Err(invalid_at(
+            "service_tier",
+            "invalid_value",
+            "Invalid 'service_tier': 'fast' is supported only for DeepSeek models.",
+        ));
+    }
+    if check_zero_max_tool_calls && req.max_tool_calls == Some(0) {
+        return Err(invalid_at(
+            "max_tool_calls",
+            "integer_below_min_value",
+            "Invalid 'max_tool_calls': integer below minimum value. Expected an integer >= 1, but got 0 instead.",
+        ));
+    }
+    if req.reasoning.as_ref().and_then(|r| r.effort) == Some(ReasoningEffort::Ultra) {
+        return Err(invalid_at(
+            "reasoning.effort",
+            "invalid_value",
+            "Invalid 'reasoning.effort': 'ultra' is supported only for DeepSeek models.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

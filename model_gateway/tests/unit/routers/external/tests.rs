@@ -1348,3 +1348,163 @@ async fn external_openai_chat_enforces_resolved_stop_limit() {
         );
     }
 }
+
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn external_openai_responses_enforces_resolved_deepseek_profile() {
+    use axum::{routing::post, Json, Router};
+    use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
+    use smg_worker::test_support::no_health_check;
+
+    use crate::{app_context::AppContextBuilder, config::RouterConfig};
+
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_cb = Arc::clone(&captured);
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let captured = Arc::clone(&captured_cb);
+            async move {
+                captured.lock().expect("captured").push(body);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "resp_ok", "object": "response", "created_at": 1,
+                        "model": "http-pairing/deepseek-v4-pro", "status": "completed", "output": [],
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub upstream server aborted at end of test"
+    )]
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ctx = AppContextBuilder::from_config(
+        RouterConfig {
+            enable_igw: true,
+            ..RouterConfig::default()
+        },
+        5,
+        None,
+        None,
+    )
+    .await
+    .expect("builder")
+    .build()
+    .expect("ctx");
+    let client = Arc::new(
+        crate::server::worker_client_builder()
+            .no_proxy()
+            .build()
+            .expect("client"),
+    );
+    let spec: WorkerSpec = serde_json::from_value(json!({
+        "url": format!("http://{addr}"), "runtime_type": "external", "provider": "openai",
+    }))
+    .expect("spec");
+    let worker = Arc::new(
+        BasicWorkerBuilder::from_spec(spec)
+            .http_client(client)
+            .health_config(no_health_check())
+            .models(vec![
+                ModelCard::new("older-glm/glm-5.2").with_alias("older-glm/deepseek-v4-pro"),
+                ModelCard::new("http-pairing/deepseek-v4-pro")
+                    .with_alias("partial-grpc/deepseek-v4-pro"),
+            ])
+            .build(),
+    );
+    worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+    ctx.worker_registry
+        .register(worker as Arc<dyn Worker>)
+        .expect("register");
+
+    let adapter = ExternalRouterAdapter::mount(smg_external_router::known::OPENAI, &ctx)
+        .await
+        .expect("openai");
+    let tenant = RouteRequestMeta::new(TenantKey::from("test-tenant"));
+    for (extra, code, param) in [
+        (
+            json!({"service_tier": "fast"}),
+            "invalid_value",
+            "service_tier",
+        ),
+        (
+            json!({"max_tool_calls": 0}),
+            "integer_below_min_value",
+            "max_tool_calls",
+        ),
+        (
+            json!({"reasoning": {"effort": "ultra"}}),
+            "invalid_value",
+            "reasoning.effort",
+        ),
+    ] {
+        let mut payload = json!({"model": "older-glm/deepseek-v4-pro", "input": "hi"});
+        payload
+            .as_object_mut()
+            .expect("obj")
+            .extend(extra.as_object().expect("obj").clone());
+        let req: ResponsesRequest = serde_json::from_value(payload).expect("req");
+        let refused = adapter
+            .route_responses(None, &tenant, req, "older-glm/deepseek-v4-pro")
+            .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(refused.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(
+            (&body["error"]["code"], &body["error"]["param"]),
+            (&json!(code), &json!(param))
+        );
+    }
+    assert!(captured.lock().expect("captured").is_empty());
+
+    let ds_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "partial-grpc/deepseek-v4-pro", "input": "hi", "service_tier": "fast", "max_tool_calls": 0,
+        "reasoning": {"effort": "ultra"}, "top_logprobs": 2,
+    }))
+    .expect("deepseek req");
+    assert_eq!(
+        adapter
+            .route_responses(None, &tenant, ds_req, "partial-grpc/deepseek-v4-pro")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    server.abort();
+    {
+        let seen = captured.lock().expect("captured");
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].get("service_tier").is_none() && seen[0].get("max_tool_calls").is_none());
+        assert_eq!(seen[0]["reasoning"]["effort"], "max");
+        assert_eq!(seen[0]["include"], json!(["message.output_text.logprobs"]));
+    }
+    #[cfg(feature = "provider-anthropic")]
+    {
+        let ant = ExternalRouterAdapter::mount(smg_external_router::known::ANTHROPIC, &ctx)
+            .await
+            .expect("anthropic");
+        let fast_req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "older-glm/deepseek-v4-pro", "input": "hi", "service_tier": "fast",
+        }))
+        .expect("fast req");
+        assert_eq!(
+            ant.route_responses(None, &tenant, fast_req, "older-glm/deepseek-v4-pro")
+                .await
+                .status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+}
