@@ -29,7 +29,7 @@ use self::{
     best_fit::BestFit,
     charged_here::{ChargedHere, Paid},
     first_fit::FirstFit,
-    order::{Asks, Chooses, Key, Look, Move, Order, Starved, REACH},
+    order::{AgedPace, Asks, Chooses, Key, Look, Move, Order, Starved, REACH},
     smallest_first::SmallestFirst,
     spare_waiters::SpareWaiters,
     tenant_fair::TenantFair,
@@ -81,6 +81,10 @@ pub(crate) trait Room {
     /// A starved ticket (`band` is `None`) skips the queue's `limit_percent` and the fit-a-worker
     /// test, even when a queue covers `i32::MAX`.
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
+    /// Band-limited O(1) booking for arrivals: `None` defers unsummarized sizing off-path.
+    fn book_fast(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        Some(self.book(part, pools, Some(band)))
+    }
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Whether a returning booked turn still sees an open worker beyond the other turns out.
@@ -141,6 +145,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
         (**self).book(part, pools, band)
+    }
+
+    fn book_fast(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        (**self).book_fast(part, pools, band)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -249,6 +257,17 @@ impl Room for Handed<'_> {
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
         let booked = self.left.get() && Room::book(self.room, part, pools, band);
         if booked {
+            self.left.set(false);
+        }
+        booked
+    }
+
+    fn book_fast(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        if !self.left.get() {
+            return Some(false);
+        }
+        let booked = Room::book_fast(self.room, part, pools, band);
+        if booked == Some(true) {
             self.left.set(false);
         }
         booked
@@ -898,6 +917,7 @@ struct Told {
     owed_all: bool,
     stale_rooms: StaleRooms,
     stale_all: bool,
+    booked_turns: usize,
 }
 
 impl Told {
@@ -1303,7 +1323,8 @@ impl SpareHeld {
         }
     }
 
-    fn keep_empty_order(&mut self, order: &mut Order) {
+    fn keep_empty_order(&mut self, order: &mut Order) -> Option<Box<AgedPace>> {
+        let aged = order.take_aged();
         let (arrivals, rings, by_size) = order.take_empty();
         if self.arrivals.is_none() {
             self.arrivals = Some(arrivals);
@@ -1318,10 +1339,40 @@ impl SpareHeld {
                 self.by_size = Some(by_size);
             }
         }
+        aged
     }
 
     fn clear(&mut self) {
         *self = Self::default();
+    }
+}
+
+/// Retains drained orders' aged-bypass pacing until expiry or no booked turn can rejoin.
+#[derive(Debug, Default)]
+struct RetainedAged(FxHashMap<Arc<str>, FxHashMap<Arc<str>, Box<AgedPace>>>);
+
+impl RetainedAged {
+    fn keep(&mut self, adm: &Arc<str>, model: Arc<str>, pace: Box<AgedPace>, now: Option<Instant>) {
+        if !pace.is_empty() && !now.is_some_and(|now| pace.expired(now)) {
+            self.0
+                .entry(Arc::clone(adm))
+                .or_default()
+                .insert(model, pace);
+        }
+    }
+
+    fn take(&mut self, adm: &str, model: &str, now: Instant) -> Option<Box<AgedPace>> {
+        let models = (!self.0.is_empty()).then(|| self.0.get_mut(adm))??;
+        let pace = models.remove(model)?;
+        models.is_empty().then(|| self.0.remove(adm));
+        (!pace.expired(now)).then_some(pace)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str, &str, &mut AgedPace) -> bool) {
+        self.0.retain(|adm, models| {
+            models.retain(|model, pace| keep(adm, model, pace) && !pace.is_empty());
+            !models.is_empty()
+        });
     }
 }
 
@@ -1338,6 +1389,7 @@ struct File {
     base: u64,
     tickets: FxHashMap<u64, Ticket>,
     held: FxHashMap<Arc<str>, Held>,
+    retained_aged: RetainedAged,
     turned: Told,
     spare_waiters: SpareWaiters,
     spare_held: SpareHeld,
@@ -1346,14 +1398,6 @@ struct File {
 }
 
 impl File {
-    fn drop_empty_order(held: &mut Held, spare: &mut SpareHeld, model: &str) -> bool {
-        if let Some((model, mut order)) = held.orders.remove_entry(model) {
-            spare.model = Some(model);
-            spare.keep_empty_order(&mut order);
-        }
-        held.orders.is_empty()
-    }
-
     fn drop_empty_held(
         held_map: &mut FxHashMap<Arc<str>, Held>,
         spare: &mut SpareHeld,
@@ -1366,25 +1410,47 @@ impl File {
         }
     }
 
-    fn unfile(
-        held_map: &mut FxHashMap<Arc<str>, Held>,
-        spare: &mut SpareHeld,
-        (admission, model): (&str, &str),
-        (id, ticket): (u64, &Ticket),
-    ) -> bool {
+    fn drop_empty(&mut self, admission: &str, model: &str, now: Option<Instant>) {
+        let Some(held) = self.held.get_mut(admission) else {
+            return;
+        };
+        let mut retained = None;
+        if let Some((model, mut order)) = held.orders.remove_entry(model) {
+            if let Some(aged) = self.spare_held.keep_empty_order(&mut order) {
+                self.spare_held.model = Some(Arc::clone(&model));
+                retained = Some((model, aged));
+            } else {
+                self.spare_held.model = Some(model);
+            }
+        }
+        let remove_held = held.orders.is_empty();
+        if let Some((model, pace)) = retained.filter(|_| self.turned.booked_turns > 0) {
+            if let Some((adm, _)) = self.held.get_key_value(admission) {
+                self.retained_aged.keep(adm, model, pace, now);
+            }
+        }
+        if remove_held {
+            Self::drop_empty_held(&mut self.held, &mut self.spare_held, admission);
+        }
+    }
+
+    fn clear_retained_if_idle(&mut self) {
+        if self.turned.booked_turns == 0 {
+            self.retained_aged.0.clear();
+        }
+    }
+
+    fn unfile(&mut self, (admission, model): (&str, &str), (id, ticket): (u64, &Ticket)) -> bool {
         let mut emptied = false;
-        let remove_held = if let Some(held) = held_map.get_mut(admission) {
+        if let Some(held) = self.held.get_mut(admission) {
             if let Some(order) = held.orders.get_mut(model) {
                 order.leave(&(Reverse(ticket.band), id), ticket);
                 emptied = order.is_empty();
             }
             held.waiting = held.waiting.saturating_sub(1);
-            emptied && Self::drop_empty_order(held, spare, model)
-        } else {
-            false
-        };
-        if remove_held {
-            Self::drop_empty_held(held_map, spare, admission);
+        }
+        if emptied {
+            self.drop_empty(admission, model, None);
         }
         emptied
     }
@@ -1423,8 +1489,8 @@ impl File {
             passes,
             now,
         );
-        if order.is_empty() && Self::drop_empty_order(held, &mut self.spare_held, model) {
-            Self::drop_empty_held(&mut self.held, &mut self.spare_held, admission);
+        if order.is_empty() {
+            self.drop_empty(admission, model, Some(now));
         }
     }
 
@@ -1541,6 +1607,7 @@ impl File {
             return false;
         }
         let mut went = entries.ages();
+        let mut deferred = false;
         while went {
             went = entries.ageing().any(|entry| {
                 let (lowest, highest) = entry.bands;
@@ -1548,9 +1615,13 @@ impl File {
                 let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
                 let starved = Starved::of((highest, now, threshold));
                 let can_age = order.can_age(highest, starved);
+                let check_sf = sf
+                    && order
+                        .by_size()
+                        .is_some_and(|bs| bs.interleave_left(highest) > 0);
                 let first = match order.first().copied() {
                     Some((Reverse(band), _)) if band > highest => {
-                        if !can_age {
+                        if !can_age && !check_sf {
                             return false;
                         }
                         let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
@@ -1592,7 +1663,7 @@ impl File {
                     let aged = higher.then_some(starved);
                     if Self::interleave_smallest((tickets, turned), pair, (room, now), head, aged) {
                         if aged.is_some() {
-                            order.record_aged(highest, now);
+                            order.record_aged(highest, now, threshold);
                         }
                         return true;
                     }
@@ -1600,14 +1671,31 @@ impl File {
                 let Some(ticket) = tickets.get_mut(&id) else {
                     return false;
                 };
-                let bypassed = higher || !room.candidate(ticket.part, ticket.pools, band.0);
-                if bypassed && !can_age {
+                let (booked, bypassed) = if higher {
+                    (room.book(ticket.part, ticket.pools, None), true)
+                } else {
+                    let normal = if arrival_band.is_some() {
+                        match room.book_fast(ticket.part, ticket.pools, band.0) {
+                            Some(ok) => ok,
+                            None => {
+                                turned.defer_ticket(ticket);
+                                deferred = true;
+                                return false;
+                            }
+                        }
+                    } else {
+                        room.book(ticket.part, ticket.pools, Some(band.0))
+                    };
+                    if normal {
+                        (true, false)
+                    } else {
+                        (can_age && room.book(ticket.part, ticket.pools, None), true)
+                    }
+                };
+                if !booked {
                     return false;
                 }
-                if !room.book(ticket.part, ticket.pools, (!can_age).then_some(band.0)) {
-                    return false;
-                }
-                let booking = if can_age {
+                let booking = if bypassed {
                     TurnBooking::Aged
                 } else {
                     TurnBooking::Room
@@ -1618,7 +1706,7 @@ impl File {
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
                 if bypassed {
-                    order.record_aged(highest, now);
+                    order.record_aged(highest, now, threshold);
                 }
                 *waiting = waiting.saturating_sub(1);
                 if by_size_head {
@@ -1634,7 +1722,7 @@ impl File {
             room.waits(!order.is_empty());
             return true;
         }
-        false
+        deferred
     }
 
     #[cold]
@@ -1706,18 +1794,19 @@ impl File {
         (lent, cap, band): (u64, u16, i32),
         now: Instant,
         own: Option<&BandTerms>,
-    ) -> (OfEntry, bool, Option<(Reverse<i32>, u64)>) {
+    ) -> (OfEntry, bool, Option<(Reverse<i32>, u64)>, bool) {
         let Some(held) = self.held.get_mut(asked.admission) else {
-            return (Held::of_entry(None, own), false, None);
+            return (Held::of_entry(None, own), false, None, false);
         };
         let mut first = None;
         let mut emptied = false;
+        let mut deferred = false;
         if let Some(order) = held.orders.get_mut(asked.model) {
             if lent == self.under {
                 let before = held.waiting;
                 let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
-                Self::starved_for::<false>(files, waiting, (room, now), Some(band));
+                deferred = Self::starved_for::<false>(files, waiting, (room, now), Some(band));
                 if held.waiting != before && !order.is_empty() {
                     self.turned.defer_order(order, &self.tickets);
                 }
@@ -1725,14 +1814,12 @@ impl File {
             first = order.first().copied();
             emptied = first.is_none();
         }
-        let remove_held =
-            emptied && Self::drop_empty_order(held, &mut self.spare_held, asked.model);
         let full = held.waiting >= u32::from(cap);
         let of_entry = Held::of_entry(Some(&*held), own);
-        if remove_held {
-            Self::drop_empty_held(&mut self.held, &mut self.spare_held, asked.admission);
+        if emptied {
+            self.drop_empty(asked.admission, asked.model, Some(now));
         }
-        (of_entry, full, first)
+        (of_entry, full, first, deferred)
     }
 
     #[cold]
@@ -2186,7 +2273,7 @@ impl File {
         (id, band): (u64, i32),
         asked: &Asked<'_>,
         room: &dyn Room,
-        lent: u64,
+        (lent, pass): (u64, bool),
         now: Instant,
     ) {
         let by = room.entries().order_of(band).0;
@@ -2205,7 +2292,9 @@ impl File {
         } else if by == QueueOrder::SmallestFirst {
             self.files_by_size((id, band), asked, now);
         }
-        self.fits_behind(asked, band, room, lent, now);
+        if pass {
+            self.fits_behind(asked, band, room, lent, now);
+        }
     }
 
     #[cold]
@@ -2251,8 +2340,8 @@ impl File {
         }
         let emptied = order.is_empty();
         room.waits(!emptied);
-        if emptied && Self::drop_empty_order(held, &mut self.spare_held, asked.model) {
-            Self::drop_empty_held(&mut self.held, &mut self.spare_held, asked.admission);
+        if emptied {
+            self.drop_empty(asked.admission, asked.model, Some(now));
         }
     }
 
@@ -2284,9 +2373,7 @@ impl File {
         }
         self.each_order((rooms, None), |tickets, _, (order, _), room| {
             let entries = room.as_ref().map(Room::entries);
-            order.prune_aged(|band| {
-                entries.is_some_and(|e| e.ageing().any(|entry| entry.bands.1 == band))
-            });
+            order.prune_aged(entries);
             let says = entries.is_some_and(BandEntries::by_size);
             if !says && !order.keeps_by_size() {
                 return;
@@ -2301,6 +2388,9 @@ impl File {
 
     #[inline(always)]
     fn tell(turned: &mut Told, ticket: &Ticket, id: u64) {
+        if ticket.booked_room().is_some() {
+            turned.booked_turns += 1;
+        }
         if Arc::strong_count(&ticket.waiter) > 1 {
             turned
                 .wakes
@@ -2327,18 +2417,25 @@ impl File {
     }
 
     fn leave(&mut self, id: u64) -> Option<(Ticket, bool)> {
+        self.leave_inner(id, true)
+    }
+
+    fn leave_inner(&mut self, id: u64, clear_if_idle: bool) -> Option<(Ticket, bool)> {
         let ticket = self.tickets.remove(&id)?;
         let mut emptied = false;
         if ticket.stands == Stands::Waiting {
-            emptied = Self::unfile(
-                &mut self.held,
-                &mut self.spare_held,
-                (&ticket.admission, &ticket.model),
-                (id, &ticket),
-            );
-        } else if let Some(place) = ticket.place(id) {
-            if let Some(turned) = self.turned.get(&ticket.gateway) {
-                turned.left(place);
+            emptied = self.unfile((&ticket.admission, &ticket.model), (id, &ticket));
+        } else {
+            if ticket.booked_room().is_some() {
+                self.turned.booked_turns = self.turned.booked_turns.saturating_sub(1);
+                if clear_if_idle {
+                    self.clear_retained_if_idle();
+                }
+            }
+            if let Some(place) = ticket.place(id) {
+                if let Some(turned) = self.turned.get(&ticket.gateway) {
+                    turned.left(place);
+                }
             }
         }
         Some((ticket, emptied))
@@ -2474,8 +2571,10 @@ impl File {
             }
         }
         file.held.clear();
+        file.retained_aged.0.clear();
         file.shrink_empty_held();
         file.spare_held.clear();
+        file.turned.booked_turns = 0;
         file.turned.drain().for_each(|(_, turned)| turned.clear());
         let _ = file.turned.take_deferred();
         let taken = std::mem::take(&mut file.tickets).into_values();
@@ -2526,13 +2625,19 @@ impl File {
         }
     }
 
-    fn prune_empty_held(&mut self) {
-        let spare = &mut self.spare_held;
+    fn prune_empty_held(&mut self, now: Instant) {
+        let (spare, retained, booked) = (
+            &mut self.spare_held,
+            &mut self.retained_aged,
+            self.turned.booked_turns,
+        );
         self.held.retain(|admission, held| {
             held.orders.retain(|model, order| {
                 if order.is_empty() {
                     SpareHeld::keep_name_ref(&mut spare.model, model);
-                    spare.keep_empty_order(order);
+                    if let Some(pace) = spare.keep_empty_order(order).filter(|_| booked > 0) {
+                        retained.keep(admission, Arc::clone(model), pace, Some(now));
+                    }
                     return false;
                 }
                 true
@@ -2609,7 +2714,7 @@ impl File {
             }
         });
         if emptied {
-            locked.prune_empty_held();
+            locked.prune_empty_held(now);
         }
         for (adm, model, pools) in stale.into_iter().flatten() {
             if let Some(room) = rooms.room(&adm, &model, pools) {
@@ -2719,6 +2824,11 @@ impl File {
             new_order = true;
             Order::from_arrivals(file.spare_held.arrivals.take().unwrap_or_default())
         });
+        if new_order {
+            if let Some(pace) = file.retained_aged.take(&admission, &model, now) {
+                order.restore_aged(pace);
+            }
+        }
         let key = (Reverse(band), id);
         order.join(
             key,
@@ -3037,7 +3147,7 @@ impl Tickets {
             }
             // Its own at its turn, or a ticket that is not its own.
             Some((id, plan, named, ..)) => {
-                if let Some((ticket, emptied)) = file.leave(id) {
+                if let Some((ticket, emptied)) = file.leave_inner(id, false) {
                     // A granted ticket is the request's if model and pools match. The
                     // request had its turn: no admission holds it again, whichever one the
                     // spec now names.
@@ -3081,6 +3191,7 @@ impl Tickets {
                                     (adm || band, !adm && band)
                                 };
                                 if full {
+                                    locked.clear_retained_if_idle();
                                     let deferred = File::left_in(
                                         (self, &mut locked),
                                         (&ticket, emptied),
@@ -3121,6 +3232,7 @@ impl Tickets {
                                 );
                             }
                         }
+                        file.clear_retained_if_idle();
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
                         let model = Arc::clone(&ticket.model);
@@ -3128,6 +3240,7 @@ impl Tickets {
                         let extra = Some((Some((model, aged)), id, paid));
                         return (Admitted::Passed { booked }, extra);
                     }
+                    file.clear_retained_if_idle();
                     let end = if turned_at.is_some() {
                         TicketEnd::Turn
                     } else {
@@ -3177,6 +3290,7 @@ impl Tickets {
             let mut first = order_on_file.and_then(|(_, order)| order.first()).copied();
             let mut names = None;
             let mut band_alone = false;
+            let mut deferred_starved = false;
             let entries = room.entries();
             let mut band = entries.only();
             if !entries.plain() {
@@ -3192,8 +3306,9 @@ impl Tickets {
                         });
                     (on_file, order_on_file) = (None, None);
                     let lent = (rooms.number(), terms.queue_size, band);
-                    let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now, own);
-                    (full, first) = (filled, heads);
+                    let (of_entry, filled, heads, deferred) =
+                        file.starved_ahead(asked, room, lent, now, own);
+                    (full, first, deferred_starved) = (filled, heads, deferred);
                     of_entry
                 } else {
                     Held::of_entry(on_file.map(|(_, held)| held), own)
@@ -3296,13 +3411,16 @@ impl Tickets {
                 });
             held.waiting += 1;
             let mut new_order = false;
-            held.orders
-                .entry(Arc::clone(&model))
-                .or_insert_with(|| {
-                    new_order = true;
-                    Order::from_arrivals(file.spare_held.arrivals.take().unwrap_or_default())
-                })
-                .join((Reverse(band), id), asked);
+            let order = held.orders.entry(Arc::clone(&model)).or_insert_with(|| {
+                new_order = true;
+                Order::from_arrivals(file.spare_held.arrivals.take().unwrap_or_default())
+            });
+            if new_order {
+                if let Some(pace) = file.retained_aged.take(&admission, &model, now) {
+                    order.restore_aged(pace);
+                }
+            }
+            order.join((Reverse(band), id), asked);
             if new_order && held.orders.capacity() > SPARE_ORDERS_CAP {
                 held.oversized = true;
             }
@@ -3353,7 +3471,7 @@ impl Tickets {
             );
             if entries.files_apart() && !back && !put_back(id) {
                 if entries.puts_out() {
-                    let filed = (id, band, wait, !owed);
+                    let filed = (id, band, wait, !owed, deferred_starved);
                     let res = self.sought_behind(
                         locked,
                         asked,
@@ -3366,8 +3484,14 @@ impl Tickets {
                     return (res, None);
                 }
                 if entries.own_filing() {
-                    file.lines_up((id, band), asked, room, rooms.number(), now);
-                } else {
+                    file.lines_up(
+                        (id, band),
+                        asked,
+                        room,
+                        (rooms.number(), !deferred_starved),
+                        now,
+                    );
+                } else if !deferred_starved {
                     file.fits_behind(asked, band, room, rooms.number(), now);
                 }
             }
@@ -3422,11 +3546,11 @@ impl Tickets {
         room: &dyn Room,
         lent: u64,
         now: Instant,
-        (id, band, wait, filed): (u64, i32, Duration, bool),
+        (id, band, wait, filed, deferred_starved): (u64, i32, Duration, bool, bool),
         deferred_left: Option<DeferredSeek<R>>,
     ) -> Admitted {
         if room.entries().chooses() {
-            locked.lines_up((id, band), asked, room, lent, now);
+            locked.lines_up((id, band), asked, room, (lent, !deferred_starved), now);
         }
         let deferred_left =
             deferred_left.filter(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
@@ -3670,6 +3794,8 @@ impl Tickets {
                             let room = room.filter(|room| room.number() == on);
                             room.map(|room| {
                                 ticket.stands = Stands::Turned(at, TurnBooking::None);
+                                file.turned.booked_turns =
+                                    file.turned.booked_turns.saturating_sub(1);
                                 (room, ticket.part, ticket.pools)
                             })
                         }
@@ -3684,13 +3810,21 @@ impl Tickets {
                     if ticket.stands == Stands::Waiting {
                         ticket.turn(now, TurnBooking::None);
                         File::tell(&mut file.turned, ticket, id);
-                        File::unfile(
-                            &mut file.held,
-                            &mut file.spare_held,
-                            (admission, back.model),
-                            (id, ticket),
-                        );
+                        if let Some(ticket) = file.tickets.get(&id) {
+                            let mut emptied = false;
+                            if let Some(held) = file.held.get_mut(admission) {
+                                if let Some(order) = held.orders.get_mut(back.model) {
+                                    order.leave(&(Reverse(ticket.band), id), ticket);
+                                    emptied = order.is_empty();
+                                }
+                                held.waiting = held.waiting.saturating_sub(1);
+                            }
+                            if emptied {
+                                file.drop_empty(admission, back.model, None);
+                            }
+                        }
                     }
+                    file.clear_retained_if_idle();
                     let deferred = booked.and_then(|(room, part, pools)| {
                         release_left((&mut locked, rooms), &room, (part, pools), (true, None));
                         let file = &mut *locked;
@@ -4213,6 +4347,7 @@ impl Tickets {
             }
         });
         file.held.clear();
+        file.retained_aged.0.clear();
         let _ = file.turned.take_deferred();
         let _ = file.turned.take_stale();
         file.shrink_empty_held();
@@ -4278,12 +4413,22 @@ impl Tickets {
                 File::tell(&mut file.turned, ticket, id);
             }
         }
-        let tickets = &file.tickets;
-        file.held.retain(|_, held| {
-            held.orders.retain(|_, order| {
+        let (tickets, retained, booked) = (
+            &file.tickets,
+            &mut file.retained_aged,
+            file.turned.booked_turns,
+        );
+        file.held.retain(|admission, held| {
+            held.orders.retain(|model, order| {
                 let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
                 held.waiting = held.waiting.saturating_sub(left);
-                !order.is_empty()
+                if order.is_empty() {
+                    if let Some(pace) = order.take_aged().filter(|_| booked > 0) {
+                        retained.keep(admission, Arc::clone(model), pace, Some(now));
+                    }
+                    return false;
+                }
+                true
             });
             if held.orders.is_empty() {
                 debug_assert_eq!(held.waiting, 0);
@@ -4306,6 +4451,22 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
+        if !file.retained_aged.0.is_empty() {
+            let tickets = &file.tickets;
+            file.retained_aged.retain(|adm, model, pace| {
+                let Some(room) = tickets.values().find_map(|t| {
+                    let on = t.booked_room()?;
+                    (*t.admission == *adm && *t.model == *model)
+                        .then(|| rooms.room(adm, model, t.pools))
+                        .flatten()
+                        .filter(|room| room.number() == on)
+                }) else {
+                    return false;
+                };
+                pace.prune(Some(room.entries()));
+                !pace.expired(now)
+            });
+        }
         let _ = File::wake_all(locked, rooms, now, WakeOrders::All);
         let file = &mut **locked;
         file.shrink_empty_held();
@@ -4391,6 +4552,7 @@ impl Tickets {
             let mut file = self.file.lock();
             file.charged_here.expire(rooms, now);
             if file.tickets.is_empty() && !file.turned.has_stale() {
+                file.retained_aged.0.clear();
                 file.shrink_empty_held();
                 file.spare_held.clear();
                 return;
@@ -4425,6 +4587,22 @@ impl Tickets {
                 }
             }
             deferred.retain(|DeferredSeek(id, _, _)| file.still_waiting(*id));
+            if !file.retained_aged.0.is_empty() {
+                if file.turned.booked_turns == 0 {
+                    file.retained_aged.0.clear();
+                } else {
+                    let file = &mut *file;
+                    let tickets = &file.tickets;
+                    file.retained_aged.retain(|adm, model, pace| {
+                        !pace.expired(now)
+                            && tickets.values().any(|t| {
+                                t.booked_room().is_some()
+                                    && *t.admission == *adm
+                                    && *t.model == *model
+                            })
+                    });
+                }
+            }
             file.shrink_empty_held();
             if file.tickets.is_empty() {
                 file.spare_held.clear();

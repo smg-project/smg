@@ -48,7 +48,35 @@ impl Starved {
 /// Per ageing queue (`entry.bands.1`), the last aged turn that bypassed a higher band,
 /// `limit_percent` or sizing.
 #[derive(Debug, Default)]
-struct AgedPace([Option<(i32, Instant)>; BandEntries::MOST]);
+pub(super) struct AgedPace {
+    slots: [Option<(i32, Instant)>; BandEntries::MOST],
+    expires: Option<Instant>,
+}
+
+impl AgedPace {
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        self.expires.is_some_and(|until| now >= until)
+    }
+
+    pub(super) fn prune(&mut self, entries: Option<&BandEntries>) {
+        self.expires = None;
+        for slot in &mut self.slots {
+            let until = slot.and_then(|(band, at)| {
+                let entry = entries?.ageing().find(|e| e.bands.1 == band)?;
+                Some(at.checked_add(Duration::from_millis(entry.starvation_threshold_ms.into())))
+            });
+            match until {
+                Some(Some(u)) => self.expires = Some(self.expires.map_or(u, |p| p.max(u))),
+                Some(None) => {}
+                None => *slot = None,
+            }
+        }
+    }
+}
 
 /// The rings stand in step with the arrivals: every way a ticket leaves the arrivals removes it
 /// from its line too.
@@ -265,7 +293,7 @@ impl Order {
 
     pub(super) fn can_age(&self, band: i32, starved: Starved) -> bool {
         self.aged.as_deref().is_none_or(|pace| {
-            pace.0
+            pace.slots
                 .iter()
                 .flatten()
                 .find(|&&(b, _)| b == band)
@@ -273,24 +301,33 @@ impl Order {
         })
     }
 
-    pub(super) fn record_aged(&mut self, band: i32, now: Instant) {
+    pub(super) fn record_aged(&mut self, band: i32, now: Instant, threshold: Duration) {
         let pace = self.aged.get_or_insert_default();
-        if let Some(slot) = pace.0.iter_mut().min_by_key(|s| match s {
+        if let Some(slot) = pace.slots.iter_mut().min_by_key(|s| match s {
             Some((b, _)) if *b == band => (0, None),
             None => (1, None),
             Some((_, at)) => (2, Some(*at)),
         }) {
             *slot = Some((band, now));
         }
+        if let Some(until) = now.checked_add(threshold) {
+            pace.expires = Some(pace.expires.map_or(until, |prev| prev.max(until)));
+        }
     }
 
-    pub(super) fn prune_aged(&mut self, mut keep: impl FnMut(i32) -> bool) {
+    pub(super) fn prune_aged(&mut self, entries: Option<&BandEntries>) {
         if let Some(pace) = self.aged.as_deref_mut() {
-            for slot in &mut pace.0 {
-                slot.take_if(|(b, _)| !keep(*b));
-            }
-            self.aged.take_if(|p| p.0.iter().all(Option::is_none));
+            pace.prune(entries);
+            self.aged.take_if(|p| p.is_empty());
         }
+    }
+
+    pub(super) fn restore_aged(&mut self, pace: Box<AgedPace>) {
+        self.aged = Some(pace);
+    }
+
+    pub(super) fn take_aged(&mut self) -> Option<Box<AgedPace>> {
+        self.aged.take()
     }
 
     pub(super) fn ticket_aged(

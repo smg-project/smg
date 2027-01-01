@@ -564,6 +564,36 @@ impl LoadLimits {
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
     }
 
+    /// O(1) fit check: returns `None` when any enforced sized pool lacks an exact summary.
+    #[inline(never)]
+    pub(crate) fn fits_fast(&self, part: impl Booked, pools: u8) -> Option<bool> {
+        if !self.candidate(part) {
+            return Some(false);
+        }
+        let on = pools & self.enforced_queue_pools();
+        let (level, whole) = (part.level(), part.whole());
+        let mut exact = true;
+        for (pool, room) in self.pools.iter().enumerate() {
+            if on & (1 << pool) == 0 {
+                continue;
+            }
+            if !self.usable_beyond_turns(pool, level) {
+                return Some(false);
+            }
+            if room.sizing.is_some() {
+                match self.exact_summary_fits(pool, level, whole) {
+                    Some(true) => {}
+                    Some(false) => return Some(false),
+                    None => exact = false,
+                }
+                if !self.usable_beyond_turns(pool, level) {
+                    return Some(false);
+                }
+            }
+        }
+        exact.then_some(true)
+    }
+
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();

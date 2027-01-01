@@ -684,15 +684,20 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
 
 #[test]
 fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
-    let before = ageing(&[entry((-100, -100), 500)]);
+    let entry_50 = BandTerms {
+        limit_percent: 50,
+        ..entry((-100, -100), 500)
+    };
+    let before = ageing(&[entry_50]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), before.pool(), &before, now));
     let at_age = now + AGE;
-    before.pool().free.set(1);
+    before.pool().booked.set(1);
+    before.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, before.pool(), at_age);
     assert_eq!(tickets.close(&before, at_age), Some(0));
 
-    let after = ageing(&[entry((-100, -100), 500)]).later();
+    let after = ageing(&[entry_50]).later();
     tickets.pushing().applied(&after, at_age);
     assert_ne!(before.pool().number(), after.pool().number());
     assert_eq!(
@@ -720,27 +725,31 @@ fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
 
 #[test]
 fn a_starved_turn_given_up_after_close_unbooks_without_recounting() {
-    let spec = ageing(&[entry((-100, -100), 500)]);
+    let spec = ageing(&[BandTerms {
+        limit_percent: 50,
+        ..entry((-100, -100), 500)
+    }]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let at_age = now + AGE;
-    spec.pool().free.set(1);
+    spec.pool().booked.set(1);
+    spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), at_age);
     let room_num = spec.pool().number();
-    assert_eq!(spec.pool().booked.get(), 1);
+    assert_eq!(spec.pool().booked.get(), 2);
     assert_eq!(tickets.reserved_room(low, GatewayId::LOCAL), Some(room_num));
 
     let closed_at = at_age + Duration::from_secs(1);
     assert_eq!(tickets.close(&spec, closed_at), Some(0));
     let closed_ends = [(-100, TicketEnd::Closed, AGE)];
     assert_eq!(ended(spec.pool()), closed_ends);
-    assert_eq!(spec.pool().booked.get(), 1);
+    assert_eq!(spec.pool().booked.get(), 2);
     assert_eq!(tickets.reserved_room(low, GatewayId::LOCAL), Some(room_num));
 
     assert!(tickets.give_up(low, &spec, closed_at));
     assert_eq!(
         spec.pool().booked.get(),
-        0,
+        1,
         "give_up after close must release the aged booking"
     );
     assert_eq!(
@@ -1458,4 +1467,247 @@ fn idle_order_reset_and_reversed_clock_keep_aged_rate_cap_sound() {
     spec.pool().free.set(5);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), fresh_at + AGE);
     assert_eq!(stands(&tickets, l3), Some(Wait::Now));
+}
+
+#[test]
+fn normally_fitting_aged_turn_uses_band_limited_booking_and_revalidates_limit_percent() {
+    let make = || {
+        let entries = [
+            BandTerms {
+                bands: (0, 100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 500,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 50,
+            },
+        ];
+        let pool = Pool {
+            entries: BandEntries::of(entries).over([100, -100]),
+            top: 100,
+            terms: Terms {
+                queue_size: 32,
+                queue_timeout: Duration::from_secs(30),
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        let spec = Spec::default().with(ADMISSION, MODEL, pool);
+        spec.pool().sought.set((true, false));
+        spec
+    };
+
+    let spec = make();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let l1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let l2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let t_age = now + AGE;
+    spec.pool().free.set(4);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_age);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l2), Some(Wait::Now));
+    assert_eq!(
+        tickets.reserved_room(l1, GatewayId::LOCAL),
+        None,
+        "normally fitting aged head must use a band-limited Room booking"
+    );
+    assert_eq!(
+        tickets.reserved_room(l2, GatewayId::LOCAL),
+        None,
+        "second normally fitting aged head must use a band-limited Room booking"
+    );
+
+    spec.pool().free.set(2);
+    assert!(
+        matches!(
+            tickets.admit(&again(-100, l1), spec.pool(), &spec, t_age),
+            Admitted::Held { id, .. } if id == l1
+        ),
+        "load rise over limit_percent before take-up must fail band revalidation"
+    );
+    assert_eq!(
+        tickets.reserved_room(l1, GatewayId::LOCAL),
+        Some(spec.pool().number),
+        "requeued l1 now spends the interval's single aged bypass over limit_percent"
+    );
+    assert!(
+        matches!(
+            tickets.admit(&again(-100, l2), spec.pool(), &spec, t_age),
+            Admitted::Held { id, .. } if id == l2
+        ),
+        "second normally fitting aged turn must also revalidate against limit_percent"
+    );
+    assert_eq!(
+        stands(&tickets, l2),
+        None,
+        "l2 cannot bypass limit_percent inside the cooldown consumed by l1"
+    );
+
+    let spec = make();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let l1 = held(tickets.admit(&asked(-100, 11), spec.pool(), &spec, now));
+    let l2 = held(tickets.admit(&asked(-100, 12), spec.pool(), &spec, now));
+    let l3 = held(tickets.admit(&asked(-100, 13), spec.pool(), &spec, now));
+    let t_age = now + AGE;
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_age);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l2), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l3), None);
+    assert_eq!(
+        tickets.reserved_room(l1, GatewayId::LOCAL),
+        None,
+        "l1 fit below limit_percent without consuming cooldown"
+    );
+    assert_eq!(
+        tickets.reserved_room(l2, GatewayId::LOCAL),
+        Some(spec.pool().number),
+        "l2 spent the single bypass over limit_percent while l3 waited in cooldown"
+    );
+    assert!(matches!(
+        tickets.admit(&again(-100, l2), spec.pool(), &spec, t_age),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    spec.pool().unbook(Part::default(), 1);
+    assert!(matches!(
+        tickets.admit(&again(-100, l1), spec.pool(), &spec, t_age),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    let ends: Vec<_> = ended(spec.pool())
+        .into_iter()
+        .map(|(b, end, _)| (b, end))
+        .collect();
+    assert_eq!(
+        ends,
+        vec![(-100, TicketEnd::Aged), (-100, TicketEnd::Aged)],
+        "normally fitting aged turn still records Counts::Aged"
+    );
+    assert!(
+        spec.pool().turns.borrow().is_empty(),
+        "normally fitting aged turn stays unlisted for eviction"
+    );
+}
+
+#[test]
+fn draining_order_retains_aged_cooldown_while_granted_turn_can_requeue() {
+    let make = || {
+        let entries = [
+            BandTerms {
+                bands: (-10, 100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 500,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+        ];
+        let pool = Pool {
+            entries: BandEntries::of(entries).over([100, -100]),
+            top: 100,
+            terms: Terms {
+                queue_size: 32,
+                queue_timeout: Duration::from_secs(30),
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+
+    let spec = make();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let l1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let h1 = held(tickets.admit(&asked(100, 2), spec.pool(), &spec, now));
+    let l2 = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    let t_age = now + AGE;
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_age);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l2), Some(Wait::Now));
+    assert!(tickets.file.lock().held.is_empty());
+
+    let t1 = t_age + Duration::from_millis(10);
+    assert!(matches!(
+        tickets.admit(&again(-100, l1), spec.pool(), &spec, t1),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    assert!(matches!(
+        tickets.admit(&again(100, h1), spec.pool(), &spec, t1),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    spec.pool().free.set(2);
+    let h2 = held(tickets.admit(&asked(100, 4), spec.pool(), &spec, t1));
+    assert!(matches!(
+        tickets.admit(&again(-100, l2), spec.pool(), &spec, t1),
+        Admitted::Held { id, .. } if id == l2
+    ));
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t1);
+    assert_eq!(
+        stands(&tickets, h2),
+        Some(Wait::Now),
+        "retained cooldown must keep requeued l2 from bypassing newly queued h2"
+    );
+    assert_eq!(stands(&tickets, l2), None);
+    spec.pool().free.set(4);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_age + AGE);
+    assert_eq!(stands(&tickets, l2), Some(Wait::Now));
+
+    let spec = make();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let l1 = held(tickets.admit(&asked(-100, 11), spec.pool(), &spec, now));
+    let h1 = held(tickets.admit(&asked(100, 12), spec.pool(), &spec, now));
+    let l2 = held(tickets.admit(&asked(-100, 13), spec.pool(), &spec, now));
+    let t_age = now + AGE;
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_age);
+    assert!(tickets.file.lock().held.is_empty());
+    let t1 = t_age + Duration::from_millis(10);
+    assert!(matches!(
+        tickets.admit(&again(-100, l1), spec.pool(), &spec, t1),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    assert!(matches!(
+        tickets.admit(&again(100, h1), spec.pool(), &spec, t1),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    spec.pool().free.set(2);
+    assert!(matches!(
+        tickets.admit(&again(-100, l2), spec.pool(), &spec, t1),
+        Admitted::Held { id, .. } if id == l2
+    ));
+    spec.pool().free.set(3);
+    assert!(
+        matches!(
+            tickets.admit(&asked(100, 14), spec.pool(), &spec, t1),
+            Admitted::Arrived {
+                booked: Some(_),
+                ..
+            }
+        ),
+        "requeued l2 alone in a recreated order must not bypass arriving h2 during cooldown"
+    );
+    assert_eq!(stands(&tickets, l2), None);
+    assert!(tickets.give_up(l2, &spec, t1));
+    assert!(
+        tickets.file.lock().retained_aged.0.is_empty(),
+        "retained cooldown clears once no outstanding booked turn can rejoin"
+    );
 }
