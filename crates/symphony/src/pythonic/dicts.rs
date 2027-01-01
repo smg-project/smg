@@ -1,7 +1,9 @@
 //! Calls written as Python dict literals with no markers, as Sarashina writes them: single-quoted
 //! strings and Python's words for a boolean and a null.
 
-use serde_json::Value;
+use std::fmt;
+
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::{
     event::{drop_carried, CallEnd, DropReason, Event, Events, MalformedReason, Text},
@@ -177,7 +179,7 @@ impl Assembler {
         // The outline of a JSON call finds the arguments' bytes so they leave as written: an
         // integer past 64 bits keeps every digit, which re-serialising would round.
         let call = literal_with_json_strings(&source)
-            .filter(|json| serde_json::from_str::<Value>(json).is_ok())
+            .filter(|json| is_valid_json(json))
             .ok_or(MalformedReason::CallWithoutName)
             .and_then(|json| {
                 let mut scanner = Scanner::default();
@@ -308,5 +310,197 @@ impl crate::engine::CallAssembler for Assembler {
 
     fn finish(self: Box<Self>, out: &mut Events) {
         (*self).finish(out);
+    }
+}
+
+struct ValidJson;
+
+impl<'de> Deserialize<'de> for ValidJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValidJson {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(Self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<Self, Self>()?.is_some() {}
+        Ok(Self)
+    }
+}
+
+fn is_valid_json(json: &str) -> bool {
+    serde_json::from_str::<ValidJson>(json).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    #[test]
+    fn valid_json_visitor_matches_serde_json_value_across_valid_and_invalid_inputs() {
+        let valid_cases = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "42",
+            "-42",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "1.5",
+            "-0.25",
+            "1e10",
+            "1e-400",
+            "1.7976931348623157e308",
+            r#""""#,
+            r#""hello""#,
+            r#""a\nb\tc\"\\\/""#,
+            r#""\u0041\u00e9\uD83D\uDE00""#,
+            r#""雪🚀""#,
+            "{}",
+            "[]",
+            r#"[null,true,false,0,-1,1.5,"s",[],{}]"#,
+            r#"{"a":1,"a":2,"b":[true,{"c":"\"x\"","d":null}]}"#,
+            r#"{"a\nb":1,"\uD83D\uDE00":2}"#,
+        ];
+        for case in valid_cases {
+            assert!(
+                serde_json::from_str::<Value>(case).is_ok(),
+                "expected Value::from_str Ok for {case:?}"
+            );
+            assert!(
+                is_valid_json(case),
+                "expected is_valid_json true for {case:?}"
+            );
+        }
+
+        let invalid_cases = [
+            "",
+            "   ",
+            "tr",
+            "fa",
+            "nu",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "undefined",
+            "01",
+            "-01",
+            "+1",
+            ".5",
+            "1.",
+            "1e",
+            "1e+",
+            "1e309",
+            "-1e309",
+            "{} {}",
+            "{} trailing",
+            "[] 1",
+            "1 2",
+            "true false",
+            "{",
+            "[",
+            r#"{"a":"#,
+            r#"{"a":1"#,
+            "[1, 2",
+            r#""unterminated"#,
+            "{,}",
+            "[1,]",
+            r#"{"a":1,}"#,
+            "{1:2}",
+            r#"{"a" 1}"#,
+            "{'a': 1}",
+            r#""\x41""#,
+            r#""\a""#,
+            r#""\u123""#,
+            r#""\u123g""#,
+            "\"a\nb\"",
+            "\"a\tb\"",
+            "\"a\0b\"",
+            r#"{"a":"\uD800"}"#,
+            r#"{"a":"\uDC00"}"#,
+            r#"{"a":"\uD83D\u0041"}"#,
+            r#"{"\uD800":1}"#,
+            r#""\uDFFF""#,
+        ];
+        for case in invalid_cases {
+            assert!(
+                serde_json::from_str::<Value>(case).is_err(),
+                "expected Value::from_str Err for {case:?}"
+            );
+            assert!(
+                !is_valid_json(case),
+                "expected is_valid_json false for {case:?}"
+            );
+        }
+
+        let depth_ok = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        assert_eq!(
+            is_valid_json(&depth_ok),
+            serde_json::from_str::<Value>(&depth_ok).is_ok()
+        );
+        assert!(is_valid_json(&depth_ok));
+
+        let arr_too_deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert_eq!(
+            is_valid_json(&arr_too_deep),
+            serde_json::from_str::<Value>(&arr_too_deep).is_ok()
+        );
+        assert!(!is_valid_json(&arr_too_deep));
+
+        let obj_too_deep = format!("{}1{}", "{\"a\":".repeat(128), "}".repeat(128));
+        assert_eq!(
+            is_valid_json(&obj_too_deep),
+            serde_json::from_str::<Value>(&obj_too_deep).is_ok()
+        );
+        assert!(!is_valid_json(&obj_too_deep));
+
+        struct Expects;
+        impl fmt::Display for Expects {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                ValidJson.expecting(f)
+            }
+        }
+        assert_eq!(Expects.to_string(), "any valid JSON value");
     }
 }

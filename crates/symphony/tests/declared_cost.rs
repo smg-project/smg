@@ -823,3 +823,78 @@ fn partial_json_unicode_escapes_do_not_allocate_per_hex_unit() {
         "64 \\uXXXX units allocated {escaped_allocs} times vs {plain_allocs} for the plain string"
     );
 }
+
+#[test]
+fn pythonic_dict_calls_do_not_allocate_a_json_dom_per_element() {
+    let atoms = ["True", "False", "None"];
+    let mut nested_items = String::from("[");
+    for i in 0..24 {
+        if i > 0 {
+            nested_items.push_str(", ");
+        }
+        nested_items.push('[');
+        nested_items.push_str(atoms[i % atoms.len()]);
+        nested_items.push(']');
+    }
+    nested_items.push(']');
+    let nested =
+        format!("<|tool_calls|>[{{'name': 'f', 'arguments': {{'items': {nested_items}}}}}]");
+
+    let pad = nested_items.len() - "[True]".len();
+    let flat_items = format!("[True{}]", " ".repeat(pad));
+    let flat = format!("<|tool_calls|>[{{'name': 'f', 'arguments': {{'items': {flat_items}}}}}]");
+    assert_eq!(nested.len(), flat.len());
+
+    let run = |input: &str| -> (usize, String) {
+        let mut engine = Engine::new(Table::Sarashina.format(), Declared::default());
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: "",
+                },
+                &mut out,
+            )
+            .expect("prompt");
+        let allocs = allocations_during(|| {
+            engine
+                .feed(
+                    Input::Delta {
+                        token_ids: &[],
+                        text: black_box(input),
+                        spans: &[],
+                    },
+                    &mut out,
+                )
+                .expect("delta");
+            engine
+                .feed(
+                    Input::End {
+                        finish: EngineFinish::Stop,
+                    },
+                    &mut out,
+                )
+                .expect("end");
+        });
+        let args_json = out
+            .into_owned()
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolCallArguments { json, .. } => Some(json.into_owned()),
+                _ => None,
+            })
+            .collect();
+        (allocs, args_json)
+    };
+
+    let (flat_allocs, flat_json) = run(&flat);
+    let (nested_allocs, nested_json) = run(&nested);
+    assert!(flat_json.contains("\"items\""));
+    assert!(nested_json.contains("[null]"));
+    assert_eq!(
+        nested_allocs, flat_allocs,
+        "24 nested JSON arrays allocated {nested_allocs} times vs {flat_allocs} for an equal-length flat call"
+    );
+}
