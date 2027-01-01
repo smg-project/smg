@@ -4487,3 +4487,214 @@ async fn placeholder_only_poll_withdrawn_replay_skips_all_overload_writer_verdic
     assert!(w3.is_overloaded());
     assert!(monitor.load_snapshot().report(w3.url()).is_none());
 }
+
+#[tokio::test]
+async fn placeholder_only_poll_clears_latched_default_veto_when_excluding_unflushed_hot_rank() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let mk_worker = |url: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(2),
+                token_usage: None,
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let rank_push = |waiting| common::EngineLoad {
+        dp_rank_count: Some(2),
+        waiting_requests: waiting,
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 64,
+        ..Default::default()
+    };
+    let rank0_ph = |at: Instant| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            is_placeholder: true,
+            sampled_at: Some(at),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    for (url, flush_rank1) in [
+        ("grpc://ph-latch-unflushed.invalid:50051", false),
+        ("grpc://ph-latch-flushed.invalid:50051", true),
+    ] {
+        let worker = mk_worker(url);
+        monitor.apply_pushed_load(&worker, 0, &rank_push(0), t0);
+        monitor.flush_pushed();
+        assert!(!worker.is_overloaded());
+
+        let run = monitor.polls.lock().run;
+        assert!(monitor.publish_polled(
+            run,
+            worker.model_id(),
+            std::slice::from_ref(&worker),
+            vec![PollAnswer::new(
+                t0 + Duration::from_millis(10),
+                0,
+                None,
+                vec![(Arc::clone(&worker), None)],
+            )],
+        ));
+        assert!(monitor.load_snapshot().report(worker.url()).is_none());
+
+        monitor.apply_pushed_load(&worker, 1, &rank_push(5), t0 + Duration::from_millis(20));
+        if flush_rank1 {
+            monitor.flush_pushed();
+        }
+        assert!(worker.is_overloaded(), "hot rank 1 push sets default veto");
+
+        publish_poll_at(
+            &monitor,
+            &worker,
+            t0 + Duration::from_millis(30),
+            rank0_ph(t0 + Duration::from_millis(32)),
+        );
+        assert!(
+            !worker.is_overloaded(),
+            "excluding hot rank 1 must clear default veto (flush_rank1={flush_rank1})"
+        );
+        if !flush_rank1 {
+            assert!(
+                monitor.load_snapshot().report(worker.url()).is_none(),
+                "unflushed excluded sibling keeps idle rank 0 demoted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn placeholder_only_poll_for_verdict_honors_remap_excluded_rows() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let mk_worker = |url: &str, threshold: f64| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: None,
+                token_usage: Some(threshold),
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let remap_push = |usage: f64| common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        token_usage: usage,
+        active_token_usage: Some(usage),
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 0,
+        ..Default::default()
+    };
+    let ph_list = |ranks: &[i32], at: Instant| WorkerLoadResponse {
+        dp_rank_count: ranks.len() as i32,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                is_placeholder: true,
+                sampled_at: Some(at),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let filtered = mk_worker("grpc://ph-remap-filtered.invalid:50051", 0.5);
+    monitor.apply_pushed_load(&filtered, 0, &remap_push(1.0), t0);
+    monitor.apply_pushed_load(
+        &filtered,
+        1,
+        &remap_push(0.0),
+        t0 + Duration::from_millis(1),
+    );
+    monitor.apply_pushed_load(
+        &filtered,
+        2,
+        &remap_push(0.0),
+        t0 + Duration::from_millis(2),
+    );
+    monitor.flush_pushed();
+    assert!(!filtered.is_overloaded(), "mean 1/3 is below 0.5");
+
+    publish_poll_at(
+        &monitor,
+        &filtered,
+        t0 + Duration::from_millis(10),
+        ph_list(&[0, 1], t0 + Duration::from_millis(12)),
+    );
+    let snap = monitor.load_snapshot();
+    let report = snap.report(filtered.url()).expect("still Live").0;
+    assert!(
+        report
+            .loads
+            .iter()
+            .find(|r| r.dp_rank == 0)
+            .expect("rank 0")
+            .verdict_excluded
+    );
+    assert!(
+        !filtered.is_overloaded(),
+        "remap-excluded rank 0 must not contribute to overload rejudgment"
+    );
+
+    let fast_path = mk_worker("grpc://ph-remap-fast.invalid:50051", 0.3);
+    monitor.apply_pushed_load(
+        &fast_path,
+        0,
+        &remap_push(1.0),
+        t0 + Duration::from_millis(20),
+    );
+    monitor.apply_pushed_load(
+        &fast_path,
+        1,
+        &remap_push(0.0),
+        t0 + Duration::from_millis(21),
+    );
+    monitor.flush_pushed();
+    assert!(fast_path.is_overloaded(), "mean 0.5 is above 0.3");
+
+    publish_poll_at(
+        &monitor,
+        &fast_path,
+        t0 + Duration::from_millis(10),
+        ph_list(&[2], t0 + Duration::from_millis(12)),
+    );
+    let snap = monitor.load_snapshot();
+    let report = snap.report(fast_path.url()).expect("still Live").0;
+    assert!(
+        report
+            .loads
+            .iter()
+            .find(|r| r.dp_rank == 0)
+            .expect("rank 0")
+            .verdict_excluded
+    );
+    assert!(
+        !fast_path.is_overloaded(),
+        "for_verdict fast path must also honor report verdict_excluded flags"
+    );
+}

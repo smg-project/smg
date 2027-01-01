@@ -1067,19 +1067,22 @@ impl PushedFile {
         report: &'a WorkerLoadResponse,
         version: Option<(u64, u64)>,
     ) -> Cow<'a, WorkerLoadResponse> {
-        if self
-            .samples
-            .iter()
-            .all(|sample| sample.counts_for_verdict(version))
+        if report.loads.iter().all(|row| !row.verdict_excluded)
+            && self
+                .samples
+                .iter()
+                .all(|sample| sample.counts_for_verdict(version))
         {
             return Cow::Borrowed(report);
         }
         let current = |row: &&SchedulerLoadSnapshot| {
-            self.report
-                .loads
-                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
-                .ok()
-                .is_none_or(|i| self.samples[i].counts_for_verdict(version))
+            !row.verdict_excluded
+                && self
+                    .report
+                    .loads
+                    .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+                    .ok()
+                    .is_none_or(|i| self.samples[i].counts_for_verdict(version))
         };
         Cow::Owned(WorkerLoadResponse {
             loads: report.loads.iter().filter(current).cloned().collect(),
@@ -2646,11 +2649,22 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             if let Some(classic) = &self.classic {
                 let key = Arc::as_ptr(worker).addr();
-                let skip_verdict = merged.keep_demoted
+                let demoted_replay = merged.keep_demoted
                     && (retired.contains_key(&key)
                         || self.published_demoted(worker, batch_demoted) == Some(true));
-                if !skip_verdict && (version.is_some() || !retired.contains_key(&key)) {
-                    classic.judge_poll(worker, load, file.as_deref(), &merged, version);
+                let allowed = match version {
+                    Some(_) => !demoted_replay,
+                    None => !retired.contains_key(&key),
+                };
+                if allowed {
+                    classic.judge_poll(
+                        worker,
+                        load,
+                        file.as_deref(),
+                        &merged,
+                        version,
+                        demoted_replay,
+                    );
                 }
             }
         }

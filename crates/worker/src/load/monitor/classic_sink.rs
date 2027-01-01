@@ -77,6 +77,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         file: Option<&PushedFile>,
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
+        clear_only: bool,
     ) {
         let rejudge = version.is_none() && merged.dropped_from_verdict;
         if merged.pushed == report.loads.len() && !rejudge {
@@ -86,6 +87,9 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
+        if clear_only && worker.metadata().overload.is_overloaded(&reading) {
+            return;
+        }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
     }
 
