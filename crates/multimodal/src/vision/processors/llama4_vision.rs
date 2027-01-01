@@ -1775,6 +1775,20 @@ mod tests {
                 true, 4096, 2304, &mixed
             ));
         }
+        for wrapping_target in [(65_536, 65_536), (65_537, 65_536), (u32::MAX, u32::MAX)] {
+            assert!(!within_exact_bilinear_limits_shape(
+                true,
+                4096,
+                2304,
+                &[wrapping_target]
+            ));
+            assert!(!within_exact_bilinear_limits_shape(
+                true,
+                4096,
+                2304,
+                &[(336, 336), wrapping_target]
+            ));
+        }
         assert!(!within_exact_bilinear_limits_shape(
             true,
             4096,
