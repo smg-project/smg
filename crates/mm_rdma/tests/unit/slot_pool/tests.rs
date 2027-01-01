@@ -162,3 +162,186 @@ fn oversize_rejected_and_free_returns_slot() {
         "freed slot is reusable"
     );
 }
+
+#[test]
+fn slot_smaller_than_frame_overhead_rejects_empty_payload() {
+    let tiny = test_pool(1, FRAME_OVERHEAD - 1);
+    let t0 = Instant::now();
+    assert!(
+        tiny.lease_and_write(1, b"", t0).is_none(),
+        "slot smaller than FRAME_OVERHEAD cannot hold even an empty framed payload"
+    );
+
+    let exact = test_pool(1, FRAME_OVERHEAD);
+    assert!(
+        exact.lease_and_write(1, b"x", t0).is_none(),
+        "1-byte payload exceeds FRAME_OVERHEAD-sized slot"
+    );
+    assert!(
+        exact.lease_and_write(1, b"", t0).is_some(),
+        "empty payload fits a FRAME_OVERHEAD-sized slot exactly"
+    );
+}
+
+#[test]
+fn duplicate_slot_key_returns_displaced_slot_to_free_pool() {
+    let pool = test_pool(2, 64);
+    let t0 = Instant::now();
+    let (slot_a, addr_a, gen_a) = pool.lease_and_write(42, b"FIRST", t0).expect("lease 1");
+    let (slot_b, addr_b, gen_b) = pool
+        .lease_and_write(42, b"SECOND", t0 + Duration::from_secs(1))
+        .expect("lease 2 with duplicate key");
+    assert_ne!(slot_a, slot_b);
+    assert_ne!(addr_a, addr_b);
+    assert_ne!(gen_a, gen_b);
+
+    let (slot_c, addr_c, _gen_c) = pool
+        .lease_and_write(43, b"THIRD", t0 + Duration::from_secs(2))
+        .expect("displaced slot from duplicate key must return to free pool");
+    assert_eq!(slot_c, slot_a, "displaced slot is recycled FIFO");
+    assert_eq!(addr_c, addr_a);
+    assert_eq!(
+        bytes_at(addr_b + GEN_BYTES as u64, 6),
+        b"SECOND",
+        "key 42's newer slot remains intact"
+    );
+    assert_eq!(bytes_at(addr_c + GEN_BYTES as u64, 5), b"THIRD");
+    assert!(
+        pool.lease_and_write(44, b"FOURTH", t0 + Duration::from_secs(3))
+            .is_none(),
+        "both arena slots are now occupied"
+    );
+
+    pool.free_slot_key(42);
+    pool.free_slot_key(43);
+    let (slot_d, _, _) = pool
+        .lease_and_write(44, b"FOURTH", t0 + Duration::from_secs(4))
+        .expect("first slot back");
+    let (slot_e, _, _) = pool
+        .lease_and_write(45, b"FIFTH", t0 + Duration::from_secs(5))
+        .expect("second slot back");
+    assert_ne!(slot_d, slot_e, "no duplicate slot index in free queue");
+}
+
+#[test]
+fn reap_stale_respects_exact_ttl_boundary_and_preserves_concurrent_release() {
+    let boundary = test_pool(2, 64);
+    let t0 = Instant::now();
+    let ttl = Duration::from_secs(30);
+    boundary.lease_and_write(1, b"OLD", t0).expect("key 1");
+    boundary
+        .lease_and_write(2, b"NEWER", t0 + Duration::from_nanos(1))
+        .expect("key 2");
+    assert_eq!(
+        boundary.reap_stale(t0 + ttl, ttl),
+        1,
+        "only the key at elapsed == ttl is reaped; ttl - 1ns stays live"
+    );
+    assert!(
+        boundary.lease_and_write(3, b"REUSE", t0 + ttl).is_some(),
+        "reaped slot is reusable"
+    );
+    assert!(
+        boundary.lease_and_write(4, b"FULL", t0 + ttl).is_none(),
+        "key 2 still holds its slot"
+    );
+
+    let pool = test_pool(32, 64);
+    let t_fresh = t0 + ttl + Duration::from_secs(1);
+
+    for round in 0..100 {
+        for key in 0..16_i64 {
+            pool.lease_and_write(key, b"STALE", t0)
+                .expect("seed stale slot");
+        }
+        let start = std::sync::Barrier::new(2);
+        let reaped = std::thread::scope(|scope| {
+            let reaper = scope.spawn(|| {
+                start.wait();
+                pool.reap_stale(t_fresh, ttl)
+            });
+            start.wait();
+            for key in 0..16_i64 {
+                pool.free_slot_key(key);
+                pool.lease_and_write(key, b"FRESH", t_fresh)
+                    .expect("re-lease fresh slot");
+            }
+            reaper.join().expect("reaper thread")
+        });
+
+        assert!(reaped <= 16);
+        assert_eq!(
+            pool.occupied.len(),
+            16,
+            "round {round}: reap_stale must not free a freshly re-leased slot"
+        );
+        assert_eq!(
+            pool.free.lock().len(),
+            16,
+            "round {round}: free + occupied must conserve all 32 arena slots"
+        );
+        assert_eq!(
+            pool.reap_stale(t_fresh, ttl),
+            0,
+            "round {round}: no re-leased key is stale at t_fresh"
+        );
+        for key in 0..16_i64 {
+            pool.free_slot_key(key);
+        }
+        let mut free_slots: Vec<u32> = pool.free.lock().iter().copied().collect();
+        free_slots.sort_unstable();
+        assert_eq!(
+            free_slots,
+            (0..32_u32).collect::<Vec<_>>(),
+            "round {round}: every arena slot index appears exactly once"
+        );
+    }
+}
+
+#[test]
+fn reap_if_stale_skips_missing_and_fresh_entries() {
+    let pool = test_pool(3, 64);
+    let t0 = Instant::now();
+    let ttl = Duration::from_secs(30);
+    let t_reap = t0 + ttl;
+
+    assert!(
+        !pool.reap_if_stale(99, t_reap, ttl),
+        "already-freed key is not reaped or counted"
+    );
+    assert_eq!(pool.free.lock().len(), 3);
+
+    let (_s1, addr_fresh, _) = pool
+        .lease_and_write(1, b"FRESH", t0 + Duration::from_nanos(1))
+        .expect("fresh");
+    let (_s2, _addr_future, _) = pool
+        .lease_and_write(2, b"FUTURE", t_reap + Duration::from_secs(1))
+        .expect("future");
+    let (_s3, _addr_exact, _) = pool.lease_and_write(3, b"EXACT", t0).expect("exact");
+
+    assert!(
+        !pool.reap_if_stale(1, t_reap, ttl),
+        "key with elapsed == ttl - 1ns stays live"
+    );
+    assert!(
+        !pool.reap_if_stale(2, t_reap, ttl),
+        "key newer than reap timestamp stays live"
+    );
+    assert_eq!(pool.free.lock().len(), 0);
+    assert_eq!(bytes_at(addr_fresh + GEN_BYTES as u64, 5), b"FRESH");
+
+    assert!(
+        pool.reap_if_stale(3, t_reap, ttl),
+        "key at exact elapsed == ttl is reaped"
+    );
+    assert!(
+        !pool.reap_if_stale(3, t_reap, ttl),
+        "second reap of the same key does not double-free or recount"
+    );
+    assert_eq!(pool.free.lock().len(), 1);
+    assert!(
+        pool.reap_if_stale(1, t_reap + Duration::from_secs(5), ttl),
+        "key past ttl is reaped"
+    );
+    assert_eq!(pool.free.lock().len(), 2);
+}
