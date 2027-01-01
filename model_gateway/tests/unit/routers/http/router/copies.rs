@@ -3919,6 +3919,11 @@ async fn percent_only_edit_preserves_named_shadow_set_ring_and_fixed_facts() {
     let lent1 = s1.lent(RoutingPool::HttpRegular);
     let facts1_ptr = lent1.facts.expect("fixed facts").as_ptr();
     let cell1_ptr = std::ptr::from_ref(lent1.cell);
+    let cell1_dbg = format!("{:?}", lent1.cell);
+    assert!(
+        cell1_dbg.contains("values: 1"),
+        "first copy populates the named shadow set's ListCell: {cell1_dbg}"
+    );
 
     let spec2: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -3937,7 +3942,10 @@ async fn percent_only_edit_preserves_named_shadow_set_ring_and_fixed_facts() {
     swap_spec(&router, spec2, || {}).await;
 
     let s2 = Arc::clone(&context.worker_registry.shadow_sets("m").expect("sets")["new"]);
-    assert!(!Arc::ptr_eq(&s1, &s2), "fresh generation published");
+    assert!(
+        Arc::ptr_eq(&s1, &s2),
+        "percent-only edit must keep the unchanged named shadow set snapshot"
+    );
     assert!(
         s2.hash_ring_is_filled(),
         "percent-only edit must not clear an unchanged named shadow set's hash ring"
@@ -3952,10 +3960,32 @@ async fn percent_only_edit_preserves_named_shadow_set_ring_and_fixed_facts() {
         facts1_ptr,
         "unchanged named shadow set keeps the exact same FixedFacts"
     );
-    assert_ne!(
+    assert_eq!(
         std::ptr::from_ref(lent2.cell),
         cell1_ptr,
-        "policy-bound ListCell is refreshed"
+        "percent-only edit must retain the populated ListCell"
+    );
+    assert_eq!(
+        format!("{:?}", lent2.cell),
+        cell1_dbg,
+        "retained ListCell must keep its populated PoolRecords"
+    );
+    for i in 0..32u32 {
+        let mut h = HeaderMap::new();
+        h.insert(
+            SESSION,
+            HeaderValue::from_str(&format!("talk-{i}")).expect("header"),
+        );
+        assert_eq!(answered(&router, &h).await.0, StatusCode::OK);
+        if new.seen() >= 2 {
+            break;
+        }
+    }
+    wait_seen(&new, 2).await;
+    assert_eq!(
+        format!("{:?}", lent2.cell),
+        cell1_dbg,
+        "next copy after percent-only edit reuses the populated ListCell without rebuilding"
     );
 
     let spec3: PolicySpec = serde_json::from_value(json!({
@@ -3979,16 +4009,31 @@ async fn percent_only_edit_preserves_named_shadow_set_ring_and_fixed_facts() {
     swap_spec(&router, spec3, || {}).await;
 
     let s3 = Arc::clone(&context.worker_registry.shadow_sets("m").expect("sets")["new"]);
+    assert!(
+        !Arc::ptr_eq(&s2, &s3),
+        "copy-policy edit must install a fresh named shadow set generation"
+    );
     assert!(Arc::ptr_eq(s3.hash_ring().expect("kept ring"), &ring1));
     let lent3 = s3.lent(RoutingPool::HttpRegular);
     assert_eq!(lent3.facts.expect("kept fixed facts").as_ptr(), facts1_ptr);
     assert_ne!(
         std::ptr::from_ref(lent3.cell),
-        std::ptr::from_ref(lent2.cell)
+        cell1_ptr,
+        "copy-policy edit refreshes the policy-bound ListCell"
+    );
+    assert!(
+        format!("{:?}", lent3.cell).contains("values: 0"),
+        "refreshed ListCell starts empty for the new copy policy"
     );
 
+    let seen_before_spec3 = new.seen();
     assert_eq!(answered(&router, &headers).await.0, StatusCode::OK);
-    wait_seen(&new, 2).await;
+    wait_seen(&new, seen_before_spec3 + 1).await;
+    let cell3_dbg = format!("{:?}", lent3.cell);
+    assert!(
+        cell3_dbg.contains("values: 1") && cell3_dbg != cell1_dbg,
+        "copy under new policy populates the fresh ListCell once: {cell3_dbg}"
+    );
 }
 
 #[tokio::test]

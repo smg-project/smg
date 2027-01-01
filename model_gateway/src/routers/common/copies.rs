@@ -333,10 +333,10 @@ impl Copies {
         doc: &PolicySpec,
         sets: &[&'a CopySet],
         ready: &mut Vec<AppliedSpec>,
-    ) -> Result<Vec<&'a SetEngine>, SpecRejected> {
+    ) -> Result<Vec<(&'a CopySet, &'a SetEngine)>, SpecRejected> {
         let running: Vec<_> = sets
             .iter()
-            .filter_map(|s| s.engine.get()?.as_ref())
+            .filter_map(|&s| Some((s, s.engine.get()?.as_ref()?)))
             .collect();
         let need = running.len().max(1);
         while ready.len() < need {
@@ -344,7 +344,7 @@ impl Copies {
                 .map_err(|e| SpecRejected::Refused(format!("Grand Central: {e}")))?;
             ready.push(spec);
         }
-        for (cur, spec) in running.iter().zip(ready.iter()) {
+        for ((_, cur), spec) in running.iter().zip(ready.iter()) {
             let standing = cur.0.spec().generation();
             if spec.generation() <= standing {
                 return Err(SpecRejected::Refused(format!(
@@ -420,11 +420,13 @@ impl Copies {
             .map_or_else(|_| locked.digest.is_some(), |_| next.is_some());
         if let Ok(running) = &applied {
             if let Some(doc) = &next {
-                for (cur, spec) in running.iter().copied().zip(ready) {
+                let mut named = false;
+                for ((set, cur), spec) in running.iter().copied().zip(ready) {
                     ok &= self.apply_set(doc, cur, spec);
+                    named |= !set.name.is_empty();
                 }
-                if !running.is_empty() {
-                    self.workers.publish_again();
+                if named {
+                    self.workers.publish_shadow_sets_again();
                 }
             }
             if ok || next.is_none() {
