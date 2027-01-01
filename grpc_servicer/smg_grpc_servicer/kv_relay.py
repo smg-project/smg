@@ -231,25 +231,32 @@ def _hashes(value: object) -> list[int] | None:
 
 def _tokens(value: object) -> tuple[list[int], list[int] | None] | None:
     """Token ids as plain ints, or bigram ``[token, next]`` cells folded to their
-    tokens; the second item is both words of every bigram (for the engine-hash
-    check), ``None`` for plain ids."""
+    tokens. Keep only the prefix before the first wide image pad, validating
+    the entire event. The second item holds both words for the hash check."""
     if not isinstance(value, (list, tuple)):
         return None
     ids: list[int] = []
     words: list[int] = []
     pairs = 0
+    wide = False
     for cell in value:
         if isinstance(cell, int) and not isinstance(cell, bool):
-            if not 0 <= cell < 2**32:
+            if cell < 0:
                 return None
-            ids.append(cell)
+            if cell >= 2**32:
+                wide = True
+            if not wide:
+                ids.append(cell)
         elif (
             isinstance(cell, (list, tuple))
             and len(cell) == 2
-            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**32 for t in cell)
+            and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in cell)
         ):
-            ids.append(cell[0])
-            words.extend(cell)
+            if cell[0] >= 2**32 or cell[1] >= 2**32:
+                wide = True
+            if not wide:
+                ids.append(cell[0])
+                words.extend(cell)
             pairs += 1
         else:
             return None
@@ -326,7 +333,8 @@ _REMOVED_SLOTS = ("block_hashes", "medium", "group_idx", "locality", "ownership"
 @dataclass
 class WireEvent:
     """One decoded event. ``kind`` is the engine's tag, ``"unknown"`` for a tag
-    the relay does not convert, or ``"malformed"`` (``missing`` names the field
+    the relay does not convert, ``"wide_token"`` for a store with no usable text
+    prefix before a wide pad, or ``"malformed"`` (``missing`` names the field
     that was absent or unreadable)."""
 
     kind: str
@@ -349,6 +357,7 @@ class WireEvent:
     ownership: str | None = None
     session_id: str | None = None
     lora_id_overflow: bool = False
+    truncated: bool = False
 
 
 @dataclass
@@ -373,7 +382,8 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
             return WireEvent("malformed", "block_hashes", **tail_parsed)
-        tokens = _tokens(raw.get("token_ids"))
+        cells = raw.get("token_ids")
+        tokens = _tokens(cells)
         if tokens is None:
             return WireEvent("malformed", "token_ids", **tail_parsed)
         block_size = _signed(raw.get("block_size"))
@@ -385,18 +395,33 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
             return WireEvent("malformed", "parent_block_hash", **tail_parsed)
         raw_lora_id = raw.get("lora_id")
         lora_id = _signed(raw_lora_id)
+        extra_keys = _extra_keys(raw.get("extra_keys"))
+        ids, words = tokens
+        truncated = len(ids) < len(cells)
+        if truncated:
+            # A shorter hash list names the tail. Never bind those hashes to the head.
+            if block_size <= 0 or len(hashes) * block_size != len(cells) or len(ids) < block_size:
+                return WireEvent("wide_token", **tail_parsed)
+            keep = len(ids) // block_size
+            del hashes[keep:]
+            del ids[keep * block_size :]
+            if words is not None:
+                del words[2 * keep * block_size :]
+            if extra_keys is not None:
+                del extra_keys[keep:]
         return WireEvent(
             kind,
             block_hashes=hashes,
             parent_block_hash=parent,
-            token_ids=tokens[0],
-            bigrams=tokens[1] is not None,
-            bigram_words=tokens[1],
+            token_ids=ids,
+            truncated=truncated,
+            bigrams=words is not None,
+            bigram_words=words,
             block_size=block_size,
             lora_id=lora_id,
             lora_name=_text(raw.get("lora_name")),
             cache_salt=_text(raw.get("cache_salt")),
-            extra_keys=_extra_keys(raw.get("extra_keys")),
+            extra_keys=extra_keys,
             lora_id_overflow=(
                 lora_id is None
                 and isinstance(raw_lora_id, int)
@@ -773,7 +798,7 @@ class Normalizer:
         non_main_ahead = {
             event.group_idx
             for event in batch.events
-            if event.kind == "malformed" and self._names_non_main(event)
+            if event.kind in ("malformed", "wide_token") and self._names_non_main(event)
         }
         for event in batch.events:
             self._event_id += 1
@@ -794,6 +819,10 @@ class Normalizer:
         rank = -1 if dp_rank is None else dp_rank
         if event.kind == "unknown":
             self._drop("unknown_type", event_id)
+            return None
+        if event.kind == "wide_token":
+            self._remember_non_main(rank, event)
+            self._drop("wide_token", event_id)
             return None
         if event.kind == "malformed":
             self._remember_non_main(rank, event)
@@ -899,6 +928,13 @@ class Normalizer:
         nameless_ns_tier = (
             existing_state.nameless_namespaces.get(tier) if existing_state is not None else None
         )
+        if (
+            event.truncated
+            and event.parent_block_hash is not None
+            and (existing_tier is None or event.parent_block_hash not in existing_tier)
+        ):
+            self._drop("wide_token", event_id)
+            return None
         parent_unresolved = False
         if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
             parent = (

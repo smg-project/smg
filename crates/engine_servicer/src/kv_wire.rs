@@ -131,6 +131,10 @@ pub struct WireRemoved {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WireEvent {
     BlockStored(WireStored),
+    /// Whole blocks preceding the first out-of-range multimodal token.
+    Truncated(WireStored),
+    /// A wide token left no usable prefix. Keep the group metadata.
+    WideToken(EventTail),
     BlockRemoved(WireRemoved),
     AllBlocksCleared {
         ownership: Option<String>,
@@ -458,20 +462,20 @@ macro_rules! decode_seq {
 }
 
 enum TokenElem {
-    Id(u32),
-    Bigram(u32, u32),
+    Id(u64),
+    Bigram(u64, u64),
 }
 
 impl DecodeField for TokenElem {
     type Out = Option<Self>;
     fn atom(raw: Raw<'_>) -> Self::Out {
         match raw {
-            Raw::U(v) => u32::try_from(v).ok().map(Self::Id),
+            Raw::U(v) => Some(Self::Id(v)),
             _ => None,
         }
     }
     fn seq<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Self::Out, A::Error> {
-        Ok(read_pair(seq)?.and_then(|(a, b)| Some(Self::Bigram(a.unsigned32()?, b.unsigned32()?))))
+        Ok(read_pair(seq)?.and_then(|(a, b)| Some(Self::Bigram(a.unsigned64()?, b.unsigned64()?))))
     }
 }
 
@@ -507,25 +511,33 @@ decode_seq! {
         }
         Ok(Some(out))
     }
-    Tokens => WireTokens, |seq| {
+    Tokens => (WireTokens, usize), |seq| {
         let (hint, mut out) = (seq.size_hint(), WireTokens::Ids(Vec::new()));
-        let cap = prealloc::<u32>(hint);
+        let mut span = 0;
         while let Some(Any(elem)) = seq.next_element::<Any<TokenElem>>()? {
+            if span == 0 && matches!(elem, Some(TokenElem::Bigram(..))) {
+                out = WireTokens::Bigrams(Vec::with_capacity(prealloc::<(u32, u32)>(hint)));
+            }
+            // Keep validating the suffix and counting positions after the first gap.
             match (elem, &mut out) {
                 (Some(TokenElem::Id(id)), WireTokens::Ids(v)) => {
-                    v.reserve(if v.is_empty() { cap } else { 0 });
-                    v.push(id);
+                    if let (true, Ok(id)) = (v.len() == span, u32::try_from(id)) {
+                        if span == 0 {
+                            v.reserve(prealloc::<u32>(hint));
+                        }
+                        v.push(id);
+                    }
                 }
-                (Some(TokenElem::Bigram(a, b)), WireTokens::Bigrams(v)) => v.push((a, b)),
-                (Some(TokenElem::Bigram(a, b)), WireTokens::Ids(v)) if v.is_empty() => {
-                    let mut p = Vec::with_capacity(prealloc::<(u32, u32)>(hint));
-                    p.push((a, b));
-                    out = WireTokens::Bigrams(p);
+                (Some(TokenElem::Bigram(a, b)), WireTokens::Bigrams(v)) => {
+                    if let (true, Ok(a), Ok(b)) = (v.len() == span, u32::try_from(a), u32::try_from(b)) {
+                        v.push((a, b));
+                    }
                 }
                 _ => return drain_seq(seq).map(|()| None),
             }
+            span += 1;
         }
-        Ok(Some(out))
+        Ok(Some((out, span)))
     }
     BlockKeys => Vec<ExtraKey>, |seq| {
         let mut out = Vec::with_capacity(prealloc::<ExtraKey>(seq.size_hint()));
@@ -572,7 +584,7 @@ struct Fields {
     event_type: Option<Cow<'static, str>>,
     block_hashes: Option<Vec<BlockHash>>,
     parent_block_hash: Option<LooseHash>,
-    token_ids: Option<WireTokens>,
+    token_ids: Option<(WireTokens, usize)>,
     block_size: Option<Loose>,
     lora_id: Option<Loose>,
     lora_name: Option<Loose>,
@@ -622,10 +634,10 @@ impl Fields {
         match event_type.as_ref() {
             "BlockStored" => {
                 let tail = tail_from(self.tail);
-                let Some(block_hashes) = self.block_hashes else {
+                let Some(mut block_hashes) = self.block_hashes else {
                     return bad_store("block_hashes", tail);
                 };
-                let Some(token_ids) = self.token_ids else {
+                let Some((mut token_ids, span)) = self.token_ids else {
                     return bad_store("token_ids", tail);
                 };
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
@@ -636,7 +648,33 @@ impl Fields {
                     Some(LooseHash::Hash(hash)) => Some(hash),
                     Some(LooseHash::Invalid) => return bad_store("parent_block_hash", tail),
                 };
-                WireEvent::BlockStored(WireStored {
+                let mut extra_keys = self.extra_keys;
+                let prefix = match &token_ids {
+                    WireTokens::Ids(ids) => ids.len(),
+                    WireTokens::Bigrams(pairs) => pairs.len(),
+                };
+                if prefix < span {
+                    // A shorter hash list names the tail, never the prefix.
+                    let Ok(width) = usize::try_from(block_size) else {
+                        return WireEvent::WideToken(tail);
+                    };
+                    if width == 0
+                        || prefix < width
+                        || block_hashes.len().checked_mul(width) != Some(span)
+                    {
+                        return WireEvent::WideToken(tail);
+                    }
+                    let keep = prefix / width;
+                    block_hashes.truncate(keep);
+                    if let Some(keys) = &mut extra_keys {
+                        keys.truncate(keep);
+                    }
+                    match &mut token_ids {
+                        WireTokens::Ids(ids) => ids.truncate(keep * width),
+                        WireTokens::Bigrams(pairs) => pairs.truncate(keep * width),
+                    }
+                }
+                let stored = WireStored {
                     block_hashes,
                     parent_block_hash,
                     token_ids,
@@ -644,9 +682,14 @@ impl Fields {
                     lora_id: self.lora_id.and_then(Loose::signed),
                     lora_name: self.lora_name.and_then(Loose::text),
                     cache_salt: self.cache_salt.and_then(Loose::text),
-                    extra_keys: self.extra_keys,
+                    extra_keys,
                     tail,
-                })
+                };
+                if prefix < span {
+                    WireEvent::Truncated(stored)
+                } else {
+                    WireEvent::BlockStored(stored)
+                }
             }
             "BlockRemoved" => {
                 let tail = tail_from(self.tail);
@@ -812,10 +855,11 @@ pub enum DropReason {
     /// An empty store hash list or, on a lane expecting tokens, a tokenless offload chunk key.
     Placeholder,
     Malformed,
+    WideToken,
 }
 
 impl DropReason {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::UnknownType,
         Self::UnsupportedOwnership,
         Self::NonLocalLocality,
@@ -825,6 +869,7 @@ impl DropReason {
         Self::SelfReferencingHashes,
         Self::Placeholder,
         Self::Malformed,
+        Self::WideToken,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -837,6 +882,7 @@ impl DropReason {
             Self::UnalignedBlocks => "unaligned_blocks",
             Self::SelfReferencingHashes => "self_referencing_hashes",
             Self::Placeholder => "placeholder",
+            Self::WideToken => "wide_token",
             Self::Malformed => "malformed",
         }
     }
@@ -1584,11 +1630,13 @@ pub(crate) fn is_owned_clear(event: &WireEvent) -> bool {
 pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {
     match event {
         WireEvent::AllBlocksCleared { ownership } => is_residency_agent(ownership.as_deref()),
-        WireEvent::BlockStored(stored) => is_residency_agent(stored.tail.ownership.as_deref()),
-        WireEvent::BlockRemoved(removed) => is_residency_agent(removed.tail.ownership.as_deref()),
-        WireEvent::MalformedStored { tail, .. } | WireEvent::MalformedRemoved { tail, .. } => {
-            is_residency_agent(tail.ownership.as_deref())
+        WireEvent::BlockStored(stored) | WireEvent::Truncated(stored) => {
+            is_residency_agent(stored.tail.ownership.as_deref())
         }
+        WireEvent::BlockRemoved(removed) => is_residency_agent(removed.tail.ownership.as_deref()),
+        WireEvent::WideToken(tail)
+        | WireEvent::MalformedStored { tail, .. }
+        | WireEvent::MalformedRemoved { tail, .. } => is_residency_agent(tail.ownership.as_deref()),
         WireEvent::Unknown | WireEvent::Malformed(_) => false,
     }
 }
@@ -1946,25 +1994,35 @@ impl Normalizer {
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         let mut has_window_size = false;
+        let main_shown = self.ranks.get(&rank).is_some_and(|s| s.main_shown);
+        let mut show_main = false;
         for event in &batch.events {
             match event {
-                WireEvent::BlockStored(stored) => {
+                // A previous event in this batch can add or remove the parent. Defer both
+                // group learning and the window-only transition until the parent is checked.
+                WireEvent::Truncated(s)
+                    if s.parent_block_hash.is_some() && is_main_store(&s.tail) =>
+                {
+                    continue;
+                }
+                WireEvent::BlockStored(stored) | WireEvent::Truncated(stored) => {
                     has_window_size |= stored.tail.group_idx != Some(u32::MAX)
                         && stored
                             .tail
                             .kv_cache_spec_sliding_window
                             .is_some_and(|size| size > 0);
                     self.record_group(rank, &stored.tail, Some(stored));
+                    if !main_shown && !show_main {
+                        show_main = valid_main_store(&mut self.seen, stored);
+                    }
                 }
-                WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, None),
+                WireEvent::WideToken(tail) | WireEvent::MalformedStored { tail, .. } => {
+                    self.record_group(rank, tail, None);
+                }
                 _ => {}
             }
         }
-        if !self.ranks.get(&rank).is_some_and(|s| s.main_shown)
-            && batch.events.iter().any(
-                |e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(&mut self.seen, s)),
-            )
-        {
+        if show_main {
             self.ranks.entry(rank).or_default().show_main();
         }
         let mut kinds: FxHashMap<u32, (Cow<'static, str>, Option<u32>)> = FxHashMap::default();
@@ -1978,12 +2036,17 @@ impl Normalizer {
             let main_seen = state.main_seen();
             let mut backfilled: FxHashSet<u32> = FxHashSet::default();
             for event in batch.events.iter_mut().rev() {
-                let WireEvent::BlockStored(s) = event else {
-                    continue;
+                let (s, truncated) = match event {
+                    WireEvent::BlockStored(s) => (s, false),
+                    WireEvent::Truncated(s) => (s, true),
+                    _ => continue,
                 };
                 let Some(g) = s.tail.group_idx.filter(|&g| g != u32::MAX) else {
                     continue;
                 };
+                // Earlier kindless parents need the group kind, but a window-only child
+                // cannot supply its size until its parent is live at the time of the store.
+                let defer_window = truncated && !main_seen && s.parent_block_hash.is_some();
                 if state.suppressed_groups.contains(&g) {
                     if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
                         let prev = prefer_positive_window(
@@ -2003,7 +2066,12 @@ impl Normalizer {
                         {
                             s.tail.kv_cache_spec_sliding_window = prefer_positive_window(win, prev);
                         }
-                        kinds.insert(g, (kind, prefer_positive_window(win, prev)));
+                        let window = if defer_window {
+                            prev
+                        } else {
+                            prefer_positive_window(win, prev)
+                        };
+                        kinds.insert(g, (kind, window));
                     } else if s.tail.kv_cache_spec_kind.is_none() {
                         if let Some((kind, win)) = kinds.get(&g) {
                             s.tail.kv_cache_spec_kind = Some(kind.clone());
@@ -2011,7 +2079,8 @@ impl Normalizer {
                                 prefer_positive_window(*win, s.tail.kv_cache_spec_sliding_window);
                         }
                     }
-                } else if state.groups.get(&g) == Some(&false)
+                } else if !defer_window
+                    && state.groups.get(&g) == Some(&false)
                     && s.tail
                         .kv_cache_spec_sliding_window
                         .is_some_and(|size| size > 0)
@@ -2124,7 +2193,14 @@ impl Normalizer {
                 self.counts.forwarded_cleared += 1;
                 kv_cache_event::Data::Cleared(common::KvCacheCleared { ownership })
             }
-            WireEvent::BlockStored(stored) => self.normalize_stored(stored, rank, event_id)?,
+            WireEvent::WideToken(tail) => {
+                self.record_group(rank, &tail, None);
+                return Err(self.drop(DropReason::WideToken, event_id));
+            }
+            WireEvent::Truncated(stored) => self.normalize_stored(stored, rank, event_id, true)?,
+            WireEvent::BlockStored(stored) => {
+                self.normalize_stored(stored, rank, event_id, false)?
+            }
             WireEvent::BlockRemoved(removed) => self.normalize_removed(removed, rank, event_id)?,
         };
         Ok(common::KvCacheEvent {
@@ -2293,6 +2369,7 @@ impl Normalizer {
         stored: WireStored,
         rank: i32,
         event_id: u64,
+        truncated: bool,
     ) -> Result<kv_cache_event::Data, DropReason> {
         let Admitted {
             tier,
@@ -2301,6 +2378,17 @@ impl Normalizer {
         } = self.admit(&stored.tail, rank, event_id, true)?;
         if lane == Lane::Group {
             return self.forward_group_stored(stored, rank, tier, locality, event_id);
+        }
+        if let Some(parent) = stored.parent_block_hash.filter(|_| truncated) {
+            if !self
+                .tier_mut(rank, tier)
+                .is_some_and(|blocks| blocks.copies.contains_key(&parent.0))
+            {
+                return Err(self.drop(DropReason::WideToken, event_id));
+            }
+            if is_main_store(&stored.tail) {
+                self.record_group(rank, &stored.tail, Some(&stored));
+            }
         }
         let window_only = lane == Lane::WindowOnly;
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
