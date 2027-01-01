@@ -46,10 +46,23 @@ impl Abi {
 
     pub(crate) fn parse(version: &str) -> Option<Self> {
         let mut parts = version.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
+        let major = parse_component(parts.next()?)?;
+        let minor = parse_component(parts.next()?)?;
+        if let Some(patch) = parts.next() {
+            parse_component(patch)?;
+            if parts.next().is_some() {
+                return None;
+            }
+        }
         Some(Self { major, minor })
     }
+}
+
+fn parse_component(part: &str) -> Option<u32> {
+    part.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| part.parse().ok())
+        .flatten()
 }
 
 impl fmt::Display for Abi {

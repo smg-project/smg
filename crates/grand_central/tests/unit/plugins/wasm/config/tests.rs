@@ -21,6 +21,41 @@ fn the_abi_range_is_one_major_from_the_floor_to_the_supported_minor() {
 }
 
 #[test]
+fn abi_parse_accepts_major_minor_and_patch_and_rejects_trailing_or_malformed_parts() {
+    for (input, expected) in [
+        ("1.3", Abi::V1_3),
+        ("1.3.0", Abi::V1_3),
+        ("1.3.42", Abi::V1_3),
+        ("1.3.4294967295", Abi::V1_3),
+        ("0.0", Abi::of(0, 0)),
+        ("0.0.0", Abi::of(0, 0)),
+    ] {
+        assert_eq!(Abi::parse(input), Some(expected), "valid {input:?}");
+    }
+
+    for invalid in [
+        "",
+        "1",
+        "1.",
+        ".1.3",
+        "1.3.",
+        "1.3.junk",
+        "1.3.0.1",
+        "1.3.0-alpha",
+        "1.3.0+build",
+        "1.3.-1",
+        "+1.3.0",
+        "1.+3.0",
+        "1.3.+0",
+        "1.3.4294967296",
+        "1.3 ",
+        " 1.3",
+    ] {
+        assert_eq!(Abi::parse(invalid), None, "invalid {invalid:?}");
+    }
+}
+
+#[test]
 fn the_frame_budget_is_the_plugins_clamped_to_the_decisions() {
     let mut spec = PluginSpec::new("p", Vec::new());
     spec.fuel_per_micro = 10;
