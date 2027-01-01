@@ -165,7 +165,7 @@ impl Dispatches {
 }
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
+/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..8: ended sends ([`Ended`]), what the
 /// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
 /// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
 /// delay (`RankCredit::told_delay`), generation, and unread cache; `copied` follows `copy_told`.
