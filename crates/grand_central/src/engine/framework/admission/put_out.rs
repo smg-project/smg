@@ -601,6 +601,8 @@ impl List {
                 }
             }
         }
+        // A pruned last `Arc` drops a host `Waker` that may re-enter this shard, so drop unlocked;
+        // push and count the new listing only after, so a panicking drop strands nothing.
         if let Some(first) = first {
             drop(classes);
             drop_pruned(first, &mut rest);
