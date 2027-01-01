@@ -3881,6 +3881,7 @@ mod active_kv_and_rank_coverage_tests {
         load.loads[0].num_running_reqs = -1;
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
         load.loads[0].num_running_reqs = 1;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(12_345));
 
         load.dp_rank_count_unverified = true;
         assert_eq!(load.decode_active_kv_tokens(&spec), None);

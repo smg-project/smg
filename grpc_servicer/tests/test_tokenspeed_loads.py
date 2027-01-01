@@ -112,6 +112,21 @@ class TestLoadConversion:
             [snapshot()], 0, max_total_num_tokens=16384, max_running_requests=16
         )
         assert not record.HasField("num_resident_tokens")
+        # Negative resident counts stay absent on push while genuine zero stays present.
+        neg = loads_mod.load_record(
+            [snapshot(num_resident_tokens=-1)],
+            0,
+            max_total_num_tokens=16384,
+            max_running_requests=16,
+        )
+        assert not neg.HasField("num_resident_tokens")
+        zero = loads_mod.load_record(
+            [snapshot(num_resident_tokens=0)],
+            0,
+            max_total_num_tokens=16384,
+            max_running_requests=16,
+        )
+        assert zero.HasField("num_resident_tokens") and zero.num_resident_tokens == 0
 
     def test_window_and_derived_counters_reach_the_protobuf(self, loads_mod):
         load_output = SimpleNamespace(dp_rank=1, num_reqs=5, num_waiting_reqs=2, num_pages=8)
