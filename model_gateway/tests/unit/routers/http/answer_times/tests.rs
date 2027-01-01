@@ -929,22 +929,32 @@ fn states_failure_matches_reference_on_escaped_strings_and_fuzz() {
 
     // Unknown-field container depth across the 64-frame inline/overflow boundary.
     for depth in [63usize, 64, 65, 66, 200] {
-        byte_cases.push(
+        for case in [
             format!(
                 r#"{{"other":{}{},"text":"error"}}"#,
                 "[".repeat(depth),
                 "]".repeat(depth)
-            )
-            .into_bytes(),
-        );
-        byte_cases.push(
+            ),
             format!(
                 r#"{{"other":{}0{},"text":"error"}}"#,
                 r#"{"a":"#.repeat(depth),
                 "}".repeat(depth)
-            )
-            .into_bytes(),
-        );
+            ),
+            format!(
+                r#"{{"other":{}{{}}{},"text":"error"}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            ),
+            format!(
+                r#"{{"other":{}[]{},"text":"error"}}"#,
+                r#"{"a":"#.repeat(depth),
+                "}".repeat(depth)
+            ),
+        ] {
+            assert!(!states_failure(case.as_bytes()));
+            assert!(!reference_states_failure(case.as_bytes()));
+            byte_cases.push(case.into_bytes());
+        }
     }
     byte_cases.push(b"{\"other\":[{\"\xff\":\"\xff\"}],\"text\":\"error\"}".to_vec());
 

@@ -205,6 +205,8 @@ impl<'de> Deserializer<'de> for &mut Scan<'de> {
             _ => v.visit_some(self),
         }
     }
+    /// Skips a value as serde_json's `ignore_value` does, with frames past the 64 in `buf` in the
+    /// reused `self.skip` (empty while `depth <= 64`); `after` means a `,` or the closer comes next.
     fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
         let (mut buf, mut depth) = ([0u8; 64], 0usize);
         self.skip.clear();
