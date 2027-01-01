@@ -159,9 +159,16 @@ the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
 through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
 not sent.
 
-Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
-KV usage (`active_token_usage`) through `GetLoads` and pushed records.
-A canned worker reports these figures only when a test supplies them.
+Only TokenSpeed reports resident tokens (`num_resident_tokens`) through
+`GetLoads` and pushed records (a canned worker reports it only when stated). On
+the vLLM gRPC wire, `GetLoads` and pushed load records populate
+`active_token_usage` from the worker's `token_usage` when finite and in
+`0.0..=1.0` (the realistic engine's referenced-blocks ratio, `0.0` when idle
+with a warm prefix cache, and `0.0` on a canned worker; values outside
+`0.0..=1.0` leave it unset), unless `POST /admin/load` states
+`active_token_usage` (including explicit `null`, which leaves it unset). On the
+SGLang and TokenSpeed gRPC wires, `active_token_usage` is reported only when
+`POST /admin/load` states it.
 
 TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`

@@ -2279,6 +2279,26 @@ fn scripted_stream(
     }))
 }
 
+/// vLLM V1's `kv_cache_usage` counts only referenced blocks (unreferenced prefix-cache blocks live
+/// in the free queue), so a finite ratio in `0.0..=1.0` is already active KV usage.
+pub(super) fn active_kv_ratio(usage: f64) -> Option<f64> {
+    (0.0..=1.0)
+        .contains(&usage)
+        .then_some(if usage == 0.0 { 0.0 } else { usage })
+}
+
+/// Resolve `active_token_usage` for a vLLM gRPC load report: an explicit admin statement wins
+/// (including `Some(None)` for JSON `null`), otherwise derive it from `token_usage`.
+pub(super) fn vllm_active_token_usage(
+    token_usage: f64,
+    stated: Option<Option<f64>>,
+) -> Option<f64> {
+    match stated {
+        Some(explicit) => explicit,
+        None => active_kv_ratio(token_usage),
+    }
+}
+
 fn load_record(snapshot: &engine::LoadSnapshot) -> common::EngineLoad {
     let unsigned = |value: i32| u32::try_from(value).unwrap_or(0);
     common::EngineLoad {
@@ -2419,11 +2439,15 @@ impl RankLoadSource {
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
         }
-        if matches!(
-            self.wire,
-            SchedulerWire::TokenSpeed | SchedulerWire::Vllm | SchedulerWire::Sglang
-        ) {
-            record.active_token_usage = fields.active_token_usage.flatten();
+        match self.wire {
+            SchedulerWire::Vllm => {
+                record.active_token_usage =
+                    vllm_active_token_usage(snapshot.token_usage, fields.active_token_usage);
+            }
+            SchedulerWire::TokenSpeed | SchedulerWire::Sglang => {
+                record.active_token_usage = fields.active_token_usage.flatten();
+            }
+            SchedulerWire::Trtllm => {}
         }
         record.engine_reports_steps = Some(self.step_reports);
         if let RankState::Realistic(rank) = &self.state {
@@ -6370,6 +6394,273 @@ mod tests {
             assert_eq!(
                 [poll.loads[0].active_token_usage, record.active_token_usage],
                 [active; 2]
+            );
+        }
+    }
+
+    #[test]
+    fn active_kv_ratio_and_vllm_active_token_usage_follow_vllm_rules() {
+        for (raw, expected) in [(0.0, 0.0), (-0.0, 0.0), (0.25, 0.25), (1.0, 1.0)] {
+            let got = active_kv_ratio(raw);
+            assert_eq!(got, Some(expected), "raw={raw}");
+            if expected == 0.0 {
+                assert!(got.expect("zero").is_sign_positive());
+            }
+            assert_eq!(vllm_active_token_usage(raw, None), Some(expected));
+        }
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.001,
+            -1.0,
+            1.001,
+            1.5,
+        ] {
+            assert_eq!(active_kv_ratio(invalid), None, "invalid={invalid}");
+            assert_eq!(vllm_active_token_usage(invalid, None), None);
+        }
+        assert_eq!(vllm_active_token_usage(0.9, Some(Some(0.25))), Some(0.25));
+        assert_eq!(
+            vllm_active_token_usage(f64::NAN, Some(Some(0.4))),
+            Some(0.4)
+        );
+        assert_eq!(vllm_active_token_usage(0.5, Some(None)), None);
+        assert_eq!(vllm_active_token_usage(0.0, Some(None)), None);
+    }
+
+    #[tokio::test]
+    async fn vllm_mock_reports_active_token_usage_on_poll_and_push() {
+        use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_server::VllmEngine};
+
+        async fn poll_and_push(
+            service: &MockScheduler,
+        ) -> (vllm::SchedulerLoad, common::EngineLoad) {
+            #[expect(
+                clippy::field_reassign_with_default,
+                reason = "avoid external crate struct literal"
+            )]
+            let sub = {
+                let mut req = common::SubscribeKvEventsRequest::default();
+                req.loads_only = true;
+                req
+            };
+            let poll = VllmEngine::get_loads(service, Request::new(Default::default()))
+                .await
+                .expect("polled")
+                .into_inner();
+            let mut records = VllmEngine::subscribe_kv_events(service, Request::new(sub))
+                .await
+                .expect("subscribed")
+                .into_inner();
+            let record = tokio::time::timeout(Duration::from_secs(2), records.next())
+                .await
+                .expect("initial tick")
+                .expect("an item")
+                .expect("a batch")
+                .load
+                .expect("a load record");
+            (poll.loads[0].clone(), record)
+        }
+
+        // 1. Canned vLLM worker reports 0.0 active_token_usage by default, and honors admin
+        //    stated_load (including out-of-range token_usage, stated active value, and null).
+        let (mut canned, _stop_canned) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                ..Config::default()
+            },
+            65_195,
+        );
+        let reg = stated_load::register(&canned.name, 1);
+        canned.stated = reg.source();
+
+        let (polled, pushed) = poll_and_push(&canned).await;
+        assert_eq!(polled.token_usage, 0.0);
+        assert_eq!(pushed.token_usage, 0.0);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.0); 2]
+        );
+
+        for (body, want_usage, want_active) in [
+            (serde_json::json!({ "token_usage": 0.65 }), 0.65, Some(0.65)),
+            (serde_json::json!({ "token_usage": 1.5 }), 1.5, None),
+            (
+                serde_json::json!({ "token_usage": 0.9, "active_token_usage": 0.25 }),
+                0.9,
+                Some(0.25),
+            ),
+            (
+                serde_json::json!({ "token_usage": 0.9, "active_token_usage": null }),
+                0.9,
+                None,
+            ),
+        ] {
+            stated_load::replace(&canned.name, Some(body))
+                .unwrap()
+                .expect("registered worker");
+            let (polled, pushed) = poll_and_push(&canned).await;
+            assert_eq!(polled.token_usage, want_usage);
+            assert_eq!(pushed.token_usage, want_usage);
+            assert_eq!(
+                [polled.active_token_usage, pushed.active_token_usage],
+                [want_active; 2]
+            );
+        }
+
+        // 2. Realistic vLLM worker: busy reports referenced-blocks ratio; idle with a warm
+        //    prefix cache reports 0.0 on both poll and push.
+        let (real, _stop_real) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_wire: SchedulerWire::Vllm,
+                engine: engine::EngineParams {
+                    kv_capacity_tokens: 64,
+                    block_size: 16,
+                    prefix_cache: true,
+                    max_running: 4,
+                    timing: engine::TimingModel::Linear {
+                        prefill_tps: 1_000_000.0,
+                        decode_base_ms: 200.0,
+                        decode_per_req_ms: 0.0,
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_196,
+        );
+
+        #[expect(
+            clippy::field_reassign_with_default,
+            reason = "avoid external crate struct literal"
+        )]
+        let make_vllm_req = |id: &str, max_tokens: u32| {
+            let mut tokenized = vllm::TokenizedInput::default();
+            tokenized.input_ids = (1..=16).collect();
+            let mut sampling = vllm::SamplingParams::default();
+            sampling.max_tokens = Some(max_tokens);
+            let mut req = vllm::GenerateRequest::default();
+            req.request_id = id.to_string();
+            req.input = Some(vllm::generate_request::Input::Tokenized(tokenized));
+            req.sampling_params = Some(sampling);
+            req.stream = true;
+            req
+        };
+
+        // Warm the prefix cache with a 1-token request, then verify idle active_token_usage == 0.0.
+        let warm = VllmEngine::generate(&real, Request::new(make_vllm_req("vllm-warm", 1)))
+            .await
+            .expect("warm accepted")
+            .into_inner();
+        let warm_frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), warm.collect())
+            .await
+            .expect("warm completes");
+        assert!(warm_frames.iter().all(Result::is_ok), "{warm_frames:?}");
+        let idle_snap = real.ranks[0].engine.load();
+        assert_eq!(idle_snap.num_running_reqs, 0);
+        assert_eq!(idle_snap.num_cached_blocks, 1, "prefix cache must be warm");
+
+        let (polled, pushed) = poll_and_push(&real).await;
+        assert_eq!(polled.token_usage, 0.0);
+        assert_eq!(pushed.token_usage, 0.0);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.0); 2]
+        );
+
+        // Hold a running request after its first token (16-token prompt = 1 full block + 1 partial
+        // decode block = 32 / 64 = 0.5) and verify both poll and push report 0.5.
+        let mut busy =
+            VllmEngine::generate(&real, Request::new(make_vllm_req("vllm-busy", 10_000)))
+                .await
+                .expect("busy accepted")
+                .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), busy.next())
+            .await
+            .expect("first chunk")
+            .expect("stream item")
+            .expect("ok frame");
+        assert!(
+            matches!(
+                first.response,
+                Some(vllm::generate_response::Response::Chunk(_))
+            ),
+            "{first:?}"
+        );
+        real.ranks[0].engine.pause();
+
+        let (polled, pushed) = poll_and_push(&real).await;
+        assert_eq!(polled.num_running_reqs, 1);
+        assert_eq!(polled.num_used_tokens, 32);
+        assert_eq!(polled.token_usage, 0.5);
+        assert_eq!(pushed.token_usage, 0.5);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.5); 2]
+        );
+
+        real.abort_everywhere("vllm-busy");
+        real.ranks[0].engine.resume();
+        let _ = tokio::time::timeout(Duration::from_secs(5), busy.collect::<Vec<_>>()).await;
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_mock_leaves_active_kv_unset_unless_stated_on_poll_and_push() {
+        #[expect(
+            clippy::field_reassign_with_default,
+            reason = "avoid external crate struct literal"
+        )]
+        let loads_only_req = || {
+            let mut req = common::SubscribeKvEventsRequest::default();
+            req.loads_only = true;
+            req
+        };
+
+        let (mut service, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::TokenSpeed,
+                ..Config::default()
+            },
+            65_197,
+        );
+        let registration = stated_load::register(&service.name, 1);
+        service.stated = registration.source();
+
+        for (body, want_usage, want_active) in [
+            (None, 0.0, None),
+            (Some(serde_json::json!({ "token_usage": 0.95 })), 0.95, None),
+            (
+                Some(serde_json::json!({ "token_usage": 0.95, "active_token_usage": 0.25 })),
+                0.95,
+                Some(0.25),
+            ),
+        ] {
+            stated_load::replace(&service.name, body)
+                .unwrap()
+                .expect("registered worker");
+            let poll = TokenSpeedScheduler::get_loads(&service, Request::new(Default::default()))
+                .await
+                .expect("polled")
+                .into_inner();
+            let mut records =
+                TokenSpeedScheduler::subscribe_kv_events(&service, Request::new(loads_only_req()))
+                    .await
+                    .expect("subscribed")
+                    .into_inner();
+            let record = tokio::time::timeout(Duration::from_secs(2), records.next())
+                .await
+                .expect("initial tick")
+                .expect("an item")
+                .expect("a batch")
+                .load
+                .expect("a load record");
+            assert_eq!(poll.loads[0].token_usage, want_usage);
+            assert_eq!(record.token_usage, want_usage);
+            assert_eq!(
+                [poll.loads[0].active_token_usage, record.active_token_usage],
+                [want_active; 2]
             );
         }
     }
