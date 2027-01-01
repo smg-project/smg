@@ -226,6 +226,10 @@ fn logged(run: impl FnOnce()) -> Vec<String> {
     logged_val(run).1
 }
 
+fn sweep_empty(s: &Sweep) -> bool {
+    !s.done && s.dir_err.is_none() && s.side_errs.is_empty()
+}
+
 #[track_caller]
 fn assert_one_warning(lines: &[String], of: &[&str]) {
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1126,11 +1130,11 @@ async fn reclaim_side_enforces_exclusion_and_skips_live_linked_or_non_side_entri
     assert_eq!(fs::symlink_metadata(&dead_nlink3).unwrap().nlink(), 3);
 
     let pub_lock = try_lock_once(&lock_name(&pub_dead)).unwrap().unwrap();
-    assert!(sweep_dir(dir.path(), None).0);
+    assert!(sweep_dir(dir.path(), None).done);
     assert!(dead_nlink2.exists() && pub_dead.exists());
     assert!(!dead_nlink3.exists() && !pub_dead_3a.exists() && !pub_dead_3b.exists());
     drop(pub_lock);
-    assert!(sweep_dir(dir.path(), None).0);
+    assert!(sweep_dir(dir.path(), None).done);
     assert!(!dead_nlink2.exists() && !pub_dead.exists());
     for p in [
         &live_nlink1,
@@ -1487,16 +1491,20 @@ async fn unreadable_1_hex_dir_with_1_live_and_15_dead_sides_still_rebinds() {
         dead_socket(&near.join(format!("{OWN_NAME}{digit:x}")));
     }
     let (dead_one, uid) = (near.join(format!("{OWN_NAME}1")), uid_of(near));
-    let (done, none_err) = sweep_dir_with(near, None, uid, deny_read);
-    assert!(!done && none_err.unwrap().kind() == ErrorKind::PermissionDenied);
-    assert!(matches!(
-        sweep_dir_with(near, Some(&live_side), uid, deny_read),
-        (false, None)
-    ));
-    assert!(matches!(
-        sweep_dir_with(near, Some(&dead_one), uid, deny_read),
-        (false, None)
-    ));
+    let (none_out, none_lines) = logged_val(|| sweep_dir_with(near, None, uid, deny_read));
+    assert!(sweep_empty(&none_out) && none_lines.is_empty());
+    assert!(sweep_empty(&sweep_dir_with(
+        near,
+        Some((&live_side, true)),
+        uid,
+        deny_read
+    )));
+    assert!(sweep_empty(&sweep_dir_with(
+        near,
+        Some((&dead_one, true)),
+        uid,
+        deny_read
+    )));
     assert!(!dead_one.exists() && live_side.exists());
     dead_socket(&dead_one);
 
@@ -1504,8 +1512,8 @@ async fn unreadable_1_hex_dir_with_1_live_and_15_dead_sides_still_rebinds() {
     if fs::read_dir(near).is_ok() {
         return;
     }
-    let (real_done, real_err) = sweep_dir(near, None);
-    assert!(!real_done && real_err.unwrap().kind() == ErrorKind::PermissionDenied);
+    let (real_out, real_lines) = logged_val(|| sweep_dir(near, None));
+    assert!(sweep_empty(&real_out) && real_lines.is_empty());
 
     let (bound, taken) = listen_with(&[live_side.clone(), dead_one.clone()], &path).await;
     let (listener, held) = bound.expect("attempt 1 must reclaim dead side in 0o333 dir");
@@ -1714,20 +1722,24 @@ async fn sweep_skips_symlinked_or_foreign_owned_directories_and_sockets() {
     let no_read: DirRead = |_| panic!("must not read unverified directory");
 
     let link_solo = link.join(".smg-b2");
-    assert!(matches!(
-        sweep_dir_with(&link, Some(&link_solo), uid, no_read),
-        (false, None)
-    ));
-    assert!(matches!(sweep_dir(&link, Some(&link_solo)), (false, None)));
+    assert!(sweep_empty(&sweep_dir_with(
+        &link,
+        Some((&link_solo, true)),
+        uid,
+        no_read
+    )));
+    assert!(sweep_empty(&sweep_dir(&link, Some((&link_solo, true)))));
     let (_l, held) = listen(&link.join("via-link.sock")).await.unwrap();
     settle().await;
     drop(held);
     assert!(dead_pub.exists() && dead_side.exists() && dead_solo.exists());
 
-    assert!(matches!(
-        sweep_dir_with(&real, Some(&dead_solo), other, no_read),
-        (false, None)
-    ));
+    assert!(sweep_empty(&sweep_dir_with(
+        &real,
+        Some((&dead_solo, true)),
+        other,
+        no_read
+    )));
     assert!(own_socket(&dead_solo, other).is_none() && own_socket(&dead_solo, uid).is_some());
     assert!(dead_id(&dead_solo, other).unwrap().is_none());
     assert!(dead_id(&dead_solo, uid).unwrap().is_some());
@@ -1735,7 +1747,8 @@ async fn sweep_skips_symlinked_or_foreign_owned_directories_and_sockets() {
     assert!(!reclaim_dead_side(&dead_solo, &[], other).unwrap());
     assert!(dead_pub.exists() && dead_side.exists() && dead_solo.exists());
 
-    assert!(matches!(sweep_dir(&real, None), (true, None)));
+    let out = sweep_dir(&real, None);
+    assert!(out.done && out.dir_err.is_none() && out.side_errs.is_empty());
     assert!(names(&real).is_empty());
 }
 
@@ -1751,8 +1764,9 @@ async fn sweep_logs_and_preserves_recovery_lock_and_unlink_failures() {
     fs::write(&bad_lock, b"not-a-lock").unwrap();
 
     let (out, lines) = logged_val(|| sweep_dir(near, None));
-    assert!(out.0);
-    let err = out.1.expect("non-lock file error preserved by sweep_dir");
+    assert!(out.done && out.dir_err.is_none() && out.side_errs.len() == 1);
+    let (ref err_side, ref err) = out.side_errs[0];
+    assert_eq!(err_side, &dead_f);
     assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
     assert!(err.to_string().contains("not a lock file"), "{err}");
     assert_one_warning(&lines, &[bad_lock.to_str().unwrap(), "not a lock file"]);
@@ -1766,8 +1780,9 @@ async fn sweep_logs_and_preserves_recovery_lock_and_unlink_failures() {
     assert!(dead_f.exists() && fs::read(&bad_lock).unwrap() == b"not-a-lock");
 
     let uid = uid_of(near);
-    let (done, fallback_err) = sweep_dir_with(near, Some(&dead_f), uid, deny_read);
-    assert!(!done && fallback_err.unwrap().kind() == ErrorKind::AlreadyExists);
+    let fb = sweep_dir_with(near, Some((&dead_f, true)), uid, deny_read);
+    assert!(!fb.done && fb.dir_err.is_none() && fb.side_errs.len() == 1);
+    assert!(fb.side_errs[0].0 == dead_f && fb.side_errs[0].1.kind() == ErrorKind::AlreadyExists);
 
     drop(live.pop());
     fs::remove_file(near.join(format!("{OWN_NAME}e"))).unwrap();
@@ -1782,7 +1797,10 @@ async fn sweep_logs_and_preserves_recovery_lock_and_unlink_failures() {
     let bad_pub_lock = lock_name(&dead_pub);
     fs::write(&bad_pub_lock, b"sentinel").unwrap();
     let (out2, lines2) = logged_val(|| sweep_dir(dir2.path(), None));
-    assert!(out2.0 && out2.1.unwrap().kind() == ErrorKind::AlreadyExists);
+    assert!(out2.done && out2.dir_err.is_none() && out2.side_errs.len() == 1);
+    assert!(
+        out2.side_errs[0].0 == dead_side && out2.side_errs[0].1.kind() == ErrorKind::AlreadyExists
+    );
     assert_one_warning(
         &lines2,
         &[bad_pub_lock.to_str().unwrap(), "not a lock file"],
@@ -1844,123 +1862,6 @@ async fn connect_handshake_enforces_startup_ceiling_across_all_ipc_binds() {
 }
 
 #[tokio::test]
-async fn dead_socket_probe_errors_warn_and_preserve_cause_without_deleting() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = dir.path().join(".smg-f");
-    for kind in [ErrorKind::InvalidInput, ErrorKind::PermissionDenied] {
-        let (res, lines) = logged_val(|| probe_dead(&fake, Err(kind.into())));
-        assert_eq!(res.unwrap_err().kind(), kind);
-        assert_one_warning(&lines, &[fake.to_str().unwrap()]);
-    }
-    for live_res in [
-        Ok(()),
-        Err(ErrorKind::InvalidInput.into()),
-        Err(ErrorKind::WouldBlock.into()),
-        Err(ErrorKind::NotFound.into()),
-        Err(Error::from_raw_os_error(UNIX_ABI.1[0].unwrap())),
-        Err(Error::from_raw_os_error(UNIX_ABI.1[1].unwrap())),
-    ] {
-        let (res, lines) = logged_val(|| probe_dead(&fake, Ok(live_res)));
-        assert!(!res.unwrap() && lines.is_empty(), "{lines:?}");
-    }
-    assert!(probe_dead(&fake, Ok(Err(ErrorKind::ConnectionRefused.into()))).unwrap());
-    let (denied, lines) =
-        logged_val(|| probe_dead(&fake, Ok(Err(ErrorKind::PermissionDenied.into()))));
-    assert_eq!(denied.unwrap_err().kind(), ErrorKind::PermissionDenied);
-    assert_one_warning(&lines, &[fake.to_str().unwrap()]);
-
-    let uid = uid_of(dir.path());
-    let [live_dg, live_st] = [".smg-1", ".smg-2"].map(|n| dir.path().join(n));
-    let (_dg, _st) = (
-        UnixDatagram::bind(&live_dg).unwrap(),
-        UnixListener::bind(&live_st).unwrap(),
-    );
-    fs::write(lock_name(&live_st), b"sentinel").unwrap();
-    assert!(logged(|| {
-        assert!(dead_id(&live_dg, uid).unwrap().is_none());
-        assert!(dead_id(&live_st, uid).unwrap().is_none());
-        assert!(!reclaim_dead_side(&live_st, &[], uid).unwrap());
-    })
-    .is_empty());
-
-    let path = longest_path(dir.path(), "h.sock");
-    let near = path.parent().unwrap();
-    let live = live_sides(near, 0..15);
-    let dead_f = near.join(format!("{OWN_NAME}f"));
-    dead_socket(&dead_f);
-    let before = file_at(&dead_f).unwrap();
-    let restore = chmod(&dead_f, 0o000);
-    let probe = UnixDatagram::unbound().unwrap().connect(&dead_f).err();
-    if probe.is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) {
-        let (out, lines) = logged_val(|| sweep_dir(near, None));
-        assert!(out.0 && out.1.unwrap().kind() == ErrorKind::PermissionDenied);
-        assert_one_warning(&lines, &[dead_f.to_str().unwrap()]);
-        let bind_err = listen(&path).await.err().unwrap();
-        assert_eq!(bind_err.kind(), ErrorKind::PermissionDenied, "{bind_err}");
-        assert_eq!(file_at(&dead_f).unwrap(), before);
-    }
-    drop(restore);
-    let (listener, held) = listen(&path).await.expect("reclaims after chmod 0700");
-    assert!(leads_to(&path, &listener));
-    drop((held, live));
-}
-
-#[tokio::test]
-async fn unreadable_dir_and_entry_errors_preserve_cause_when_recovery_blocked() {
-    let dir = tempfile::tempdir().unwrap();
-    let uid = uid_of(dir.path());
-    let [live_side, dead_side, dead_pub, dead_solo] =
-        [".smg-a0", ".smg-a1", "old.sock", ".smg-b2"].map(|n| dir.path().join(n));
-    let _live = UnixListener::bind(&live_side).unwrap();
-    dead_pair(&dead_side, &dead_pub);
-    dead_socket(&dead_solo);
-
-    let (out, lines) = logged_val(|| sweep_dir_with(dir.path(), Some(&dead_side), uid, deny_read));
-    assert!(!out.0 && out.1.unwrap().kind() == ErrorKind::PermissionDenied);
-    assert_one_warning(&lines, &[dir.path().to_str().unwrap()]);
-    assert!(dead_side.exists() && dead_pub.exists());
-    let (lo, ll) = logged_val(|| sweep_dir_with(dir.path(), Some(&live_side), uid, deny_read));
-    assert!(matches!(lo, (false, None)) && ll.is_empty());
-
-    let mixed: DirRead = |d| {
-        let it = [
-            Err(ErrorKind::InvalidData.into()),
-            Ok(d.join(".smg-b2")),
-            Err(ErrorKind::PermissionDenied.into()),
-        ];
-        Ok(Box::new(it.into_iter()))
-    };
-    let (eo, el) = logged_val(|| sweep_dir_with(dir.path(), None, uid, mixed));
-    assert!(eo.0 && eo.1.unwrap().kind() == ErrorKind::InvalidData && el.len() == 2);
-    assert!(!dead_solo.exists());
-
-    let max_dir = tempfile::tempdir().unwrap();
-    let path = longest_path(max_dir.path(), "h.sock");
-    let near = path.parent().unwrap();
-    dead_pairs_16(near);
-    let restore = chmod(near, 0o333);
-    if fs::read_dir(near).is_err() {
-        let err = listen(&path).await.err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
-    }
-    drop(restore);
-    assert_eq!(visible_and_sides(near).1, 16);
-    let (listener, held) = listen(&path).await.expect("reclaims after 0o700");
-    assert!(leads_to(&path, &listener));
-    drop(held);
-
-    let live_dir = tempfile::tempdir().unwrap();
-    let lpath = longest_path(live_dir.path(), "h.sock");
-    let lnear = lpath.parent().unwrap();
-    let _all_live = live_sides(lnear, 0..16);
-    let _restore_live = chmod(lnear, 0o333);
-    if fs::read_dir(lnear).is_err() {
-        let err = listen(&lpath).await.err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
-    }
-}
-
-#[tokio::test]
 async fn two_hex_digit_namespace_spreads_probes_past_an_occupied_16_name_group() {
     let dir = tempfile::tempdir().unwrap();
     let path = longest_path(dir.path(), "in.sock");
@@ -1990,3 +1891,5 @@ async fn two_hex_digit_namespace_spreads_probes_past_an_occupied_16_name_group()
         assert_eq!(l.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 }
+
+mod sweep_diagnostics;

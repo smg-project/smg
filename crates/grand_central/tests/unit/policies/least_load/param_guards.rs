@@ -173,14 +173,184 @@ fn tiny_and_subnormal_throughput_preserves_queue_ordering_without_overflow() {
             "unreported ordering broken for rate={rate:e}: {out:?}"
         );
     }
+}
 
-    // Single-role unreported work uses mean_prefill_tokens * 0.5 (= 64 < 100), not + or /.
-    let share_ll = LeastLoad::new(0.15, 128, 1.0);
-    let share_pool = [loaded(0, 0, 0), loaded(1, 100, 0), unreported(2, 1)];
-    let mut share_out = [0.0f32; 3];
-    share_ll.score(&facts, &share_pool, &kept(3), &mut share_out);
+#[test]
+fn unreported_single_worker_uses_single_running_share() {
+    // An unreported Single request is priced at 128 * SINGLE_RUNNING_SHARE = 32 < 100 tokens.
+    let facts = RequestFacts::default();
+    let ll = LeastLoad::new(0.15, 128, 1.0);
+    let pool = [loaded(0, 0, 0), loaded(1, 100, 0), unreported(2, 1)];
+    let mut out = [0.0f32; 3];
+    ll.score(&facts, &pool, &kept(3), &mut out);
     assert!(
-        share_out[2] > share_out[1],
-        "unreported Single worker (64 tokens) must outscore 100-token reported peer: {share_out:?}"
+        out[2] > out[1],
+        "unreported Single worker (32 tokens) must outscore 100-token reported peer: {out:?}"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn scoped_deferred_decode_waits_stay_finite_and_ordered_at_min_positive_throughput() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType},
+    };
+
+    let make_worker = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new("m")])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let make_report =
+        |running: i32, waiting: i32, wait_toks: i32, active: f64| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: running,
+                num_waiting_reqs: waiting,
+                num_waiting_uncached_tokens: wait_toks,
+                max_total_num_tokens: 1_000_000,
+                token_usage: active,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+    // d0 (40k/4) and d3 (50k/5) set a 10k scoped mean; d1 (25k + 10k = 35k) and d2 (35k + 10k = 45k)
+    // both defer through `DeferredWait::Scoped`.
+    let workers = [
+        make_worker("http://sd-d0:8000"),
+        make_worker("http://sd-d1:8000"),
+        make_worker("http://sd-d2:8000"),
+        make_worker("http://sd-d3:8000"),
+    ];
+    for (w, n) in workers.iter().zip([4, 2, 2, 5]) {
+        for _ in 0..n {
+            w.increment_load();
+        }
+    }
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (workers[0].url().to_owned(), make_report(4, 0, 0, 0.04)),
+            (
+                workers[1].url().to_owned(),
+                make_report(0, 1, 25_000, 0.025),
+            ),
+            (
+                workers[2].url().to_owned(),
+                make_report(0, 1, 35_000, 0.035),
+            ),
+            (workers[3].url().to_owned(), make_report(5, 0, 0, 0.05)),
+        ],
+        |url| workers.iter().find(|w| w.url() == url).cloned(),
+    );
+
+    let decode_cand = |pos: u32, in_flight: u32, w: &Arc<dyn Worker>, load: LoadRow| {
+        let mut c = candidate(pos, in_flight);
+        c.role = Role::Decode;
+        c.decode_slot = loads.decode_report(w.as_ref()).expect("slot").2;
+        c.load = Some(load);
+        c
+    };
+    let candidates = [
+        decode_cand(
+            0,
+            4,
+            &workers[0],
+            LoadRow {
+                running: 4,
+                active_kv_permille: 40,
+                ..LoadRow::default()
+            },
+        ),
+        decode_cand(
+            1,
+            2,
+            &workers[1],
+            LoadRow {
+                running: 0,
+                queued: 1,
+                waiting_uncached_tokens: 25_000,
+                active_kv_permille: 25,
+                ..LoadRow::default()
+            },
+        ),
+        decode_cand(
+            2,
+            2,
+            &workers[2],
+            LoadRow {
+                running: 0,
+                queued: 1,
+                waiting_uncached_tokens: 35_000,
+                active_kv_permille: 35,
+                ..LoadRow::default()
+            },
+        ),
+        decode_cand(
+            3,
+            5,
+            &workers[3],
+            LoadRow {
+                running: 5,
+                active_kv_permille: 50,
+                ..LoadRow::default()
+            },
+        ),
+    ];
+
+    let view = DecodeKv {
+        pages: loads.decode_pages(),
+        covered: true,
+        mean_active_tokens: loads.decode_active_kv_mean("m"),
+        pool_rows: 0,
+        unread: None,
+    };
+    let facts = RequestFacts {
+        now_micros: 30_000,
+        decode_kv: Some(&view),
+        ..RequestFacts::default()
+    };
+    let ll = LeastLoad::new(0.15, 1024, f32::MIN_POSITIVE);
+
+    let pass = ll.sent.reads_unlimited();
+    let sends = pass.rows();
+    let mut raw_waits = [0.0f32; 4];
+    let mut walked = Walked::default();
+    ll.walk::<true, true, false>(
+        &facts,
+        &candidates,
+        &[0, 1, 2, 3],
+        &mut raw_waits,
+        &sends,
+        &mut walked,
+    );
+    assert!(
+        raw_waits.iter().all(|w| w.is_finite()),
+        "scoped deferred waits must stay finite at MIN_POSITIVE: {raw_waits:?}"
+    );
+    assert!(
+        raw_waits[1] < raw_waits[0] && raw_waits[0] < raw_waits[2] && raw_waits[2] < raw_waits[3],
+        "expected d1(35k) < d0(40k) < d2(45k) < d3(50k): {raw_waits:?}"
+    );
+
+    let mut scores = [0.0f32; 4];
+    ll.score(&facts, &candidates, &[0, 1, 2, 3], &mut scores);
+    assert!(scores.iter().all(|s| s.is_finite()), "scores={scores:?}");
+    assert!(
+        scores[1] > scores[0] && scores[0] > scores[2] && scores[2] > scores[3],
+        "expected d1 > d0 > d2 > d3 scores at MIN_POSITIVE: {scores:?}"
     );
 }

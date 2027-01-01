@@ -10,14 +10,17 @@ use std::{
 use anyhow::Result;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use opentelemetry::{global, trace::TracerProvider as _, KeyValue};
-use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::{ExporterBuildError, SpanExporter, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
     trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracer, SdkTracerProvider},
     Resource,
 };
 use tokio::task::spawn_blocking;
-use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
+use tonic::{
+    metadata::{MetadataKey, MetadataMap, MetadataValue},
+    transport::ClientTlsConfig,
+};
 use tracing::{Metadata, Subscriber};
 use tracing_opentelemetry::{self, OpenTelemetrySpanExt};
 use tracing_subscriber::{
@@ -91,27 +94,33 @@ where
     }
 }
 
+fn build_trace_exporter(endpoint: &str) -> Result<SpanExporter, ExporterBuildError> {
+    let endpoint = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.to_owned()
+    } else {
+        format!("http://{endpoint}")
+    };
+    let use_tls = endpoint.starts_with("https://");
+    let mut exporter = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .with_protocol(opentelemetry_otlp::Protocol::Grpc);
+    if use_tls {
+        exporter = exporter.with_tls_config(ClientTlsConfig::new().with_native_roots());
+    }
+    exporter.build()
+}
+
 pub fn otel_tracing_init(enable: bool, otlp_endpoint: Option<&str>) -> Result<()> {
     if !enable {
         ENABLED.store(false, Ordering::Release);
         return Ok(());
     }
 
-    let endpoint = otlp_endpoint.unwrap_or("localhost:4317");
-    let endpoint = if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-        format!("http://{endpoint}")
-    } else {
-        endpoint.to_string()
-    };
-
     global::set_text_map_propagator(TraceContextPropagator::new());
 
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(&endpoint)
-        .with_protocol(opentelemetry_otlp::Protocol::Grpc)
-        .build()
-        .map_err(|e| {
+    let exporter =
+        build_trace_exporter(otlp_endpoint.unwrap_or("localhost:4317")).map_err(|e| {
             #[expect(
                 clippy::print_stderr,
                 reason = "the logger may not be up during the OTEL setup"

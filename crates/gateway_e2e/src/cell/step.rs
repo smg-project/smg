@@ -445,6 +445,7 @@ pub struct WorkerCount {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadRead {
+    pub of: Option<String>,
     pub worker: String,
     pub running: Option<Bound>,
     pub waiting: Option<Bound>,
