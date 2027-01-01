@@ -342,8 +342,10 @@ impl StreamingToolHandler {
     pub fn process_event(&mut self, event_name: Option<&str>, data: &str) -> StreamAction {
         match serde_json::from_str::<Value>(data) {
             Ok(parsed) => self.process_parsed(event_name, &parsed),
-            Err(_) => {
-                self.accumulator.ingest_event(event_name, data);
+            Err(err) => {
+                if !data.trim().is_empty() {
+                    warn!("Failed to parse streaming event JSON: {err}");
+                }
                 StreamAction::Forward
             }
         }

@@ -18,6 +18,13 @@ struct EventTypeProbe<'a> {
     event_type: Option<&'a str>,
 }
 
+enum TrackedEvent {
+    Created,
+    Completed,
+    ItemDone,
+    Error,
+}
+
 fn take_field(parsed: &mut Cow<'_, Value>, key: &str) -> Option<Value> {
     match parsed {
         Cow::Owned(value) => value.get_mut(key).map(Value::take),
@@ -62,10 +69,13 @@ impl StreamingResponseAccumulator {
             return;
         }
         match event_name {
-            Some(name) if !self.wants_event(name) => return,
+            Some(name) if self.tracked_event(name).is_none() => return,
             None => {
                 if let Ok(probe) = serde_json::from_str::<EventTypeProbe>(data) {
-                    if !probe.event_type.is_some_and(|t| self.wants_event(t)) {
+                    if !probe
+                        .event_type
+                        .is_some_and(|t| self.tracked_event(t).is_some())
+                    {
                         return;
                     }
                 }
@@ -200,36 +210,43 @@ impl StreamingResponseAccumulator {
         self.ingest_event(event_name, &data);
     }
 
-    fn wants_event(&self, event_type: &str) -> bool {
-        matches!(
-            event_type,
-            ResponseEvent::COMPLETED | OutputItemEvent::DONE | "response.error"
-        ) || (event_type == ResponseEvent::CREATED && self.initial_response.is_none())
+    fn tracked_event(&self, event_type: &str) -> Option<TrackedEvent> {
+        match event_type {
+            ResponseEvent::CREATED if self.initial_response.is_none() => {
+                Some(TrackedEvent::Created)
+            }
+            ResponseEvent::COMPLETED => Some(TrackedEvent::Completed),
+            OutputItemEvent::DONE => Some(TrackedEvent::ItemDone),
+            "response.error" => Some(TrackedEvent::Error),
+            _ => None,
+        }
     }
 
     fn record_event(&mut self, event_name: Option<&str>, mut parsed: Cow<'_, Value>) {
-        match get_event_type(event_name, &parsed) {
-            ResponseEvent::CREATED if self.initial_response.is_none() => {
+        let Some(tracked) = self.tracked_event(get_event_type(event_name, &parsed)) else {
+            return;
+        };
+        match tracked {
+            TrackedEvent::Created => {
                 if let Some(response) = take_field(&mut parsed, "response") {
                     self.initial_response = Some(response);
                 }
             }
-            ResponseEvent::COMPLETED => {
+            TrackedEvent::Completed => {
                 if let Some(response) = take_field(&mut parsed, "response") {
                     self.completed_response = Some(response);
                 }
             }
-            OutputItemEvent::DONE => {
+            TrackedEvent::ItemDone => {
                 if let Some(index) = extract_output_index(&parsed) {
                     if let Some(item) = take_field(&mut parsed, "item") {
                         self.output_items.push((index, item));
                     }
                 }
             }
-            "response.error" => {
+            TrackedEvent::Error => {
                 self.encountered_error = Some(parsed.into_owned());
             }
-            _ => {}
         }
     }
 

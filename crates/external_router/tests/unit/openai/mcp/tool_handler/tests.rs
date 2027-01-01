@@ -763,6 +763,30 @@ fn native_passthrough_second_output_item_done_forwards_after_first_dropped() {
     );
 }
 
+#[tracing_test::traced_test]
+#[test]
+fn malformed_named_delta_warns_and_forwards_while_whitespace_stays_quiet() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+
+    let blank = handler.process_event(Some("response.function_call_arguments.delta"), "   ");
+    assert!(matches!(blank, StreamAction::Forward));
+    assert!(
+        !logs_contain("Failed to parse streaming event JSON"),
+        "whitespace-only data must not emit a parse warning"
+    );
+
+    let bad_args =
+        handler.process_event(Some("response.function_call_arguments.delta"), "{malformed");
+    assert!(matches!(bad_args, StreamAction::Forward));
+    assert!(
+        logs_contain("Failed to parse streaming event JSON"),
+        "malformed named MCP delta must emit a parse warning"
+    );
+
+    let bad_text = handler.process_event(Some("response.output_text.delta"), "{truncated");
+    assert!(matches!(bad_text, StreamAction::Forward));
+}
+
 #[test]
 fn is_tool_call_item_type_covers_function_call_and_hosted_builtins() {
     // `mcp_call` is not in the suppression-gate set because the tool loop emits those umbrellas
