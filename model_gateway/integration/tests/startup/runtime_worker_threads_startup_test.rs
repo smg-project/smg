@@ -1,16 +1,15 @@
 //! Run the gateway as a process because `main` builds the runtime before `startup`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
-#[path = "common/gateway_launch.rs"]
-mod gateway_launch;
-
 use std::{
     net::SocketAddr,
     path::Path,
     time::{Duration, Instant},
 };
 
-use gateway_launch::{base_args, free_ports, launch, serial, Gateway, Until, EXIT_TIMEOUT, IP};
+use crate::gateway_launch::{
+    base_args, free_ports, launch, serial, Gateway, Until, EXIT_TIMEOUT, IP,
+};
 
 /// Hold `serial` through launch because this helper picks the ports before the health check.
 fn serving(args: &[&str], log: &Path) -> Gateway {
