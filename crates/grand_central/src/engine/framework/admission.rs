@@ -4499,8 +4499,8 @@ impl Admitted {
                 RetireStaffed::Asked(asked) => !asked.contains(&entry.load_limits.number()),
             };
             if defer && entry.load_limits.was_staffed() {
-                // Kept for the next sweep. A join runs no sweep, so drain ended listings now:
-                // their wakers drop with the deferred drops, outside `kept`.
+                // Kept for the next sweep. A join runs none (a sweep drained it above), so drain
+                // ended listings now: their wakers drop with the deferred drops, outside `kept`.
                 entry.load_limits.sweep_put_out(deferred_listings, false);
             } else {
                 candidates.push(idx);
