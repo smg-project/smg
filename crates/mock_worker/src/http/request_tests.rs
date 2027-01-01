@@ -46,7 +46,8 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
         });
         tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
             .await
-            .expect("queued on paused engine");
+            .expect("queued on paused engine")
+            .expect("applied");
         assert_eq!((engine.fault_status().restarts, engine.in_flight()), (1, 1));
 
         let mut state = AppState::new(
@@ -89,7 +90,8 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
 
         tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
             .await
-            .expect("fenced after response drop");
+            .expect("fenced after response drop")
+            .expect("applied");
         assert_eq!(engine.fault_status().restarts, 2);
         assert_eq!(
             engine.in_flight(),

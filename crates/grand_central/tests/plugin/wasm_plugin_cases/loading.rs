@@ -284,3 +284,38 @@ fn a_module_of_an_older_minor_is_refused_by_the_range() {
         }
     }
 }
+
+#[test]
+fn a_prerelease_version_is_refused_and_build_metadata_loads_for_both_worlds() {
+    let runtime = runtime();
+    for (world, expected_world) in [("policy", World::Record), ("policy-packed", World::Packed)] {
+        let pre = spec(
+            "prerelease",
+            guest::guest_at_version(world, "1.3.0-rc.1"),
+            mode::LEAST_IN_FLIGHT,
+        );
+        let err = Plugin::load(&runtime, pre).expect_err("pre-release must be refused");
+        assert!(matches!(err, LoadError::Abi { .. }), "{world}: {err}");
+        assert_eq!(
+            err.to_string(),
+            "plugin prerelease: targets smg:policy@1.3.0-rc.1; this host accepts 1.3",
+            "{world}"
+        );
+
+        let with_meta = spec(
+            "with-meta",
+            guest::guest_at_version(world, "1.3.0+build"),
+            mode::LEAST_IN_FLIGHT,
+        );
+        let plugin = loaded(&runtime, with_meta);
+        assert_eq!(plugin.world(), expected_world, "{world}");
+        assert_eq!(plugin.abi(), Abi::V1_3, "{world}");
+        assert!(
+            matches!(
+                decide(&plugin_engine(&plugin), &pool(4), 1),
+                Decision::Pick(_)
+            ),
+            "{world}: plugin with build metadata must decide"
+        );
+    }
+}

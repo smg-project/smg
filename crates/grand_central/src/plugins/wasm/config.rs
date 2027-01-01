@@ -45,14 +45,29 @@ impl Abi {
     }
 
     pub(crate) fn parse(version: &str) -> Option<Self> {
-        let mut parts = version.split('.');
-        let major = parse_component(parts.next()?)?;
-        let minor = parse_component(parts.next()?)?;
-        if let Some(patch) = parts.next() {
-            parse_component(patch)?;
-            if parts.next().is_some() {
+        // SemVer 2.0.0 §10 build metadata never affects compatibility; require valid metadata on a
+        // full MAJOR.MINOR.PATCH core when `+` is present.
+        let (core, build) = match version.split_once('+') {
+            Some((core, meta)) => (core, Some(meta)),
+            None => (version, None),
+        };
+        if let Some(meta) = build {
+            if !valid_build_metadata(meta) {
                 return None;
             }
+        }
+        let mut parts = core.split('.');
+        let major = parse_component(parts.next()?)?;
+        let minor = parse_component(parts.next()?)?;
+        match parts.next() {
+            Some(patch) => {
+                parse_component(patch)?;
+                if parts.next().is_some() {
+                    return None;
+                }
+            }
+            None if build.is_some() => return None,
+            None => {}
         }
         Some(Self { major, minor })
     }
@@ -63,6 +78,11 @@ fn parse_component(part: &str) -> Option<u32> {
         .all(|b| b.is_ascii_digit())
         .then(|| part.parse().ok())
         .flatten()
+}
+
+fn valid_build_metadata(meta: &str) -> bool {
+    meta.split('.')
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 impl fmt::Display for Abi {

@@ -164,20 +164,25 @@ pub fn component(world: &str, wat_text: &str) -> Vec<u8> {
     component_in(&resolve, package, world, wat_text)
 }
 
-pub fn older_minor_guest(world: &str) -> Vec<u8> {
+pub fn guest_at_version(world: &str, version: &str) -> Vec<u8> {
     let committed = contracts_dir().join("smg-policy.wit");
     let text = std::fs::read_to_string(committed).expect("the committed WIT reads");
+    let tagged = format!("@{version}");
     let mut resolve = Resolve::new();
     let package = resolve
-        .push_str("smg-policy.wit", &text.replace("@1.3.0", "@1.2.0"))
-        .expect("the older package parses");
+        .push_str("smg-policy.wit", &text.replace("@1.3.0", &tagged))
+        .expect("the versioned package parses");
     let guest = if world == "policy-packed" {
         Guest::Packed
     } else {
         Guest::Record
     };
-    let wat_text = guest_wat(guest).replace("@1.3.0", "@1.2.0");
+    let wat_text = guest_wat(guest).replace("@1.3.0", &tagged);
     component_in(&resolve, package, world, &wat_text)
+}
+
+pub fn older_minor_guest(world: &str) -> Vec<u8> {
+    guest_at_version(world, "1.2.0")
 }
 
 fn component_in(resolve: &Resolve, package: PackageId, world: &str, wat_text: &str) -> Vec<u8> {

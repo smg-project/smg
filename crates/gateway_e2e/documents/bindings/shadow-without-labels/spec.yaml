@@ -1,0 +1,6 @@
+apiVersion: smg.policy/v1
+profiles:
+  current: { pick: round-robin }
+bindings:
+  - profile: current
+    shadow: { percent: 10 }
