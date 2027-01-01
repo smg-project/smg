@@ -1,5 +1,5 @@
 //! Live heap footprint of watched Kubernetes pods in the discovery store and last desired state.
-#![cfg(all(feature = "kubernetes", feature = "test-util"))]
+#![cfg(feature = "kubernetes")]
 #![expect(
     clippy::expect_used,
     reason = "integration test harness stops immediately on broken setup"
@@ -8,6 +8,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
+    ffi::OsString,
     fmt::Write as _,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -16,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::{
     body::{Body, Bytes},
     extract::{RawQuery, State},
@@ -27,13 +29,14 @@ use axum::{
 use k8s_openapi::api::core::v1::Pod;
 use openai_protocol::worker::WorkerSpec;
 use smg_service_discovery::{
-    start_service_discovery_on, DiscoveryHost, PodInfo, ServiceDiscoveryConfig,
+    start_service_discovery, DiscoveryHost, PodInfo, RuntimeDiscoveryConfig, ServiceDiscoveryConfig,
 };
 use smg_worker::{
     identity::basic::Worker,
-    jobs::WorkerJobs,
+    jobs::{WorkerJobAsker, WorkerJobs, WorkerRegistrationMode},
     registry::{WorkerId, WorkerOrigin},
 };
+use tempfile::NamedTempFile;
 use tokio::{
     net::TcpListener,
     sync::{watch, Mutex, Notify},
@@ -101,17 +104,114 @@ static GLOBAL: counting_alloc::Counting = counting_alloc::Counting;
 static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
 const ROUNDS: usize = 5;
+const SMOKE_FLEET: usize = 16;
 const FIRST_FLEET: usize = 1_000;
 const SECOND_FLEET: usize = 2_000;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_YIELDS: usize = 16;
 const MAX_EXPECTED_BYTES_PER_POD: usize = 1_000_000;
+const KUBECONFIG_CLEAR_VARS: [&str; 5] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "KUBE_RS_DEBUG_OVERRIDE_URL",
+    "KUBE_RS_DEBUG_IMPERSONATE_USER",
+    "KUBE_RS_DEBUG_IMPERSONATE_GROUP",
+];
+
+struct KubeconfigEnv {
+    previous: Vec<(&'static str, Option<OsString>)>,
+    _file: NamedTempFile,
+}
+
+impl KubeconfigEnv {
+    fn install(server_url: &str) -> Self {
+        let file = NamedTempFile::new().expect("create temporary kubeconfig file");
+        let yaml = format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: {server_url}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\ncurrent-context: test\nusers:\n- name: test\n  user: {{}}\n"
+        );
+        std::fs::write(file.path(), yaml).expect("write temporary kubeconfig");
+
+        let mut previous = Vec::with_capacity(1 + KUBECONFIG_CLEAR_VARS.len());
+        previous.push(("KUBECONFIG", std::env::var_os("KUBECONFIG")));
+        std::env::set_var("KUBECONFIG", file.path());
+        for name in KUBECONFIG_CLEAR_VARS {
+            previous.push((name, std::env::var_os(name)));
+            std::env::remove_var(name);
+        }
+        Self {
+            previous,
+            _file: file,
+        }
+    }
+}
+
+impl Drop for KubeconfigEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.previous.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+struct CountingJobs {
+    added: AtomicUsize,
+    removed: AtomicUsize,
+}
+
+impl CountingJobs {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            added: AtomicUsize::new(0),
+            removed: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl WorkerJobs for CountingJobs {
+    async fn remove_workers_at(
+        &self,
+        _url: String,
+        guards: Vec<(WorkerId, u64)>,
+        _asker: WorkerJobAsker,
+    ) -> Result<(), String> {
+        self.removed
+            .fetch_add(guards.len().max(1), Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn refresh_worker_labels(
+        &self,
+        _url: String,
+        _asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn add_worker(
+        &self,
+        _spec: WorkerSpec,
+        _mode: WorkerRegistrationMode,
+        _asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        self.added.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    fn job_in_flight(&self, _url: &str) -> bool {
+        false
+    }
+}
 
 struct CountingHost {
     passes: AtomicUsize,
     finished_passes: AtomicUsize,
     pass_done: Notify,
+    jobs: Arc<CountingJobs>,
 }
 
 impl CountingHost {
@@ -120,7 +220,16 @@ impl CountingHost {
             passes: AtomicUsize::new(0),
             finished_passes: AtomicUsize::new(0),
             pass_done: Notify::new(),
+            jobs: CountingJobs::new(),
         })
+    }
+
+    fn added_workers(&self) -> usize {
+        self.jobs.added.load(Ordering::SeqCst)
+    }
+
+    fn removed_workers(&self) -> usize {
+        self.jobs.removed.load(Ordering::SeqCst)
     }
 
     async fn wait_for_first_pass(&self) {
@@ -153,13 +262,13 @@ impl DiscoveryHost for CountingHost {
     fn stamp(&self, _spec: &mut WorkerSpec) {}
 
     fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
-        // Reconcile queries `jobs()` before `workers()` and again after `compute_actions()`.
+        // Reconcile calls `workers()` first, then `jobs()` on every pass including empty state.
         if self.passes.load(Ordering::SeqCst) >= 1
             && self.finished_passes.fetch_add(1, Ordering::SeqCst) == 0
         {
             self.pass_done.notify_waiters();
         }
-        None
+        Some(Arc::clone(&self.jobs) as Arc<dyn WorkerJobs>)
     }
 }
 
@@ -189,8 +298,8 @@ impl Drop for WatchGuard {
 
 struct ScriptedApiServer {
     state: ServerState,
-    base_url: String,
     task: JoinHandle<()>,
+    _kubeconfig: KubeconfigEnv,
 }
 
 impl ScriptedApiServer {
@@ -218,22 +327,15 @@ impl ScriptedApiServer {
         let addr = listener
             .local_addr()
             .expect("read local address of scripted Kubernetes API server");
+        let kubeconfig = KubeconfigEnv::install(&format!("http://{addr}"));
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         Self {
             state,
-            base_url: format!("http://{addr}"),
             task,
+            _kubeconfig: kubeconfig,
         }
-    }
-
-    fn kube_config(&self) -> kube::Config {
-        kube::Config::new(
-            self.base_url
-                .parse()
-                .expect("parse loopback URI for kube client"),
-        )
     }
 
     fn select_slot(&self, slot: usize) {
@@ -282,6 +384,7 @@ impl ScriptedApiServer {
         self.close_active_watches().await;
         self.task.abort();
         let _ = self.task.await;
+        drop(self._kubeconfig);
     }
 }
 
@@ -307,8 +410,10 @@ async fn pods_handler(State(state): State<ServerState>, RawQuery(query): RawQuer
     } else {
         let slot = state.active_slot.load(Ordering::SeqCst);
         let payload = state.payloads[slot].clone();
+        // Close the list connection so its HTTP/1 read buffer is freed before watch sampling.
         Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close")
             .body(Body::from(payload))
             .expect("build scripted pod list response")
     }
@@ -328,7 +433,7 @@ fn realistic_pod_json(index: usize) -> String {
     )
 }
 
-fn pod_list_payload(count: usize) -> Bytes {
+fn pod_list_json(count: usize) -> String {
     let mut json = String::with_capacity(128 + count * 6_400);
     let _ = write!(
         json,
@@ -342,7 +447,20 @@ fn pod_list_payload(count: usize) -> Bytes {
         json.push_str(&realistic_pod_json(index));
     }
     json.push_str("]}");
-    Bytes::from(json)
+    json
+}
+
+fn pad_payloads_to_equal_len(payloads: Vec<String>) -> Vec<Bytes> {
+    // Equal body lengths keep hyper's adaptive HTTP/1 read buffer identical across fleet sizes.
+    let target_len = payloads.iter().map(String::len).max().unwrap_or(0);
+    payloads
+        .into_iter()
+        .map(|payload| {
+            let mut bytes = payload.into_bytes();
+            bytes.resize(target_len, b' ');
+            Bytes::from(bytes)
+        })
+        .collect()
 }
 
 fn discovery_config() -> ServiceDiscoveryConfig {
@@ -360,7 +478,11 @@ async fn drain_runtime_tasks() {
     }
 }
 
-async fn measure_live_bytes(server: &ScriptedApiServer, slot: usize) -> usize {
+async fn measure_live_bytes(
+    server: &ScriptedApiServer,
+    slot: usize,
+    expected_pods: usize,
+) -> usize {
     server.select_slot(slot);
     server.close_active_watches().await;
     drain_runtime_tasks().await;
@@ -369,16 +491,27 @@ async fn measure_live_bytes(server: &ScriptedApiServer, slot: usize) -> usize {
     let host = CountingHost::new();
     let before = counting_alloc::LIVE.load(Ordering::SeqCst);
 
-    let handle = start_service_discovery_on(
-        server.kube_config(),
-        discovery_config(),
+    let handle = start_service_discovery(
+        RuntimeDiscoveryConfig::Kubernetes(Box::new(discovery_config())),
         Arc::clone(&host) as Arc<dyn DiscoveryHost>,
     )
+    .await
     .expect("start Kubernetes discovery provider against scripted API server");
 
     host.wait_for_first_pass().await;
     server.wait_for_watch(expected_watch).await;
     drain_runtime_tasks().await;
+
+    assert_eq!(
+        host.added_workers(),
+        expected_pods,
+        "first reconcile pass must project one worker per fixture pod"
+    );
+    assert_eq!(
+        host.removed_workers(),
+        0,
+        "first reconcile pass must not remove workers from an empty host"
+    );
 
     let after = counting_alloc::LIVE.load(Ordering::SeqCst);
     assert!(
@@ -426,10 +559,12 @@ async fn fixture_pod_is_ready_and_watched_provider_retains_live_bytes() {
         .expect("pod fixture must project into a valid PodInfo");
     assert!(info.is_healthy(), "pod fixture must be Ready and Running");
 
-    let server = ScriptedApiServer::start(vec![pod_list_payload(0), pod_list_payload(16)]).await;
-    let _ = measure_live_bytes(&server, 0).await;
-    let held_0 = measure_live_bytes(&server, 0).await;
-    let held_16 = measure_live_bytes(&server, 1).await;
+    let payloads = pad_payloads_to_equal_len(vec![pod_list_json(0), pod_list_json(SMOKE_FLEET)]);
+    let server = ScriptedApiServer::start(payloads).await;
+    let _ = measure_live_bytes(&server, 0, 0).await;
+    let _ = measure_live_bytes(&server, 1, SMOKE_FLEET).await;
+    let held_0 = measure_live_bytes(&server, 0, 0).await;
+    let held_16 = measure_live_bytes(&server, 1, SMOKE_FLEET).await;
     server.stop().await;
 
     assert!(
@@ -447,25 +582,25 @@ async fn fixture_pod_is_ready_and_watched_provider_retains_live_bytes() {
 async fn bytes_a_watched_pod_costs() {
     let _guard = ONE_AT_A_TIME.lock().await;
     let pod_json_bytes = realistic_pod_json(0).len();
-    let payloads = vec![
-        pod_list_payload(0),
-        pod_list_payload(FIRST_FLEET),
-        pod_list_payload(SECOND_FLEET),
-    ];
+    let payloads = pad_payloads_to_equal_len(vec![
+        pod_list_json(0),
+        pod_list_json(FIRST_FLEET),
+        pod_list_json(SECOND_FLEET),
+    ]);
     let server = ScriptedApiServer::start(payloads).await;
 
     // Warm up one-time allocator, client, and runtime state before counting rounds.
-    let _ = measure_live_bytes(&server, 0).await;
-    let _ = measure_live_bytes(&server, 1).await;
+    let _ = measure_live_bytes(&server, 0, 0).await;
+    let _ = measure_live_bytes(&server, 1, FIRST_FLEET).await;
 
     let mut held_zero = Vec::with_capacity(ROUNDS);
     let mut first_thousand = Vec::with_capacity(ROUNDS);
     let mut second_thousand = Vec::with_capacity(ROUNDS);
 
     for _ in 0..ROUNDS {
-        let h0 = measure_live_bytes(&server, 0).await;
-        let h1 = measure_live_bytes(&server, 1).await;
-        let h2 = measure_live_bytes(&server, 2).await;
+        let h0 = measure_live_bytes(&server, 0, 0).await;
+        let h1 = measure_live_bytes(&server, 1, FIRST_FLEET).await;
+        let h2 = measure_live_bytes(&server, 2, SECOND_FLEET).await;
         assert!(
             h1 > h0 && h2 > h1,
             "live bytes must increase with fleet size (h0={h0}, h1={h1}, h2={h2})"
