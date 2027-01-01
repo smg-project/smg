@@ -155,6 +155,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    pub attempt: Option<u32>,
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -3762,12 +3763,21 @@ fn with_pair_request<'e, R>(
     if inputs.paid_admission.is_some() {
         request.paid_admission = Some(&paid);
     }
-    let attempts = if request.pair_already_targeted {
-        inputs.tried.len()
+    request.attempt = if inputs.tried.is_empty() {
+        0
     } else {
-        inputs.tried.len().div_ceil(2)
+        inputs.attempt.filter(|&attempt| attempt > 0).map_or_else(
+            || {
+                let attempts = if request.pair_already_targeted {
+                    inputs.tried.len()
+                } else {
+                    inputs.tried.len().div_ceil(2)
+                };
+                u8::try_from(attempts).unwrap_or(u8::MAX)
+            },
+            |attempt| u8::try_from(attempt).unwrap_or(u8::MAX),
+        )
     };
-    request.attempt = u8::try_from(attempts).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
