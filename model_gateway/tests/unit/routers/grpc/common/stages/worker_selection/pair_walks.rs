@@ -183,8 +183,10 @@ impl Fleet {
             inputs,
             wire,
             demand,
+            demand.context,
+            LocalOverflowMode::Disabled,
             &self.pairs,
-            |_| Ok(()),
+            |_, _| Ok(()),
         );
         match answer {
             Ok(()) => said(Ok(())).await,
@@ -666,8 +668,10 @@ async fn a_decode_that_takes_the_medias_identity_is_judged_with_each_prefill() {
             PlacementInputs::default(),
             None,
             demand,
+            demand.context,
+            LocalOverflowMode::Disabled,
             &pairs,
-            |_| Ok(()),
+            |_, _| Ok(()),
         );
         let reads = recovering.reads.load(Ordering::Relaxed);
         assert!(
