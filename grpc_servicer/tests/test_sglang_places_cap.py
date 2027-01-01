@@ -154,6 +154,10 @@ def _setup(monkeypatch, *, resolved_overrides=None, **raw_overrides):
     [
         # Aggregated launch (1 GPU or --tp 2): caps at decode.max_bs=256.
         ({}, {}, 256, 2, "extra_buffer_lazy"),
+        # Default PD decode resolves disable_radix_cache=True and still caps at 256.
+        ({"disaggregation_mode": "decode"}, {}, 256, 0, "extra_buffer"),
+        # Default PD decode with attention DP scales by attn_dp_width.
+        ({"disaggregation_mode": "decode", "attn_dp_size": 4}, {}, 1024, 0, "extra_buffer"),
         # Disaggregated decode with decode radix cache on: caps at decode.max_bs=256.
         (
             {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
@@ -222,8 +226,13 @@ def test_decode_fast_path_caps_unstated_max_running_requests(
         ({"is_embedding": True}, {}, {}, None),
         ({"pp_size": 2}, {}, {}, None),
         ({"disable_radix_cache": True}, {}, {}, None),
-        # Default PD decode resolves disable_radix_cache=True, so no cap applies.
-        ({"disaggregation_mode": "decode"}, {}, {}, None),
+        ({"disaggregation_mode": "decode", "max_running_requests": 512}, {}, {}, 512),
+        (
+            {"disaggregation_mode": "decode"},
+            {"cuda_graph_config": _graph("disabled", 256)},
+            {},
+            None,
+        ),
         (
             {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
             {"decode_state_free_radix_default": True},
@@ -364,13 +373,86 @@ def test_server_args_without_max_running_requests_field_is_untouched(monkeypatch
 
 
 @pytest.mark.parametrize("off", ["off", "0", "engine"])
-def test_opt_out_env_disables_places_cap(monkeypatch, caplog, off):
-    args = _setup(monkeypatch)
+@pytest.mark.parametrize("mode", ["null", "decode"])
+def test_opt_out_env_disables_places_cap(monkeypatch, caplog, off, mode):
+    args = _setup(monkeypatch, disaggregation_mode=mode)
     monkeypatch.setenv("SMG_SGLANG_SERVICER_DEFAULTS", off)
     with caplog.at_level("INFO"):
         rust.SglangLauncher().facts(args)
     assert _view(args).max_running_requests is None
     assert not any("--max-running-requests" in r.message for r in caplog.records)
+
+
+def test_default_pd_decode_caps_when_sglang_disables_radix_cache(monkeypatch, caplog):
+    args = _setup(monkeypatch, disaggregation_mode="decode")
+    pre_view = _view(args)
+    assert pre_view.disaggregation_mode == "decode"
+    assert pre_view.disable_radix_cache is True
+    assert pre_view.max_running_requests is None
+    assert start_defaults._decode_fast_path_places(pre_view, {}) == 256
+
+    with caplog.at_level("INFO"):
+        facts = rust.SglangLauncher().facts(args)
+
+    view = _view(args)
+    assert view.max_running_requests == 256
+    assert (view.prefill_decode_interval, view.mamba_radix_cache_strategy) == (0, "extra_buffer")
+    assert getattr(args, "max_running_requests") is None
+    assert json.loads(facts["server_args_json"])["max_running_requests"] is None
+    assert any("Start default: --max-running-requests 256" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("raw", "res", "model_cfg", "want"),
+    [
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(is_hybrid_swa=True, is_compressed_kv_arch=False),
+            None,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {"enable_unified_memory": True},
+            SimpleNamespace(is_hybrid_swa=True, is_compressed_kv_arch=False),
+            256,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {"disable_hybrid_swa_memory": True},
+            SimpleNamespace(is_hybrid_swa=True, is_compressed_kv_arch=False),
+            256,
+        ),
+        (
+            {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
+            {},
+            SimpleNamespace(is_hybrid_swa=True, is_compressed_kv_arch=False),
+            256,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(is_hybrid_swa=True, is_compressed_kv_arch=True),
+            256,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(is_hybrid_swa=False, is_compressed_kv_arch=False),
+            256,
+        ),
+    ],
+)
+def test_default_pd_decode_hybrid_swa_request_cap_guard(
+    monkeypatch, caplog, raw, res, model_cfg, want
+):
+    args = _setup(monkeypatch, resolved_overrides=res, **raw)
+    args._model_config = model_cfg
+    with caplog.at_level("INFO"):
+        rust.SglangLauncher().facts(args)
+    assert _view(args).max_running_requests == want
+    logged = any("--max-running-requests" in r.message for r in caplog.records)
+    assert logged == (want is not None)
 
 
 def test_already_published_refusal_warns_and_persists_across_headless_pickle(monkeypatch, caplog):
@@ -469,3 +551,13 @@ def test_native_server_args_places_cap_with_sglang_installed():
     assert args.max_running_requests is None
     advertised = json.loads(rust.server_facts(args)["server_args_json"])
     assert advertised["max_running_requests"] is None
+
+    decode_args = ServerArgs(model_path="dummy", disaggregation_mode="decode")
+    decode_args.resolve_once()
+    overrides_mod.declare_resolution(
+        decode_args, "test", disable_radix_cache=True, cuda_graph_config=cfg
+    )
+    decode_applied = start_defaults.apply_start_defaults(decode_args)
+    assert decode_applied == {"max_running_requests": 256}
+    assert decode_args.resolved_dict()["max_running_requests"] == 256
+    assert decode_args.max_running_requests is None

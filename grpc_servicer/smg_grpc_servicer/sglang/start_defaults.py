@@ -72,18 +72,38 @@ def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging
     return True
 
 
-def _decode_fast_path_places(res: Any, environ: Mapping[str, str]) -> int | None:
+def _hybrid_swa_request_cap(res: Any, model_config: Any) -> bool:
+    if (
+        not getattr(res, "disable_radix_cache", False)
+        or getattr(res, "enable_unified_memory", False)
+        or getattr(res, "disable_hybrid_swa_memory", False)
+    ):
+        return False
+    mc = model_config if model_config is not None else getattr(res, "_model_config", None)
+    return bool(
+        getattr(mc, "is_hybrid_swa", False) and not getattr(mc, "is_compressed_kv_arch", False)
+    )
+
+
+def _decode_fast_path_places(
+    res: Any, environ: Mapping[str, str], *, model_config: Any = None
+) -> int | None:
     mode = getattr(res, "disaggregation_mode", None) or "null"
     if (
         mode not in ("null", "decode")
         or getattr(res, "encoder_only", False)
         or getattr(res, "is_embedding", False)
-        or getattr(res, "disable_radix_cache", False)
+        or (mode != "decode" and getattr(res, "disable_radix_cache", False))
+        or _hybrid_swa_request_cap(res, model_config)
         or (getattr(res, "pp_size", 1) or 1) != 1
         or str(getattr(res, "device", "") or "").split(":", 1)[0].lower() in ("cpu", "mps")
     ):
         return None
-    if mode == "decode" and getattr(res, "disaggregation_decode_enable_radix_cache", False):
+    if (
+        mode == "decode"
+        and getattr(res, "disaggregation_decode_enable_radix_cache", False)
+        and not getattr(res, "disable_radix_cache", False)
+    ):
         forced = environ.get("SGLANG_DECODE_STATE_FREE_RADIX")
         norm = (forced or "").strip().lower()
         if norm in ("1", "true", "yes", "y", "on"):
@@ -163,7 +183,9 @@ def apply_start_defaults(
             getattr(args, "max_running_requests", _MISSING) is None
             and getattr(res, "max_running_requests", None) is None
         ):
-            cap = _decode_fast_path_places(res, source)
+            cap = _decode_fast_path_places(
+                res, source, model_config=getattr(args, "_model_config", None)
+            )
             if cap is not None:
                 why = (
                     "decode CUDA-graph fast-path ceiling; SGLang may clamp lower for "
