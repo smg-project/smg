@@ -206,7 +206,7 @@ fn remove_tenant_all_clears_root_row_recreated_between_root_strip_and_drop_count
 }
 
 #[test]
-fn delayed_credit_and_zero_count_guard_preserve_root_invariants() {
+fn delayed_credit_and_attach_with_count_preserve_root_invariants() {
     let tree = Tree::new();
     let t0_name = "root_orphan_guard_t0";
     let t0 = tenant(t0_name);
@@ -216,9 +216,25 @@ fn delayed_credit_and_zero_count_guard_preserve_root_invariants() {
     let shared = Arc::clone(tree.root.children.get(&'s').unwrap().value());
 
     tree.tenant_char_count.insert(t0_key.clone().into(), 0);
-    tree.restore_root_row_if_counted(&t0_key);
+    assert!(!tree.attach_with_count(&t0_key, 10, || false));
+    assert!(!tree.tenant_char_count.contains_key(&t0_key));
     assert!(!tree.root.tenant_last_access_time.contains_key(&t0_key));
     assert!(!tree.root_tenants.contains(t0_key.slot()));
+
+    tree.tenant_char_count.insert(t0_key.clone().into(), 7);
+    assert!(!tree.attach_with_count(&t0_key, 10, || false));
+    assert_eq!(tree.tenant_char_size(&t0), 7);
+    assert!(!tree.root.tenant_last_access_time.contains_key(&t0_key));
+    tree.tenant_char_count.remove(&t0_key);
+
+    assert!(!tree.attach_with_count(&t0_key, 10, || false));
+    assert!(!tree.tenant_char_count.contains_key(&t0_key));
+    tree.root.tenant_last_access_time.insert(t0_key.clone(), 0);
+    assert!(!tree.attach_with_count(&t0_key, 10, || false));
+    assert_eq!(tree.tenant_char_count.get(&t0_key).map(|v| *v), Some(0));
+    assert!(!tree.attach_with_count(&t0_key, 10, || false));
+    assert_eq!(tree.tenant_char_count.get(&t0_key).map(|v| *v), Some(0));
+    tree.root.tenant_last_access_time.remove(&t0_key);
     tree.tenant_char_count.remove(&t0_key);
 
     assert!(tree.attach_counted(&shared, &t0_key, "shared".len() + NODE_WEIGHT, 1));
@@ -229,10 +245,340 @@ fn delayed_credit_and_zero_count_guard_preserve_root_invariants() {
     assert_eq!(tree.remove_tenant_from_node(&tree.root, &t0), 0);
     assert!(!tree.root.tenant_last_access_time.contains_key(&t0_key));
     assert!(!tree.root_tenants.contains(t0_key.slot()));
-    tree.add_tenant_chars(&t0_key, 4);
+    assert!(tree.attach_with_count(&t0_key, 4, || true));
     assert!(tree.root.tenant_last_access_time.contains_key(&t0_key));
     assert!(tree.root_tenants.contains(t0_key.slot()));
     assert_eq!(tree.tenant_char_size(&t0), "shared".len() + NODE_WEIGHT + 4);
+
+    assert_eq!(tree.remove_tenant_from_node(&tree.root, &t0), 0);
+    tree.add_tenant_chars(&t0_key, 5);
+    assert!(tree.root.tenant_last_access_time.contains_key(&t0_key));
+    assert!(tree.root_tenants.contains(t0_key.slot()));
+    assert_eq!(tree.tenant_char_size(&t0), "shared".len() + NODE_WEIGHT + 9);
+}
+
+#[test]
+fn two_concurrent_attaches_and_remove_tenant_all_never_resurrect_zero_root_row() {
+    let t_name = "root_orphan_two_attach_t";
+    let u_name = "root_orphan_two_attach_u";
+    let t = tenant(t_name);
+    let t_key = intern_tenant(t_name);
+
+    // Deterministic zero-speculative-precredit proof: while `attach_counted`/`attach_end` is
+    // blocked on `node.tenant_last_access_time`, `tenant_char_count` is already locked and
+    // `total_char_size` has NOT been speculatively credited.
+    for use_attach_end in [false, true] {
+        let tree = Tree::new();
+        tree.insert_text("shared_node", u_name);
+        let node = Arc::clone(tree.root.children.get(&'s').unwrap().value());
+        let size = "shared_node".len() + NODE_WEIGHT;
+        let base_total = tree.total_char_size();
+        ensure_root_rows(
+            &tree.root_tenants,
+            &tree.root.tenant_last_access_time,
+            &tree.tenant_char_count,
+            &t_key,
+        );
+        thread::scope(|scope| {
+            let hold_node = node.tenant_last_access_time.read_lock();
+            let tr = &tree;
+            let target = &node;
+            let tk = &t_key;
+            let worker = scope.spawn(move || {
+                if use_attach_end {
+                    tr.attach_end(target, tk, size, 1);
+                } else {
+                    tr.attach_counted(target, tk, size, 1);
+                }
+            });
+            assert!(
+                wait_until(|| node.tenant_last_access_time.is_write_locked()),
+                "use_attach_end={use_attach_end}: worker never reached node tenant write lock"
+            );
+            assert_eq!(
+                tree.total_char_size(),
+                base_total,
+                "use_attach_end={use_attach_end}: must not speculatively credit before attach"
+            );
+            assert!(
+                tree.tenant_char_count.try_get_mut(&t_key).is_locked(),
+                "use_attach_end={use_attach_end}: attach must hold tenant_char_count shard lock"
+            );
+            drop(hold_node);
+            worker.join().unwrap();
+        });
+        assert_eq!(tree.tenant_char_size(&t), size);
+        assert!(tree.root.tenant_last_access_time.contains_key(&t_key));
+        assert!(tree.root_tenants.contains(t_key.slot()));
+    }
+
+    for use_attach_end in [false, true] {
+        for _ in 0..256 {
+            let tree = Tree::new();
+            tree.insert_text("shared_node", u_name);
+            let node = Arc::clone(tree.root.children.get(&'s').unwrap().value());
+            let size = "shared_node".len() + NODE_WEIGHT;
+            ensure_root_rows(
+                &tree.root_tenants,
+                &tree.root.tenant_last_access_time,
+                &tree.tenant_char_count,
+                &t_key,
+            );
+            let barrier = Barrier::new(3);
+            thread::scope(|scope| {
+                for _ in 0..2 {
+                    let tr = &tree;
+                    let target = &node;
+                    let tk = &t_key;
+                    let b = &barrier;
+                    scope.spawn(move || {
+                        b.wait();
+                        if use_attach_end {
+                            tr.attach_end(target, tk, size, 1);
+                        } else {
+                            tr.attach_counted(target, tk, size, 1);
+                        }
+                    });
+                }
+                barrier.wait();
+                tree.remove_tenant_all(&t);
+            });
+
+            let in_root = tree.root.tenant_last_access_time.contains_key(&t_key);
+            let in_counts = tree.tenant_char_count.contains_key(&t_key);
+            let in_bitset = tree.root_tenants.contains(t_key.slot());
+            let counted = tree.tenant_char_size(&t);
+            let actual = live_non_root_chars(&tree, &t);
+            assert_eq!(counted, actual);
+            assert!(!(in_root && !in_counts));
+            assert!(!(counted > 0 && (!in_root || !in_bitset)));
+            assert!(!(in_bitset && (!in_root || !in_counts)));
+            if actual == 0 {
+                assert!(
+                    !in_root && !in_counts && !in_bitset,
+                    "purged attach race leaked zero/root row (use_attach_end={use_attach_end}): in_root={in_root}, in_counts={in_counts}, in_bitset={in_bitset}"
+                );
+            }
+        }
+    }
+
+    for round in 0..1_000 {
+        let tree = Tree::new();
+        tree.insert_text("shared_prefix", u_name);
+        if round % 2 == 0 {
+            tree.insert_text("shared_prefix", t_name);
+        }
+        let barrier = Barrier::new(3);
+        thread::scope(|scope| {
+            for idx in 0..2 {
+                let tr = &tree;
+                let b = &barrier;
+                scope.spawn(move || {
+                    b.wait();
+                    let prompt = if idx == 0 {
+                        "shared_prefix"
+                    } else {
+                        "shared_prefix_ext"
+                    };
+                    let _ = tr.match_and_insert_with(prompt, |_| Some(t_name));
+                });
+            }
+            barrier.wait();
+            tree.remove_tenant_all(&t);
+        });
+
+        let in_root = tree.root.tenant_last_access_time.contains_key(&t_key);
+        let in_counts = tree.tenant_char_count.contains_key(&t_key);
+        let in_bitset = tree.root_tenants.contains(t_key.slot());
+        let counted = tree.tenant_char_size(&t);
+        let actual = live_non_root_chars(&tree, &t);
+        assert_eq!(counted, actual, "round={round}");
+        assert!(!(in_root && !in_counts), "orphan at round={round}");
+        assert!(
+            !(counted > 0 && (!in_root || !in_bitset)),
+            "missing root at round={round}"
+        );
+        assert!(
+            !(in_bitset && (!in_root || !in_counts)),
+            "stale bit at round={round}"
+        );
+        if actual == 0 {
+            assert!(
+                !in_root && !in_counts && !in_bitset,
+                "fused 2-attach + purge leaked zero/root row at round={round}: in_root={in_root}, in_counts={in_counts}, in_bitset={in_bitset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn eviction_and_purge_with_delayed_insert_never_leave_undebited_node_or_zero_root() {
+    let t_name = "root_orphan_evict_t";
+    let t = tenant(t_name);
+    let t_key = intern_tenant(t_name);
+
+    // 1. Atomic remove+debit: holding `tenant_char_count` prevents `evict_idle`, `evict_by_tenant`
+    // (`evict_tenant_entries`), and `evict_tenant_by_size` from removing `L1` ahead of debit.
+    for mode in 0..3 {
+        let tree = Tree::new();
+        tree.insert_text("old_leaf", t_name);
+        let l1 = Arc::clone(tree.root.children.get(&'o').unwrap().value());
+        let chars_l1 = "old_leaf".len() + NODE_WEIGHT;
+        let cutoff = Tree::next_stamp();
+
+        thread::scope(|scope| {
+            let count_guard = tree.tenant_char_count.get_mut(&t_key).unwrap();
+            let evictor = scope.spawn(|| match mode {
+                0 => tree.evict_idle(cutoff),
+                1 => tree.evict_tenant_entries(&t, chars_l1),
+                _ => tree.evict_tenant_by_size(0),
+            });
+            assert!(
+                wait_until(|| l1.text.try_write().is_none()),
+                "mode={mode}: eviction never acquired l1.text.read() before count lock"
+            );
+            assert!(
+                l1.tenant_last_access_time.contains_key(&t_key),
+                "mode={mode}: eviction removed node before acquiring count lock"
+            );
+            assert_eq!(*count_guard, chars_l1);
+            drop(count_guard);
+            evictor.join().unwrap();
+        });
+
+        assert_eq!(tree.tenant_char_size(&t), 0);
+        assert_eq!(live_non_root_chars(&tree, &t), 0);
+    }
+
+    let tree = Tree::new();
+    tree.insert_text("stay_at_cutoff", t_name);
+    let stay = Arc::clone(tree.root.children.get(&'s').unwrap().value());
+    let cutoff = Tree::next_stamp();
+    thread::scope(|scope| {
+        let count_guard = tree.tenant_char_count.get_mut(&t_key).unwrap();
+        let evictor = scope.spawn(|| tree.evict_idle(cutoff));
+        assert!(wait_until(|| stay.text.try_write().is_none()));
+        stay.tenant_last_access_time.upsert_max(&t_key, cutoff);
+        drop(count_guard);
+        evictor.join().unwrap();
+    });
+    assert!(
+        stay.tenant_last_access_time.contains_key(&t_key),
+        "evict_idle must keep a node refreshed to stamp == cutoff"
+    );
+
+    // 2. Predicate false and missing count-row fallback in `remove_and_debit_node_if`.
+    let tree = Tree::new();
+    tree.insert_text("keep_me", t_name);
+    let node = Arc::clone(tree.root.children.get(&'k').unwrap().value());
+    let keep_chars = "keep_me".len() + NODE_WEIGHT;
+    assert_eq!(tree.remove_and_debit_node_if(&node, &t, |_| false), 0);
+    assert!(node.tenant_last_access_time.contains_key(&t_key));
+    assert_eq!(tree.tenant_char_size(&t), keep_chars);
+    tree.tenant_char_count.remove(&t_key);
+    assert_eq!(
+        tree.remove_and_debit_node_if(&node, &t, |_| true),
+        keep_chars
+    );
+    assert!(!node.tenant_last_access_time.contains_key(&t_key));
+
+    // 3. 3-thread race: eviction (`evict_idle`/`evict_by_tenant`/`evict_tenant_by_size`) +
+    // `remove_tenant_all` + non-empty insert across 900 rounds.
+    for round in 0..900 {
+        let tree = Tree::new();
+        tree.insert_text("old_leaf", t_name);
+        let cutoff = Tree::next_stamp();
+        let barrier = Barrier::new(3);
+        thread::scope(|scope| {
+            let tr1 = &tree;
+            let t1 = &t;
+            let b1 = &barrier;
+            scope.spawn(move || {
+                b1.wait();
+                match round % 3 {
+                    0 => tr1.evict_idle(cutoff),
+                    1 => tr1.evict_by_tenant(t1, 0),
+                    _ => tr1.evict_tenant_by_size(0),
+                }
+            });
+            let tr2 = &tree;
+            let b2 = &barrier;
+            scope.spawn(move || {
+                b2.wait();
+                tr2.insert_text("new_leaf", t_name);
+            });
+            barrier.wait();
+            tree.remove_tenant_all(&t);
+        });
+
+        let in_root = tree.root.tenant_last_access_time.contains_key(&t_key);
+        let in_counts = tree.tenant_char_count.contains_key(&t_key);
+        let in_bitset = tree.root_tenants.contains(t_key.slot());
+        let counted = tree.tenant_char_size(&t);
+        let actual = live_non_root_chars(&tree, &t);
+        assert_eq!(counted, actual, "round={round}");
+        assert!(!(in_root && !in_counts), "orphan at round={round}");
+        assert!(
+            !(counted > 0 && (!in_root || !in_bitset)),
+            "missing root at round={round}"
+        );
+        assert!(
+            !(in_bitset && (!in_root || !in_counts)),
+            "stale bit at round={round}"
+        );
+        if round % 3 == 0 && actual == 0 {
+            assert!(
+                !in_counts && !in_root && !in_bitset,
+                "evict_idle + purge leaked zero/root row at round={round}"
+            );
+        }
+    }
+}
+
+#[test]
+fn from_snapshot_restores_root_only_tenant_count_row_and_bitset() {
+    let t_name = "root_orphan_snap_root_only";
+    let t = tenant(t_name);
+    let t_key = intern_tenant(t_name);
+
+    let tree = Tree::new();
+    tree.insert_text("", t_name);
+    let snap = tree.snapshot();
+
+    let assert_root_only_invariants = |label: &str, target: &Tree| {
+        assert!(
+            target.root.tenant_last_access_time.contains_key(&t_key),
+            "{label}: missing root row"
+        );
+        assert_eq!(
+            target.tenant_char_count.get(&t_key).map(|v| *v),
+            Some(0),
+            "{label}: missing zero count row"
+        );
+        assert!(
+            target.root_tenants.contains(t_key.slot()),
+            "{label}: missing root_tenants bit"
+        );
+        assert_eq!(
+            target.get_tenant_char_count(),
+            target.get_used_size_per_tenant(),
+            "{label}: count map mismatch"
+        );
+        target.remove_tenant_all(&t);
+        assert!(!target.tenant_char_count.contains_key(&t_key));
+        assert!(!target.root.tenant_last_access_time.contains_key(&t_key));
+        assert!(!target.root_tenants.contains(t_key.slot()));
+    };
+
+    assert_root_only_invariants("from_snapshot", &Tree::from_snapshot(&snap));
+
+    let merged_snap = Tree::new();
+    merged_snap.merge_snapshot(&snap);
+    assert_root_only_invariants("merge_snapshot", &merged_snap);
+
+    let merged_tree = Tree::new();
+    merged_tree.merge_tree(&tree);
+    assert_root_only_invariants("merge_tree", &merged_tree);
 }
 
 #[test]

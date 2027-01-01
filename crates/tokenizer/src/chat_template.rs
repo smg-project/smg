@@ -51,6 +51,7 @@ use crate::{
 };
 
 mod emit_split;
+mod macro_inline;
 
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1071,6 +1072,7 @@ fn detect_all_with_ast(
         Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
         None => lower::lower_from_ast(&template, &ast).map(|s| (s, false)),
     };
+    let lowered = macro_inline::apply(&template, lowered);
     (
         content_format,
         think_in_prefill,
@@ -4070,6 +4072,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
         Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
         None => lower::lower_template(&plain).map(|s| (s, false)),
     };
+    let lowered = macro_inline::apply(&plain, lowered);
     build_environment_with_lowered(template, lowered)
 }
 

@@ -1953,13 +1953,10 @@ impl Tree {
                     let tenants = &child.value().tenant_last_access_time;
                     tenants.contains_key(&tenant)
                 });
-                let text = node.text.read();
-                let is_idle = |_: &_, stamp: &u64| !has_longer && *stamp < cutoff;
-                if stamps.remove_if(&tenant, is_idle).is_some() {
-                    let chars = text.char_count() + NODE_WEIGHT;
-                    drop((text, evict));
-                    self.sub_tenant_chars(&tenant, chars);
+                if !has_longer {
+                    self.remove_and_debit_node_if(node, &tenant, |stamp| *stamp < cutoff);
                 }
+                drop(evict);
             }
             self.detach_empty_ancestors(node);
         }
@@ -2023,9 +2020,8 @@ impl Tree {
                 break;
             }
 
-            let node_len = self.remove_tenant_from_node(&node, &tenant);
+            self.remove_and_debit_node(&node, &tenant);
             drop(_evict);
-            self.sub_tenant_chars(&tenant, node_len);
             hook!(on_evict_parent);
 
             let parent_opt = node.parent.read().as_ref().and_then(Weak::upgrade);
@@ -2134,12 +2130,10 @@ impl Tree {
         }
         let mut passes = 1;
         loop {
-            let mut removed = 0;
             for (node, _) in &nodes {
-                removed += self.remove_tenant_from_node(node, tenant_id);
+                self.remove_and_debit_node(node, tenant_id);
                 self.detach_empty_ancestors(node);
             }
-            self.sub_tenant_chars(tenant_id, removed);
             // A split by another tenant may have handed the tenant's prefix to a node the walk
             // never saw; only the complete walk reaches it.
             if passes == Self::PURGE_PASSES || self.tenant_char_size(tenant_id) == 0 {
@@ -2157,7 +2151,8 @@ impl Tree {
 
     const PURGE_PASSES: usize = 3;
 
-    /// Drops a zeroed count row alongside its root row in `ensure_root_rows_cold` lock order.
+    /// Drops a count row only where it reads zero (an insert may have counted since the purge read
+    /// it), clearing its root row under the count shard lock in `ensure_root_rows_cold` order.
     fn drop_count_at_zero(&self, tenant_id: &TenantId) {
         self.tenant_char_count.remove_if(tenant_id, |key, count| {
             if *count == 0 {
@@ -2245,10 +2240,8 @@ impl Tree {
                 break;
             }
 
-            evicted += self.remove_tenant_from_node(&node, tenant_id);
+            evicted += self.remove_and_debit_node(&node, tenant_id);
         }
-
-        self.sub_tenant_chars(tenant_id, evicted);
     }
 
     fn collect_tenant_nodes(
@@ -2272,6 +2265,67 @@ impl Tree {
             // times keep this order.
             stack[start..].reverse();
         }
+    }
+
+    /// Removes `tenant_id` from a non-root `node` and debits `tenant_char_count` atomically under
+    /// `node.text.read()` -> `tenant_char_count` so no eviction leaves an undebited removed node.
+    fn remove_and_debit_node_if(
+        &self,
+        node: &NodeRef,
+        tenant_id: &TenantId,
+        should_remove: impl FnOnce(&u64) -> bool,
+    ) -> usize {
+        debug_assert!(!Arc::ptr_eq(node, &self.root));
+        let text = node.text.read();
+        let chars = text.char_count() + NODE_WEIGHT;
+        let mut removed = false;
+        let mut should_remove = Some(should_remove);
+        self.tenant_char_count
+            .remove_if_mut(tenant_id.as_ref(), |key, count| {
+                let Some(pred) = should_remove.take() else {
+                    return false;
+                };
+                if node
+                    .tenant_last_access_time
+                    .remove_if(tenant_id.as_ref(), |_, stamp| pred(stamp))
+                    .is_none()
+                {
+                    return false;
+                }
+                removed = true;
+                let debit = chars.min(*count);
+                *count -= debit;
+                self.total_char_count.fetch_sub(debit, Ordering::Relaxed);
+                if *count == 0
+                    && !self
+                        .root
+                        .tenant_last_access_time
+                        .contains_key(tenant_id.as_ref())
+                {
+                    self.root_tenants.remove(key.slot());
+                    true
+                } else {
+                    false
+                }
+            });
+        if let Some(pred) = should_remove {
+            if node
+                .tenant_last_access_time
+                .remove_if(tenant_id.as_ref(), |_, stamp| pred(stamp))
+                .is_some()
+            {
+                removed = true;
+            }
+        }
+        if removed {
+            chars
+        } else {
+            0
+        }
+    }
+
+    fn remove_and_debit_node(&self, node: &NodeRef, tenant_id: &TenantId) -> usize {
+        self.remove_and_debit_node_if(node, tenant_id, |_| true)
     }
 
     /// The ownership is removed and the length read under one `text` read guard, so a concurrent
@@ -2338,16 +2392,8 @@ impl Tree {
         self.root_tenants.insert(tenant.slot());
     }
 
-    #[cold]
-    #[inline(never)]
-    fn restore_root_row_if_counted(&self, tenant: &TenantKey) {
-        if let Some(count) = self.tenant_char_count.get(tenant) {
-            if *count > 0 {
-                self.restore_root_row(tenant);
-            }
-        }
-    }
-
+    /// Credits `tenant_char_count` without touching `root`; use only for bystander split clones
+    /// and snapshot restores, never for an inserting tenant that may need its root row restored.
     fn credit_tenant_chars(&self, tenant_id: &TenantKey, chars: usize) {
         if chars == 0 {
             return;
@@ -2356,35 +2402,89 @@ impl Tree {
         self.total_char_count.fetch_add(chars, Ordering::Relaxed);
     }
 
-    /// The count is written ahead of the ownership and taken back if another insert attached first,
-    /// so a removal always finds the count it debits. Returns whether this call attached.
+    #[cold]
+    #[inline(never)]
+    fn drop_zero_count_if_off_root(&self, tenant_id: &TenantKey) {
+        self.tenant_char_count.remove_if(tenant_id, |key, count| {
+            if *count == 0 && !self.root.tenant_last_access_time.contains_key(tenant_id) {
+                self.root_tenants.remove(key.slot());
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Atomically attaches `tenant_id`, credits `size`, and restores the root row under one
+    /// `tenant_char_count` shard lock so no speculative credit or rollback exists.
+    fn attach_with_count(
+        &self,
+        tenant_id: &TenantKey,
+        size: usize,
+        attach: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut guard = self.tenant_char_count.get_mut(tenant_id);
+        if guard.is_none() {
+            match self
+                .tenant_char_count
+                .entry(SizeKey::from(TenantKey::clone(tenant_id)))
+            {
+                Entry::Occupied(occupied) => guard = Some(occupied.into_ref()),
+                Entry::Vacant(vacant) => {
+                    if attach() {
+                        let _held = vacant.insert(size);
+                        self.total_char_count.fetch_add(size, Ordering::Relaxed);
+                        if !self.root_tenants.contains(tenant_id.slot()) {
+                            self.restore_root_row(tenant_id);
+                        }
+                        return true;
+                    }
+                    if self.root.tenant_last_access_time.contains_key(tenant_id) {
+                        vacant.insert(0);
+                    }
+                    return false;
+                }
+            }
+        }
+        let Some(mut count) = guard else {
+            return false;
+        };
+        if attach() {
+            *count += size;
+            self.total_char_count.fetch_add(size, Ordering::Relaxed);
+            if !self.root_tenants.contains(tenant_id.slot()) {
+                self.restore_root_row(tenant_id);
+            }
+            true
+        } else {
+            let is_zero = *count == 0;
+            drop(count);
+            if is_zero {
+                self.drop_zero_count_if_off_root(tenant_id);
+            }
+            false
+        }
+    }
+
+    /// Attaches `tenant_id` and credits `size` atomically under `tenant_char_count`. Returns
+    /// whether this call attached.
     fn attach_counted(&self, node: &Node, tenant_id: &TenantKey, size: usize, stamp: u64) -> bool {
         if node.tenant_last_access_time.contains_key(tenant_id) {
             return false;
         }
-        self.credit_tenant_chars(tenant_id, size);
-        if !node.attach_tenant_if_absent(tenant_id, stamp) {
-            self.sub_tenant_chars(tenant_id, size);
-            return false;
-        }
-        if !self.root_tenants.contains(tenant_id.slot()) {
-            self.restore_root_row_if_counted(tenant_id);
-        }
-        true
+        self.attach_with_count(tenant_id, size, || {
+            node.attach_tenant_if_absent(tenant_id, stamp)
+        })
     }
 
-    /// Stamps the node a text ends at, or attaches and counts `tenant_id` there with that stamp: an
-    /// eviction beside the insert would take a holder with an older one. The caller holds the
-    /// parent's child entry, so only another fused insert of the tenant can attach it meanwhile.
+    /// Stamps the node a text ends at, or attaches and counts `tenant_id` atomically under
+    /// `tenant_char_count`.
     fn attach_end(&self, node: &Node, tenant_id: &TenantKey, size: usize, epoch: u64) {
         if !node.touch_drawn(tenant_id, epoch) {
             hook!(on_end_attach);
-            self.credit_tenant_chars(tenant_id, size);
-            if !node.tenant_last_access_time.upsert_max(tenant_id, epoch) {
-                self.sub_tenant_chars(tenant_id, size);
-            } else if !self.root_tenants.contains(tenant_id.slot()) {
-                self.restore_root_row_if_counted(tenant_id);
-            }
+            self.attach_with_count(tenant_id, size, || {
+                node.tenant_last_access_time.upsert_max(tenant_id, epoch)
+            });
         }
     }
 
@@ -3062,7 +3162,14 @@ impl Tree {
                 .is_some();
 
             if !listed_before {
-                self.credit_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+                if Arc::ptr_eq(target, &self.root) {
+                    self.tenant_char_count
+                        .entry(SizeKey::from(TenantKey::clone(&tenant_id)))
+                        .or_insert(0);
+                    self.root_tenants.insert(tenant_id.slot());
+                } else {
+                    self.credit_tenant_chars(&tenant_id, edge_chars + NODE_WEIGHT);
+                }
             }
         }
 

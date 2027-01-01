@@ -86,7 +86,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 |---|---|---|---|---|
 | `enabled` | boolean | | `true` | Whether a request names a peer. |
 | `min_tokens` | integer | 1 or above | `2048` | The fewest tokens a peer must hold past the worker's own share of the prompt. |
-| `domain_label` | string | Not empty | Unset | A worker label: a request names only a peer with its worker's own value. The workers of an `InferencePool` read from each other alone. |
+| `domain_label` | string | Not empty | Unset: `pairing_protocol` when stated | A worker label overriding `pairing_protocol`: a request names only a peer with its worker's own value. Workers of an `InferencePool` still read from each other alone. |
 
 ## `signals.<name>`
 

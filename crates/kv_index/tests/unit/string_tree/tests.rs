@@ -5510,18 +5510,15 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
             panic!("remove_tenant_all never stripped ancestors before pausing on leaf");
         }
         assert!(hold_leaf.get("T").is_some());
-        let hold_count = remote
-            .tenant_char_count
-            .get_mut("T")
-            .expect("T must have a char count row");
+        let hold_mutation = remote.enter_mutation();
         drop(hold_z);
         drop(hold_leaf);
 
         if !wait_until(|| remote.quiesce.quiesce_waiters.load(Ordering::Acquire) > 0) {
-            drop(hold_count);
+            drop(hold_mutation);
             panic!("clone never waited on active purge");
         }
-        drop(hold_count);
+        drop(hold_mutation);
 
         purge_rx
             .recv_timeout(Duration::from_secs(10))
