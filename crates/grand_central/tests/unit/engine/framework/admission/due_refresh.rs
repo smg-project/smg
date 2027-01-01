@@ -135,7 +135,7 @@ impl Fleet {
     }
 
     fn sweep(&self, early: bool, at: Instant) -> u64 {
-        self.admitted.swept_as(early, &self.clock, at).1
+        self.admitted.swept_as(early, None, &self.clock, at).1
     }
 
     fn bound_of(&self, worker: &Arc<dyn Worker>) -> u64 {
