@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
-use openai_protocol::worker::{ConnectionMode, RuntimeType};
+use openai_protocol::worker::{ConnectionMode, RuntimeType, WorkerStatus, WorkerType};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -177,4 +177,137 @@ async fn entry_reports_the_control_url() {
     assert_eq!(by_id("z1")["control_url"], Value::Null);
     assert_eq!(by_id("z1")["engine_control_calls"], true);
     assert_eq!(by_id("n1").get("engine_control_calls"), None);
+}
+
+#[test]
+fn enum_str_matches_serde_json_value_for_all_variants_and_fallbacks() {
+    fn reference<T: Serialize>(v: &T) -> String {
+        serde_json::to_value(v)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    for runtime in [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ] {
+        assert_eq!(enum_str(&runtime), reference(&runtime), "{runtime:?}");
+    }
+    for wt in [
+        WorkerType::Regular,
+        WorkerType::Prefill,
+        WorkerType::Decode,
+        WorkerType::Encode,
+    ] {
+        assert_eq!(enum_str(&wt), reference(&wt), "{wt:?}");
+    }
+    for mode in [
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    ] {
+        assert_eq!(enum_str(&mode), reference(&mode), "{mode:?}");
+    }
+    for status in [
+        WorkerStatus::Pending,
+        WorkerStatus::Ready,
+        WorkerStatus::NotReady,
+        WorkerStatus::Failed,
+        WorkerStatus::Draining,
+    ] {
+        assert_eq!(enum_str(&status), reference(&status), "{status:?}");
+    }
+
+    // Custom string Serialize, char, Option::Some, and newtype struct wrappers.
+    struct CustomStr(&'static str);
+    impl Serialize for CustomStr {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(self.0)
+        }
+    }
+    #[derive(Serialize)]
+    struct Newtype(WorkerType);
+    #[derive(Serialize)]
+    enum NonUnit {
+        Newtype(u32),
+        Tuple(u32, u32),
+        Struct { x: u32 },
+    }
+    #[derive(Serialize)]
+    struct PlainStruct {
+        a: u32,
+    }
+
+    assert_eq!(
+        enum_str(&CustomStr("custom")),
+        reference(&CustomStr("custom"))
+    );
+    assert_eq!(enum_str(&'x'), reference(&'x'));
+    assert_eq!(
+        enum_str(&Some(WorkerType::Decode)),
+        reference(&Some(WorkerType::Decode))
+    );
+    assert_eq!(
+        enum_str(&Newtype(WorkerType::Encode)),
+        reference(&Newtype(WorkerType::Encode))
+    );
+    assert_eq!(enum_str(&None::<WorkerType>), "unknown");
+    assert_eq!(enum_str(&42u32), "unknown");
+    assert_eq!(enum_str(&true), "unknown");
+    assert_eq!(enum_str(&vec![1u32, 2]), "unknown");
+    assert_eq!(enum_str(&PlainStruct { a: 1 }), "unknown");
+    assert_eq!(enum_str(&NonUnit::Newtype(1)), "unknown");
+    assert_eq!(enum_str(&NonUnit::Tuple(1, 2)), "unknown");
+    assert_eq!(enum_str(&NonUnit::Struct { x: 1 }), "unknown");
+}
+
+#[test]
+fn merged_labels_preserves_user_labels_and_shadows_all_synthetic_keys() {
+    let mut w = worker("w2", "http://b:2@1", RuntimeType::Unspecified);
+    w.base_url = "http://b:2".to_string();
+    w.worker_type = WorkerType::Decode;
+    w.connection_mode = ConnectionMode::Grpc;
+    w.status = WorkerStatus::Draining;
+    for key in [
+        "id",
+        "url",
+        "base_url",
+        "engine",
+        "model",
+        "worker_type",
+        "connection_mode",
+        "health",
+    ] {
+        w.labels.insert(key.to_string(), "spoofed".to_string());
+    }
+    w.labels
+        .insert("weight_version".to_string(), "v7".to_string());
+    w.labels.insert("role".to_string(), "actor".to_string());
+    w.labels.insert("rack".to_string(), "r4".to_string());
+
+    let m = merged_labels(&w);
+    assert_eq!(m["id"], "w2");
+    assert_eq!(m["url"], "http://b:2@1");
+    assert_eq!(m["base_url"], "http://b:2");
+    assert_eq!(m["engine"], "unknown");
+    assert_eq!(m["model"], "mock-model");
+    assert_eq!(m["worker_type"], "decode");
+    assert_eq!(m["connection_mode"], "grpc");
+    assert_eq!(m["health"], "draining");
+    assert_eq!(m["weight_version"], "v7");
+    assert_eq!(m["role"], "actor");
+    assert_eq!(m["rack"], "r4");
+
+    w.labels.remove("weight_version");
+    w.labels.remove("role");
+    let m2 = merged_labels(&w);
+    assert!(!m2.contains_key("weight_version"));
+    assert!(!m2.contains_key("role"));
 }

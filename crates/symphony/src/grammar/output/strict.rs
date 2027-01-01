@@ -53,7 +53,7 @@ impl OutputSpelling {
     }
 
     fn loose(&self, schema: &Value) -> Option<String> {
-        if values::drop_uncompiled_patterns(&mut schema.clone()) {
+        if values::has_uncompiled_pattern(schema) {
             return Some("a pattern xgrammar does not compile".to_string());
         }
         let root = Root(schema);

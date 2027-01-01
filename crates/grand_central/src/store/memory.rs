@@ -17,6 +17,14 @@ use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
 use crate::engine::view::fingerprint;
+#[cfg(feature = "controller")]
+use crate::engine::{
+    explain::shadow::{ShadowCount, ShadowsRead},
+    framework::admission::Admitted,
+    in_process::RevisionChange,
+    sticky_sessions::SessionVerdict,
+    CacheIndexes,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -36,17 +44,6 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
-};
-#[cfg(feature = "controller")]
-use crate::{
-    engine::{
-        explain::shadow::{ShadowCount, ShadowsRead},
-        framework::admission::Admitted,
-        in_process::RevisionChange,
-        sticky_sessions::SessionVerdict,
-        CacheIndexes,
-    },
-    stages::Lifecycle,
 };
 
 mod blocks;
@@ -411,7 +408,7 @@ impl MemoryStore {
         };
         #[cfg(feature = "controller")]
         {
-            let revs = if self.world.load().spec().engine().keeps_loads() {
+            let revs = if self.world.load().applied().keeps_loads() {
                 workers
                     .rows
                     .iter()
@@ -863,7 +860,7 @@ impl MemoryStore {
             let shown = self.world.load();
             #[cfg(feature = "controller")]
             {
-                let revs = if shown.spec().engine().keeps_loads() {
+                let revs = if shown.applied().keeps_loads() {
                     workers
                         .rows
                         .iter()
@@ -1010,6 +1007,11 @@ impl MemoryStore {
             lifecycle_faults: self.lifecycle_faults(),
             engine_faults: self.world.load().applied().faults(),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_faults(&self) -> EngineFaults {
+        self.world.load().applied().copies_faults()
     }
 
     #[cfg(feature = "controller")]

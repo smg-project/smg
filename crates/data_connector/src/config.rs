@@ -228,6 +228,10 @@ pub struct RedisConfig {
     pub retention_days: Option<u64>,
 }
 
+pub(crate) const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+/// Cap retention at half of `i64::MAX` ms so Redis's `when * 1000 + mstime()` cannot overflow.
+pub(crate) const MAX_RETENTION_DAYS: u64 = (i64::MAX as u64) / 2 / (SECONDS_PER_DAY * 1_000);
+
 fn default_redis_pool_max() -> usize {
     16
 }
@@ -253,7 +257,7 @@ impl RedisConfig {
         Duration::from_secs(self.op_timeout_secs)
     }
 
-    /// Check that `pool_max` and `op_timeout_secs` are above 0 and `retention_days` is not 0; the
+    /// Check that `pool_max`, `op_timeout_secs`, and `retention_days` are in bounds; the
     /// connection string is left to the driver.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
@@ -267,6 +271,11 @@ impl RedisConfig {
             return Err(
                 "retention_days must be at least 1; persistent records are spelled -1 on the command line and in Python (unset in Rust)".to_string(),
             );
+        }
+        if self.retention_days.is_some_and(|d| d > MAX_RETENTION_DAYS) {
+            return Err(format!(
+                "retention_days must be at most {MAX_RETENTION_DAYS}"
+            ));
         }
         Ok(())
     }
