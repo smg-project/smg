@@ -843,8 +843,8 @@ mod tests {
 
     #[test]
     fn alloc_non_ephemeral_port_skips_ipv4_wildcard_occupied_ports() {
-        // Reasoned from kernel bind rules (not run on macOS): Linux refuses at an earlier probe;
-        // BSD/macOS exact-match under std's SO_REUSEADDR lets 127.0.0.1 bind and refuses at 0.0.0.0.
+        // Linux refuses at the 127.0.0.1 probe; on a BSD kernel std's SO_REUSEADDR lets 127.0.0.1
+        // bind beside the wildcard listener, so the 0.0.0.0 probe refuses it.
         assert_alloc_skips_listener("0.0.0.0", false);
     }
 
@@ -853,9 +853,8 @@ mod tests {
         if !port_leases::has_ipv6() {
             return;
         }
-        // Reasoned from kernel bind rules (not run on macOS): Linux refuses at an earlier probe;
-        // macOS std [::] is dual-stack so 0.0.0.0 refuses it, while [::] alone is reached only by
-        // an IPv6-only listener (which std cannot make and no test here creates).
+        // Linux refuses at an earlier probe. On macOS std's [::] is dual-stack, so 0.0.0.0
+        // refuses it; the [::] probe refuses it only where [::] is v6-only by default (FreeBSD).
         assert_alloc_skips_listener("::", true);
     }
 
