@@ -306,13 +306,24 @@ pub(super) fn reported_fleet_windows(
     let est = |(s, r, u, sh): (u64, u64, u64, bool)| {
         (!sh && r > 0).then(|| s.saturating_add((s / r).max(1).saturating_mul(u)))
     };
+    let named =
+        |(k, v): (String, u64)| (!k.is_empty() && k != UNKNOWN_MODEL_ID).then(|| (Arc::from(k), v));
     if m.len() <= 1 {
-        return (m.into_values().next().and_then(est), Vec::new());
+        let one = m
+            .into_iter()
+            .next()
+            .and_then(|(k, a)| est(a).map(|v| (k, v)));
+        return (
+            one.as_ref().map(|(_, v)| *v),
+            one.and_then(named).into_iter().collect(),
+        );
     }
-    let keep = |(k, a): (String, _)| {
-        (!k.is_empty() && k != UNKNOWN_MODEL_ID).then(|| est(a).map(|v| (Arc::from(k), v)))?
-    };
-    (None, m.into_iter().filter_map(keep).collect())
+    (
+        None,
+        m.into_iter()
+            .filter_map(|(k, a)| named((k, est(a)?)))
+            .collect(),
+    )
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
@@ -1358,7 +1369,11 @@ mod tests {
 
         assert_eq!(
             as_map(&[Arc::clone(&a1), Arc::clone(&a2)]),
-            (Some(200), BTreeMap::new())
+            (Some(200), BTreeMap::from([("model-a".to_owned(), 200)]))
+        );
+        assert_eq!(
+            as_map(&[Arc::clone(&untagged)]),
+            (Some(80), BTreeMap::new())
         );
 
         let (single, per) = as_map(&[
@@ -1479,7 +1494,9 @@ mod tests {
         registry.remove(&id_b);
         timeout(
             Duration::from_secs(10),
-            rx.wait_for(|v| v.0 == Some(100) && v.1.is_empty()),
+            rx.wait_for(|v| {
+                v.0 == Some(100) && v.1 == BTreeMap::from([("model-a".to_owned(), 100)])
+            }),
         )
         .await
         .expect("removing b1 restores single-model sum")

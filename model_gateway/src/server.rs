@@ -110,7 +110,7 @@ use crate::{
     },
     middleware::{
         self,
-        concurrency::{admit_watched, lora_ok},
+        concurrency::{admit_watched, lora_ok, AdmitModel},
         inert::InertLayer,
         tenant_resolution::TakenRouteRequestMeta,
         AdmissionQueue, AuthConfig,
@@ -252,7 +252,7 @@ fn generate(
         let route = state
             .router
             .route_generate(Some(&headers), &tenant_meta, body, &model);
-        let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Generate, route);
         cancel.guard(watched).await
     }
 }
@@ -273,7 +273,7 @@ fn v1_chat_completions(
         let route = state
             .router
             .route_chat(Some(&headers), &tenant_meta, body, &model);
-        let watched = admit_watched(&state, &tenant_meta, &model, lora, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Lora(lora), route);
         cancel.guard(watched).await
     }
 }
@@ -292,7 +292,7 @@ fn v1_completions(
         let route = state
             .router
             .route_completion(Some(&headers), &tenant_meta, body, &model);
-        let watched = admit_watched(&state, &tenant_meta, &model, lora, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Lora(lora), route);
         cancel.guard(watched).await
     }
 }
@@ -308,7 +308,7 @@ async fn rerank(
     let route = state
         .router
         .route_rerank(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -324,7 +324,7 @@ async fn v1_rerank(
     let route = state
         .router
         .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -370,7 +370,7 @@ fn v1_responses(
         let route = state
             .router
             .route_responses(Some(&headers), &tenant_meta, body, &model);
-        let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+        let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
         cancel.guard(watched).await
     }
 }
@@ -392,7 +392,7 @@ fn v1_interactions(
             model_id.as_deref(),
         );
         let m = model_id.as_deref().unwrap_or("");
-        let watched = admit_watched(&state, &tenant_meta, m, false, route);
+        let watched = admit_watched(&state, &tenant_meta, m, AdmitModel::Exact, route);
         cancel.guard(watched).await
     }
 }
@@ -408,7 +408,7 @@ async fn v1_decisions(
     let route = state
         .router
         .route_decisions(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -423,7 +423,7 @@ async fn v1_systemone(
     let route = state
         .router
         .route_systemone(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -438,7 +438,7 @@ async fn v1_embeddings(
     let route = state
         .router
         .route_embeddings(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -458,7 +458,7 @@ async fn v1_messages(
     let route = state
         .router
         .route_messages(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -475,7 +475,7 @@ async fn v1_messages_count_tokens(
         state
             .router
             .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -490,7 +490,7 @@ async fn v1_classify(
     let route = state
         .router
         .route_classify(Some(&headers), &tenant_meta, body, &model);
-    let watched = admit_watched(&state, &tenant_meta, &model, false, route);
+    let watched = admit_watched(&state, &tenant_meta, &model, AdmitModel::Exact, route);
     cancel.guard(watched).await
 }
 
@@ -508,7 +508,13 @@ async fn v1_audio_transcriptions(
         audio,
         &request.model,
     );
-    let watched = admit_watched(&state, &tenant_meta, &request.model, false, route);
+    let watched = admit_watched(
+        &state,
+        &tenant_meta,
+        &request.model,
+        AdmitModel::Exact,
+        route,
+    );
     cancel.guard(watched).await
 }
 
