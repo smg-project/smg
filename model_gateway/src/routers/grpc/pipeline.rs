@@ -91,8 +91,11 @@ use crate::{
     },
 };
 
-/// A streaming Responses turn carries the original input indices, unlike a direct Chat call.
-pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>);
+/// A Responses turn carries the original input indices and whether it follows an earlier turn.
+pub(crate) struct ResponsesInputs {
+    pub(crate) indices: Arc<Vec<Option<usize>>>,
+    pub(crate) follow_up: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
@@ -702,11 +705,15 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
-            let policies = self.stages.worker_selection.policy_registry();
-            let mut mirror = policies
-                .copies
-                .get()
-                .and_then(|c| c.copy_grpc(policies, &ctx, &plan, self.request_timeout));
+            let mut mirror = if ctx.input.follow_up_turn {
+                None
+            } else {
+                let policies = self.stages.worker_selection.policy_registry();
+                policies
+                    .copies
+                    .get()
+                    .and_then(|c| c.copy_grpc(policies, &ctx, &plan, self.request_timeout))
+            };
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -1138,7 +1145,10 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            ctx.input.message_index_map = responses_inputs.map(|inputs| inputs.0);
+            if let Some(inputs) = responses_inputs {
+                ctx.input.message_index_map = Some(inputs.indices);
+                ctx.input.follow_up_turn = inputs.follow_up;
+            }
             self.run(ctx, metrics_endpoint, retry_config)
         };
         match run.await {
@@ -1513,7 +1523,7 @@ impl RequestPipeline {
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,
-        message_index_map: Option<Arc<Vec<Option<usize>>>>,
+        responses_inputs: ResponsesInputs,
         headers: Option<http::HeaderMap>,
         model_id: String,
         provider: ProviderProfile,
@@ -1527,7 +1537,8 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            ctx.input.message_index_map = message_index_map;
+            ctx.input.message_index_map = Some(responses_inputs.indices);
+            ctx.input.follow_up_turn = responses_inputs.follow_up;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use openai_protocol::common::CachePartition;
+use prost_types::{value::Kind, Struct, Value};
 use smg_grand_central::engine::PeerSource;
 use smg_grpc_client::{
     mlx_proto as mlx,
@@ -179,6 +180,69 @@ impl ProtoGenerateRequest {
             Self::Trtllm(req) => req.encoded_len(),
             Self::Mlx(req) => req.encoded_len(),
             Self::TokenSpeed(req) => req.encoded_len(),
+        }
+    }
+
+    /// In-memory storage a cloned request adds past its wire size: boxed struct, packed integer
+    /// vectors, `String` headers in repeated fields, hash-map slots, and `custom_params` nodes.
+    pub fn cloned_extra_bytes(&self) -> usize {
+        let base = size_of_val(self.token_ids());
+        base + match self {
+            Self::Sglang(r) => {
+                size_of::<sglang::GenerateRequest>()
+                    + size_of_val(r.token_ids_logprob.as_slice())
+                    + r.sampling_params.as_ref().map_or(0, |p| {
+                        size_of_val(p.stop.as_slice())
+                            + size_of_val(p.stop_token_ids.as_slice())
+                            + p.logit_bias.len() * size_of::<(String, f32)>() * 2
+                            + p.custom_params.as_ref().map_or(0, struct_overhead)
+                    })
+            }
+            Self::TokenSpeed(r) => {
+                size_of::<tokenspeed::GenerateRequest>()
+                    + size_of_val(r.token_ids_logprob.as_slice())
+                    + r.sampling_params.as_ref().map_or(0, |p| {
+                        size_of_val(p.stop.as_slice())
+                            + size_of_val(p.stop_token_ids.as_slice())
+                            + p.logit_bias.len() * size_of::<(String, f32)>() * 2
+                            + p.custom_params.as_ref().map_or(0, struct_overhead)
+                    })
+            }
+            Self::Vllm(r) => {
+                size_of::<vllm::GenerateRequest>()
+                    + r.sampling_params.as_ref().map_or(0, |p| {
+                        let choices = match p.constraint.as_ref() {
+                            Some(vllm::sampling_params::Constraint::Choice(c)) => {
+                                size_of_val(c.choices.as_slice())
+                            }
+                            _ => 0,
+                        };
+                        size_of_val(p.stop.as_slice())
+                            + size_of_val(p.stop_token_ids.as_slice())
+                            + p.logit_bias.len() * size_of::<(i32, f32)>() * 2
+                            + choices
+                    })
+            }
+            Self::Trtllm(r) => {
+                size_of::<trtllm::GenerateRequest>()
+                    + size_of_val(r.stop.as_slice())
+                    + size_of_val(r.stop_token_ids.as_slice())
+                    + size_of_val(r.bad.as_slice())
+                    + size_of_val(r.bad_token_ids.as_slice())
+                    + r.tokenized
+                        .as_ref()
+                        .map_or(0, |t| size_of_val(t.query_token_ids.as_slice()))
+                    + r.sampling_config
+                        .as_ref()
+                        .map_or(0, |c| size_of_val(c.beam_width_array.as_slice()))
+            }
+            Self::Mlx(r) => {
+                size_of::<mlx::GenerateRequest>()
+                    + r.sampling_params.as_ref().map_or(0, |p| {
+                        size_of_val(p.stop_token_ids.as_slice())
+                            + p.logit_bias.len() * size_of::<(i32, f32)>() * 2
+                    })
+            }
         }
     }
 
@@ -1030,6 +1094,27 @@ impl ProtoGenerateRequest {
             "PD bootstrap room moved into the sticky key's prefill rank"
         );
         true
+    }
+}
+
+fn struct_overhead(s: &Struct) -> usize {
+    s.fields
+        .values()
+        .fold(s.fields.len() * size_of::<(String, Value)>(), |acc, v| {
+            acc + value_overhead(v)
+        })
+}
+
+fn value_overhead(v: &Value) -> usize {
+    match v.kind.as_ref() {
+        Some(Kind::StructValue(s)) => struct_overhead(s),
+        Some(Kind::ListValue(l)) => l
+            .values
+            .iter()
+            .fold(size_of_val(l.values.as_slice()), |acc, item| {
+                acc + value_overhead(item)
+            }),
+        _ => 0,
     }
 }
 

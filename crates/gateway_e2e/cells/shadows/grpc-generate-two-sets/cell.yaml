@@ -35,6 +35,10 @@ script:
   - until:
       metric: { name: smg_worker_requests_total, labels: { worker: "${trial-b}" }, min: 4 }
   - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${trial-a}" }, is: 0 }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${trial-b}" }, is: 0 }
+  - until:
       metric: { name: smg_mirror_dropped_total, labels: { binding: "0", reason: unjudged }, min: 1 }
 
 expect:

@@ -489,7 +489,7 @@ pub struct RoutingSnapshot {
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
-    regular_places: [FxHashMap<Box<str>, u32>; 2],
+    regular_places: FxHashMap<Box<str>, u32>,
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -613,13 +613,14 @@ impl Generation for RoutingSnapshot {
                 ((pool, wire), (list, summary))
             })
             .collect();
-        let places_of = |pool: RoutingPool| -> FxHashMap<Box<str>, u32> {
-            let mut urls: Vec<&str> = ranks[pool.index()].keys().copied().collect();
-            urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
-            urls.into_iter().map(Into::into).zip(0..).collect()
-        };
-        let regular_places =
-            [RoutingPool::HttpRegular, RoutingPool::GrpcPipelineRegular].map(places_of);
+        let mut regular_urls: Vec<&str> = ranks[RoutingPool::HttpRegular.index()]
+            .keys()
+            .chain(ranks[RoutingPool::GrpcPipelineRegular.index()].keys())
+            .copied()
+            .collect();
+        regular_urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
+        regular_urls.dedup();
+        let regular_places = regular_urls.into_iter().map(Into::into).zip(0..).collect();
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -821,17 +822,15 @@ impl RoutingSnapshot {
             .map_or(&[][..], |ranks| &**ranks)
     }
 
-    /// Whether `worker` is one of the first `count` regular workers of `pool` in the order that a
-    /// hash of their addresses gives. The ranks of one address are one worker.
-    pub fn is_among_the_first(&self, pool: RoutingPool, worker: &dyn Worker, count: u32) -> bool {
-        let slot = match pool {
-            RoutingPool::HttpRegular => 0,
-            RoutingPool::GrpcPipelineRegular => 1,
-            _ => return false,
-        };
-        self.regular_places[slot]
-            .get(worker.base_url())
-            .is_some_and(|&place| place < count)
+    /// Whether `worker` is one of the first `count` regular workers of this model in the order
+    /// that a hash of their addresses gives across active transports. The ranks of one address are
+    /// one worker.
+    pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
+        *worker.worker_type() == WorkerType::Regular
+            && self
+                .regular_places
+                .get(worker.base_url())
+                .is_some_and(|&place| place < count)
     }
 
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
@@ -1026,9 +1025,7 @@ mod tests {
             let first = |list: &RoutingSnapshot| -> Vec<bool> {
                 let first = workers.iter();
                 first
-                    .map(|worker| {
-                        list.is_among_the_first(RoutingPool::HttpRegular, worker.as_ref(), count)
-                    })
+                    .map(|worker| list.is_among_the_first(worker.as_ref(), count))
                     .collect()
             };
             assert_eq!(first(&list), first(&turned));
@@ -1046,9 +1043,7 @@ mod tests {
         });
         for followed in [[true, false], [false, true]] {
             let list = RoutingSnapshot::of(two.to_vec().into());
-            let first = |worker: &Arc<dyn Worker>| {
-                list.is_among_the_first(RoutingPool::HttpRegular, worker.as_ref(), 1)
-            };
+            let first = |worker: &Arc<dyn Worker>| list.is_among_the_first(worker.as_ref(), 1);
             assert_eq!(two.each_ref().map(first), followed, "one of one hash");
             two.reverse();
         }
@@ -1067,12 +1062,53 @@ mod tests {
         let glist = RoutingSnapshot::of(grpc_workers.clone().into());
         let picked: usize = grpc_workers
             .iter()
-            .filter(|w| glist.is_among_the_first(RoutingPool::GrpcPipelineRegular, w.as_ref(), 1))
+            .filter(|w| glist.is_among_the_first(w.as_ref(), 1))
             .count();
         assert_eq!(picked, 1, "gRPC regular pool must follow exactly 1 of 2");
+
+        // Mixed HTTP and gRPC regular workers share one per-model ranking across transports.
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:50051")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let mut mixed: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(worker("http://live-a:8000").build()),
+            Arc::clone(&grpc_workers[0]),
+            Arc::clone(&prefill),
+        ];
+        let mlist = RoutingSnapshot::of(mixed.clone().into());
+        mixed.reverse();
+        let mturned = RoutingSnapshot::of(mixed.clone().into());
+        let regular_mixed = [&mixed[2], &mixed[1]];
+        assert_eq!(
+            regular_mixed
+                .iter()
+                .filter(|w| mlist.is_among_the_first(w.as_ref(), 1))
+                .count(),
+            1,
+            "mixed HTTP+gRPC model with live_workers: 1 must follow exactly 1 regular worker"
+        );
+        assert_eq!(
+            regular_mixed
+                .iter()
+                .filter(|w| mlist.is_among_the_first(w.as_ref(), 2))
+                .count(),
+            2,
+            "mixed HTTP+gRPC model with live_workers: 2 must follow both regular workers"
+        );
+        for w in regular_mixed {
+            assert_eq!(
+                mlist.is_among_the_first(w.as_ref(), 1),
+                mturned.is_among_the_first(w.as_ref(), 1),
+                "mixed ranking must be independent of registration order"
+            );
+        }
         assert!(
-            !glist.is_among_the_first(RoutingPool::HttpRegular, grpc_workers[0].as_ref(), 2),
-            "gRPC worker must not appear in HttpRegular places"
+            !mlist.is_among_the_first(prefill.as_ref(), 10),
+            "non-regular workers must never be followed"
         );
     }
 

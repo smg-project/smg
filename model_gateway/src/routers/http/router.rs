@@ -1380,10 +1380,7 @@ impl Router {
                 let to = (served, None);
                 let copied =
                     placement::with_copy_request(live, &list, policies, to, &inputs, stated, ask)?;
-                let followed = |n| {
-                    list.routing()
-                        .is_among_the_first(RoutingPool::HttpRegular, worker, n)
-                };
+                let followed = |count| list.routing().is_among_the_first(worker, count);
                 copied.live_workers.is_none_or(followed).then_some(copied)
             });
             let Some(copied) = under else {

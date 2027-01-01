@@ -2841,7 +2841,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - The client's `Authorization` is not in the copy, and neither are its trace headers.
   The copy carries the key that its worker is registered with, or none.
-  `x-request-id` stays, so the two answers can be matched.
+  Over HTTP, `x-request-id` stays to match both answers; over gRPC, the copy's request id is the live one plus a `-<uuid>` suffix.
 
 - The body of an HTTP copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 

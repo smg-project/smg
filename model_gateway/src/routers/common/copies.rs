@@ -38,7 +38,7 @@ use super::{
     header_utils::apply_forwarded_request_headers,
     placement::{self, Placed, PlacementInputs, RequestEnd, Stated, WireConstraint},
     request_lease::RoutingDerivatives,
-    snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+    snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
     kv_events::event_monitor::KvEventMonitor,
@@ -448,8 +448,7 @@ impl Copies {
         let copied = placement::with_copy_request(live, &list, policies, to, &ask, s, |r| {
             live.copied_under(r)
         })?;
-        let p = RoutingPool::GrpcPipelineRegular;
-        let followed = |n| list.routing().is_among_the_first(p, worker.as_ref(), n);
+        let followed = |n| list.routing().is_among_the_first(worker.as_ref(), n);
         copied.live_workers.is_none_or(followed).then_some(())?;
         let sets = self.sets((copied.binding, copied.by_labels), model);
         (!sets.is_empty()).then_some(())?;
@@ -475,7 +474,7 @@ impl Copies {
                 );
                 let id_b = req.request_id().len() + 1 + uuid::fmt::Hyphenated::LENGTH;
                 let extra = text.map_or(0, str::len) + rk.map_or(0, str::len);
-                let held = head + id_b + extra + req.wire_len() + size_of_val(req.token_ids());
+                let held = head + id_b + extra + req.wire_len() + req.cloned_extra_bytes();
                 let ok =
                     LazyCell::new(|| gen.is_some_and(|r| r.second_send() == SecondSend::Harmless));
                 let derivs = LazyCell::new(|| {

@@ -87,6 +87,8 @@ pub(crate) struct RequestInput {
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     /// Maps each `chat_request.messages` index to its caller `input` index (same length when set).
     pub message_index_map: Option<Arc<Vec<Option<usize>>>>,
+    /// True on follow-up turns of a Responses tool loop; shadow mirroring accounts only for the first.
+    pub follow_up_turn: bool,
 }
 
 pub(crate) enum RequestType {
@@ -1084,6 +1086,7 @@ impl RequestContext {
                 tenant_request_meta: None,
                 rate_limit_cell: None,
                 message_index_map: None,
+                follow_up_turn: false,
             },
             components,
             state: ProcessingState {
@@ -1109,6 +1112,7 @@ impl RequestContext {
             tenant_request_meta,
             rate_limit_cell,
             message_index_map: _,
+            follow_up_turn: _,
         } = self.input;
         // Native `/generate` callers may leave the model field empty, so the resolved id is
         // preferred there.

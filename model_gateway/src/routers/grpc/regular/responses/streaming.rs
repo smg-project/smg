@@ -100,7 +100,10 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
-            Some(ResponsesInputs(message_index_map)),
+            Some(ResponsesInputs {
+                indices: message_index_map,
+                follow_up: false,
+            }),
             params.headers,
             params.model_id,
             params.profile.provider,
@@ -968,6 +971,7 @@ async fn execute_tool_loop_streaming_internal(
         prepare_tool_choice(&mut chat_request, &state, |name| {
             session.has_exposed_tool(name)
         });
+        let follow_up = state.iteration > 0;
         state.iteration += 1;
         Metrics::record_mcp_tool_iteration(&current_request.model);
 
@@ -976,7 +980,10 @@ async fn execute_tool_loop_streaming_internal(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
-            Some(ResponsesInputs(Arc::clone(&input_indices))),
+            Some(ResponsesInputs {
+                indices: Arc::clone(&input_indices),
+                follow_up,
+            }),
             params.headers.clone(),
             params.model_id.clone(),
             params.profile.provider,

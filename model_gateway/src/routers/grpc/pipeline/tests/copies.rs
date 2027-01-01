@@ -2854,6 +2854,39 @@ fn grpc_generate_reused_rid_and_byte_bounds() {
         assert_eq!(trial.started.load(Ordering::SeqCst), 0);
     });
     assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+
+    // Sampling vectors (`stop_token_ids` packs 1 B/id on the wire but occupies 4 B/id as Vec<u32>;
+    // `stop` strings own 24 B headers plus text) must be charged against the remaining 64 MiB cap.
+    for body in [
+        json!({
+            "model": MODEL,
+            "text": "hi",
+            "sampling_params": { "stop_token_ids": vec![1_u32; 32_768] }
+        }),
+        json!({
+            "model": MODEL,
+            "text": "hi",
+            "sampling_params": { "stop": vec!["x"; 8_192] }
+        }),
+    ] {
+        let page = page_of(async {
+            let trial = GatedScheduler::default();
+            let h = setup_pipeline(
+                GatedScheduler::default(),
+                trial.clone(),
+                Duration::from_secs(10),
+            )
+            .await;
+            let full = hold(h.copies, 0, (64 << 20) - (100 << 10));
+            assert_eq!(
+                generate_as(&h, MODEL, body, None, None).await,
+                http::StatusCode::OK
+            );
+            drop(full);
+            assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        });
+        assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+    }
 }
 
 #[test]
@@ -2996,11 +3029,14 @@ fn grpc_generate_respects_context_window_retries_presend_and_no_shadow_path() {
             ..Default::default()
         };
         let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
-        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(one_failure_opens())
-            .build();
+        let brk = Arc::new(
+            worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+                .circuit_breaker_config(one_failure_opens())
+                .build(),
+        );
         let trial_url = brk.url().to_owned();
-        h.registry.register_or_replace(Arc::new(brk));
+        h.registry
+            .register_or_replace(Arc::clone(&brk) as Arc<dyn Worker>);
         let req: Arc<GenerateRequest> = Arc::new(
             serde_json::from_value(json!({ "model": MODEL, "text": "hello", "stream": true }))
                 .expect("stream gen req"),
@@ -3024,8 +3060,8 @@ fn grpc_generate_respects_context_window_retries_presend_and_no_shadow_path() {
             body.frame().await.is_some(),
             "read first live SSE frame before client disconnects mid-stream"
         );
-        until("shadow stream started", || {
-            trial.first_sent.load(Ordering::SeqCst)
+        until("shadow stream received first frame", || {
+            brk.circuit_breaker.load().total_successes() >= 1
         })
         .await;
         drop(body);
@@ -3313,4 +3349,393 @@ fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zm
         assert_eq!(trial.started.load(Ordering::SeqCst), 0);
     });
     assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn grpc_responses_tool_loop_counts_unjudged_once_per_request() {
+    use axum::{
+        extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+    };
+    use http_body_util::BodyExt as _;
+    use llm_tokenizer::{
+        chat_template::ChatTemplateParams,
+        traits::{Encoder, Encoding, SpecialTokens},
+    };
+    use smg_mcp::{McpServerConfig, McpTransport};
+
+    struct ToolCallThenDoneTokenizer {
+        base: MockTokenizer,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl Encoder for ToolCallThenDoneTokenizer {
+        fn encode(&self, text: &str, add_special: bool) -> anyhow::Result<Encoding> {
+            self.base.encode(text, add_special)
+        }
+
+        fn encode_batch(&self, texts: &[&str], add_special: bool) -> anyhow::Result<Vec<Encoding>> {
+            self.base.encode_batch(texts, add_special)
+        }
+    }
+
+    impl Decoder for ToolCallThenDoneTokenizer {
+        fn decode(&self, ids: &[u32], _skip_special: bool) -> anyhow::Result<String> {
+            if ids.is_empty() {
+                return Ok(String::new());
+            }
+            if self.started.load(Ordering::SeqCst) <= 1 {
+                Ok(r#"<tool_call>{"name":"echo","arguments":{}}</tool_call>"#.to_string())
+            } else {
+                Ok("done".to_string())
+            }
+        }
+    }
+
+    impl Tokenizer for ToolCallThenDoneTokenizer {
+        fn vocab_size(&self) -> usize {
+            self.base.vocab_size()
+        }
+
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            self.base.get_special_tokens()
+        }
+
+        fn token_to_id(&self, token: &str) -> Option<u32> {
+            self.base.token_to_id(token)
+        }
+
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            self.base.id_to_token(id)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn apply_chat_template(
+            &self,
+            messages: &[Value],
+            params: ChatTemplateParams,
+        ) -> anyhow::Result<String> {
+            self.base.apply_chat_template(messages, params)
+        }
+    }
+
+    async fn spawn_echo_mcp() -> (String, tokio::task::AbortHandle) {
+        async fn handle_mcp(
+            State(call_result): State<Value>,
+            Json(request): Json<Value>,
+        ) -> Response {
+            let method = request["method"].as_str().unwrap_or_default();
+            if request.get("id").is_none() {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "test-mcp", "version": "0" },
+                }),
+                "tools/list" => json!({
+                    "tools": [{
+                        "name": "echo",
+                        "description": "test tool",
+                        "inputSchema": { "type": "object" },
+                    }]
+                }),
+                "prompts/list" => json!({ "prompts": [] }),
+                "resources/list" => json!({ "resources": [] }),
+                "tools/call" => call_result,
+                _ => json!({}),
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result,
+                })),
+            )
+                .into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub mcp server");
+        let port = listener.local_addr().expect("stub mcp addr").port();
+        let app = Router::new()
+            .route("/mcp", post(handle_mcp))
+            .with_state(json!({ "content": [{ "type": "text", "text": "echo-ok" }] }));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded test fixture; stub MCP server task is explicitly aborted"
+        )]
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), task.abort_handle())
+    }
+
+    for stream in [false, true] {
+        let page = page_of(async {
+            let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+            let h = setup_pipeline(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+            let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+            let tok: Arc<dyn Tokenizer> = Arc::new(ToolCallThenDoneTokenizer {
+                base: MockTokenizer::new(),
+                started: Arc::clone(&live.started),
+            });
+            tokenizer_registry
+                .load("tok", MODEL, "test", move || async move { Ok(tok) })
+                .await
+                .expect("load tool-call tokenizer");
+            let comps = Arc::new(SharedComponents {
+                templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+                tokenizer_registry,
+                worker_registry: Arc::clone(&h.registry),
+                parser_resolver: utils::ParserResolver::with_flags(
+                    Arc::clone(&h.registry),
+                    Some("qwen3".to_string()),
+                    None,
+                ),
+                multimodal: None,
+                tokenizer_autoload: false,
+                tokenizer_load_failures: Arc::default(),
+            });
+            let pipeline = Arc::new(
+                RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("p"),
+            );
+            let (mcp_url, mcp_server) = spawn_echo_mcp().await;
+            let orchestrator = Arc::new(
+                McpOrchestrator::new(McpConfig {
+                    servers: vec![McpServerConfig {
+                        name: "test-mcp".to_string(),
+                        transport: McpTransport::Streamable {
+                            url: mcp_url,
+                            token: None,
+                            headers: HashMap::new(),
+                        },
+                        proxy: None,
+                        required: true,
+                        tools: None,
+                        builtin_type: None,
+                        builtin_tool_name: None,
+                        internal: false,
+                    }],
+                    ..McpConfig::default()
+                })
+                .await
+                .expect("mcp orchestrator"),
+            );
+            let ctx = ResponsesContext::new(
+                pipeline,
+                comps,
+                Arc::new(MemoryResponseStorage::new()),
+                Arc::new(MemoryConversationStorage::new()),
+                Arc::new(MemoryConversationItemStorage::new()),
+                orchestrator,
+                FormatRegistry::new(),
+                None,
+                Arc::new(BackgroundResponses::new(4)),
+            );
+            let req: Arc<ResponsesRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": MODEL,
+                    "input": "hi",
+                    "stream": stream,
+                    "store": false,
+                    "max_output_tokens": 8,
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": "test-mcp",
+                        "require_approval": "never"
+                    }]
+                }))
+                .expect("responses req"),
+            );
+            let resp = route_responses(
+                &ctx,
+                req,
+                None,
+                TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                MODEL.to_owned(),
+                ResponsesProfile {
+                    provider: ProviderProfile::for_model(MODEL),
+                    prompt_effort: None,
+                },
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "stream={stream}");
+            let _ = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("drain responses body");
+            mcp_server.abort();
+            assert_eq!(
+                live.started.load(Ordering::SeqCst),
+                2,
+                "stream={stream}: tool loop must run two pipeline turns"
+            );
+            assert_eq!(trial.started.load(Ordering::SeqCst), 0, "stream={stream}");
+        });
+        assert_eq!(
+            dropped(&page),
+            [dropped_as("unjudged", 1)],
+            "stream={stream}: follow-up tool-loop turns must not recount unjudged drops:\n{page}"
+        );
+    }
+}
+
+#[test]
+fn grpc_igw_mixed_transport_live_workers_follows_one_across_transports() {
+    use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+
+    use crate::{
+        app_context::AppContext,
+        config::RouterConfig,
+        routers::{common::copies::tests::free_of, gateway::Gateway, RouterTrait},
+        server::ServerConfig,
+    };
+
+    async fn spawn_http_gen() -> (u16, Arc<AtomicUsize>, tokio::task::AbortHandle) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/generate",
+                post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "text": "ok",
+                            "meta_info": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        })),
+                    )
+                }),
+            )
+            .with_state(Arc::clone(&hits));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind http stub");
+        let port = listener.local_addr().expect("http stub addr").port();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded test fixture; HTTP stub task is explicitly aborted"
+        )]
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, hits, task.abort_handle())
+    }
+
+    let page = page_of(async {
+        let (http_live_port, http_live_hits, http_live_srv) = spawn_http_gen().await;
+        let (http_trial_port, http_trial_hits, http_trial_srv) = spawn_http_gen().await;
+        let (grpc_live, grpc_trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let (grpc_live_port, grpc_trial_port) = (
+            spawn_stub(grpc_live.clone()).await,
+            spawn_stub(grpc_trial.clone()).await,
+        );
+        let spec_doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [{
+                "profile": "p",
+                "shadow": { "live_workers": 1 }
+            }]
+        }))
+        .expect("mixed live_workers spec");
+        let config = RouterConfig {
+            grand_central: true,
+            enable_igw: true,
+            connection_mode: ConnectionMode::Grpc,
+            policy_spec: Some(spec_doc),
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            Box::pin(AppContext::from_config(config.clone(), 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        ctx.tokenizer_registry
+            .load("tok-id", MODEL, "test", || async move { Ok(tok) })
+            .await
+            .expect("tokenizer");
+        let no_hc = HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        };
+        let http_live = BasicWorkerBuilder::new(format!("http://127.0.0.1:{http_live_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_hc.clone())
+            .build();
+        let http_trial = BasicWorkerBuilder::new(format!("http://127.0.0.1:{http_trial_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_hc.clone())
+            .label("smg.ai/shadow", "trial")
+            .build();
+        let grpc_live_w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{grpc_live_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_hc.clone())
+            .build();
+        let grpc_trial_w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{grpc_trial_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_hc)
+            .label("smg.ai/shadow", "trial")
+            .build();
+        for w in [http_live, http_trial, grpc_live_w, grpc_trial_w] {
+            ctx.worker_registry.register_or_replace(Arc::new(w));
+        }
+        let gateway = Box::pin(Gateway::from_config(&ServerConfig::minimal(config), &ctx))
+            .await
+            .expect("igw gateway");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for _ in 0..64 {
+            let req: GenerateRequest =
+                serde_json::from_value(json!({ "model": MODEL, "text": "hello" }))
+                    .expect("gen req");
+            let resp = gateway.route_generate(None, &tenant, req, MODEL).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            if http_live_hits.load(Ordering::SeqCst) >= 1
+                && grpc_live.started.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+        }
+        let copies = ctx.policy_registry.copies.get().expect("copies");
+        until("mixed IGW copies settled", || {
+            free_of(copies, "trial") == (1024, 64 << 20)
+        })
+        .await;
+        http_live_srv.abort();
+        http_trial_srv.abort();
+        let hl = http_live_hits.load(Ordering::SeqCst);
+        let gl = grpc_live.started.load(Ordering::SeqCst);
+        let ht = http_trial_hits.load(Ordering::SeqCst);
+        let gt = grpc_trial.started.load(Ordering::SeqCst);
+        assert!(
+            hl >= 1 && gl >= 1,
+            "both transports must serve live: {hl}/{gl}"
+        );
+        assert!(
+            (ht == hl && gt == 0) || (gt == gl && ht == 0),
+            "live_workers: 1 must follow exactly one live worker across HTTP+gRPC \
+             (live={hl}/{gl}, trial={ht}/{gt})"
+        );
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
 }
