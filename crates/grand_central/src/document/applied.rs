@@ -1,6 +1,6 @@
 #[cfg(feature = "in-process")]
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[cfg(feature = "in-process")]
 use smg_worker::identity::basic::Worker;
@@ -15,6 +15,8 @@ use crate::document::spec::{
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
+#[cfg(feature = "in-process")]
+use crate::stages::registry::MembershipClaims;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -27,7 +29,7 @@ use crate::{
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
-    stages::registry::{ClaimTrack, MembershipClaims, StageRegistry},
+    stages::registry::{ClaimTrack, StageRegistry},
 };
 
 #[cfg(feature = "in-process")]
@@ -140,7 +142,10 @@ pub struct AppliedSpec {
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
-    membership_claims: OnceLock<MembershipClaims>,
+    // Kept behind `Option<Arc<_>>` instead of `OnceLock` so `AppliedSpec` stays `Freeze` and
+    // `&AppliedSpec` keeps LLVM `readonly` across virtual calls on the hot path.
+    #[cfg(feature = "in-process")]
+    membership_claims: Option<MembershipClaims>,
     #[cfg(feature = "controller")]
     copies: Option<Box<AppliedSpec>>,
 }
@@ -187,7 +192,8 @@ impl AppliedSpec {
         prior: Option<&mut rustc_hash::FxHashSet<usize>>,
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
-        let track = (!document.plugins.is_empty()).then(|| ClaimTrack::new(prior.as_deref()));
+        let track = (cfg!(feature = "in-process") && !document.plugins.is_empty())
+            .then(|| ClaimTrack::new(prior.as_deref()));
         let purpose = if cfg!(feature = "in-process") {
             BuildFor::Application(&mut checked, track.as_ref())
         } else {
@@ -195,18 +201,21 @@ impl AppliedSpec {
         };
         let built = document.build_for(catalog, denied_headers, purpose)?;
         let digest = digest.map_or_else(|| document.digest(), Ok)?;
-        let spec = Self::of(document, digest, built);
         #[cfg(feature = "in-process")]
-        let spec = spec.naming(document, catalog, denied_headers, checked);
-        let added = track.map_or_default(|track| track.take_added());
+        let mut spec =
+            Self::of(document, digest, built).naming(document, catalog, denied_headers, checked);
+        #[cfg(not(feature = "in-process"))]
+        let mut spec = Self::of(document, digest, built);
         #[cfg(feature = "controller")]
-        let (spec, added) = if let Some(copies) = catalog
+        let mut added = track.as_ref().map(|track| track.take_added());
+        #[cfg(feature = "controller")]
+        if let Some(copies) = catalog
             .states_places_by_frames()
             .then(|| document.for_copies())
             .flatten()
         {
-            let mut added = added;
-            let built = Self::build(&copies, catalog, denied_headers, None, Some(&mut added))?;
+            let mut claims = added.take().unwrap_or_default();
+            let built = Self::build(&copies, catalog, denied_headers, None, Some(&mut claims))?;
             for (at, b) in document.bindings.iter().enumerate() {
                 let Some(shadow) = &b.shadow else {
                     continue;
@@ -226,17 +235,39 @@ impl AppliedSpec {
                     what,
                 });
             }
-            let copies = Some(Box::new(built));
-            (Self { copies, ..spec }, added)
-        } else {
-            (spec, added)
-        };
-        if let Some(shared) = prior {
-            shared.extend(added);
-        } else if !added.is_empty() {
-            let _ = spec.membership_claims.set(Arc::new(added.into()));
+            spec.copies = Some(Box::new(built));
+            if !document.plugins.is_empty() {
+                added = Some(claims);
+            }
+        }
+        #[cfg(feature = "controller")]
+        if let Some(added) = added {
+            spec.finish_claims(added, prior);
+        }
+        #[cfg(not(feature = "controller"))]
+        if let Some(track) = track {
+            spec.finish_claims(track.take_added(), prior);
         }
         Ok(spec)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_claims(
+        &mut self,
+        added: rustc_hash::FxHashSet<usize>,
+        prior: Option<&mut rustc_hash::FxHashSet<usize>>,
+    ) {
+        if let Some(shared) = prior {
+            shared.extend(added);
+        } else {
+            #[cfg(feature = "in-process")]
+            {
+                self.membership_claims = Some(Arc::new(added.into()));
+            }
+            #[cfg(not(feature = "in-process"))]
+            let _ = self;
+        }
     }
 
     /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership claims. A
@@ -248,7 +279,7 @@ impl AppliedSpec {
         &self,
     ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
     {
-        let claims = Arc::clone(self.membership_claims.get_or_init(Arc::default));
+        let claims = self.membership_claims.clone().unwrap_or_default();
         move |doc, catalog, denied| {
             // Held across the build, so only the first of two overlapping builds claims a plugin.
             Self::build(doc, catalog, denied, None, Some(&mut claims.lock()))
@@ -324,7 +355,8 @@ impl AppliedSpec {
             refusals: Arc::new(Refusals::of(document)),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
-            membership_claims: OnceLock::new(),
+            #[cfg(feature = "in-process")]
+            membership_claims: None,
             #[cfg(feature = "controller")]
             copies: None,
         }
@@ -417,7 +449,8 @@ impl AppliedSpec {
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
-            membership_claims: OnceLock::new(),
+            #[cfg(feature = "in-process")]
+            membership_claims: None,
             #[cfg(feature = "controller")]
             copies: None,
         }

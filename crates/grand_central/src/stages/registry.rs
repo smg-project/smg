@@ -53,6 +53,7 @@ pub(crate) type PickerFactory =
     dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
+#[cfg(feature = "in-process")]
 pub(crate) type MembershipClaims = Arc<parking_lot::Mutex<rustc_hash::FxHashSet<usize>>>;
 
 /// Holds prior membership claims and collects new ones until the build commits.
@@ -63,6 +64,8 @@ pub(crate) struct ClaimTrack(
 );
 
 impl ClaimTrack {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn new(prior: Option<&rustc_hash::FxHashSet<usize>>) -> Arc<Self> {
         Arc::new(Self(prior.cloned().unwrap_or_default(), Default::default()))
     }
@@ -72,6 +75,8 @@ impl ClaimTrack {
         !self.0.contains(&plugin_id) && self.1.lock().insert(plugin_id)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn take_added(&self) -> rustc_hash::FxHashSet<usize> {
         std::mem::take(&mut *self.1.lock())
     }
