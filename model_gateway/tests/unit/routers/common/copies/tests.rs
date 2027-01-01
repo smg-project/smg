@@ -1,4 +1,18 @@
-use super::{Arc, Copies, LiveMirror};
+use super::{watch, Arc, Copies, Duration, GrpcCopy, LiveMirror, Placed, SemaphorePermit};
+
+pub(crate) async fn send_grpc_with_fallback(
+    copies: &Copies,
+    placed: &Placed,
+    grpc: GrpcCopy,
+    sticky: Option<String>,
+    bytes: SemaphorePermit<'static>,
+    cut_rx: watch::Receiver<bool>,
+    fallback: Duration,
+) -> Result<(), &'static str> {
+    copies
+        .send_grpc(placed, grpc, sticky, bytes, cut_rx, fallback)
+        .await
+}
 
 /// The places and the bytes that no copy to the set that a `shadow` names by `labels` holds.
 pub(crate) fn free(copies: &Copies) -> (usize, usize) {

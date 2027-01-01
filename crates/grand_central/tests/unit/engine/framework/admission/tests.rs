@@ -7418,3 +7418,106 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
     );
     drop((empty0, lim0, list1, lim1));
 }
+
+#[test]
+fn swept_as_defers_only_previously_staffed_rooms_outside_asked() {
+    use super::{BandTerms, DeferredDrops};
+
+    for early in [false, true] {
+        let entries = BandEntries::of([BandTerms {
+            bands: (i32::MIN, -1),
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            ..BandTerms::default()
+        }]);
+        let hold = Hold {
+            enforce: true,
+            share: 1.0,
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            retry_after_s: (1, 2),
+            entries,
+        };
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "batch",
+            (i32::MIN, -1),
+            vec![queued_and_sent(4.0)],
+            hold,
+            [0],
+        );
+        let clock = DecisionClock::new();
+        let now = Instant::now();
+
+        let asked_worker = ready_worker("http://swept-asked-w0:8000", "asked-model");
+        let asked_id = worker_id(&*asked_worker);
+        let asked_list: Arc<[Arc<dyn Worker>]> = Arc::from([asked_worker]);
+        let asked_lim = admitted.load_limits(0, "asked-model").expect("asked room");
+        let asked_num = asked_lim.number();
+        let mut drops = DeferredDrops::default();
+        let _ = admitted.staffed_into_pools(
+            &asked_lim,
+            &[Some((0, (&asked_list, None, &[asked_id], None, 0)))],
+            None,
+            (&clock, now, true),
+            &mut drops,
+            (|_| true, |_| {}),
+        );
+        drop((asked_lim, asked_list, drops));
+
+        let (models, asked) = admitted.models(true);
+        assert!(models.contains("asked-model"));
+        assert!(asked.contains(&asked_num));
+
+        let new_worker = ready_worker("http://swept-new-w0:8000", "new-model");
+        let new_id = worker_id(&*new_worker);
+        let new_list: Arc<[Arc<dyn Worker>]> = Arc::from([new_worker]);
+        let new_lim = admitted.load_limits(0, "new-model").expect("new room");
+        let mut drops = DeferredDrops::default();
+        let _ = admitted.staffed_into_pools(
+            &new_lim,
+            &[Some((0, (&new_list, None, &[new_id], None, 0)))],
+            None,
+            (&clock, now, true),
+            &mut drops,
+            (|_| true, |_| {}),
+        );
+        drop((new_lim, new_list, drops));
+
+        let unstaffed_list: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+        let unstaffed_lim = admitted
+            .load_limits(0, "unstaffed-model")
+            .expect("unstaffed room");
+        let mut drops = DeferredDrops::default();
+        let _ = admitted.staffed_into_pools(
+            &unstaffed_lim,
+            &[Some((0, (&unstaffed_list, None, &[], None, 0)))],
+            None,
+            (&clock, now, true),
+            &mut drops,
+            (|_| true, |_| {}),
+        );
+        drop((unstaffed_lim, unstaffed_list, drops));
+
+        let (deferred, faults) = admitted.swept_as(early, Some(&asked), &clock, now);
+        assert_eq!(faults, 0);
+        drop(deferred);
+        assert_eq!(
+            admitted.retained_rooms(),
+            (1, 1, 1),
+            "early: {early}: only unasked staffed room survives"
+        );
+        assert!(admitted.published_room(0, "asked-model").is_none());
+        assert!(admitted.published_room(0, "unstaffed-model").is_none());
+        assert!(admitted.published_room(0, "new-model").is_some());
+
+        let (deferred, faults) = admitted.swept_as(early, None, &clock, now);
+        assert_eq!(faults, 0);
+        drop(deferred);
+        assert_eq!(
+            admitted.retained_rooms(),
+            (0, 0, 0),
+            "early: {early}: None retires remaining staffed room unconditionally"
+        );
+    }
+}

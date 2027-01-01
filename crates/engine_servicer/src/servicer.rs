@@ -481,9 +481,17 @@ async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
 }
 
 async fn await_handshake_release(path: &str, bound: Duration) -> bool {
+    await_release_while(path, bound, || std::fs::metadata(path).is_ok()).await
+}
+
+pub(crate) async fn await_release_while(
+    path: &str,
+    bound: Duration,
+    held: impl Fn() -> bool,
+) -> bool {
     let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
-    while std::fs::metadata(path).is_ok() {
+    while held() {
         if tokio::time::Instant::now() >= deadline {
             warn!(path, "the IPC endpoint file outlived the servicer's stop");
             return false;

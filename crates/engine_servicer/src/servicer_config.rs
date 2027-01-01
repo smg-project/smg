@@ -159,9 +159,9 @@ fn is_invalid_ipc(addr: &str) -> bool {
         let n = p.file_name();
         let bad = n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
         #[cfg(unix)]
-        let fit = |q: &std::path::Path| SocketAddr::from_pathname(q).is_err();
+        let unbindable = |q: &std::path::Path| SocketAddr::from_pathname(q).is_err();
         #[cfg(unix)]
-        let bad = bad || fit(p) || fit(&p.with_file_name(".smg-0"));
+        let bad = bad || unbindable(p) || unbindable(&p.with_file_name(".smg-0"));
         bad
     })
 }
