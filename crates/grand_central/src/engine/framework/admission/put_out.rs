@@ -1137,44 +1137,90 @@ impl LoadLimits {
                 reopened.set(l.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged()));
                 false
             };
-            if let Some(l) = hit.as_deref().filter(|l| probe(l, false).is_some()) {
-                return reopen(l);
-            }
-            let guard_state = (listed.sent_on(0), listed.live_guards());
-            let Some(seen) = probe(listed, true) else {
-                return false;
-            };
-            if probe(listed, false).is_some() {
-                return reopen(listed);
-            }
-            // The last look can close a pool by panic, drop a worker, or overlap a restate.
-            let (last, unbook) = self.lacking_checked(level);
-            unbook.then(|| deferred.set(true));
-            let valid = seen.iter().enumerate().all(|(pool, slot)| {
-                let Some((w, turn)) = slot else {
-                    return true;
-                };
-                if pool == 0 && (listed.sent_on(0), listed.live_guards()) != guard_state {
-                    return false;
-                }
-                let ([requests, ..], on) = self.frees_on(listed, pool);
-                let Some(s) =
-                    on.filter(|s| requests != 0 && std::ptr::eq(Arc::as_ptr(s), w.as_ptr()))
-                else {
-                    return false;
-                };
-                let over = s.load.over.load(SeqCst);
+            let live_turn = |pool: usize, s: &Since| {
+                let (now, over) = (s.load.restating.load(SeqCst), s.load.over.load(SeqCst));
                 let lacks = lacking & (1 << pool) != 0;
-                s.load.restating.load(SeqCst) == *turn
+                (now & 1 == 0
                     && !s.load.load_panicked.load(SeqCst)
                     && over & (super::NOT_READY | super::RETIRED) == 0
-                    && !(lacks && has_room(over & self.queue_rules, level))
-            });
-            if unbook || last != lacking || !valid {
-                return false;
+                    && !(lacks && has_room(over & self.queue_rules, level)))
+                .then_some(now)
+            };
+            let probe_free = |l: &Listed| {
+                for _ in 0..4 {
+                    let before = [0, 1].map(|pool| {
+                        if pools & (1 << pool) == 0 {
+                            return None;
+                        }
+                        self.frees_on(l, pool)
+                            .1
+                            .map(|s| s.load.restating.load(SeqCst))
+                    });
+                    if probe(l, false).is_some() {
+                        return true;
+                    }
+                    let mut moved = false;
+                    let ok = before.iter().enumerate().all(|(pool, turn)| {
+                        let Some(turn) = turn else {
+                            return true;
+                        };
+                        let Some(now) = self.frees_on(l, pool).1.and_then(|s| live_turn(pool, &s))
+                        else {
+                            return false;
+                        };
+                        moved |= now != *turn;
+                        true
+                    });
+                    if !ok || !moved {
+                        return false;
+                    }
+                }
+                false
+            };
+            if let Some(l) = hit.as_deref().filter(|l| probe_free(l)) {
+                return reopen(l);
             }
-            armed_pools.set(pools);
-            true
+            for _ in 0..4 {
+                let guard_state = (listed.sent_on(0), listed.live_guards());
+                let Some(seen) = probe(listed, true) else {
+                    return false;
+                };
+                if probe_free(listed) {
+                    return reopen(listed);
+                }
+                // The last look can close a pool by panic, drop a worker, or overlap a restate.
+                let (last, unbook) = self.lacking_checked(level);
+                unbook.then(|| deferred.set(true));
+                if unbook || last != lacking {
+                    return false;
+                }
+                let mut moved = false;
+                let valid = seen.iter().enumerate().all(|(pool, slot)| {
+                    let Some((w, turn)) = slot else {
+                        return true;
+                    };
+                    if pool == 0 && (listed.sent_on(0), listed.live_guards()) != guard_state {
+                        return false;
+                    }
+                    let ([requests, ..], on) = self.frees_on(listed, pool);
+                    let Some(now) = on
+                        .filter(|s| requests != 0 && std::ptr::eq(Arc::as_ptr(s), w.as_ptr()))
+                        .and_then(|s| live_turn(pool, &s))
+                    else {
+                        return false;
+                    };
+                    moved |= now != *turn;
+                    true
+                });
+                if !valid {
+                    return false;
+                }
+                if !moved {
+                    armed_pools.set(pools);
+                    return true;
+                }
+            }
+            false
         };
         let Some(out) = list.put_out_with(floor, band, serves, holds, |out| {
             reopened.set(out.arm_preempt_reopen(level, armed_pools.get()));

@@ -631,6 +631,173 @@ fn a_concurrent_report_during_final_probe_raising_load_past_ceiling_stops_preemp
 }
 
 #[test]
+fn a_concurrent_falling_report_during_final_probe_reopens_without_evicting() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::{engine::framework::admission::put_out::PutOut, stages::cost_terms::LoadField};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ],
+        4.0,
+        Some(&tally),
+    );
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    let mut initial = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial.loads[0].num_running_reqs = 3;
+    initial.sampled_at = Some(start);
+    let initial_snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), initial)]);
+    room.staffed(&initial_snapshot, start);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, victim), "victim booking fills ceiling 4");
+    assert!(
+        !room.load_limits.open_at(0),
+        "closed at running 3 + booking 1 == ceiling 4"
+    );
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let reported_at = start + Duration::from_secs(1);
+    let mut fallen = one_rank_load_reqs_only(0, 0.0, 0.0);
+    fallen.loads[0].num_running_reqs = 2;
+    fallen.sampled_at = Some(reported_at);
+    let snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), fallen)]);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            at_the_reopen(move || {
+                room.admitted.reported(&snapshot, &room.clock, reported_at);
+                mark.set(true);
+            });
+        });
+    });
+    let outcome = room.load_limits.put_out_checked((0, false), None, true);
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(
+        fired.get(),
+        "the concurrent report must run inside the final holds probe"
+    );
+    assert_eq!(
+        outcome,
+        PutOut::Reopened(None),
+        "a falling report from 3 to 2 (3/4, above 50% mark) during final probe must reopen without evicting"
+    );
+    assert!(
+        room.load_limits.open_at(0),
+        "worker must reopen at running 2 + booking 1 == 3/4"
+    );
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "the victim stayed listed"
+    );
+}
+
+#[test]
+fn a_concurrent_unchanged_report_during_final_probe_still_evicts() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::{engine::framework::admission::put_out::PutOut, stages::cost_terms::LoadField};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ],
+        4.0,
+        Some(&tally),
+    );
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    let mut initial = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial.loads[0].num_running_reqs = 3;
+    initial.sampled_at = Some(start);
+    let initial_snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), initial)]);
+    room.staffed(&initial_snapshot, start);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, victim), "victim booking fills ceiling 4");
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let reported_at = start + Duration::from_secs(1);
+    let mut same = one_rank_load_reqs_only(0, 0.0, 0.0);
+    same.loads[0].num_running_reqs = 3;
+    same.sampled_at = Some(reported_at);
+    let snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), same)]);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            at_the_reopen(move || {
+                room.admitted.reported(&snapshot, &room.clock, reported_at);
+                mark.set(true);
+            });
+        });
+    });
+    let outcome = room.load_limits.put_out_checked((0, false), None, true);
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(
+        fired.get(),
+        "the concurrent report must run inside the final holds probe"
+    );
+    assert_eq!(
+        outcome,
+        PutOut::Evicted(-50),
+        "an unchanged report keeping load at 4/4 during final probe must still evict"
+    );
+    assert!(
+        !room
+            .load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "the victim was evicted"
+    );
+}
+
+#[test]
 fn hysteresis_reopen_survives_overlapping_restate_without_evicting() {
     use std::{sync::Barrier, thread};
 
