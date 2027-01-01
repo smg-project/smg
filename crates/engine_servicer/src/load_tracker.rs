@@ -12,6 +12,8 @@ use std::{
 
 use engine_zmq_client::LoadSignal;
 use rustc_hash::FxHashMap;
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::servicer::WireState;
@@ -152,6 +154,8 @@ pub(crate) struct LoadTracker {
     epoch: Instant,
     /// Bumped after every write here: a stream reads when figures may have moved.
     signal: LoadSignal,
+    #[cfg(test)]
+    before_submitted_lock: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 #[cfg(test)]
@@ -168,6 +172,8 @@ impl LoadTracker {
             pending_count: AtomicUsize::new(0),
             epoch: Instant::now(),
             signal,
+            #[cfg(test)]
+            before_submitted_lock: Mutex::default(),
         }
     }
 
@@ -180,6 +186,17 @@ impl LoadTracker {
     }
 
     pub(crate) fn submitted_queued(&self, rank: i32, request_id: &Arc<str>, tokens: QueuedTokens) {
+        #[cfg(test)]
+        {
+            let tx = self
+                .before_submitted_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+        }
         let mut guard = self.lock();
         let inner = &mut *guard;
         let seq = inner.pending_head + inner.pending.len() as u64;
@@ -401,6 +418,34 @@ impl LoadTracker {
     #[cfg(test)]
     pub(crate) fn lock_for_test(&self) -> impl Drop + '_ {
         self.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_submitted_lock_for_test(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        *self
+            .before_submitted_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_intervals(&self, rank: i32) -> Vec<(f64, f64)> {
+        self.lock().ranks.get(&rank).map_or_default(|figures| {
+            figures
+                .prefills
+                .iter()
+                .map(|entry| (entry.start, entry.end))
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn now_secs(&self) -> f64 {
+        Instant::now()
+            .saturating_duration_since(self.epoch)
+            .as_secs_f64()
     }
 }
 

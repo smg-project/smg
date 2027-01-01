@@ -8150,7 +8150,7 @@ async fn fallback_prefill_probe_arms_before_submitted_queued_lock_wait() {
     let mut h = harness(off_model, None).await;
     let loads = &h.server.state.shared.loads;
 
-    for id in ["lock-1", "lock-2"] {
+    for (i, id) in ["lock-1", "lock-2"].into_iter().enumerate() {
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let state = Arc::clone(&h.server.state);
@@ -8161,13 +8161,19 @@ async fn fallback_prefill_probe_arms_before_submitted_queued_lock_wait() {
         });
         locked_rx.recv().unwrap();
 
+        let entered_rx = loads.before_submitted_lock_for_test();
         let req_fut = h.client.generate(generate_request(id, true, Vec::new()));
         let release_fut = async {
-            wait_until(|| h.server.active_requests() == 1).await;
+            entered_rx
+                .bounded()
+                .await
+                .expect("submitted_queued reached lock");
             tokio::time::sleep(Duration::from_millis(60)).await;
+            let released_at = loads.now_secs();
             release_tx.send(()).unwrap();
+            released_at
         };
-        let (response, ()) = tokio::join!(req_fut, release_fut);
+        let (response, released_at) = tokio::join!(req_fut, release_fut);
         holder.join().unwrap();
 
         let mut stream = response.unwrap().into_inner();
@@ -8195,6 +8201,18 @@ async fn fallback_prefill_probe_arms_before_submitted_queued_lock_wait() {
             .unwrap();
         while stream.message().bounded().await.unwrap().is_some() {}
         wait_until(|| h.server.active_requests() == 0 && loads.pending() == 0).await;
+
+        let intervals = loads.prefill_intervals(0);
+        assert_eq!(
+            intervals.len(),
+            i + 1,
+            "{id}: expected a distinct prefill interval for each sequential probe"
+        );
+        let (start, end) = intervals[i];
+        assert!(
+            start < released_at && end > released_at,
+            "{id}: probe [{start:.6}, {end:.6}] must span lock release at {released_at:.6}"
+        );
     }
 
     assert_eq!(
