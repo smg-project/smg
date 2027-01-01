@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Condvar, Mutex, PoisonError,
+        mpsc, Mutex,
     },
     time::Duration,
 };
@@ -160,49 +160,21 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     let lanes_own: Vec<u32> = order.iter().map(|(w, _)| *w).collect();
     assert_eq!(lanes_own, vec![0, 0, 1, 1, 0, 1]);
 
-    #[derive(Default)]
-    struct Gate {
-        entered: bool,
-        lane0_done: bool,
-        release: bool,
-    }
-    struct NotifyDone<'a>(&'a (Mutex<Gate>, Condvar));
-    impl Drop for NotifyDone<'_> {
-        fn drop(&mut self) {
-            let (lock, cvar) = self.0;
-            super::lock(lock).lane0_done = true;
-            cvar.notify_all();
-        }
-    }
-    struct ReleaseLane0<'a>(&'a (Mutex<Gate>, Condvar));
-    impl Drop for ReleaseLane0<'_> {
-        fn drop(&mut self) {
-            let (lock, cvar) = self.0;
-            super::lock(lock).release = true;
-            cvar.notify_all();
-        }
-    }
-
-    let gate = (Mutex::new(Gate::default()), Condvar::new());
     let stolen = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        let (pool, gate) = (&pool, &gate);
+        let pool = &pool;
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         scope.spawn(move || {
-            let _done = NotifyDone(gate);
+            let mut gate = Some((entered_tx, release_rx));
             pool.run_lane(
                 0,
                 &mut (
                     |claimed: Claimed<'_, Vec<u32>>, event: u32| {
-                        let (lock, cvar) = gate;
-                        let mut g = super::lock(lock);
-                        if !g.entered {
-                            g.entered = true;
-                            cvar.notify_all();
-                            g = cvar
-                                .wait_while(g, |g| !g.release)
-                                .unwrap_or_else(PoisonError::into_inner);
+                        if let Some((entered, release)) = gate.take() {
+                            let _ = entered.send(());
+                            let _ = release.recv();
                         }
-                        drop(g);
                         claimed.state.get_or_insert_with(Vec::new).push(event);
                     },
                     || Control::Continue,
@@ -210,15 +182,11 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
                 ),
             );
         });
-        let _release = ReleaseLane0(gate);
-        let entered = {
-            let (lock, cvar) = gate;
-            let g = cvar
-                .wait_while(super::lock(lock), |g| !g.entered && !g.lane0_done)
-                .unwrap_or_else(PoisonError::into_inner);
-            g.entered
-        };
-        assert!(entered, "lane 0 exited before entering apply");
+        // Lane 0 enters apply only after `serve` has set its stealable bit and unlocked its ready
+        // list, so lane 1 can steal once this wait returns; `serving` is stored before both.
+        entered_rx
+            .recv()
+            .expect("lane 0 exited before entering apply");
         pool.run_lane(
             1,
             &mut (
@@ -234,6 +202,7 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
             !pool.has_stealable(),
             "stealing the last ready worker must clear the victim's stealable bit"
         );
+        drop(release_tx);
     });
     let metrics = pool.metrics();
     assert_eq!(metrics.steals, 1, "{metrics:?}");
