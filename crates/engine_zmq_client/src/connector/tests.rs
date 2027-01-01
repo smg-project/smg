@@ -6650,3 +6650,40 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
     );
     assert!(validated > 0);
 }
+
+#[tokio::test]
+async fn deferred_waiting_excluded_from_exposed_waiting_but_blocks_false_idle_and_guides_dp() {
+    let (client, mut engines, _ns) = connect_ranks(2, false).await;
+
+    let load = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                num_skipped_waiting_reqs: 4,
+                kv_cache_usage: 0.35,
+            }),
+            ..Default::default()
+        },
+        0.35,
+    )
+    .await;
+    assert_eq!(load.num_waiting, 0);
+    assert_eq!(load.num_skipped_waiting, 4);
+    assert_eq!(
+        load.active_kv_usage, None,
+        "deferred waiting requests must not confirm rank idle"
+    );
+
+    // An unpinned request still prefers the sibling rank with zero deferred work.
+    let _stream = unpinned_request_lands_on(&client, &mut engines[1], "unpinned").await;
+
+    // Once deferred waiting drains, rank 0 confirms idle cleanly.
+    let drained = send_idle_kv(&mut engines[0], &client, 0.31).await;
+    assert_eq!(drained.num_waiting, 0);
+    assert_eq!(drained.num_skipped_waiting, 0);
+    assert_eq!(drained.active_kv_usage, Some(0.0));
+}

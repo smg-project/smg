@@ -163,6 +163,8 @@ def _scheduler_load_from_stats(rank, stats, *, capacity, max_running, trackers=N
     running = getattr(stats, "num_running_reqs", None)
     waiting = getattr(stats, "num_waiting_reqs", None)
     skipped = getattr(stats, "num_skipped_waiting_reqs", 0)
+    if skipped is None:
+        skipped = 0
     try:
         usage = float(getattr(stats, "kv_cache_usage", None))
     except (TypeError, ValueError, OverflowError):
@@ -173,9 +175,10 @@ def _scheduler_load_from_stats(rank, stats, *, capacity, max_running, trackers=N
         or not 0.0 <= usage <= 1.0
     ):
         return None
-    waiting += skipped
+    # vLLM V1 already excludes deferred requests (e.g. WAITING_FOR_REMOTE_KVS) from
+    # num_waiting_reqs and counts them separately in num_skipped_waiting_reqs.
     total = running + waiting
-    if waiting > MAX_INT32 or total > MAX_INT32:
+    if total > MAX_INT32:
         return None
 
     estimate = trackers.estimate(waiting, rank=rank) if trackers is not None else None
