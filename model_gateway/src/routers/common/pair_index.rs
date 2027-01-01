@@ -231,6 +231,44 @@ impl PdPairIndex {
     }
 }
 
+/// Remembers up to two recent decode-list answers by partner-list identity and key.
+pub(crate) struct LastList<'a, K, T>([Option<(&'a Workers, K, T)>; 2]);
+
+impl<'a, K: Copy + PartialEq, T: Copy> LastList<'a, K, T> {
+    pub(crate) const fn new() -> Self {
+        Self([None, None])
+    }
+
+    pub(crate) fn get(&mut self, list: &Workers, key: K) -> Option<T> {
+        for slot in 0..2 {
+            let Some((asked, of, answer)) = self.0[slot] else {
+                continue;
+            };
+            if Arc::ptr_eq(asked, list) && of == key {
+                if slot == 1 {
+                    self.0.swap(0, 1);
+                }
+                return Some(answer);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn set(&mut self, list: &'a Workers, key: K, answer: T) {
+        self.0[1] = self.0[0];
+        self.0[0] = Some((list, key, answer));
+    }
+
+    pub(crate) fn get_or_ask(&mut self, list: &'a Workers, key: K, ask: impl FnOnce() -> T) -> T {
+        if let Some(answer) = self.get(list, key) {
+            return answer;
+        }
+        let answer = ask();
+        self.set(list, key, answer);
+        answer
+    }
+}
+
 fn pairing_keys(pool: &[Arc<dyn Worker>]) -> Vec<String> {
     let mut keys: Vec<String> = pool.iter().map(|w| w.pd_pairing().key()).collect();
     keys.sort();
