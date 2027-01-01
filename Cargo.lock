@@ -4794,7 +4794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "smg-worker",
+ "smg-worker-types",
  "tikv-jemallocator",
  "tokio",
  "tracing",
@@ -7421,7 +7421,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smg-mcp",
- "smg-worker",
+ "smg-worker-types",
  "str0m",
  "thiserror 2.0.21",
  "tokio",
@@ -7940,7 +7940,7 @@ dependencies = [
  "schemars 1.2.2",
  "serde",
  "serde_json",
- "serde_with",
+ "smg-worker-types",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -7952,6 +7952,21 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "wfaas",
+]
+
+[[package]]
+name = "smg-worker-types"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bitflags 2.13.2",
+ "dashmap",
+ "rustc-hash",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "url",
 ]
 
 [[package]]

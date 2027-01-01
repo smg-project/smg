@@ -139,7 +139,7 @@ fn no_feature_links_anything_that_links_the_protocol_crate() -> Outcome<()> {
 }
 
 #[test]
-fn the_default_feature_set_is_empty_and_its_layer_is_six_crates() -> Outcome<()> {
+fn the_default_feature_set_is_empty_and_its_layer_is_worker_types() -> Outcome<()> {
     let metadata = cargo_metadata()?;
     assert_eq!(this_package(&metadata)?["features"]["default"], json!([]));
     let mut layer = members(&metadata)?
@@ -147,17 +147,7 @@ fn the_default_feature_set_is_empty_and_its_layer_is_six_crates() -> Outcome<()>
         .ok_or("the workspace has no smg-worker")?
         .default_layer;
     layer.sort();
-    assert_eq!(
-        layer,
-        [
-            "bitflags",
-            "schemars",
-            "serde",
-            "serde_json",
-            "serde_with",
-            "url"
-        ]
-    );
+    assert_eq!(layer, ["smg-worker-types"]);
     Ok(())
 }
 

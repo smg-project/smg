@@ -3,13 +3,14 @@
 Everything SMG knows about a worker, in one crate.
 
 A **worker** is one serving process the gateway routes to. This crate holds
-what a worker is on the wire, and the runtime a process needs to host
-workers. The wire types are the default layer: a crate that only reads or
-writes them links six crates and nothing else. The runtime sits behind the
-`runtime` feature: the worker itself, the registry, the connection to its
-engine, health, load monitoring, the KV event collector, the job queue and
-metrics. The gateway hosts the runtime. Other crates of the workspace take the
-layer they need.
+the worker runtime and re-exports the pure wire types defined in
+`smg-worker-types`. The wire types are the default layer: a crate that only
+reads or writes them can depend on `smg-worker-types` directly (six crates
+and no build script) or re-export them through `smg-worker` without enabling
+any features. The runtime sits behind the `runtime` feature: the worker
+itself, the registry, the connection to its engine, health, load monitoring,
+the KV event collector, the job queue and metrics. The gateway hosts the
+runtime. Other crates of the workspace take the layer they need.
 
 What it holds:
 
@@ -64,21 +65,22 @@ The default feature set is empty, so every other layer is asked for by name.
 
 | Feature | What it adds | Turns on | Pulls in | Who needs it |
 |---|---|---|---|---|
-| none | The wire types, the settings and label vocabulary, a worker's address, the overload thresholds and the port between the KV event collector and a host's sink. | | `bitflags`, `schemars`, `serde`, `serde_json`, `serde_with`, `url` | A crate that only reads or writes the types. `openai-protocol` re-exports them. |
-| `axum` | The HTTP responses of the admin types. | | `axum` | A crate that answers the admin API. |
-| `metrics` | What the worker's metric writers share with a host's: the bounded label set, the one set of model labels and the handles a record keeps. | | `dashmap`, `rustc-hash` | A crate with metric writers of its own. `smg-external-router` is one. |
+| none | The re-exported wire types from `smg-worker-types`, the transport dial types, registration settings and the KV-event sink trait. | | `smg-worker-types` | A crate that only reads or writes worker wire types through `smg-worker`. `openai-protocol` depends on `smg-worker-types` directly. |
+| `axum` | The HTTP responses of the admin types. | `smg-worker-types/axum` | `axum` | A crate that answers the admin API. |
+| `metrics` | What the worker's metric writers share with a host's: the bounded label set, the one set of model labels and the handles a record keeps. | `smg-worker-types/metrics` | | A crate with metric writers of its own. `smg-external-router` depends on `smg-worker-types/metrics` directly. |
 | `proto` | `common_proto`: the Rust types of `proto/common.proto`. The build then runs `protoc`. | | `prost`, `prost-build` | A crate that speaks gRPC to an engine. `smg-grpc-client` is one. |
-| `runtime` | The worker runtime: the worker and its builder, the registry, health, the load monitor, the metric writers, the engine handle, the collector and apply rules for KV cache events, and the job queue. | `metrics`, `proto` | `anyhow`, `arc-swap`, `async-trait`, `blake3`, `chrono`, `futures`, `kv-index`, `metrics`, `metrics-exporter-prometheus`, `metrics-util`, `once_cell`, `openmetrics-parser`, `parking_lot`, `quanta`, `reqwest`, `rustls`, `thiserror`, `tokio`, `tonic`, `tracing`, `uuid`, `webpki-roots` | The process that hosts the workers. The gateway is one. |
+| `runtime` | The worker runtime: the worker and its builder, the registry, health, the load monitor, the metric writers, the engine handle, the collector and apply rules for KV cache events, and the job queue. | `metrics`, `proto` | `anyhow`, `arc-swap`, `async-trait`, `blake3`, `chrono`, `dashmap`, `futures`, `kv-index`, `metrics`, `metrics-exporter-prometheus`, `metrics-util`, `once_cell`, `openmetrics-parser`, `parking_lot`, `quanta`, `reqwest`, `rustc-hash`, `rustls`, `serde`, `serde_json`, `thiserror`, `tokio`, `tonic`, `tracing`, `url`, `uuid`, `webpki-roots` | The process that hosts the workers. The gateway is one. |
 | `test-util` | `test_support`: what a test builds its workers with, a scripted engine among it. It also opens the test readers and hooks of the registry, the series store, the label interner, the KV event collector and the job queue. | `runtime` | `tonic-prost` | The tests of a crate that hosts the runtime. |
-| `workflow` | `workflow`: the worker side of the workflows a host runs over its workers. A removal in registry order selects and drains workers, then removes them from the registry. In door order it selects workers and waits for them to settle between the host's drain and removal. It also holds a local worker's detection and creation at registration (connection and runtime detection, metadata and data-parallel reads, then the worker objects), the data the steps pass along, and the host trait they read. | `runtime` | `wfaas` | A host that registers or removes workers by a workflow. The gateway is one. |
+| `workflow` | `workflow`: the worker side of the workflows a host runs over its workers on the workflow engine. A removal in registry order selects and drains workers, then removes them from the registry. In door order it selects workers and waits for them to settle between the host's drain and removal. It also holds a local worker's detection and creation at registration (connection and runtime detection, metadata and data-parallel reads, then the worker objects), the data the steps pass along, and the host trait they read. | `runtime` | `bitflags`, `wfaas` | A host that registers or removes workers by a workflow. The gateway is one. |
 
-"Turns on" names other features of this crate. "Pulls in" names the crates a
+"Turns on" names other features of this crate (or of `smg-worker-types`). "Pulls in" names the crates a
 feature adds to the build. `runtime` turns on `proto`, so the build of a host
 runs `protoc` too.
 
-A test, `tests/default_layer.rs`, holds the first row at six crates. It also
-keeps every layer from linking `openai-protocol`: that crate depends on this
-one, and cargo refuses a cycle.
+A test, `tests/default_layer.rs`, holds the first row at `smg-worker-types`
+alone (`crates/worker_types/tests/default_layer.rs` holds `smg-worker-types`
+at its six crates). Both also keep every layer from linking `openai-protocol`:
+that crate depends on `smg-worker-types`, and cargo refuses a cycle.
 
 ## A host's first steps
 

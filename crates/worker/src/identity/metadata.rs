@@ -4,7 +4,6 @@ use crate::{
     health::overload::OverloadThresholds,
     identity::{
         basic::{card_by_name, index_card_names, shared_card_provider},
-        endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
     labels::{MediaRefSchemes, PeerPrefix, DECLARED_PROVIDER_LABEL},
@@ -13,7 +12,7 @@ use crate::{
     pd::pairing::PdPairing,
     worker::{
         ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
-        ProviderType, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
+        ProviderType, TagVocabulary, WorkerSpec, WorkerType,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -164,98 +163,19 @@ impl DecodingLabels {
     }
 }
 
-/// Why a keyed gRPC worker that asks for TLS is refused.
-pub const KEYED_GRPC_NEEDS_TLS: &str =
-    "the gRPC worker channel does not support authenticated TLS.";
-
-/// A keyed gRPC worker must explicitly select the plaintext worker channel.
-pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
-    "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
-
-pub(crate) const KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL: &str =
-    "a keyed gRPC worker over TLS needs an explicit lowercase grpcs:// URL.";
-
-pub(crate) const KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS: &str =
-    "a keyed gRPC worker needs an explicit lowercase grpcs:// (TLS) or grpc:// (clear text) URL.";
-
-pub(crate) const KEYED_GRPC_TLS_DOWNGRADE: &str =
-    "a keyed gRPC worker with a grpcs:// URL cannot dial a plaintext target.";
-
-pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
-
-#[derive(Clone, Default)]
-pub(crate) struct WorkerKeyCheck {
-    original: Option<Arc<str>>,
-    refusal: Option<&'static str>,
-}
-
-impl WorkerKeyCheck {
-    pub(crate) fn discovered_at(address: &str) -> Self {
-        Self {
-            original: Some(Arc::from(address)),
-            refusal: None,
-        }
-    }
-
-    pub(crate) fn validate_with_tls(&mut self, spec: &mut WorkerSpec, supports_tls: bool) {
-        // A withheld discovery key leaves only its refusal until a caller supplies a new key.
-        let Some(key) = spec.api_key.as_deref() else {
-            return;
-        };
-        let mode = spec.key_transport();
-        self.refusal = self.check_with_tls(spec, mode, key, supports_tls).err();
-        if (mode == ConnectionMode::Grpc && key.is_empty())
-            || (self.original.is_some() && self.refusal.is_some())
-        {
-            spec.api_key = None;
-        }
-    }
-
-    pub(crate) fn check_with_tls(
-        &self,
-        spec: &WorkerSpec,
-        mode: ConnectionMode,
-        key: &str,
-        supports_tls: bool,
-    ) -> Result<(), &'static str> {
-        if mode == ConnectionMode::Grpc && key.is_empty() {
-            return Ok(());
-        }
-        if let Some(original) = &self.original {
-            check_worker_key_with_tls(original, Some(mode), true, supports_tls)?;
-        }
-        check_worker_key_with_tls(&spec.url, Some(mode), true, supports_tls)?;
-        if mode == ConnectionMode::Grpc {
-            if let Some(original) = self.original.as_deref() {
-                check_grpc_tls_match(original, &spec.url)?;
-            }
-            if let Some(base) = spec.dp_base_url.as_deref() {
-                check_worker_key_with_tls(base, Some(mode), true, supports_tls)?;
-                check_grpc_tls_match(&spec.url, base)?;
-            }
-        }
-        check_grpc_header(Some(mode), Some(key))
-    }
-
-    pub(crate) fn result(&self) -> Result<(), &'static str> {
-        self.refusal.map_or(Ok(()), Err)
-    }
-}
-
-fn check_grpc_tls_match(source: &str, target: &str) -> Result<(), &'static str> {
-    if source.starts_with("grpcs://") && !target.starts_with("grpcs://") {
-        return Err(KEYED_GRPC_TLS_DOWNGRADE);
-    }
-    Ok(())
-}
-
-impl ConnectionMode {
-    /// Whether this is gRPC with a non-empty key, so the worker cannot be advertised to hosts that
-    /// receive no credentials.
-    pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
-        self == Self::Grpc && key.is_some_and(|key| !key.is_empty())
-    }
-}
+#[cfg(feature = "workflow")]
+pub(crate) use smg_worker_types::identity::key_check::KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS;
+pub(crate) use smg_worker_types::identity::key_check::{
+    check_grpc_tls_match, check_worker_key_with_tls, WorkerKeyCheck, UNSENT_KEY,
+};
+#[doc(inline)]
+pub use smg_worker_types::identity::key_check::{
+    check_worker_key, KEYED_GRPC_NEEDS_EXPLICIT_URL, KEYED_GRPC_NEEDS_TLS,
+};
+#[cfg(any(feature = "workflow", test))]
+pub(crate) use smg_worker_types::identity::key_check::{
+    KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_TLS_DOWNGRADE,
+};
 
 impl EngineDial {
     /// Check the original address before adding a scheme, assuming a connector without TLS. A
@@ -290,100 +210,6 @@ impl EngineDial {
         self.check_grpc_with_tls(target, supports_tls)?;
         self.api_key()
             .map_or(Ok(()), |_| check_grpc_tls_match(source, target))
-    }
-}
-
-fn check_grpc_header(mode: Option<ConnectionMode>, key: Option<&str>) -> Result<(), &'static str> {
-    let Some(key) = key else {
-        return Ok(());
-    };
-    if matches!(mode, None | Some(ConnectionMode::Grpc)) && EngineDial::header_rejects(key) {
-        return Err(UNSENT_KEY);
-    }
-    Ok(())
-}
-
-impl WorkerUpdateRequest {
-    /// Check that the key can travel in a gRPC header when `url` is gRPC or has no scheme, since a
-    /// bare group can select gRPC ranks even when its plain registration uses HTTP.
-    pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
-        let mode = ConnectionMode::from_url(url);
-        check_grpc_header(mode, self.api_key.as_deref())
-    }
-}
-
-/// Check the address and the worker's transport before sending a key, assuming a connector without
-/// TLS.
-pub fn check_worker_key(
-    url: &str,
-    mode: Option<ConnectionMode>,
-    has_key: bool,
-) -> Result<(), &'static str> {
-    check_worker_key_with_tls(url, mode, has_key, false)
-}
-
-pub(crate) fn check_worker_key_with_tls(
-    url: &str,
-    mode: Option<ConnectionMode>,
-    has_key: bool,
-    supports_tls: bool,
-) -> Result<(), &'static str> {
-    if !has_key {
-        return Ok(());
-    }
-    if url.starts_with("grpc://") {
-        return match mode {
-            None | Some(ConnectionMode::Grpc) => Ok(()),
-            _ => Err("a grpc:// URL requires gRPC to send the API key."),
-        };
-    }
-    if supports_tls && url.starts_with("grpcs://") {
-        return match mode {
-            Some(ConnectionMode::Grpc) => Ok(()),
-            _ => Err("a grpcs:// URL requires gRPC to send the API key."),
-        };
-    }
-    match (Scheme::split_from(url), mode) {
-        (Some((Scheme::Grpcs, _)), _) | (Some((Scheme::Https, _)), Some(ConnectionMode::Grpc)) => {
-            Err(if supports_tls {
-                KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL
-            } else {
-                KEYED_GRPC_NEEDS_TLS
-            })
-        }
-        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => Err(if supports_tls {
-            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS
-        } else {
-            KEYED_GRPC_NEEDS_EXPLICIT_URL
-        }),
-        _ => Ok(()),
-    }
-}
-
-impl WorkerSpec {
-    pub(crate) fn key_transport(&self) -> ConnectionMode {
-        if self.url.starts_with("grpc://") {
-            ConnectionMode::Grpc
-        } else {
-            self.connection_mode
-        }
-    }
-
-    /// Check that the spec's API key, if any, may be sent over its address and transport, assuming
-    /// a connector without TLS; the error says why not.
-    pub fn check_key(&self) -> Result<(), &'static str> {
-        self.check_key_with_tls(false)
-    }
-
-    pub(crate) fn check_key_with_tls(&self, supports_tls: bool) -> Result<(), &'static str> {
-        let mode = if supports_tls && self.url.starts_with("grpcs://") {
-            ConnectionMode::Grpc
-        } else {
-            self.key_transport()
-        };
-        self.api_key.as_deref().map_or(Ok(()), |key| {
-            WorkerKeyCheck::default().check_with_tls(self, mode, key, supports_tls)
-        })
     }
 }
 
