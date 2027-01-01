@@ -132,26 +132,22 @@ impl Chooses for BestFit {
                 .iter()
                 .position(|r| r.pools & PREFILL_ONLY == 0);
             let pair = pair_at.map(|_| room.measure(band, FIRST | DECODES));
-            let (measure, limit) = match (pair_at, pair) {
+            let pf = FIRST | PREFILL_ONLY;
+            match (pair_at, pair) {
                 (Some(_), Some(m)) if !m.full() => (m, self.held),
                 (Some(0), _) => return Look::End,
-                (at, _) => (
-                    room.measure(band, FIRST | PREFILL_ONLY),
-                    at.unwrap_or(self.held),
-                ),
-            };
-            if measure.full() {
-                return Look::End;
+                (at, _) => (room.measure(band, pf), at.unwrap_or(self.held)),
             }
-            (measure, limit)
         } else {
             let measure = room.measure(band, FIRST | DECODES);
-            if measure.full() {
-                return Look::End;
+            if !measure.full() {
+                self.fill(order, tickets, asks);
             }
-            self.fill(order, tickets, asks);
             (measure, self.held)
         };
+        if measure.full() {
+            return Look::End;
+        }
         let (mut least, mut best) = (f64::INFINITY, None);
         for (at, read) in self.reach.iter().take(limit).enumerate() {
             if read.lost {

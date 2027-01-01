@@ -75,10 +75,7 @@ impl LoadLimits {
 
     pub(crate) const fn pools_for(road: u8, phase: Phase) -> u8 {
         let on = road & (FIRST | DECODES);
-        if on == FIRST && matches!(phase, Phase::Prefill) {
-            return FIRST | PREFILL_ONLY;
-        }
-        on
+        on | ((on == FIRST && matches!(phase, Phase::Prefill)) as u8 * PREFILL_ONLY)
     }
 
     #[inline(always)]
@@ -87,11 +84,10 @@ impl LoadLimits {
         if open || pools & PREFILL_ONLY == 0 {
             return open;
         }
-        let closed = self.enforced_queue_pools() & FIRST != 0
+        let shut = self.enforced_queue_pools() & FIRST != 0
             && self.closed_by_pool(&self.pools[0], true) & level.map_or(!0, crossed_for) != 0;
-        let deny = WAITS | if level.is_none() { BANDED } else { 0 };
         let latch = self.latch.load(SeqCst);
-        let ok = !closed && latch & deny == 0;
+        let ok = !shut && latch & (WAITS | if level.is_none() { BANDED } else { 0 }) == 0;
         ok && (latch & BEFORE_COUNT == 0 || self.first.take(FirstPass::USED))
     }
 
@@ -522,9 +518,22 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.sizing(rule.pool)?.members(Some((self, rule.pool)));
+        let sizing = self.sizing(rule.pool)?;
         let mut whole = f64::INFINITY;
         let mut best: Option<(f64, f64, f64, f64)> = None;
+        let exact = self.exact_rule[rule.pool] == Some(at);
+        if exact {
+            match sizing.min_load(level, self, rule.pool) {
+                f64::NEG_INFINITY => return None,
+                min if min.is_finite() => {
+                    let m = self.hold.entries.ceiling_of(level, rule.bound);
+                    let r = (m - min).min([f64::INFINITY, 0.0][usize::from(reaches(min, m, 0.0))]);
+                    (whole, best) = (rule.bound, Some((r, f64::INFINITY, r, m)));
+                }
+                _ => {}
+            }
+        }
+        let members = (!exact).then(|| sizing.members(Some((self, rule.pool))));
         let mut keep = |s: f64, q: f64, m: f64| {
             let t = s.min(q);
             best = Some(best.map_or((s, q, t, m), |(a, b, most, at)| {
@@ -533,7 +542,7 @@ impl LoadLimits {
             }));
         };
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
-        for member in members.iter() {
+        for member in members.iter().flat_map(|m| m.iter()) {
             let over = member.over.load(SeqCst);
             let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
             if !has_room(word, level) {

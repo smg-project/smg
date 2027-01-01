@@ -6538,6 +6538,18 @@ const fn placed_by(assignment: Assignment, by_assignment: bool) -> Assignment {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn prefill_placing(b: &Binding, m: Marks, p: Phase) -> Assignment {
+    let f = |r: &&SessionRule| p == Phase::Prefill && r.sides.covers(false);
+    let d = b
+        .sessions
+        .as_ref()
+        .filter(f)
+        .map_or(Assignment::Delegate, |r| r.assignment);
+    placed_by(d, m.by_assignment())
+}
+
 const WALKED_ID_BINDINGS: usize = 3;
 
 /// The table's keys are the document's alone: a request's id is looked up and never put in, so the
@@ -9404,9 +9416,11 @@ impl Engine {
         }
         let marks = self.marks[at];
         let binding = &entry.binding;
-        let keyed = binding.sessions.is_some_and(|r| {
-            binding.plan == Plan::Single || (facts.phase == Phase::Prefill && r.sides.covers(false))
-        }) && !facts.session_key.is_none();
+        let keyed = binding.sessions.as_ref().is_some_and(|r| {
+            !facts.session_key.is_none()
+                && (binding.plan == Plan::Single
+                    || (facts.phase == Phase::Prefill && r.sides.covers(false)))
+        });
         let encode = matches!(
             (binding.plan, facts.phase),
             (Plan::Epd { .. }, Phase::Encode)
@@ -9956,15 +9970,15 @@ impl Engine {
             vetoed: *vetoed,
         };
         let marks = self.marks[usize::from(index)];
-        let prefill = binding.plan == Plan::Single || facts.phase == Phase::Prefill;
-        let session = binding
-            .sessions
-            .filter(|r| binding.plan == Plan::Single || (prefill && r.sides.covers(false)));
-        let d = session.map_or(Assignment::Delegate, |r| r.assignment);
-        let side = (binding.plan != Plan::Single).then(|| placed_by(d, marks.by_assignment()));
-        let placing = side.as_ref().unwrap_or(placing);
+        let p = || match binding.plan {
+            Plan::Single => *placing,
+            _ => prefill_placing(binding, marks, facts.phase),
+        };
         let placed = || {
-            marks.by_assignment() && prefill && (session.is_none() || facts.session_key.is_none())
+            let skip = |r: SessionRule| binding.plan != Plan::Single && !r.sides.covers(false);
+            marks.by_assignment()
+                && (binding.plan == Plan::Single || facts.phase == Phase::Prefill)
+                && (binding.sessions.is_none_or(skip) || facts.session_key.is_none())
         };
         let unwritten = || !cx.stalled.is_empty();
         let _opened = if marks.asks_nothing_first() {
@@ -9975,20 +9989,19 @@ impl Engine {
             }
             let opened = profile.open(facts, candidates, pool);
             if placed() {
-                return self
-                    .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
+                return self.assign::<true>(profile, index, p(), facts, pool, set, cx, scratch);
             }
             Some(opened)
         } else if marks.by_assignment() {
             if placed() {
-                return self
-                    .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
+                return self.assign::<true>(profile, index, p(), facts, pool, set, cx, scratch);
             }
             None
         } else if marks.session_affinity() {
             if !facts.session_key.is_none() {
+                let p = p();
                 return self.decide_with_session_affinity::<KEEPS>(
-                    binding, index, profile, *placing, facts, pool, set, cx, scratch,
+                    binding, index, profile, p, facts, pool, set, cx, scratch,
                 );
             }
             if marks.scoped() && unwritten() {
@@ -10004,7 +10017,7 @@ impl Engine {
             let opened = marks
                 .keyed_scope()
                 .then(|| profile.open(facts, candidates, pool));
-            if vetoed::keeps_its_key(binding, *placing, *vetoed, facts)
+            if vetoed::keeps_its_key(binding, p(), *vetoed, facts)
                 && vetoed::regular(candidates, cx)
             {
                 let rule = binding.sessions.as_ref();
@@ -10012,10 +10025,14 @@ impl Engine {
             }
             opened
         };
-        if let Some(rule) = session {
-            if !facts.session_key.is_none() {
+        if let Some(rule) = binding.sessions.as_ref() {
+            if !facts.session_key.is_none()
+                && (binding.plan == Plan::Single
+                    || (facts.phase == Phase::Prefill && rule.sides.covers(false)))
+            {
+                let p = p();
                 return self.decide_session::<false, KEEPS>(
-                    profile, index, &rule, *placing, facts, pool, set, cx, scratch,
+                    profile, index, rule, p, facts, pool, set, cx, scratch,
                 );
             }
         }

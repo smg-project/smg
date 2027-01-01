@@ -500,12 +500,15 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
+    #[inline(always)]
     pub(super) const fn phase(&self) -> Phase {
-        match self.lists {
-            WorkerLists::Pair(_) | WorkerLists::Encode(_) => Phase::Prefill,
-            WorkerLists::Single(_) if self.prefill_only => Phase::Prefill,
-            WorkerLists::None | WorkerLists::Single(_) => Phase::Single,
-        }
+        let rank: u8 = match self.lists {
+            WorkerLists::None => 0,
+            WorkerLists::Single(_) => 1,
+            WorkerLists::Pair(_) => 2,
+            WorkerLists::Encode(_) => 3,
+        };
+        [Phase::Single, Phase::Prefill][(rank + self.prefill_only as u8 >= 2) as usize]
     }
 
     pub(super) const fn is_retry(&self) -> bool {
@@ -615,7 +618,7 @@ fn states_nothing_more(request: &PlaceRequest<'_>) -> bool {
     request.attempt == 0 && request.tried.is_empty() && request.demands.is_none()
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn plain_of(
     request: &PlaceRequest<'_>,
     missed: &[WorkerId],

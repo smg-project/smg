@@ -1295,6 +1295,526 @@ async fn prefill_only_first_fit_and_best_fit_ignore_decode_usable_gate_without_q
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn prefill_only_first_fit_and_best_fit_closed_decode_fits_behind_without_member_scan() {
+    use crate::{
+        engine::{
+            framework::admission::{booked::PREFILL_ONLY, sizing::tests as sizing_tests},
+            Prompt,
+        },
+        tracking::lease::{Outcome, Side, TransportClass},
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let (tok10, tok20, tok35, tok40, tok50, tok80, tok90) = (
+        vec![1_u32; 10],
+        vec![1_u32; 20],
+        vec![1_u32; 35],
+        vec![1_u32; 40],
+        vec![1_u32; 50],
+        vec![1_u32; 80],
+        vec![1_u32; 90],
+    );
+
+    let setup = |order: &str| {
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+            "profiles": {
+                "p": {
+                    "sent_report_delay_ms": 60_000,
+                    "filter": ["healthy"],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "gate": {
+                    "load_limits": {
+                        "prefill": [{
+                            "limit": 100,
+                            "metrics": [{ "name": "sent.tokens" }],
+                            "reopen_at_percent": 100
+                        }],
+                        "decode": [{
+                            "limit": 1,
+                            "metrics": [{ "name": "sent.requests" }],
+                            "reopen_at_percent": 100
+                        }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 5 },
+                        "queues": [{
+                            "size": 16,
+                            "timeout_ms": 60_000,
+                            "starvation_threshold_ms": 30_000,
+                            "order": order
+                        }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+                "admission": "gate"
+            }]
+        }))
+        .expect("closed-decode pd-pair spec");
+        let engine = counting_hosted(&spec);
+        let sides = Sides::two();
+        let prefills = PublishedList::new(Arc::clone(sides.published[0].workers()));
+
+        // Fill both decode workers (free == 0 == turns_out) so decode is closed with no request.* rule.
+        let mut d0 = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&tok10),
+                    ..Prompt::NONE
+                },
+                ..sides.request(false)
+            })
+            .expect("first decode-filling pair")
+            .kept();
+        d0.sent(Side::Prefill);
+        d0.sent(Side::Decode);
+        let mut d1 = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&tok10),
+                    ..Prompt::NONE
+                },
+                ..sides.request(false)
+            })
+            .expect("second decode-filling pair")
+            .kept();
+        d1.sent(Side::Prefill);
+        d1.sent(Side::Decode);
+
+        let place_pf = |tokens: &[u32]| {
+            engine
+                .place(&PlaceRequest {
+                    prefill_only: true,
+                    prompt: Prompt {
+                        tokens: Some(tokens),
+                        ..Prompt::NONE
+                    },
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+                })
+                .expect("prefill fill")
+                .kept()
+        };
+        let mut p_a50 = place_pf(&tok50);
+        p_a50.sent(Side::Single);
+        let mut p_b90 = place_pf(&tok90);
+        p_b90.sent(Side::Single);
+        let mut p_a40 = place_pf(&tok40);
+        p_a40.sent(Side::Single);
+        (engine, sides, prefills, d0, d1, p_a50, p_b90, p_a40)
+    };
+
+    for order in ["first-fit", "best-fit"] {
+        // 1) Decode closed (free == turns_out == 0): exact measure_on and synchronous fits_behind
+        //    must wake a fitting prefill-only count behind an oversized head with zero member scans.
+        let (engine, sides, prefills, _d0, _d1, _a50, _b90, mut p_a40) = setup(order);
+        let doc = engine.in_force();
+        let room = doc
+            .spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .room(doc.spec.engine(), "gate", MODEL, Phase::Prefill)
+            .expect("prefill room");
+
+        let scans_full = sizing_tests::member_scans(&room, 0);
+        assert!(room.measure(0).full(), "{order}: global measure is FULL");
+        assert!(
+            room.measure_on(0, FIRST | PREFILL_ONLY).full(),
+            "{order}: full prefills measure FULL"
+        );
+        assert_eq!(
+            sizing_tests::member_scans(&room, 0),
+            scans_full,
+            "{order}: full exact measure_on must not scan members"
+        );
+
+        let Err(Unplaced::Held(t_big)) = engine.place(&PlaceRequest {
+            prefill_only: true,
+            prompt: Prompt {
+                tokens: Some(&tok80),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+        }) else {
+            panic!("{order}: 80-token head count must hold");
+        };
+        let mut w_big = pin!(engine.turn(t_big));
+        assert!(w_big.as_mut().poll(&mut cx).is_pending());
+
+        engine.sweep(Instant::now());
+        let evals_before_end = sizing_tests::summary_evals(&room, 0);
+        let scans_before_end = sizing_tests::member_scans(&room, 0);
+        p_a40.ended(Side::Single, ok);
+        assert!(w_big.as_mut().poll(&mut cx).is_pending());
+        assert!(room.measure(0).full(), "{order}: decode stays closed");
+        let prefill_measure = room.measure_on(0, FIRST | PREFILL_ONLY);
+        assert_eq!(prefill_measure.room, 40.0);
+        assert_eq!(prefill_measure.whole, 100.0);
+        assert!(!prefill_measure.full());
+        assert_eq!(
+            sizing_tests::member_scans(&room, 0),
+            scans_before_end,
+            "{order}: exact measure_on must reuse Sizing::min_load without scanning members"
+        );
+        assert!(
+            sizing_tests::summary_evals(&room, 0) - evals_before_end <= 1,
+            "{order}: dirty drain must evaluate at most the 1 ended worker"
+        );
+
+        let evals_clean = sizing_tests::summary_evals(&room, 0);
+        let scans_clean = sizing_tests::member_scans(&room, 0);
+        assert_eq!(room.measure_on(0, FIRST | PREFILL_ONLY).room, 40.0);
+        assert_eq!(sizing_tests::summary_evals(&room, 0), evals_clean);
+        assert_eq!(sizing_tests::member_scans(&room, 0), scans_clean);
+
+        let Err(Unplaced::Held(t_fit)) = engine.place(&PlaceRequest {
+            prefill_only: true,
+            prompt: Prompt {
+                tokens: Some(&tok20),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+        }) else {
+            panic!("{order}: fitting count behind head enters via ticket");
+        };
+        let mut w_fit = pin!(engine.turn(t_fit));
+        assert_eq!(
+            w_fit.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "{order}: fits_behind must wake fitting count while decode free == turns_out"
+        );
+        assert_eq!(
+            sizing_tests::member_scans(&room, 0),
+            scans_clean,
+            "{order}: fits_behind must not scan prefill members on exact rule"
+        );
+        let mut placed = engine
+            .place(&PlaceRequest {
+                prefill_only: true,
+                ticket: Some(t_fit),
+                prompt: Prompt {
+                    tokens: Some(&tok20),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+            })
+            .expect("fits_behind prefill-only count places")
+            .kept();
+        placed.sent(Side::Single);
+        drop(sides);
+
+        // 2) Decode closed (free == turns_out == 0): fitting counts ahead of a queued pair wake
+        //    under both orders with zero member scans; a count behind a queued pair stays waiting.
+        let (engine, sides, prefills, _d0, _d1, _a50, _b90, mut p_a40) = setup(order);
+        let doc = engine.in_force();
+        let room = doc
+            .spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .room(doc.spec.engine(), "gate", MODEL, Phase::Prefill)
+            .expect("prefill room");
+        let hold_pf = |tokens: &[u32]| match engine.place(&PlaceRequest {
+            prefill_only: true,
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+        }) {
+            Err(Unplaced::Held(t)) => t,
+            other => panic!("{order}: count must hold: {:?}", other.map(|_| ())),
+        };
+        let t_big = hold_pf(&tok80);
+        let t_small = hold_pf(&tok20);
+        let t_mid = hold_pf(&tok35);
+        let Err(Unplaced::Held(t_pair)) = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tok10),
+                ..Prompt::NONE
+            },
+            ..sides.request(false)
+        }) else {
+            panic!("{order}: queued pair must hold");
+        };
+        let mut w_big = pin!(engine.turn(t_big));
+        let mut w_small = pin!(engine.turn(t_small));
+        let mut w_mid = pin!(engine.turn(t_mid));
+        let mut w_pair = pin!(engine.turn(t_pair));
+        let scans_before = sizing_tests::member_scans(&room, 0);
+        p_a40.ended(Side::Single, ok);
+        assert!(w_big.as_mut().poll(&mut cx).is_pending());
+        assert!(w_pair.as_mut().poll(&mut cx).is_pending());
+        if order == "first-fit" {
+            assert_eq!(
+                w_small.as_mut().poll(&mut cx),
+                Poll::Ready(Turn::Now),
+                "first-fit wakes fitting count ahead of queued pair while decode is closed"
+            );
+            assert!(w_mid.as_mut().poll(&mut cx).is_pending());
+        } else {
+            assert_eq!(
+                w_mid.as_mut().poll(&mut cx),
+                Poll::Ready(Turn::Now),
+                "best-fit wakes tightest fitting count ahead of queued pair while decode is closed"
+            );
+            assert!(w_small.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            sizing_tests::member_scans(&room, 0),
+            scans_before,
+            "{order}: wake pass with decode closed must not scan exact prefill members"
+        );
+        drop(sides);
+
+        let (engine, sides, prefills, _d0, _d1, _a50, _b90, mut p_a40) = setup(order);
+        let hold_pf = |tokens: &[u32]| match engine.place(&PlaceRequest {
+            prefill_only: true,
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+        }) {
+            Err(Unplaced::Held(t)) => t,
+            other => panic!("{order}: count must hold: {:?}", other.map(|_| ())),
+        };
+        let t_big = hold_pf(&tok80);
+        let Err(Unplaced::Held(t_pair)) = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tok10),
+                ..Prompt::NONE
+            },
+            ..sides.request(false)
+        }) else {
+            panic!("{order}: mid-queue pair must hold");
+        };
+        let t_behind = hold_pf(&tok20);
+        let mut w_big = pin!(engine.turn(t_big));
+        let mut w_pair = pin!(engine.turn(t_pair));
+        let mut w_behind = pin!(engine.turn(t_behind));
+        p_a40.ended(Side::Single, ok);
+        assert!(w_big.as_mut().poll(&mut cx).is_pending());
+        assert!(w_pair.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            w_behind.as_mut().poll(&mut cx).is_pending(),
+            "{order}: count behind queued pair stays waiting while decode is closed"
+        );
+        drop(sides);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prefill_only_first_fit_and_best_fit_advance_queued_pair_behind_oversized_count_when_decode_open(
+) {
+    use crate::{
+        engine::Prompt,
+        tracking::lease::{Outcome, Side, TransportClass},
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let (tok10, tok20, tok30, tok35, tok40, tok60, tok80, tok90) = (
+        vec![1_u32; 10],
+        vec![1_u32; 20],
+        vec![1_u32; 30],
+        vec![1_u32; 35],
+        vec![1_u32; 40],
+        vec![1_u32; 60],
+        vec![1_u32; 80],
+        vec![1_u32; 90],
+    );
+
+    let setup = |order: &str| {
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+            "profiles": {
+                "p": {
+                    "sent_report_delay_ms": 60_000,
+                    "filter": ["healthy"],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "gate": {
+                    "load_limits": {
+                        "prefill": [{
+                            "limit": 100,
+                            "metrics": [{ "name": "sent.tokens" }],
+                            "reopen_at_percent": 100
+                        }],
+                        "decode": [{
+                            "limit": 2,
+                            "metrics": [{ "name": "sent.requests" }],
+                            "reopen_at_percent": 100
+                        }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 5 },
+                        "queues": [{
+                            "size": 16,
+                            "timeout_ms": 60_000,
+                            "starvation_threshold_ms": 30_000,
+                            "order": order
+                        }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+                "admission": "gate"
+            }]
+        }))
+        .expect("open-decode pd-pair spec");
+        let engine = counting_hosted(&spec);
+        let sides = Sides::two();
+        let prefills = PublishedList::new(Arc::clone(sides.published[0].workers()));
+
+        // Warm both pools, then keep decode open while filling both prefill workers to 100.
+        let mut warm = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&tok10),
+                    ..Prompt::NONE
+                },
+                ..sides.request(false)
+            })
+            .expect("warm pair")
+            .kept();
+        warm.sent(Side::Prefill);
+        warm.sent(Side::Decode);
+        warm.ended(Side::Prefill, ok);
+        warm.ended(Side::Decode, ok);
+
+        let place_pf = |tokens: &[u32]| {
+            engine
+                .place(&PlaceRequest {
+                    prefill_only: true,
+                    prompt: Prompt {
+                        tokens: Some(tokens),
+                        ..Prompt::NONE
+                    },
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+                })
+                .expect("prefill fill")
+                .kept()
+        };
+        let mut b_a60 = place_pf(&tok60);
+        b_a60.sent(Side::Single);
+        let mut b_b90 = place_pf(&tok90);
+        b_b90.sent(Side::Single);
+        let mut b_a40 = place_pf(&tok40);
+        b_a40.sent(Side::Single);
+        let mut b_b10 = place_pf(&tok10);
+        b_b10.sent(Side::Single);
+        (engine, sides, prefills, b_a60, b_b90, b_a40, b_b10)
+    };
+
+    for order in ["first-fit", "best-fit"] {
+        // [count(80), pair(30), count(20)] with decode open and 40 prefill room: pair(30) goes.
+        let (engine, sides, prefills, _a60, _b90, mut b_a40, _b10) = setup(order);
+        let hold_pf = |tokens: &[u32]| match engine.place(&PlaceRequest {
+            prefill_only: true,
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+        }) {
+            Err(Unplaced::Held(t)) => t,
+            other => panic!("{order}: count must hold: {:?}", other.map(|_| ())),
+        };
+        let t_big = hold_pf(&tok80);
+        let Err(Unplaced::Held(t_pair)) = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tok30),
+                ..Prompt::NONE
+            },
+            ..sides.request(false)
+        }) else {
+            panic!("{order}: pair must hold");
+        };
+        let t_small = hold_pf(&tok20);
+        let mut w_big = pin!(engine.turn(t_big));
+        let mut w_pair = pin!(engine.turn(t_pair));
+        let mut w_small = pin!(engine.turn(t_small));
+        b_a40.ended(Side::Single, ok);
+        assert!(w_big.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            w_pair.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "{order}: queued pair behind oversized count must wake when decode is open"
+        );
+        assert!(w_small.as_mut().poll(&mut cx).is_pending());
+        let mut placed = engine
+            .place(&PlaceRequest {
+                ticket: Some(t_pair),
+                prompt: Prompt {
+                    tokens: Some(&tok30),
+                    ..Prompt::NONE
+                },
+                ..sides.request(false)
+            })
+            .expect("queued pair places with its turn")
+            .kept();
+        placed.sent(Side::Prefill);
+        placed.sent(Side::Decode);
+        drop(sides);
+    }
+
+    // Best-fit also compares counts behind the pair when decode is open: count(35) beats pair(10).
+    let (engine, sides, prefills, _a60, _b90, mut b_a40, _b10) = setup("best-fit");
+    let hold_pf = |tokens: &[u32]| match engine.place(&PlaceRequest {
+        prefill_only: true,
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    }) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("best-fit: count must hold: {:?}", other.map(|_| ())),
+    };
+    let t_big = hold_pf(&tok80);
+    let Err(Unplaced::Held(t_pair)) = engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tok10),
+            ..Prompt::NONE
+        },
+        ..sides.request(false)
+    }) else {
+        panic!("best-fit: pair must hold");
+    };
+    let t_tight = hold_pf(&tok35);
+    let mut w_big = pin!(engine.turn(t_big));
+    let mut w_pair = pin!(engine.turn(t_pair));
+    let mut w_tight = pin!(engine.turn(t_tight));
+    b_a40.ended(Side::Single, ok);
+    assert!(w_big.as_mut().poll(&mut cx).is_pending());
+    assert!(w_pair.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        w_tight.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "best-fit with decode open wakes tighter count behind queued pair"
+    );
+    drop(sides);
+}
+
 #[tokio::test]
 async fn a_replicated_prefill_batch_guard_updates_without_locking_admitted_kept() {
     let engine = counting_hosted(&prefill_limit(2));

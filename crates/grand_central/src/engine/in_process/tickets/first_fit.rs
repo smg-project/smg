@@ -17,6 +17,7 @@ pub(super) struct FirstFit {
     walked: usize,
     starved: Option<Starved>,
     measure: Kept,
+    /// A pair of this pass did not take its turn: a count behind it is measured like a pair.
     blocked_pair: bool,
     taking_pair: bool,
 }
@@ -34,11 +35,11 @@ impl FirstFit {
         kept: &'m mut Kept,
         room: &dyn Room,
         band: i32,
-        prefill_only: bool,
+        pf: bool,
     ) -> (&'m Measure, bool) {
         let moved = matches!(kept, Kept::Moved);
-        let pools = [FIRST | DECODES, FIRST | PREFILL_ONLY][usize::from(prefill_only)];
-        *kept = Kept::Read(room.measure(band, pools), prefill_only);
+        let pools = [FIRST | DECODES, FIRST | PREFILL_ONLY][usize::from(pf)];
+        *kept = Kept::Read(room.measure(band, pools), pf);
         match kept {
             Kept::Read(measure, _) => (measure, moved),
             // Not reached: `kept` was written above. `Measure::NONE` turns no part away.
@@ -108,7 +109,7 @@ impl Chooses for FirstFit {
             };
             if measure.full() {
                 if moved
-                    && prefill_only == !is_pair
+                    && (is_pair || !self.blocked_pair)
                     && room.candidate(ticket.part, ticket.pools, band)
                 {
                     self.taking_pair = is_pair;
@@ -132,9 +133,7 @@ impl Chooses for FirstFit {
 
     #[inline(always)]
     fn went(&mut self, _: &mut Order, _: Key, booked: bool) {
-        if !booked && self.taking_pair {
-            self.blocked_pair = true;
-        }
+        self.blocked_pair |= !booked && self.taking_pair;
         self.taking_pair = false;
         self.measure = Kept::Moved;
     }

@@ -171,6 +171,14 @@ pub(crate) fn summary_evals(limits: &LoadLimits, pool: usize) -> u64 {
     limits.sizing(pool).expect("sized pool").evals.load(SeqCst)
 }
 
+pub(crate) fn member_scans(limits: &LoadLimits, pool: usize) -> u64 {
+    limits
+        .sizing(pool)
+        .expect("sized pool")
+        .member_scans
+        .load(SeqCst)
+}
+
 pub(crate) fn summary_levels(limits: &LoadLimits, pool: usize) -> usize {
     limits.sizing(pool).expect("sized pool").levels
 }

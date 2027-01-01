@@ -247,6 +247,8 @@ pub(super) struct Sizing {
     min_load: [AtomicU64; LEVELS],
     #[cfg(test)]
     evals: AtomicU64,
+    #[cfg(test)]
+    member_scans: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -263,6 +265,8 @@ impl Sizing {
             min_load: std::array::from_fn(|_| AtomicU64::new(f64::INFINITY.to_bits())),
             #[cfg(test)]
             evals: AtomicU64::new(0),
+            #[cfg(test)]
+            member_scans: AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
         })
     }
@@ -365,6 +369,8 @@ impl Sizing {
         f64::from_bits(self.min_load[level].load(SeqCst))
     }
     pub(super) fn members(&self, at: Option<(&LoadLimits, usize)>) -> Members<'_> {
+        #[cfg(test)]
+        self.member_scans.fetch_add(1, SeqCst);
         let mut guard = self.inner.lock();
         self.drain_dirty(&mut guard, at);
         Members { guard }
