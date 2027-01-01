@@ -105,9 +105,10 @@ impl Serialize for TokenSpeedEncodeRequest {
 }
 
 /// TokenSpeed tokenized generate request sent from frontend to engine. The engine fills omitted
-/// trailing fields from their defaults: a text request ends at `stream` (11 elements including
-/// the tag), a multimodal or disaggregated one at `multimodal_inputs` (23), one with a cache
-/// session at `cache_session_id` (26) and one with a peer holder at `peer_expected_tokens` (30).
+/// trailing fields from their defaults. Untimed text ends at `stream` (11 elements including the
+/// tag), timed text at `created_time` (16), a multimodal or disaggregated request at
+/// `multimodal_inputs` (23), a cache session at `cache_session_id` (26) and a peer holder at
+/// `peer_expected_tokens` (30).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
     pub rid: String,
@@ -127,6 +128,10 @@ pub struct TokenizedGenerateReqInput {
     pub token_ids_logprob: Option<Vec<u32>>,
     /// Whether to stream outputs incrementally.
     pub stream: bool,
+    /// Unix wall-clock seconds at this adapter's translation entry (wire index
+    /// 15), used by the engine's request statistics. Zero means unavailable.
+    /// This is local to each role, not the gateway's end-to-end start time.
+    pub created_time: f64,
     /// Original tokenizer-valid prompt ids, pre pad-substitution (wire index
     /// 21). The engine detokenizes from these; the scheduler uses `input_ids`.
     /// Required whenever `multimodal_inputs` is set.
@@ -162,6 +167,7 @@ impl Default for TokenizedGenerateReqInput {
             top_logprobs_num: 0,
             token_ids_logprob: None,
             stream: false,
+            created_time: 0.0,
             input_ids_unpadded: None,
             multimodal_inputs: None,
             bootstrap_host: None,
@@ -232,12 +238,15 @@ positional_fields!(TEXT_FIELDS, write_text(req: &TokenizedGenerateReqInput) {
 
 const NIL: Option<()> = None;
 
-positional_fields!(EXTENDED_FIELDS, write_extended(req: &TokenizedGenerateReqInput) {
+positional_fields!(TIMED_FIELDS, write_timed(req: &TokenizedGenerateReqInput) {
     input_embeds: NIL,
     session_params: NIL,
     custom_logit_processor: NIL,
     return_hidden_states: false,
-    created_time: 0.0f64,
+    created_time: req.created_time,
+});
+
+positional_fields!(EXTENDED_FIELDS, write_extended(req: &TokenizedGenerateReqInput) {
     bootstrap_host: req.bootstrap_host,
     bootstrap_port: req.bootstrap_port,
     bootstrap_room: req.bootstrap_room,
@@ -262,13 +271,22 @@ positional_fields!(PEER_FIELDS, write_peer(req: &TokenizedGenerateReqInput) {
 
 /// Later fields are optional, but the full prefix we send must agree with the worker.
 pub(super) fn supports_cache_session_id(declared: &[String]) -> bool {
-    declares(declared, &[TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS])
+    declares(
+        declared,
+        &[TEXT_FIELDS, TIMED_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS],
+    )
 }
 
 pub(super) fn supports_peer_holder(declared: &[String]) -> bool {
     declares(
         declared,
-        &[TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS, PEER_FIELDS],
+        &[
+            TEXT_FIELDS,
+            TIMED_FIELDS,
+            EXTENDED_FIELDS,
+            SESSION_FIELDS,
+            PEER_FIELDS,
+        ],
     )
 }
 
@@ -311,6 +329,10 @@ impl TokenizedGenerateReqInput {
             || self.bootstrap_port.is_some()
             || self.bootstrap_room.is_some();
         let mut length = 1 + TEXT_FIELDS.len();
+        let timed = extended || self.created_time != 0.0;
+        if timed {
+            length += TIMED_FIELDS.len();
+        }
         if extended {
             length += EXTENDED_FIELDS.len();
         }
@@ -323,6 +345,9 @@ impl TokenizedGenerateReqInput {
         let mut tuple = serializer.serialize_tuple(length)?;
         tuple.serialize_element(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
         write_text(&mut tuple, self)?;
+        if timed {
+            write_timed(&mut tuple, self)?;
+        }
         if extended {
             write_extended(&mut tuple, self)?;
         }
@@ -360,6 +385,7 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     top_logprobs_num: next_field(&mut seq, "top_logprobs_num")?,
                     token_ids_logprob: next_field(&mut seq, "token_ids_logprob")?,
                     stream: next_field(&mut seq, "stream")?,
+                    created_time: 0.0,
                     // Send-only fields: the decoder models the text prefix,
                     // reads the rendezvous slots when the array reaches them,
                     // and drains the rest.
@@ -372,13 +398,14 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     peer_expected_tokens: None,
                     data_parallel_rank: None,
                 };
-                // Indices 11-15 (`input_embeds` .. `created_time`), then the
-                // rendezvous at 16-18; a short (text) array ends before them.
+                // Skip 11-14, then read the time at 15 and rendezvous at
+                // 16-18. An untimed text array ends before these fields.
                 let mut skipped = 0;
-                while skipped < 5 && seq.next_element::<IgnoredAny>()?.is_some() {
+                while skipped < 4 && seq.next_element::<IgnoredAny>()?.is_some() {
                     skipped += 1;
                 }
-                if skipped == 5 {
+                if skipped == 4 {
+                    request.created_time = seq.next_element::<f64>()?.unwrap_or(0.0);
                     request.bootstrap_host = seq.next_element::<Option<String>>()?.flatten();
                     request.bootstrap_port = seq.next_element::<Option<i32>>()?.flatten();
                     request.bootstrap_room = seq.next_element::<Option<i64>>()?.flatten();
@@ -497,9 +524,77 @@ mod tests {
         assert_eq!(roundtripped, from_vector);
     }
 
+    #[test]
+    fn timestamp_keeps_text_pd_and_cache_session_wire_positions() {
+        for pd in [false, true] {
+            for session in [false, true] {
+                let mut request = vector_request();
+                request.created_time = 1_795_944_297.125;
+                if pd {
+                    request.bootstrap_host = Some("127.0.0.1".to_string());
+                    request.bootstrap_port = Some(8998);
+                    request.bootstrap_room = Some(42);
+                }
+                let encoded = if session {
+                    let (bytes, auxiliary) = request.encode_for_session("retained").unwrap();
+                    assert!(auxiliary.is_empty());
+                    bytes
+                } else {
+                    encode_msgpack(&request).unwrap()
+                };
+                let Value::Array(array) = decode_value(&encoded).unwrap() else {
+                    panic!("expected positional array");
+                };
+                assert_eq!(
+                    array.len(),
+                    if session {
+                        26
+                    } else if pd {
+                        23
+                    } else {
+                        16
+                    }
+                );
+                assert_eq!(array[15], Value::from(request.created_time));
+                if pd {
+                    assert_eq!(array[16], Value::from("127.0.0.1"));
+                    assert_eq!(array[17], Value::from(8998));
+                    assert_eq!(array[18], Value::from(42));
+                }
+                if session {
+                    assert_eq!(array[23], Value::Nil);
+                    assert_eq!(array[24], Value::Nil);
+                    assert_eq!(array[25], Value::from("retained"));
+                }
+                let decoded: TokenizedGenerateReqInput = decode_msgpack(&encoded).unwrap();
+                assert_eq!(decoded, request);
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_time_defaults_to_zero_without_shifting_later_fields() {
+        let mut request = vector_request();
+        request.created_time = 42.125;
+        let Value::Array(array) = decode_value(&encode_msgpack(&request).unwrap()).unwrap() else {
+            panic!("expected positional array");
+        };
+        for length in 11..=16 {
+            let prefix = Value::Array(array[..length].to_vec());
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &prefix).unwrap();
+            let decoded: TokenizedGenerateReqInput = decode_msgpack(&bytes).unwrap();
+            assert_eq!(
+                decoded.created_time,
+                if length == 16 { 42.125 } else { 0.0 }
+            );
+            assert_eq!(decoded.bootstrap_host, None);
+        }
+    }
+
     /// A multimodal request must reach wire index 22 (`multimodal_inputs`),
     /// emitting the engine's declared defaults for the unmodeled fields in
-    /// between; a text request keeps the 11-element prefix (previous test).
+    /// between. Untimed text keeps its 11-element prefix.
     #[test]
     fn mm_request_emits_wire_arity_through_multimodal_inputs() {
         use std::collections::BTreeMap;
@@ -575,12 +670,29 @@ mod tests {
         assert_eq!(decoded.input_ids, request.input_ids);
         assert_eq!(decoded.input_ids_unpadded, None);
         assert_eq!(decoded.multimodal_inputs, None);
+
+        // A timestamp changes only its own slot in the pinned MM vector.
+        request.created_time = 42.125;
+        let Value::Array(timed) = decode_value(&encode_msgpack(&request).unwrap()).unwrap() else {
+            panic!("expected positional array");
+        };
+        assert_eq!(timed.len(), array.len());
+        for (index, value) in array.iter().enumerate() {
+            assert_eq!(
+                timed[index],
+                if index == 15 {
+                    Value::from(42.125)
+                } else {
+                    value.clone()
+                }
+            );
+        }
     }
 
     /// A disaggregated request reaches wire index 22 like a multimodal one,
     /// with the rendezvous in the engine's own slots (`bootstrap_host` 16,
     /// `bootstrap_port` 17, `bootstrap_room` 18) and the engine's defaults
-    /// around them; the decoder reads the three back, and a text request
+    /// around them; the decoder reads the three back, and untimed text
     /// still keeps the 11-element prefix.
     #[test]
     fn a_disaggregated_request_emits_its_rendezvous_in_the_engines_slots() {
@@ -663,9 +775,13 @@ mod tests {
         for nil_index in [23usize, 24, 25, 26] {
             assert_eq!(array[nil_index], Value::Nil, "index {nil_index}");
         }
+        request.created_time = 42.125;
         let (tagged, _) = request.encode_for_session("session").unwrap();
-        assert_eq!(sent(&tagged)[25], Value::from("session"));
+        let tagged = sent(&tagged);
+        assert_eq!(tagged[15], Value::from(request.created_time));
+        assert_eq!(tagged[25], Value::from("session"));
 
+        request.created_time = 0.0;
         request.peer_holder = None;
         let plain = encode_msgpack(&request).unwrap();
         assert_eq!(plain, encode_msgpack(&vector_request()).unwrap());
@@ -673,18 +789,29 @@ mod tests {
 
     #[test]
     fn a_peer_holder_needs_the_whole_prefix_declared_in_order() {
-        let declared: Vec<String> = [TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS, PEER_FIELDS]
-            .concat()
-            .into_iter()
-            .chain(["return_full_vocab_topk"])
-            .map(str::to_owned)
-            .collect();
+        let declared: Vec<String> = [
+            TEXT_FIELDS,
+            TIMED_FIELDS,
+            EXTENDED_FIELDS,
+            SESSION_FIELDS,
+            PEER_FIELDS,
+        ]
+        .concat()
+        .into_iter()
+        .chain(["return_full_vocab_topk"])
+        .map(str::to_owned)
+        .collect();
         assert!(supports_peer_holder(&declared));
         assert!(!supports_peer_holder(&declared[..28]));
         let mut moved = declared;
         moved.swap(25, 26);
         assert!(!supports_peer_holder(&moved));
         assert!(supports_cache_session_id(&moved));
+
+        moved.swap(25, 26);
+        moved.swap(14, 15); // created_time and bootstrap_host in the untagged declaration
+        assert!(!supports_cache_session_id(&moved));
+        assert!(!supports_peer_holder(&moved));
     }
 
     #[test]
