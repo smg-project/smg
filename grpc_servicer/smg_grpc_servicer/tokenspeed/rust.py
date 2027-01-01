@@ -50,6 +50,7 @@ import argparse
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import importlib
 import json
 import logging
@@ -60,6 +61,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.constrained_decoding import (
     grammar_backend_entry,
     grammar_start_labels,
@@ -67,6 +69,7 @@ from smg_grpc_servicer.constrained_decoding import (
     tokenspeed_constrained_decoding_start,
     tokenspeed_grammar_backend,
 )
+from smg_grpc_servicer.hostport import host_flags, host_port
 from smg_grpc_servicer.metrics_flag import add_metrics_arguments as _add_metrics_arguments
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
 from smg_grpc_servicer.redact import redact_secrets
@@ -388,6 +391,84 @@ def model_facts(server_args: Any, model_config: Any | None = None) -> dict[str, 
     }
 
 
+def _usable_peer_host(raw: Any) -> str:
+    host = str(raw or "").strip()
+    bare = host[1:-1].strip() if host.startswith("[") and host.endswith("]") else host
+    return "" if not bare or "[" in bare or "]" in bare or host_flags(bare)[1] else bare
+
+
+def _peer_prefix_host(server_args: Any) -> str:
+    explicit = _usable_peer_host(getattr(server_args, "peer_prefix_host", None))
+    if explicit:
+        return explicit
+    with contextlib.suppress(ImportError, OSError, ValueError):
+        from tokenspeed.runtime.utils.network import get_local_ip_by_remote
+
+        if detected := _usable_peer_host(get_local_ip_by_remote()):
+            return detected
+    return _usable_peer_host(getattr(server_args, "host", None))
+
+
+def _first_positive_int(*values: Any, default: int) -> int:
+    for value in values:
+        if (parsed := positive_int(value)) is not None:
+            return parsed
+    return default
+
+
+def _arg_str(server_args: Any, name: str, default: str = "") -> str:
+    return str(getattr(server_args, name, None) or "").strip() or default
+
+
+def peer_prefix_fallback(server_args: Any) -> dict[str, Any]:
+    """Derive peer prefix endpoints and identity from ``ServerArgs`` when the
+    engine's ready handshake omits them; the Rust servicer prefers handshake values."""
+    view = EngineConfigView(server_args).server_args
+    port = positive_int(getattr(server_args, "peer_prefix_port", None))
+    if view.disaggregation_mode == "encode" or port is None or port > 65535:
+        return {}
+    host = _peer_prefix_host(server_args)
+    if not host:
+        return {}
+    mapping = getattr(server_args, "mapping", None)
+    weight_version = view.weight_version.strip()
+    payload = {
+        "source": "server_args_v1",
+        "model": view.model,
+        "revision": str(view.revision or "").strip(),
+        "weight_version": "" if weight_version == "default" else weight_version,
+        "dtype": _dtype_name(_arg_str(server_args, "dtype", "auto")),
+        "kv_cache_dtype": _dtype_name(_arg_str(server_args, "kv_cache_dtype", "auto")),
+        "kv_cache_quant_method": _arg_str(server_args, "kv_cache_quant_method", "none"),
+        "quantization": _arg_str(server_args, "quantization"),
+        "tp_size": _first_positive_int(
+            getattr(getattr(mapping, "attn", None), "tp_size", None),
+            getattr(server_args, "attn_tp_size", None),
+            getattr(server_args, "tp_size", None),
+            getattr(server_args, "tensor_parallel_size", None),
+            default=1,
+        ),
+        "pp_size": _first_positive_int(
+            getattr(mapping, "pp_size", None),
+            getattr(server_args, "pipeline_parallel_size", None),
+            getattr(server_args, "pp_size", None),
+            default=1,
+        ),
+        "block_size": _first_positive_int(
+            getattr(server_args, "page_size", None),
+            getattr(server_args, "block_size", None),
+            default=0,
+        ),
+    }
+    address = host_port(host, port)
+    dp_size = view.attention_dp_size or 1
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return {
+        "peer_prefix_endpoints": [f"{address}/{r}" if r else address for r in range(dp_size)],
+        "peer_prefix_identity": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
 def server_facts(server_args: Any) -> dict[str, Any]:
     """``TokenSpeedGrpcServer`` keyword arguments for ``GetServerInfo`` and
     ``GetLoads``: the server args as the Router's label source (with the
@@ -436,11 +517,13 @@ def server_facts(server_args: Any) -> dict[str, Any]:
         from tokenspeed.version import __version__ as tokenspeed_version
     except ImportError:  # the launcher's unit tests run without TokenSpeed
         tokenspeed_version = ""
+    scheduler_info: dict[str, Any] = {"shm_namespace_id": _shm_namespace_id()}
+    scheduler_info.update(peer_prefix_fallback(server_args))
     return {
         "server_args_json": json.dumps(
             redact_secrets(_make_json_serializable(args_dict)), sort_keys=True
         ),
-        "scheduler_info_json": json.dumps({"shm_namespace_id": _shm_namespace_id()}),
+        "scheduler_info_json": json.dumps(scheduler_info),
         "tokenspeed_version": str(tokenspeed_version),
         "max_running_requests": running_window(server_args),
         "data_parallel_size": dp_size or 1,
