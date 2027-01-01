@@ -522,7 +522,7 @@ pub struct RouterConfig {
     /// labeled pools, holding spec, or controller); 0 = off.
     pub max_concurrent_requests: i32,
     /// Pending-request queue depth when the concurrency bound is full (`0` = no queue).
-    /// `None` defaults to `10` under automatic admission bounding and `100` otherwise.
+    /// `None` defaults to `10` when `uses_auto_admission_bound()` holds and `100` otherwise.
     #[serde(default)]
     pub queue_size: Option<usize>,
     /// Longest a request may wait inside the gateway: in the admission queue,

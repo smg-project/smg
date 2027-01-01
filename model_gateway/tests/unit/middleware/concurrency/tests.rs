@@ -1352,11 +1352,22 @@ async fn a_request_refused_after_its_wait_leaves_the_queue_before_its_body_ends(
     reason = "test parks queued requests in background tasks while asserting shedding"
 )]
 async fn auto_bound_default_queue_sheds_past_ten_waiters() {
+    let app_state_for = |ctx: &Arc<AppContext>, queue: Option<Arc<AdmissionQueue>>| {
+        Arc::new(AppState {
+            secret_sources: Default::default(),
+            secrets: None,
+            router: Arc::new(Gateway::new(ctx.worker_registry.clone())),
+            probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+            context: Arc::clone(ctx),
+            admission_queue: queue,
+            gateway: None,
+            mesh_handler: None,
+            mesh_adapters: None,
+        })
+    };
+
     let mut config = RouterConfig::default();
     config.health_check.disable_health_check = true;
-    let queue_size = config.effective_queue_size();
-    assert_eq!(queue_size, 10);
-    let queue_timeout = Duration::from_secs(config.queue_timeout_secs);
     let ctx = Arc::new(
         AppContext::from_config(config, 30, None, None)
             .await
@@ -1368,19 +1379,8 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
     let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
     wait_for_tokens(bucket, 9.0).await;
 
-    let queue = (queue_size > 0).then(|| Arc::new(AdmissionQueue::new(queue_size, queue_timeout)));
-    let state = Arc::new(AppState {
-        secret_sources: Default::default(),
-        secrets: None,
-        router: Arc::new(Gateway::new(ctx.worker_registry.clone())),
-        probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
-        context: Arc::clone(&ctx),
-        admission_queue: queue.clone(),
-        gateway: None,
-        mesh_handler: None,
-        mesh_adapters: None,
-    });
-    let app = echo_app(state);
+    let queue = AdmissionQueue::for_config(&ctx.router_config, ctx.rate_limiter.is_some());
+    let app = echo_app(app_state_for(&ctx, queue.clone()));
     let held: Vec<_> = (0..9)
         .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("auto-bound permit"))
         .collect();
@@ -1414,14 +1414,13 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
         let resp = waiter.await.unwrap().unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "waiter {i}");
     }
-    wait_for_slots(queue.as_ref().unwrap(), 10).await;
+    wait_for_slots(queue.as_ref().expect("auto-bound queue"), 10).await;
 
     let mut zero_cfg = RouterConfig {
         queue_size: Some(0),
         ..RouterConfig::default()
     };
     zero_cfg.health_check.disable_health_check = true;
-    assert_eq!(zero_cfg.effective_queue_size(), 0);
     let zero_ctx = Arc::new(
         AppContext::from_config(zero_cfg, 30, None, None)
             .await
@@ -1436,7 +1435,10 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
     let zero_held: Vec<_> = (0..9)
         .map(|_| TokenPermit::try_acquire(Arc::clone(zero_bucket), 1.0).expect("permit"))
         .collect();
-    let zero_app = echo_app(test_app_state(Arc::clone(zero_bucket), None));
+    let zero_queue =
+        AdmissionQueue::for_config(&zero_ctx.router_config, zero_ctx.rate_limiter.is_some());
+    assert!(zero_queue.is_none());
+    let zero_app = echo_app(app_state_for(&zero_ctx, zero_queue));
     let rejected = zero_app
         .oneshot(echo_request(Body::from("immediate-shed")))
         .await
@@ -1448,19 +1450,19 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
         queue_size: Some(100),
         ..RouterConfig::default()
     };
-    let q100 = AdmissionQueue::new(
-        explicit_100.effective_queue_size(),
-        Duration::from_secs(explicit_100.queue_timeout_secs),
-    );
+    let q100 = AdmissionQueue::for_config(&explicit_100, true).expect("explicit 100 queue");
     assert_eq!(q100.slots.available_permits(), 100);
 
     let fixed_bound = RouterConfig {
         max_concurrent_requests: 500,
         ..RouterConfig::default()
     };
-    let q_fixed = AdmissionQueue::new(
-        fixed_bound.effective_queue_size(),
-        Duration::from_secs(fixed_bound.queue_timeout_secs),
-    );
+    let q_fixed = AdmissionQueue::for_config(&fixed_bound, true).expect("fixed-bound queue");
     assert_eq!(q_fixed.slots.available_permits(), 100);
+
+    let disabled = RouterConfig {
+        max_concurrent_requests: 0,
+        ..RouterConfig::default()
+    };
+    assert!(AdmissionQueue::for_config(&disabled, false).is_none());
 }

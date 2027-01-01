@@ -1386,7 +1386,13 @@ class TestPDMismatchedProtocol:
 @pytest.mark.gateway(
     log_level="debug",
     log_dir=str(_LOG_DIR),
-    extra_args=[*_GATEWAY_ARGS, "--pd-admission-wait-secs", "2"],
+    extra_args=[
+        *_GATEWAY_ARGS,
+        "--max-concurrent-requests",
+        "0",
+        "--pd-admission-wait-secs",
+        "2",
+    ],
 )
 @pytest.mark.parametrize(
     "setup_backend", [pytest.param(("pd_grpc", (1, 1)), id="1p1d-window4")], indirect=True

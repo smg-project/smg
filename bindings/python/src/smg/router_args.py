@@ -2693,7 +2693,10 @@ class RouterArgs:
             help=(
                 "Queue size for pending requests when max concurrent limit reached"
                 " (0 = no queue, return 429 immediately; defaults to 10 when"
-                " automatic admission bounding is enabled, 100 otherwise)"
+                " --max-concurrent-requests is -1 on a standalone gateway without"
+                " --grand-central-address or --priority-scheduler-enabled"
+                " (multi-model, labeled-pool, and holding-policy fleets included),"
+                " 100 otherwise)"
             ),
         )
         rate_limit_group.add_argument(

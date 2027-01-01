@@ -2930,26 +2930,10 @@ async fn startup_with_inner(
     }
 
     let admission_queue =
-        if app_context.rate_limiter.is_some() && config.router_config.effective_queue_size() > 0 {
-            let queue_size = config.router_config.effective_queue_size();
-            debug!(
-                "Admission queue enabled (size: {}, timeout: {}s)",
-                queue_size, config.router_config.queue_timeout_secs
-            );
-            Some(Arc::new(AdmissionQueue::new(
-                queue_size,
-                Duration::from_secs(config.router_config.queue_timeout_secs),
-            )))
-        } else {
-            None
-        };
+        AdmissionQueue::for_config(&config.router_config, app_context.rate_limiter.is_some());
 
     if app_context.rate_limiter.is_none() {
         info!("Admission control is disabled (max_concurrent_requests = 0)");
-    } else if admission_queue.is_none() {
-        debug!(
-            "Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once"
-        );
     }
 
     let mesh_cluster_state = mesh_handler.as_ref().map(|h| h.state.clone());

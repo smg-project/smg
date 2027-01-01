@@ -1548,10 +1548,10 @@ struct ServingArgs {
     max_concurrent_requests: i32,
 
     /// Queue size for pending requests when the concurrency bound is reached
-    /// (0 = no queue, return 429 immediately). Defaults to 10 when automatic
-    /// admission bounding is enabled (--max-concurrent-requests -1 on a
-    /// standalone gateway without --priority-scheduler-enabled), and 100
-    /// otherwise.
+    /// (0 = no queue, return 429 immediately). Defaults to 10 when
+    /// --max-concurrent-requests is -1 on a standalone gateway without
+    /// --grand-central-address or --priority-scheduler-enabled (multi-model,
+    /// labeled-pool, and holding-policy fleets included), and 100 otherwise.
     #[arg(long, help_heading = "Rate Limiting")]
     queue_size: Option<usize>,
 
@@ -4836,6 +4836,8 @@ mod tests {
 
     #[test]
     fn queue_size_defaults_to_ten_under_auto_bound() {
+        use tokio::sync::Semaphore;
+
         let resolve = |args: &[&str]| {
             let cli = cli_args_from(args);
             let router = cli.to_router_config(vec![], vec![]).unwrap();
@@ -4857,6 +4859,7 @@ mod tests {
             (Some(0), 0)
         );
         assert_eq!(resolve(&["--max-concurrent-requests", "0"]), (None, 100));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(
             resolve(&[
                 "--grand-central",
@@ -4885,6 +4888,15 @@ mod tests {
                 .is_ok()
         );
         assert!(Cli::try_parse_from(["smg", "--queue-size", "-1"]).is_err());
+        let max_permits = Semaphore::MAX_PERMITS.to_string();
+        let over_permits = (Semaphore::MAX_PERMITS + 1).to_string();
+        assert_eq!(
+            resolve(&["--queue-size", &max_permits]),
+            (Some(Semaphore::MAX_PERMITS), Semaphore::MAX_PERMITS)
+        );
+        assert!(cli_args_from(&["--queue-size", &over_permits])
+            .to_router_config(vec![], vec![])
+            .is_err());
     }
 
     /// `--health-check-port` reaches `RouterConfig`, the one home of the

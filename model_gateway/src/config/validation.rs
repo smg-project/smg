@@ -1481,7 +1481,16 @@ impl ConfigValidator {
             ));
         }
 
-        if config.effective_queue_size() > 0 && config.queue_timeout_secs == 0 {
+        let queue_size = config.effective_queue_size();
+        if queue_size > Semaphore::MAX_PERMITS {
+            return Err(ConfigError::invalid_value(
+                "queue_size",
+                queue_size,
+                format!("Must be at most {}", Semaphore::MAX_PERMITS),
+            ));
+        }
+
+        if queue_size > 0 && config.queue_timeout_secs == 0 {
             return Err(ConfigError::invalid_value(
                 "queue_timeout_secs",
                 config.queue_timeout_secs,

@@ -36,6 +36,7 @@ use super::{
     ADMISSION_QUEUE_TIMEOUT_STATUS, SHED_RETRY_AFTER_SECS,
 };
 use crate::{
+    config::RouterConfig,
     observability::metrics::{metrics_labels, Metrics},
     routers::{common::snapshot::WorkerRegistry, error::create_error},
     server::AppState,
@@ -211,6 +212,24 @@ impl AdmissionQueue {
             slots: Arc::new(Semaphore::new(queue_size)),
             queue_timeout,
         }
+    }
+
+    /// Build the admission queue from `config` when rate limiting and queuing are enabled.
+    pub fn for_config(config: &RouterConfig, rate_limited: bool) -> Option<Arc<Self>> {
+        if !rate_limited {
+            return None;
+        }
+        let queue_size = config.effective_queue_size();
+        if queue_size == 0 {
+            info!("Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once");
+            return None;
+        }
+        let timeout = Duration::from_secs(config.queue_timeout_secs);
+        info!(
+            "Admission queue enabled (size: {queue_size}, timeout: {}s)",
+            config.queue_timeout_secs
+        );
+        Some(Arc::new(Self::new(queue_size, timeout)))
     }
 }
 

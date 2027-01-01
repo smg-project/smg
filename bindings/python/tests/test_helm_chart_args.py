@@ -1192,9 +1192,10 @@ def test_the_schema_says_what_the_concurrency_sentinels_do():
 
 @needs_helm
 def test_queue_size_is_omitted_by_default_and_reaches_the_launcher_when_set():
-    """``router.queueSize`` defaults to null so the gateway picks 10 under
-    automatic admission bounding (100 otherwise); explicit integers, including
-    0 and 100, are forwarded verbatim."""
+    """``router.queueSize`` defaults to null so the gateway picks 10 when
+    ``maxConcurrentRequests`` is -1 and neither ``grandCentralAddress`` nor
+    the priority scheduler is set (100 otherwise); explicit integers,
+    including 0 and 100, are forwarded verbatim."""
     _, default_docs = render()
     default_args = router_container(default_docs)["args"]
     assert "--queue-size" not in default_args
