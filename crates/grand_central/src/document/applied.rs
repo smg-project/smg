@@ -1,8 +1,6 @@
-#[cfg(feature = "in-process")]
-use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(feature = "in-process")]
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 #[cfg(feature = "in-process")]
 use smg_worker::identity::basic::Worker;
@@ -22,7 +20,7 @@ use crate::engine::{
     Refusals,
 };
 #[cfg(feature = "in-process")]
-use crate::stages::registry::{ClaimHub, MembershipClaims};
+use crate::stages::{lifecycle::retire_profile_claims, registry::ClaimHub};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -118,9 +116,8 @@ impl OverloadRoles {
 #[derive(Debug, Default)]
 struct SpecShared {
     refusals: Refusals,
-    // Kept behind `Arc` (not inline on `AppliedSpec`) so `AppliedSpec` stays `Freeze` and
-    // `&AppliedSpec` keeps LLVM `readonly` across virtual calls on the hot path.
-    membership_claims: OnceLock<MembershipClaims>,
+    // Kept behind `Arc` so `AppliedSpec` stays `Freeze` (`readonly` on `&AppliedSpec`).
+    claims: OnceLock<Arc<ClaimHub>>,
 }
 
 /// A decision must load the gateway's vetoes, engine and generation number together from one
@@ -216,14 +213,7 @@ impl AppliedSpec {
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
         #[cfg(feature = "in-process")]
-        let (track, live_hub) = if document.plugins.is_empty() {
-            (None, None)
-        } else if let Some(track) = prior {
-            (Some(track), None)
-        } else {
-            let (track, hub) = ClaimTrack::live();
-            (Some(track), Some(hub))
-        };
+        let track = (!document.plugins.is_empty()).then(|| prior.unwrap_or_else(ClaimTrack::live));
         #[cfg(not(feature = "in-process"))]
         let track: Option<Arc<ClaimTrack>> = prior;
         let purpose = if cfg!(feature = "in-process") {
@@ -242,9 +232,9 @@ impl AppliedSpec {
             .then(|| document.for_copies())
             .flatten()
         {
-            let copy_track = live_hub
+            let copy_track = track
                 .as_ref()
-                .map(|h| Arc::new(ClaimTrack::ControllerCopy(Arc::clone(h))));
+                .map(|t| ClaimTrack::of(Arc::clone(&t.hub), false));
             let built = Self::build(&copies, catalog, denied_headers, None, copy_track)?;
             for (at, b) in document.bindings.iter().enumerate() {
                 let Some(shadow) = &b.shadow else {
@@ -263,24 +253,23 @@ impl AppliedSpec {
             spec
         };
         #[cfg(feature = "in-process")]
-        if let Some(hub) = live_hub {
-            let _ = spec.shared.membership_claims.set(hub);
+        if let Some(track) = track {
+            let _ = spec.shared.claims.set(Arc::clone(&track.hub));
         }
         Ok(spec)
     }
 
-    /// Validator for [`PolicySpec::for_copies`] sharing this spec's live plugin membership lineage.
-    /// Live observers stay authoritative across reloads, and retiring an owning copy hands
-    /// shadow-only membership ownership to a surviving copy forwarder.
+    /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership lineage.
+    /// Live observers win across reloads; dropping an owning copy hands off to a surviving copy.
     #[cfg(feature = "in-process")]
     pub fn copies_validator(
         &self,
     ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
     {
-        let claims = Arc::clone(self.shared.membership_claims.get_or_init(Arc::default));
+        let claims = Arc::clone(self.shared.claims.get_or_init(Arc::default));
         move |doc, catalog, denied| {
             ClaimHub::with_build_lock(&claims, |root| {
-                let track = Arc::new(ClaimTrack::Copy(Arc::clone(root)));
+                let track = ClaimTrack::of(Arc::clone(root), false);
                 Self::build(doc, catalog, denied, None, Some(track))
             })
         }
@@ -356,7 +345,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             shared: Arc::new(SpecShared {
                 refusals: Refusals::of(document),
-                membership_claims: OnceLock::new(),
+                claims: OnceLock::new(),
             }),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
@@ -569,24 +558,31 @@ impl AppliedSpec {
             });
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
-        // Merge claim lineages before `Engine::keep_from` drops replaced incoming profiles, so a
-        // concurrent copy build cannot slip into the gap and steal a retained live observer claim.
+        // Merge lineages before `Engine::keep_from` drops incoming profiles so copies cannot steal kept claims.
         self.merge_claims_into(standing);
         self.engine.keep_from(&standing.engine, same, true);
     }
 
     #[cfg(feature = "in-process")]
     fn merge_claims_into(&self, standing: &Self) {
-        let (s, o) = (
-            &standing.shared.membership_claims,
-            &self.shared.membership_claims,
-        );
-        let Some(seed) = s.get().or_else(|| o.get()) else {
-            return;
-        };
-        let prev = s.get_or_init(|| Arc::clone(seed));
-        let own = o.get_or_init(|| Arc::clone(prev));
-        ClaimHub::merge(own, prev);
+        let (s, o) = (&standing.shared.claims, &self.shared.claims);
+        if let Some(seed) = s.get().or_else(|| o.get()) {
+            let prev = s.get_or_init(|| Arc::clone(seed));
+            ClaimHub::merge(o.get_or_init(|| Arc::clone(prev)), prev);
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn retire_unkept_claims(&self, next: &Self) {
+        next.merge_claims_into(self);
+        if !self.built_from.plugins.is_empty() {
+            let kept = next.engine.profiles();
+            for p in self.engine.profiles() {
+                if !kept.iter().any(|n| Arc::ptr_eq(p, n)) {
+                    retire_profile_claims(p);
+                }
+            }
+        }
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.

@@ -1712,7 +1712,7 @@ bindings:
         let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
         let validate_copies = spec2.copies_validator();
 
-        let raced_copy: Arc<parking_lot::Mutex<Option<AppliedSpec>>> =
+        let raced_copy: Arc<parking_lot::Mutex<Option<(AppliedSpec, bool)>>> =
             Arc::new(parking_lot::Mutex::new(None));
         let built_slot = Arc::clone(&raced_copy);
         let race_catalog = Arc::clone(&catalog);
@@ -1724,14 +1724,26 @@ bindings:
             })
             .join()
             .expect("concurrent copy thread");
-            *built_slot.lock() = Some(copy);
+            let owned_in_window = copy.engine().hears().contains(EventKind::Membership);
+            copy.engine()
+                .on_membership(&Membership::Added(WorkerId(76)));
+            *built_slot.lock() = Some((copy, owned_in_window));
         }));
 
         engine.apply(spec2).expect("apply gen 2 keeping shadowed");
-        let copy = raced_copy
+        let (copy, owned_in_window) = raced_copy
             .lock()
             .take()
             .expect("drop hook ran during Engine::keep_from");
+        assert!(
+            !owned_in_window,
+            "copy built during kept-profile apply must not own membership inside the keep_from window"
+        );
+        assert_eq!(
+            shared.counts(),
+            (0, 0, 0),
+            "in-window dispatch on raced copy must not duplicate membership"
+        );
         assert!(
             !copy.engine().hears().contains(EventKind::Membership),
             "copy built during kept-profile apply must not steal the retained live observer claim"
@@ -1740,6 +1752,167 @@ bindings:
         engine.spec().engine().on_membership(&word);
         copy.engine().on_membership(&word);
         assert_eq!(shared.counts(), (0, 1, 0));
+    }
+
+    #[test]
+    fn retired_live_generation_snapshot_does_not_silence_shadow_plugin() {
+        let p1 = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let p2 = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut cat1 = StageRegistry::builtin().holding_labels().sending_copies();
+        cat1.plugin(&p1).expect("register p1");
+        let mut cat2 = StageRegistry::builtin().holding_labels().sending_copies();
+        cat2.plugin(&p2).expect("register p2");
+
+        let make_doc = |generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  shadowed:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: shadowed
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+            )
+            .expect("parse policy");
+            doc.generation = generation;
+            doc
+        };
+
+        let doc1 = make_doc(1);
+        let doc2 = make_doc(2);
+        let copies_doc = doc2.for_copies().expect("for_copies");
+        let spec1 = AppliedSpec::validate_in(&doc1, &cat1, &[]).expect("gen 1");
+        let engine = crate::engine::InProcess::new(spec1);
+        let old = engine.spec();
+
+        let spec2 = AppliedSpec::validate_in(&doc2, &cat2, &[]).expect("gen 2");
+        engine
+            .apply(spec2)
+            .expect("apply gen 2 with replacement plugin instance");
+
+        let copy = engine.spec().copies_validator()(&copies_doc, &cat1, &[]).expect("copy build");
+        assert!(
+            copy.engine().hears().contains(EventKind::Membership),
+            "retired live snapshot must not silence a shadow plugin bound to the prior instance"
+        );
+        engine.joined("http://w1:8000");
+        copy.engine()
+            .on_membership(&Membership::Added(WorkerId(11)));
+        assert_eq!(p1.counts(), (0, 1, 0));
+        assert_eq!(p2.counts(), (0, 1, 0));
+
+        drop(old);
+        engine.joined("http://w2:8000");
+        copy.engine()
+            .on_membership(&Membership::Added(WorkerId(12)));
+        assert_eq!(p1.counts(), (0, 2, 0));
+        assert_eq!(p2.counts(), (0, 2, 0));
+    }
+
+    #[test]
+    fn copy_profile_reuse_preserves_rebuilt_membership_observer_when_first_profile_drops_plugin() {
+        let p_live = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let p_copy = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut cat_live = StageRegistry::builtin().holding_labels().sending_copies();
+        cat_live.plugin(&p_live).expect("register live shared-p");
+        let mut cat_copy = StageRegistry::builtin().holding_labels().sending_copies();
+        cat_copy.plugin(&p_copy).expect("register copy shared-p");
+
+        let doc1: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+generation: 1
+plugins:
+  shared-p: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  a:
+    score: [shared-p]
+    pick: best
+  b:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: { model: \"a-*\" }
+    labels: [lane=live]
+    profile: a
+    shadow: { labels: [lane=trial], percent: 100 }
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: b
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("parse gen 1");
+        let doc2: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+generation: 2
+plugins:
+  shared-p: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  a:
+    pick: random
+  b:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: { model: \"a-*\" }
+    labels: [lane=live]
+    profile: a
+    shadow: { labels: [lane=trial], percent: 100 }
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: b
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("parse gen 2");
+
+        let live_spec1 = AppliedSpec::validate_in(&doc1, &cat_live, &[]).expect("live gen 1");
+        let copy_spec1 = live_spec1.copies_validator()(
+            &doc1.for_copies().expect("copies gen 1"),
+            &cat_copy,
+            &[],
+        )
+        .expect("copy gen 1");
+        let live_engine = crate::engine::InProcess::new(live_spec1);
+        let copy_engine = crate::engine::InProcess::new(copy_spec1);
+
+        let live_spec2 = AppliedSpec::validate_in(&doc2, &cat_live, &[]).expect("live gen 2");
+        live_engine.apply(live_spec2).expect("apply live gen 2");
+        let copy_spec2 = live_engine.spec().copies_validator()(
+            &doc2.for_copies().expect("copies gen 2"),
+            &cat_copy,
+            &[],
+        )
+        .expect("copy gen 2");
+        copy_engine.apply(copy_spec2).expect("apply copy gen 2");
+
+        assert!(
+            copy_engine
+                .spec()
+                .engine()
+                .hears()
+                .contains(EventKind::Membership),
+            "rebuilt profile b must retain its copy membership observer across profile reuse"
+        );
+        live_engine.joined("http://w1:8000");
+        copy_engine.joined("http://w1:8000");
+        assert_eq!(p_live.counts(), (0, 1, 0));
+        assert_eq!(p_copy.counts(), (0, 1, 0));
     }
 
     #[test]

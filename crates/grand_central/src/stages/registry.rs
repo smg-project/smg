@@ -54,17 +54,16 @@ pub(crate) type PickerFactory =
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
 #[cfg(feature = "in-process")]
+#[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
 mod claims {
-    #[cfg(any(feature = "wasm", feature = "controller"))]
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::{ptr::from_ref, sync::atomic::AtomicBool};
 
-    use parking_lot::{Mutex, MutexGuard};
+    use parking_lot::Mutex;
     use rustc_hash::FxHashMap;
 
-    type Map = FxHashMap<usize, (Vec<u64>, Vec<u64>)>;
+    use super::{Arc, AtomicU64, Ordering};
 
-    #[cfg(any(feature = "wasm", feature = "controller"))]
+    type Map = FxHashMap<usize, (Vec<u64>, Vec<u64>)>;
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
     /// Shared membership claim lineage across live generations and copy engines.
@@ -74,161 +73,145 @@ mod claims {
         state: Mutex<(Map, Option<Arc<ClaimHub>>)>,
     }
 
-    fn lock_pair<'a, T>(
-        a: &'a Mutex<T>,
-        b: &'a Mutex<T>,
-    ) -> (MutexGuard<'a, T>, MutexGuard<'a, T>) {
-        if (std::ptr::from_ref(a) as usize) < (std::ptr::from_ref(b) as usize) {
-            (a.lock(), b.lock())
-        } else {
-            let gb = b.lock();
-            (a.lock(), gb)
-        }
-    }
-
     impl ClaimHub {
+        fn next(&self) -> Option<Arc<Self>> {
+            self.state.lock().1.clone()
+        }
+
         fn root(mut h: Arc<Self>) -> Arc<Self> {
-            loop {
-                let next = h.state.lock().1.as_ref().map(Arc::clone);
-                let Some(next) = next else { return h };
+            while let Some(next) = h.next() {
                 h = next;
             }
+            h
         }
 
-        #[cfg(any(feature = "wasm", feature = "controller"))]
         fn with_root<R>(hub: &Arc<Self>, f: impl FnOnce(&mut Map) -> R) -> R {
             let mut cur = Arc::clone(hub);
             loop {
-                let mut g = cur.state.lock();
-                let Some(next) = g.1.as_ref().map(Arc::clone) else {
-                    return f(&mut g.0);
+                cur = {
+                    let mut g = cur.state.lock();
+                    match g.1.clone() {
+                        Some(next) => next,
+                        None => return f(&mut g.0),
+                    }
                 };
-                drop(g);
-                cur = next;
             }
         }
 
         pub(crate) fn with_build_lock<R>(hub: &Arc<Self>, f: impl FnOnce(&Arc<Self>) -> R) -> R {
             let mut cur = Arc::clone(hub);
             loop {
-                let guard = cur.build.lock();
-                let next = cur.state.lock().1.as_ref().map(Arc::clone);
-                let Some(next) = next else {
+                let g = cur.build.lock();
+                let Some(next) = cur.next() else {
                     return f(&cur);
                 };
-                drop(guard);
+                drop(g);
                 cur = next;
             }
         }
 
         pub(crate) fn merge(from: &Arc<Self>, into: &Arc<Self>) {
             loop {
-                let (r_from, r_into) = (Self::root(Arc::clone(from)), Self::root(Arc::clone(into)));
-                if Arc::ptr_eq(&r_from, &r_into) {
+                let (from, into) = (Self::root(Arc::clone(from)), Self::root(Arc::clone(into)));
+                if Arc::ptr_eq(&from, &into) {
                     return;
                 }
-                let _b = lock_pair(&r_from.build, &r_into.build);
-                let (mut g_from, mut g_into) = lock_pair(&r_from.state, &r_into.state);
-                if g_from.1.is_some() || g_into.1.is_some() {
+                let fwd = from_ref(&*from) < from_ref(&*into);
+                let (lo, hi) = if fwd { (&from, &into) } else { (&into, &from) };
+                let (_b1, _b2) = (lo.build.lock(), hi.build.lock());
+                let (mut gf, mut gi) = (lo.state.lock(), hi.state.lock());
+                if !fwd {
+                    std::mem::swap(&mut gf, &mut gi);
+                }
+                if gf.1.is_some() || gi.1.is_some() {
                     continue;
                 }
-                for (id, (mut live, mut copies)) in std::mem::take(&mut g_from.0) {
-                    let dst = g_into.0.entry(id).or_default();
-                    dst.0.append(&mut live);
-                    dst.1.append(&mut copies);
+                for (id, (live, copies)) in gf.0.drain() {
+                    let dst = gi.0.entry(id).or_default();
+                    dst.0.extend(live);
+                    dst.1.extend(copies);
                 }
-                g_from.1 = Some(Arc::clone(&r_into));
+                gf.1 = Some(Arc::clone(&into));
                 return;
             }
         }
     }
 
-    #[cfg(any(feature = "wasm", feature = "controller"))]
     #[derive(Debug)]
     pub(crate) struct MembershipClaim {
         hub: Arc<ClaimHub>,
         plugin_id: usize,
         id: u64,
         live: bool,
+        retired: AtomicBool,
     }
 
-    #[cfg(any(feature = "wasm", feature = "controller"))]
     impl MembershipClaim {
         pub(crate) fn is_owner(&self) -> bool {
-            self.live
-                || ClaimHub::with_root(&self.hub, |m| {
-                    m.get(&self.plugin_id)
-                        .is_some_and(|e| e.0.is_empty() && e.1.first() == Some(&self.id))
-                })
+            !self.retired.load(Ordering::Acquire)
+                && (self.live
+                    || ClaimHub::with_root(&self.hub, |m| {
+                        m.get(&self.plugin_id)
+                            .is_some_and(|e| e.0.is_empty() && e.1.first() == Some(&self.id))
+                    }))
+        }
+
+        pub(crate) fn retire(&self) {
+            if !self.retired.swap(true, Ordering::AcqRel) {
+                ClaimHub::with_root(&self.hub, |m| {
+                    if let Some(e) = m.get_mut(&self.plugin_id) {
+                        if self.live { &mut e.0 } else { &mut e.1 }.retain(|&h| h != self.id);
+                        if e.0.is_empty() && e.1.is_empty() {
+                            m.remove(&self.plugin_id);
+                        }
+                    }
+                });
+            }
         }
     }
 
-    #[cfg(any(feature = "wasm", feature = "controller"))]
     impl Drop for MembershipClaim {
         fn drop(&mut self) {
-            ClaimHub::with_root(&self.hub, |m| {
-                if let Some(e) = m.get_mut(&self.plugin_id) {
-                    if self.live { &mut e.0 } else { &mut e.1 }.retain(|&h| h != self.id);
-                    if e.0.is_empty() && e.1.is_empty() {
-                        m.remove(&self.plugin_id);
-                    }
-                }
-            });
+            self.retire();
         }
     }
 
     /// Routes plugin membership claims during one spec build into its lineage [`ClaimHub`].
-    #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
-    pub(crate) enum ClaimTrack {
-        Live(Arc<ClaimHub>),
-        Copy(Arc<ClaimHub>),
-        #[cfg(feature = "controller")]
-        ControllerCopy(Arc<ClaimHub>),
+    pub(crate) struct ClaimTrack {
+        pub(crate) hub: Arc<ClaimHub>,
+        live: bool,
     }
 
     impl ClaimTrack {
         #[cold]
         #[inline(never)]
-        pub(crate) fn live() -> (Arc<Self>, Arc<ClaimHub>) {
-            let hub = Arc::new(ClaimHub::default());
-            (Arc::new(Self::Live(Arc::clone(&hub))), hub)
+        pub(crate) fn live() -> Arc<Self> {
+            Self::of(Arc::new(ClaimHub::default()), true)
         }
 
-        #[cfg(any(feature = "wasm", feature = "controller"))]
-        pub(crate) fn claim(&self, plugin_id: usize) -> Result<Option<MembershipClaim>, ()> {
-            let (hub, live) = match self {
-                Self::Live(h) => (h, true),
-                Self::Copy(h) => (h, false),
-                #[cfg(feature = "controller")]
-                Self::ControllerCopy(h) => {
-                    return if ClaimHub::with_root(h, |m| {
-                        m.get(&plugin_id).is_some_and(|e| !e.0.is_empty())
-                    }) {
-                        Err(())
-                    } else {
-                        Ok(None)
-                    };
-                }
-            };
+        pub(crate) fn of(hub: Arc<ClaimHub>, live: bool) -> Arc<Self> {
+            Arc::new(Self { hub, live })
+        }
+
+        pub(crate) fn claim(&self, plugin_id: usize) -> MembershipClaim {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            ClaimHub::with_root(hub, |m| {
+            ClaimHub::with_root(&self.hub, |m| {
                 let e = m.entry(plugin_id).or_default();
-                if live { &mut e.0 } else { &mut e.1 }.push(id);
+                if self.live { &mut e.0 } else { &mut e.1 }.push(id);
             });
-            Ok(Some(MembershipClaim {
-                hub: Arc::clone(hub),
+            MembershipClaim {
+                hub: Arc::clone(&self.hub),
                 plugin_id,
                 id,
-                live,
-            }))
+                live: self.live,
+                retired: AtomicBool::new(false),
+            }
         }
     }
 }
 
 #[cfg(feature = "in-process")]
 pub(crate) use claims::*;
-#[cfg(feature = "in-process")]
-pub(crate) type MembershipClaims = Arc<ClaimHub>;
 #[cfg(not(feature = "in-process"))]
 pub(crate) struct ClaimTrack;
 

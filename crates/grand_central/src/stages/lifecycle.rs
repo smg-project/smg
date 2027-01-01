@@ -2,6 +2,10 @@ use std::{any::type_name, collections::hash_map::Entry, fmt, ptr};
 
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
+use crate::engine::framework::Profile;
+#[cfg(all(feature = "in-process", any(feature = "wasm", feature = "controller")))]
+use crate::stages::registry::MembershipClaim;
 use crate::{
     engine::decision::{Decision, Target},
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
@@ -237,6 +241,8 @@ pub struct PluginWalk {
     sized: Vec<usize>,
     #[cfg(feature = "in-process")]
     graph: Option<Graph>,
+    #[cfg(feature = "in-process")]
+    retire_claims: bool,
 }
 
 impl PluginWalk {
@@ -248,7 +254,7 @@ impl PluginWalk {
         keeps_loads: bool,
     ) -> Option<(usize, EventSet)> {
         #[cfg(feature = "in-process")]
-        let all = self.graph.is_some();
+        let all = self.graph.is_some() || self.retire_claims;
         #[cfg(not(feature = "in-process"))]
         let all = false;
         #[cfg(not(feature = "in-process"))]
@@ -345,17 +351,41 @@ impl PluginWalk {
         id: usize,
         observes: EventSet,
         sized: EventSet,
+        #[cfg(feature = "in-process")] claim: Option<&MembershipClaim>,
     ) {
-        if let Some((_, fresh)) = self.enter(stage, mask, Some(id), false) {
+        #[cfg(feature = "in-process")]
+        if self.retire_claims {
+            if let Some(claim) = claim {
+                claim.retire();
+            }
+            return;
+        }
+        if let Some((idx, fresh)) = self.enter(stage, mask, Some(id), false) {
             #[cfg(feature = "in-process")]
-            if self.graph.is_some() {
+            if let Some(g) = &mut self.graph {
+                g.nodes[idx].0 .3 = observes.bits();
+                g.nodes[idx].0 .4 = claim.is_some();
                 return;
             }
+            #[cfg(not(feature = "in-process"))]
+            let _ = idx;
             if fresh.intersection(observes).intersects(sized) && !self.sized.contains(&id) {
                 self.sized.push(id);
             }
         }
     }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn retire_profile_claims(profile: &Profile) {
+    let mut walk = PluginWalk {
+        retire_claims: true,
+        ..Default::default()
+    };
+    for w in &profile.scorers {
+        w.scorer.plugins_of(EventSet::ALL, &mut walk);
+    }
+    profile.picker.plugins_of(EventSet::ALL, &mut walk);
 }
 
 pub(crate) fn sized_plugins_of(s: &dyn Lifecycle, f: &mut dyn FnMut(usize)) {
