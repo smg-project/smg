@@ -5,7 +5,9 @@ use std::{
 
 use tokio::sync::Notify;
 
-use super::{watch, Arc, Copies, Duration, GrpcCopy, LiveMirror, Placed, SemaphorePermit};
+use super::{
+    watch, Arc, Copies, Duration, GrpcCopy, LiveGuard, LiveMirror, Placed, SemaphorePermit,
+};
 
 pub(crate) async fn send_grpc_with_fallback(
     copies: &Copies,
@@ -106,4 +108,9 @@ pub(crate) fn copy_tree_chars(copies: &Copies, set: &str, model: &str) -> usize 
 /// Whether every pair in `live` has crossed the collected inspection cap.
 pub(crate) fn is_oversized(live: &LiveMirror) -> bool {
     !live.0.is_empty() && live.0.iter().all(|pair| pair.state.lock().oversized)
+}
+
+/// Watch receiver handles currently alive for `guard`'s epoch.
+pub(crate) fn live_guard_receiver_count(guard: &LiveGuard) -> usize {
+    guard._end.receiver_count()
 }

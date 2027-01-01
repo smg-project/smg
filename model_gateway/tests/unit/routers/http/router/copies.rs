@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
-    document::PolicySpec,
+    document::{operator::SpecRejected, PolicySpec},
     engine::{Candidate, Constraints, Filter, InProcess, RequestFacts, WorkerData},
     stages::StageRegistry,
     store::StaleGeneration,
@@ -44,7 +44,7 @@ use crate::{
             copies::{
                 tests::{
                     before_copy_attempt, copy_tree_chars, free, free_of, hold, hold_in,
-                    is_oversized, pause_before_copy_attempt,
+                    is_oversized, live_guard_receiver_count, pause_before_copy_attempt,
                 },
                 MAX_SETS,
             },
@@ -349,7 +349,7 @@ fn wired(
     policies.set_engine(engine);
     if let Some(copied) = document.for_copies() {
         let workers = Arc::clone(&router.worker_registry);
-        let specs = Box::new(move |own: &PolicySpec| Some(spec_of(own, &copy_stages)));
+        let specs = Box::new(move |own: &PolicySpec| Ok(spec_of(own, &copy_stages)));
         let copies = Copies::of(copied, specs, workers, None, None);
         policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
     }
@@ -3720,6 +3720,428 @@ fn shadow_pause_and_resume_emit_info_logs() {
             Err(format!("paused={paused:?} resumed={resumed:?}"))
         }
     });
+}
+
+#[tokio::test]
+async fn failed_copy_spec_validation_rejects_edit_without_committing_live_or_disabling_copies() {
+    let [live, s1, s2] = [(); 3].map(|()| stub(Does::Answers));
+    let (live, s1, s2) = (live.await, s1.await, s2.await);
+    let mut spec1 = document();
+    spec1.generation = 1;
+    spec1.bindings[0].shadow =
+        Some(serde_json::from_value(json!({ "percent": 100 })).expect("named shadow spec"));
+    let mut spec2 = spec1.clone();
+    spec2.generation = 2;
+    spec2.profiles.get_mut("current").expect("profile").pick =
+        serde_json::from_value(json!("round-robin")).expect("pick");
+
+    let workers = vec![
+        worker(&live.url, "live"),
+        in_set(&s1.url, "s1"),
+        in_set(&s2.url, "s2"),
+    ];
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
+    let config = RouterConfig::default();
+    let live_stages = config.stage_table(None);
+    let copy_stages = config.stage_table(None);
+    let members = Arc::clone(&router.worker_registry);
+    let data = WorkerData::of(members, None, None);
+    let (engine, task) = InProcess::start(
+        config
+            .hosted_policy(&spec1, &live_stages)
+            .expect("spec1 validates"),
+        data,
+    );
+    #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+    tokio::spawn(task);
+    router.policy_registry.set_engine(engine);
+
+    let gen2_calls = Arc::new(AtomicUsize::new(0));
+    let gen2_calls_in = Arc::clone(&gen2_calls);
+    let specs_cfg = RouterConfig::default();
+    let specs = Box::new(move |doc: &PolicySpec| {
+        if doc.generation == 2 && gen2_calls_in.fetch_add(1, Ordering::SeqCst) >= 1 {
+            return Err("second set copy spec failed".to_owned());
+        }
+        specs_cfg
+            .hosted_policy(doc, &copy_stages)
+            .map_err(|e| e.to_string())
+    });
+    let copies = Copies::of(
+        spec1.for_copies().expect("spec1 copies"),
+        specs,
+        Arc::clone(&router.worker_registry),
+        None,
+        None,
+    );
+    let copies = *router
+        .policy_registry
+        .copies
+        .get_or_init(|| Box::leak(Box::new(copies)));
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&s1, 1).await;
+    wait_seen(&s2, 1).await;
+
+    let applied2 = config
+        .hosted_policy(&spec2, &live_stages)
+        .expect("spec2 live validates");
+    let live_called = AtomicBool::new(false);
+    let res = copies
+        .swap(spec2.for_copies(), || {
+            live_called.store(true, Ordering::SeqCst);
+            router
+                .policy_registry
+                .put_pushed(engine, &router.worker_registry, spec2, applied2)
+        })
+        .await;
+    assert!(
+        matches!(res, Err(SpecRejected::Refused(ref msg)) if msg.contains("second set copy spec failed")),
+        "expected refused copy spec error, got {res:?}"
+    );
+    assert!(
+        !live_called.load(Ordering::SeqCst),
+        "live edit must not be committed when any required copy spec fails validation"
+    );
+    assert_eq!(engine.spec().generation(), 1);
+    assert!(
+        copies.is_active(),
+        "standing shadow mirroring must remain active"
+    );
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&s1, 2).await;
+    wait_seen(&s2, 2).await;
+}
+
+#[tokio::test]
+async fn switching_to_label_shadow_after_max_named_sets_still_sends_copies() {
+    let [live, trial, named, extra] = [(); 4].map(|()| stub(Does::Answers));
+    let (live, trial, named, extra) = (live.await, trial.await, named.await, extra.await);
+    let mut spec1 = shadow_doc(1, "live", None, &["live", "trial"]);
+    spec1.bindings[0].shadow =
+        Some(serde_json::from_value(json!({ "percent": 100 })).expect("named shadow spec"));
+    let spec2 = shadow_doc(2, "live", Some("trial"), &["live", "trial"]);
+
+    let router = router_under(
+        &spec1,
+        vec![
+            worker(&live.url, "live"),
+            worker(&trial.url, "trial"),
+            in_set(&named.url, "set-0"),
+        ],
+    );
+    let copies = copies_of(&router);
+    for set in 0..MAX_SETS {
+        assert_eq!(free_of(copies, &format!("set-{set}")).0, 1024);
+    }
+
+    swap_spec(&router, spec2, || {}).await;
+    assert_eq!(
+        copies.sets((0, true), "m").len(),
+        1,
+        "unnamed label-selected set must be exempt from the named-set cap"
+    );
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&trial, 1).await;
+    assert_eq!((live.seen(), trial.seen()), (1, 1));
+
+    router
+        .worker_registry
+        .register_or_replace(Arc::new(in_set(&extra.url, "one-more")));
+    assert_eq!(
+        copies.sets((0, false), "m").len(),
+        1,
+        "named-set cap must still reject a 65th named set after allocating the unnamed set"
+    );
+}
+
+#[tokio::test]
+async fn repeated_shadow_edits_cancel_superseded_resume_waiters() {
+    let [a, b, c] = [(); 3].map(|()| stub(Does::Answers));
+    let (a, b, c) = (a.await, b.await, c.await);
+    let rt = |url: &str, lane: &str| built(url, lane).label("realtime", "true").build();
+    let lanes = &["a", "b", "c"];
+    let router = router_under(
+        &shadow_doc(1, "a", Some("b"), lanes),
+        vec![rt(&a.url, "a"), rt(&b.url, "b"), rt(&c.url, "c")],
+    );
+    let copies = copies_of(&router);
+
+    let s0 = router
+        .select_realtime_worker("m", None, || None)
+        .await
+        .expect("s0");
+    let g0 = copies.enter_live();
+    let mut guards = Vec::new();
+
+    for gen in 2..=11u64 {
+        let next = if gen % 2 == 0 {
+            shadow_doc(gen, "b", Some("a"), lanes)
+        } else {
+            shadow_doc(gen, "c", Some("b"), lanes)
+        };
+        swap_spec(&router, next, || {}).await;
+        guards.push(copies.enter_live());
+    }
+
+    wait_yield("only one latest waiter retains epoch receivers", || {
+        live_guard_receiver_count(&g0) == 2
+    })
+    .await;
+    for guard in &guards[..guards.len() - 1] {
+        assert_eq!(
+            live_guard_receiver_count(guard),
+            2,
+            "each prior epoch must keep only swap_lock's receiver plus the single active waiter's"
+        );
+    }
+
+    swap_spec(&router, shadow_doc(12, "c", None, lanes), || {}).await;
+    wait_yield("removing shadow aborts active waiter", || {
+        live_guard_receiver_count(&g0) == 1
+    })
+    .await;
+
+    swap_spec(&router, shadow_doc(13, "c", Some("a"), lanes), || {}).await;
+    assert_eq!(live_guard_receiver_count(&g0), 2);
+    assert!(!copies.is_active());
+
+    drop((s0, g0, guards));
+    wait_yield("copies resume once all retained guards drop", || {
+        copies.is_active()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn percent_only_edit_preserves_named_shadow_set_ring_and_fixed_facts() {
+    let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
+    let profile = json!({ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" });
+    let workers = vec![worker(&live.url, "live"), in_set(&new.url, "new")];
+    let (context, router) = started_with(profile, json!({ "percent": 100 }), workers).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(SESSION, HeaderValue::from_static("talk"));
+
+    assert_eq!(answered(&router, &headers).await.0, StatusCode::OK);
+    wait_seen(&new, 1).await;
+
+    let s1 = Arc::clone(&context.worker_registry.shadow_sets("m").expect("sets")["new"]);
+    let ring1 = Arc::clone(s1.hash_ring().expect("ring filled on first copy"));
+    let lent1 = s1.lent(RoutingPool::HttpRegular);
+    let facts1_ptr = lent1.facts.expect("fixed facts").as_ptr();
+    let cell1_ptr = std::ptr::from_ref(lent1.cell);
+
+    let spec2: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 2,
+        "view": {
+            "labels": ["lane=live", "lane=trial"],
+            "headers": [SESSION],
+            "routing_key": { "sources": [{ "header": SESSION }] },
+        },
+        "profiles": {
+            "p": { "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }
+        },
+        "bindings": [{ "labels": ["lane=live"], "profile": "p", "shadow": { "percent": 50 } }],
+    }))
+    .expect("percent-only edit spec");
+    swap_spec(&router, spec2, || {}).await;
+
+    let s2 = Arc::clone(&context.worker_registry.shadow_sets("m").expect("sets")["new"]);
+    assert!(!Arc::ptr_eq(&s1, &s2), "fresh generation published");
+    assert!(
+        s2.hash_ring_is_filled(),
+        "percent-only edit must not clear an unchanged named shadow set's hash ring"
+    );
+    assert!(
+        Arc::ptr_eq(s2.hash_ring().expect("kept ring"), &ring1),
+        "unchanged named shadow set keeps the exact same HashRing"
+    );
+    let lent2 = s2.lent(RoutingPool::HttpRegular);
+    assert_eq!(
+        lent2.facts.expect("kept fixed facts").as_ptr(),
+        facts1_ptr,
+        "unchanged named shadow set keeps the exact same FixedFacts"
+    );
+    assert_ne!(
+        std::ptr::from_ref(lent2.cell),
+        cell1_ptr,
+        "policy-bound ListCell is refreshed"
+    );
+
+    let spec3: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 3,
+        "view": {
+            "labels": ["lane=live", "lane=trial"],
+            "headers": [SESSION],
+            "routing_key": { "sources": [{ "header": SESSION }] },
+        },
+        "profiles": {
+            "p": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["consistent-hash"],
+                "pick": "best",
+            }
+        },
+        "bindings": [{ "labels": ["lane=live"], "profile": "p", "shadow": { "percent": 100 } }],
+    }))
+    .expect("copy-policy edit spec");
+    swap_spec(&router, spec3, || {}).await;
+
+    let s3 = Arc::clone(&context.worker_registry.shadow_sets("m").expect("sets")["new"]);
+    assert!(Arc::ptr_eq(s3.hash_ring().expect("kept ring"), &ring1));
+    let lent3 = s3.lent(RoutingPool::HttpRegular);
+    assert_eq!(lent3.facts.expect("kept fixed facts").as_ptr(), facts1_ptr);
+    assert_ne!(
+        std::ptr::from_ref(lent3.cell),
+        std::ptr::from_ref(lent2.cell)
+    );
+
+    assert_eq!(answered(&router, &headers).await.0, StatusCode::OK);
+    wait_seen(&new, 2).await;
+}
+
+#[tokio::test]
+async fn preempted_provisional_handback_releases_live_guard_before_upload_ends() {
+    let [a, b, c] = [(); 3].map(|()| stub(Does::Answers));
+    let (a, b, c) = (a.await, b.await, c.await);
+    let preempt_spec = |generation: u64, trial_lane: &str| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": generation,
+            "tenants": { "*": { "max_priority": 100 } },
+            "view": {
+                "labels": ["lane=a", "lane=b", "lane=c"],
+            },
+            "admissions": {
+                "a": {
+                    "load_limits": {
+                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 1 },
+                        "queues": [
+                            { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
+                            { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
+                        ]
+                    }
+                }
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "pick": "round-robin" }
+            },
+            "bindings": [{
+                "labels": ["lane=a"],
+                "profile": "p",
+                "admission": "a",
+                "shadow": { "labels": [format!("lane={trial_lane}")], "percent": 100 }
+            }]
+        }))
+        .expect("preemption shadow spec")
+    };
+    let router = Arc::new(router_under(
+        &preempt_spec(1, "b"),
+        vec![
+            worker(&a.url, "a"),
+            worker(&b.url, "b"),
+            worker(&c.url, "c"),
+        ],
+    ));
+    let copies = copies_of(&router);
+    let ready = Arc::new(Notify::new());
+    let upload_done = Arc::new(Notify::new());
+
+    let upload_task = {
+        let router = Arc::clone(&router);
+        let ready = Arc::clone(&ready);
+        let upload_done = Arc::clone(&upload_done);
+        #[expect(clippy::disallowed_methods, reason = "bounded test upload task")]
+        tokio::spawn(async move {
+            placement::watched(&router.policy_registry, async {
+                let live_guard = copies.enter_live();
+                let own = placement::OwnPlacer(router.policy_registry.engine());
+                let placed = router
+                    .select_worker_for_model(own, "m", PlacementInputs::default(), None, || {
+                        placement::Stated::nothing().of_caller(0, 0)
+                    })
+                    .expect("low-priority provisional placement");
+                let mut req = Request::new(Body::empty());
+                req.extensions_mut().insert(tenant());
+                HandedBack::carry(
+                    &mut req,
+                    "m",
+                    HandedBackOutcome::Placed(placed, Some(live_guard)),
+                    None,
+                );
+                let carried = HandedBack::state_of(&req);
+                assert!(
+                    carried
+                        .as_ref()
+                        .expect("carried state")
+                        .lock()
+                        .preemptible
+                        .is_some(),
+                    "provisional placement must carry its preemptible wait"
+                );
+                ready.notify_one();
+                watch_handed_back(carried, async {
+                    upload_done.notified().await;
+                    Response::new(Body::empty())
+                })
+                .await
+            })
+            .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), ready.notified())
+        .await
+        .expect("provisional placement carried");
+
+    let own = placement::OwnPlacer(router.policy_registry.engine());
+    let hold = placement::RequestHold::default();
+    let high = router.select_worker_for_model(
+        own,
+        "m",
+        PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        },
+        None,
+        || placement::Stated::nothing().of_caller(0, 100),
+    );
+    assert!(
+        high.is_err(),
+        "high-priority request waits for evicted slot"
+    );
+    let turn = placement::turn(hold, &router.policy_registry).expect("preemption turn");
+    tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("watch_handed_back drops preempted placement")
+        .expect("high-priority turn granted");
+    assert!(
+        !upload_task.is_finished(),
+        "upload future must still be pending after preemption"
+    );
+
+    swap_spec(&router, preempt_spec(2, "c"), || {}).await;
+    assert!(
+        copies.is_active(),
+        "preempted provisional placement must release its live guard before the stalled upload ends"
+    );
+    assert!(
+        !upload_task.is_finished(),
+        "upload future must still be pending when copies resume"
+    );
+
+    upload_done.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(10), upload_task)
+        .await
+        .expect("upload task joins")
+        .expect("upload task ok");
 }
 
 #[test]

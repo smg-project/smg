@@ -199,7 +199,9 @@ async fn setup_transport(
     let copied = doc.for_copies().expect("copies doc");
     let c = Copies::of(
         copied,
-        Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+        Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
         Arc::clone(&registry),
         None,
         None,

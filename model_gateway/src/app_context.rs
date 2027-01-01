@@ -14,7 +14,10 @@ use smg_data_connector::{
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
-    document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
+    document::{
+        operator::{SpecFileWatch, SpecRejected},
+        AppliedSpec, IndexKind, LeftOut, PolicySpec,
+    },
     engine::{CacheIndexes, InProcess, Members, WorkerData},
     service::worker_follower::{ClientIdentity, LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
@@ -37,7 +40,7 @@ use smg_worker::{
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::{
     admin::worker_service::WorkerService,
@@ -865,9 +868,9 @@ impl AppContextBuilder {
             spec.map_err(|refused| format!("Grand Central: {refused}"))?;
             let config = router_config.clone();
             let specs: CopySpecs = Box::new(move |own| {
-                let spec = config.hosted_policy(own, &stages);
-                spec.inspect_err(|error| warn!("A set of shadow workers gets no copies: {error}"))
-                    .ok()
+                config
+                    .hosted_policy(own, &stages)
+                    .map_err(|error| error.to_string())
             });
             copies = Some((document, specs));
         }
@@ -1421,9 +1424,8 @@ impl AppContextBuilder {
         let copies = st.sends_copies().then(|| {
             *policies.copies.get_or_init(|| {
                 let cfg = config.clone();
-                let warn = |e: &_| warn!("A set of shadow workers gets no copies: {e}");
                 let specs: CopySpecs =
-                    Box::new(move |o| cfg.hosted_policy(o, &st).inspect_err(warn).ok());
+                    Box::new(move |o| cfg.hosted_policy(o, &st).map_err(|e| e.to_string()));
                 let (e, l) = streams.clone().map(|(e, l)| (e, l.subscribe())).unzip();
                 let c = Copies::of(None, specs, Arc::clone(&workers), l, e);
                 Box::leak(Box::new(c))
@@ -1431,7 +1433,7 @@ impl AppContextBuilder {
         });
         let runtime = tokio::runtime::Handle::current();
         let bound = self.auto_bound.as_ref().map(Arc::downgrade);
-        let put = move |document, spec| {
+        let put = move |document: PolicySpec, spec| -> Result<(), SpecRejected> {
             let holds = spec_holds_requests(&document);
             let next = document.for_copies();
             let live = || policies.put_pushed(engine, &workers, document, spec);

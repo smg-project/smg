@@ -1101,17 +1101,17 @@ impl Router {
 
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
-        let (outcome, preemptible, paid, guard) = carried.take_all();
+        let (outcome, preemptible, paid) = carried.take_all();
         let Some(outcome) = outcome else {
             return paid.map(Carried::Paid);
         };
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
-                HandedBackOutcome::Placed(placed) => {
+                HandedBackOutcome::Placed(placed, guard) => {
                     if let Some(wait) = preemptible.as_ref() {
                         let mut noop = Context::from_waker(std::task::Waker::noop());
                         if let Some(answer) = placement::poll_preemptible(wait, &mut noop) {
-                            drop((placed, preemptible));
+                            drop((placed, guard, preemptible));
                             return Some(Carried::Answer(answer));
                         }
                     }
@@ -1123,7 +1123,7 @@ impl Router {
                             .dispatch_deadline()
                             .is_none_or(|due| Instant::now() < due);
                     if !usable {
-                        drop((placed, preemptible));
+                        drop((placed, guard, preemptible));
                         return Some(Carried::Reselect);
                     }
                     if let Some(wait) =
@@ -1147,7 +1147,7 @@ impl Router {
                 }
             }
         } else {
-            drop((outcome, preemptible, guard));
+            drop((outcome, preemptible));
             if self.has_selection_candidates(served, attempt.scope) {
                 return paid.map(Carried::Paid);
             }
@@ -2945,7 +2945,7 @@ enum SelectionRefusal {
 }
 
 enum HandedBackOutcome {
-    Placed(placement::Placed),
+    Placed(placement::Placed, Option<LiveGuard>),
     PutOut(Response),
     Refusal(SelectionRefusal),
     Paid,
@@ -2969,7 +2969,6 @@ struct HandedBackState {
     outcome: Option<HandedBackOutcome>,
     preemptible: Option<placement::Preemptible>,
     paid_admission: Option<Arc<str>>,
-    live: Option<LiveGuard>,
 }
 
 #[derive(Clone)]
@@ -2984,9 +2983,8 @@ impl HandedBack {
         model: &str,
         outcome: HandedBackOutcome,
         paid_admission: Option<Arc<str>>,
-        live: Option<LiveGuard>,
     ) {
-        let wait = matches!(outcome, HandedBackOutcome::Placed(_))
+        let wait = matches!(outcome, HandedBackOutcome::Placed(..))
             .then(placement::take_preemptible)
             .flatten();
         if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
@@ -2994,7 +2992,6 @@ impl HandedBack {
                 outcome: Some(outcome),
                 preemptible: wait,
                 paid_admission,
-                live,
             };
             caller.insert_extension(Self {
                 model: model.into(),
@@ -3005,18 +3002,18 @@ impl HandedBack {
 
     fn carry_paid(req: &mut Request<Body>, model: &str, paid: Option<Arc<str>>) {
         if let Some(paid) = paid {
-            Self::carry(req, model, HandedBackOutcome::Paid, Some(paid), None);
+            Self::carry(req, model, HandedBackOutcome::Paid, Some(paid));
         }
     }
 
     #[cfg(all(test, feature = "gateway-api"))]
     fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
-        Self::carry(req, model, HandedBackOutcome::Placed(placed), None, None);
+        Self::carry(req, model, HandedBackOutcome::Placed(placed, None), None);
     }
 
     #[cfg(test)]
     fn carry_refusal(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
-        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None, None);
+        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None);
     }
 
     fn state_of(req: &Request<Body>) -> Option<Arc<parking_lot::Mutex<HandedBackState>>> {
@@ -3030,20 +3027,17 @@ impl HandedBack {
         Option<HandedBackOutcome>,
         Option<placement::Preemptible>,
         Option<Arc<str>>,
-        Option<LiveGuard>,
     ) {
         let mut state = self.state.lock();
         (
             state.outcome.take(),
             state.preemptible.take(),
             state.paid_admission.take(),
-            state.live.take(),
         )
     }
 
     fn take_outcome(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
         let mut state = self.state.lock();
-        state.live = None;
         (state.outcome.take(), state.preemptible.take())
     }
 
@@ -3088,7 +3082,7 @@ pub(crate) fn take_handback(
         {
             Some(answer)
         }
-        (true, Some(HandedBackOutcome::Placed(_))) => {
+        (true, Some(HandedBackOutcome::Placed(..))) => {
             wait.as_ref().filter(|wait| !wait.commit()).map(|wait| {
                 let mut noop = Context::from_waker(std::task::Waker::noop());
                 placement::poll_preemptible(wait, &mut noop)
@@ -3641,10 +3635,10 @@ impl Router {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             match selected {
                 Ok(placed) if self.can_carry_placement(own, &placed) => {
-                    HandedBack::carry(&mut req, served, Out::Placed(placed), paid, live_guard);
+                    HandedBack::carry(&mut req, served, Out::Placed(placed, live_guard), paid);
                 }
                 Err(Some(refusal)) => {
-                    HandedBack::carry(&mut req, served, Out::Refusal(refusal), paid, None);
+                    HandedBack::carry(&mut req, served, Out::Refusal(refusal), paid);
                 }
                 Ok(_) | Err(None) => HandedBack::carry_paid(&mut req, served, paid),
             }
@@ -3672,7 +3666,7 @@ impl Router {
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             if self.can_carry_placement(own, &placed) {
-                HandedBack::carry(&mut req, served, Out::Placed(placed), paid, live_guard);
+                HandedBack::carry(&mut req, served, Out::Placed(placed, live_guard), paid);
             } else {
                 HandedBack::carry_paid(&mut req, served, paid);
             }
@@ -3940,7 +3934,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
         match (put_out, polled) {
             (Some(answer), Poll::Pending) => {
                 let mut guard = state.lock();
-                if matches!(guard.outcome, Some(HandedBackOutcome::Placed(_))) {
+                if matches!(guard.outcome, Some(HandedBackOutcome::Placed(..))) {
                     let old = guard.outcome.replace(HandedBackOutcome::PutOut(answer));
                     drop(guard);
                     drop((old, wait));
@@ -3954,7 +3948,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             }
             (Some(answer), Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
-                let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
+                let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(..)));
                 drop((outcome, wait));
                 Poll::Ready((if provisional { response } else { answer }, None))
             }

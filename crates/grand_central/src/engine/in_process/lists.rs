@@ -16,6 +16,7 @@ use super::{InProcess, PoolMembers};
 use crate::engine::view::WorkerId;
 use crate::engine::view::{FixedFacts, Phase};
 
+#[derive(Clone)]
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
     Members(Box<DecodeMembers>),
@@ -109,6 +110,20 @@ impl ListCell {
             Some(ListMeta::Members(members)) => Some(**members),
             _ => None,
         }
+    }
+
+    /// Same list metadata and member index with an empty policy cell.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self(
+            OnceLock::new(),
+            self.1.clone(),
+            #[cfg(feature = "follower")]
+            self.2
+                .get()
+                .cloned()
+                .map_or_else(OnceLock::new, OnceLock::from),
+        )
     }
 
     #[inline]
@@ -320,7 +335,7 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
 #[derive(Debug)]
 pub struct PublishedList {
     workers: Arc<[Arc<dyn Worker>]>,
-    facts: Option<Box<[FixedFacts]>>,
+    facts: Option<Arc<[FixedFacts]>>,
     cell: ListCell,
 }
 
@@ -388,8 +403,18 @@ impl PublishedList {
         let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
-            facts: Some(facts),
+            facts: Some(Arc::from(facts)),
             cell,
+        }
+    }
+
+    /// Same workers and fixed facts with a fresh [`ListCell`].
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self {
+            workers: Arc::clone(&self.workers),
+            facts: self.facts.clone(),
+            cell: self.cell.again(),
         }
     }
 

@@ -22,7 +22,7 @@ use bytes::Bytes;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smg_grand_central::{
-    document::{AppliedSpec, Digest, PolicySpec},
+    document::{operator::SpecRejected, AppliedSpec, Digest, PolicySpec},
     engine::{
         CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, UnmetDemand, Unplaced,
         WorkerData, TARGET_WORKER,
@@ -190,12 +190,19 @@ impl CopySet {
 
 /// A set's engine, and its own record of the prompts that its workers got.
 type SetEngine = (&'static InProcess, Arc<OnceLock<Arc<CopyTrees>>>);
-type SetRunner = Box<dyn Fn(&PolicySpec, Option<&SetEngine>) -> Option<SetEngine> + Send + Sync>;
+type StartSet = Box<dyn Fn(&PolicySpec, AppliedSpec) -> SetEngine + Send + Sync>;
 
-pub(crate) type CopySpecs = Box<dyn Fn(&PolicySpec) -> Option<AppliedSpec> + Send + Sync>;
+pub(crate) type CopySpecs = Box<dyn Fn(&PolicySpec) -> Result<AppliedSpec, String> + Send + Sync>;
+
+struct SwapState {
+    digest: Option<Digest>,
+    pending: Vec<watch::Receiver<()>>,
+    waiter: Option<tokio::task::JoinHandle<()>>,
+}
 
 pub(crate) struct Copies {
-    engine: SetRunner,
+    engine: StartSet,
+    specs: CopySpecs,
     document: ArcSwapOption<PolicySpec>,
     workers: Arc<WorkerRegistry>,
     /// A set stands as long as the process, as its engine does: its workers can come back.
@@ -203,7 +210,7 @@ pub(crate) struct Copies {
     state: AtomicU64,
     epoch_tx: watch::Sender<u64>,
     live: ArcSwap<LiveTable>,
-    swap_lock: tokio::sync::Mutex<(Option<Digest>, Vec<watch::Receiver<()>>)>,
+    swap_lock: tokio::sync::Mutex<SwapState>,
 }
 
 pub(crate) struct RequestCopy {
@@ -239,19 +246,7 @@ impl Copies {
         let doc = document.as_ref();
         let by_labels = doc.is_some_and(|d| d.bindings.iter().any(|own| !own.labels.is_empty()));
         let (digest, active) = (doc.and_then(|d| d.digest().ok()), u64::from(doc.is_some()));
-        let engine = move |document: &PolicySpec, existing: Option<&SetEngine>| {
-            let spec = specs(document)?;
-            if let Some(&(engine, ref trees)) = existing {
-                let (reads, block) = (spec.needs().sent_prefixes, spec.block_size());
-                let prev = CopyTrees::under(trees, document.clone(), reads, block, &all);
-                let ok = engine.apply(spec).is_ok();
-                match (ok, trees.get(), prev) {
-                    (true, Some(o), _) => o.retire(),
-                    (false, Some(o), Some(d)) => drop(o.follow(d)),
-                    _ => {}
-                }
-                return ok.then(|| (engine, Arc::clone(trees)));
-            }
+        let engine = move |document: &PolicySpec, spec: AppliedSpec| {
             let trees = Arc::default();
             if spec.needs().sent_prefixes {
                 CopyTrees::lend(&trees, document, spec.block_size(), &all);
@@ -262,17 +257,23 @@ impl Copies {
             let data = WorkerData::of(members, loads.clone(), caches);
             let (engine, task) = InProcess::start(spec, data);
             tokio::runtime::Handle::current().spawn(task);
-            Some((engine, trees))
+            (engine, trees)
+        };
+        let swap_state = SwapState {
+            digest,
+            pending: Vec::new(),
+            waiter: None,
         };
         let copies = Self {
             engine: Box::new(engine),
+            specs,
             document: ArcSwapOption::new(document.map(Arc::new)),
             workers,
             sets: RwLock::default(),
             state: AtomicU64::new(active),
             epoch_tx: watch::channel(0).0,
             live: ArcSwap::from_pointee(live_table(0)),
-            swap_lock: tokio::sync::Mutex::new((digest, Vec::new())),
+            swap_lock: tokio::sync::Mutex::new(swap_state),
         };
         if by_labels {
             if let Some(set) = copies.set(&Arc::default()) {
@@ -283,8 +284,57 @@ impl Copies {
     }
 
     fn start_set(&self) -> Option<SetEngine> {
-        let d = self.document.load();
-        d.as_deref().and_then(|d| (self.engine)(d, None))
+        let doc = self.document.load();
+        let doc = doc.as_deref()?;
+        let spec = (self.specs)(doc)
+            .inspect_err(|e| tracing::warn!("A set of shadow workers gets no copies: {e}"))
+            .ok()?;
+        Some((self.engine)(doc, spec))
+    }
+
+    fn apply_set(
+        &self,
+        document: &PolicySpec,
+        &(engine, ref trees): &SetEngine,
+        spec: AppliedSpec,
+    ) -> bool {
+        let (reads, block) = (spec.needs().sent_prefixes, spec.block_size());
+        let prev = CopyTrees::under(trees, document.clone(), reads, block, &self.workers);
+        let ok = engine.apply(spec).is_ok();
+        match (ok, trees.get(), prev) {
+            (true, Some(o), _) => o.retire(),
+            (false, Some(o), Some(d)) => drop(o.follow(d)),
+            _ => {}
+        }
+        ok
+    }
+
+    fn prepare_sets<'a>(
+        &self,
+        doc: &PolicySpec,
+        sets: &[&'a CopySet],
+        ready: &mut Vec<AppliedSpec>,
+    ) -> Result<Vec<&'a SetEngine>, SpecRejected> {
+        let running: Vec<_> = sets
+            .iter()
+            .filter_map(|s| s.engine.get()?.as_ref())
+            .collect();
+        let need = running.len().max(1);
+        while ready.len() < need {
+            let spec = (self.specs)(doc)
+                .map_err(|e| SpecRejected::Refused(format!("Grand Central: {e}")))?;
+            ready.push(spec);
+        }
+        for (cur, spec) in running.iter().zip(ready.iter()) {
+            let standing = cur.0.spec().generation();
+            if spec.generation() <= standing {
+                return Err(SpecRejected::Refused(format!(
+                    "Grand Central: copy spec generation {} is not above standing generation {standing}",
+                    spec.generation()
+                )));
+            }
+        }
+        Ok(running)
     }
 
     pub(crate) fn to_named_sets(&self) -> bool {
@@ -317,45 +367,64 @@ impl Copies {
         &'static self,
         next: Option<PolicySpec>,
         apply_live: impl FnOnce() -> Result<(), StaleGeneration>,
-    ) -> Result<(), StaleGeneration> {
-        let next_digest = next.as_ref().and_then(|doc| doc.digest().ok());
+    ) -> Result<(), SpecRejected> {
+        let next_digest = next.as_ref().map(PolicySpec::digest).transpose()?;
         let mut locked = self.swap_lock.lock().await;
-        if locked.0 == next_digest {
-            return apply_live();
+        if locked.digest == next_digest {
+            return apply_live().map_err(SpecRejected::from);
+        }
+        let mut ready = Vec::new();
+        if let Some(doc) = &next {
+            let sets: Vec<_> = self.sets.read().values().copied().collect();
+            self.prepare_sets(doc, &sets, &mut ready)?;
         }
         let next_epoch = self.epoch() + 1;
         self.state.store(next_epoch << 1, SeqCst);
+        if let Some(waiter) = locked.waiter.take() {
+            waiter.abort();
+        }
         self.epoch_tx.send_replace(next_epoch);
         let sets: Vec<_> = self.sets.read().values().copied().collect();
         for set in &sets {
             let _ = set.places.acquire_many(MAX_COPIES as u32).await;
         }
-        let applied = apply_live();
-        let mut ok = applied.map_or_else(|_| locked.0.is_some(), |()| next.is_some());
-        if applied.is_ok() {
+        let prepared = match &next {
+            Some(doc) => self.prepare_sets(doc, &sets, &mut ready),
+            None => Ok(Vec::new()),
+        };
+        let applied = match prepared {
+            Ok(running) => apply_live().map(|()| running).map_err(SpecRejected::from),
+            Err(refused) => Err(refused),
+        };
+        let mut ok = applied
+            .as_ref()
+            .map_or_else(|_| locked.digest.is_some(), |_| next.is_some());
+        if let Ok(running) = &applied {
             if let Some(doc) = &next {
-                for cur in sets.iter().filter_map(|s| s.engine.get()?.as_ref()) {
-                    ok &= (self.engine)(doc, Some(cur)).is_some();
+                for (cur, spec) in running.iter().copied().zip(ready) {
+                    ok &= self.apply_set(doc, cur, spec);
                 }
-                self.workers.publish_again();
+                if !running.is_empty() {
+                    self.workers.publish_again();
+                }
             }
             if ok || next.is_none() {
                 self.document.store(next.map(Arc::new));
-                locked.0 = next_digest;
+                locked.digest = next_digest;
             }
         }
         let rx = self.live.swap(Arc::new(live_table(next_epoch))).1.clone();
-        locked.1.push(rx);
-        locked.1.retain(|rx| rx.has_changed().is_ok());
+        locked.pending.push(rx);
+        locked.pending.retain(|rx| rx.has_changed().is_ok());
         let (was, now) = (next_epoch << 1, (next_epoch << 1) | 1);
-        if ok && locked.1.is_empty() {
+        if ok && locked.pending.is_empty() {
             let _ = self.state.compare_exchange(was, now, AcqRel, Acquire);
             tracing::info!(epoch = next_epoch, "shadow copies resumed");
         } else if ok {
-            let (pending, count) = (locked.1.clone(), locked.1.len());
+            let (pending, count) = (locked.pending.clone(), locked.pending.len());
             tracing::info!(epoch = next_epoch, pending = count, "shadow copies paused");
             // No shutdown waits for it: ends once prior live epochs drain or with the runtime.
-            tokio::runtime::Handle::current().spawn(async move {
+            locked.waiter = Some(tokio::runtime::Handle::current().spawn(async move {
                 for mut rx in pending {
                     let _ = rx.changed().await;
                 }
@@ -363,15 +432,15 @@ impl Copies {
                 if resumed.is_ok() {
                     tracing::info!(epoch = next_epoch, "shadow copies resumed");
                 }
-            });
+            }));
         }
-        applied
+        applied.map(|_| ())
     }
 
     /// `None` for a name past the first `MAX_SETS`.
     fn set(&self, name: &Arc<str>) -> Option<&'static CopySet> {
         let full = |sets: &FxHashMap<Arc<str>, _>| {
-            sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS
+            !name.is_empty() && sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS
         };
         let sets = self.sets.read();
         // No set leaves, so a name that finds no room here never gets any.

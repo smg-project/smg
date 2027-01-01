@@ -328,7 +328,16 @@ impl Generation for ModelWorkerSnapshot {
     }
 
     fn again(&self) -> Self {
-        Self::from_routing(Arc::clone(&self.routing))
+        let mut next = Self::from_routing(Arc::clone(&self.routing));
+        for (dst, src) in next.lent.iter_mut().zip(&self.lent) {
+            if let Some(list) = src.get() {
+                let _ = dst.set(list.again());
+            }
+        }
+        if let Some(ring) = self.hash_ring.get() {
+            let _ = next.hash_ring.set(Arc::clone(ring));
+        }
+        next
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
