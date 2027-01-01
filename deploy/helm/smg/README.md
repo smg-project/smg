@@ -328,7 +328,9 @@ propagation window; the effective window is the smaller of this value and half
 the grace. For example, a 180-second grace and a 30-second window leaves
 150 seconds for draining existing requests. Longer windows also delay idle
 shutdowns and local Ctrl+C exits. A value of 0 skips the propagation wait
-(mesh departure still shares the total grace budget).
+(mesh departure still shares the total grace budget). HTTP/1 answers in the
+window carry `Connection: close`, so a caller that keeps connections opens a
+new one for its next request, which the load balancer can send to another pod.
 
 #### Dashboard and Alerts
 
