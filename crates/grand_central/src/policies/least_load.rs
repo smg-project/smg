@@ -104,6 +104,8 @@ const SINGLE_RUNNING_SHARE: f32 = 0.25;
 /// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
 /// work orders saturated workers instead of the pole near 1.0.
 const KV_PRESSURE_CLAMP: f32 = 0.97;
+/// Floor on a drain rate in tokens a second: owed work under ~3.4e26 tokens over it stays finite.
+const MIN_EFFECTIVE_THROUGHPUT: f32 = 1e-12;
 
 #[derive(Default)]
 struct Walked {
@@ -155,9 +157,13 @@ impl LeastLoad {
         #[cfg(feature = "in-process")]
         sent.count_ended();
         Self {
-            kv_pressure_weight,
+            kv_pressure_weight: if kv_pressure_weight.is_finite() && kv_pressure_weight > 0.0 {
+                kv_pressure_weight
+            } else {
+                0.0
+            },
             mean_prefill_tokens: mean_prefill_tokens.max(1),
-            default_throughput: if default_throughput > 0.0 {
+            default_throughput: if default_throughput.is_finite() && default_throughput > 0.0 {
                 default_throughput
             } else {
                 1.0
@@ -259,8 +265,44 @@ impl LeastLoad {
     }
 
     #[inline(always)]
+    fn safe_drain(rate: f32) -> f32 {
+        rate.max(MIN_EFFECTIVE_THROUGHPUT)
+    }
+
+    #[inline(always)]
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
-        owed / drain + self.kv_term(r)
+        owed / Self::safe_drain(drain) + self.kv_term(r)
+    }
+
+    #[inline(never)]
+    fn unread_owed(
+        &self,
+        (c, r): (&Candidate, &LoadRow),
+        in_flight: u32,
+        entry: Option<(&RankCredit, u64)>,
+        (stated, lead_ms): (u32, u8),
+        mean: f32,
+    ) -> f32 {
+        let (s, prev_t, prev_u) = match entry {
+            None => (SentCredit::default(), 0, 0),
+            Some((since, at)) => {
+                let (sampled, delay) = (c.load_sampled_at_micros, self.sent.report_delay_micros);
+                let hi = sampled.saturating_add(u64::from(lead_ms) * 1_000);
+                let hi = u64::from(sampled != 0) * hi.saturating_sub(delay).max(at);
+                since.partition_unread(at, hi, delay > 0)
+            }
+        };
+        let m = u64::from(self.mean_prefill_tokens);
+        let q = u64::from(r.waiting_uncached_tokens);
+        let q = q.max(u64::from(q == 0) * u64::from(r.queued) * m);
+        let tok = |t: u64, u: u32| t.saturating_add(u64::from(u).saturating_mul(m));
+        let work = u64::from(stated)
+            .max(q)
+            .max(tok(prev_t, prev_u))
+            .saturating_add(tok(s.tokens - prev_t, s.unsized_requests - prev_u));
+        let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(s.requests);
+        let extra = u64::from(in_flight).saturating_sub(seen) + u64::from(r.running);
+        work as f32 + extra as f32 * mean
     }
 
     #[cold]
@@ -316,7 +358,7 @@ impl LeastLoad {
             peer_baseline
                 + in_flight as f32
                     * (self.mean_prefill_tokens as f32 * Self::running_work_share(role))
-                    / nominal
+                    / Self::safe_drain(nominal)
         } else {
             in_flight as f32
         }
@@ -368,12 +410,21 @@ impl LeastLoad {
         entry: Option<(&RankCredit, u64)>,
         mean: f32,
         active: Option<(u32, u32)>,
+        unread: Option<(u32, u8)>,
     ) -> Result<f32, f32> {
+        if let Some(u) = unread.filter(|_| ESTIMATES) {
+            if let Some((since, at)) = entry.filter(|(s, at)| s.reaches(*at)) {
+                if let Some(owed) = self.reached(facts, (c, r), since, at, Some(u)) {
+                    return Err(owed);
+                }
+            }
+            return Ok(self.unread_owed((c, r), facts.in_flight(c), entry, u, mean));
+        }
         let sent = if active.is_some() {
             entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
         } else if let Some((since, at)) = entry {
             if since.reaches(at) {
-                if let Some(owed) = self.reached(facts, (c, r), since, at) {
+                if let Some(owed) = self.reached(facts, (c, r), since, at, None) {
                     return Err(owed);
                 }
             }
@@ -396,6 +447,7 @@ impl LeastLoad {
         (c, r): (&Candidate, &LoadRow),
         since: &RankCredit,
         at: u64,
+        unread: Option<(u32, u8)>,
     ) -> Option<f32> {
         let ended = since.release_counting(at, c.load_publication, self.sent.report_delay_micros);
         if ended == 0 || !Self::uses_default_rate(c.role) {
@@ -418,6 +470,9 @@ impl LeastLoad {
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        if let Some(u) = unread {
+            return Some(self.unread_owed((c, &less), in_flight, Some((since, at)), u, mean));
+        }
         Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
 
@@ -465,20 +520,24 @@ impl LeastLoad {
     ) {
         let prefill_mean = self.mean_prefill_tokens as f32;
         let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
-        let mut kv = if KV { facts.decode_kv } else { None };
+        let mut kv = if KV { facts.decode_kv() } else { None };
         #[cfg(feature = "in-process")]
         let scoped_mean = SUMS && kv.is_some_and(|v| v.pool_rows as usize != rows.len());
         #[cfg(feature = "in-process")]
         let mut accum = DecodeActiveKvMean::default();
         // A reporting pair took the shortcut. A smaller whole comparison
         // here has at most one report, so it needs no alternative price.
-        let mixed =
-            (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered && !v.pages.is_empty());
+        let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
         let mut deferred = None;
+        let unread_on = KV
+            && facts
+                .decode_kv
+                .is_some_and(|v| v.pages.is_empty() && v.covered);
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {
                 Some(report) => 'row: {
+                    let unread = unread_on.then(|| facts.unread_at(c)).flatten();
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
@@ -487,7 +546,7 @@ impl LeastLoad {
                     let entry = sends.entry(c);
                     let row = (c, report);
                     let price = |active| {
-                        self.owed_for::<ESTIMATES>(facts, row, entry, running_mean, active)
+                        self.owed_for::<ESTIMATES>(facts, row, entry, running_mean, active, unread)
                     };
                     let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
                         let slot = c.decode_slot?;
@@ -578,7 +637,8 @@ impl LeastLoad {
                     DeferredWait::Count(at, wait) if kv.is_none() => out[at as usize] = wait,
                     #[cfg(feature = "in-process")]
                     DeferredWait::Scoped { at, work, pressure } if kv.is_some() => {
-                        out[at as usize] = work.owed(extra) / self.default_throughput + pressure;
+                        out[at as usize] =
+                            work.owed(extra) / Self::safe_drain(self.default_throughput) + pressure;
                     }
                     _ => {}
                 }
@@ -627,7 +687,7 @@ impl LeastLoad {
         self.reported_pair_with::<false>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
 
-    /// [`Self::reported_pair`] beside a decode KV measure or an estimate.
+    /// [`Self::reported_pair`] beside a decode KV measure, an estimate, or unread prompts.
     #[inline(never)]
     fn reported_pair_rare(
         &self,
@@ -639,7 +699,7 @@ impl LeastLoad {
     ) -> TieBand {
         let decode_slot = |c: &Candidate| c.decode_slot.filter(|_| c.role == Role::Decode);
         let comparable = c0.decode_comparable() && c1.decode_comparable();
-        let kv = match facts.decode_kv.filter(|_| comparable) {
+        let kv = match facts.decode_kv().filter(|_| comparable) {
             #[cfg(feature = "in-process")]
             Some(view) if view.pool_rows != 2 => {
                 let s0 = decode_slot(c0).and_then(|slot| view.slot(slot));
@@ -689,7 +749,11 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
-        let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
+        let (u0, u1) = ESTIMATES
+            .then(|| facts.unread_at(c0).zip(facts.unread_at(c1)))
+            .flatten()
+            .unzip();
+        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u8)>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
             self.owed_for::<ESTIMATES>(
                 facts,
@@ -697,12 +761,13 @@ impl LeastLoad {
                 sends.entry(c),
                 running_mean,
                 active_tokens.map(|tokens| (tokens, pool_mean)),
+                u,
             )
             .unwrap_or_else(|owed| owed)
         };
         Self::normalize_pair(
-            self.wait_of(r0, owed(c0, r0, a0), drain(c0, s0, s1)),
-            self.wait_of(r1, owed(c1, r1, a1), drain(c1, s1, s0)),
+            self.wait_of(r0, owed(c0, r0, a0, u0), drain(c0, s0, s1)),
+            self.wait_of(r1, owed(c1, r1, a1, u1), drain(c1, s1, s0)),
             o0,
             o1,
         )
@@ -896,10 +961,10 @@ impl Scorer for LeastLoad {
     ) -> (TieBand, ScoreFront) {
         // The front must preserve the whole ordering. A mixed snapshot
         // cannot certify the reports behind a measured decoder in front.
-        let mixed = asked.len() < kept.len() && facts.decode_kv.is_some_and(|v| !v.covered);
+        let mixed = asked.len() < kept.len() && facts.decode_kv().is_some_and(|v| !v.covered);
         #[cfg(feature = "in-process")]
         let scoped = facts
-            .decode_kv
+            .decode_kv()
             .is_some_and(|v| v.pool_rows as usize != kept.len());
         #[cfg(not(feature = "in-process"))]
         let scoped = false;

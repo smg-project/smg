@@ -735,7 +735,13 @@ impl Cell {
                 }
                 Step::Until(until) => match &until.condition {
                     Condition::ReportRead(ReportRead::Worker(reads)) => {
-                        if gateways.len() > 1 {
+                        if let Some(name) = &reads.of {
+                            ensure!(
+                                gateways.iter().any(|g| g == name),
+                                "{}: `report_read.of` names `{name}`, which is not a gateway of the cell",
+                                at()
+                            );
+                        } else if gateways.len() > 1 {
                             return Err(not_supported_yet(
                                 "`until.report_read` with more than one gateway",
                             ))
