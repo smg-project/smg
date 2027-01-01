@@ -10,7 +10,7 @@ use crate::{
     },
     transport::{
         chunking::{build_stream_batches, chunk_value, next_generation},
-        limits::{DEFAULT_MAX_CHUNKS_PER_BATCH, MAX_STREAM_CHUNK_BYTES},
+        limits::{DEFAULT_MAX_CHUNKS_PER_BATCH, MAX_STREAM_CHUNK_BYTES, STREAM_HEARTBEAT_INTERVAL},
     },
 };
 
@@ -68,29 +68,40 @@ pub fn build_heartbeat(sequence: u64, self_name: &str) -> StreamMessage {
 
 /// Copy each payload out of the decoded frame: a tiny `Bytes` view could pin the whole batch,
 /// defeating the assembler byte cap and subscriber backpressure.
-pub(crate) fn dispatch_stream_batch(
+pub(crate) async fn dispatch_stream_batch(
     mesh_kv: &MeshKV,
     source_peer: Option<&Arc<str>>,
     entries: impl IntoIterator<Item = StreamEntry>,
 ) {
     let peer_key = source_peer.map_or("", Arc::as_ref);
+    let mut page_deadline = None;
     for entry in entries {
         let data = Bytes::copy_from_slice(&entry.data);
-        if entry.total_chunks == 1 {
+        let fragments = if entry.total_chunks == 1 {
             mesh_kv.chunk_assembler().drop_pending(peer_key, &entry.key);
-            mesh_kv.notify_subscribers_from(source_peer, &entry.key, Some(vec![data]));
+            vec![data]
         } else {
-            let key = entry.key.clone();
-            if let Some(fragments) = mesh_kv.chunk_assembler().receive_chunk(
+            let Some(fragments) = mesh_kv.chunk_assembler().receive_chunk(
                 peer_key,
-                &key,
+                &entry.key,
                 entry.generation,
                 entry.chunk_index,
                 entry.total_chunks,
                 data,
-            ) {
-                mesh_kv.notify_subscribers_from(source_peer, &key, Some(fragments));
-            }
+            ) else {
+                continue;
+            };
+            fragments
+        };
+        if entry.key.starts_with("tree:page:") {
+            // Share the wait budget so a burst cannot delay heartbeats once per page.
+            let deadline = page_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + STREAM_HEARTBEAT_INTERVAL);
+            mesh_kv
+                .notify_repair_page(source_peer, &entry.key, fragments, *deadline)
+                .await;
+        } else {
+            mesh_kv.notify_subscribers_from(source_peer, &entry.key, Some(fragments));
         }
     }
 }

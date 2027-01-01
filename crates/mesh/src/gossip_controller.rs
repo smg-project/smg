@@ -1048,16 +1048,21 @@ impl GossipController {
                 let peer_arc: Arc<str> = Arc::from(peer_name.as_str());
                 while let Some(msg) = next_frame(&mut incoming_stream, &peer_name).await {
                     sequence.fetch_add(1, Ordering::Relaxed);
-                    let frame = handle_frame(
+                    let mut next_sequence = || sequence.fetch_add(1, Ordering::Relaxed);
+                    let handle = handle_frame(
                         msg,
                         &peer_arc,
                         &self_name,
                         mesh_kv.as_deref(),
                         &acked,
-                        &mut || sequence.fetch_add(1, Ordering::Relaxed),
+                        &mut next_sequence,
                         &tx,
-                    )
-                    .await;
+                    );
+                    let frame = tokio::select! {
+                        biased;
+                        frame = handle => frame,
+                        () = tx.closed() => break,
+                    };
                     match frame {
                         Frame::Continue | Frame::Heartbeat => {}
                         Frame::Ack { sequence, .. } => {

@@ -368,16 +368,21 @@ impl Gossip for GossipService {
                 }
                 sequence = sequence.max(msg.sequence);
 
-                let frame = handle_frame(
+                let mut next_sequence = || sequence;
+                let handle = handle_frame(
                     msg,
                     &peer_arc,
                     &self_name,
                     mesh_kv.as_deref(),
                     &acked_inbound,
-                    &mut || sequence,
+                    &mut next_sequence,
                     &tx,
-                )
-                .await;
+                );
+                let frame = tokio::select! {
+                    biased;
+                    frame = handle => frame,
+                    () = tx.closed() => break,
+                };
                 match frame {
                     Frame::Heartbeat => {
                         if tx

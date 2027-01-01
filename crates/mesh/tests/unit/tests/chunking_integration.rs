@@ -8,30 +8,30 @@ use crate::{
     service::gossip::StreamEntry,
     transport::{
         chunking::{build_stream_batches, chunk_value, next_generation},
-        limits::{DEFAULT_MAX_CHUNKS_PER_BATCH, MAX_STREAM_CHUNK_BYTES},
+        limits::{DEFAULT_MAX_CHUNKS_PER_BATCH, MAX_STREAM_CHUNK_BYTES, STREAM_HEARTBEAT_INTERVAL},
         sync_stream::dispatch_stream_batch,
     },
 };
 
 const TEST_MAX_CHUNK_BYTES: usize = 1024;
 
-fn dispatch_from_peer(
+async fn dispatch_from_peer(
     mesh_kv: &MeshKV,
     peer_id: &str,
     entries: impl IntoIterator<Item = StreamEntry>,
 ) {
     let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
-    dispatch_stream_batch(mesh_kv, source_peer.as_ref(), entries);
+    dispatch_stream_batch(mesh_kv, source_peer.as_ref(), entries).await;
 }
 
-fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
+async fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
     let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
     for batch in build_stream_batches(
         entries,
         DEFAULT_MAX_CHUNKS_PER_BATCH,
         MAX_STREAM_CHUNK_BYTES,
     ) {
-        dispatch_stream_batch(mesh_kv, source_peer.as_ref(), batch.entries);
+        dispatch_stream_batch(mesh_kv, source_peer.as_ref(), batch.entries).await;
     }
 }
 
@@ -67,7 +67,7 @@ async fn round_trip_single_chunk_fires_subscriber() {
     assert_eq!(entries.len(), 1, "small value takes single-chunk fast path");
     assert_eq!(entries[0].total_chunks, 1);
 
-    deliver_batches(&mesh_kv, "sender", entries);
+    deliver_batches(&mesh_kv, "sender", entries).await;
 
     let (key, payload) = sub
         .receiver
@@ -115,7 +115,7 @@ async fn round_trip_multi_chunk_reassembles_in_fragments() {
     assert_eq!(entries.len(), 4, "3 full chunks + 1 tail chunk");
     assert!(entries.iter().all(|e| e.total_chunks == 4));
 
-    deliver_batches(&mesh_kv, "sender", entries);
+    deliver_batches(&mesh_kv, "sender", entries).await;
 
     let (key, fragments) = sub
         .receiver
@@ -148,7 +148,7 @@ async fn partial_assembly_times_out_and_is_gcd() {
     assert_eq!(all_entries.len(), 2);
 
     let first = vec![all_entries[0].clone()];
-    deliver_batches(&mesh_kv, "sender", first);
+    deliver_batches(&mesh_kv, "sender", first).await;
     assert_eq!(
         mesh_kv.chunk_assembler().in_flight(),
         1,
@@ -212,7 +212,8 @@ async fn concurrent_generations_newer_wins_older_dropped() {
             old_entries[1].clone(),
             new_entries[1].clone(),
         ],
-    );
+    )
+    .await;
 
     let (key, fragments) = sub
         .receiver
@@ -272,7 +273,8 @@ async fn multi_key_parallel_reassembly_isolates_per_key() {
             a_entries[1].clone(),
             b_entries[1].clone(),
         ],
-    );
+    )
+    .await;
 
     let (key_a, frag_a) = sub_a.receiver.recv().await.expect("A fires");
     assert_eq!(key_a, "td:model-A");
@@ -318,10 +320,10 @@ async fn same_key_from_two_peers_reassembles_independently() {
         TEST_MAX_CHUNK_BYTES,
     );
 
-    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[0].clone()]);
-    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[0].clone()]);
-    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[1].clone()]);
-    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[0].clone()]).await;
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[0].clone()]).await;
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[1].clone()]).await;
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[1].clone()]).await;
 
     let mut payloads: Vec<Vec<u8>> = Vec::new();
     for _ in 0..2 {
@@ -388,7 +390,7 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     let in_flight_before = mesh_kv.chunk_assembler().in_flight();
     let total_bytes_before = mesh_kv.chunk_assembler().total_bytes();
 
-    dispatch_from_peer(&mesh_kv, "peer-A", entries);
+    dispatch_from_peer(&mesh_kv, "peer-A", entries).await;
 
     let (key, frag) = sub
         .receiver
@@ -408,4 +410,145 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
         total_bytes_before,
         "single-chunk fast path must not retain any chunk bytes"
     );
+}
+
+fn burst(prefix: &str, count: u8) -> Vec<StreamEntry> {
+    (0..count)
+        .flat_map(|i| {
+            chunk_value(
+                format!("{prefix}{i}"),
+                next_generation(),
+                Bytes::from(vec![i]),
+                MAX_STREAM_CHUNK_BYTES,
+            )
+        })
+        .collect()
+}
+
+fn receiver_with_pages() -> (MeshKV, Arc<StreamNamespace>) {
+    let kv = MeshKV::new("r2".into());
+    let pages = kv.configure_stream_prefix(
+        "tree:page:",
+        StreamConfig {
+            max_buffer_bytes: 32 << 20,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    (kv, pages)
+}
+
+#[tokio::test]
+async fn full_page_subscriber_waits_then_delivers_the_entire_burst_in_order() {
+    let (kv, pages) = receiver_with_pages();
+    let mut sub = pages.subscribe("");
+    let mut attributed = pages.subscribe_with_sender("");
+    let delivery = deliver_batches(&kv, "r1", burst("tree:page:", 70));
+    tokio::pin!(delivery);
+    // Poll until the first wait, without relying on the scheduler or a sleep.
+    tokio::select! { biased;
+        () = &mut delivery => panic!("a slow page subscriber must exert backpressure"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(sub.receiver.len(), 32);
+    assert_eq!(attributed.receiver.len(), 32);
+    let read = async {
+        for i in 0..70u8 {
+            let (key, fragments) = sub.receiver.recv().await.unwrap();
+            assert_eq!(key, format!("tree:page:{i}"));
+            assert_eq!(flatten_payload(fragments.as_ref().unwrap()), vec![i]);
+            let (peer, peer_key, value) = attributed.receiver.recv().await.unwrap();
+            assert_eq!(peer.as_deref(), Some("r1"));
+            assert_eq!(peer_key, key);
+            assert_eq!(value, fragments);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(delivery, read)
+    })
+    .await
+    .expect("all pages, including the tail, fit as the reader resumes");
+}
+
+#[tokio::test]
+async fn full_delta_subscriber_still_drops_the_tail_without_waiting() {
+    let (kv, ns) = receiver_with_td_stream();
+    let mut sub = ns.subscribe("");
+    let capacity = sub.receiver.max_capacity();
+    let count = u8::try_from(capacity + 2).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        deliver_batches(&kv, "r1", burst("td:", count)),
+    )
+    .await
+    .expect("unrelated best-effort delivery must not wait for space");
+    for i in 0..capacity {
+        assert_eq!(sub.receiver.try_recv().unwrap().0, format!("td:{i}"));
+    }
+    assert!(matches!(sub.receiver.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn closing_a_full_page_subscriber_releases_the_peer() {
+    let (kv, pages) = receiver_with_pages();
+    let mut sub = pages.subscribe_with_sender("");
+    let delivery = deliver_batches(&kv, "r1", burst("tree:page:", 35));
+    tokio::pin!(delivery);
+    tokio::select! { biased;
+        () = &mut delivery => panic!("expected a pending page send"),
+        () = std::future::ready(()) => {}
+    }
+    sub.receiver.close();
+    tokio::time::timeout(Duration::from_secs(2), delivery)
+        .await
+        .expect("a closed receiver must release the pending send and the rest of the batch");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_page_subscriber_has_one_wait_budget_per_batch() {
+    let (kv, pages) = receiver_with_pages();
+    let sub = pages.subscribe("");
+    let td = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 1024,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+    let mut deltas = td.subscribe("");
+    deliver_batches(&kv, "r1", burst("tree:page:", 32)).await;
+    let mut entries = burst("tree:page:", 3);
+    entries.extend(burst("td:", 1));
+    let before = tokio::time::Instant::now();
+    tokio::time::timeout(
+        STREAM_HEARTBEAT_INTERVAL * 2,
+        dispatch_from_peer(&kv, "r1", entries),
+    )
+    .await
+    .expect("one stalled subscription cannot hold the peer indefinitely");
+    assert!(before.elapsed() >= STREAM_HEARTBEAT_INTERVAL);
+    assert_eq!(sub.receiver.len(), 32);
+    assert_eq!(deltas.receiver.try_recv().unwrap().0, "td:0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_page_subscriber_cannot_block_each_frame_or_a_live_reader() {
+    let (kv, pages) = receiver_with_pages();
+    let mut stalled = pages.subscribe("");
+    deliver_batches(&kv, "r1", burst("tree:page:", 32)).await;
+    let mut live = pages.subscribe_with_sender("");
+    let start = tokio::time::Instant::now();
+    deliver_batches(&kv, "r1", burst("tree:page:", 15)).await;
+    assert!(start.elapsed() < STREAM_HEARTBEAT_INTERVAL * 2);
+    for i in 0..15 {
+        let (peer, key, _) = live.receiver.try_recv().unwrap();
+        assert_eq!(peer.as_deref(), Some("r1"));
+        assert_eq!(key, format!("tree:page:{i}"));
+    }
+
+    stalled.receiver.try_recv().unwrap();
+    deliver_batches(&kv, "r1", burst("tree:page:", 1)).await;
+    assert_eq!(stalled.receiver.len(), 32);
+    let start = tokio::time::Instant::now();
+    deliver_batches(&kv, "r1", burst("tree:page:", 1)).await;
+    assert!(start.elapsed() >= STREAM_HEARTBEAT_INTERVAL);
 }

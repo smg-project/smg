@@ -4,7 +4,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -32,8 +32,8 @@ pub struct StreamConfig {
     pub routing: StreamRouting,
 }
 
-/// A full subscriber channel drops the event without blocking gossip. Capacity comes from the
-/// namespace prefix, even for a sub-prefix subscription.
+/// A full channel drops events except for incoming repair pages, which wait for space
+/// within the batch's deadline. The namespace prefix determines the channel capacity.
 pub struct Subscription {
     /// `(key, value)` with `None` for deletion. Values keep one `Bytes` fragment for a
     /// single-value write or one per chunk after reassembly.
@@ -81,8 +81,30 @@ impl SubscriberTx {
     }
 }
 
+const PAGE_STALLED: u64 = 1;
+
+struct Subscriber {
+    tx: SubscriberTx,
+    // The low bit marks a stall. Each delivery advances the generation to invalidate older timeouts.
+    page_state: AtomicU64,
+}
+
+async fn reserve_page<T>(
+    tx: &mpsc::Sender<T>,
+    stalled: bool,
+    deadline: tokio::time::Instant,
+) -> Result<mpsc::Permit<'_, T>, mpsc::error::TrySendError<()>> {
+    if stalled {
+        return tx.try_reserve();
+    }
+    tokio::time::timeout_at(deadline, tx.reserve())
+        .await
+        .map_err(|_| mpsc::error::TrySendError::Full(()))?
+        .map_err(|_| mpsc::error::TrySendError::Closed(()))
+}
+
 struct SubscriberRegistry {
-    subscribers: DashMap<String, Vec<SubscriberTx>>,
+    subscribers: DashMap<String, Vec<Arc<Subscriber>>>,
 }
 
 impl SubscriberRegistry {
@@ -94,25 +116,28 @@ impl SubscriberRegistry {
 
     fn prune_closed(&self) {
         self.subscribers.retain(|_, senders| {
-            senders.retain(|tx| !tx.is_closed());
+            senders.retain(|s| !s.tx.is_closed());
             !senders.is_empty()
         });
     }
 
     fn register(&self, prefix: &str, tx: mpsc::Sender<SubscriptionEvent>) {
-        self.prune_closed();
-        self.subscribers
-            .entry(prefix.to_string())
-            .or_default()
-            .push(SubscriberTx::Plain(tx));
+        self.add(prefix, SubscriberTx::Plain(tx));
     }
 
     fn register_with_peer(&self, prefix: &str, tx: mpsc::Sender<PeerSubscriptionEvent>) {
+        self.add(prefix, SubscriberTx::WithPeer(tx));
+    }
+
+    fn add(&self, prefix: &str, tx: SubscriberTx) {
         self.prune_closed();
         self.subscribers
             .entry(prefix.to_string())
             .or_default()
-            .push(SubscriberTx::WithPeer(tx));
+            .push(Arc::new(Subscriber {
+                tx,
+                page_state: AtomicU64::new(0),
+            }));
     }
 
     fn notify(&self, key: &str, value: Option<Vec<Bytes>>) {
@@ -125,7 +150,8 @@ impl SubscriberRegistry {
             let prefix = entry.key();
             if key.starts_with(prefix.as_str()) {
                 let mut saw_closed = false;
-                for tx in entry.value() {
+                for subscriber in entry.value() {
+                    let tx = &subscriber.tx;
                     if tx.is_closed() {
                         saw_closed = true;
                         continue;
@@ -155,7 +181,7 @@ impl SubscriberRegistry {
         }
         for prefix in stale_prefixes {
             if let Some(mut entry) = self.subscribers.get_mut(&prefix) {
-                entry.retain(|tx| !tx.is_closed());
+                entry.retain(|s| !s.tx.is_closed());
             }
             self.subscribers
                 .remove_if(&prefix, |_, senders| senders.is_empty());
@@ -455,6 +481,61 @@ impl MeshKV {
     ) {
         self.subscriber_registry
             .notify_from(source_peer, key, value);
+    }
+
+    pub(crate) async fn notify_repair_page(
+        &self,
+        source_peer: Option<&Arc<str>>,
+        key: &str,
+        fragments: Vec<Bytes>,
+        deadline: tokio::time::Instant,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Release all registry guards before waiting on a slow subscriber.
+        let mut senders = Vec::new();
+        for entry in &self.subscriber_registry.subscribers {
+            if key.starts_with(entry.key().as_str()) {
+                senders.extend(entry.value().iter().cloned());
+            }
+        }
+        let value = Some(fragments);
+        let mut saw_closed = false;
+        for subscriber in senders {
+            let state = &subscriber.page_state;
+            let snapshot = state.load(Relaxed);
+            let stalled = snapshot & PAGE_STALLED != 0;
+            let result = match &subscriber.tx {
+                SubscriberTx::Plain(tx) => reserve_page(tx, stalled, deadline)
+                    .await
+                    .map(|permit| permit.send((key.to_owned(), value.clone()))),
+                SubscriberTx::WithPeer(tx) => {
+                    reserve_page(tx, stalled, deadline).await.map(|permit| {
+                        permit.send((source_peer.cloned(), key.to_owned(), value.clone()));
+                    })
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.update(Relaxed, Relaxed, |s| s.wrapping_add(2) & !PAGE_STALLED);
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => saw_closed = true,
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    if !stalled
+                        && state
+                            .compare_exchange(snapshot, snapshot | PAGE_STALLED, Relaxed, Relaxed)
+                            .is_ok()
+                    {
+                        tracing::warn!(
+                            "repair page subscriber timed out, dropping pages until it drains"
+                        );
+                    }
+                }
+            }
+        }
+        if saw_closed {
+            self.subscriber_registry.prune_closed();
+        }
     }
 
     fn derive_replica_id(server_name: &str) -> u64 {
