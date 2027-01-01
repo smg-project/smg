@@ -10,6 +10,8 @@ use std::{
 use super::{Blocks, Minted, BLOCK, BLOCKS, BLOCK_BITS, KEPT, MARK};
 use crate::tracking::lease::LeaseId;
 
+pub(super) mod settled_rise;
+
 impl Blocks {
     pub(in crate::store::memory) fn kept_terms(&self) -> Vec<u64> {
         self.kept.load().iter().map(|table| table.term).collect()

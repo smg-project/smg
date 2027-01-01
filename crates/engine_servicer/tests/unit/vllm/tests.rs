@@ -7977,6 +7977,80 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
 }
 
 #[tokio::test]
+async fn vllm_get_loads_and_pushed_record_populate_active_token_usage() {
+    let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model_info()).await;
+
+    for (running, waiting, kv, expected_active) in [
+        (2_u64, 1_u64, 0.25_f64, Some(0.25)),
+        (0, 1, 0.35, Some(0.35)),
+        (1, 0, 0.0, Some(0.0)),
+        (3, 0, 1.0, Some(1.0)),
+        (4, 0, f64::NAN, None),
+        (5, 0, 1.25, None),
+        (6, 0, -0.1, None),
+    ] {
+        rank1_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 1,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    kv_cache_usage: kv,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("send rank 1 stats");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let answer = loop {
+            let answer = h
+                .client
+                .get_loads(vllm::GetLoadsRequest::default())
+                .await
+                .expect("GetLoads answers")
+                .into_inner();
+            let rank1 = answer.loads.iter().find(|load| load.dp_rank == 1);
+            if rank1.is_some_and(|load| {
+                let kv_matches = (kv.is_nan() && load.token_usage.is_nan())
+                    || (load.token_usage - kv).abs() < 1e-9;
+                load.num_running_reqs == running as i32
+                    && load.num_waiting_reqs == waiting as i32
+                    && kv_matches
+            }) {
+                break answer;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "rank 1 stats (running={running}, kv={kv}) did not land: {answer:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        let rank0 = answer.loads.iter().find(|load| load.dp_rank == 0).unwrap();
+        assert!(rank0.is_placeholder);
+        assert_eq!(rank0.active_token_usage, None);
+        let pushed_rank0 = h.server.state.rank_load(Some(0)).expect("rank 0 record");
+        assert_eq!(pushed_rank0.active_token_usage, None);
+
+        let rank1 = answer.loads.iter().find(|load| load.dp_rank == 1).unwrap();
+        assert!(!rank1.is_placeholder);
+        assert_eq!(
+            rank1.active_token_usage, expected_active,
+            "GetLoads active_token_usage for running={running}, kv={kv}"
+        );
+        let pushed_rank1 = h.server.state.rank_load(Some(1)).expect("rank 1 record");
+        assert_eq!(
+            pushed_rank1.active_token_usage, expected_active,
+            "pushed EngineLoad active_token_usage for running={running}, kv={kv}"
+        );
+    }
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
 async fn prefill_throughput_falls_back_to_servicer_probe_when_scheduled_event_is_absent() {
     use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
 
