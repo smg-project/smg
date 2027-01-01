@@ -485,6 +485,7 @@ def parser_class(monkeypatch):
     sys.modules["vllm.utils.argparse_utils"].FlexibleArgumentParser = FlexibleArgumentParser
     monkeypatch.setattr(plugin, "add_mm_arguments_to_grpc_parser", lambda parser: [])
     monkeypatch.setattr(plugin, "handoff_mm_flags", lambda parser, parsed: None)
+    monkeypatch.setattr(plugin, "handoff_start_defaults", lambda *_a, **_k: None)
     monkeypatch.setitem(sys.modules, "__main__", _main_module("vllm.entrypoints.cli.main"))
     for name in launcher_switch.LAUNCHER_MODULES:
         monkeypatch.delitem(sys.modules, name, raising=False)
