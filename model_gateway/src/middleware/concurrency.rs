@@ -46,16 +46,27 @@ use crate::{
     routers::{
         common::{lora, placement, snapshot::WorkerRegistry},
         error::create_error,
+        gateway::effective_generate_model,
         inference_pool::{scope_of_meta, InferencePoolScope},
     },
     server::AppState,
 };
 
-struct OuterPermit(Option<TokenPermit>, bool, Option<Duration>);
+struct OuterPermit(
+    Option<TokenPermit>,
+    bool,
+    Option<Duration>,
+    Option<Arc<AutoAdmissionBound>>,
+);
 
 impl OuterPermit {
-    fn scope(p: TokenPermit, defer: bool, budget: Option<Duration>) -> Cell<Option<Self>> {
-        let o = Self(Some(p), false, budget);
+    fn scope(
+        p: TokenPermit,
+        defer: bool,
+        budget: Option<Duration>,
+        bound: Option<Arc<AutoAdmissionBound>>,
+    ) -> Cell<Option<Self>> {
+        let o = Self(Some(p), false, budget, bound);
         Cell::new(Some(if defer { o } else { o.counted() }))
     }
 
@@ -80,6 +91,20 @@ tokio::task_local! {
 }
 type ModelGate = Arc<TokenBucket>;
 
+pub(crate) fn tag_outer_model(model: &str) {
+    if model.is_empty() || model == UNKNOWN_MODEL_ID {
+        return;
+    }
+    let _ = OUTER.try_with(|c| {
+        if let Some(mut o) = c.take() {
+            if let (Some(p), Some(bound)) = (o.0.as_mut(), o.3.as_ref()) {
+                bound.tag_outer_permit(p, model);
+            }
+            c.set(Some(o));
+        }
+    });
+}
+
 fn scale_bound(sum: u64, gw: NonZeroU32) -> usize {
     let q = (u128::from(sum) * 9) / (10 * u128::from(gw.get()));
     usize::try_from(q.max(1)).unwrap_or(usize::MAX)
@@ -99,7 +124,7 @@ struct BoundInputs {
     spec_holds: bool,
     labeled_pools: bool,
     applied: usize,
-    sole_model: Option<Arc<str>>,
+    outer_by_model: FxHashMap<Arc<str>, (usize, Option<ModelGate>)>,
     retired: FxHashMap<Arc<str>, ModelGate>,
 }
 
@@ -124,7 +149,7 @@ impl AutoAdmissionBound {
                 spec_holds: false,
                 labeled_pools: false,
                 applied: fallback,
-                sole_model: None,
+                outer_by_model: FxHashMap::default(),
                 retired: FxHashMap::default(),
             }),
             per_model: ArcSwapOption::empty(),
@@ -157,6 +182,60 @@ impl AutoAdmissionBound {
         self.per_model.load().is_some()
     }
 
+    fn tag_outer_permit(self: &Arc<Self>, permit: &mut TokenPermit, model: &str) {
+        if permit.outer_tag.is_some() {
+            return;
+        }
+        let key = {
+            let mut s = self.state.lock();
+            let key = s
+                .outer_by_model
+                .get_key_value(model)
+                .map_or_else(|| Arc::from(model), |(k, _)| Arc::clone(k));
+            let active = self.per_model.load();
+            let entry = s
+                .outer_by_model
+                .entry(Arc::clone(&key))
+                .or_insert_with(|| (0, active.as_deref().and_then(|m| m.get(model)).cloned()));
+            entry.0 += 1;
+            if let Some(g) = &entry.1 {
+                g.adjust_carried(1.0);
+            }
+            key
+        };
+        permit.outer_tag = Some((Arc::clone(self), key));
+    }
+
+    fn tag_resolved(
+        self: &Arc<Self>,
+        permit: &mut TokenPermit,
+        ctx: &AppContext,
+        pool: Option<&InferencePoolKey>,
+        model: &str,
+        kind: AdmitModel,
+    ) {
+        if let Some(t) = resolve_model(ctx, pool, model, kind)
+            .filter(|t| ctx.worker_registry.model_generation(t).is_some())
+        {
+            self.tag_outer_permit(permit, &t);
+        }
+    }
+
+    fn release_outer_model(&self, model: &str) {
+        let mut s = self.state.lock();
+        let Some(entry) = s.outer_by_model.get_mut(model) else {
+            return;
+        };
+        entry.0 = entry.0.saturating_sub(1);
+        let gate = entry.1.clone();
+        if entry.0 == 0 {
+            s.outer_by_model.remove(model);
+        }
+        if let Some(g) = gate {
+            g.adjust_carried(-1.0);
+        }
+    }
+
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
         let (outer_log, logs, wakes, gateways, spec_holds, labeled_pools) = {
             let mut guard = self.state.lock();
@@ -172,7 +251,7 @@ impl AutoAdmissionBound {
                 .flatten();
             let multi = !off && s.window_sum.is_none() && !s.model_sums.is_empty();
             let prev = self.per_model.load();
-            let (mut logs, mut wakes) = (Vec::new(), Vec::new());
+            let (mut logs, mut wakes, mut reactivated) = (Vec::new(), Vec::new(), Vec::new());
             s.retired.retain(|_, b| Arc::strong_count(b) > 1);
 
             let next_map = if multi {
@@ -191,6 +270,7 @@ impl AutoAdmissionBound {
                                 || Arc::new(TokenBucket::new(b, 0)),
                                 |g| {
                                     g.reactivate(b);
+                                    reactivated.push(Arc::clone(&g));
                                     g
                                 },
                             );
@@ -208,18 +288,18 @@ impl AutoAdmissionBound {
                 prev.is_some().then_some(None)
             };
 
-            if let Some(Some(ref new_map)) = next_map {
-                if let Some(prev_sole) = s.sole_model.take() {
-                    if let Some(g) = new_map.get(&prev_sole) {
-                        self.bucket.carry_epoch_to(g);
-                    } else {
-                        self.bucket.advance_epoch();
+            let target_map = next_map.as_ref().map_or(prev.as_deref(), Option::as_deref);
+            let mut detach_outer = Vec::new();
+            for (m, (count, gate)) in &mut s.outer_by_model {
+                let desired = target_map.and_then(|map| map.get(m));
+                if gate.as_ref().map(Arc::as_ptr) != desired.map(Arc::as_ptr) {
+                    if let Some(old_g) = gate.take() {
+                        detach_outer.push((old_g, *count as f64));
                     }
-                }
-            } else if let Some(ref sole) = single_sole {
-                if s.sole_model.as_ref() != Some(sole) {
-                    self.bucket.advance_epoch();
-                    s.sole_model = Some(Arc::clone(sole));
+                    if let Some(new_g) = desired {
+                        new_g.adjust_carried(*count as f64);
+                        *gate = Some(Arc::clone(new_g));
+                    }
                 }
             }
 
@@ -233,7 +313,7 @@ impl AutoAdmissionBound {
                 }
             }
             if let Some(g) = single_sole.as_ref().and_then(|m| s.retired.get(m)) {
-                g.carry_epoch_to(&self.bucket);
+                g.carry_inflight_to(&self.bucket);
             }
 
             let old_outer = (next != s.applied).then(|| std::mem::replace(&mut s.applied, next));
@@ -243,6 +323,17 @@ impl AutoAdmissionBound {
             }
             if let Some(publish) = next_map {
                 self.per_model.store(publish);
+            }
+            for g in reactivated {
+                g.uncarry_inflight();
+            }
+            for (m, g) in &s.retired {
+                if single_sole.as_ref() != Some(m) {
+                    g.uncarry_inflight();
+                }
+            }
+            for (old_g, count) in detach_outer {
+                old_g.adjust_carried(-count);
             }
             if old_outer.is_some_and(|old| next > old) {
                 self.bucket.set_capacity(next);
@@ -284,34 +375,8 @@ impl AutoAdmissionBound {
     ) -> Option<ModelGate> {
         let map = self.per_model.load();
         let map = map.as_deref()?;
-        let reg = &ctx.worker_registry;
-        let igw = ctx.router_config.enable_igw;
-        let resolved: Cow<'_, str> = match kind {
-            AdmitModel::Exact => Cow::Borrowed(model),
-            AdmitModel::Lora(ok) => {
-                if let Some((base, adapter)) = lora::selector_base(reg, igw, pool, model) {
-                    if !ok || adapter.trim().is_empty() {
-                        return None;
-                    }
-                    Cow::Borrowed(base)
-                } else {
-                    Cow::Borrowed(model)
-                }
-            }
-            AdmitModel::Generate => sole_model_for_generate(reg, igw, pool, model)
-                .map_or(Cow::Borrowed(model), Cow::Owned),
-        };
-        let canonical = reg.resolve_model_alias(&resolved);
-        let target = canonical.as_deref().unwrap_or(&resolved);
-        if let Some(key) = pool {
-            let in_pool = reg
-                .model_generation(target)
-                .is_some_and(|s| s.routing().inference_pool(key).is_some());
-            if !in_pool {
-                return None;
-            }
-        }
-        map.get(target).cloned()
+        let target = resolve_model(ctx, pool, model, kind)?;
+        map.get(target.as_ref()).cloned()
     }
 
     fn active_bucket(
@@ -326,33 +391,47 @@ impl AutoAdmissionBound {
     }
 }
 
-fn sole_model_for_generate(
-    reg: &WorkerRegistry,
-    enable_igw: bool,
+fn resolve_model<'a>(
+    ctx: &AppContext,
     pool: Option<&InferencePoolKey>,
-    model: &str,
-) -> Option<String> {
-    let missing = model == UNKNOWN_MODEL_ID || (enable_igw && model.trim().is_empty());
-    if !missing {
+    model: &'a str,
+    kind: AdmitModel,
+) -> Option<Cow<'a, str>> {
+    let reg = &ctx.worker_registry;
+    let igw = ctx.router_config.enable_igw;
+    let resolved: Cow<'a, str> = match kind {
+        AdmitModel::Exact => Cow::Borrowed(model),
+        AdmitModel::Lora(ok) => {
+            if let Some((base, adapter)) = lora::selector_base(reg, igw, pool, model) {
+                if !ok || adapter.trim().is_empty() {
+                    return None;
+                }
+                Cow::Borrowed(base)
+            } else {
+                Cow::Borrowed(model)
+            }
+        }
+        AdmitModel::Generate => {
+            effective_generate_model(reg, igw, ctx.router_config.connection_mode, pool, model)
+                .map_or(Cow::Borrowed(model), Cow::Owned)
+        }
+    };
+    let target: Cow<'a, str> = match reg.resolve_model_alias(&resolved) {
+        Some(canonical) => Cow::Owned(canonical.to_string()),
+        None => resolved,
+    };
+    if target.is_empty() || target == UNKNOWN_MODEL_ID {
         return None;
     }
-    if let Some(key) = pool.filter(|_| enable_igw) {
-        let fleet = reg.global_generation();
-        let counts = fleet.routing().inference_pool(key)?;
-        return (!counts.multiple_models())
-            .then(|| counts.sole_model().map(str::to_owned))
-            .flatten();
-    }
-    if reg.indexed_model_count() > 2 {
-        return None;
-    }
-    let mut sole = None;
-    for m in reg.get_models() {
-        if m != UNKNOWN_MODEL_ID && sole.get_or_insert_with(|| m.clone()) != &m {
+    if let Some(key) = pool {
+        let in_pool = reg
+            .model_generation(&target)
+            .is_some_and(|s| s.routing().inference_pool(key).is_some());
+        if !in_pool {
             return None;
         }
     }
-    sole
+    Some(target)
 }
 
 pub(crate) fn lora_ok(model: &str, path: Option<&str>) -> bool {
@@ -430,15 +509,21 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
         b.and_then(|b| b.gate_for(ctx, pool, model, kind).map(|g| (b, g)))
     {
         let outer = OUTER.try_with(Cell::take).ok().flatten();
-        let (counted, wait_budget) = outer.as_ref().map_or((false, None), |o| (o.1, o.2));
+        let (paid_rate, counted, wait_budget) = outer
+            .as_ref()
+            .map_or((false, false, None), |o| (o.0.is_some(), o.1, o.2));
         if let Some(mut o) = outer {
             o.0 = None;
         }
         loop {
-            match TokenPermit::try_acquire_epoch(Arc::clone(&gate), 1.0) {
-                Ok(p) => {
+            let charge_rate = !(paid_rate && Arc::ptr_eq(&gate, &bound.bucket));
+            match TokenPermit::try_acquire_with_rate(Arc::clone(&gate), 1.0, charge_rate) {
+                Ok(mut p) => {
                     let current = bound.active_bucket(ctx, pool, model, kind);
                     if Arc::ptr_eq(&gate, &current) {
+                        if Arc::ptr_eq(&gate, &bound.bucket) {
+                            bound.tag_resolved(&mut p, ctx, pool, model, kind);
+                        }
                         if !counted {
                             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
                         }
@@ -471,17 +556,23 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
                         let _q = QueueDepthGuard::enter();
                         let active = || bound.active_bucket(&ctx, pool.as_ref(), &model, kind);
                         let permit = loop {
-                            let res = match TokenPermit::try_acquire_epoch(Arc::clone(&gate), 1.0) {
+                            let charge_rate = !(paid_rate && Arc::ptr_eq(&gate, &bound.bucket));
+                            let res = match TokenPermit::try_acquire_with_rate(
+                                Arc::clone(&gate),
+                                1.0,
+                                charge_rate,
+                            ) {
                                 Err(Fail::Busy) => {
                                     let rem = deadline
                                         .saturating_duration_since(tokio::time::Instant::now());
                                     if rem.is_zero() {
                                         Err(Fail::Busy)
                                     } else {
-                                        TokenPermit::acquire_epoch_timeout(
+                                        TokenPermit::acquire_timeout_with_rate(
                                             Arc::clone(&gate),
                                             1.0,
                                             rem,
+                                            charge_rate,
                                         )
                                         .await
                                     }
@@ -489,9 +580,18 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
                                 other => other,
                             };
                             match res {
-                                Ok(p) => {
+                                Ok(mut p) => {
                                     let current = active();
                                     if Arc::ptr_eq(&gate, &current) {
+                                        if Arc::ptr_eq(&gate, &bound.bucket) {
+                                            bound.tag_resolved(
+                                                &mut p,
+                                                &ctx,
+                                                pool.as_ref(),
+                                                &model,
+                                                kind,
+                                            );
+                                        }
                                         break p;
                                     }
                                     drop(p);
@@ -515,8 +615,15 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
             }
         }
     } else {
-        if b.is_some() {
-            let _ = OUTER.try_with(|c| c.set(c.take().map(OuterPermit::counted)));
+        if let Some(bound) = b {
+            let _ = OUTER.try_with(|c| {
+                if let Some(mut o) = c.take() {
+                    if let Some(p) = o.0.as_mut() {
+                        bound.tag_resolved(p, ctx, pool, model, kind);
+                    }
+                    c.set(Some(o.counted()));
+                }
+            });
         }
         ModelWait::Done
     };
@@ -551,36 +658,43 @@ async fn shed(
 pub struct TokenPermit {
     token_bucket: Arc<TokenBucket>,
     tokens: f64,
-    epoch: u64,
+    outer_tag: Option<(Arc<AutoAdmissionBound>, Arc<str>)>,
 }
 
 impl TokenPermit {
     #[cfg(test)]
     fn try_acquire(token_bucket: Arc<TokenBucket>, tokens: f64) -> Result<Self, ()> {
-        Self::try_acquire_epoch(token_bucket, tokens).map_err(|_| ())
+        Self::try_acquire_with_rate(token_bucket, tokens, true).map_err(|_| ())
     }
 
-    fn try_acquire_epoch(token_bucket: Arc<TokenBucket>, tokens: f64) -> Result<Self, Fail> {
-        let epoch = token_bucket.try_acquire_epoch(tokens)?;
+    fn try_acquire_with_rate(
+        token_bucket: Arc<TokenBucket>,
+        tokens: f64,
+        charge_rate: bool,
+    ) -> Result<Self, Fail> {
+        token_bucket.try_acquire_with_rate(tokens, charge_rate)?;
         Metrics::record_admission_inflight_acquired();
         Ok(Self {
             token_bucket,
             tokens,
-            epoch,
+            outer_tag: None,
         })
     }
 
-    async fn acquire_epoch_timeout(
+    async fn acquire_timeout_with_rate(
         token_bucket: Arc<TokenBucket>,
         tokens: f64,
         timeout: Duration,
+        charge_rate: bool,
     ) -> Result<Self, Fail> {
-        let epoch = token_bucket.acquire_epoch_timeout(tokens, timeout).await?;
+        token_bucket
+            .acquire_timeout_with_rate(tokens, timeout, charge_rate)
+            .await?;
         Metrics::record_admission_inflight_acquired();
         Ok(Self {
             token_bucket,
             tokens,
-            epoch,
+            outer_tag: None,
         })
     }
 }
@@ -592,8 +706,10 @@ impl Drop for TokenPermit {
             self.tokens
         );
         // Drop must return the slot synchronously even outside a runtime.
-        self.token_bucket
-            .return_tokens_epoch(self.tokens, self.epoch);
+        self.token_bucket.return_tokens_sync(self.tokens);
+        if let Some((bound, model)) = self.outer_tag.take() {
+            bound.release_outer_model(&model);
+        }
         Metrics::record_admission_inflight_released();
     }
 }
@@ -684,11 +800,12 @@ where
         let defer = auto_bound
             .as_deref()
             .is_some_and(AutoAdmissionBound::has_per_model);
-        if let Ok(permit) = TokenPermit::try_acquire_epoch(Arc::clone(token_bucket), 1.0) {
+        if let Ok(permit) = TokenPermit::try_acquire_with_rate(Arc::clone(token_bucket), 1.0, true)
+        {
             debug!("Acquired token immediately");
             return ConcurrencyLimitFuture::Admitted {
                 inner: OUTER.scope(
-                    OuterPermit::scope(permit, defer, None),
+                    OuterPermit::scope(permit, defer, None, auto_bound),
                     self.inner.call(request),
                 ),
             };
@@ -755,7 +872,7 @@ where
     let started = tokio::time::Instant::now();
     let permit_result = {
         let _queued = QueueDepthGuard::enter();
-        TokenPermit::acquire_epoch_timeout(token_bucket, 1.0, queue_timeout).await
+        TokenPermit::acquire_timeout_with_rate(token_bucket, 1.0, queue_timeout, true).await
     };
     // Neither an admitted request nor a refused one that still sends its body is a waiter.
     drop(slot);
@@ -769,7 +886,7 @@ where
             // The limit on waiting before worker selection starts here, excluding queue time.
             restamp_accepted_at(request.extensions_mut());
             let mut s = std::pin::pin!(OUTER.scope(
-                OuterPermit::scope(permit, defer, Some(rem)),
+                OuterPermit::scope(permit, defer, Some(rem), auto_bound),
                 route.call(request),
             ));
             let Ok(mut response) = s.as_mut().await;

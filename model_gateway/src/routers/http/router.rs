@@ -65,6 +65,7 @@ use crate::{
         body_timeout::{
             request_body_stalled_response, REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE,
         },
+        concurrency::tag_outer_model,
         scheduler::PreemptionGuard,
         sse_keepalive::names_event_stream,
         AuthenticatedTenantId, TenantRequestMeta,
@@ -3653,6 +3654,7 @@ impl Router {
             return Ok(self.refused_unread(route, stream_reason, shed));
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
+        tag_outer_model(worker.model_id());
 
         let start = Instant::now();
         let endpoint = route_to_endpoint(route);

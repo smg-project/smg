@@ -41,7 +41,7 @@ use openai_protocol::{
 };
 use smg_external_router::spec_for_provider;
 use smg_grand_central::engine::{LentList, ModelLists, Phase};
-use smg_worker::identity::basic::ConnectionMode;
+use smg_worker::{identity::basic::ConnectionMode, inference_pool::InferencePoolKey};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -140,6 +140,52 @@ pub struct Gateway {
 
 fn no_router() -> Response {
     route_error::not_found("no_router", "No router available for this request")
+}
+
+fn sole_named_model_scan(registry: &WorkerRegistry) -> (bool, Option<String>, bool) {
+    if registry.indexed_model_count() > 2 {
+        return (false, None, false);
+    }
+    let models = registry.get_models();
+    let indexed_none = models.is_empty();
+    let mut sole: Option<String> = None;
+    let at_most_one = models.iter().all(|model| {
+        model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.clone()) == model
+    });
+    (at_most_one, sole, indexed_none)
+}
+
+pub(crate) fn sole_named_model(registry: &WorkerRegistry) -> Option<String> {
+    let (at_most_one, sole, _) = sole_named_model_scan(registry);
+    at_most_one.then_some(sole).flatten()
+}
+
+pub(crate) fn effective_generate_model(
+    registry: &WorkerRegistry,
+    enable_igw: bool,
+    connection_mode: ConnectionMode,
+    pool: Option<&InferencePoolKey>,
+    model: &str,
+) -> Option<String> {
+    let missing = model == UNKNOWN_MODEL_ID || (enable_igw && model.trim().is_empty());
+    if !missing {
+        return None;
+    }
+    if let Some(key) = pool.filter(|_| enable_igw) {
+        return registry
+            .global_generation()
+            .routing()
+            .inference_pool(key)
+            .and_then(|counts| counts.sole_model().map(str::to_owned));
+    }
+    if enable_igw
+        || matches!(connection_mode, ConnectionMode::Grpc | ConnectionMode::Zmq)
+        || !registry.global_generation().routing().several_models()
+    {
+        sole_named_model(registry)
+    } else {
+        None
+    }
 }
 
 impl Gateway {
@@ -596,27 +642,18 @@ impl Gateway {
         scope: Option<&InferencePoolScope>,
     ) -> Result<String, Response> {
         let registry = &self.worker_registry;
-        let mut sole: Option<String> = None;
-        let mut take = |model: &str| {
-            model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
-        };
-        // One read of the index decides, so a worker it does not list yet
-        // reads as none rather than as an untagged fleet.
-        let mut indexed_none = false;
-        let at_most_one = match scope {
-            // Of the index's keys only the wildcard is no model.
-            None => {
-                registry.indexed_model_count() <= 2 && {
-                    let models = registry.get_models();
-                    indexed_none = models.is_empty();
-                    models.iter().all(|model| take(model))
-                }
-            }
+        let (at_most_one, sole, indexed_none) = match scope {
+            // One read of the index decides, so a worker it does not list yet
+            // reads as none rather than as an untagged fleet.
+            None => sole_named_model_scan(registry),
             Some(scope) => {
                 let fleet = registry.global_generation();
                 let counts = fleet.routing().inference_pool(scope.key());
-                sole = counts.and_then(|pool| pool.sole_model()).map(str::to_owned);
-                counts.is_none_or(|pool| !pool.multiple_models())
+                (
+                    counts.is_none_or(|pool| !pool.multiple_models()),
+                    counts.and_then(|pool| pool.sole_model()).map(str::to_owned),
+                    false,
+                )
             }
         };
         match (at_most_one, sole, scope) {
