@@ -16,7 +16,7 @@ use crate::{
         parse_conversation_metadata, parse_json_value, parse_raw_response,
         resolve_extra_column_values,
     },
-    config::RedisConfig,
+    config::{RedisConfig, MAX_RETENTION_DAYS, SECONDS_PER_DAY},
     context::current_extra_columns,
     core::{
         id_held_by_another_record, make_item_id, ConditionalStore, Conversation, ConversationId,
@@ -30,6 +30,15 @@ use crate::{
     schema::SchemaConfig,
 };
 
+const MAX_RETENTION_SECONDS: i64 = (MAX_RETENTION_DAYS * SECONDS_PER_DAY) as i64;
+
+fn days_to_retention_seconds(days: u64) -> i64 {
+    days.max(1)
+        .checked_mul(SECONDS_PER_DAY)
+        .and_then(|s| i64::try_from(s).ok())
+        .map_or(MAX_RETENTION_SECONDS, |s| s.min(MAX_RETENTION_SECONDS))
+}
+
 pub(crate) struct RedisStore {
     pool: Pool,
     retention_days: Option<u64>,
@@ -38,6 +47,7 @@ pub(crate) struct RedisStore {
 
 impl RedisStore {
     pub fn new(config: RedisConfig) -> Result<Self, String> {
+        config.validate_bounds()?;
         let schema = config.schema.clone().unwrap_or_default();
         schema.validate()?;
         let schema = Arc::new(schema);
@@ -86,13 +96,13 @@ impl RedisStore {
     }
 
     /// In seconds; `None` when records are kept for good.
-    fn retention_seconds(&self) -> Option<u64> {
-        self.retention_days.map(|days| days * 24 * 60 * 60)
+    fn retention_seconds(&self) -> Option<i64> {
+        self.retention_days.map(days_to_retention_seconds)
     }
 
     fn expire_index(&self, pipe: &mut redis::Pipeline, key: &str) {
         if let Some(seconds) = self.retention_seconds() {
-            pipe.expire(key, seconds as i64).ignore();
+            pipe.expire(key, seconds).ignore();
         }
     }
 }
@@ -196,7 +206,7 @@ impl ConversationStorage for RedisConversationStorage {
         }
 
         if let Some(days) = self.store.retention_days {
-            pipe.expire(&key, (days * 24 * 60 * 60) as i64);
+            pipe.expire(&key, days_to_retention_seconds(days));
         }
 
         pipe.query_async::<()>(&mut conn)
@@ -1201,7 +1211,7 @@ impl RedisResponseStorage {
             .await
             .map_err(ResponseStorageError::from_redis)?;
         if let Some(safety) = safety {
-            conn.expire::<_, ()>(self.safety_key(&safety), seconds as i64)
+            conn.expire::<_, ()>(self.safety_key(&safety), seconds)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
         }

@@ -373,14 +373,16 @@ fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
         ..RouterConfig::default()
     };
     let spec = built(&config);
-    assert_eq!(spec.tenants.keys().collect::<Vec<_>>(), ["auth:acme"]);
+    assert_eq!(spec.tenants.keys().collect::<Vec<_>>(), ["*", "auth:acme"]);
+    assert_eq!(spec.tenants["*"].max_priority, Some(0));
     assert_eq!(spec.tenants["auth:acme"].max_priority, Some(100));
     assert_eq!(hosted(&config, &spec), Ok(()));
 
     let mut trusting = config.clone();
     trusting.tenant_resolution.trust_tenant_header = true;
     let spec = built(&trusting);
-    assert_eq!(spec.tenants.len(), 2);
+    assert_eq!(spec.tenants.len(), 3);
+    assert_eq!(spec.tenants["*"].max_priority, Some(0));
     assert_eq!(spec.tenants["header:team"].max_priority, Some(200));
     assert_eq!(hosted(&trusting, &spec), Ok(()));
 }

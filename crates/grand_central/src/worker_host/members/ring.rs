@@ -17,7 +17,10 @@ use crate::{
 
 const POINTS: u16 = 150;
 
-const MARKED_IN_PLACE: usize = 256;
+const SMALL_WALK: usize = 8;
+
+const MARKED_WORDS: usize = 16;
+const MARKED_IN_PLACE: usize = MARKED_WORDS * 64;
 
 const GONE: u32 = u32::MAX;
 
@@ -161,9 +164,29 @@ impl MembersRing {
     }
 
     fn walk_from(&self, position: u64, mut take: impl FnMut(usize) -> bool) {
+        if self.workers.is_empty() {
+            return;
+        }
         let points = &self.points;
         let start = points.partition_point(|&(at, _)| at < position);
-        let mut in_place = [0_u64; MARKED_IN_PLACE / 64];
+        let mut iter = points[start..].iter().chain(&points[..start]);
+        let mut seen = [0_usize; SMALL_WALK];
+        let mut seen_len = 0;
+        for &(_, worker) in iter.by_ref() {
+            let worker = worker as usize;
+            if seen[..seen_len].contains(&worker) {
+                continue;
+            }
+            seen[seen_len] = worker;
+            seen_len += 1;
+            if take(worker) || seen_len == self.workers.len() {
+                return;
+            }
+            if seen_len == SMALL_WALK {
+                break;
+            }
+        }
+        let mut in_place = [0_u64; MARKED_WORDS];
         let mut listed;
         let marks: &mut [u64] = if self.workers.len() <= MARKED_IN_PLACE {
             &mut in_place
@@ -171,8 +194,11 @@ impl MembersRing {
             listed = vec![0_u64; self.workers.len().div_ceil(64)];
             &mut listed
         };
-        let mut left = self.workers.len();
-        for &(_, worker) in points[start..].iter().chain(&points[..start]) {
+        for &worker in &seen {
+            marks[worker / 64] |= 1_u64 << (worker % 64);
+        }
+        let mut left = self.workers.len().saturating_sub(SMALL_WALK);
+        for &(_, worker) in iter {
             if left == 0 {
                 return;
             }

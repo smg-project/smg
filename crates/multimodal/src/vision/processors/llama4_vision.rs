@@ -530,12 +530,72 @@ impl Plan {
     }
 }
 
-/// Matches torchvision's `uint8` BILINEAR, except that an empty side, and a colour image of over
-/// four megapixels where the width pass runs AVX2 rows, take the generic resizer
-/// ([`transforms::bilinear_torch_aa_trails_generic`]).
+// Limits for the exact resizer where `bilinear_torch_aa_trails_generic` holds; the target cap is
+// the default canvas, and the two targets are the resized image and its global tile.
+const EXACT_RESIZE_MAX_SOURCE_PIXELS: u64 = 8192 * 8192;
+const EXACT_RESIZE_MAX_SOURCE_SIDE: u32 = 16_384;
+const EXACT_RESIZE_MAX_TARGET_PIXELS: u64 = DEFAULT_MAX_PATCHES as u64 * (TILE_SIZE as u64).pow(2);
+const EXACT_RESIZE_MAX_TARGETS: usize = 2;
+const _: () = assert!(EXACT_RESIZE_MAX_TARGET_PIXELS == 1_806_336);
+
+#[cfg(test)]
+mod resize_path_hits {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static EXACT: Cell<usize> = const { Cell::new(0) };
+        pub(super) static GENERIC: Cell<usize> = const { Cell::new(0) };
+    }
+}
+
+fn within_exact_bilinear_limits_shape(
+    rgb_or_rgba: bool,
+    in_w: u32,
+    in_h: u32,
+    targets: &[(u32, u32)],
+) -> bool {
+    rgb_or_rgba
+        && in_w > 0
+        && in_h > 0
+        && in_w <= EXACT_RESIZE_MAX_SOURCE_SIDE
+        && in_h <= EXACT_RESIZE_MAX_SOURCE_SIDE
+        && u64::from(in_w).saturating_mul(u64::from(in_h)) <= EXACT_RESIZE_MAX_SOURCE_PIXELS
+        && !targets.is_empty()
+        && targets.len() <= EXACT_RESIZE_MAX_TARGETS
+        && targets.iter().all(|&(ow, oh)| {
+            ow > 0
+                && oh > 0
+                && u64::from(ow).saturating_mul(u64::from(oh)) <= EXACT_RESIZE_MAX_TARGET_PIXELS
+        })
+}
+
+fn use_exact_bilinear_with(
+    image: &DynamicImage,
+    targets: &[(u32, u32)],
+    trails_generic: bool,
+) -> bool {
+    let (in_w, in_h) = image.dimensions();
+    if in_w == 0 || in_h == 0 || targets.is_empty() {
+        return false;
+    }
+    let rgb_or_rgba = matches!(
+        image,
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_)
+    );
+    within_exact_bilinear_limits_shape(rgb_or_rgba, in_w, in_h, targets) || !trails_generic
+}
+
+/// Matches torchvision's `uint8` BILINEAR, except that an empty side or target list, and an image
+/// outside the fixed limits for which [`transforms::bilinear_torch_aa_trails_generic`] holds (a
+/// color image above four megapixels on the AVX2 rows), take the generic resizer.
 fn resized_rgb<const N: usize>(image: &DynamicImage, targets: [(u32, u32); N]) -> [Vec<u8>; N] {
-    let empty = image.width() == 0 || image.height() == 0;
-    if empty || transforms::bilinear_torch_aa_trails_generic(image) {
+    if !use_exact_bilinear_with(
+        image,
+        &targets,
+        transforms::bilinear_torch_aa_trails_generic(image),
+    ) {
+        #[cfg(test)]
+        resize_path_hits::GENERIC.with(|hits| hits.set(hits.get() + 1));
         return targets.map(|(width, height)| {
             match transforms::resize(image, width, height, FilterType::Triangle) {
                 DynamicImage::ImageRgb8(rgb) => rgb.into_raw(),
@@ -543,6 +603,8 @@ fn resized_rgb<const N: usize>(image: &DynamicImage, targets: [(u32, u32); N]) -
             }
         });
     }
+    #[cfg(test)]
+    resize_path_hits::EXACT.with(|hits| hits.set(hits.get() + 1));
     execution::on_caller(|| transforms::resize_bilinear_torch_aa_image(image, targets))
 }
 
@@ -1613,21 +1675,250 @@ mod tests {
     }
 
     #[test]
-    fn a_large_colour_image_takes_the_road_of_its_rows() {
-        let (width, height) = (2001, 2000);
-        let image = lcg_rgb_image(width, height, 11);
-        let targets = [(1344, 1343), (336, 336)];
-        let resized = resized_rgb(&image, targets);
-        let (_, _, rgb) = transforms::rgb_bytes(&image);
-        for (bytes, (out_w, out_h)) in resized.iter().zip(targets) {
-            let expected = if transforms::bilinear_torch_aa_trails_generic(&image) {
-                let generic = transforms::resize(&image, out_w, out_h, FilterType::Triangle);
-                transforms::rgb_bytes(&generic).2.into_owned()
-            } else {
-                transforms::resize_bilinear_torch_aa_rgb_bytes(&rgb, width, height, out_w, out_h)
-            };
-            assert_same_bytes(bytes, &expected, "a colour image above four megapixels");
+    fn exact_bilinear_limits_decide_consistently_and_pin_both_paths() {
+        use std::cell::Cell;
+
+        use image::{
+            GrayAlphaImage, GrayImage, ImageBuffer, Luma, Rgb32FImage, RgbImage, Rgba, RgbaImage,
+        };
+
+        let counts = || {
+            (
+                resize_path_hits::EXACT.with(Cell::get),
+                resize_path_hits::GENERIC.with(Cell::get),
+            )
+        };
+        let call_with_counts = |img: &DynamicImage, t: (u32, u32)| -> (Vec<u8>, (usize, usize)) {
+            let (e0, g0) = counts();
+            let [out] = resized_rgb(img, [t]);
+            let (e1, g1) = counts();
+            (out, (e1 - e0, g1 - g0))
+        };
+
+        let std_2t = &[(1344, 1344), (336, 336)];
+        assert!(!within_exact_bilinear_limits_shape(true, 0, 100, std_2t));
+        assert!(!within_exact_bilinear_limits_shape(true, 100, 0, std_2t));
+        assert!(!within_exact_bilinear_limits_shape(true, 4096, 2304, &[]));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(0, 336)]
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(336, 0)]
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            u32::MAX,
+            1,
+            std_2t
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            1,
+            u32::MAX,
+            std_2t
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            u32::MAX,
+            u32::MAX,
+            std_2t
+        ));
+        assert!(within_exact_bilinear_limits_shape(true, 8192, 8192, std_2t));
+        assert!(!within_exact_bilinear_limits_shape(
+            true, 8065, 8321, std_2t
+        ));
+        assert!(within_exact_bilinear_limits_shape(
+            true, 16_384, 250, std_2t
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true, 16_385, 250, std_2t
+        ));
+        assert!(within_exact_bilinear_limits_shape(
+            true, 250, 16_384, std_2t
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true, 250, 16_385, std_2t
+        ));
+        assert!(within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(1344, 1344)]
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(1_806_337, 1)]
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(1, 1_806_337)]
+        ));
+        assert!(within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(336, 336); 2]
+        ));
+        let (fits, over) = ((1344, 1344), (1344, 1345));
+        for mixed in [[fits, over], [over, fits]] {
+            assert!(!within_exact_bilinear_limits_shape(
+                true, 4096, 2304, &mixed
+            ));
         }
+        for wrapping_target in [(65_536, 65_536), (65_537, 65_536), (u32::MAX, u32::MAX)] {
+            assert!(!within_exact_bilinear_limits_shape(
+                true,
+                4096,
+                2304,
+                &[wrapping_target]
+            ));
+            assert!(!within_exact_bilinear_limits_shape(
+                true,
+                4096,
+                2304,
+                &[(336, 336), wrapping_target]
+            ));
+        }
+        assert!(!within_exact_bilinear_limits_shape(
+            true,
+            4096,
+            2304,
+            &[(336, 336); 3]
+        ));
+        assert!(!within_exact_bilinear_limits_shape(
+            false, 4096, 2304, std_2t
+        ));
+
+        let rgb_4mp = lcg_rgb_image(2001, 2000, 11);
+        let targets = [(1344, 1343), (336, 336)];
+        for trails in [false, true] {
+            assert!(use_exact_bilinear_with(&rgb_4mp, &targets, trails));
+            assert_eq!(
+                use_exact_bilinear_with(&rgb_4mp, &[(1_806_337, 1)], trails),
+                !trails
+            );
+            assert_eq!(
+                use_exact_bilinear_with(&rgb_4mp, &[(336, 336); 3], trails),
+                !trails
+            );
+        }
+        let (e0, g0) = counts();
+        let resized = resized_rgb(&rgb_4mp, targets);
+        let (e1, g1) = counts();
+        assert_eq!((e1 - e0, g1 - g0), (1, 0));
+        let (_, _, rgb_raw) = transforms::rgb_bytes(&rgb_4mp);
+        for (bytes, (out_w, out_h)) in resized.iter().zip(targets) {
+            let expected =
+                transforms::resize_bilinear_torch_aa_rgb_bytes(&rgb_raw, 2001, 2000, out_w, out_h);
+            assert_same_bytes(bytes, &expected, "RGB8 above 4 MP takes exact bilinear");
+        }
+
+        let rgba_4mp = DynamicImage::ImageRgba8(RgbaImage::from_fn(2001, 2000, |x, y| {
+            let [r, g, b] = rgb_4mp.as_rgb8().unwrap().get_pixel(x, y).0;
+            Rgba([r, g, b, ((x ^ y) & 0xff) as u8])
+        }));
+        for trails in [false, true] {
+            assert!(use_exact_bilinear_with(&rgba_4mp, &[(336, 336)], trails));
+        }
+        let (rgba_out, delta) = call_with_counts(&rgba_4mp, (336, 336));
+        assert_eq!(delta, (1, 0));
+        assert_same_bytes(
+            &rgba_out,
+            &resized[1],
+            "RGBA8 above 4 MP takes exact bilinear",
+        );
+
+        let lumaa_at_4mp = DynamicImage::ImageLumaA8(GrayAlphaImage::new(2000, 2000));
+        assert!(!transforms::bilinear_torch_aa_trails_generic(&lumaa_at_4mp));
+        assert_eq!(call_with_counts(&lumaa_at_4mp, (336, 336)).1, (1, 0));
+
+        let other_formats: [(&str, DynamicImage); 5] = [
+            (
+                "luma8",
+                DynamicImage::ImageLuma8(GrayImage::from_fn(2001, 2000, |x, y| {
+                    Luma([((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0xff) as u8])
+                })),
+            ),
+            (
+                "lumaa8",
+                DynamicImage::ImageLumaA8(GrayAlphaImage::new(2001, 2000)),
+            ),
+            (
+                "rgb16",
+                DynamicImage::ImageRgb16(ImageBuffer::<Rgb<u16>, Vec<u16>>::new(2001, 2000)),
+            ),
+            (
+                "rgba16",
+                DynamicImage::ImageRgba16(ImageBuffer::<Rgba<u16>, Vec<u16>>::new(2001, 2000)),
+            ),
+            (
+                "rgb32f",
+                DynamicImage::ImageRgb32F(Rgb32FImage::new(16, 16)),
+            ),
+        ];
+        for (name, img) in &other_formats {
+            for trails in [false, true] {
+                assert_eq!(
+                    use_exact_bilinear_with(img, &[(336, 336)], trails),
+                    !trails,
+                    "{name} must follow main's residual decision for trails={trails}"
+                );
+            }
+            let trails = transforms::bilinear_torch_aa_trails_generic(img);
+            let want = if trails { (0, 1) } else { (1, 0) };
+            let (out, delta) = call_with_counts(img, (336, 336));
+            assert_eq!(delta, want, "{name} live path counter");
+            assert_eq!(out.len(), 336 * 336 * 3);
+        }
+
+        for (w, h) in [(16_384, 250), (250, 16_384)] {
+            let img = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            assert_eq!(call_with_counts(&img, (336, 336)).1, (1, 0));
+        }
+        for (w, h) in [(16_385, 250), (250, 16_385)] {
+            let img = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            for trails in [false, true] {
+                assert_eq!(
+                    use_exact_bilinear_with(&img, &[(336, 336)], trails),
+                    !trails
+                );
+            }
+            let want = if transforms::bilinear_torch_aa_trails_generic(&img) {
+                (0, 1)
+            } else {
+                (1, 0)
+            };
+            assert_eq!(call_with_counts(&img, (336, 336)).1, want);
+        }
+
+        let trails_rgb = transforms::bilinear_torch_aa_trails_generic(&rgb_4mp);
+        let want_res = if trails_rgb { (0, 1) } else { (1, 0) };
+        assert_eq!(call_with_counts(&rgb_4mp, (1344, 1344)).1, (1, 0));
+        assert_eq!(call_with_counts(&rgb_4mp, (1344, 1345)).1, want_res);
+        let (e0, g0) = counts();
+        let _ = resized_rgb(&rgb_4mp, [(336, 336); 3]);
+        let (e1, g1) = counts();
+        assert_eq!((e1 - e0, g1 - g0), want_res);
+
+        let (e0, g0) = counts();
+        let empty: [Vec<u8>; 0] = resized_rgb(&rgb_4mp, []);
+        let (e1, g1) = counts();
+        assert!(empty.is_empty());
+        assert_eq!((e1 - e0, g1 - g0), (0, 1));
+        let zero_w = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
+        let (z_out, delta) = call_with_counts(&zero_w, (336, 336));
+        assert_eq!(delta, (0, 1));
+        assert_eq!(z_out.len(), 336 * 336 * 3);
     }
 
     #[test]

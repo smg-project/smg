@@ -1,9 +1,6 @@
 // Adapted from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/dtype.rs and protocol/logprobs/array.rs.
 
-use std::io::Cursor;
-
-use byteorder::{BigEndian, LittleEndian, NativeEndian, ReadBytesExt};
 use half::{bf16, f16};
 
 use crate::error::{Error, Result};
@@ -104,26 +101,28 @@ pub fn parse_dtype(dtype: &str, field: &str) -> Result<(ScalarType, Endianness)>
     Ok((scalar, endianness))
 }
 
-/// Decode a little/big/native-endian buffer into a `Vec<f32>`.
-pub fn decode_f32_vec(bytes: &[u8], endianness: Endianness, field: &str) -> Result<Vec<f32>> {
-    if !bytes.len().is_multiple_of(4) {
+fn decode_chunks<const N: usize>(
+    bytes: &[u8],
+    field: &str,
+    decode: impl Fn([u8; N]) -> f32,
+) -> Result<Vec<f32>> {
+    let (chunks, remainder) = bytes.as_chunks::<N>();
+    if !remainder.is_empty() {
         return Err(decode_error(
             field,
-            &format!("byte length {} is not divisible by 4", bytes.len()),
+            &format!("byte length {} is not divisible by {N}", bytes.len()),
         ));
     }
-    let mut cursor = Cursor::new(bytes);
-    let mut values = Vec::with_capacity(bytes.len() / 4);
-    while (cursor.position() as usize) < bytes.len() {
-        let value = match endianness {
-            Endianness::Little => cursor.read_f32::<LittleEndian>(),
-            Endianness::Big => cursor.read_f32::<BigEndian>(),
-            Endianness::Native => cursor.read_f32::<NativeEndian>(),
-        }
-        .map_err(|error| decode_error(field, &format!("failed to read f32 payload: {error}")))?;
-        values.push(value);
+    Ok(chunks.iter().copied().map(decode).collect())
+}
+
+/// Decode a little/big/native-endian buffer into a `Vec<f32>`.
+pub fn decode_f32_vec(bytes: &[u8], endianness: Endianness, field: &str) -> Result<Vec<f32>> {
+    match endianness {
+        Endianness::Little => decode_chunks(bytes, field, f32::from_le_bytes),
+        Endianness::Big => decode_chunks(bytes, field, f32::from_be_bytes),
+        Endianness::Native => decode_chunks(bytes, field, f32::from_ne_bytes),
     }
-    Ok(values)
 }
 
 /// Decode a buffer of floating-point `scalar` elements into `f32` values: half precisions widen
@@ -134,42 +133,40 @@ pub fn decode_float_vec(
     endianness: Endianness,
     field: &str,
 ) -> Result<Vec<f32>> {
-    let convert: fn(u64) -> f32 = match scalar {
-        ScalarType::F16 => |bits| f16::from_bits(bits as u16).to_f32(),
-        ScalarType::BF16 => |bits| bf16::from_bits(bits as u16).to_f32(),
-        ScalarType::F32 => |bits| f32::from_bits(bits as u32),
-        ScalarType::F64 => |bits| f64::from_bits(bits) as f32,
-        ScalarType::I32 | ScalarType::I64 => {
-            return Err(decode_error(
-                field,
-                &format!("expected a floating-point dtype, got {scalar:?}"),
-            ))
+    match (scalar, endianness) {
+        (ScalarType::F16, Endianness::Little) => {
+            decode_chunks(bytes, field, |c| f16::from_le_bytes(c).to_f32())
         }
-    };
-    let size = scalar.element_size();
-    if !bytes.len().is_multiple_of(size) {
-        return Err(decode_error(
+        (ScalarType::F16, Endianness::Big) => {
+            decode_chunks(bytes, field, |c| f16::from_be_bytes(c).to_f32())
+        }
+        (ScalarType::F16, Endianness::Native) => {
+            decode_chunks(bytes, field, |c| f16::from_ne_bytes(c).to_f32())
+        }
+        (ScalarType::BF16, Endianness::Little) => {
+            decode_chunks(bytes, field, |c| bf16::from_le_bytes(c).to_f32())
+        }
+        (ScalarType::BF16, Endianness::Big) => {
+            decode_chunks(bytes, field, |c| bf16::from_be_bytes(c).to_f32())
+        }
+        (ScalarType::BF16, Endianness::Native) => {
+            decode_chunks(bytes, field, |c| bf16::from_ne_bytes(c).to_f32())
+        }
+        (ScalarType::F32, _) => decode_f32_vec(bytes, endianness, field),
+        (ScalarType::F64, Endianness::Little) => {
+            decode_chunks(bytes, field, |c| f64::from_le_bytes(c) as f32)
+        }
+        (ScalarType::F64, Endianness::Big) => {
+            decode_chunks(bytes, field, |c| f64::from_be_bytes(c) as f32)
+        }
+        (ScalarType::F64, Endianness::Native) => {
+            decode_chunks(bytes, field, |c| f64::from_ne_bytes(c) as f32)
+        }
+        (ScalarType::I32 | ScalarType::I64, _) => Err(decode_error(
             field,
-            &format!("byte length {} is not divisible by {size}", bytes.len()),
-        ));
+            &format!("expected a floating-point dtype, got {scalar:?}"),
+        )),
     }
-    let mut cursor = Cursor::new(bytes);
-    let mut values = Vec::with_capacity(bytes.len() / size);
-    while (cursor.position() as usize) < bytes.len() {
-        let bits = match endianness {
-            Endianness::Little => cursor.read_uint::<LittleEndian>(size),
-            Endianness::Big => cursor.read_uint::<BigEndian>(size),
-            Endianness::Native => cursor.read_uint::<NativeEndian>(size),
-        }
-        .map_err(|error| {
-            decode_error(
-                field,
-                &format!("failed to read {scalar:?} payload: {error}"),
-            )
-        })?;
-        values.push(convert(bits));
-    }
-    Ok(values)
 }
 
 /// Convert a signed token id / rank into `u32`, rejecting negatives and overflow.
@@ -301,5 +298,193 @@ mod tests {
     fn convert_to_u32_rejects_negative() {
         assert_eq!(convert_to_u32(5_i32, "f").unwrap(), 5);
         assert!(convert_to_u32(-1_i32, "f").is_err());
+    }
+
+    fn reference_decode_float_vec(
+        bytes: &[u8],
+        scalar: ScalarType,
+        endianness: Endianness,
+    ) -> Vec<f32> {
+        use std::io::Cursor;
+
+        use byteorder::{BigEndian, LittleEndian, NativeEndian, ReadBytesExt};
+
+        let size = scalar.element_size();
+        let mut cursor = Cursor::new(bytes);
+        let mut out = Vec::with_capacity(bytes.len() / size);
+        while (cursor.position() as usize) < bytes.len() {
+            let bits = match endianness {
+                Endianness::Little => cursor.read_uint::<LittleEndian>(size).unwrap(),
+                Endianness::Big => cursor.read_uint::<BigEndian>(size).unwrap(),
+                Endianness::Native => cursor.read_uint::<NativeEndian>(size).unwrap(),
+            };
+            let v = match scalar {
+                ScalarType::F16 => f16::from_bits(bits as u16).to_f32(),
+                ScalarType::BF16 => bf16::from_bits(bits as u16).to_f32(),
+                ScalarType::F32 => f32::from_bits(bits as u32),
+                ScalarType::F64 => f64::from_bits(bits) as f32,
+                ScalarType::I32 | ScalarType::I64 => panic!("unexpected integer scalar {scalar:?}"),
+            };
+            out.push(v);
+        }
+        out
+    }
+
+    fn assert_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
+        let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+        let want_bits: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, want_bits, "{ctx}");
+    }
+
+    #[test]
+    fn chunked_float_decoders_match_reference_bit_for_bit_across_all_types_and_endianness() {
+        use std::{f32::consts::PI as F32_PI, f64::consts::PI as F64_PI};
+
+        let f16_patterns: [u16; 10] = [
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // min positive subnormal
+            0x8001, // min negative subnormal
+            0x0400, // min positive normal
+            0x3c00, // 1.0
+            0x7bff, // max finite
+            0x7c00, // +inf
+            0xfc00, // -inf
+            0x7e01, // quiet NaN with payload
+        ];
+        let bf16_patterns: [u16; 10] = [
+            0x0000, 0x8000, 0x0001, 0x8001, 0x0080, 0x3f80, 0x7f7f, 0x7f80, 0xff80, 0x7fc5,
+        ];
+        let f32_patterns: [u32; 11] = [
+            0.0_f32.to_bits(),
+            (-0.0_f32).to_bits(),
+            1,
+            0x8000_0001,
+            f32::MIN_POSITIVE.to_bits(),
+            F32_PI.to_bits(),
+            (-1234.5_f32).to_bits(),
+            f32::MAX.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0x7fc0_1234, // quiet NaN payload
+        ];
+        let f64_patterns: [u64; 12] = [
+            0.0_f64.to_bits(),
+            (-0.0_f64).to_bits(),
+            1,
+            0x8000_0000_0000_0001,
+            f64::MIN_POSITIVE.to_bits(),
+            F64_PI.to_bits(),
+            (-1e20_f64).to_bits(),
+            1e40_f64.to_bits(), // narrows to +inf
+            f64::MAX.to_bits(),
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            0x7ff8_0000_0000_0042, // quiet NaN payload
+        ];
+
+        for endianness in [Endianness::Little, Endianness::Big, Endianness::Native] {
+            let encode_u16 = |v: u16| match endianness {
+                Endianness::Little => v.to_le_bytes(),
+                Endianness::Big => v.to_be_bytes(),
+                Endianness::Native => v.to_ne_bytes(),
+            };
+            let encode_u32 = |v: u32| match endianness {
+                Endianness::Little => v.to_le_bytes(),
+                Endianness::Big => v.to_be_bytes(),
+                Endianness::Native => v.to_ne_bytes(),
+            };
+            let encode_u64 = |v: u64| match endianness {
+                Endianness::Little => v.to_le_bytes(),
+                Endianness::Big => v.to_be_bytes(),
+                Endianness::Native => v.to_ne_bytes(),
+            };
+
+            // Empty buffers decode to empty Vec across all float types.
+            assert!(decode_f32_vec(&[], endianness, "empty").unwrap().is_empty());
+            for scalar in [
+                ScalarType::F16,
+                ScalarType::BF16,
+                ScalarType::F32,
+                ScalarType::F64,
+            ] {
+                assert!(decode_float_vec(&[], scalar, endianness, "empty")
+                    .unwrap()
+                    .is_empty());
+            }
+
+            let f16_buf: Vec<u8> = f16_patterns.into_iter().flat_map(encode_u16).collect();
+            assert_bits_eq(
+                &decode_float_vec(&f16_buf, ScalarType::F16, endianness, "f16").unwrap(),
+                &reference_decode_float_vec(&f16_buf, ScalarType::F16, endianness),
+                &format!("F16 {endianness:?}"),
+            );
+
+            let bf16_buf: Vec<u8> = bf16_patterns.into_iter().flat_map(encode_u16).collect();
+            assert_bits_eq(
+                &decode_float_vec(&bf16_buf, ScalarType::BF16, endianness, "bf16").unwrap(),
+                &reference_decode_float_vec(&bf16_buf, ScalarType::BF16, endianness),
+                &format!("BF16 {endianness:?}"),
+            );
+
+            let f32_buf: Vec<u8> = f32_patterns.into_iter().flat_map(encode_u32).collect();
+            let f32_ref = reference_decode_float_vec(&f32_buf, ScalarType::F32, endianness);
+            assert_bits_eq(
+                &decode_f32_vec(&f32_buf, endianness, "f32").unwrap(),
+                &f32_ref,
+                &format!("decode_f32_vec {endianness:?}"),
+            );
+            assert_bits_eq(
+                &decode_float_vec(&f32_buf, ScalarType::F32, endianness, "f32").unwrap(),
+                &f32_ref,
+                &format!("F32 {endianness:?}"),
+            );
+
+            let f64_buf: Vec<u8> = f64_patterns.into_iter().flat_map(encode_u64).collect();
+            assert_bits_eq(
+                &decode_float_vec(&f64_buf, ScalarType::F64, endianness, "f64").unwrap(),
+                &reference_decode_float_vec(&f64_buf, ScalarType::F64, endianness),
+                &format!("F64 {endianness:?}"),
+            );
+
+            // Trailing-byte length errors preserve exact field & message format.
+            for bad_len in 1..4 {
+                let err = decode_f32_vec(&vec![0u8; bad_len], endianness, "emb").unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "messagepack ext value decode failed: emb: byte length {bad_len} is not divisible by 4"
+                    )
+                );
+            }
+            for scalar in [
+                ScalarType::F16,
+                ScalarType::BF16,
+                ScalarType::F32,
+                ScalarType::F64,
+            ] {
+                let size = scalar.element_size();
+                let bad_len = size + 1;
+                let err =
+                    decode_float_vec(&vec![0u8; bad_len], scalar, endianness, "pool").unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "messagepack ext value decode failed: pool: byte length {bad_len} is not divisible by {size}"
+                    )
+                );
+            }
+
+            // Integer scalars are rejected with exact diagnostic.
+            for int_scalar in [ScalarType::I32, ScalarType::I64] {
+                let err = decode_float_vec(&[], int_scalar, endianness, "ids").unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "messagepack ext value decode failed: ids: expected a floating-point dtype, got {int_scalar:?}"
+                    )
+                );
+            }
+        }
     }
 }

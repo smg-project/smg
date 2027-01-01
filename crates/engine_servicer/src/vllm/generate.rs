@@ -82,6 +82,22 @@ fn python_bool(value: bool) -> &'static str {
     }
 }
 
+fn queued_tokens(
+    req: &vllm::GenerateRequest,
+    has_flag: bool,
+    prompt: u32,
+    model: &super::VllmModelInfo,
+) -> u32 {
+    if has_flag
+        && engine_zmq_adapter::may_pull_remote_prefill(&model.kv_connector, &model.kv_role)
+        && engine_zmq_adapter::allows_remote_prefill(req)
+    {
+        prompt.min(model.pd_local_tail.max(1))
+    } else {
+        prompt
+    }
+}
+
 /// The first `caller_stop_count` ids are the caller's own, kept for the vocabulary check; a
 /// `vocab_size` of 0 (unknown) keeps everything.
 fn drop_unsampleable_derived_stops(
@@ -274,6 +290,7 @@ async fn submit(
         }
         _ => 0,
     };
+    let queued = queued_tokens(&req, owed.is_some(), prompt_tokens, &state.model);
     let (max_tokens, n) = req
         .sampling_params
         .as_ref()
@@ -305,14 +322,11 @@ async fn submit(
         state.shared.loads.submit(Submission {
             request_id: &request_id,
             rank,
-            prompt_tokens,
+            prompt_tokens: queued,
             at: Instant::now(),
         })
     } else {
-        state
-            .shared
-            .loads
-            .submitted(rank, &request_id, prompt_tokens);
+        state.shared.loads.submitted(rank, &request_id, queued);
         PrefillProbe::default()
     };
     let loads = PendingGuard::new(Arc::clone(state), &request_id);
