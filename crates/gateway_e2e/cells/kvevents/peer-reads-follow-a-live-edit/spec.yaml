@@ -6,7 +6,7 @@ view:
   labels: [max_context_length=65536, max_context_length=49152, max_context_length=32768]
 index:
   "*":
-    peer_reads: { enabled: false, min_tokens: 48, domain_label: pairing_protocol }
+    peer_reads: { enabled: false, min_tokens: 48, domain_label: weight_version }
 profiles:
   pinned:
     filter: [healthy]
