@@ -601,7 +601,7 @@ fn is_placeholder_only_poll(load: &WorkerLoadResponse) -> bool {
 /// A non-empty answer needs absolute token capacity and at least one real rank sample, so
 /// ratio-only `/metrics` scrapes, zero-capacity partial gRPC replies, and placeholder-only polls
 /// cannot shrink an established width or retract pushed ranks.
-pub(super) fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
+fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
     if load.loads.is_empty() {
         load.dp_rank_count <= 0
     } else {
@@ -2015,8 +2015,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             let keep_excluded = slot.is_some() && sample.excluded.is_some_and(|(v, _)| v > version);
             let keeps_rank = sample.keeps_rank(version, newer);
-            let preserve_placeholder = !keep_excluded
-                && placeholder_only_poll
+            let preserve_placeholder = placeholder_only_poll
                 && slot.is_some()
                 && sample.received.is_some()
                 && !sample.is_excluded()
