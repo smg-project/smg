@@ -1132,6 +1132,7 @@ def test_concurrent_apply_serializes_per_argument_through_validation_rollback(mo
         nonlocal calls
         calls += 1
         if calls == 1:
+            assert start_defaults.apply_start_defaults(args, state=state) == {}
             entered.set()
             assert release.wait(timeout=5.0)
             raise RuntimeError("transient validation error")
@@ -1285,10 +1286,112 @@ def test_overlapping_reentrant_state_serializes_through_concurrent_rollback(
     assert reentrant_results == [{}]
     assert args.prefill_decode_interval == 2
     assert calls == 2
+    args.prefill_decode_interval = None
     assert start_defaults.apply_start_defaults(args, state=state) == {}
-    assert args.prefill_decode_interval == 2
+    assert args.prefill_decode_interval is None
+    assert calls == 2
     assert start_defaults._ARG_LOCKS == {}
     assert start_defaults._ACTIVE.pending == {}
+
+
+def test_concurrent_mutually_reentrant_validators_reject_deadlock_and_roll_back(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state_a = start_defaults.StartDefaultsState()
+    state_b = start_defaults.StartDefaultsState()
+    both_validating = threading.Barrier(2, timeout=5.0)
+    both_attempted = threading.Barrier(2, timeout=5.0)
+    calls_a = 0
+    calls_b = 0
+    errors_a: list[BaseException] = []
+    errors_b: list[BaseException] = []
+    thread_locks: list[dict[int, int]] = []
+    thread_pending: list[dict[int, object]] = []
+
+    def validate_a() -> None:
+        nonlocal calls_a
+        calls_a += 1
+        if calls_a == 1:
+            both_validating.wait()
+            try:
+                start_defaults.apply_start_defaults(args_b, state=state_b)
+            finally:
+                both_attempted.wait()
+
+    def validate_b() -> None:
+        nonlocal calls_b
+        calls_b += 1
+        if calls_b == 1:
+            both_validating.wait()
+            try:
+                start_defaults.apply_start_defaults(args_a, state=state_a)
+            finally:
+                both_attempted.wait()
+
+    args_a = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=None,
+        validate_prefill_delay=validate_a,
+    )
+    args_b = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=None,
+        validate_prefill_delay=validate_b,
+    )
+
+    def run_a() -> None:
+        try:
+            start_defaults.apply_start_defaults(args_a, state=state_a)
+        except BaseException as exc:  # noqa: BLE001
+            errors_a.append(exc)
+        finally:
+            thread_locks.append(dict(start_defaults._ACTIVE.locks))
+            thread_pending.append(dict(start_defaults._ACTIVE.pending))
+
+    def run_b() -> None:
+        try:
+            start_defaults.apply_start_defaults(args_b, state=state_b)
+        except BaseException as exc:  # noqa: BLE001
+            errors_b.append(exc)
+        finally:
+            thread_locks.append(dict(start_defaults._ACTIVE.locks))
+            thread_pending.append(dict(start_defaults._ACTIVE.pending))
+
+    t1 = threading.Thread(target=run_a, daemon=True)
+    t2 = threading.Thread(target=run_b, daemon=True)
+    try:
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+    finally:
+        both_validating.abort()
+        both_attempted.abort()
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(errors_a) == 1 and isinstance(errors_a[0], RuntimeError)
+    assert len(errors_b) == 1 and isinstance(errors_b[0], RuntimeError)
+    assert args_a.prefill_decode_interval is None
+    assert args_b.prefill_decode_interval is None
+    assert thread_locks == [{}, {}]
+    assert thread_pending == [{}, {}]
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+    assert start_defaults.apply_start_defaults(args_a, state=state_a) == {
+        "prefill_decode_interval": 2
+    }
+    assert start_defaults.apply_start_defaults(args_b, state=state_b) == {
+        "prefill_decode_interval": 2
+    }
+    assert args_a.prefill_decode_interval == 2
+    assert args_b.prefill_decode_interval == 2
+    assert calls_a == 2
+    assert calls_b == 2
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.locks == {}
 
 
 def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):

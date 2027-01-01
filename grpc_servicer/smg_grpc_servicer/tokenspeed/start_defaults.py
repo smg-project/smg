@@ -38,6 +38,7 @@ class _ArgLock:
 class _ActiveArgs(threading.local):
     def __init__(self) -> None:
         self.pending: dict[int, dict[int, _Entry | StartDefaultsState]] = {}
+        self.locks: dict[int, int] = {}
 
 
 _STATE_LOCK = threading.RLock()
@@ -196,10 +197,24 @@ def _arg_lock(args: Any) -> Iterator[None]:
         if (slot := _ARG_LOCKS.get(key)) is None:
             _ARG_LOCKS[key] = (slot := _ArgLock())
         slot.refs += 1
+    acquired = False
     try:
-        with slot.lock:
+        nested = bool(_ACTIVE.locks) and key not in _ACTIVE.locks
+        if not (acquired := slot.lock.acquire(blocking=not nested)):
+            raise RuntimeError(
+                "Concurrent start-default preparation rejected contended nested argument lock"
+            )
+        _ACTIVE.locks[key] = _ACTIVE.locks.get(key, 0) + 1
+        try:
             yield
+        finally:
+            if (remaining := _ACTIVE.locks[key] - 1) == 0:
+                del _ACTIVE.locks[key]
+            else:
+                _ACTIVE.locks[key] = remaining
     finally:
+        if acquired:
+            slot.lock.release()
         with _STATE_LOCK:
             slot.refs -= 1
             if slot.refs == 0 and _ARG_LOCKS.get(key) is slot:
