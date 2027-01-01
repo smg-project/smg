@@ -1372,3 +1372,138 @@ async fn staggered_two_limit_recovery_wakes_ticket_without_ping_pong() {
     engine.give_up(t2, ReleaseReason::ClientGone);
     drop(p1);
 }
+
+#[test]
+fn two_limit_staggered_reopen_never_admits_lower_band_when_higher_band_closes() {
+    use smg_worker::load::state::one_rank_load_reqs_only;
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 100, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let queues = json!([
+        { "priority": -100, "size": 32, "timeout_ms": 60_000, "limit_percent": 50 },
+        { "priority": -10, "size": 32, "timeout_ms": 60_000, "limit_percent": 54 },
+        { "priority": 0, "size": 32, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 32), queues);
+    let engine = hosted(&doc);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 2-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |rows: [(i32, i32); 2]| {
+        now += Duration::from_secs(1);
+        let entries = list
+            .iter()
+            .zip(rows)
+            .map(|(w, (running, queued))| {
+                let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+                load.loads[0].num_running_reqs = running;
+                load.sampled_at = Some(now);
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+
+    // (54,54) -> (45,46) -> (49,45): at 49, running closes 54% (49 > 48.6) and must also close 50%.
+    report([(54, 54), (54, 54)]);
+    report([(45, 46), (54, 54)]);
+    report([(49, 45), (54, 54)]);
+
+    let low = place(-100);
+    let low_ok = low.is_ok();
+    match low {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected low result: {other:?}"),
+    }
+    let mid = place(-10);
+    let mid_ok = mid.is_ok();
+    match mid {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected mid result: {other:?}"),
+    }
+    assert!(
+        !low_ok || mid_ok,
+        "lower 50% band must never pass where higher 54% band is closed (mid={mid_ok}, low={low_ok})"
+    );
+    assert!(
+        !low_ok && !mid_ok,
+        "both 54% and 50% close monotonically at (49, 45)"
+    );
+}
+
+#[test]
+fn two_limit_deeper_veto_never_admits_lower_band_when_higher_band_closes() {
+    use smg_worker::load::state::one_rank_load_reqs_only;
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 100, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let queues = json!([
+        { "priority": -100, "size": 32, "timeout_ms": 60_000, "limit_percent": 50 },
+        { "priority": -10, "size": 32, "timeout_ms": 60_000, "limit_percent": 54 },
+        { "priority": 0, "size": 32, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 32), queues);
+    let engine = hosted(&doc);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 3-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |rows: [(i32, i32); 3]| {
+        now += Duration::from_secs(1);
+        let entries = list
+            .iter()
+            .zip(rows)
+            .map(|(w, (running, queued))| {
+                let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+                load.loads[0].num_running_reqs = running;
+                load.sampled_at = Some(now);
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+
+    // (54,0) -> (48,0) -> (44,50) -> (49,44): A@1 closing at 49 must also close level 2.
+    report([(54, 0), (54, 0), (54, 0)]);
+    report([(48, 0), (54, 0), (54, 0)]);
+    report([(44, 50), (54, 0), (54, 0)]);
+    report([(49, 44), (54, 0), (54, 0)]);
+
+    let low = place(-100);
+    let low_ok = low.is_ok();
+    match low {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected low result: {other:?}"),
+    }
+    let mid = place(-10);
+    let mid_ok = mid.is_ok();
+    match mid {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected mid result: {other:?}"),
+    }
+    assert!(
+        !low_ok || mid_ok,
+        "lower 50% band must never pass where higher 54% band is closed (mid={mid_ok}, low={low_ok})"
+    );
+    assert!(
+        !low_ok && !mid_ok,
+        "both 54% and 50% close monotonically at (49, 44)"
+    );
+}

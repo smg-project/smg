@@ -109,7 +109,7 @@ const RETIRED: u64 = 1 << 63;
 const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
-    word & (UNCOUNTED | OVER << level) == 0
+    word & (UNCOUNTED | (OVER * ((2 << level) - 1))) == 0
 }
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -1795,6 +1795,7 @@ type Key = (WorkerId, u16);
 pub(crate) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
+    pub(super) reopens: Vec<(Arc<Since>, u64, u64)>,
 }
 
 impl Drop for DeferredPayloads {
@@ -2288,6 +2289,7 @@ impl Held {
                         freed_sized_room = true;
                     }
                 }
+                let mut rule_over = false;
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -2297,7 +2299,14 @@ impl Held {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
                     let judge = (was, at, level, reopened);
-                    if since.judge_level(judge, (rule, (over, back), held, added), 0, &mut rtrack) {
+                    rule_over = rule_over
+                        || since.judge_level(
+                            judge,
+                            (rule, (over, back), held, added),
+                            0,
+                            &mut rtrack,
+                        );
+                    if rule_over {
                         is |= bit;
                     }
                 }
@@ -2338,7 +2347,12 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is, rtrack);
+            let (mut cleared, mut gained, deferred_reopen) = since.restated(was, is, rtrack);
+            if deferred_reopen != 0 {
+                payloads
+                    .reopens
+                    .push((Arc::clone(&member.since), was, deferred_reopen));
+            }
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -4483,6 +4497,14 @@ impl Admitted {
         if scoped_latch && !forced {
             pending_latches.sort_unstable();
             pending_latches.dedup();
+            for &num in &*pending_latches {
+                if let Some(&idx) = known_by_number.get(&num) {
+                    known[idx].load_limits.settle_wide();
+                }
+            }
+            for (since, was, gained) in payloads.reopens.drain(..) {
+                since.arm_settled_reopen(was, gained);
+            }
             for num in pending_latches.drain(..) {
                 if let Some(&idx) = known_by_number.get(&num) {
                     self.latched(&mut known[idx..=idx], payloads);
@@ -4673,6 +4695,11 @@ impl Admitted {
     fn latched(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
         for known in &*known {
             known.load_limits.settle_wide();
+        }
+        for (since, was, gained) in payloads.reopens.drain(..) {
+            since.arm_settled_reopen(was, gained);
+        }
+        for known in &*known {
             known.load_limits.latched();
         }
         for known in known {

@@ -898,7 +898,22 @@ impl Since {
         }
     }
 
-    fn sync_reopened(&self, was: u64, next: u64, (newly, clear): (u64, u64), in_restate: bool) {
+    pub(super) fn arm_settled_reopen(&self, was: u64, gained: u64) {
+        let _judging = self.load.judging.lock();
+        let cur = self.load.over.load(SeqCst);
+        if self.sync_reopened(was, cur, (gained, 0), None, true) {
+            self.judged_with(false);
+        }
+    }
+
+    fn sync_reopened(
+        &self,
+        was: u64,
+        next: u64,
+        (newly, clear): (u64, u64),
+        pending: Option<&[i32; BandEntries::LEVELS]>,
+        in_restate: bool,
+    ) -> bool {
         let prev = self.reopened.load(SeqCst);
         let can_raise = in_restate || !self.load_limits.hold.follows();
         if next & (NOT_READY | RETIRED) != 0 {
@@ -906,7 +921,7 @@ impl Since {
                 self.reopened.store(0, SeqCst);
                 can_raise.then(|| self.refresh_near(0, true));
             }
-            return;
+            return false;
         }
         let (lim, room) = (&*self.load_limits, &self.load_limits.pools[self.pool]);
         let mut drop_bits = clear | (next & OVER_MASK);
@@ -920,24 +935,33 @@ impl Since {
             self.reopened.fetch_and(!drop_bits, SeqCst);
         }
         let (gained, q) = (newly & was & !next, lim.queue_rules);
+        let (mut armed, mut gen_changed) = (false, false);
         if gained != 0 && room.counted.load(SeqCst) > 1 {
             for level in 1..lim.hold.entries.levels() {
                 let bits = gained & (OVER << level);
-                if bits != 0 && !has_room(was & q, level) && has_room(next & q, level) {
+                let d = pending.map_or(0, |p| p[level]);
+                if bits != 0
+                    && !has_room(was & q, level)
+                    && has_room(next & q, level)
+                    && lim.is_narrow_reopen(self.pool, level, d)
+                {
                     let slot = &self.reopen_gen[level - 1];
                     let gen = room.wide_gen[level - 1].load(SeqCst);
                     if slot.load(Relaxed) != gen {
                         self.reopened.fetch_and(!(OVER << level), SeqCst);
                         slot.store(gen, Release);
+                        gen_changed = true;
                     }
                     self.reopened.fetch_or(bits, SeqCst);
+                    armed = true;
                 }
             }
         }
         let now = self.reopened.load(SeqCst);
-        if now != prev {
+        if now != prev || gen_changed {
             self.refresh_near(now, can_raise);
         }
+        armed
     }
 
     pub(super) fn judge_level(
@@ -1114,11 +1138,14 @@ impl Since {
             #[cfg(test)]
             super::tests::run_the_crossing_step();
             let (held, added) = rule.live_with(&self.load, turn, held, stated, Some(defer));
+            let mut rule_over = false;
             for level in 0..entries.levels() {
                 let d = pending.as_deref().map_or(0, |p| p.deltas[level]);
                 let m = rule.marks(entries, level, cap);
                 let judge = (0, at, level, reopened);
-                if self.judge_level(judge, (rule, m, held, added), d, &mut track) {
+                rule_over =
+                    rule_over || self.judge_level(judge, (rule, m, held, added), d, &mut track);
+                if rule_over {
                     marks |= over_bit(at, level);
                 }
             }
@@ -1126,11 +1153,11 @@ impl Since {
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
         marks |= load_limits.panicked_marks(&self.load, self.pool, 0, false);
         if self.load.over.load(SeqCst) & marks == marks {
-            self.sync_reopened(0, marks, (0, track.1), false);
+            self.sync_reopened(0, marks, (0, track.1), None, false);
             return 0;
         }
         let was = self.mark(marks);
-        self.sync_reopened(0, marks, (0, track.1), false);
+        self.sync_reopened(0, marks, (0, track.1), None, false);
         let newly_set = marks & !was;
         if newly_set == 0 {
             return 0;
@@ -1283,6 +1310,7 @@ impl Since {
                 if cap.is_finite() && added == f64::INFINITY {
                     reads_full = true;
                 }
+                let mut rule_over = false;
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
                     if track && !cap.is_infinite() {
@@ -1293,7 +1321,14 @@ impl Since {
                     }
                     let (bit, d) = (over_bit(at, level), pending.deltas[level]);
                     let judge = (was, at, level, reopened);
-                    if self.judge_level(judge, (rule, (over, back), held, added), d, &mut rtrack) {
+                    rule_over = rule_over
+                        || self.judge_level(
+                            judge,
+                            (rule, (over, back), held, added),
+                            d,
+                            &mut rtrack,
+                        );
+                    if rule_over {
                         next |= bit;
                     } else {
                         next &= !bit;
@@ -1321,7 +1356,7 @@ impl Since {
                 {
                     continue;
                 }
-                self.sync_reopened(was, next, (0, rtrack.1), false);
+                self.sync_reopened(was, next, (0, rtrack.1), None, false);
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
                 if notify_resized && !reads_full {
@@ -1338,7 +1373,6 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.remark(was, next) {
                 Ok(_) => {
-                    self.sync_reopened(was, next, rtrack, false);
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1349,6 +1383,7 @@ impl Since {
                     if cleared != 0 {
                         pending.defer(mid, next);
                     }
+                    self.sync_reopened(was, next, rtrack, Some(&pending.deltas), false);
                     // Full Dekker fence behind both set and clear CAS transitions so
                     // the follow-up `worker.load()` (`Acquire`) read is totally
                     // ordered against racing `SeqCst` increments and decrements.
@@ -1368,14 +1403,14 @@ impl Since {
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
     /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
-    pub(super) fn restated(&self, read: u64, is: u64, track: (u64, u64)) -> (bool, bool) {
+    pub(super) fn restated(&self, read: u64, is: u64, track: (u64, u64)) -> (bool, bool, u64) {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.remark(was, next) {
                 Ok(_) => {
-                    self.sync_reopened(was, next, track, true);
+                    self.sync_reopened(was, next, (0, track.1), None, true);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
@@ -1389,7 +1424,7 @@ impl Since {
                         // The judgment read the tally before a pick or a clear that ran since.
                         cleared |= self.rejudged();
                     }
-                    return (cleared, gained);
+                    return (cleared, gained, track.0 & was & !next);
                 }
                 Err(now) => was = now,
             }
