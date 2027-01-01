@@ -564,6 +564,8 @@ async fn a_reported_stream_polls_ready_frames_without_extra_allocations() {
                 s
             }
             Shape::DoubleTrackedCooled => {
+                // The baseline stays single-tracked: an unreported Tracked(Tracked(..)) boxes
+                // every frame in `next_unwatched`; here Reported plus the second Tracked add 0 B.
                 let s = raw.tracked(Arc::clone(&worker), 0, false);
                 if reported {
                     let mut s = s.tracked(Arc::clone(&worker), 0, false);
@@ -610,7 +612,7 @@ async fn a_reported_stream_polls_ready_frames_without_extra_allocations() {
         let reported = measure(shape, true).await;
         assert_eq!(
             reported, plain,
-            "{shape:?}: ProtoStream::Reported allocated extra bytes across {FRAMES} frames"
+            "{shape:?}: reported and plain arms allocated different bytes across {FRAMES} frames"
         );
     }
 
@@ -652,7 +654,7 @@ async fn a_reported_stream_polls_ready_frames_without_extra_allocations() {
     });
     assert_eq!(
         reported_chunks, plain_chunks,
-        "live RequestEnd allocated extra bytes across {FRAMES} chunk frames"
+        "live RequestEnd and plain arms allocated different bytes across {FRAMES} chunk frames"
     );
     assert!(stream.next().await.is_none());
     stream.mark_completed();
