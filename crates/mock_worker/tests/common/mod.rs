@@ -6,9 +6,12 @@
 
 use std::{
     io::{ErrorKind, Read, Write},
-    net::{SocketAddr, TcpStream},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    net::{SocketAddr, TcpListener as StdTcpListener, TcpStream, UdpSocket},
+    process::{self, Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -77,9 +80,86 @@ pub fn free_ports<const N: usize>() -> anyhow::Result<[u16; N]> {
     let mut listeners = Vec::with_capacity(N);
     let mut ports = [0u16; N];
     for slot in &mut ports {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
+        let l = StdTcpListener::bind("127.0.0.1:0").context("bind a free port")?;
         *slot = l.local_addr().context("listener address")?.port();
         listeners.push(l);
+    }
+    Ok(ports)
+}
+
+// Mirrors kv_zmq::bind::port_leases (20000..30000, step 1, loopback UDP leases held for
+// process lifetime, four-probe TCP check) so unit and integration test binaries exclude each other.
+pub const LEASED_PORT_BASE: u16 = 20_000;
+pub const LEASED_PORT_WIDTH: u16 = 10_000;
+
+pub fn probe_tcp_free(port: u16, probe_ipv6: bool) -> bool {
+    let loopback_in_use = |ip: &str| {
+        matches!(
+            StdTcpListener::bind((ip, port)),
+            Err(e) if e.kind() == ErrorKind::AddrInUse
+        )
+    };
+    if loopback_in_use("127.0.0.1") {
+        return false;
+    }
+    let Ok(v4) = StdTcpListener::bind(("0.0.0.0", port)) else {
+        return false;
+    };
+    drop(v4);
+    if !probe_ipv6 {
+        return true;
+    }
+    if loopback_in_use("::1") {
+        return false;
+    }
+    StdTcpListener::bind(("::", port)).is_ok()
+}
+
+pub fn has_ipv6() -> bool {
+    static HAS_IPV6: OnceLock<bool> = OnceLock::new();
+    *HAS_IPV6.get_or_init(|| StdTcpListener::bind(("::", 0)).is_ok())
+}
+
+pub fn leased_port_from(
+    cursor: &AtomicU32,
+    leases: &Mutex<Vec<UdpSocket>>,
+    base: u16,
+    width: u16,
+) -> anyhow::Result<u16> {
+    anyhow::ensure!(width > 0, "port lease range width must be non-zero");
+    let probe_ipv6 = has_ipv6();
+    for _ in 0..width {
+        let off = u16::try_from(cursor.fetch_add(1, Ordering::Relaxed) % u32::from(width))
+            .context("offset fits in u16")?;
+        let port = base + off;
+        let Ok(lease) = UdpSocket::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if probe_tcp_free(port, probe_ipv6) {
+            leases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(lease);
+            return Ok(port);
+        }
+    }
+    anyhow::bail!(
+        "no free non-ephemeral port in {base}..{}",
+        u32::from(base) + u32::from(width)
+    )
+}
+
+pub fn leased_non_ephemeral_ports<const N: usize>() -> anyhow::Result<[u16; N]> {
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    static LEASES: OnceLock<Mutex<Vec<UdpSocket>>> = OnceLock::new();
+    let cursor = NEXT.get_or_init(|| {
+        let seed = (process::id().wrapping_mul(2_654_435_761) >> 16) % u32::from(LEASED_PORT_WIDTH);
+        AtomicU32::new(seed)
+    });
+    let leases = LEASES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        *slot = leased_port_from(cursor, leases, LEASED_PORT_BASE, LEASED_PORT_WIDTH)?;
     }
     Ok(ports)
 }

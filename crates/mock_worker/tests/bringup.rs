@@ -1878,3 +1878,229 @@ fn child_port_helper_wait_exit_kills_live_child_at_deadline() -> anyhow::Result<
     assert!(!alive, "wait_exit must kill and reap pid {pid}");
     Ok(())
 }
+
+#[test]
+fn leased_port_helper_skips_held_udp_lease_and_tcp_listener_and_never_repeats() -> anyhow::Result<()>
+{
+    use std::{
+        collections::BTreeSet,
+        net::UdpSocket,
+        sync::{atomic::AtomicU32, Barrier},
+    };
+
+    const TCP_BIND_TRIES: usize = 8;
+    assert_eq!(
+        (common::LEASED_PORT_BASE, common::LEASED_PORT_WIDTH),
+        (20_000, 10_000),
+        "integration-test lease range must match kv_zmq::bind::port_leases in src/kv_zmq/bind.rs"
+    );
+
+    let [a, b] = common::leased_non_ephemeral_ports::<2>()?;
+    let [c, d] = common::leased_non_ephemeral_ports::<2>()?;
+    let mut seen = BTreeSet::new();
+    let mut tcp_bound = false;
+    for port in [a, b, c, d] {
+        assert!(
+            (common::LEASED_PORT_BASE..common::LEASED_PORT_BASE + common::LEASED_PORT_WIDTH)
+                .contains(&port),
+            "port {port} outside non-ephemeral range"
+        );
+        assert!(seen.insert(port), "duplicate leased port {port}");
+        let err = UdpSocket::bind(("127.0.0.1", port))
+            .expect_err("leased port must hold a loopback UDP socket");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "port {port}");
+        if !tcp_bound {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(_) => tcp_bound = true,
+                Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("UDP lease on {port} must not block loopback TCP bind")
+                    });
+                }
+            }
+        }
+    }
+    let mut extra_tcp_tries = 0usize;
+    while !tcp_bound && 4 + extra_tcp_tries < TCP_BIND_TRIES {
+        let [port] = common::leased_non_ephemeral_ports::<1>()?;
+        assert!(seen.insert(port), "duplicate leased port {port}");
+        assert_eq!(
+            UdpSocket::bind(("127.0.0.1", port))
+                .expect_err("leased port must hold a loopback UDP socket")
+                .kind(),
+            ErrorKind::AddrInUse,
+            "port {port}"
+        );
+        extra_tcp_tries += 1;
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(_) => tcp_bound = true,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("UDP lease on {port} must not block loopback TCP bind")
+                });
+            }
+        }
+    }
+    anyhow::ensure!(
+        tcp_bound,
+        "UDP lease must not block loopback TCP bind: all {TCP_BIND_TRIES} leased ports returned AddrInUse"
+    );
+
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                common::leased_non_ephemeral_ports::<2>()
+            })
+        })
+        .collect();
+    for handle in handles {
+        for port in handle.join().expect("thread ok")? {
+            assert!(seen.insert(port), "concurrent leased port collided: {port}");
+            assert_eq!(
+                UdpSocket::bind(("127.0.0.1", port))
+                    .expect_err("concurrent leased port must stay leased")
+                    .kind(),
+                ErrorKind::AddrInUse
+            );
+        }
+    }
+    assert_eq!(seen.len(), 12 + extra_tcp_tries);
+
+    // Held UDP lease on the candidate port is skipped.
+    let local_leases = Mutex::new(Vec::new());
+    let probe_cursor = AtomicU32::new(0);
+    let probe_leases = Mutex::new(Vec::new());
+    let blocked = common::leased_port_from(
+        &probe_cursor,
+        &probe_leases,
+        common::LEASED_PORT_BASE,
+        common::LEASED_PORT_WIDTH,
+    )?;
+    let _held_udp = probe_leases
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .expect("probe lease");
+    let cursor = AtomicU32::new(u32::from(blocked - common::LEASED_PORT_BASE));
+    let got = common::leased_port_from(
+        &cursor,
+        &local_leases,
+        common::LEASED_PORT_BASE,
+        common::LEASED_PORT_WIDTH,
+    )?;
+    assert_ne!(
+        got, blocked,
+        "allocator must skip UDP-leased port {blocked}"
+    );
+    assert_eq!(
+        UdpSocket::bind(("127.0.0.1", got))
+            .expect_err("returned port after UDP skip must be leased")
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(_held_udp);
+
+    // Held TCP listeners (loopback and wildcard, plus IPv6 when supported) are skipped.
+    let mut ips: Vec<(&str, bool)> = vec![("127.0.0.1", false), ("0.0.0.0", false)];
+    if cfg!(target_os = "linux") && TcpListener::bind(("127.0.0.2", 0)).is_ok() {
+        ips.push(("127.0.0.2", false));
+    }
+    if common::has_ipv6() {
+        if TcpListener::bind(("::1", 0)).is_ok() {
+            ips.push(("::1", true));
+        }
+        ips.push(("::", true));
+    }
+    for (ip, probe_ipv6) in ips {
+        let probe_cursor = AtomicU32::new(0);
+        let mut bound = None;
+        for _ in 0..TCP_BIND_TRIES {
+            let probe_leases = Mutex::new(Vec::new());
+            let candidate = common::leased_port_from(
+                &probe_cursor,
+                &probe_leases,
+                common::LEASED_PORT_BASE,
+                common::LEASED_PORT_WIDTH,
+            )?;
+            match TcpListener::bind((ip, candidate)) {
+                Ok(listener) => {
+                    bound = Some((candidate, listener, probe_leases));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("hold TCP {ip}:{candidate}"));
+                }
+            }
+        }
+        let Some((blocked, _held_tcp, probe_leases)) = bound else {
+            anyhow::bail!(
+                "could not bind TCP {ip} on any of {TCP_BIND_TRIES} leased ports (all AddrInUse)"
+            );
+        };
+        assert!(
+            !common::probe_tcp_free(blocked, probe_ipv6),
+            "TCP probe must reject {ip}-bound port {blocked} (probe_ipv6={probe_ipv6})"
+        );
+        drop(probe_leases);
+        let cursor = AtomicU32::new(u32::from(blocked - common::LEASED_PORT_BASE));
+        let got = common::leased_port_from(
+            &cursor,
+            &local_leases,
+            common::LEASED_PORT_BASE,
+            common::LEASED_PORT_WIDTH,
+        )?;
+        assert_ne!(
+            got, blocked,
+            "allocator must skip {ip}-bound port {blocked}"
+        );
+        assert_eq!(
+            UdpSocket::bind(("127.0.0.1", got))
+                .expect_err("returned port after TCP skip must be leased")
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+    }
+    drop(local_leases);
+    Ok(())
+}
+
+#[test]
+fn leased_port_helper_reports_range_when_exhausted() {
+    use std::{net::UdpSocket, sync::atomic::AtomicU32};
+
+    let mut held = Vec::new();
+    let mut start = None;
+    for candidate in
+        common::LEASED_PORT_BASE..common::LEASED_PORT_BASE + common::LEASED_PORT_WIDTH - 1
+    {
+        if let (Ok(u0), Ok(u1)) = (
+            UdpSocket::bind(("127.0.0.1", candidate)),
+            UdpSocket::bind(("127.0.0.1", candidate + 1)),
+        ) {
+            held.push(u0);
+            held.push(u1);
+            start = Some(candidate);
+            break;
+        }
+    }
+    let start = start.expect("two free adjacent ports in non-ephemeral range");
+    let cursor = AtomicU32::new(0);
+    let local_leases = Mutex::new(Vec::new());
+    let err = common::leased_port_from(&cursor, &local_leases, start, 2)
+        .expect_err("exhausted range must fail");
+    let msg = format!("{err:#}");
+    assert_eq!(
+        msg,
+        format!(
+            "no free non-ephemeral port in {start}..{}",
+            u32::from(start) + 2
+        )
+    );
+    drop(held);
+}
