@@ -44,7 +44,7 @@ pub trait ProcessStage: Send + Sync {
 }
 
 pub(crate) mod cache_partition;
-mod client_acquisition;
+pub(crate) mod client_acquisition;
 mod context_length;
 mod dispatch_metadata;
 pub(crate) mod encode;
@@ -53,7 +53,7 @@ pub(crate) mod helpers;
 pub(crate) mod pd_protocol;
 mod rate_limit;
 pub(crate) mod request_execution;
-mod worker_selection;
+pub(crate) mod worker_selection;
 
 pub(crate) use client_acquisition::acquire_clients;
 pub(crate) use context_length::{

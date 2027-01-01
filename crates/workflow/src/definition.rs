@@ -226,10 +226,13 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         self.reverse_deps.clear();
         for (idx, step) in self.steps.iter().enumerate() {
             for dep_id in step.all_dependencies() {
-                self.reverse_deps
-                    .entry(dep_id.clone())
-                    .or_default()
-                    .push(idx);
+                if let Some(dependents) = self.reverse_deps.get_mut(dep_id) {
+                    if dependents.last() != Some(&idx) {
+                        dependents.push(idx);
+                    }
+                } else {
+                    self.reverse_deps.insert(dep_id.clone(), vec![idx]);
+                }
             }
         }
 
@@ -283,3 +286,7 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         &self.initial_step_indices
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/definition/tests.rs"]
+mod tests;

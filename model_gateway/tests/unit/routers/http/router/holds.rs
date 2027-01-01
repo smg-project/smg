@@ -1764,7 +1764,7 @@ async fn preempting_igw_app_with_rpm(
     use openai_protocol::validated::ValidatedJson;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
@@ -1786,7 +1786,7 @@ async fn preempting_igw_app_with_rpm(
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let mut gate = json!({
         "load_limits": {
             "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
@@ -2166,7 +2166,7 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     use tower::ServiceExt;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{
             factory::router_ids,
@@ -2264,7 +2264,7 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     registry
         .register(Arc::new(worker_of("http://127.0.0.1:9", "m")))
         .expect("register http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     holding_rpm_on(&http_router, 1).await;
 
@@ -2748,7 +2748,7 @@ async fn igw_grpc_switch_setup(
     Arc<AtomicUsize>,
 ) {
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
@@ -2770,7 +2770,7 @@ async fn igw_grpc_switch_setup(
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     let grpc_hits = Arc::new(AtomicUsize::new(0));
     let gateway = Box::pin(Gateway::from_config(
@@ -3944,4 +3944,47 @@ async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
     assert_eq!(answer.headers()[RETRY_AFTER], "3");
     assert_eq!(taken.load(Ordering::SeqCst), 0);
     assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() {
+    const MODEL: &str = "transcription-pool-hold";
+    let worker = worker_of("http://127.0.0.1:9721", MODEL);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
+    let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
+    router.policy_registry.set_engine(engine);
+    router.policy_registry.single_pool_holds().set_enabled(true);
+    let own = placement::OwnPlacer(Some(engine));
+
+    let full = router
+        .select_transcription_worker(own, None, MODEL, PlacementInputs::default(), None)
+        .expect("first transcription request fills pool")
+        .into_guard(None);
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
+
+    let hold = placement::RequestHold::default();
+    let second = router.select_transcription_worker(
+        own,
+        None,
+        MODEL,
+        PlacementInputs {
+            hold: Some(&hold),
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(second.is_err());
+    assert!(hold.waits());
+    assert_eq!(
+        router.policy_registry.single_pool_holds().tracked(),
+        (1, 1),
+        "select_transcription_worker must arm SinglePoolHold while waiting"
+    );
+    assert!(router
+        .policy_registry
+        .single_pool_holds()
+        .has_other(MODEL, RoutingPool::GrpcPipelineRegular));
+    drop((hold, full));
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
 }

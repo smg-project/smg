@@ -8,7 +8,8 @@ use std::{
 };
 
 use kv_index::{
-    ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree, Tree,
+    snapshot::TreeSnapshot, ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock,
+    TokenTree, Tree,
 };
 
 const MATCHED_TENANTS_CAP: usize = 8;
@@ -478,6 +479,86 @@ fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
 }
 
 #[test]
+fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
+    let _alone = alone();
+
+    // 0-hop miss with no insert allocates nothing on the heap once `"empty"` is interned.
+    let empty = TokenTree::new();
+    let miss_prompt: Vec<u32> = (1..=32).collect();
+    let _ = empty.match_and_insert_with(&miss_prompt, |_| None);
+    let (miss_calls, miss_bytes) = counted_bytes(|| {
+        let res = empty.match_and_insert_with(&miss_prompt, |_| None);
+        assert_eq!(res.matched_token_count, 0);
+    });
+    assert_eq!(
+        (miss_calls, miss_bytes),
+        (0, 0),
+        "0-hop miss allocated {miss_calls} times ({miss_bytes} bytes), expected 0"
+    );
+
+    // Build an 8-hop chain (inline ceiling) and a 12-hop chain (overflow).
+    let make_chain = |hops: usize, branch_base: u32| -> (TokenTree, Vec<u32>) {
+        let tree = TokenTree::new();
+        let mut prompt = Vec::with_capacity(hops * 16);
+        for hop in 0..hops {
+            let base = (hop as u32) * 16 + 1;
+            prompt.extend(base..base + 16);
+            if hop > 0 {
+                let mut fork = prompt[..hop * 16].to_vec();
+                let fbase = (branch_base + hop as u32) * 16 + 1;
+                fork.extend(fbase..fbase + 16);
+                tree.insert_tokens(&fork, "http://inline-0:8000");
+            }
+        }
+        tree.insert_tokens(&prompt, "http://inline-0:8000");
+        (tree, prompt)
+    };
+
+    let owner = "http://inline-0:8000";
+    for hops in [1usize, 2] {
+        let (tree, prompt) = make_chain(hops, 1000);
+        let _ = tree.match_and_insert_with(&prompt, |_| Some(owner));
+        let (calls, bytes) = counted_bytes(|| {
+            let res = tree.match_and_insert_with(&prompt, |_| Some(owner));
+            assert_eq!(res.matched_token_count, hops * 16);
+            assert_eq!(res.matched_tenants.len(), 1);
+        });
+        assert!(
+            calls <= 1 && bytes < 256,
+            "{hops}-hop warm hit allocated {calls} times ({bytes} bytes), expected <= 1 call and < 256 B (no path Vec)"
+        );
+    }
+
+    // 2-hop warm hit with > MATCHED_TENANTS_CAP owners also allocates only matched_tenants.
+    let (multi_tree, multi_prompt) = make_chain(2, 2000);
+    for i in 1..(MATCHED_TENANTS_CAP + 4) {
+        multi_tree.insert_tokens(&multi_prompt, &format!("http://inline-{i}:8000"));
+    }
+    let _ = multi_tree.match_and_insert_with(&multi_prompt, |_| Some(owner));
+    let (multi_calls, multi_bytes) = counted_bytes(|| {
+        let res = multi_tree.match_and_insert_with(&multi_prompt, |_| Some(owner));
+        assert_eq!(res.matched_token_count, 2 * 16);
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    });
+    assert!(
+        multi_calls <= 1 && multi_bytes < 256,
+        "2-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
+    );
+
+    // 17-hop warm hit spills once at cap 16 (2 allocs total: matched_tenants + single overflow Vec).
+    let (deep_tree, deep_prompt) = make_chain(17, 3000);
+    let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+    let (deep_calls, _) = counted_bytes(|| {
+        let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        assert_eq!(deep.matched_token_count, 17 * 16);
+    });
+    assert!(
+        deep_calls <= 2,
+        "17-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
+    );
+}
+
+#[test]
 fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
     let _alone = alone();
     let owners = 128usize;
@@ -847,5 +928,120 @@ fn assert_table_resizes_once_per_swing(names: &[String]) {
         measure_band(58, 27, 57),
         (1, 1, 1, 1),
         "27->57->27 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (>=1 KiB) table alloc"
+    );
+}
+
+#[test]
+fn snapshot_from_bytes_rejects_inflated_length_prefixes_without_allocating() {
+    let _alone = alone();
+
+    let huge_nodes = u64::MAX.to_le_bytes();
+    let mut huge_tenants = Vec::new();
+    huge_tenants.extend_from_slice(&1u64.to_le_bytes());
+    huge_tenants.extend_from_slice(&0u64.to_le_bytes());
+    huge_tenants.extend_from_slice(&u64::MAX.to_le_bytes());
+    huge_tenants.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut missing_child_count = Vec::new();
+    missing_child_count.extend_from_slice(&1u64.to_le_bytes());
+    missing_child_count.extend_from_slice(&4u64.to_le_bytes());
+    missing_child_count.extend_from_slice(b"abcd");
+    missing_child_count.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut missing_epoch = Vec::new();
+    missing_epoch.extend_from_slice(&1u64.to_le_bytes());
+    missing_epoch.extend_from_slice(&0u64.to_le_bytes());
+    missing_epoch.extend_from_slice(&1u64.to_le_bytes());
+    missing_epoch.extend_from_slice(&8u64.to_le_bytes());
+    missing_epoch.extend_from_slice(b"worker-1");
+
+    let mut valid_first_bad_second = Vec::new();
+    valid_first_bad_second.extend_from_slice(&2u64.to_le_bytes());
+    // Node 1: valid 256-byte edge (> 128-byte budget), 0 tenants, child_count = 0.
+    valid_first_bad_second.extend_from_slice(&256u64.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&[b'a'; 256]);
+    valid_first_bad_second.extend_from_slice(&0u64.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&0u32.to_le_bytes());
+    // Node 2: empty edge, inflated tenant count.
+    valid_first_bad_second.extend_from_slice(&0u64.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&u64::MAX.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&0u32.to_le_bytes());
+
+    for (label, bytes) in [
+        ("huge_nodes", huge_nodes.as_slice()),
+        ("huge_tenants", huge_tenants.as_slice()),
+        ("missing_child_count", missing_child_count.as_slice()),
+        ("missing_epoch", missing_epoch.as_slice()),
+        (
+            "valid_first_node_then_bad_second_node",
+            valid_first_bad_second.as_slice(),
+        ),
+    ] {
+        let (calls, allocated) = counted_bytes(|| {
+            assert!(TreeSnapshot::from_bytes(bytes).is_err());
+        });
+        assert!(
+            allocated <= 128,
+            "{label} allocated {allocated} bytes ({calls} calls) before rejecting"
+        );
+    }
+}
+
+#[test]
+fn unsorted_small_media_spans_sort_on_the_stack_without_extra_allocation() {
+    use kv_index::salt::{fold_multimodal_key, request_content_hashes_with_media, MediaSpan};
+
+    let _alone = alone();
+    let ids: Vec<String> = (0..17).map(|i| format!("img-{i:02}-digest")).collect();
+    let short_tokens = [1u32, 2, 3];
+    let full_tokens: Vec<u32> = (0..64).collect();
+
+    for len in [0, 64, 223, 224, 512] {
+        let id: String = "x".repeat(len);
+        let (calls, _) = counted(|| {
+            let _ = std::hint::black_box(fold_multimodal_key(1337, &id, -4));
+        });
+        assert_eq!(calls, 0, "fold_multimodal_key len={len} must not allocate");
+    }
+
+    for count in [2usize, 8, 15, 16] {
+        let unsorted: Vec<MediaSpan<'_>> = (0..count)
+            .rev()
+            .map(|i| MediaSpan {
+                identifier: &ids[i],
+                offset: i * 4,
+                length: 3,
+            })
+            .collect();
+        let (zero_block_calls, _) = counted(|| {
+            let out = request_content_hashes_with_media(&short_tokens, 8, 1337, &unsorted);
+            assert!(out.is_empty());
+        });
+        assert_eq!(
+            zero_block_calls, 0,
+            "unsorted {count} spans with no full block must make 0 heap allocs"
+        );
+        let (full_block_calls, _) = counted(|| {
+            let out = request_content_hashes_with_media(&full_tokens, 8, 1337, &unsorted);
+            assert_eq!(out.len(), 8);
+        });
+        assert_eq!(
+            full_block_calls, 1,
+            "unsorted {count} spans must allocate only the returned Vec<ContentHash>"
+        );
+    }
+
+    let spill: Vec<MediaSpan<'_>> = (0..17)
+        .rev()
+        .map(|i| MediaSpan {
+            identifier: &ids[i],
+            offset: i * 3,
+            length: 2,
+        })
+        .collect();
+    let sorted_spill: Vec<MediaSpan<'_>> = spill.iter().copied().rev().collect();
+    assert_eq!(
+        request_content_hashes_with_media(&full_tokens, 8, 1337, &spill),
+        request_content_hashes_with_media(&full_tokens, 8, 1337, &sorted_spill)
     );
 }

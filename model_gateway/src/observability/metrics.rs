@@ -644,6 +644,10 @@ pub(crate) fn init_metrics() {
         "smg_admission_inflight",
         "Requests currently holding an admission token"
     );
+    describe_gauge!(
+        "smg_admission_inflight_limit",
+        "Current maximum standing concurrent requests allowed at admission (0 when disabled; omitted under the priority scheduler)"
+    );
 
     describe_counter!(
         "smg_router_requests_total",
@@ -921,8 +925,8 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_mirror_dropped_total",
-        "Copies of a `shadow` that were not sent or ended early, by the binding's place from 0 \
-         and by reason"
+        "Copies of a `shadow` that were not sent, ended early, or skipped as oversized, by the \
+         binding's place from 0 and by reason"
     );
     describe_counter!("smg_mirror_answers_total", "Copied answers by side");
     describe_histogram!("smg_mirror_first_token_seconds", "Copied first-token time");
@@ -1616,6 +1620,11 @@ impl Metrics {
             || gauge!("smg_admission_inflight"),
             |inflight| inflight.decrement(1.0),
         );
+    }
+
+    /// Export the current standing-concurrency admission bound (`0` when disabled).
+    pub fn set_admission_inflight_limit(limit: usize) {
+        gauge!("smg_admission_inflight_limit").set(limit as f64);
     }
 
     /// Record one multimodal tensor sent over `path` ("inline"|"shm"|"remote") for `runtime`.

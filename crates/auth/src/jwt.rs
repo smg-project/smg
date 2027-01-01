@@ -96,7 +96,26 @@ pub struct ValidatedToken {
 }
 
 struct JtiCacheEntry {
-    expires_at: Instant,
+    expires_at: Option<Instant>,
+}
+
+fn is_jti_active(expires_at: Option<Instant>, now: Instant) -> bool {
+    expires_at.is_none_or(|at| at > now)
+}
+
+fn jti_expires_at(now: Instant, exp: Option<u64>, now_unix: Duration) -> Option<Instant> {
+    let ttl = match exp {
+        Some(exp) => {
+            let exp_duration = Duration::from_secs(exp);
+            if exp_duration > now_unix {
+                exp_duration - now_unix
+            } else {
+                Duration::from_secs(60)
+            }
+        }
+        None => Duration::from_secs(3600),
+    };
+    now.checked_add(ttl)
 }
 
 pub struct JwtValidator {
@@ -281,28 +300,16 @@ impl JwtValidator {
         let now = Instant::now();
 
         if let Some(entry) = cache.get(jti) {
-            if entry.expires_at > now {
+            if is_jti_active(entry.expires_at, now) {
                 return Err(JwtValidatorError::TokenReplay(jti.to_string()));
             }
             cache.pop(jti);
         }
 
-        let expires_at = if let Some(exp) = claims.exp {
-            let exp_duration = Duration::from_secs(exp);
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-
-            if exp_duration > now_unix {
-                now + (exp_duration - now_unix)
-            } else {
-                // Track the ID briefly even if `exp` has passed.
-                now + Duration::from_secs(60)
-            }
-        } else {
-            // Default to one hour without `exp`.
-            now + Duration::from_secs(3600)
-        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let expires_at = jti_expires_at(now, claims.exp, now_unix);
 
         cache.put(jti.to_string(), JtiCacheEntry { expires_at });
 

@@ -29,13 +29,20 @@ impl ReconnectionManager {
     /// Delay before retry `attempt`: `base_delay` doubled per retry after the first, at most
     /// `max_delay`, and zero for attempt 0.
     pub fn calculate_backoff(&self, attempt: u32) -> Duration {
+        const NANOS_PER_SEC: u128 = 1_000_000_000;
         if attempt == 0 {
             return Duration::ZERO;
         }
-        let exponent = attempt.saturating_sub(1).min(63);
-        let factor = 2u64.saturating_pow(exponent);
-        let delay = (self.base_delay.as_millis() as u64).saturating_mul(factor);
-        Duration::from_millis(delay.min(self.max_delay.as_millis() as u64))
+        let factor = 1u128.checked_shl(attempt - 1).unwrap_or(u128::MAX);
+        let delay_ns = self
+            .base_delay
+            .as_nanos()
+            .saturating_mul(factor)
+            .min(self.max_delay.as_nanos());
+        Duration::new(
+            (delay_ns / NANOS_PER_SEC) as u64,
+            (delay_ns % NANOS_PER_SEC) as u32,
+        )
     }
 
     pub async fn reconnect<F, Fut, T>(&self, server_name: &str, mut connect_fn: F) -> McpResult<T>

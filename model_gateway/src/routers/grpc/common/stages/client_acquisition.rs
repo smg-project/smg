@@ -11,7 +11,10 @@ use smg_worker::{
 use tracing::error;
 
 use crate::routers::{
-    common::{attempt_ledger::mark_pending_failure, overload},
+    common::{
+        attempt_ledger::{mark_pending_failure, mark_uncontacted_decode},
+        overload,
+    },
     error,
     grpc::{
         backend_client::{get_backend_client, BackendClient},
@@ -58,7 +61,13 @@ pub(crate) async fn acquire_clients(
             {
                 return Err(shed);
             }
-            let prefill_client = get_backend_client_from_worker(prefill).await?;
+            let prefill_client =
+                get_backend_client_from_worker(prefill)
+                    .await
+                    .map_err(|mut failure| {
+                        mark_uncontacted_decode(&mut failure);
+                        failure
+                    })?;
             let decode_client = get_backend_client_from_worker(decode.worker()).await?;
 
             Ok(ClientSelection::Disaggregated {
@@ -67,6 +76,25 @@ pub(crate) async fn acquire_clients(
             })
         }
     }
+}
+
+/// Classifies a gRPC dial error for breaker charging and starts regular-worker transport cooldown
+/// on `NetworkError`. Emits no fleet-wide request metrics so both live and copy paths can call it.
+pub(crate) fn record_dial_failure(worker: &Arc<dyn Worker>, err: &WorkerError) -> bool {
+    if *worker.connection_mode() != ConnectionMode::Grpc
+        || !matches!(
+            err,
+            WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
+        )
+    {
+        return false;
+    }
+    if matches!(err, WorkerError::NetworkError { .. })
+        && *worker.worker_type() == WorkerType::Regular
+    {
+        liveness::on_request_transport_failure(worker, "connect failed");
+    }
+    true
 }
 
 async fn get_backend_client_from_worker(
@@ -83,18 +111,8 @@ async fn get_backend_client_from_worker(
                 "Failed to get backend client from worker"
             );
             let code = "get_backend_client_failed";
-            if *worker.connection_mode() != ConnectionMode::Grpc
-                || !matches!(
-                    e,
-                    WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
-                )
-            {
+            if !record_dial_failure(worker, &e) {
                 return error::internal_error(code, format!("Failed to get backend client: {e}"));
-            }
-            if matches!(e, WorkerError::NetworkError { .. })
-                && *worker.worker_type() == WorkerType::Regular
-            {
-                liveness::on_request_transport_failure(worker, "connect failed");
             }
             Metrics::record_worker_error(
                 worker.worker_type().as_metric_label(),

@@ -1,10 +1,12 @@
 mod emit_split;
+mod guard_break;
 mod hy_v4;
 mod method_dispatch;
 mod qwen4;
 mod random_filter;
 mod render_context;
 mod render_copies;
+mod slice_lowering;
 
 use super::*;
 

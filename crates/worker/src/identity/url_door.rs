@@ -7,6 +7,8 @@
 //! so `HTTP://` passes from a manifest and is refused from the worker API.
 
 use std::net::IpAddr;
+#[cfg(unix)]
+use std::os::unix::net::SocketAddr;
 
 use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
@@ -109,6 +111,16 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
                 named_in_a_refusal(url),
                 "ipc:// worker URL must include a socket path",
             ));
+        }
+        let s = std::path::PathBuf::from(format!("{path}-out.sock"));
+        let refuse = |r| Some(UrlRefusal::new(named_in_a_refusal(url), r));
+        let n = s.file_name();
+        if n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-")) {
+            return refuse("ipc:// socket file name must not start with '.smg-' (reserved)");
+        }
+        #[cfg(unix)]
+        if SocketAddr::from_pathname(s).is_err() {
+            return refuse("ipc:// socket path leaves no room in sun_path");
         }
         return None;
     }
@@ -338,5 +350,55 @@ mod tests {
             "{}",
             upper_tls.reason
         );
+    }
+
+    #[test]
+    fn ipc_urls_with_reserved_smg_socket_prefix_are_refused() {
+        for url in [
+            "ipc:///tmp/.smg-engine",
+            "ipc:///tmp/.smg",
+            "ipc:///tmp/.smg-",
+            "ipc://.smg-engine",
+            "ipc://.smg",
+            "ipc:///tmp/.smg-dir/.smg-engine",
+        ] {
+            let refusal = worker_url_refusal(url).expect("refused");
+            assert!(
+                refusal.reason.contains(".smg-"),
+                "{url}: {}",
+                refusal.reason
+            );
+            let listed = listed_worker_url_refusal(url).expect("refused");
+            assert!(listed.contains(".smg-"), "{url}: {listed}");
+        }
+        for url in [
+            "ipc:///tmp/engine",
+            "ipc:///tmp/.smg-dir/engine",
+            "ipc:///tmp/my.smg-engine",
+            "ipc:///tmp/.smg2",
+        ] {
+            assert_eq!(worker_url_refusal(url), None, "{url}");
+            assert_eq!(listed_worker_url_refusal(url), None, "{url}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_urls_exceeding_sun_path_capacity_are_refused() {
+        use std::os::unix::net::SocketAddr;
+
+        let max_base = (1..200)
+            .map(|n| format!("/{}/e", "d".repeat(n)))
+            .take_while(|b| SocketAddr::from_pathname(format!("{b}-out.sock")).is_ok())
+            .last()
+            .unwrap();
+        let ok_url = format!("ipc://{max_base}");
+        assert_eq!(worker_url_refusal(&ok_url), None, "{ok_url}");
+        assert_eq!(listed_worker_url_refusal(&ok_url), None, "{ok_url}");
+
+        let over_url = format!("ipc://{max_base}x");
+        let refusal = worker_url_refusal(&over_url).expect("overlong ipc url refused");
+        assert!(refusal.reason.contains("sun_path"), "{}", refusal.reason);
+        assert!(listed_worker_url_refusal(&over_url).is_some());
     }
 }

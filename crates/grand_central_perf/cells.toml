@@ -327,6 +327,13 @@ args = "--cell least_load --workers {workers} --callers 1 --decisions {count} --
 control = "plain"
 
 [[cell]]
+name = "least-load-unread"
+part = "A plain decision under the `least_load` preset over a stating gRPC fleet: every worker's pushed report states unread prompt tokens, and `best` picks."
+program = "in_process"
+args = "--cell least_load_unread --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "least-load"
+
+[[cell]]
 name = "bucket"
 part = "A single request under the `bucket` preset: its scorer orders prefills alone, so it gives every worker one score, and `best` picks."
 program = "in_process"
@@ -370,6 +377,20 @@ args = "--cell cache_aware_held --workers {workers} --callers 1 --decisions {cou
 counts = [20000, 60000]
 # The bench numbers every worker in its index of cache events, which numbers 1,024.
 largest_size = 1024
+
+[[cell]]
+name = "cache-aware-text"
+part = "That turn by its text over the host's lent string tree, as for an HTTP worker: a prompt of 4,096 bytes grows by 256 a turn to 8,192."
+program = "in_process"
+args = "--cell cache_aware_text --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
+
+[[cell]]
+name = "cache-aware-text-shared"
+part = "The same turn where the tree keeps each prompt's end for the other gateways of a mesh. The hashing is not in it: a thread of the gateway's does it."
+program = "in_process"
+args = "--cell cache_aware_text_shared --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
 
 [[cell]]
 name = "cache-aware-no-holder"

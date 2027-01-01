@@ -9,8 +9,8 @@ The gateway and a controller keep it differently on main.
 
 - **At start.**
   The gateway takes steps 1 to 3 of section 8.1's start.
-  In single-router regular mode it hands its regular single lists for the load limits (step 4).
-  It hands no pair, encoder, multi-router (IGW) or warm-up list yet (IGW turns on via `--enable-igw`, discovery, or `--grand-central-address` outside providers and native SGLang EPD).
+  In single-router regular and multi-router (IGW) modes it hands an unambiguous model's regular single list for the load limits (step 4).
+  It hands no pair, encoder or warm-up list yet.
   A controller takes step 3 alone: its holder lends each role's list with its cell (section 4.1).
   Its store builds one engine object at its start, with no hand-over but the index of cache events the controller lends it (section 4.6), and puts each document it applies in force on it (section 10.2).
 
@@ -63,6 +63,7 @@ A host's start has these steps.
    The engine's task fills a list's cell after the registry's event of the membership change (`ModelLists::lists_of`).
    Its upkeep joins to a model's load limits the lists that a request of the model lends (`ModelLists::pools_of`).
    The host says which lists those are at each phase, and the engine takes the phases that the document in force places.
+   A host that hands pool lists also returns `true` from `ModelLists::hands_pools`, so another model's join leaves a quiet staffed model's room to the sweep.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.

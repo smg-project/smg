@@ -4,6 +4,7 @@ use engine_zmq_adapter::ZmqEngineClient;
 use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use prost_types::Timestamp;
+use rustc_hash::FxHashMap;
 use smg_grpc_client::tokenspeed_proto as ts;
 use tonic::Status;
 
@@ -178,13 +179,12 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let observed = client.rank_loads_by_rank();
-    let mut waiting_by_rank = vec![None; usize::try_from(observed.dp_rank_count).unwrap_or(0)];
-    for row in &observed.loads {
-        if let Ok(rank) = usize::try_from(row.snapshot.dp_rank) {
-            waiting_by_rank.resize(waiting_by_rank.len().max(rank + 1), None);
-            waiting_by_rank[rank] = row.waiting_uncached_tokens;
-        }
-    }
+    let waiting = waiting_by_rank(
+        observed
+            .loads
+            .iter()
+            .map(|row| (row.snapshot.dp_rank, row.waiting_uncached_tokens)),
+    );
     let mut snapshot = observed.into_worker_load_response();
     let now = std::time::Instant::now();
     for load in &mut snapshot.loads {
@@ -198,7 +198,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         &ranks,
         dp_rank,
         |load, figures| {
-            let waiting = *waiting_by_rank.get(load.dp_rank as usize).unwrap_or(&None);
+            let waiting = waiting.get(&load.dp_rank).copied();
             reported_entry(state, load, figures, max_running_requests, waiting)
         },
         |dp_rank, max_total_num_tokens| {
@@ -296,6 +296,24 @@ pub(super) fn reported_entry(
     }
 }
 
+fn waiting_by_rank(rows: impl IntoIterator<Item = (i32, Option<u64>)>) -> FxHashMap<i32, u64> {
+    let mut waiting = FxHashMap::default();
+    for (rank, tokens) in rows {
+        if rank < 0 {
+            continue;
+        }
+        match tokens {
+            Some(tokens) => {
+                waiting.insert(rank, tokens);
+            }
+            None => {
+                waiting.remove(&rank);
+            }
+        }
+    }
+    waiting
+}
+
 fn unreported_entry(
     state: &State,
     dp_rank: i32,
@@ -315,3 +333,7 @@ fn unreported_entry(
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/tokenspeed/info/waiting_by_rank_tests.rs"]
+mod waiting_by_rank_tests;

@@ -1458,8 +1458,10 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
-            }));
+            }))
+            .expect("armed");
         let mut bad = request("vw-bad-before-fault", &[1, 2, 3], false);
         bad.kv_transfer_params_json = Some("[1]".to_string());
         let refused = faulty
@@ -1546,8 +1548,10 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
-            }));
+            }))
+            .expect("arm 503 fault");
         let mut bad = request("vw-legacy-before-fault", &[1, 2, 3], false);
         bad.kv_transfer_params = Some(vllm::KvTransferParams {
             remote_host: "10.0.0.9".to_string(),
@@ -2256,8 +2260,10 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
-            }));
+            }))
+            .expect("armed");
         let err_done =
             complete_frame(read_frames(&faulty, kv_request("req-err", &[1, 2, 3], handoff)).await);
         assert_eq!(err_done.finish_reason, "error");
@@ -2418,7 +2424,11 @@ mod tests {
             65_250,
         );
         worker.ranks[0].engine.pause();
-        worker.ranks[0].engine.restart_publisher().await;
+        worker.ranks[0]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("restarted");
 
         let mut stream = worker
             .generate(Request::new(kv_request(
@@ -2429,7 +2439,11 @@ mod tests {
             .await
             .expect("accepted")
             .into_inner();
-        worker.ranks[0].engine.restart_publisher().await;
+        worker.ranks[0]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("restarted");
         assert_eq!(worker.ranks[0].engine.in_flight(), 1);
 
         worker

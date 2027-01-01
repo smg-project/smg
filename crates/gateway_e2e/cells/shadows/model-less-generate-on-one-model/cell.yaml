@@ -21,7 +21,7 @@ script:
       metric:
         name: smg_mirror_answers_total
         labels: { model: mock-model, binding: "0", side: shadow, outcome: ok }
-        is: 2
+        is: 3
   - until:
       metric:
         name: smg_worker_requests_total
@@ -40,8 +40,8 @@ expect:
   - metric:
       name: smg_mirror_answers_total
       labels: { model: mock-model, binding: "0", side: live, outcome: ok }
-      is: 2
+      is: 3
   - metric:
       name: smg_mirror_answers_total
       labels: { model: mock-model, binding: "0", side: shadow, outcome: ok }
-      is: 2
+      is: 3

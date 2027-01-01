@@ -54,7 +54,12 @@ pub(super) async fn flush_cache(
                     "KV prefix cache reset refused; requests may be in flight",
                 ))
             }
-            Ok(false) => tokio::time::sleep(RETRY_INTERVAL.min(remaining(deadline))).await,
+            Ok(false) => {
+                let Some(wait) = retry_sleep(remaining(deadline), remaining(rpc_deadline)) else {
+                    return Err(timed_out());
+                };
+                tokio::time::sleep(wait).await;
+            }
             Err(status) if status.code() == Code::DeadlineExceeded => return Err(timed_out()),
             Err(status) => {
                 warn!(error = status.message(), "FlushCache failed");
@@ -151,6 +156,11 @@ fn response(success: bool, message: &str) -> common::FlushCacheResponse {
         success,
         message: message.to_string(),
     }
+}
+
+fn retry_sleep(deadline_left: Duration, rpc_left: Duration) -> Option<Duration> {
+    let wait = RETRY_INTERVAL.min(deadline_left).min(rpc_left);
+    (!wait.is_zero()).then_some(wait)
 }
 
 fn timed_out() -> Status {

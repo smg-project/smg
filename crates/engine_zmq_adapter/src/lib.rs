@@ -56,6 +56,8 @@ pub use sglang_mm_hash::SglangCpuMmHasher;
 #[cfg(unix)]
 pub use sockets::knock_ipc_socket;
 pub use sockets::{is_leftover_handshake_socket, zmq_handshake_address, Handshake};
+#[cfg(feature = "test-util")]
+pub use sockets::{with_removal_observer, RemovalObserver};
 pub use stream::{FrontendFinish, ZmqGenerateStream};
 pub use structured_outputs::{
     refuse_unenforceable_constraint, ConstraintKinds, ConstraintRef,
@@ -68,6 +70,7 @@ pub use tokenspeed::{
 };
 pub use trtllm::{to_trtllm_response, TrtllmGenerateStream};
 pub use vllm::{
+    allows_remote_prefill, consumes_remote_prefill, may_pull_remote_prefill,
     structured_outputs_backend_from_config, ProcessedMedia, VllmEngineTiming, VllmGenerateStream,
 };
 pub use vllm_cache_salt::validate_cache_salt;

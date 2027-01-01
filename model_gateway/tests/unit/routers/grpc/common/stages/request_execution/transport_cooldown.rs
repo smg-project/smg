@@ -483,3 +483,86 @@ async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_b
         "decode stays cooled after untracked drop"
     );
 }
+
+#[test]
+fn record_dial_failure_classifies_cools_regular_network_error_and_emits_no_live_error_metric() {
+    use smg_worker::{
+        identity::{basic::WorkerType, error::WorkerError},
+        runtime::StallReason,
+    };
+
+    use crate::{
+        observability::metrics::test_support::render_with_recorder,
+        routers::grpc::common::stages::client_acquisition::record_dial_failure,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    let page = render_with_recorder(|| {
+        rt.block_on(async {
+            let make = |mode, ty| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new("grpc://engine:50051")
+                        .connection_mode(mode)
+                        .worker_type(ty)
+                        .runtime_type(RuntimeType::Vllm)
+                        .health_config(no_health_check())
+                        .build(),
+                )
+            };
+
+            let net_err = WorkerError::NetworkError {
+                url: "grpc://engine:50051".to_owned(),
+                error: "connect failed".to_owned(),
+            };
+            let conn_err = WorkerError::ConnectionFailed {
+                url: "grpc://engine:50051".to_owned(),
+                reason: "handshake failed".to_owned(),
+            };
+            let refused = WorkerError::ConnectRefused {
+                url: "grpcs://engine:50051".to_owned(),
+                reason: "no TLS settings".to_owned(),
+            };
+
+            // Regular gRPC NetworkError: charges (true) and starts transport cooldown.
+            let regular = make(ConnectionMode::Grpc, WorkerType::Regular);
+            assert!(record_dial_failure(&regular, &net_err));
+            assert_eq!(
+                regular.runtime_state().unwrap().stall_reason(),
+                Some(StallReason::Unreachable)
+            );
+            assert!(!regular.is_available());
+
+            // Regular gRPC ConnectionFailed: charges (true) without transport cooldown.
+            let regular_conn = make(ConnectionMode::Grpc, WorkerType::Regular);
+            assert!(record_dial_failure(&regular_conn, &conn_err));
+            assert_eq!(regular_conn.runtime_state().unwrap().stall_reason(), None);
+            assert!(regular_conn.is_available());
+
+            // Non-regular (Prefill) gRPC NetworkError: charges (true) without transport cooldown.
+            let prefill = make(ConnectionMode::Grpc, WorkerType::Prefill);
+            assert!(record_dial_failure(&prefill, &net_err));
+            assert_eq!(prefill.runtime_state().unwrap().stall_reason(), None);
+
+            // ConnectRefused and non-gRPC workers: uncharged (false) and no cooldown.
+            let regular_refused = make(ConnectionMode::Grpc, WorkerType::Regular);
+            assert!(!record_dial_failure(&regular_refused, &refused));
+            assert_eq!(
+                regular_refused.runtime_state().unwrap().stall_reason(),
+                None
+            );
+
+            let http_worker = make(ConnectionMode::Http, WorkerType::Regular);
+            assert!(!record_dial_failure(&http_worker, &net_err));
+            assert_eq!(http_worker.runtime_state().unwrap().stall_reason(), None);
+        });
+    });
+
+    assert!(
+        !page.contains("smg_worker_errors_total"),
+        "shared record_dial_failure must not emit live fleet smg_worker_errors_total: {page}"
+    );
+}

@@ -193,6 +193,25 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         }))
     );
     assert_eq!((page.term, page.membership_epoch), (term, 0));
+    assert!(
+        page.acquired_at_micros != 0 && !page.acquired_by.is_empty(),
+        "leader snapshot must carry its take: {page:?}"
+    );
+    let matches_reply = |told: &proto::WorkerEvent, answer: &proto::WorkerEvent| {
+        assert_eq!(
+            (told.seq, told.term, told.membership_epoch, &told.event),
+            (
+                answer.seq,
+                answer.term,
+                answer.membership_epoch,
+                &answer.event,
+            )
+        );
+        assert_eq!(
+            (told.acquired_at_micros, told.acquired_by.as_str()),
+            (page.acquired_at_micros, page.acquired_by.as_str())
+        );
+    };
 
     let phantom = |n: usize| format!("http://127.0.0.1:9/engine-{n:03}");
     let mut told = Vec::new();
@@ -208,7 +227,7 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     for answer in &told {
         place += 1;
         assert_eq!((answer.seq, answer.term), (place, term));
-        assert_eq!(&next(&mut first).await, answer);
+        matches_reply(&next(&mut first).await, answer);
     }
 
     let mut second = opened(&mut gateway, "gateway-a", all()).await;
@@ -243,20 +262,21 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .expect("registered")
         .into_inner();
     for stream in [&mut first, &mut second] {
-        assert_eq!(next(stream).await, answer);
+        matches_reply(&next(stream).await, &answer);
     }
     let other_row = row_of(&answer);
     told.push(answer);
     let mut only = proto::WatchWorkersRequest::default();
     only.models = vec!["model-b".to_owned()];
     let mut narrow = opened(&mut gateway, "gateway-a", only).await;
-    let page = next(&mut narrow).await;
-    let Some(Event::Snapshot(page)) = page.event else {
+    let narrow_page = next(&mut narrow).await;
+    let Some(Event::Snapshot(narrow_page)) = narrow_page.event else {
         panic!("a snapshot first");
     };
-    assert!(page.last);
+    assert!(narrow_page.last);
     assert_eq!(
-        page.workers
+        narrow_page
+            .workers
             .iter()
             .map(|row| row.url.as_str())
             .collect::<Vec<_>>(),
@@ -291,10 +311,10 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
             status_changed
         }))
     );
-    assert_eq!(next(&mut narrow).await, mine);
+    matches_reply(&next(&mut narrow).await, &mine);
     for stream in [&mut first, &mut second] {
-        assert_eq!(next(stream).await, passed);
-        assert_eq!(next(stream).await, mine);
+        matches_reply(&next(stream).await, &passed);
+        matches_reply(&next(stream).await, &mine);
     }
     told.extend([passed, mine]);
 
@@ -312,14 +332,14 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         "{removed:?}"
     );
     for stream in [&mut first, &mut second, &mut narrow] {
-        assert_eq!(next(stream).await, removed);
+        matches_reply(&next(stream).await, &removed);
     }
     told.push(removed);
 
     let taken = told[99].clone();
     let mut resumed = opened(&mut gateway, "gateway-a", after(taken.seq, taken.term)).await;
     for answer in &told[100..] {
-        assert_eq!(&next(&mut resumed).await, answer);
+        matches_reply(&next(&mut resumed).await, answer);
     }
 
     let refused = gateway
