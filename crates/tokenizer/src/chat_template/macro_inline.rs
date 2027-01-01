@@ -167,13 +167,15 @@ fn collect_stmts<'a>(
     true
 }
 
+/// True when a `set`/`for` target may rebind a name in `target_macros`. Nested or dotted
+/// destructuring counts too: the supported forms stop at one-level lists of plain names.
 fn binds_target(expr: &Expr<'_>, target_macros: &[&str]) -> bool {
     match expr {
         Expr::Var(v) => target_macros.contains(&v.id),
-        Expr::List(list) => list
-            .items
-            .iter()
-            .any(|item| !matches!(item, Expr::Var(v) if !target_macros.contains(&v.id))),
+        Expr::List(list) => list.items.iter().any(|item| match item {
+            Expr::Var(v) => target_macros.contains(&v.id),
+            _ => true,
+        }),
         Expr::GetAttr(_) => false,
         _ => true,
     }

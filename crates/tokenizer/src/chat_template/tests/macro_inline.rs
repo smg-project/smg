@@ -344,6 +344,7 @@ fn non_root_only_and_declined_forms_load_untouched_and_render_identically() {
         ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% set m = n %}{{- m(v) }}", Ok("<hi>")),
         ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% set m, a = n, 1 %}{{- m(v) }}", Ok("<hi>")),
         ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% set (m, a), b = [[n, 1], 2] %}{{- m(v) }}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% set ns = namespace(a=0) %}{% set ns.a, b = 2, 3 %}{{ ns.a }}{{ b }}{{- m(v) }}", Ok("23[hi]")),
         ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% for m in [n] %}{{- m(v) }}{% endfor %}", Ok("<hi>")),
         ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% for m, a in [[n, 1]] %}{{- m(v) }}{% endfor %}", Ok("<hi>")),
         ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% for (m, a), b in [[[n, 1], 2]] %}{{- m(v) }}{% endfor %}", Ok("<hi>")),
