@@ -4,7 +4,7 @@ use openai_protocol::{
     event_types::is_response_event,
     responses::{ResponseTool, ResponsesRequest},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use smg_mcp::McpToolSession;
 use tracing::warn;
@@ -83,26 +83,52 @@ pub(super) fn patch_response_with_request_metadata(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DOM_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Deserialize)]
+struct EventTypeProbe<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Option<&'a str>,
+}
+
 fn rebuild_sse_block(block: &str, new_payload: &str) -> String {
-    let mut rebuilt_lines = Vec::new();
+    let mut out = String::with_capacity(block.len().saturating_add(new_payload.len()));
     let mut data_written = false;
+    let mut has_lines = false;
 
     for line in block.lines() {
         if line.starts_with("data:") {
-            if !data_written {
-                rebuilt_lines.push(format!("data: {new_payload}"));
-                data_written = true;
+            if data_written {
+                continue;
             }
+            if has_lines {
+                out.push('\n');
+            }
+            out.push_str("data: ");
+            out.push_str(new_payload);
+            data_written = true;
+            has_lines = true;
         } else {
-            rebuilt_lines.push(line.to_string());
+            if has_lines {
+                out.push('\n');
+            }
+            out.push_str(line);
+            has_lines = true;
         }
     }
 
     if !data_written {
-        rebuilt_lines.push(format!("data: {new_payload}"));
+        if has_lines {
+            out.push('\n');
+        }
+        out.push_str("data: ");
+        out.push_str(new_payload);
     }
 
-    rebuilt_lines.join("\n")
+    out
 }
 
 pub(super) fn rewrite_streaming_block(
@@ -115,10 +141,25 @@ pub(super) fn rewrite_streaming_block(
         return None;
     }
 
-    let (_, data) = parse_sse_block(trimmed);
+    let (event_name, data) = parse_sse_block(trimmed);
     if data.is_empty() {
         return None;
     }
+
+    match event_name.filter(|name| !name.is_empty() && *name != "message") {
+        Some(name) if !is_response_event(name) => return None,
+        None => {
+            if let Ok(probe) = serde_json::from_str::<EventTypeProbe>(&data) {
+                if !probe.event_type.is_some_and(is_response_event) {
+                    return None;
+                }
+            }
+        }
+        Some(_) => {}
+    }
+
+    #[cfg(test)]
+    DOM_PARSES.set(DOM_PARSES.get() + 1);
     let mut parsed: Value = serde_json::from_str(&data)
         .map_err(|e| warn!("Failed to parse streaming JSON payload: {}", e))
         .ok()?;

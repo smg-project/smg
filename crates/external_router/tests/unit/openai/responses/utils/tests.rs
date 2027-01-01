@@ -540,3 +540,147 @@ fn rewrite_streaming_block_flattens_object_conversation_ref() {
         "conversation.id must be a plain string, got {conv:?}"
     );
 }
+
+#[test]
+fn delta_blocks_skip_dom_parse_with_or_without_event_header() {
+    use super::DOM_PARSES;
+
+    let body = hello_request();
+    let cases = [
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\"}",
+        "event: response.output_text.delta\ndata: {not valid json",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\"}",
+        "event: message\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}",
+        "data: {\"item\":{\"type\":\"response.created\"},\"response\":{\"store\":false}}",
+        "data: {\"type\":null,\"response\":{\"store\":false}}",
+    ];
+
+    for block in cases {
+        let before = DOM_PARSES.get();
+        assert!(
+            rewrite_streaming_block(block, &body, Some("resp_prev")).is_none(),
+            "delta/non-lifecycle block must not be rewritten: {block}"
+        );
+        assert_eq!(
+            DOM_PARSES.get() - before,
+            0,
+            "fast path must skip Value DOM parse for: {block}"
+        );
+    }
+}
+
+#[test]
+fn lifecycle_blocks_rewrite_across_headers_multiline_escaped_and_duplicate_type() {
+    use super::DOM_PARSES;
+
+    let body = hello_request();
+
+    for event_type in [
+        "response.created",
+        "response.queued",
+        "response.in_progress",
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+    ] {
+        let block = format!("data: {{\"type\":\"{event_type}\",\"response\":{{\"store\":false}}}}");
+        let before = DOM_PARSES.get();
+        let out = rewrite_streaming_block(&block, &body, Some("resp_prev"))
+            .expect("headerless lifecycle block rewritten");
+        assert_eq!(DOM_PARSES.get() - before, 1);
+        let payload: serde_json::Value =
+            serde_json::from_str(out.trim_start_matches("data: ")).expect("valid json");
+        assert_eq!(payload["response"]["store"], true);
+        assert_eq!(payload["response"]["previous_response_id"], "resp_prev");
+    }
+
+    for block in [
+        "event: message\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
+        "event:\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
+        "data: {\"type\":\"response\\u002ecreated\",\"response\":{\"store\":false}}",
+        "data: {\"type\":\"response.output_text.delta\",\"type\":\"response.created\",\"response\":{\"store\":false}}",
+    ] {
+        let out = rewrite_streaming_block(block, &body, Some("resp_prev"))
+            .expect("fallback lifecycle block rewritten");
+        let data_line = out
+            .lines()
+            .find(|l| l.starts_with("data: "))
+            .expect("data line");
+        let payload: serde_json::Value =
+            serde_json::from_str(data_line.trim_start_matches("data: ")).expect("valid json");
+        assert_eq!(payload["response"]["store"], true, "block={block}");
+        assert_eq!(
+            payload["response"]["previous_response_id"], "resp_prev",
+            "block={block}"
+        );
+    }
+
+    let multiline = "id: 7\nevent: response.completed\ndata: {\"type\":\"response.completed\",\ndata: \"response\":{\"store\":false}}\nretry: 1000";
+    let out = rewrite_streaming_block(multiline, &body, None).expect("multiline rewritten");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], "id: 7");
+    assert_eq!(lines[1], "event: response.completed");
+    assert!(lines[2].starts_with("data: "));
+    assert_eq!(lines[3], "retry: 1000");
+    let payload: serde_json::Value =
+        serde_json::from_str(lines[2].trim_start_matches("data: ")).expect("valid json");
+    assert_eq!(payload["response"]["store"], true);
+
+    let unchanged = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"store\":true}}";
+    assert!(rewrite_streaming_block(unchanged, &body, None).is_none());
+}
+
+#[test]
+fn malformed_empty_and_non_object_blocks_return_none() {
+    let body = hello_request();
+    for block in [
+        "   ",
+        ": keep-alive",
+        "event: response.created",
+        "data: ",
+        "data: {not json",
+        "data: [1, 2]",
+        "data: \"response.created\"",
+        "data: {\"type\": 123}",
+    ] {
+        assert!(
+            rewrite_streaming_block(block, &body, None).is_none(),
+            "block={block}"
+        );
+    }
+}
+
+#[test]
+fn rebuild_sse_block_preserves_exact_line_layout_for_all_shapes() {
+    use super::rebuild_sse_block;
+
+    assert_eq!(
+        rebuild_sse_block(
+            "id: 1\nevent: response.created\ndata: old\nretry: 500",
+            "{\"ok\":true}"
+        ),
+        "id: 1\nevent: response.created\ndata: {\"ok\":true}\nretry: 500"
+    );
+    assert_eq!(
+        rebuild_sse_block(
+            "event: response.created\ndata: part1\ndata: part2\nid: 9",
+            "{\"ok\":true}"
+        ),
+        "event: response.created\ndata: {\"ok\":true}\nid: 9"
+    );
+    assert_eq!(
+        rebuild_sse_block("data: old\nid: 1", "{\"ok\":true}"),
+        "data: {\"ok\":true}\nid: 1"
+    );
+    assert_eq!(
+        rebuild_sse_block("event: response.created", "{}"),
+        "event: response.created\ndata: {}"
+    );
+    assert_eq!(rebuild_sse_block("", "{}"), "data: {}");
+    assert_eq!(
+        rebuild_sse_block("\nevent: x\ndata: a", "{}"),
+        "\nevent: x\ndata: {}"
+    );
+}
