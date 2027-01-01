@@ -903,9 +903,10 @@ impl AppContextBuilder {
         liveness::configure_from(router_config.worker_liveness_budgets());
         // Ahead of the first work on rayon's pool: the storage hook's compile.
         crate::rayon_pool::build()?;
+        let holds = policy.as_ref().is_some_and(|(d, _)| spec_holds_requests(d));
         Ok(Self::new_with_connector(connector)
             .with_client(&router_config, request_timeout_secs)?
-            .maybe_rate_limiter(&router_config)
+            .maybe_rate_limiter(&router_config, holds)
             .maybe_rate_limit_manager(&router_config)?
             .with_tokenizer_registry()
             .with_worker_registry()
@@ -996,8 +997,10 @@ impl AppContextBuilder {
         Ok(self)
     }
 
-    fn maybe_rate_limiter(mut self, config: &RouterConfig) -> Self {
+    fn maybe_rate_limiter(mut self, config: &RouterConfig, spec_holds: bool) -> Self {
         let auto = config.uses_auto_admission_bound();
+        let bypassed =
+            config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled && spec_holds;
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {
                 info!(
@@ -1008,6 +1011,19 @@ impl AppContextBuilder {
                 }
                 self.rate_limiter = None;
                 return self;
+            }
+            Some(bound) if bypassed => {
+                match config.rate_limit_tokens_per_second.filter(|&t| t > 0) {
+                    Some(rps) => info!(
+                        rps,
+                        burst = bound,
+                        "Standing admission bound disabled for all traffic while a policy spec scheduler holds requests; the rate limit still applies"
+                    ),
+                    None => info!(
+                        "Admission bound disabled for all traffic while a policy spec scheduler holds requests"
+                    ),
+                }
+                bound
             }
             Some(bound) if auto => {
                 info!(
@@ -1029,7 +1045,7 @@ impl AppContextBuilder {
             }
         };
         if !config.priority_scheduler_enabled {
-            Metrics::set_admission_inflight_limit(capacity);
+            Metrics::set_admission_inflight_limit(if bypassed { 0 } else { capacity });
         }
         // No refill unless configured: the cap bounds standing concurrency, not admission rate.
         let rate_limit_tokens = config
@@ -1037,6 +1053,9 @@ impl AppContextBuilder {
             .filter(|&t| t > 0)
             .unwrap_or(0);
         let bucket = Arc::new(TokenBucket::new(capacity, rate_limit_tokens as usize));
+        if bypassed {
+            let _ = bucket.set_bound(capacity, Some(true));
+        }
         if auto {
             self.auto_bound = Some(AutoAdmissionBound::new(Arc::clone(&bucket), capacity));
         }
@@ -1064,7 +1083,8 @@ impl AppContextBuilder {
     }
 
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(PolicyRegistry::of_config(config)));
+        let p = PolicyRegistry::of_config(config).with_outer_limiter(self.rate_limiter.clone());
+        self.policy_registry = Some(Arc::new(p));
         self
     }
 
@@ -1369,8 +1389,22 @@ impl AppContextBuilder {
             keeper.link().say_breaker_vetoes();
             policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
+            let unstated = config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled;
+            let limiter = self.rate_limiter.as_ref().filter(|_| unstated);
+            let (bypass, fallback) = (
+                limiter.map(Arc::downgrade),
+                default_max_concurrent_requests(),
+            );
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
-                policies.put_pushed(engine, &workers, document, spec)
+                let holds = spec_holds_requests(&document);
+                policies.put_pushed(engine, &workers, document, spec)?;
+                let bucket = bypass.as_ref().and_then(std::sync::Weak::upgrade);
+                if bucket.is_some_and(|b| b.set_bound(fallback, Some(holds))) {
+                    let new = if holds { 0 } else { fallback };
+                    Metrics::set_admission_inflight_limit(new);
+                    info!(new, spec_holds = holds, "Admission bound updated");
+                }
+                Ok(())
             });
             let follower = ListFollower {
                 keeper: parking_lot::Mutex::new(Some(keeper)),
@@ -1694,7 +1728,7 @@ mod tests {
             ..RouterConfig::default()
         };
         let bucket = AppContextBuilder::new()
-            .maybe_rate_limiter(&config)
+            .maybe_rate_limiter(&config, false)
             .rate_limiter
             .expect("rate limiter should be enabled");
 
@@ -1714,7 +1748,7 @@ mod tests {
     #[test]
     fn unset_concurrency_cap_gets_a_host_derived_bound() {
         let bucket = AppContextBuilder::new()
-            .maybe_rate_limiter(&RouterConfig::default())
+            .maybe_rate_limiter(&RouterConfig::default(), false)
             .rate_limiter
             .expect("the unset cap must still bound in-flight requests");
         let bound = default_max_concurrent_requests();
@@ -1742,7 +1776,7 @@ mod tests {
             ..RouterConfig::default()
         };
         assert!(AppContextBuilder::new()
-            .maybe_rate_limiter(&config)
+            .maybe_rate_limiter(&config, false)
             .rate_limiter
             .is_none());
     }

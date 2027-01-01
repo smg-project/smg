@@ -64,6 +64,32 @@ class TestRunningWindow:
         assert loads_mod.running_window(SimpleNamespace()) == 0
         assert loads_mod.running_window(SimpleNamespace(max_num_seqs=None)) == 0
 
+    @pytest.mark.parametrize(
+        ("mode", "dp_size", "total", "extra_slots", "expected"),
+        [
+            ("decode", 1, 160, 160, 320),
+            ("decode", 2, 160, 80, 160),
+            ("decode", 4, 163, 40, 80),
+            ("decode", 1, 160, 0, 160),
+            ("decode", 1, 160, None, 160),
+            ("decode", 2, 160, 0, 80),
+            ("decode", 1, None, 160, 0),
+            ("prefill", 1, 160, 160, 160),
+            ("null", 1, 160, 160, 160),
+            (None, 1, 160, 160, 160),
+        ],
+    )
+    def test_decode_extra_slots_count_per_rank_for_decode_only(
+        self, loads_mod, mode, dp_size, total, extra_slots, expected
+    ):
+        args = SimpleNamespace(
+            disaggregation_mode=mode,
+            max_num_seqs=total,
+            disaggregation_decode_extra_slots=extra_slots,
+            mapping=Mapping(attn=AttentionMapping(dp_size)),
+        )
+        assert loads_mod.running_window(args) == expected
+
 
 class TestLoadConversion:
     def test_hybrid_page_capacity_and_active_usage_are_distinct(self, loads_mod):
@@ -112,6 +138,21 @@ class TestLoadConversion:
             [snapshot()], 0, max_total_num_tokens=16384, max_running_requests=16
         )
         assert not record.HasField("num_resident_tokens")
+        # Negative resident counts stay absent on push while genuine zero stays present.
+        neg = loads_mod.load_record(
+            [snapshot(num_resident_tokens=-1)],
+            0,
+            max_total_num_tokens=16384,
+            max_running_requests=16,
+        )
+        assert not neg.HasField("num_resident_tokens")
+        zero = loads_mod.load_record(
+            [snapshot(num_resident_tokens=0)],
+            0,
+            max_total_num_tokens=16384,
+            max_running_requests=16,
+        )
+        assert zero.HasField("num_resident_tokens") and zero.num_resident_tokens == 0
 
     def test_window_and_derived_counters_reach_the_protobuf(self, loads_mod):
         load_output = SimpleNamespace(dp_rank=1, num_reqs=5, num_waiting_reqs=2, num_pages=8)

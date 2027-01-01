@@ -215,7 +215,7 @@ router:
   requestTimeoutSecs: 1800
   grpcRequestTimeoutSecs: 0    # bound on a request to a gRPC worker, from its dispatch to its last message; 0 = no bound
   maxConcurrentRequests: -1    # in-flight requests admitted before shedding with 429 or 503;
-                               # -1 = automatic 90% of healthy single-model servers' max_running_requests shared across gateways (CPU-core fallback: 1024 per core, at least 4096), 0 = no bound
+                               # -1 = automatic 90% of healthy single-model servers' max_running_requests shared across gateways (disabled process-wide while any bound policy spec scheduler holds; CPU-core fallback: 1024 per core, at least 4096), 0 = no bound
   queueSize: null              # pending-request queue depth (0 = no queue); null defaults to 10 when maxConcurrentRequests is -1 and neither grandCentralAddress nor the priority scheduler is set (multi-model, labeled-pool, and holding-policy fleets included), 100 otherwise
   queueTimeoutSecs: 60
 
