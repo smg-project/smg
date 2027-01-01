@@ -54,7 +54,7 @@ async fn until_reads(
     // after it does not end the wait.
     let reads = async {
         loop {
-            last = beside_open(open, bed.load_read(client, &worker)).await??;
+            last = beside_open(open, bed.load_read(client, want.of.as_deref(), &worker)).await??;
             if last.is_some_and(|load| holds(want, load)) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }

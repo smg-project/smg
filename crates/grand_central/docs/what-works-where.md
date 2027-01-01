@@ -55,7 +55,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [`view.routing_key`](policy-spec.md#the-requests-key), including its target entry, beside a match on the request under any plan | Yes | Yes | Yes | Yes |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant, a header, a prompt size or a priority | Yes | Yes |
 | A [compare profile](policy-spec.md#a-compare-profile) | Yes | Yes over gRPC: `single`, `pd-pair` and `epd` bindings. Yes over HTTP: `single` and `pd-pair` bindings. Each side at a pair's first decision. A later decode's compare profile: not yet proved | Yes | Yes |
-| A [shadow](policy-spec.md#a-shadow) | Yes over HTTP, on a `single` binding | No | No | `sending_copies`, on a `single` binding |
+| A [shadow](policy-spec.md#a-shadow) | Yes over HTTP, on a `single` binding | No | Yes, on a `single` binding with `labels` | `sending_copies`, on a `single` binding |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants` and by a header, over gRPC, and by `percent` over HTTP | Yes | Yes |
 | A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: yes on a `single` and a `pd-pair` binding | Yes | `stating_tenants` |
 | A canary on a `pd-pair` or `epd` binding | Yes | Yes by `percent`, by `tenants` and by a header, over gRPC, at the pair's first decision. A later decode: not yet proved. Its own encode profile: the next row | Yes | `following_first_decisions` |

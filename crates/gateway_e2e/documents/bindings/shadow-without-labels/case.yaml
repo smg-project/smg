@@ -4,4 +4,4 @@ spec: spec.yaml
 exit: 1
 contains:
   - "bindings[0].shadow"
-  - "sending a request's copy to other workers is not in this build"
+  - "a `shadow` with no `labels` is not in this build"
