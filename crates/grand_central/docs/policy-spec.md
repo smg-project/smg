@@ -1853,8 +1853,8 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
-| A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
+| A gateway under a controller | The shed word and the role-scoped switch, from its start spec and each pushed spec; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
+| A standalone controller | The switch, scoped by role on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
 
@@ -1864,6 +1864,8 @@ A standalone controller builds its workers with one default set of thresholds, s
   `PolicySpec::shed_word` returns their common value or the position and value of the first binding that differs from the first.
 
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
+
+- Where a pair binding carries load limits beside a `single` binding with none, `single` workers take no default threshold while pair roles keep them.
 
 - A standalone controller's decision reads the verdict its load monitor writes on the worker.
   Its overload series count that monitor's verdicts.

@@ -89,9 +89,16 @@ impl Members {
                         let quoted = *quoted;
                         self.string = None;
                         match quoted.role {
-                            Role::Key => self.key = value[quoted.start + 1..at].to_string(),
+                            Role::Key => {
+                                self.key.clear();
+                                self.key.push_str(&value[quoted.start + 1..at]);
+                            }
                             Role::Held => {
-                                self.closed.push((quoted.start, at + 1, decoded(&self.key)));
+                                self.closed.push((
+                                    quoted.start,
+                                    at + 1,
+                                    decoded(&self.key).into_owned(),
+                                ));
                                 self.open = None;
                             }
                             Role::Other => {}
@@ -148,8 +155,14 @@ impl Members {
 }
 
 /// A key as it stands between its quotes, decoded where it is a JSON string's text.
-fn decoded(key: &str) -> String {
-    serde_json::from_str(&format!("\"{key}\"")).unwrap_or_else(|_| key.to_string())
+fn decoded(key: &str) -> Cow<'_, str> {
+    if !key.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(key);
+    }
+    match serde_json::from_str(&["\"", key, "\""].concat()) {
+        Ok(decoded) => Cow::Owned(decoded),
+        Err(_) => Cow::Borrowed(key),
+    }
 }
 
 impl Arguments {
@@ -702,5 +715,87 @@ mod tests {
             [none],
             "no byte came, and the end still says the value is none"
         );
+    }
+
+    #[test]
+    fn decoded_matches_serde_json_and_borrows_unescaped_keys() {
+        let reference = |key: &str| -> String {
+            serde_json::from_str(&format!("\"{key}\"")).unwrap_or_else(|_| key.to_string())
+        };
+        let borrowed_cases = [
+            "",
+            "city",
+            "max_tokens",
+            "café",
+            "計画 🌍",
+            "\u{2028}\u{2029}\x7f",
+            "a\nb",
+            "\x00\t\r",
+            "a\"b",
+            r"\y",
+            r"\u12G4",
+            r"\u12",
+            r"\",
+            r"abc\",
+            r"\uD800",
+            r"\uDC00",
+            r"\uD83D\u0041",
+            "a\nb\\n",
+        ];
+        for key in borrowed_cases {
+            let got = decoded(key);
+            assert_eq!(got.as_ref(), reference(key), "{key:?}");
+            assert!(
+                matches!(got, Cow::Borrowed(_)) && std::ptr::eq(got.as_ref(), key),
+                "expected zero-alloc Cow::Borrowed for {key:?}"
+            );
+        }
+
+        let escaped_cases = [
+            (r#"a\"b"#, "a\"b"),
+            (r"a\\b", "a\\b"),
+            (r"a\/b", "a/b"),
+            (r"a\b\f\n\r\tb", "a\u{0008}\u{000c}\n\r\tb"),
+            (r"\u006e", "n"),
+            (r"\u0041\u00e9\u00E9", "Aéé"),
+            (r"\u0000\u001f", "\x00\x1f"),
+            (r"\uD83D\uDE00", "😀"),
+            (r"hi \uD83C\uDF0D!", "hi 🌍!"),
+        ];
+        for (key, expected) in escaped_cases {
+            let got = decoded(key);
+            assert_eq!(got.as_ref(), expected, "{key:?}");
+            assert_eq!(got.as_ref(), reference(key), "{key:?}");
+            assert!(matches!(got, Cow::Owned(_)), "expected Owned for {key:?}");
+        }
+    }
+
+    #[test]
+    fn members_reuses_key_buffer_and_decodes_escaped_held_keys() {
+        let escaped = r#"{"\u006e": "42", "city": "Paris"}"#;
+        let expected = (r#"{"\u006e": 42, "city": "Paris"}"#.to_string(), 0);
+        assert_eq!(held(&[escaped]), expected);
+        for cut in (1..escaped.len()).filter(|&cut| escaped.is_char_boundary(cut)) {
+            assert_eq!(
+                held(&[&escaped[..cut], &escaped[cut..]]),
+                expected,
+                "cut at {cut}"
+            );
+        }
+
+        let mut members = Members::default();
+        let text = r#"{"long_parameter_name": "alpha", "n": "7", "x": "beta"}"#;
+        let first_end = text.find(", \"n\"").expect("after first member");
+        members.read(text, first_end, &HoldsN);
+        assert_eq!(members.key, "long_parameter_name");
+        let ptr = members.key.as_ptr();
+        let cap = members.key.capacity();
+        members.read(text, text.len(), &HoldsN);
+        assert_eq!(members.key, "x");
+        assert_eq!(members.key.as_ptr(), ptr, "self.key reuses its buffer");
+        assert_eq!(members.key.capacity(), cap);
+        let closed = members.take_closed(text.len());
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].2, "n");
     }
 }
