@@ -1309,3 +1309,97 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn model_worker_snapshot_isolates_native_realtime_index_per_model() {
+    use smg_worker::{
+        realtime::{
+            NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat,
+            RealtimeOperation, RealtimeSessionLimits, RealtimeTurnDetection,
+            REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
+        },
+        worker::WorkerModels,
+    };
+
+    let pcm = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: "model-a".to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm],
+        native_input_format: pcm,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("valid caps");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9451")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .models(WorkerModels::Multi(vec![
+                ModelCard::new("model-a").with_alias("alias-a"),
+                ModelCard::new("model-b"),
+            ]))
+            .label(REALTIME_NATIVE_CAPABILITIES_LABEL, encoded)
+            .build(),
+    );
+    let registry = WorkerRegistry::new();
+    registry.register(worker).expect("register");
+
+    let snap_a = registry.get_routing_snapshot("model-a");
+    let view_a = snap_a
+        .routing()
+        .native_realtime_view("model-a")
+        .expect("model-a indexed");
+    assert_eq!(view_a.worker_count(), 1);
+    assert_eq!(view_a.worker_facts().len(), 1);
+    assert!(view_a.member_index().is_some());
+    assert!(snap_a.routing().native_realtime_view("alias-a").is_none());
+    let (canonical, alias_snap) = registry
+        .resolve_model_generation("alias-a")
+        .expect("alias resolves through registry");
+    assert_eq!(canonical.as_ref(), "model-a");
+    assert!(alias_snap
+        .routing()
+        .native_realtime_view(&canonical)
+        .is_some());
+    assert!(snap_a.routing().native_realtime_view("model-b").is_none());
+
+    let snap_b = registry.get_routing_snapshot("model-b");
+    assert!(snap_b.routing().native_realtime_view("model-b").is_none());
+    assert!(registry
+        .global_generation()
+        .routing()
+        .native_realtime_view("model-a")
+        .is_none());
+
+    registry.publish_again();
+    assert!(registry
+        .get_routing_snapshot("model-a")
+        .routing()
+        .native_realtime_view("model-a")
+        .is_some());
+    assert!(registry
+        .get_routing_snapshot("model-b")
+        .routing()
+        .native_realtime_view("model-b")
+        .is_none());
+}

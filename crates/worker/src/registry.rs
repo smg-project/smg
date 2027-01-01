@@ -4,6 +4,7 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::mpsc as test_mpsc;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{btree_map, hash_map::Entry as HashMapEntry, BTreeMap, BTreeSet, HashSet},
     num::NonZeroUsize,
@@ -24,7 +25,8 @@ use uuid::Uuid;
 pub use self::{
     alias_claims::PublishedModelAlias,
     snapshot::{
-        url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingPool, RoutingSnapshot,
+        url_fingerprint, InferencePoolCounts, NativeRealtimeView, NativeRealtimeWorkerFacts,
+        PoolMemberIndex, RealtimePoolSummary, RoutingPool, RoutingSnapshot,
     },
 };
 use self::{
@@ -1130,11 +1132,27 @@ impl<G: Generation> WorkerRegistry<G> {
     /// The model's generation, an alias looked up as its canonical model; `None` for a model no
     /// worker serves.
     pub fn model_generation(&self, model_id: &str) -> Option<Arc<G>> {
+        self.resolve_model_generation_arc(model_id)
+            .map(|(_, generation)| generation)
+    }
+
+    /// Resolve `model_id` (canonical or active alias, including pinned handoff generations) to its
+    /// authoritative canonical model key and generation; `None` for a model no worker serves.
+    pub fn resolve_model_generation<'a>(
+        &self,
+        model_id: &'a str,
+    ) -> Option<(Cow<'a, str>, Arc<G>)> {
+        let (canonical, generation) = self.resolve_model_generation_arc(model_id)?;
+        let key = canonical.map_or(Cow::Borrowed(model_id), |id| Cow::Owned(id.to_string()));
+        Some((key, generation))
+    }
+
+    fn resolve_model_generation_arc(&self, model_id: &str) -> Option<(Option<Arc<str>>, Arc<G>)> {
         // Bind the clone via a `let` so the shard `Ref` drops at the end of the statement: what a
         // host builds from the value must not run under the shard read guard.
         let snapshot = self.canonical_model_generation(model_id);
-        if snapshot.is_some() {
-            return snapshot;
+        if let Some(snapshot) = snapshot {
+            return Some((None, snapshot));
         }
         let mut prev: Option<Arc<str>> = None;
         for _ in 0..2 {
@@ -1143,17 +1161,18 @@ impl<G: Generation> WorkerRegistry<G> {
                     return prev
                         .is_some()
                         .then(|| self.canonical_model_generation(model_id))
-                        .flatten();
+                        .flatten()
+                        .map(|snapshot| (None, snapshot));
                 };
                 #[cfg(test)]
                 self.pause_at_hook(|h| &mut h.after_alias_resolve);
                 if let Some(pinned) = &resolved.pinned {
-                    return Some(Arc::clone(pinned));
+                    return Some((Some(Arc::clone(&resolved.canonical_id)), Arc::clone(pinned)));
                 }
                 if let Some(snapshot) =
                     self.canonical_model_generation(resolved.canonical_id.as_ref())
                 {
-                    return Some(snapshot);
+                    return Some((Some(Arc::clone(&resolved.canonical_id)), snapshot));
                 }
                 Arc::clone(&resolved.canonical_id)
             };

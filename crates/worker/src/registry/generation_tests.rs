@@ -3477,3 +3477,175 @@ fn atomic_alias_handoff_remove_both_and_register_deferred_target_never_exposes_o
     assert!(registry.get_by_model("m").is_empty());
     assert!(registry.get_by_model("y").is_empty());
 }
+
+#[test]
+fn resolve_model_generation_uses_registry_alias_ownership_including_pinned_handoffs() {
+    use std::time::Duration;
+
+    use crate::{
+        realtime::{
+            NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat,
+            RealtimeOperation, RealtimeSessionLimits, RealtimeTurnDetection,
+            REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
+        },
+        registry::RoutingSnapshot,
+        test_support::BasicWorkerBuilder,
+        worker::WorkerModels,
+    };
+
+    let make_caps = |model: &str| {
+        let pcm = RealtimeAudioFormat {
+            encoding: RealtimeAudioEncoding::PcmS16le,
+            sample_rate_hz: 16_000,
+            channels: 1,
+        };
+        NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: model.to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm],
+            native_input_format: pcm,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 4,
+            data_parallel_size: 1,
+            available_dp_ranks: vec![0],
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("valid caps")
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://b:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .models(WorkerModels::Single(Box::new(ModelCard::new("B"))))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    registry.register(worker_b).expect("register B");
+    let worker_a_native: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://a-native:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .models(WorkerModels::Single(Box::new(
+                ModelCard::new("A").with_alias("B"),
+            )))
+            .label(REALTIME_NATIVE_CAPABILITIES_LABEL, make_caps("A"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    registry.register(worker_a_native).expect("register A");
+    let (canon_a, snap_a) = registry.resolve_model_generation("A").expect("A resolves");
+    assert_eq!(canon_a.as_ref(), "A");
+    assert!(snap_a.native_realtime_view("A").is_some());
+    assert!(
+        snap_a.native_realtime_view("B").is_none(),
+        "rejected alias B must not be authorized by A's snapshot"
+    );
+    let (canon_b, snap_b) = registry.resolve_model_generation("B").expect("B resolves");
+    assert_eq!(canon_b.as_ref(), "B");
+    assert!(snap_b.native_realtime_view(&canon_b).is_none());
+
+    let worker_a_peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://a-peer:8000")
+            .connection_mode(ConnectionMode::Http)
+            .models(WorkerModels::Single(Box::new(
+                ModelCard::new("A").with_alias("peer-alias"),
+            )))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    registry.register(worker_a_peer).expect("register A peer");
+    let (canon_peer, snap_peer) = registry
+        .resolve_model_generation("peer-alias")
+        .expect("peer alias resolves");
+    assert_eq!(canon_peer.as_ref(), "A");
+    let view = snap_peer
+        .native_realtime_view(&canon_peer)
+        .expect("native view via non-native peer alias");
+    assert_eq!(view.worker_count(), 1);
+
+    let old_m: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://swap-m:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .models(WorkerModels::Single(Box::new(
+                ModelCard::new("m").with_alias("x"),
+            )))
+            .label(REALTIME_NATIVE_CAPABILITIES_LABEL, make_caps("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let old_n: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://swap-n:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .models(WorkerModels::Single(Box::new(
+                ModelCard::new("n").with_alias("y"),
+            )))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let id_m = registry.register(old_m).expect("register old m");
+    let id_n = registry.register(old_n).expect("register old n");
+    let new_m: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://swap-m:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .models(WorkerModels::Single(Box::new(
+                ModelCard::new("m").with_alias("y"),
+            )))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let new_n: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://swap-n:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .models(WorkerModels::Single(Box::new(
+                ModelCard::new("n").with_alias("x"),
+            )))
+            .label(REALTIME_NATIVE_CAPABILITIES_LABEL, make_caps("n"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let new_n_check = Arc::clone(&new_n);
+
+    let (r_tx, r_rx) = mpsc::channel();
+    let (g_tx, g_rx) = mpsc::channel();
+    registry
+        .transition_test_hooks
+        .lock()
+        .before_atomic_empty_remove = Some((r_tx, g_rx));
+    std::thread::scope(|scope| {
+        let reg = &registry;
+        let handle = scope.spawn(move || {
+            reg.batch_membership_atomic(2, || {
+                assert!(reg.replace(&id_m, new_m));
+                assert!(reg.replace(&id_n, new_n));
+            });
+        });
+        r_rx.recv_timeout(Duration::from_secs(5))
+            .expect("paused during pinned alias handoff");
+        assert!(
+            registry.resolve_model_alias("x").is_none(),
+            "resolve_model_alias returns None while x is pinned"
+        );
+        let (canon_x, snap_x) = registry
+            .resolve_model_generation("x")
+            .expect("resolve_model_generation resolves pinned x");
+        assert_eq!(canon_x.as_ref(), "n");
+        let view_x = snap_x
+            .native_realtime_view(&canon_x)
+            .expect("pinned generation serves native realtime under canonical n");
+        assert_eq!(view_x.worker_count(), 1);
+        assert!(Arc::ptr_eq(&view_x.workers()[0], &new_n_check));
+        g_tx.send(()).expect("resume handoff");
+        handle.join().expect("handoff complete");
+    });
+}
