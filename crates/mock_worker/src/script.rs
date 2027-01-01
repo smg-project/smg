@@ -15,7 +15,10 @@ use llm_tokenizer::traits::Tokenizer;
 use serde_json::{json, Value};
 use smg_grpc_client::common_proto::GetTokenizerChunk;
 
-use crate::config::{Config, SchedulerWire};
+use crate::{
+    config::{Config, SchedulerWire},
+    engine::ErrorCause,
+};
 
 pub const ALL: &str = "all";
 
@@ -55,6 +58,7 @@ pub struct Answer {
     pub chunk_tokens: usize,
     pub chunks: Option<Vec<usize>>,
     pub status: Option<Refusal>,
+    pub error: Option<ErrorCause>,
     pub(crate) recorded_wire: Option<SchedulerWire>,
     pub(crate) recorded_complete: bool,
 }
@@ -207,6 +211,7 @@ impl Answer {
             "chunk_tokens",
             "chunks",
             "status",
+            "error",
             "recorded",
         ];
         if let Some(unknown) = object.keys().find(|k| !known.contains(&k.as_str())) {
@@ -285,7 +290,11 @@ impl Answer {
                 ))
             }
         };
-        if output_ids.is_empty() && output_text.is_none() {
+        let error = match object.get("error") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_error(value)?),
+        };
+        if output_ids.is_empty() && output_text.is_none() && error.is_none() {
             return Err("an answer needs output_ids or output_text".to_string());
         }
         if let Some(pieces) = &output_text {
@@ -298,7 +307,9 @@ impl Answer {
             }
         }
         let finish_reason = match object.get("finish_reason") {
-            None | Some(Value::Null) if object.get("status").is_some_and(|s| !s.is_null()) => {
+            None | Some(Value::Null)
+                if error.is_some() || object.get("status").is_some_and(|s| !s.is_null()) =>
+            {
                 "error".to_string()
             }
             None | Some(Value::Null) => "stop".to_string(),
@@ -468,6 +479,25 @@ impl Answer {
                 },
             }),
         };
+        if error.is_some() {
+            if finish_reason != "error" {
+                return Err(format!(
+                    "error requires finish_reason \"error\", got {finish_reason:?}"
+                ));
+            }
+            if status.is_some() {
+                return Err("status and error exclude each other".to_string());
+            }
+            if matched_stop.is_some() {
+                return Err("matched_stop and error exclude each other".to_string());
+            }
+            if token_id_logprobs.is_some() {
+                return Err("token_id_logprobs and error exclude each other".to_string());
+            }
+            if object.get("recorded").is_some_and(|v| !v.is_null()) {
+                return Err("recorded and error exclude each other".to_string());
+            }
+        }
         Ok(Scripted {
             key,
             prompt_contains,
@@ -487,6 +517,7 @@ impl Answer {
                 chunk_tokens,
                 chunks,
                 status,
+                error,
                 recorded_wire,
                 recorded_complete,
             },
@@ -545,6 +576,7 @@ impl Answer {
         }
         self.finish_reason = "length".to_string();
         self.matched_stop = None;
+        self.error = None;
         self.chunks = None;
         self.completion_tokens = None;
         self
@@ -840,6 +872,39 @@ fn logprob(value: &Value) -> Option<f32> {
         Some(_) => None,
         None => value.as_f64().map(|v| v as f32),
     }
+}
+
+fn parse_error(value: &Value) -> Result<ErrorCause, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("error: expected a JSON object, got {value}"))?;
+    const KNOWN: [&str; 3] = ["code", "message", "retryable"];
+    if let Some(unknown) = object.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        return Err(format!("error: unknown field {unknown:?}"));
+    }
+    let code = match object.get("code") {
+        None | Some(Value::Null) => return Err("error.code: required non-empty string".to_string()),
+        Some(Value::String(code)) if code.is_empty() => {
+            return Err("error.code: must not be empty".to_string())
+        }
+        Some(Value::String(code)) => code.clone(),
+        Some(other) => return Err(format!("error.code: expected a string, got {other}")),
+    };
+    let message = match object.get("message") {
+        None | Some(Value::Null) => "injected".to_string(),
+        Some(Value::String(message)) => message.clone(),
+        Some(other) => return Err(format!("error.message: expected a string, got {other}")),
+    };
+    let retryable = match object.get("retryable") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(retryable)) => *retryable,
+        Some(other) => return Err(format!("error.retryable: expected a boolean, got {other}")),
+    };
+    Ok(ErrorCause {
+        code,
+        message,
+        retryable,
+    })
 }
 
 type InfoAnswers = Vec<(String, Vec<u8>)>;
@@ -1688,6 +1753,165 @@ mod tests {
         assert_eq!(eos.output_ids, vec![2]);
         assert_eq!(eos.completion_tokens(), 1);
         assert_eq!(eos.text(), "");
+    }
+
+    #[test]
+    fn an_answer_parses_refuses_and_cuts_scripted_error_causes() {
+        let minimal = parse(r#"{"error": {"code": "validation_error"}}"#)
+            .expect("error-only answer")
+            .answer;
+        assert_eq!(minimal.output_ids, Vec::<u32>::new());
+        assert_eq!(minimal.output_text, None);
+        assert_eq!(minimal.finish_reason, "error");
+        assert_eq!(
+            minimal.error,
+            Some(ErrorCause {
+                code: "validation_error".to_string(),
+                message: "injected".to_string(),
+                retryable: false,
+            })
+        );
+
+        let full = parse(
+            r#"{"input_ids": [1, 2], "output_ids": [10, 11], "output_text": ["a", "b"],
+                "finish_reason": "error", "cached_tokens": 1, "prompt_tokens": 5,
+                "completion_tokens": 2, "logprobs": [-0.5, -1.0], "stall_ms": 4, "delay_ms": 3,
+                "chunk_tokens": 2, "chunks": [1, 1],
+                "error": {"code": "engine_paused", "message": "", "retryable": true}}"#,
+        )
+        .expect("full error answer")
+        .answer;
+        assert_eq!(full.output_ids, vec![10, 11]);
+        assert_eq!(
+            full.output_text,
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(full.finish_reason, "error");
+        assert_eq!(full.cached_tokens, 1);
+        assert_eq!(full.prompt_tokens, Some(5));
+        assert_eq!(full.completion_tokens, Some(2));
+        assert_eq!(full.logprobs, Some(vec![-0.5, -1.0]));
+        assert_eq!(full.stall, Duration::from_millis(4));
+        assert_eq!(full.delay, Duration::from_millis(3));
+        assert_eq!(full.chunk_tokens, 2);
+        assert_eq!(full.chunks, Some(vec![1, 1]));
+        assert_eq!(
+            full.error,
+            Some(ErrorCause {
+                code: "engine_paused".to_string(),
+                message: String::new(),
+                retryable: true,
+            })
+        );
+
+        let explicit_nulls = parse(
+            r#"{"error": {"code": "validation_error", "message": null, "retryable": null},
+                "finish_reason": null}"#,
+        )
+        .expect("null defaults inside error")
+        .answer;
+        assert_eq!(explicit_nulls.finish_reason, "error");
+        assert_eq!(
+            explicit_nulls.error,
+            Some(ErrorCause {
+                code: "validation_error".to_string(),
+                message: "injected".to_string(),
+                retryable: false,
+            })
+        );
+
+        let cleared = parse(r#"{"output_ids": [1], "error": null}"#)
+            .expect("null error")
+            .answer;
+        assert_eq!(cleared.finish_reason, "stop");
+        assert_eq!(cleared.error, None);
+
+        // `cut_to` preserves the cause when within the limit and drops it when truncating to length.
+        let kept = full.clone().cut_to(Some(2));
+        assert_eq!(kept.finish_reason, "error");
+        assert_eq!(kept.error, full.error);
+        let cut = full.cut_to(Some(1));
+        assert_eq!(cut.output_ids, vec![10]);
+        assert_eq!(cut.finish_reason, "length");
+        assert_eq!(cut.error, None);
+
+        // Direct helper check on `parse_error`.
+        assert_eq!(
+            parse_error(&json!({"code": "validation_error", "message": "bad", "retryable": true})),
+            Ok(ErrorCause {
+                code: "validation_error".to_string(),
+                message: "bad".to_string(),
+                retryable: true,
+            })
+        );
+
+        for (bad, want) in [
+            (
+                r#"{"error": "boom"}"#,
+                r#"error: expected a JSON object, got "boom""#,
+            ),
+            (
+                r#"{"error": {"code": "x", "extra": 1}}"#,
+                r#"error: unknown field "extra""#,
+            ),
+            (
+                r#"{"error": {"message": "m"}}"#,
+                "error.code: required non-empty string",
+            ),
+            (
+                r#"{"error": {"code": null}}"#,
+                "error.code: required non-empty string",
+            ),
+            (
+                r#"{"error": {"code": ""}}"#,
+                "error.code: must not be empty",
+            ),
+            (
+                r#"{"error": {"code": 400}}"#,
+                "error.code: expected a string, got 400",
+            ),
+            (
+                r#"{"error": {"code": "x", "message": 7}}"#,
+                "error.message: expected a string, got 7",
+            ),
+            (
+                r#"{"error": {"code": "x", "retryable": "yes"}}"#,
+                r#"error.retryable: expected a boolean, got "yes""#,
+            ),
+            (
+                r#"{"error": {"code": "x"}, "finish_reason": "stop"}"#,
+                r#"error requires finish_reason "error", got "stop""#,
+            ),
+            (
+                r#"{"error": {"code": "x"}, "finish_reason": "length"}"#,
+                r#"error requires finish_reason "error", got "length""#,
+            ),
+            (
+                r#"{"error": {"code": "x"}, "finish_reason": "abort"}"#,
+                r#"error requires finish_reason "error", got "abort""#,
+            ),
+            (
+                r#"{"error": {"code": "x"}, "status": {"code": 14, "message": "boom"}}"#,
+                "status and error exclude each other",
+            ),
+            (
+                r#"{"error": {"code": "x"}, "output_ids": [1], "matched_stop": 1}"#,
+                "matched_stop and error exclude each other",
+            ),
+            (
+                r#"{"error": {"code": "x"}, "token_id_logprobs": [-0.5]}"#,
+                "token_id_logprobs and error exclude each other",
+            ),
+            (
+                r#"{"error": {"code": "x"}, "recorded": {"wire": "vllm"}}"#,
+                "recorded and error exclude each other",
+            ),
+        ] {
+            let Err(err) = parse(bad) else {
+                panic!("expected parse error for {bad}");
+            };
+            assert_eq!(err, want, "input: {bad}");
+        }
     }
 
     #[test]
