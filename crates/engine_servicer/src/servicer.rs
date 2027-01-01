@@ -11,7 +11,7 @@ use std::{
 };
 
 use axum::{body::Body as AxumBody, extract::Request as HttpRequest, response::IntoResponse};
-use bytes::{Buf, BufMut};
+use bytes::BufMut;
 use engine_zmq_adapter::{is_leftover_handshake_socket, ZmqEngineClient};
 use engine_zmq_client::protocol::handshake::EngineCoreReadyResponse;
 use futures::FutureExt;
@@ -747,6 +747,22 @@ impl<S: WireState + RankLoads> ServerStreamingService<common::SubscribeKvEventsR
     }
 }
 
+fn has_compressed_encoding(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all("grpc-encoding")
+        .iter()
+        .any(|value| value.as_bytes() != b"identity")
+}
+
+fn extend_subscribe_buf(buf: &mut Vec<u8>, chunk: &[u8], frame_len: Option<usize>) {
+    let needed = buf.len().saturating_add(chunk.len());
+    if needed > buf.capacity() {
+        let cap = frame_len.map_or(needed, |n| n.min(needed.saturating_mul(8)).max(needed));
+        buf.reserve_exact(cap - buf.len());
+    }
+    buf.extend_from_slice(chunk);
+}
+
 async fn handle_subscribe_kv_events<S: WireState + RankLoads>(
     state: Arc<S>,
     mut fallback: axum::Router,
@@ -754,35 +770,37 @@ async fn handle_subscribe_kv_events<S: WireState + RankLoads>(
     req: HttpRequest,
 ) -> axum::response::Response {
     let (parts, body) = req.into_parts();
-    let (mut buf, mut stream) = (bytes::BytesMut::new(), body.into_data_stream());
+    let (mut buf, mut stream) = (Vec::new(), body.into_data_stream());
     let (mut decoded, mut small) = (None, None);
     let err = loop {
-        if parts.headers.contains_key("grpc-encoding") || buf.first().is_some_and(|&c| c != 0) {
+        if has_compressed_encoding(&parts.headers) || buf.first().is_some_and(|&c| c != 0) {
             break None;
         }
-        if let Some((b, _)) = buf.get(1..).and_then(|r| r.split_first_chunk::<4>()) {
+        let frame_len = if let Some((b, _)) = buf.get(1..).and_then(|r| r.split_first_chunk::<4>())
+        {
             let Some(n) = 5usize.checked_add(u32::from_be_bytes(*b) as usize) else {
                 break None;
             };
             if buf.len() >= n {
                 if let Ok(req) = common::SubscribeKvEventsRequest::decode(&buf[5..n]) {
-                    buf.advance(n);
+                    buf.drain(..n);
                     let mut s = bytes::BytesMut::from(&[0u8; 5][..]);
                     req.encode_raw(&mut s);
                     s[1..5].copy_from_slice(&(req.encoded_len() as u32).to_be_bytes());
                     (decoded, small) = (Some(req), Some(Ok(s.freeze())));
                 }
                 break None;
-            } else {
-                buf.reserve(n.min(buf.len().saturating_mul(8)).saturating_sub(buf.len()));
             }
-        }
+            Some(n)
+        } else {
+            None
+        };
         match stream.next().await {
-            Some(Ok(c)) => buf.extend_from_slice(&c),
+            Some(Ok(c)) => extend_subscribe_buf(&mut buf, &c, frame_len),
             other => break other.and_then(Result::err),
         }
     };
-    let tail = (!buf.is_empty()).then(|| Ok(buf.freeze()));
+    let tail = (!buf.is_empty()).then(|| Ok(bytes::Bytes::from(buf)));
     let replay =
         futures::stream::iter([small, tail, err.map(Err)].into_iter().flatten()).chain(stream);
     let req = HttpRequest::from_parts(parts, AxumBody::from_stream(replay));
