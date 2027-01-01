@@ -198,8 +198,7 @@ impl Config {
     }
 
     pub(super) fn overload_in_bounds(overload: OverloadThresholds) -> Result<(), ConfigError> {
-        // A count or usage of zero, or a count over the most a report states (compared as a
-        // negative one), would veto an idle worker.
+        // Zero vetoes an idle worker; counts over `i64::MAX` exceed what any report can state.
         let out_of_count = |count: &usize| *count == 0 || i64::try_from(*count).is_err();
         if let Some(count) = overload.waiting_requests.filter(out_of_count) {
             return Err(ConfigError::OverloadWaitingRequests(count));
