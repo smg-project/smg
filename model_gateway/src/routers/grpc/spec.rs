@@ -87,6 +87,7 @@ pub(crate) struct ChatResponseSpec {
     /// so no attempt's clone of the spec copies the text.
     pub prompt_text: Option<String>,
     pub unbilled_prompt_tokens: u32,
+    pub generation_prefix_ids: Option<Arc<[u32]>>,
     pub image_tokens: Option<u32>,
     pub symphony: Assignment,
     pub stop_rest: Option<Arc<StopRest>>,
@@ -161,6 +162,7 @@ impl ChatResponseSpec {
             skip_special_tokens: request.skip_special_tokens,
             prompt_text: None,
             unbilled_prompt_tokens: 0,
+            generation_prefix_ids: None,
             image_tokens: None,
             symphony: assignment,
             stop_rest: None,

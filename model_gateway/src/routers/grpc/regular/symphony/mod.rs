@@ -17,11 +17,16 @@ pub(crate) fn kimi_internal_content(
     assignment: &Assignment,
     options: Option<&openai_protocol::common::StreamOptions>,
 ) -> bool {
-    assignment.format.name() == "kimi_k3"
-        && options
-            .and_then(|options| options.other.get("include_internal_content"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
+    assignment.format.name() == "kimi_k3" && wants_internal_content(options)
+}
+
+pub(crate) fn wants_internal_content(
+    options: Option<&openai_protocol::common::StreamOptions>,
+) -> bool {
+    options
+        .and_then(|options| options.other.get("include_internal_content"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// Errors resolving a format, deriving a grammar, decoding an output, or

@@ -253,6 +253,12 @@ pub(crate) async fn prepare_chat_like(
                 }
             };
 
+        ctx.state.generation_prefix_ids = prompt_encoding
+            .generation_prefix_ids()
+            .filter(|_| {
+                request.stream && symphony::wants_internal_content(request.stream_options.as_ref())
+            })
+            .map(Arc::from);
         let RenderedPrompt {
             token_ids,
             multimodal_intermediate,

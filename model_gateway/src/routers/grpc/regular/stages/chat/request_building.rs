@@ -231,6 +231,7 @@ impl ChatRequestBuildingStage {
         );
         spec.from_responses = ctx.input.message_index_map.is_some();
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
+        spec.generation_prefix_ids = ctx.state.generation_prefix_ids.take();
         spec.image_tokens = image_tokens;
         spec.stop_rest.clone_from(&ctx.state.response.stop_rest);
         spec.engine_stop_ids = engine_stop_ids;

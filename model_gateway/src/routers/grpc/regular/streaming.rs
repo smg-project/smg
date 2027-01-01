@@ -3208,13 +3208,7 @@ impl<'a> ChatStream<'a> {
         if self.include_internal_content && matches!(chunk, ProtoGenerateStreamChunk::Sglang(_)) {
             provenance
                 .get_or_insert_with(|| {
-                    // A continued assistant prefill can change channels after the generation stub.
-                    let turn = assignment
-                        .format
-                        .turn_opener()
-                        .and_then(|opener| assignment.prompt.strip_prefix(opener))
-                        .unwrap_or(&assignment.prompt);
-                    Box::new(Provenance::new(turn.starts_with("<|open|>think<|sep|>")))
+                    Box::new(Provenance::new(self.spec.generation_prefix_ids.clone()))
                 })
                 .record(self.tokenizer.as_ref(), self.skip_special_tokens, chunk);
         }

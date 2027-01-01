@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::chat::ChatStreamChoiceRef;
@@ -33,18 +33,18 @@ struct Sample {
 pub(super) struct Provenance {
     raw: VecDeque<u8>,
     samples: VecDeque<Sample>,
-    assistant_prefix: Option<[u32; 3]>,
+    assistant_prefix: Option<Arc<[u32]>>,
     call_open: bool,
     failed: bool,
 }
 
 impl Provenance {
-    pub(super) fn new(thinking: bool) -> Self {
+    pub(super) fn new(assistant_prefix: Option<Arc<[u32]>>) -> Self {
         Self {
             raw: VecDeque::new(),
             samples: VecDeque::new(),
             // Kimi reports the prompt's assistant stub once per choice.
-            assistant_prefix: Some([163587, if thinking { 39964 } else { 12092 }, 163589]),
+            assistant_prefix,
             call_open: false,
             failed: false,
         }
@@ -187,8 +187,10 @@ impl Provenance {
             return None;
         }
         if let Some(prefix) = self.assistant_prefix.take() {
-            content.token_ids.splice(..0, prefix);
-            content.logprobs.splice(..0, [MISSING_SCORE; 3]);
+            content.token_ids.splice(..0, prefix.iter().copied());
+            content
+                .logprobs
+                .splice(..0, std::iter::repeat_n(MISSING_SCORE, prefix.len()));
         }
         Some(content)
     }

@@ -2852,14 +2852,19 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
     const THINK_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
     let continued =
         format!("{THINK_PROMPT}draft<|close|>think<|sep|><|open|>response<|sep|>answer");
+    let nested = format!("{THINK_PROMPT}draft<|close|>think<|sep|>{ANSWER_PROMPT}");
     let close = "<|close|>argument<|sep|>";
+    let answer: &[u32] = &[163587, 12092, 163589];
+    let think: &[u32] = &[163587, 39964, 163589];
     for (enabled, declared_name, prompt, prefix, argument_closer) in [
-        (false, "lookup", ANSWER_PROMPT, 12092, close),
-        (true, "lookup", ANSWER_PROMPT, 12092, close),
-        (true, "other", ANSWER_PROMPT, 12092, close),
-        (true, "other", THINK_PROMPT, 39964, close),
-        (true, "lookup", continued.as_str(), 39964, close),
-        (true, "lookup", ANSWER_PROMPT, 12092, "<|close|>argument"),
+        (false, "lookup", ANSWER_PROMPT, answer, close),
+        (true, "lookup", ANSWER_PROMPT, answer, close),
+        (true, "other", ANSWER_PROMPT, answer, close),
+        (true, "other", THINK_PROMPT, think, close),
+        (true, "lookup", continued.as_str(), think, close),
+        (true, "lookup", nested.as_str(), think, close),
+        (true, "lookup", "", &[] as &[u32], close),
+        (true, "lookup", ANSWER_PROMPT, answer, "<|close|>argument"),
     ] {
         let call = [
             "<|open|>call tool=\"",
@@ -2870,7 +2875,9 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
             "<|close|>call<|sep|>",
         ];
         let mut output = Vec::new();
-        if prompt == THINK_PROMPT {
+        if prompt.is_empty() {
+            output.push("<|open|>response<|sep|>");
+        } else if prompt == THINK_PROMPT {
             output.extend(["<|close|>think<|sep|>", "<|open|>response<|sep|>"]);
         }
         output.extend(["<|close|>response<|sep|>", "<|open|>tools<|sep|>"]);
@@ -2887,11 +2894,13 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
             }]
         }))
         .unwrap();
-        let spec = assigned(
+        let format = symphony::formats::kimi_k3();
+        let mut spec = assigned(
             ChatResponseSpec::from(&request),
-            symphony::formats::kimi_k3(),
-            prompt,
+            format.clone(),
+            format.replay(prompt),
         );
+        spec.generation_prefix_ids = (!prefix.is_empty()).then(|| Arc::from(prefix));
         let mut frames = scheduler_choice_frames(0, &output, SETTLED, 0);
         for frame in &mut frames {
             if let Some(SchedulerEvent::Chunk(chunk)) = frame.response.as_mut() {
@@ -2973,10 +2982,11 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
         );
         if enabled {
             let expected: Vec<u32> = call.concat().chars().map(u32::from).collect();
-            assert_eq!(&ids[..3], &[163587, prefix, 163589]);
-            assert_eq!(&scores[..3], &[-9999.0; 3]);
-            assert_eq!(&ids[3..], expected);
-            assert!(scores[3..]
+            let n = prefix.len();
+            assert_eq!(&ids[..n], prefix);
+            assert_eq!(&scores[..n], vec![-9999.0; n]);
+            assert_eq!(&ids[n..], expected);
+            assert!(scores[n..]
                 .iter()
                 .zip(&expected)
                 .all(|(&score, &id)| score == -(id as f32)));
@@ -3005,7 +3015,7 @@ fn kimi_internal_content_publishes_each_split_token_once() {
         StopSequenceConfig::default().with_stop_sequence("isX"),
         false,
     );
-    let mut provenance = Provenance::new(false);
+    let mut provenance = Provenance::new(None);
     let mut pending = Vec::new();
     let mut metadata = Vec::new();
     for (id, score, expected_text) in [
@@ -3042,7 +3052,7 @@ fn kimi_internal_content_publishes_each_split_token_once() {
     assert_eq!(
         metadata,
         [
-            json!({"token_ids": [163587, 12092, 163589, 0], "logprobs": [-9999.0, -9999.0, -9999.0, -0.25]}),
+            json!({"token_ids": [0], "logprobs": [-0.25]}),
             json!({"token_ids": [1], "logprobs": [-0.5]}),
             json!({"token_ids": [0], "logprobs": [-0.75]}),
             json!({"token_ids": [1], "logprobs": [-1.0]}),
