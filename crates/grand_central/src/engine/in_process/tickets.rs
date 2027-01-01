@@ -2150,6 +2150,7 @@ impl File {
         {
             return false;
         }
+        let ages = room.entries().ages();
         let mut by = C::start(order, band);
         loop {
             let (at, ticket) = match by.next(order, tickets, room, asks) {
@@ -2163,6 +2164,7 @@ impl File {
             };
             let booked = room.book(ticket.part, ticket.pools, Some(band));
             if booked {
+                ticket.mark_aged_if(ages && order.first() == Some(&at), room, now);
                 ticket.turn(now, TurnBooking::Room(room.number()));
                 Self::tell(turned, ticket, at.1);
                 order.leave(&at, ticket);

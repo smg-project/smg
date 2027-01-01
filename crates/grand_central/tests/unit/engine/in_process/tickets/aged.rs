@@ -1157,10 +1157,18 @@ fn aged_cooldown_still_allows_normal_draining_below_limit_percent() {
 
 #[test]
 fn starved_head_behind_higher_band_during_cooldown_still_ends_aged_and_stays_unlisted() {
+    let expected_ends = [
+        (-100, TicketEnd::Aged),
+        (100, TicketEnd::Turn),
+        (-100, TicketEnd::Aged),
+    ];
+    let mut failures = Vec::new();
     for queue_order in [
         QueueOrder::Fifo,
         QueueOrder::FirstFit,
+        QueueOrder::BestFit,
         QueueOrder::SmallestFirst,
+        QueueOrder::TenantFair,
     ] {
         let make_spec = || {
             let entries = [
@@ -1237,22 +1245,14 @@ fn starved_head_behind_higher_band_during_cooldown_still_ends_aged_and_stays_unl
             .into_iter()
             .map(|(b, end, _)| (b, end))
             .collect();
-        assert_eq!(
-            ends,
-            [
-                (-100, TicketEnd::Aged),
-                (100, TicketEnd::Turn),
-                (-100, TicketEnd::Aged),
-            ],
-            "{queue_order:?}: starved head booked after H in cooldown must end aged"
-        );
-        assert_eq!(
-            *spec.pool().turns.borrow(),
-            [100],
-            "{queue_order:?}: starved L2 must not be listed for eviction"
-        );
+        if ends != expected_ends || *spec.pool().turns.borrow() != [100] {
+            failures.push(format!(
+                "{queue_order:?} two-wake: ends={ends:?} turns={:?}",
+                *spec.pool().turns.borrow()
+            ));
+        }
 
-        // Single-wake case: [H, L1, L2] with 6-slot room (limit_percent 50% -> 3).
+        // Single-wake case: [H, L1, L2, L3] with 6-slot room (limit_percent 50% -> 3).
         let spec = make_spec();
         spec.pool().free.set(6);
         let (tickets, now) = (Tickets::default(), Instant::now());
@@ -1264,13 +1264,19 @@ fn starved_head_behind_higher_band_during_cooldown_still_ends_aged_and_stays_unl
         };
         let l1 = file(-100, 11);
         let l2 = file(-100, 12);
-        let h = file(100, 13);
+        let l3 = file(-100, 13);
+        let h = file(100, 14);
 
         spec.pool().booked.set(0);
         wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
         assert_eq!(stands(&tickets, l1), Some(Wait::Now), "{queue_order:?}");
         assert_eq!(stands(&tickets, h), Some(Wait::Now), "{queue_order:?}");
         assert_eq!(stands(&tickets, l2), Some(Wait::Now), "{queue_order:?}");
+        assert_eq!(
+            stands(&tickets, l3),
+            None,
+            "{queue_order:?}: single-wake stops at limit_percent"
+        );
         assert_eq!(tickets.reserved_room(l2, GatewayId::LOCAL), None);
 
         for (band, id) in [(-100, l1), (100, h), (-100, l2)] {
@@ -1283,21 +1289,18 @@ fn starved_head_behind_higher_band_during_cooldown_still_ends_aged_and_stays_unl
             .into_iter()
             .map(|(b, end, _)| (b, end))
             .collect();
-        assert_eq!(
-            ends,
-            [
-                (-100, TicketEnd::Aged),
-                (100, TicketEnd::Turn),
-                (-100, TicketEnd::Aged),
-            ],
-            "{queue_order:?}: single-wake L2 after H must end aged"
-        );
-        assert_eq!(
-            *spec.pool().turns.borrow(),
-            [100],
-            "{queue_order:?}: single-wake L2 must not be listed for eviction"
-        );
+        if ends != expected_ends || *spec.pool().turns.borrow() != [100] {
+            failures.push(format!(
+                "{queue_order:?} single-wake: ends={ends:?} turns={:?}",
+                *spec.pool().turns.borrow()
+            ));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "starved heads booked after H during cooldown must end aged and stay unlisted:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
