@@ -783,3 +783,43 @@ fn strict_pattern_check_does_not_clone_the_parameters_schema() {
         "strict pass path must not clone schema examples (1 example: {small_ok}, 256 examples: {large_ok})"
     );
 }
+
+#[test]
+fn partial_json_unicode_escapes_do_not_allocate_per_hex_unit() {
+    let mut escaped = String::from("\"");
+    for _ in 0..32 {
+        escaped.push_str(r"\u0041");
+    }
+    for _ in 0..16 {
+        escaped.push_str(r"\uD83D\uDE00");
+    }
+    escaped.push('"');
+    let decoded = format!("{}{}", "A".repeat(32), "😀".repeat(16));
+    let plain = format!("\"{decoded}\"");
+
+    let parser = symphony::json::PartialJson::default();
+    let mut parsed_escaped = None;
+    let escaped_allocs = allocations_during(|| {
+        parsed_escaped = Some(
+            parser
+                .parse(black_box(&escaped), true)
+                .expect("valid unicode escapes"),
+        );
+    });
+    let mut parsed_plain = None;
+    let plain_allocs = allocations_during(|| {
+        parsed_plain = Some(
+            parser
+                .parse(black_box(&plain), true)
+                .expect("plain unicode string"),
+        );
+    });
+    let (value, consumed) = parsed_escaped.expect("parsed escaped");
+    assert_eq!(consumed, escaped.len());
+    assert_eq!(value, json!(decoded));
+    assert_eq!(parsed_plain.expect("parsed plain").0, value);
+    assert_eq!(
+        escaped_allocs, plain_allocs,
+        "64 \\uXXXX units allocated {escaped_allocs} times vs {plain_allocs} for the plain string"
+    );
+}

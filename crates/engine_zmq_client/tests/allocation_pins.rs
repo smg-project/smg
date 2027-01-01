@@ -319,3 +319,36 @@ fn choice_as_grammar_allocates_once() {
         assert_eq!(grammar.capacity(), grammar.len(), "{label}");
     }
 }
+
+#[test]
+fn kv_transfer_remote_prefill_flag_check_allocates_nothing() {
+    use engine_zmq_client::protocol::vllm::kv_transfer_json_has_remote_prefill;
+
+    let blocks: Vec<u32> = (0..2_000).collect();
+    let decode = serde_json::json!({
+        "do_remote_prefill": true,
+        "do_remote_decode": false,
+        "remote_host": "10.0.0.1",
+        "remote_port": 5600,
+        "remote_engine_id": "prefill-0\nline",
+        "remote_block_ids": blocks,
+    })
+    .to_string();
+    let prefill = r#"{"do_remote_decode":true,"do_remote_prefill":false}"#;
+
+    let (is_decode, allocs_decode) =
+        allocations_during(|| kv_transfer_json_has_remote_prefill(&decode));
+    assert!(is_decode);
+    assert_eq!(
+        allocs_decode, 0,
+        "PD decode JSON flag scan must not allocate"
+    );
+
+    let (is_prefill, allocs_prefill) =
+        allocations_during(|| kv_transfer_json_has_remote_prefill(prefill));
+    assert!(!is_prefill);
+    assert_eq!(
+        allocs_prefill, 0,
+        "PD prefill JSON flag scan must not allocate"
+    );
+}

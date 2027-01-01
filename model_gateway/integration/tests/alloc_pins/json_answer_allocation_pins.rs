@@ -2,14 +2,8 @@
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
 )]
-#![expect(
-    unsafe_code,
-    reason = "a counting global allocator is the only way to see what an answer allocated"
-)]
 
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
@@ -23,39 +17,7 @@ use axum::{
 use serde::Serialize;
 use smg::routers::common::json_response;
 
-thread_local! {
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
-fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
-    let before = CALLS.with(Cell::get);
-    let out = work();
-    (out, CALLS.with(Cell::get) - before)
-}
+use crate::allocations_during;
 
 #[derive(Serialize)]
 struct Completion {

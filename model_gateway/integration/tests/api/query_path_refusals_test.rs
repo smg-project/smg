@@ -49,7 +49,7 @@ async fn send(
 
 #[tokio::test]
 async fn the_public_routes_refuse_a_bad_path_segment_or_query_string_in_the_envelope() {
-    let ctx = AppTestContext::new(vec![worker(18132)]).await;
+    let ctx = AppTestContext::new(vec![worker(0)]).await;
     let app = ctx.create_app();
     for (uri, param) in [
         ("/v1/models/%ff", "id"),
