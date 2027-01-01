@@ -8,9 +8,11 @@ import dataclasses
 import enum
 import gc
 import importlib.util
+import inspect
 import json
 import logging
 import pickle
+import signal
 import sys
 import threading
 import time
@@ -1399,6 +1401,26 @@ def test_concurrent_mutually_reentrant_validators_reject_deadlock_and_roll_back(
     assert start_defaults._ACTIVE.locks == {}
 
 
+def _assert_rlock_unowned(lock) -> None:
+    probe: list[bool] = []
+
+    def try_acquire() -> None:
+        got = lock.acquire(blocking=False)
+        if got:
+            try:
+                probe.append(True)
+            finally:
+                lock.release()
+        else:
+            probe.append(False)
+
+    helper = threading.Thread(target=try_acquire, daemon=True)
+    helper.start()
+    helper.join(timeout=5.0)
+    assert not helper.is_alive()
+    assert probe == [True]
+
+
 def test_interrupted_lock_handoff_releases_arg_lock(monkeypatch):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
@@ -1463,30 +1485,41 @@ def test_interrupted_lock_handoff_releases_arg_lock(monkeypatch):
             release_t1.set()
 
     coordinator = threading.Thread(target=coordinate, daemon=True)
+    orig_lock = None
+    prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        t1.start()
-        assert t1_entered.wait(timeout=5.0)
-        coordinator.start()
-        with pytest.raises(KeyboardInterrupt):
-            start_defaults.apply_start_defaults(args)
-        coordinator.join(timeout=5.0)
-        t1.join(timeout=5.0)
-        t2.join(timeout=1.0)
-        assert not coordinator.is_alive()
-        assert coord_errors == []
-        assert not t1.is_alive()
-        assert not t2.is_alive()
-    finally:
-        release_t1.set()
-        if t2.is_alive():
-            if (leaked := start_defaults._ARG_LOCKS.get(id(args))) is not None:
-                with suppress(RuntimeError):
-                    leaked.lock.release()
-            t2.join(timeout=2.0)
-        if coordinator.ident is not None:
+        try:
+            t1.start()
+            assert t1_entered.wait(timeout=5.0)
+            orig_lock = start_defaults._ARG_LOCKS[id(args)].lock
+            coordinator.start()
+            with pytest.raises(KeyboardInterrupt):
+                start_defaults.apply_start_defaults(args)
             coordinator.join(timeout=5.0)
-        if t1.ident is not None:
             t1.join(timeout=5.0)
+            t2.join(timeout=1.0)
+            assert not coordinator.is_alive()
+            assert coord_errors == []
+            assert not t1.is_alive()
+            assert not t2.is_alive()
+            _assert_rlock_unowned(orig_lock)
+        finally:
+            ready_to_interrupt.clear()
+            release_t1.set()
+            if orig_lock is not None:
+                with suppress(RuntimeError):
+                    orig_lock.release()
+            if t2.is_alive():
+                if (leaked := start_defaults._ARG_LOCKS.get(id(args))) is not None:
+                    with suppress(RuntimeError):
+                        leaked.lock.release()
+                t2.join(timeout=2.0)
+            if coordinator.ident is not None:
+                coordinator.join(timeout=5.0)
+            if t1.ident is not None:
+                t1.join(timeout=5.0)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
 
     assert t1_errors == []
     assert t2_errors == []
@@ -1496,6 +1529,60 @@ def test_interrupted_lock_handoff_releases_arg_lock(monkeypatch):
     assert start_defaults._ARG_LOCKS == {}
     assert start_defaults._ACTIVE.pending == {}
     assert start_defaults._ACTIVE.locks == {}
+
+
+def test_nested_arg_lock_interrupt_after_acquire_releases_lock(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    args_a = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    args_b = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    arg_lock_code = inspect.unwrap(start_defaults._arg_lock).__code__
+    triggered = False
+    nested_lock = None
+
+    def trace(frame, event, _arg):
+        nonlocal triggered, nested_lock
+        if (
+            event == "line"
+            and not triggered
+            and frame.f_code is arg_lock_code
+            and frame.f_locals.get("args") is args_b
+            and frame.f_locals.get("acquired") is True
+        ):
+            triggered = True
+            nested_lock = frame.f_locals["slot"].lock
+            raise KeyboardInterrupt
+        return None if triggered else trace
+
+    def validate_a() -> None:
+        prev_trace = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            start_defaults.apply_start_defaults(args_b)
+        finally:
+            sys.settrace(prev_trace)
+
+    args_a.validate_prefill_delay = validate_a
+
+    with pytest.raises(KeyboardInterrupt):
+        start_defaults.apply_start_defaults(args_a)
+
+    assert triggered
+    assert nested_lock is not None
+    try:
+        _assert_rlock_unowned(nested_lock)
+    finally:
+        with suppress(RuntimeError):
+            nested_lock.release()
+
+    assert args_a.prefill_decode_interval is None
+    assert args_b.prefill_decode_interval is None
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+    assert start_defaults.apply_start_defaults(args_b) == {"prefill_decode_interval": 2}
 
 
 def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):

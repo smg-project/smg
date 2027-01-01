@@ -214,21 +214,24 @@ def _arg_lock(args: Any) -> Iterator[None]:
         # can form; a nested call fails fast even when the holder would have finished.
         nested = bool(_ACTIVE.locks) and key not in _ACTIVE.locks
         if nested:
+            acquired = False
             try:
-                acquired = slot.lock.acquire(blocking=False)
-            except BaseException:
-                with suppress(RuntimeError):
-                    slot.lock.release()
-                raise
-            if not acquired:
-                raise RuntimeError(
-                    "Concurrent start-default preparation rejected contended nested argument lock"
-                )
-            try:
+                try:
+                    acquired = slot.lock.acquire(blocking=False)
+                except BaseException:
+                    if not acquired:
+                        with suppress(RuntimeError):
+                            slot.lock.release()
+                    raise
+                if not acquired:
+                    raise RuntimeError(
+                        "Concurrent start-default preparation rejected contended nested argument lock"
+                    )
                 with _held_arg_lock(key):
                     yield
             finally:
-                slot.lock.release()
+                if acquired:
+                    slot.lock.release()
         else:
             with slot.lock, _held_arg_lock(key):
                 yield
