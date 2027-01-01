@@ -2078,10 +2078,16 @@ impl Tree {
 
     const PURGE_PASSES: usize = 3;
 
-    /// Only where it reads zero: an insert may have counted since the purge read the count.
+    /// Drops a zeroed count row alongside its root row in `ensure_root_rows_cold` lock order.
     fn drop_count_at_zero(&self, tenant_id: &TenantId) {
         self.tenant_char_count.remove_if(tenant_id, |key, count| {
             if *count == 0 {
+                self.root
+                    .tenant_last_access_time
+                    .remove_if(tenant_id.as_ref(), |root_key, _| {
+                        self.root_tenants.remove(root_key.slot());
+                        true
+                    });
                 self.root_tenants.remove(key.slot());
                 true
             } else {

@@ -8954,6 +8954,8 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+#[path = "root_orphan_tests.rs"]
+mod root_orphan_tests;
 
 #[test]
 fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix() {
