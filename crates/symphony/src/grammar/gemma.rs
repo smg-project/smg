@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use super::{
     repeated,
-    schema::{joined, joined_nodes, keyword, shape, Definitions, Required, NODES},
+    schema::{
+        is_closed_empty_root, joined, joined_nodes, keyword, shape, Definitions, Required, NODES,
+    },
     CallMarkers, Count, Grammar, Tag,
 };
 use crate::gemma::Spelling;
@@ -80,7 +82,11 @@ impl Ends<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_members();
+            return if is_closed_empty_root(schema, definitions) {
+                Grammar::ConstString(String::new())
+            } else {
+                self.any_members()
+            };
         };
         let required: Vec<&str> = keyword(schema, target, "required")
             .and_then(Value::as_array)

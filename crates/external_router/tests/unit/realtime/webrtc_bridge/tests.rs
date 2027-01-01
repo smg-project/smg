@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
 use crate::test_support::{
-    answering, http_client,
+    answering, counting_alloc, http_client,
     realtime_frames::{
         DELTA_FRAME, ERROR_FRAME, PLAIN_ERROR_FRAME, RELAYED_ERROR_FRAME,
         RELAYED_TRANSCRIPTION_FAILED_FRAME, TRANSCRIPTION_FAILED_FRAME,
@@ -610,4 +610,170 @@ async fn dropped_upstream_error_still_logs_event_type_when_buffer_is_full() {
     assert!(logs_contain(
         "Pending-to-client buffer full, dropping message"
     ));
+}
+
+fn dummy_channel_id() -> ChannelId {
+    RtcConfig::new()
+        .build(Instant::now())
+        .direct_api()
+        .create_data_channel(str0m::channel::ChannelConfig::default())
+}
+
+fn text_channel_data(id: ChannelId, payload: &str) -> ChannelData {
+    ChannelData {
+        id,
+        binary: false,
+        data: payload.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn extract_event_type_avoids_dom_allocations_on_large_audio_frames() {
+    use serde::Deserializer;
+
+    let audio = "A".repeat(64 * 1024);
+    let type_first = format!(r#"{{"type":"input_audio_buffer.append","audio":"{audio}"}}"#);
+    let audio_first = format!(r#"{{"audio":"{audio}","type":"input_audio_buffer.append"}}"#);
+    let missing_type = format!(r#"{{"audio":"{audio}"}}"#);
+
+    for (label, payload, expected) in [
+        (
+            "type_first",
+            type_first.as_str(),
+            Some("input_audio_buffer.append"),
+        ),
+        (
+            "audio_first",
+            audio_first.as_str(),
+            Some("input_audio_buffer.append"),
+        ),
+        ("missing_type", missing_type.as_str(), None),
+    ] {
+        let calls_before = counting_alloc::calls();
+        let bytes_before = counting_alloc::bytes();
+        let got = extract_event_type(payload);
+        let calls = counting_alloc::calls() - calls_before;
+        let bytes = counting_alloc::bytes() - bytes_before;
+        assert_eq!(got.as_deref(), expected, "{label}");
+        assert!(
+            matches!(got, None | Some(Cow::Borrowed(_))),
+            "{label}: expected borrowed event type, got {got:?}"
+        );
+        assert_eq!(
+            (calls, bytes),
+            (0, 0),
+            "{label}: extract_event_type allocated {calls} times ({bytes} bytes)"
+        );
+    }
+
+    let nested_session = format!(
+        r#"{{"type":"session.update","session":{{"instructions":"line1\nline2","tools":[{{"type":"function","name":"lookup"}}],"blob":"{audio}"}}}}"#
+    );
+    let escaped = format!(r#"{{"type":"custom\u0020event","audio":"{audio}"}}"#);
+    let non_string_type = format!(r#"{{"type":123,"audio":"{audio}"}}"#);
+    let invalid_json = format!(r#"{{"type":"error","audio":"{audio}""#);
+
+    for (label, payload, expected) in [
+        (
+            "nested_session",
+            nested_session.as_str(),
+            Some("session.update"),
+        ),
+        ("escaped", escaped.as_str(), Some("custom event")),
+        ("non_string_type", non_string_type.as_str(), None),
+        ("invalid_json", invalid_json.as_str(), None),
+    ] {
+        let bytes_before = counting_alloc::bytes();
+        let got = extract_event_type(payload);
+        let bytes = counting_alloc::bytes() - bytes_before;
+        assert_eq!(got.as_deref(), expected, "{label}");
+        assert!(
+            bytes < 256,
+            "{label}: must not allocate the 64 KiB payload (allocated {bytes} bytes)"
+        );
+    }
+
+    assert_eq!(
+        extract_event_type(r#"{"type":"first","type":"second"}"#).as_deref(),
+        Some("second")
+    );
+    let err = serde_json::Deserializer::from_str("[]")
+        .deserialize_map(EventTypeVisitor)
+        .unwrap_err();
+    assert!(err.to_string().contains("a JSON object"), "{err}");
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn log_data_channel_preserves_event_type_extraction_across_valid_and_invalid_frames() {
+    let id = dummy_channel_id();
+    let valid_cases = [
+        (
+            r#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#,
+            "input_audio_buffer.append",
+        ),
+        (
+            r#"{"type":"session.created","session":{}}"#,
+            "session.created",
+        ),
+        (r#"{"audio":"AAAA","type":"error"}"#, "error"),
+        (
+            r#"{"type":"custom\u0020event","payload":1}"#,
+            "custom event",
+        ),
+        (r#"{"type":"response.cancel"}"#, "response.cancel"),
+    ];
+    for (payload, expected_type) in valid_cases {
+        let frame = text_channel_data(id, payload);
+        log_data_channel("call-valid", &frame, "Client→Upstream");
+        assert!(
+            logs_contain(&format!("event_type=\"{expected_type}\"")),
+            "expected log line with event_type={expected_type:?} for payload {payload}"
+        );
+    }
+
+    let invalid_cases = [
+        r#"{"audio":"AAAA"}"#,
+        r#"{"type":42}"#,
+        r#"{"type":null}"#,
+        r#"{"type":["session.created"]}"#,
+        r#"["session.created"]"#,
+        r#""session.created""#,
+        "not-json",
+        r#"{"type":"error", broken}"#,
+        r#"{"type":"error"} trailing"#,
+    ];
+    for (idx, payload) in invalid_cases.iter().enumerate() {
+        let call_id = format!("call-invalid-{idx}");
+        let frame = text_channel_data(id, payload);
+        log_data_channel(&call_id, &frame, "Client→Upstream");
+        logs_assert(|lines: &[&str]| {
+            let found = lines.iter().any(|line| {
+                line.contains(&format!("call_id=\"{call_id}\""))
+                    && line.contains("Client→Upstream (non-JSON or missing type)")
+            });
+            if !found {
+                return Err(format!(
+                    "expected missing-type log for {payload} ({call_id}) in {lines:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    let binary = ChannelData {
+        id,
+        binary: true,
+        data: vec![1, 2, 3, 4],
+    };
+    log_data_channel("call-binary", &binary, "Client→Upstream");
+    assert!(logs_contain("Client→Upstream binary"));
+
+    let bad_utf8 = ChannelData {
+        id,
+        binary: false,
+        data: vec![0xff, 0xfe],
+    };
+    log_data_channel("call-bad-utf8", &bad_utf8, "Client→Upstream");
+    assert!(!logs_contain("call_id=\"call-bad-utf8\""));
 }
