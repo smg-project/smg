@@ -1719,7 +1719,8 @@ async fn run_rank_until_with_kv(
                 let namespace = match request_namespace(&request) {
                     Ok(namespace) => namespace,
                     Err(message) => {
-                        admitter.send_direct(terminal_batch_with_error(
+                        let sink = admitter.admit(&request_id, None);
+                        let _ = sink.send(terminal_batch_with_error(
                             engine_index,
                             request_id,
                             EngineCoreFinishReason::Error,
@@ -5365,6 +5366,35 @@ mod tests {
                 .expect("batch within 10s")
                 .expect("output loop open")
                 .expect("batch ok")
+        }
+
+        async fn probe_utility(&mut self, call_id: i64, method: &str) {
+            let (frame, payload) = VllmProtocol::encode_utility(call_id, method, &[])
+                .expect("encode utility")
+                .expect("vllm utility supported");
+            send_message(
+                &mut self.input,
+                &self.engine_id,
+                frame,
+                payload.into(),
+                Vec::new(),
+            )
+            .await
+            .expect("send utility");
+            let batch = self.recv_batch().await;
+            assert!(
+                batch.outputs.is_empty() && batch.finished_request_ids.is_empty(),
+                "{method}: unexpected request output before utility reply: outputs={:?} finished={:?}",
+                batch.outputs,
+                batch.finished_request_ids
+            );
+            let reply = batch.utility.expect("utility reply");
+            assert_eq!(reply.call_id, call_id, "{method}: mismatched call_id");
+            assert!(
+                matches!(reply.outcome, Err(ref msg) if msg.contains("no such method")),
+                "{method}: unexpected utility outcome: {:?}",
+                reply.outcome
+            );
         }
 
         async fn finish_sentinel(&mut self, id: &str, prompt: &[u32]) -> Vec<RawBatch> {
@@ -16417,9 +16447,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn malformed_raw_media_add_returns_validation_error_before_engine() {
-        let (mut rank, engine) = start_rank(linear_cfg(false, 0.0), 4_742, None).await;
+    async fn send_malformed_raw_media_add(rank: &mut RawRank, id: &str, prompt: &[u32]) {
         let map = |entries: Vec<(&str, OpaqueValue)>| {
             OpaqueValue::Map(
                 entries
@@ -16452,8 +16480,8 @@ mod tests {
             ]),
         ]);
         let req = EngineCoreRequest {
-            request_id: "raw-bad".to_string(),
-            prompt_token_ids: Some((1..=10).collect()),
+            request_id: id.to_string(),
+            prompt_token_ids: Some(prompt.to_vec()),
             mm_features: Some(MmFeaturesPayload::Raw(mixed)),
             sampling_params: Some(EngineCoreSamplingParams {
                 max_tokens: 1,
@@ -16471,6 +16499,13 @@ mod tests {
         )
         .await
         .expect("send add");
+    }
+
+    #[tokio::test]
+    async fn malformed_raw_media_add_returns_validation_error_before_engine() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        let (mut rank, engine) = start_rank(linear_cfg(true, 0.0), 4_742, None).await;
+        send_malformed_raw_media_add(&mut rank, "raw-bad", &prompt).await;
         let batch = rank.recv_batch().await;
         assert_eq!(batch.outputs.len(), 1);
         let out = &batch.outputs[0];
@@ -16491,9 +16526,81 @@ mod tests {
         assert_eq!(engine.load().num_cached_blocks, 0);
         assert_eq!(engine.load().num_kv_batches, 0);
 
-        let ok = run_req(&mut rank, "raw-after-bad", &(1..=10).collect::<Vec<_>>(), 1).await;
+        let ok = run_req(&mut rank, "raw-after-bad", &prompt, 1).await;
         assert!(ok
             .iter()
             .all(|b| b.outputs.iter().all(|o| o.error.is_none())));
+        assert_eq!(engine.load().num_cached_blocks, 1);
+        assert_eq!(engine.load().num_kv_batches, 1);
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_cancels_queued_malformed_raw_media_validation_error_under_step_ms() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        let step_cfg = |step_ms: u64| {
+            let mut cfg = linear_cfg(true, 0.0);
+            cfg.zmq_step_ms = step_ms;
+            cfg
+        };
+
+        let (mut rank, engine) = start_rank(step_cfg(60_000), 4_743, None).await;
+        let name = "zmq:4743";
+        send_malformed_raw_media_add(&mut rank, "raw-bad-abort", &prompt).await;
+        rank.probe_utility(1, "probe_raw_bad_queued").await;
+        assert_eq!(
+            rank_output_counts(name).expect("counts").read(),
+            (0, 0),
+            "malformed raw abort: queued rejection must not push before step"
+        );
+        rank.abort(&["raw-bad-abort"]).await;
+        rank.probe_utility(2, "probe_raw_bad_aborted").await;
+        assert_eq!(
+            rank_output_counts(name).expect("counts").read(),
+            (0, 0),
+            "malformed raw abort: aborted rejection must push zero outputs"
+        );
+        assert_eq!(engine.load().num_cached_blocks, 0);
+        assert_eq!(engine.load().num_kv_batches, 0);
+        rank.drain_shutdown().await;
+
+        let (mut retry_rank, retry_engine) = start_rank(step_cfg(1_000), 4_744, None).await;
+        send_malformed_raw_media_add(&mut retry_rank, "raw-retry", &prompt).await;
+        retry_rank.probe_utility(3, "probe_raw_retry_queued").await;
+        retry_rank.abort(&["raw-retry"]).await;
+        retry_rank.probe_utility(4, "probe_raw_retry_aborted").await;
+        let retried = retry_rank.finish_sentinel("raw-retry", &prompt).await;
+        assert_only_id(&retried, "raw-retry", "malformed raw same-id retry");
+        assert!(retried.iter().all(|b| {
+            b.finished_request_ids.is_empty()
+                && b.outputs.iter().all(|o| {
+                    o.error.is_none() && o.finish_reason != Some(EngineCoreFinishReason::Error)
+                })
+        }));
+        assert!(retried
+            .iter()
+            .any(|b| b.outputs.iter().any(|o| !o.new_token_ids.is_empty())));
+        assert_eq!(retry_engine.load().num_cached_blocks, 1);
+        assert_eq!(retry_engine.load().num_kv_batches, 1);
+
+        let (mut kept_rank, kept_engine) = start_rank(step_cfg(50), 4_745, None).await;
+        kept_rank.abort(&["raw-bad-kept"]).await;
+        send_malformed_raw_media_add(&mut kept_rank, "raw-bad-kept", &prompt).await;
+        let batch = kept_rank.recv_batch().await;
+        assert_eq!(batch.outputs.len(), 1);
+        let out = &batch.outputs[0];
+        assert_eq!(out.request_id.as_str(), "raw-bad-kept");
+        assert!(out.new_token_ids.is_empty());
+        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Error));
+        assert_eq!(batch.finished_request_ids, vec!["raw-bad-kept"]);
+        assert_eq!(
+            out.error.as_deref(),
+            Some(&want_request_error(
+                "validation_error",
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+                false,
+            ))
+        );
+        assert_eq!(kept_engine.load().num_cached_blocks, 0);
+        assert_eq!(kept_engine.load().num_kv_batches, 0);
     }
 }
