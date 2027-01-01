@@ -311,6 +311,11 @@ async fn submit(
             return Err(status);
         }
     };
+    let probe = if state.model.log_stats == Some(false) {
+        PrefillProbe::armed(Instant::now())
+    } else {
+        PrefillProbe::default()
+    };
     let rank = subs
         .iter()
         .find(|sub| sub.index() == 0)
@@ -322,11 +327,6 @@ async fn submit(
         .shared
         .loads
         .submitted_queued(rank, &request_id, queued);
-    let probe = if state.model.log_stats == Some(false) {
-        PrefillProbe::armed(Instant::now())
-    } else {
-        PrefillProbe::default()
-    };
     let loads = PendingGuard::new(Arc::clone(state), &request_id);
     let metrics = state.shared.metrics.request(
         arrival,

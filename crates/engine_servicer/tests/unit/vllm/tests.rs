@@ -8141,6 +8141,75 @@ async fn prefill_throughput_falls_back_to_servicer_probe_when_scheduled_event_is
         .expect("clean stop");
 }
 
+#[tokio::test]
+async fn fallback_prefill_probe_arms_before_submitted_queued_lock_wait() {
+    use std::sync::mpsc;
+
+    let mut off_model = model_info();
+    off_model.log_stats = Some(false);
+    let mut h = harness(off_model, None).await;
+    let loads = &h.server.state.shared.loads;
+
+    for id in ["lock-1", "lock-2"] {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let state = Arc::clone(&h.server.state);
+        let holder = std::thread::spawn(move || {
+            let _guard = state.shared.loads.lock_for_test();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let req_fut = h.client.generate(generate_request(id, true, Vec::new()));
+        let release_fut = async {
+            wait_until(|| h.server.active_requests() == 1).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            release_tx.send(()).unwrap();
+        };
+        let (response, ()) = tokio::join!(req_fut, release_fut);
+        holder.join().unwrap();
+
+        let mut stream = response.unwrap().into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.5,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    new_token_ids: vec![10],
+                    finish_reason: Some(EngineCoreFinishReason::Length),
+                    prefill_stats: Some(PrefillStats {
+                        num_prompt_tokens: 3,
+                        num_cached_tokens: 0,
+                        num_computed_tokens: 3,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                scheduler_stats: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        while stream.message().bounded().await.unwrap().is_some() {}
+        wait_until(|| h.server.active_requests() == 0 && loads.pending() == 0).await;
+    }
+
+    assert_eq!(
+        loads.prefill_samples(0),
+        2,
+        "tracker lock wait must not shorten the fallback prefill interval"
+    );
+    let rate = loads
+        .estimate(0, 0)
+        .prefill_throughput
+        .expect("fallback probe calibrates prefill_throughput across lock wait");
+    assert!(rate > 0.0 && rate <= 100.0, "{rate} tokens per second");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 #[tokio::test(start_paused = true)]
 async fn log_stats_false_returns_immediately_from_log_engine_stats() {
     let dir = tempfile::tempdir().unwrap();
@@ -8317,8 +8386,8 @@ async fn pd_decode_local_tail_is_not_double_discounted_by_remote_prefill_hit_rat
                     finish_reason: Some(EngineCoreFinishReason::Stop),
                     prefill_stats: Some(PrefillStats {
                         num_prompt_tokens: 600,
-                        num_cached_tokens: 597,
-                        num_computed_tokens: 3,
+                        num_cached_tokens: 590,
+                        num_computed_tokens: 10,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -8368,7 +8437,7 @@ async fn pd_decode_local_tail_is_not_double_discounted_by_remote_prefill_hit_rat
             .unwrap()
             .into_inner();
         assert!(
-            (loads.loads[0].cache_hit_rate - 597.0 / 600.0).abs() < 1e-9,
+            (loads.loads[0].cache_hit_rate - 590.0 / 600.0).abs() < 1e-9,
             "log_stats={log_stats:?}: {:?}",
             loads.loads[0]
         );

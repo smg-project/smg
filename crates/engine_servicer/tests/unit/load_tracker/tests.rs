@@ -94,12 +94,12 @@ fn uncached_queued_tokens_are_exempt_from_cache_hit_discount() {
     let now = Instant::now();
     tracker.first_output(0, "prev", 600, 597);
     tracker.submitted_queued(0, &Arc::from("pd-tail"), QueuedTokens::Uncached(3));
-    tracker.submitted_queued(0, &Arc::from("full-prompt"), QueuedTokens::Prompt(600));
+    tracker.submitted_queued(0, &Arc::from("full-prompt"), QueuedTokens::Prompt(1_200));
 
     let youngest = tracker.estimate_at(0, 1, now);
     assert!((youngest.cache_hit_rate - 597.0 / 600.0).abs() < 1e-9);
-    assert_eq!(youngest.queued_token_work, 3);
-    assert_eq!(tracker.estimate_at(0, 2, now).queued_token_work, 6);
+    assert_eq!(youngest.queued_token_work, 6);
+    assert_eq!(tracker.estimate_at(0, 2, now).queued_token_work, 9);
 
     tracker.finished("full-prompt");
     assert_eq!(tracker.estimate_at(0, 1, now).queued_token_work, 3);

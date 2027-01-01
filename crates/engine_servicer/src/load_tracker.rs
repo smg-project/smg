@@ -397,6 +397,11 @@ impl LoadTracker {
             .get(&rank)
             .map_or(0, |figures| figures.prefills.len())
     }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> impl Drop + '_ {
+        self.lock()
+    }
 }
 
 /// The interval holds more than the prefill (wire hops, queue, bootstrap, KV transfer), so the
