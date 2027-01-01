@@ -3538,14 +3538,28 @@ async fn a_delete_of_a_queued_plain_worker_post_whose_entry_another_job_took_sti
 async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
     use http::StatusCode;
     use serde_json::json;
+    use smg_worker::registry::{RemoteWorkerState, WorkerOrigin};
 
     use crate::{
-        app_context::testing::live_app_context, workflow::steps::shared::registration_hold,
+        app_context::testing::live_app_context, routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::steps::shared::registration_hold,
     };
 
-    for (case, info_body, hold_suffix) in [
-        ("single worker", json!({}), ""),
-        ("dp group", json!({ "dp_size": 2 }), "@0"),
+    for (case, info_body, hold_suffix, adopter) in [
+        ("single worker", json!({}), "", None),
+        ("dp group", json!({ "dp_size": 2 }), "@0", None),
+        (
+            "dp group with mesh import adopting reserved id",
+            json!({ "dp_size": 2 }),
+            "@0",
+            Some(WorkerOrigin::Mesh),
+        ),
+        (
+            "dp group with local worker adopting reserved id",
+            json!({ "dp_size": 2 }),
+            "@0",
+            Some(WorkerOrigin::Local),
+        ),
     ] {
         let context = live_app_context();
         let queue = context.worker_job_queue.get().expect("the queue is set");
@@ -3583,6 +3597,38 @@ async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
                 !standing_at(&context, &base).is_empty(),
                 "{case}: POST published its worker(s) before cancellation ran"
             );
+            match adopter {
+                None => {}
+                Some(WorkerOrigin::Mesh) => {
+                    context
+                        .worker_registry
+                        .on_remote_worker_state(&RemoteWorkerState {
+                            worker_id: "peer-plain".to_string(),
+                            model_id: "m".to_string(),
+                            url: base.clone(),
+                            health: true,
+                            version: 1,
+                            spec: Vec::new(),
+                        });
+                    assert_eq!(
+                        context.worker_registry.origin_of(&id),
+                        Some(WorkerOrigin::Mesh),
+                        "{case}: plain mesh import adopted the DP group's reserved id"
+                    );
+                }
+                Some(WorkerOrigin::Local) => {
+                    let adopted = context
+                        .worker_registry
+                        .register(Arc::new(BasicWorkerBuilder::new(base.as_str()).build()))
+                        .expect("local worker adopts the DP group's reserved id");
+                    assert_eq!(adopted, id, "{case}");
+                    assert_eq!(
+                        context.worker_registry.origin_of(&id),
+                        Some(WorkerOrigin::Local),
+                        "{case}: plain local worker adopted the DP group's reserved id"
+                    );
+                }
+            }
             delete_hold.release.notify_one();
         };
         let (deleted, ()) =
@@ -3590,20 +3636,42 @@ async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
         assert!(deleted.is_ok(), "{case}: {deleted:?}");
 
         wait_for_the_jobs_at(&context, &base).await;
-        assert_eq!(
-            standing_at(&context, &base),
-            Vec::<String>::new(),
-            "{case}: DELETE must remove the worker(s) published by its in-flight POST"
-        );
-        assert!(
-            context.worker_registry.get(&id).is_none(),
-            "{case}: worker under the deleted id must be removed"
-        );
-        assert_eq!(
-            context.worker_registry.get_url_by_id(&id),
-            None,
-            "{case}: deleted id must be unbound"
-        );
+        if let Some(origin) = adopter {
+            assert_eq!(
+                standing_at(&context, &base),
+                vec![base.clone()],
+                "{case}: DELETE must remove the DP ranks and keep the adopting worker"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_some(),
+                "{case}: worker adopting the reserved id must stay alive"
+            );
+            assert_eq!(
+                context.worker_registry.origin_of(&id),
+                Some(origin),
+                "{case}: adopting worker origin must be preserved"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id).as_deref(),
+                Some(base.as_str()),
+                "{case}: adopting worker id must stay bound"
+            );
+        } else {
+            assert_eq!(
+                standing_at(&context, &base),
+                Vec::<String>::new(),
+                "{case}: DELETE must remove the worker(s) published by its in-flight POST"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_none(),
+                "{case}: worker under the deleted id must be removed"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id),
+                None,
+                "{case}: deleted id must be unbound"
+            );
+        }
     }
 }
 

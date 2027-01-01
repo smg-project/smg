@@ -1,5 +1,14 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
+use parking_lot::Mutex;
+use smg_worker::registry::WorkerId;
 use wfaas::{EventSubscriber, InMemoryStore, WorkflowEngine};
 
 use super::{
@@ -37,6 +46,32 @@ pub type WasmRegistrationEngine =
 pub type WasmRemovalEngine =
     WorkflowEngine<WasmRemovalWorkflowData, InMemoryStore<WasmRemovalWorkflowData>>;
 
+type PostAcquisitionWaiters = Mutex<HashMap<WorkerId, Vec<Arc<AtomicBool>>>>;
+
+pub(crate) struct PostAcquisitionWatch {
+    waiters: Arc<PostAcquisitionWaiters>,
+    worker_id: WorkerId,
+    acquired: Arc<AtomicBool>,
+}
+
+impl PostAcquisitionWatch {
+    pub(crate) fn acquired(&self) -> bool {
+        self.acquired.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PostAcquisitionWatch {
+    fn drop(&mut self) {
+        let mut waiters = self.waiters.lock();
+        if let Some(flags) = waiters.get_mut(&self.worker_id) {
+            flags.retain(|flag| !Arc::ptr_eq(flag, &self.acquired));
+            if flags.is_empty() {
+                waiters.remove(&self.worker_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkflowEngines {
     pub worker_registration: Arc<WorkerRegistrationEngine>,
@@ -46,6 +81,7 @@ pub struct WorkflowEngines {
     pub tokenizer: Arc<TokenizerEngine>,
     pub wasm_registration: Arc<WasmRegistrationEngine>,
     pub wasm_removal: Arc<WasmRemovalEngine>,
+    post_acquisitions: Arc<PostAcquisitionWaiters>,
 }
 
 impl WorkflowEngines {
@@ -97,9 +133,32 @@ impl WorkflowEngines {
             tokenizer: Arc::new(tokenizer),
             wasm_registration: Arc::new(wasm_registration),
             wasm_removal: Arc::new(wasm_removal),
+            post_acquisitions: Arc::default(),
         };
         engines.start_state_sweepers();
         engines
+    }
+
+    pub(crate) fn watch_post_acquisition(&self, worker_id: &WorkerId) -> PostAcquisitionWatch {
+        let acquired = Arc::new(AtomicBool::new(false));
+        self.post_acquisitions
+            .lock()
+            .entry(worker_id.clone())
+            .or_default()
+            .push(Arc::clone(&acquired));
+        PostAcquisitionWatch {
+            waiters: Arc::clone(&self.post_acquisitions),
+            worker_id: worker_id.clone(),
+            acquired,
+        }
+    }
+
+    pub(crate) fn note_post_acquired(&self, worker_id: &WorkerId) {
+        if let Some(flags) = self.post_acquisitions.lock().get(worker_id) {
+            for flag in flags {
+                flag.store(true, Ordering::Release);
+            }
+        }
     }
 
     /// Waiters clean up only when they find terminal state. Sweepers reclaim it for workflows

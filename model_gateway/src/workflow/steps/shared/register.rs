@@ -235,6 +235,9 @@ fn write_batch(
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
             if let Some(ids) = registered_ids {
                 ids.lock().push(worker_id.clone());
+                if let Some(engines) = app_context.workflow_engines.get() {
+                    engines.note_post_acquired(&worker_id);
+                }
             }
             #[cfg(test)]
             registration_hold::after_register(worker.url());
