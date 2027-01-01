@@ -286,7 +286,8 @@ pub(crate) struct ArmedSlot(Arc<str>, usize);
 pub(crate) struct SinglePoolHold(Arc<SinglePoolHolds>, ArmedSlot);
 
 impl SinglePoolHolds {
-    const SLOTS: usize = 5;
+    const FIRST_PAIR: usize = 3;
+    const SLOTS: usize = Self::FIRST_PAIR + PdWire::COUNT;
 
     fn slot(pool: RoutingPool) -> Option<usize> {
         match pool {
@@ -309,7 +310,7 @@ impl SinglePoolHolds {
 
     #[must_use = "the slot stays counted until it goes to keep or release"]
     pub(crate) fn arm_pair(&self, model: &str, wire: PdWire) -> Option<ArmedSlot> {
-        self.arm_slot(model, PAIR_HOLDS, 3 + wire.index())
+        self.arm_slot(model, PAIR_HOLDS, Self::FIRST_PAIR + wire.index())
     }
 
     fn arm_slot(&self, model: &str, bit: u8, slot: usize) -> Option<ArmedSlot> {
@@ -349,11 +350,17 @@ impl SinglePoolHolds {
     }
 
     pub(crate) fn has_other(&self, model: &str, allowed: RoutingPool) -> bool {
-        Self::slot(allowed).is_some_and(|slot| self.has_other_in(model, SINGLE_HOLDS, 0..3, slot))
+        Self::slot(allowed)
+            .is_some_and(|slot| self.has_other_in(model, SINGLE_HOLDS, 0..Self::FIRST_PAIR, slot))
     }
 
     pub(crate) fn has_other_pair(&self, model: &str, allowed: PdWire) -> bool {
-        self.has_other_in(model, PAIR_HOLDS, 3..Self::SLOTS, 3 + allowed.index())
+        self.has_other_in(
+            model,
+            PAIR_HOLDS,
+            Self::FIRST_PAIR..Self::SLOTS,
+            Self::FIRST_PAIR + allowed.index(),
+        )
     }
 
     fn has_other_in(

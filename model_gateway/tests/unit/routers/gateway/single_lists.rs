@@ -253,10 +253,10 @@ async fn a_quiet_fleet_keeps_gauges_across_leave_and_join_and_places_on_join_eve
     drop(guard_a);
 }
 
-/// Only routers that registered lend lists (failed starts in IGW lend none), pair/external routers
-/// lend none, and an alias takeover lends no list of the other model.
+/// Only routers that registered lend lists (failed starts in IGW lend none); pair routers hand
+/// pools (none for a regular-only model), provider routers hand none, and aliases hand none.
 #[tokio::test(start_paused = true)]
-async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none() {
+async fn only_registered_routers_hand_matching_lists_and_aliases_hand_none() {
     assert_eq!(
         ROUTER_FAMILIES[GRPC_EPD_FAMILY].router,
         router_ids::GRPC_EPD
@@ -1625,6 +1625,56 @@ async fn quiet_pair_model_survives_another_models_join_and_keeps_gauges() {
     );
 }
 
+fn ask_epd_media(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    engine: &'static InProcess,
+    hold: Option<&RequestHold>,
+) -> Result<placement::PlacedPair, placement::EngineMiss> {
+    use smg_grand_central::{
+        engine::{EncodeItems, Identity, MediaCounts, References},
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    let snap = registry.get_canonical_routing_snapshot(MODEL);
+    let pairs = snap.pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
+    let columns = snap.encode_columns(false, false, |_| {
+        let mut offer = EncodeOffer::default();
+        offer.handoff = EncodeHandoff::Rendezvous;
+        offer
+    });
+    let keys = [Identity::plain("img-0")];
+    let mut items = EncodeItems::default();
+    items.keys = &keys;
+    let encode = placement::EncodeAsk {
+        retained: None,
+        generation: &snap,
+        columns,
+        items,
+        media: MediaCounts::default(),
+        references: References::None,
+        kept: None,
+    };
+    placement::pair_and_encoders_by_engine(
+        engine,
+        registry,
+        policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            hold,
+            ..Default::default()
+        },
+        Stated::nothing,
+        Some(encode),
+        |_| {},
+        None,
+    )
+    .map(|(pair, _)| pair)
+}
+
 #[tokio::test(start_paused = true)]
 async fn grpc_epd_keeps_held_encode_request_and_updates_encoder_gauge_across_encoder_leave() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1663,7 +1713,8 @@ async fn grpc_epd_keeps_held_encode_request_and_updates_encoder_gauge_across_enc
     }
 
     let hold = RequestHold::default();
-    assert!(ask_pair(&registry, &policies, MODEL, PdWire::Grpc, Some(&hold)).is_none());
+    assert!(ask_epd_media(&registry, &policies, engine, Some(&hold)).is_err());
+    assert!(hold.waits(), "media EPD request must wait behind full d1");
     let mut wait = Box::pin(placement::turn(hold, &policies).expect("epd request waits"));
     engine.sweep(Instant::now());
     assert_eq!(
@@ -1713,7 +1764,20 @@ async fn grpc_epd_keeps_held_encode_request_and_updates_encoder_gauge_across_enc
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
-    assert!(wait.as_mut().poll(&mut cx).is_ready());
+    let Poll::Ready(Ok(hold)) = wait.as_mut().poll(&mut cx) else {
+        panic!("held EPD request must receive Ready(Ok(hold)) once decode opens");
+    };
+    let retried = ask_epd_media(&registry, &policies, engine, Some(&hold));
+    assert!(
+        matches!(
+            retried,
+            Err(placement::EngineMiss::Pair(ref failure))
+                if matches!(failure.verdict, placement::PlacementFailure::Unavailable)
+        ),
+        "retrying media EPD request after last encoder leaves must return Unavailable"
+    );
+    assert!(!hold.waits());
+    assert!(placement::turn(hold, &policies).is_none());
 }
 
 #[tokio::test]
@@ -1822,6 +1886,24 @@ async fn from_config_in_multi_router_mode_hands_unambiguous_pair_and_epd_lists()
             WorkerType::Decode,
             "mixed-wire",
         ),
+        (
+            "http://127.0.0.1:9755",
+            ConnectionMode::Http,
+            WorkerType::Regular,
+            "both-phases",
+        ),
+        (
+            "grpc://127.0.0.1:9756",
+            ConnectionMode::Grpc,
+            WorkerType::Prefill,
+            "both-phases",
+        ),
+        (
+            "grpc://127.0.0.1:9757",
+            ConnectionMode::Grpc,
+            WorkerType::Decode,
+            "both-phases",
+        ),
     ] {
         reg(wreg, url, mode, role, ModelCard::new(model));
     }
@@ -1845,6 +1927,33 @@ async fn from_config_in_multi_router_mode_hands_unambiguous_pair_and_epd_lists()
         collect("mixed-wire").is_empty(),
         "both HTTP and gRPC pairs standing must withhold Phase::Prefill"
     );
+    assert_eq!(
+        collect("both-phases"),
+        [(Phase::Single, 1), (Phase::Prefill, 2)],
+        "unambiguous single and pair pools on one model must both be handed"
+    );
+
+    let holds = app.policy_registry.single_pool_holds();
+    let single_conflict = holds
+        .arm("both-phases", RoutingPool::GrpcPipelineRegular)
+        .expect("igw tracks single conflicts");
+    assert_eq!(
+        collect("both-phases"),
+        [(Phase::Prefill, 2)],
+        "conflicting single hold must withhold Phase::Single without suppressing Phase::Prefill"
+    );
+    holds.release(single_conflict);
+
+    let pair_conflict = holds
+        .arm_pair("both-phases", PdWire::Http)
+        .expect("igw tracks pair conflicts");
+    assert_eq!(
+        collect("both-phases"),
+        [(Phase::Single, 1)],
+        "conflicting pair hold must withhold Phase::Prefill without suppressing Phase::Single"
+    );
+    holds.release(pair_conflict);
+    assert_eq!(holds.tracked(), (0, 0));
 }
 
 #[test]
@@ -1927,7 +2036,7 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         });
     assert_eq!(off_seen, 1);
 
-    // Provider worker alongside HTTP PD withholds pairs.
+    // Provider worker alongside HTTP PD withholds pairs (verified under Off pairing).
     reg(
         &registry,
         "http://127.0.0.1:9766",
@@ -1942,6 +2051,12 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         WorkerType::Decode,
         ModelCard::new("prov"),
     );
+    let mut prov_before = 0usize;
+    off_gw.single_lists().pools_of("prov", &mut |phase, lists| {
+        assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+        prov_before += 1;
+    });
+    assert_eq!(prov_before, 1, "prov must pair before External joins");
     let ext = BasicWorkerBuilder::new("https://api.example.invalid")
         .connection_mode(ConnectionMode::Http)
         .worker_type(WorkerType::Regular)
@@ -1951,11 +2066,11 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         .health_config(no_health_check())
         .build();
     registry.register(Arc::new(ext)).unwrap();
-    gateway
+    off_gw
         .single_lists()
         .pools_of("prov", &mut |phase, _| panic!("provider handed {phase:?}"));
 
-    // Alias hands nothing; unmounted pair router hands nothing.
+    // Canonical model yields a pair under Off pairing; its alias and unmounted router hand none.
     reg(
         &registry,
         "http://127.0.0.1:9768",
@@ -1970,13 +2085,34 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         WorkerType::Decode,
         ModelCard::new("canon").with_alias("aliased"),
     );
-    gateway
+    let mut canon_seen = 0usize;
+    off_gw
+        .single_lists()
+        .pools_of("canon", &mut |phase, lists| {
+            assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+            canon_seen += 1;
+        });
+    assert_eq!(canon_seen, 1, "canonical model must hand its pair");
+    off_gw
         .single_lists()
         .pools_of("aliased", &mut |phase, _| panic!("alias handed {phase:?}"));
     let unmounted = Gateway::new(Arc::clone(&registry));
     unmounted.try_register(router_ids::HTTP_PD, "HTTP PD", Err("failed".to_owned()));
     unmounted.single_lists().pools_of("canon", &mut |phase, _| {
         panic!("unmounted HTTP_PD handed {phase:?}")
+    });
+
+    // Dropping the PolicyRegistry attached via Weak withholds pair lists instead of defaulting.
+    let dropped_policies = Arc::new(
+        PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Strict),
+    );
+    let dropped_gw =
+        Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&dropped_policies));
+    dropped_gw.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    let dropped_lists = dropped_gw.single_lists();
+    drop((dropped_gw, dropped_policies));
+    dropped_lists.pools_of("canon", &mut |phase, _| {
+        panic!("dropped PolicyRegistry must hand no pair list, got {phase:?}")
     });
 
     // UNKNOWN_MODEL_ID HTTP pair prefers literal "unknown" canonical pair, else global fallback.

@@ -1712,11 +1712,13 @@ impl SingleLists {
         if !http_pools && !grpc_pools {
             return;
         }
-        let mode = self
-            .3
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or_else(Default::default, |p| p.pd_pairing_mode());
+        let mode = match &self.3 {
+            Some(policies) => match policies.upgrade() {
+                Some(policies) => policies.pd_pairing_mode(),
+                None => return,
+            },
+            None => Default::default(),
+        };
         let http = http_pools
             .then(|| {
                 if model == UNKNOWN_MODEL_ID {
