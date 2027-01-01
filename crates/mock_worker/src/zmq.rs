@@ -4763,17 +4763,17 @@ mod tests {
         cfg.role = Some(Role::Prefill);
         cfg.grpc_count = 2;
         cfg.bootstrap_base_port = Some(bootstrap_port - 2 - index);
-        let (engine_fut, engine_errs) =
+        let (rank_fut, rank_errs) =
             with_captured_errors(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
         )]
-        let mut _engine = tokio::spawn(engine_fut);
+        let mut rank = tokio::spawn(rank_fut);
 
         let transport = handshake_watching_rank(
-            &mut _engine,
-            &engine_errs,
+            &mut rank,
+            &rank_errs,
             connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10)),
             "frontend handshake",
         )

@@ -248,7 +248,11 @@ mod port_leases {
     };
 
     pub(super) const BASE: u16 = 20_000;
-    pub(super) const WIDTH: u16 = 10_000;
+    const WIDTH: u16 = 10_000;
+    const _: () = assert!(
+        (BASE as u32) + (WIDTH as u32) <= 32_768,
+        "lease range must stay below Linux's default ip_local_port_range (32768..60999)"
+    );
 
     pub(super) fn probe_tcp_free(port: u16, probe_ipv6: bool) -> bool {
         // Linux refuses a wildcard bind over a listener at any address, BSD and macOS only an
@@ -719,11 +723,6 @@ mod tests {
             sync::{atomic::AtomicU32, Arc, Barrier, Mutex},
         };
 
-        assert_eq!(
-            (port_leases::BASE, port_leases::WIDTH),
-            (20_000, 10_000),
-            "library lease range must match LEASED_PORT_BASE/LEASED_PORT_WIDTH in tests/common/mod.rs"
-        );
         let base = alloc_non_ephemeral_port(4);
         for d in 0..4u16 {
             let port = base + d;

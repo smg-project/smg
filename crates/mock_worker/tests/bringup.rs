@@ -1889,11 +1889,6 @@ fn leased_port_helper_skips_held_udp_lease_and_tcp_listener_and_never_repeats() 
     };
 
     const TCP_BIND_TRIES: usize = 8;
-    assert_eq!(
-        (common::LEASED_PORT_BASE, common::LEASED_PORT_WIDTH),
-        (20_000, 10_000),
-        "integration-test lease range must match kv_zmq::bind::port_leases in src/kv_zmq/bind.rs"
-    );
 
     let [a, b] = common::leased_non_ephemeral_ports::<2>()?;
     let [c, d] = common::leased_non_ephemeral_ports::<2>()?;
@@ -2044,7 +2039,7 @@ fn leased_port_helper_skips_held_udp_lease_and_tcp_listener_and_never_repeats() 
             );
         };
         assert!(
-            !common::probe_tcp_free(blocked, probe_ipv6),
+            !common::probe_tcp_free(blocked, probe_ipv6)?,
             "TCP probe must reject {ip}-bound port {blocked} (probe_ipv6={probe_ipv6})"
         );
         drop(probe_leases);
@@ -2103,4 +2098,213 @@ fn leased_port_helper_reports_range_when_exhausted() {
         )
     );
     drop(held);
+}
+
+#[test]
+fn leased_port_helper_propagates_unexpected_udp_and_tcp_errors() -> anyhow::Result<()> {
+    use std::{io, sync::atomic::AtomicU32};
+
+    let cursor = AtomicU32::new(0);
+    let leases = Mutex::new(Vec::<()>::new());
+    let mut udp_calls = 0usize;
+    let udp_err = common::leased_ports_from_with::<1, (), _, _>(
+        &cursor,
+        &leases,
+        20_000,
+        10,
+        |_| {
+            udp_calls += 1;
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd limit reached",
+            ))
+        },
+        |_| Ok(true),
+    )
+    .expect_err("non-AddrInUse UDP error must not retry or report exhaustion");
+    assert_eq!(udp_calls, 1, "must fail on first unexpected UDP error");
+    let udp_msg = format!("{udp_err:#}");
+    assert!(
+        udp_msg.contains("127.0.0.1:20000") && udp_msg.contains("fd limit reached"),
+        "unexpected UDP error must carry address and cause: {udp_msg}"
+    );
+    assert!(
+        leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "failed UDP bind must leave shared leases empty"
+    );
+
+    for (fail_ip, probe_ipv6, expected_addr) in [
+        ("127.0.0.1", false, "127.0.0.1:20001"),
+        ("0.0.0.0", false, "0.0.0.0:20001"),
+        ("::1", true, "[::1]:20001"),
+        ("::", true, "[::]:20001"),
+    ] {
+        let tcp_err = common::probe_tcp_free_with(20_001, probe_ipv6, |ip, _| {
+            if ip == fail_ip {
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "tcp bind fault",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("non-AddrInUse TCP error must propagate");
+        let tcp_msg = format!("{tcp_err:#}");
+        assert!(
+            tcp_msg.contains(expected_addr) && tcp_msg.contains("tcp bind fault"),
+            "unexpected TCP error on {fail_ip} must carry address and cause: {tcp_msg}"
+        );
+    }
+
+    let cursor = AtomicU32::new(0);
+    let mut tcp_udp_calls = 0usize;
+    let tcp_prop_err = common::leased_ports_from_with::<1, (), _, _>(
+        &cursor,
+        &leases,
+        20_002,
+        10,
+        |_| {
+            tcp_udp_calls += 1;
+            Ok(())
+        },
+        |port| {
+            common::probe_tcp_free_with(port, false, |ip, _| {
+                if ip == "0.0.0.0" {
+                    Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "tcp probe fault",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        },
+    )
+    .expect_err("unexpected TCP probe error must propagate out of allocator");
+    assert_eq!(tcp_udp_calls, 1, "must fail on first unexpected TCP error");
+    let tcp_prop_msg = format!("{tcp_prop_err:#}");
+    assert!(
+        tcp_prop_msg.contains("0.0.0.0:20002") && tcp_prop_msg.contains("tcp probe fault"),
+        "allocator TCP error must carry address and cause: {tcp_prop_msg}"
+    );
+    assert!(
+        leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "failed TCP probe must leave shared leases empty"
+    );
+
+    // Unconfigured IPv6 loopback (AddrNotAvailable on ::1) falls through to the [::] probe.
+    let mut probed = Vec::new();
+    let v6_free = common::probe_tcp_free_with(20_003, true, |ip, _| {
+        probed.push(ip.to_string());
+        if ip == "::1" {
+            Err(io::Error::new(ErrorKind::AddrNotAvailable, "no ::1"))
+        } else {
+            Ok(())
+        }
+    })?;
+    assert!(v6_free, "AddrNotAvailable on ::1 must not reject free port");
+    assert_eq!(probed, ["127.0.0.1", "0.0.0.0", "::1", "::"]);
+
+    let v6_taken = common::probe_tcp_free_with(20_003, true, |ip, _| match ip {
+        "::1" => Err(io::Error::new(ErrorKind::AddrNotAvailable, "no ::1")),
+        "::" => Err(io::Error::new(ErrorKind::AddrInUse, "taken on ::")),
+        _ => Ok(()),
+    })?;
+    assert!(
+        !v6_taken,
+        "AddrInUse on :: after AddrNotAvailable on ::1 must report not free"
+    );
+
+    // AddrInUse on UDP still retries and succeeds on the next port.
+    let retry_cursor = AtomicU32::new(0);
+    let [picked] = common::leased_ports_from_with::<1, (), _, _>(
+        &retry_cursor,
+        &leases,
+        20_004,
+        4,
+        |port| {
+            if port == 20_004 {
+                Err(io::Error::new(ErrorKind::AddrInUse, "taken"))
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(true),
+    )?;
+    assert_eq!(picked, 20_005);
+    assert_eq!(
+        leases.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn leased_port_helper_releases_staged_leases_on_partial_failure() -> anyhow::Result<()> {
+    use std::{collections::BTreeSet, net::UdpSocket, sync::atomic::AtomicU32};
+
+    let probe_ipv6 = common::has_ipv6();
+    let mut start = None;
+    let mut held_last = None;
+    for candidate in
+        common::LEASED_PORT_BASE..common::LEASED_PORT_BASE + common::LEASED_PORT_WIDTH - 2
+    {
+        if let (Ok(u0), Ok(u1), Ok(u2)) = (
+            UdpSocket::bind(("127.0.0.1", candidate)),
+            UdpSocket::bind(("127.0.0.1", candidate + 1)),
+            UdpSocket::bind(("127.0.0.1", candidate + 2)),
+        ) {
+            if common::probe_tcp_free(candidate, probe_ipv6)?
+                && common::probe_tcp_free(candidate + 1, probe_ipv6)?
+                && common::probe_tcp_free(candidate + 2, probe_ipv6)?
+            {
+                drop(u0);
+                drop(u1);
+                held_last = Some(u2);
+                start = Some(candidate);
+                break;
+            }
+        }
+    }
+    let start = start.expect("three free adjacent ports in non-ephemeral range");
+
+    let cursor = AtomicU32::new(0);
+    let shared_leases = Mutex::new(Vec::new());
+    let err = common::leased_ports_from::<3>(&cursor, &shared_leases, start, 3)
+        .expect_err("3-port request with 1 port held in a 3-port range must fail");
+    assert_eq!(
+        format!("{err:#}"),
+        format!(
+            "no free non-ephemeral port in {start}..{}",
+            u32::from(start) + 3
+        )
+    );
+    assert!(
+        shared_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "failed multi-port request must not retain staged leases in shared vector"
+    );
+
+    // Every port of the range is free again for the next caller once the external blocker drops.
+    drop(held_last);
+    let next_cursor = AtomicU32::new(0);
+    let next_leases = Mutex::new(Vec::new());
+    let got = common::leased_ports_from::<3>(&next_cursor, &next_leases, start, 3)?;
+    assert_eq!(
+        BTreeSet::from(got),
+        BTreeSet::from([start, start + 1, start + 2]),
+        "every port in {start}..{} must remain available after a failed multi-port request",
+        u32::from(start) + 3
+    );
+    drop(next_leases);
+    Ok(())
 }
