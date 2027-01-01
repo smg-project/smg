@@ -208,6 +208,21 @@ pub(crate) struct ChunkEnd {
 }
 
 impl ChunkEnd {
+    pub(crate) fn at_chunk(
+        chunk: &ProtoGenerateStreamChunk,
+        completion: u32,
+        tokens: usize,
+    ) -> Self {
+        Self {
+            tokens,
+            prompt: chunk.prompt_tokens(),
+            cached: chunk.cached_tokens(),
+            completion,
+            reasoning: chunk.reasoning_tokens(),
+            predictions: (0, 0),
+        }
+    }
+
     pub(crate) fn input(self) -> (u32, u32) {
         (self.prompt, self.cached)
     }
@@ -232,14 +247,11 @@ impl ChunkEnds {
         if !decoder.rests_string_stops() && !decoder.is_stopped() {
             return None;
         }
-        let mut current = ChunkEnd {
-            tokens: self.latest.tokens + chunk.token_ids().len(),
-            prompt: chunk.prompt_tokens(),
-            cached: chunk.cached_tokens(),
+        let mut current = ChunkEnd::at_chunk(
+            chunk,
             completion,
-            reasoning: chunk.reasoning_tokens(),
-            predictions: (0, 0),
-        };
+            self.latest.tokens + chunk.token_ids().len(),
+        );
         if !decoder.rests_string_stops() {
             return Some(current);
         }
