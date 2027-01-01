@@ -2295,6 +2295,120 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
 }
 
 #[test]
+fn deferred_wake_excludes_expired_local_waiters_and_preserves_already_granted_turns() {
+    let now = Instant::now();
+    let band = BandTerms {
+        bands: (-100, -100),
+        queue_size: 4,
+        queue_timeout_ms: 10,
+        starvation_threshold_ms: 8,
+        limit_percent: 50,
+        queue_order: QueueOrder::BestFit,
+    };
+    let make_spec = || {
+        Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 4,
+                    queue_timeout: Duration::from_millis(10),
+                    ..TERMS
+                },
+                entries: BandEntries::of([band]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        )
+    };
+
+    let spec = make_spec();
+    let tickets = Tickets::default();
+    let pre_granted = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(
+        stands(&tickets, pre_granted),
+        Some(Wait::Now),
+        "turn granted before expiry stands"
+    );
+    assert_eq!(spec.pool().booked.get(), 1);
+
+    let expired_head = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let live_second = held(tickets.admit(
+        &asked(-100, 3),
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(2),
+    ));
+    let rejected = held(tickets.admit(
+        &asked(-100, 4),
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(7),
+    ));
+    assert!(tickets.give_up_deferred(rejected, &spec, now + Duration::from_millis(7)));
+    assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
+
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(11));
+    assert!(
+        tickets.waiter(expired_head).is_none(),
+        "deferred wake must exclude expired local waiter instead of granting a new turn"
+    );
+    assert_eq!(
+        stands(&tickets, live_second),
+        Some(Wait::Now),
+        "non-expired local waiter behind expired head must still receive its aged turn"
+    );
+    assert_eq!(
+        stands(&tickets, pre_granted),
+        Some(Wait::Now),
+        "turn already granted before expiry must stay preserved"
+    );
+    assert!(
+        spec.pool()
+            .ended
+            .borrow()
+            .contains(&(-100, TicketEnd::Waited, Duration::from_millis(10))),
+        "expired local waiter must record TicketEnd::Waited at its deadline"
+    );
+    assert!(tickets.waiting().is_empty());
+
+    let remote_spec = make_spec();
+    let remote_tickets = Tickets::default();
+    let blocker =
+        held(remote_tickets.admit(&asked(-100, 10), remote_spec.pool(), &remote_spec, now));
+    remote_spec.pool().free.set(2);
+    wake(&remote_tickets, ADMISSION, MODEL, remote_spec.pool(), now);
+    assert_eq!(stands(&remote_tickets, blocker), Some(Wait::Now));
+    let remote_ticket = held(remote_tickets.admit(
+        &Asked {
+            gateway: GatewayId(7),
+            ..asked(-100, 11)
+        },
+        remote_spec.pool(),
+        &remote_spec,
+        now,
+    ));
+    let rejected_local = held(remote_tickets.admit(
+        &asked(-100, 12),
+        remote_spec.pool(),
+        &remote_spec,
+        now + Duration::from_millis(7),
+    ));
+    assert!(remote_tickets.give_up_deferred(
+        rejected_local,
+        &remote_spec,
+        now + Duration::from_millis(7),
+    ));
+    remote_tickets.wake_deferred_orders(&remote_spec, now + Duration::from_millis(11));
+    assert_eq!(
+        stands(&remote_tickets, remote_ticket),
+        Some(Wait::Now),
+        "remote gateway waiter keeps controller clock-skew grace window"
+    );
+}
+
+#[test]
 fn ordinary_requeue_reuses_cached_room_without_rooms_lookup() {
     struct CountingRooms {
         spec: Spec,

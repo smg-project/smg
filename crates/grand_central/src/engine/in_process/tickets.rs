@@ -2497,6 +2497,41 @@ impl File {
         });
     }
 
+    #[cold]
+    #[inline(never)]
+    fn expire_local_waiting(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        (order, waiting): (&mut Order, &mut u32),
+        room: &dyn Room,
+        now: Instant,
+    ) {
+        let mut expired = Vec::new();
+        for &(_, id) in order.range(..) {
+            if let Some(ticket) = tickets.get(&id) {
+                if ticket.gateway == GatewayId::LOCAL
+                    && ticket.stands == Stands::Waiting
+                    && now >= ticket.waiter.deadline
+                {
+                    expired.push(id);
+                }
+            }
+        }
+        if expired.is_empty() {
+            return;
+        }
+        for id in expired {
+            let Some(ticket) = tickets.remove(&id) else {
+                continue;
+            };
+            order.leave(&(Reverse(ticket.band), id), &ticket);
+            *waiting = waiting.saturating_sub(1);
+            ticket.ended(room, TicketEnd::Waited, ticket.waiter.deadline);
+        }
+        if order.is_empty() {
+            room.waits(false);
+        }
+    }
+
     fn wake_all<'a, R: Rooms>(
         locked: &mut FileLock<'_>,
         rooms: &'a R,
@@ -2540,6 +2575,9 @@ impl File {
                         to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
                     }
                     return;
+                }
+                if wake == WakeOrders::Deferred {
+                    Self::expire_local_waiting(tickets, (order, waiting), &room, now);
                 }
                 Self::hand_owed_of(&room, |handed, passes| {
                     let prev = order.first().copied();
@@ -2609,6 +2647,24 @@ impl File {
                 });
             }
             for (adm, model, room) in to_refresh {
+                if wake == WakeOrders::Deferred {
+                    let file = &mut **locked;
+                    if let Some(held) = file.held.get_mut(&adm) {
+                        if let Some(order) = held.orders.get_mut(&model) {
+                            Self::expire_local_waiting(
+                                &mut file.tickets,
+                                (order, &mut held.waiting),
+                                &room,
+                                now,
+                            );
+                            if order.is_empty()
+                                && Self::drop_empty_order(held, &mut file.spare_held, &model)
+                            {
+                                Self::drop_empty_held(&mut file.held, &mut file.spare_held, &adm);
+                            }
+                        }
+                    }
+                }
                 let owed = |h: &Handed<'_>, a| {
                     let prev = locked.head_of(&adm, &model);
                     locked.wake(&adm, &model, h, a, under, now);
@@ -2695,7 +2751,7 @@ impl File {
             return None;
         }
         room.unbook_quiet(part, pools);
-        if room.entries().sizes(band) {
+        if room.entries().sizes_tickets() {
             locked.turned.defer_key(&admission, &model);
             return None;
         }

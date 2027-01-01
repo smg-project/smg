@@ -1161,6 +1161,7 @@ async fn standalone_hold_room_rejection_unfiles_best_fit_ticket_without_scanning
         ..RouterConfig::default()
     });
     policies.set_engine(engine_under(&registry, &spec));
+    tokio::task::yield_now().await;
 
     let s0 = ask_sized(&registry, &policies, 6, None).expect("w0 6/10");
     let s1 = ask_sized(&registry, &policies, 6, None).expect("w1 6/10");
@@ -1211,6 +1212,7 @@ async fn standalone_hold_room_rejection_unfiles_best_fit_ticket_without_scanning
         (StatusCode::TOO_MANY_REQUESTS, HOLD_FULL_CODE, Some("1"))
     );
 
+    reads.store(0, Ordering::SeqCst);
     for _ in 0..4 {
         if reads.load(Ordering::SeqCst) > 0 {
             break;
