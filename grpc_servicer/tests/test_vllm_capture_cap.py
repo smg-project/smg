@@ -22,6 +22,7 @@ from smg_grpc_servicer.vllm import capture_cap, launcher_switch, plugin, rust
 from smg_grpc_servicer.vllm.capture_cap import (
     CAPTURE_CAP_ENV,
     DEFAULT_CEILING,
+    Probe,
     apply_capture_cap,
     capture_sizes,
     ceiling_from_setting,
@@ -462,7 +463,9 @@ def python_servicer(monkeypatch, request):
     on GPU runners."""
     monkeypatch.setenv("SMG_VLLM_SERVICER_IMPL", "python")
     if "detect_compute_capability" not in request.node.name:
-        monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: None, raising=False)
+        monkeypatch.setattr(
+            capture_cap, "detect_compute_capability", lambda: Probe(), raising=False
+        )
 
 
 @pytest.fixture
@@ -936,25 +939,27 @@ def test_detect_compute_capability_prefers_vllm_platform_and_rejects_non_cuda(mo
     _install_fake_vllm_platform(
         monkeypatch, is_cuda=True, capability=types.SimpleNamespace(major=9, minor=0)
     )
-    assert capture_cap.detect_compute_capability() == (9, 0)
+    assert capture_cap.detect_compute_capability() == Probe((9, 0))
 
     _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=(10, 0))
-    assert capture_cap.detect_compute_capability() == (10, 0)
+    assert capture_cap.detect_compute_capability() == Probe((10, 0))
 
     _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=(8, 0))
-    assert capture_cap.detect_compute_capability() == (8, 0)
+    assert capture_cap.detect_compute_capability() == Probe((8, 0))
 
     _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=None)
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe()
 
     # Non-CUDA vLLM platforms (ROCm/CPU/TPU) must never fall through to torch.cuda.
     _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=(9, 4))
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe(None, None, True)
 
     _install_fake_vllm_platform(
         monkeypatch, is_cuda=True, capability=None, error=RuntimeError("nvml failed")
     )
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe(
+        None, "GPU probe failed (RuntimeError: nvml failed)", False
+    )
 
 
 def test_detect_compute_capability_falls_back_to_loaded_torch_cuda_excluding_rocm(monkeypatch):
@@ -964,28 +969,32 @@ def test_detect_compute_capability_falls_back_to_loaded_torch_cuda_excluding_roc
     monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
 
     monkeypatch.delitem(sys.modules, "torch", raising=False)
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe()
 
     _install_fake_torch(monkeypatch, hip=None, available=True, capability=(9, 0))
-    assert capture_cap.detect_compute_capability() == (9, 0)
+    assert capture_cap.detect_compute_capability() == Probe((9, 0))
 
     _install_fake_torch(monkeypatch, hip="6.2.0", available=True, capability=(9, 4))
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe(None, None, True)
 
     _install_fake_torch(monkeypatch, hip=None, available=False, capability=(9, 0))
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe()
 
     _install_fake_torch(
         monkeypatch, hip=None, available=True, error=RuntimeError("cuda unavailable")
     )
-    assert capture_cap.detect_compute_capability() is None
+    assert capture_cap.detect_compute_capability() == Probe(
+        None, "GPU probe failed (RuntimeError: cuda unavailable)", False
+    )
 
 
 @pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
 def test_sm90_parse_derives_1024_without_max_num_seqs_and_respects_opt_outs(
     parser_class, monkeypatch, capability
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: capability, raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe(capability), raising=False
+    )
 
     grpc_parsed = _serve_parser(parser_class).parse_args(["--grpc", "m"])
     assert grpc_parsed.max_cudagraph_capture_size == 1024
@@ -1009,7 +1018,9 @@ def test_sm90_parse_derives_1024_without_max_num_seqs_and_respects_opt_outs(
 def test_pre_sm90_parse_keeps_512_ceiling_and_leaves_unstated_window_to_engine(
     parser_class, monkeypatch, capability
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: capability, raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe(capability), raising=False
+    )
 
     unset = _serve_parser(parser_class).parse_args(["--grpc", "m"])
     assert unset.max_cudagraph_capture_size is None
@@ -1019,7 +1030,9 @@ def test_pre_sm90_parse_keeps_512_ceiling_and_leaves_unstated_window_to_engine(
 
 
 def test_vllm_035_compilation_config_sets_split_fields_without_deprecated_cap(monkeypatch):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     default_v035 = CompilationConfigV035()
     parsed = _namespace(
         max_num_seqs=None, max_num_batched_tokens=None, compilation_config=default_v035
@@ -1036,7 +1049,9 @@ def test_vllm_035_compilation_config_sets_split_fields_without_deprecated_cap(mo
 
 
 def test_vllm_split_only_config_and_top_level_and_dict_work_without_legacy_field(monkeypatch):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
 
     default_split = CompilationConfigSplitOnly()
     split_only = argparse.Namespace(
@@ -1077,7 +1092,9 @@ def test_vllm_split_only_config_and_top_level_and_dict_work_without_legacy_field
 
 
 def test_older_vllm_config_still_uses_max_cudagraph_capture_size_on_sm90(monkeypatch):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
 
     with_flag = _namespace(max_num_seqs=None, max_num_batched_tokens=None)
     assert apply_capture_cap(with_flag, environ={}).cap == 1024
@@ -1126,7 +1143,9 @@ def test_older_vllm_config_still_uses_max_cudagraph_capture_size_on_sm90(monkeyp
 def test_sm90_never_overrides_explicit_legacy_or_vllm_035_operator_settings(
     monkeypatch, max_num_seqs, values
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     parsed = _namespace(max_num_seqs=max_num_seqs, max_num_batched_tokens=16384, **values)
     before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
@@ -1153,7 +1172,9 @@ def test_sm90_never_overrides_explicit_legacy_or_vllm_035_operator_settings(
 def test_sm10x_vllm_035_split_config_never_lowers_engine_default(
     monkeypatch, capability, max_num_seqs, step, setting, expected_cap, expected_source
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: capability, raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe(capability), raising=False
+    )
     default_v035 = CompilationConfigV035()
     parsed = _namespace(
         max_num_seqs=max_num_seqs,
@@ -1247,10 +1268,12 @@ def test_multinode_asymmetric_gpu_probes_derive_identical_capture_grids(
     for key, val in env.items():
         monkeypatch.setenv(key, val)
 
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     leader = _serve_parser(parser_class).parse_args(leader_argv)
 
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: None, raising=False)
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: Probe(), raising=False)
     follower = _serve_parser(parser_class).parse_args(follower_argv)
 
     assert leader.max_cudagraph_capture_size == expected_cap
@@ -1326,7 +1349,9 @@ def test_multinode_asymmetric_gpu_probes_derive_identical_capture_grids(
 def test_invalid_explicit_split_and_legacy_caps_are_preserved_for_validation(
     monkeypatch, values, expected_field
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     parsed = _namespace(max_num_seqs=None, max_num_batched_tokens=None, **values)
     before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
@@ -1351,12 +1376,22 @@ def test_invalid_explicit_split_and_legacy_caps_are_preserved_for_validation(
             },
             "decode_cudagraph_capture_request_sizes=[]",
         ),
+        (
+            {"cudagraph_capture_sizes": [], "compilation_config": CompilationConfigV035()},
+            "cudagraph_capture_sizes=[]",
+        ),
+        (
+            {"compilation_config": CompilationConfigV035(cudagraph_capture_sizes=[])},
+            "cudagraph_capture_sizes=[]",
+        ),
     ],
 )
 def test_vllm_035_empty_split_size_lists_are_kept_as_explicit_operator_settings(
     monkeypatch, values, expected_field
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     parsed = _namespace(max_num_seqs=None, max_num_batched_tokens=None, **values)
     before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
@@ -1414,7 +1449,9 @@ def test_vllm_035_empty_split_size_lists_are_kept_as_explicit_operator_settings(
 def test_explicit_split_cap_and_size_field_names_are_preserved_in_decision_log(
     monkeypatch, values, expected_label
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     parsed = _namespace(max_num_seqs=32, max_num_batched_tokens=16384, **values)
     decision = apply_capture_cap(parsed, environ={})
     assert decision.cap is None
@@ -1490,12 +1527,14 @@ def test_multinode_vllm_035_split_defaults_are_preserved_across_both_ranks(
     for key, val in env.items():
         monkeypatch.setenv(key, val)
 
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (10, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((10, 0)), raising=False
+    )
     leader = _serve_parser(parser_class, config_cls=CompilationConfigV035).parse_args(
         ["--grpc", "m", "--nnodes", "2", "--node-rank", "0", *flags]
     )
 
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: None, raising=False)
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: Probe(), raising=False)
     follower = _serve_parser(parser_class, config_cls=CompilationConfigV035).parse_args(
         ["--headless", "m", "--nnodes", "2", "--node-rank", "1", *flags]
     )
@@ -1578,7 +1617,9 @@ def test_detect_compute_capability_failed_probe_preserves_vllm_035_split_default
 def test_malformed_explicit_size_lists_do_not_crash_startup_logging(
     monkeypatch, values, expected_label
 ):
-    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
     parsed = _namespace(max_num_seqs=32, max_num_batched_tokens=16384, **values)
     before = copy.deepcopy(vars(parsed))
     decision = apply_capture_cap(parsed, environ={})
@@ -1683,3 +1724,38 @@ def test_detect_compute_capability_torch_hip_and_unknown_cuda_vllm_035_split_con
     assert mn_dec.cap is None
     assert "multi-node default" in mn_dec.detail
     assert "8192" in mn_dec.detail
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"cudagraph_capture_sizes": [], "compilation_config": CompilationConfigV035()},
+        {"compilation_config": CompilationConfigV035(cudagraph_capture_sizes=[])},
+    ],
+)
+def test_detect_compute_capability_non_cuda_empty_legacy_sizes_are_kept_on_vllm_035(
+    monkeypatch, values
+):
+    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=(9, 4))
+    parsed = _namespace(max_num_seqs=32, max_num_batched_tokens=16384, **values)
+    before = copy.deepcopy(vars(parsed))
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert decision.source == "operator"
+    assert decision.detail == "the operator's cudagraph_capture_sizes=[] is kept"
+    assert vars(parsed) == before
+
+
+def test_patched_probe_record_stands_in_for_non_cuda_on_vllm_035_split_config(monkeypatch):
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe(None, None, True), raising=False
+    )
+    parsed = _namespace(
+        max_num_seqs=32, max_num_batched_tokens=16384, compilation_config=CompilationConfigV035()
+    )
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap == 512
+    assert decision.source == "derived"
+    assert "non-CUDA platform" in decision.detail
+    assert parsed.compilation_config.max_prefill_cudagraph_capture_tokens == 512
+    assert parsed.compilation_config.max_decode_cudagraph_capture_requests == 512

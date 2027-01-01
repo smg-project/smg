@@ -73,33 +73,43 @@ _EXTRA_CAP = (*_SPLIT_CAP, "max_decode_cudagraph_capture_tokens")
 _EXTRA_SIZES = ("prefill_cudagraph_capture_token_sizes", "decode_cudagraph_capture_request_sizes")
 _MN_FLAGS = ("headless", "data_parallel_hybrid_lb", "data_parallel_external_lb")
 _MN_RANKS = ("node_rank", "data_parallel_start_rank")
-_probe: list[Any] = [None, False]
 # The engine's flags that set the cap outright, for the messages.
 CAP_FLAGS = "--max-cudagraph-capture-size / --cudagraph-capture-sizes (or --compilation-config)"
 
 
-def detect_compute_capability() -> tuple[int, int] | None:
-    """Fork-safe CUDA capability probe before workers start; ``None`` falls back to 512."""
-    _probe[:] = [None, False]
+@dataclasses.dataclass(frozen=True)
+class Probe:
+    """Outcome of the fork-safe GPU capability probe."""
+
+    capability: tuple[int, int] | None = None
+    note: str | None = None
+    non_cuda: bool = False
+
+
+def detect_compute_capability() -> Probe:
+    """Fork-safe CUDA capability probe before workers start; ``capability=None`` falls back to 512."""
     try:
         try:
             from vllm.platforms import current_platform
         except ImportError:
             t = sys.modules.get("torch")
             c, hip = getattr(t, "cuda", None), getattr(getattr(t, "version", None), "hip", None)
-            _probe[1] = bool(hip)
-            cap = c.get_device_capability() if c and not _probe[1] and c.is_available() else None
+            if hip:
+                return Probe(non_cuda=True)
+            cap = c.get_device_capability() if c and c.is_available() else None
         else:
-            _probe[1] = not current_platform.is_cuda()
-            cap = None if _probe[1] else current_platform.get_device_capability()
+            if not current_platform.is_cuda():
+                return Probe(non_cuda=True)
+            cap = current_platform.get_device_capability()
         if cap is not None and hasattr(cap, "major") and hasattr(cap, "minor"):
-            return (int(cap.major), int(cap.minor))
-        return (int(cap[0]), int(cap[1])) if isinstance(cap, tuple) and len(cap) >= 2 else None
+            return Probe((int(cap.major), int(cap.minor)))
+        if isinstance(cap, tuple) and len(cap) >= 2:
+            return Probe((int(cap[0]), int(cap[1])))
+        return Probe()
     except Exception as err:
-        _probe[0] = f"GPU probe failed ({type(err).__name__}{f': {err}' if str(err) else ''})"
-        _probe[1] = False
-        logger.debug("%s; fallback %d", _probe[0], DEFAULT_CEILING, exc_info=True)
-        return None
+        note = f"GPU probe failed ({type(err).__name__}{f': {err}' if str(err) else ''})"
+        logger.debug("%s; fallback %d", note, DEFAULT_CEILING, exc_info=True)
+        return Probe(None, note, False)
 
 
 def grid_floor(size: int) -> int:
@@ -372,12 +382,16 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
         hits = ((n, v) for n in _EXTRA_CAP for v in (getattr(parsed, n, None), _field(config, n)))
         cap_name, explicit_cap = next(((n, v) for n, v in hits if v is not None), (None, None))
     explicit_sizes = getattr(parsed, "cudagraph_capture_sizes", None)
-    if not explicit_sizes:
+    if explicit_sizes is None:
         explicit_sizes = _field(config, "cudagraph_capture_sizes")
-    if not explicit_sizes:
+    if explicit_sizes is None:
         hits = ((n, v) for n in _EXTRA_SIZES for v in (getattr(parsed, n, None), _field(config, n)))
         sizes_name, explicit_sizes = next(((n, v) for n, v in hits if v is not None), (None, None))
-    _probe[:], multinode = [None, False], _is_multinode(parsed)
+    probe = (
+        Probe(None, "multi-node default", False)
+        if _is_multinode(parsed)
+        else detect_compute_capability()
+    )
     return {
         "max_num_seqs": _positive_int_from_text(getattr(parsed, "max_num_seqs", None)),
         "max_num_batched_tokens": _positive_int_from_text(
@@ -390,10 +404,10 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
         "cudagraph_mode": _field(config, "cudagraph_mode"),
         "speculative": bool(getattr(parsed, "speculative_config", None)),
         "setting": environ.get(CAPTURE_CAP_ENV),
-        "compute_capability": None if multinode else detect_compute_capability(),
-        "capability_note": "multi-node default" if multinode else _probe[0],
+        "compute_capability": probe.capability,
+        "capability_note": probe.note,
         "split_fields": _split_target(parsed, config) is not None,
-        "non_cuda": False if multinode else _probe[1],
+        "non_cuda": probe.non_cuda,
     }
 
 
