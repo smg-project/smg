@@ -593,6 +593,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Each pool that counts sends reserves one place for the ticket until placement.
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
+  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -720,7 +722,8 @@ Every overload check and restate reads the tally less them, and the first read o
 An arrival checks a flag for its model and band.
 With the gateway count known, an open flag lets it pass without a lock or a write.
 Each pool counts the ticket turns out against the workers with capacity.
-For `first-fit` and `best-fit`, the size check locks the list of workers in each required pool whose limits count sends, one pool at a time.
+For `first-fit` and `best-fit`, a pool whose only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric reads its maintained fit summary without locking when clean and locks only to drain dirty slots.
+Oversized parts under `share` below 1 and other pools whose limits count sends lock the list of workers, one pool at a time.
 
 ### What a load limit is not
 
