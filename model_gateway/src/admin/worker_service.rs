@@ -6,8 +6,8 @@ use axum::{
     Json,
 };
 use openai_protocol::worker::{
-    HealthCheckUpdate, WorkerErrorResponse, WorkerInfo, WorkerListOrigin, WorkerSpec, WorkerStatus,
-    WorkerUpdateRequest,
+    HealthCheckUpdate, ResilienceUpdate, WorkerErrorResponse, WorkerInfo, WorkerListOrigin,
+    WorkerSpec, WorkerStatus, WorkerUpdateRequest,
 };
 use serde_json::json;
 use smg_auth::AuditResource;
@@ -129,8 +129,8 @@ pub(crate) fn control_character_refusal<'a>(
 /// reserved for discovery; the fields the routers rely on (a positive,
 /// finite cost; a KV block size and a data-parallel size of at least 1; a
 /// rank only with a size and below it; a bootstrap port that is a port); a
-/// probe interval and a probe timeout the health schedule can hold; breaker
-/// overrides at the floors of the global settings. A violation is a
+/// probe interval and a probe timeout the health schedule can hold; breaker and
+/// retry overrides at the floors of the global settings. A violation is a
 /// `400 Bad Request` naming the field.
 fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     if spec.url.len() > MAX_WORKER_URL_BYTES {
@@ -151,23 +151,7 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     validate_labels(&spec.labels)?;
     validate_cost(spec.cost)?;
     validate_health(&spec.health)?;
-    // A given zero is refused whatever the breaker's switches say; an override left out passes.
-    let breaker = &spec.resilience;
-    ConfigValidator::validate_circuit_breaker(
-        [
-            "resilience.cb_failure_threshold",
-            "resilience.cb_success_threshold",
-            "resilience.cb_timeout_secs",
-            "resilience.cb_window_secs",
-        ],
-        &CircuitBreakerConfig {
-            failure_threshold: breaker.cb_failure_threshold.unwrap_or(1),
-            success_threshold: breaker.cb_success_threshold.unwrap_or(1),
-            timeout_duration_secs: breaker.cb_timeout_secs.unwrap_or(1),
-            window_duration_secs: breaker.cb_window_secs.unwrap_or(1),
-        },
-    )
-    .map_err(|e| bad_request(e.to_string()))?;
+    validate_resilience(&spec.resilience)?;
     if spec.kv_block_size == Some(0) {
         return Err(bad_request(
             "kv_block_size must be at least 1 (tokens per KV block)".to_string(),
@@ -209,6 +193,57 @@ fn validate_cost(cost: f32) -> Result<(), WorkerServiceError> {
         return Err(bad_request(format!(
             "cost must be a finite number above 0 (baseline 1.0), not {cost}"
         )));
+    }
+    Ok(())
+}
+
+fn validate_resilience(resilience: &ResilienceUpdate) -> Result<(), WorkerServiceError> {
+    // A given zero is refused whatever the breaker's switches say; an override left out passes.
+    ConfigValidator::validate_circuit_breaker(
+        [
+            "resilience.cb_failure_threshold",
+            "resilience.cb_success_threshold",
+            "resilience.cb_timeout_secs",
+            "resilience.cb_window_secs",
+        ],
+        &CircuitBreakerConfig {
+            failure_threshold: resilience.cb_failure_threshold.unwrap_or(1),
+            success_threshold: resilience.cb_success_threshold.unwrap_or(1),
+            timeout_duration_secs: resilience.cb_timeout_secs.unwrap_or(1),
+            window_duration_secs: resilience.cb_window_secs.unwrap_or(1),
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+    if resilience.initial_backoff_ms == Some(0) {
+        return Err(bad_request(
+            "resilience.initial_backoff_ms must be greater than 0".to_string(),
+        ));
+    }
+    if resilience.max_backoff_ms == Some(0) {
+        return Err(bad_request(
+            "resilience.max_backoff_ms must be greater than 0".to_string(),
+        ));
+    }
+    if let (Some(initial), Some(max)) = (resilience.initial_backoff_ms, resilience.max_backoff_ms) {
+        if max < initial {
+            return Err(bad_request(format!(
+                "resilience.max_backoff_ms ({max}) must be >= resilience.initial_backoff_ms ({initial})"
+            )));
+        }
+    }
+    if let Some(multiplier) = resilience.backoff_multiplier {
+        if !multiplier.is_finite() || multiplier < 1.0 {
+            return Err(bad_request(format!(
+                "resilience.backoff_multiplier must be a finite number >= 1.0, not {multiplier}"
+            )));
+        }
+    }
+    if let Some(jitter) = resilience.jitter_factor {
+        if !(0.0..=1.0).contains(&jitter) {
+            return Err(bad_request(format!(
+                "resilience.jitter_factor must be a finite number between 0.0 and 1.0, not {jitter}"
+            )));
+        }
     }
     Ok(())
 }

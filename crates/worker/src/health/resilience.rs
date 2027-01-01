@@ -111,15 +111,41 @@ fn bit(table: &[u64; 16], code: u16) -> Option<bool> {
 }
 
 fn sanitize_float(
+    #[cfg_attr(not(feature = "runtime"), allow(unused_variables))] field: &'static str,
     override_val: Option<f32>,
     base_val: f32,
     default_val: f32,
     valid: fn(f32) -> bool,
 ) -> f32 {
-    override_val
-        .filter(|&v| valid(v))
-        .or_else(|| valid(base_val).then_some(base_val))
-        .unwrap_or(default_val)
+    if let Some(value) = override_val {
+        if valid(value) {
+            return value;
+        }
+        let fallback = if valid(base_val) {
+            base_val
+        } else {
+            default_val
+        };
+        #[cfg(feature = "runtime")]
+        tracing::warn!(
+            field,
+            rejected = %value,
+            fallback = %fallback,
+            "ignoring invalid per-worker retry float override"
+        );
+        return fallback;
+    }
+    if valid(base_val) {
+        return base_val;
+    }
+    #[cfg(feature = "runtime")]
+    tracing::warn!(
+        field,
+        rejected = %base_val,
+        fallback = %default_val,
+        "ignoring invalid base retry float"
+    );
+    default_val
 }
 
 /// Merge the router's retry and circuit-breaker defaults with a worker's overrides into its
@@ -141,12 +167,14 @@ pub fn resolve_resilience(
             .max_backoff_ms
             .unwrap_or(base_retry.max_backoff_ms),
         backoff_multiplier: sanitize_float(
+            "backoff_multiplier",
             overrides.backoff_multiplier,
             base_retry.backoff_multiplier,
             defaults.backoff_multiplier,
             |v| v.is_finite() && v >= 1.0,
         ),
         jitter_factor: sanitize_float(
+            "jitter_factor",
             overrides.jitter_factor,
             base_retry.jitter_factor,
             defaults.jitter_factor,

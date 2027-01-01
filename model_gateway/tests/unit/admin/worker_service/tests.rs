@@ -962,6 +962,113 @@ async fn create_worker_refuses_labels_and_fields_the_routers_cannot_read() {
 }
 
 #[tokio::test]
+async fn create_worker_validates_resilience_retry_overrides() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let service = make_service(registry);
+    let url = "grpc://10.0.0.1:8000";
+
+    let refused_json = [
+        (
+            json!({"url": url, "resilience": {"backoff_multiplier": 0.8}}),
+            "resilience.backoff_multiplier",
+        ),
+        (
+            json!({"url": url, "resilience": {"backoff_multiplier": 0.0}}),
+            "resilience.backoff_multiplier",
+        ),
+        (
+            json!({"url": url, "resilience": {"backoff_multiplier": -1.5}}),
+            "resilience.backoff_multiplier",
+        ),
+        (
+            json!({"url": url, "resilience": {"jitter_factor": -0.01}}),
+            "resilience.jitter_factor",
+        ),
+        (
+            json!({"url": url, "resilience": {"jitter_factor": 1.01}}),
+            "resilience.jitter_factor",
+        ),
+        (
+            json!({"url": url, "resilience": {"jitter_factor": 1.5}}),
+            "resilience.jitter_factor",
+        ),
+        (
+            json!({"url": url, "resilience": {"initial_backoff_ms": 0}}),
+            "resilience.initial_backoff_ms",
+        ),
+        (
+            json!({"url": url, "resilience": {"max_backoff_ms": 0}}),
+            "resilience.max_backoff_ms",
+        ),
+        (
+            json!({"url": url, "resilience": {"initial_backoff_ms": 500, "max_backoff_ms": 100}}),
+            "resilience.max_backoff_ms",
+        ),
+    ];
+    for (body, field) in refused_json {
+        let spec: WorkerSpec = serde_json::from_value(body.clone()).expect("valid JSON spec");
+        let err = service
+            .create_worker(spec)
+            .await
+            .expect_err(&body.to_string());
+        assert!(
+            matches!(err, WorkerServiceError::BadRequest { .. }),
+            "{body}: {err}"
+        );
+        assert!(err.to_string().contains(field), "{body}: {err}");
+    }
+
+    // Non-finite floats constructed programmatically also fail loudly with 400.
+    for (bad_backoff, bad_jitter, field) in [
+        (Some(f32::NAN), None, "resilience.backoff_multiplier"),
+        (Some(f32::INFINITY), None, "resilience.backoff_multiplier"),
+        (
+            Some(f32::NEG_INFINITY),
+            None,
+            "resilience.backoff_multiplier",
+        ),
+        (None, Some(f32::NAN), "resilience.jitter_factor"),
+        (None, Some(f32::INFINITY), "resilience.jitter_factor"),
+        (None, Some(f32::NEG_INFINITY), "resilience.jitter_factor"),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.resilience.backoff_multiplier = bad_backoff;
+        spec.resilience.jitter_factor = bad_jitter;
+        let err = service
+            .create_worker(spec)
+            .await
+            .expect_err("non-finite retry override must fail validation");
+        assert!(
+            matches!(err, WorkerServiceError::BadRequest { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains(field), "{err}");
+    }
+
+    // Valid, boundary, single-sided, and omitted retry overrides pass validate_spec.
+    let accepted = [
+        json!({"url": url}),
+        json!({"url": url, "resilience": {"backoff_multiplier": 1.0, "jitter_factor": 0.0, "initial_backoff_ms": 1, "max_backoff_ms": 1}}),
+        json!({"url": url, "resilience": {"backoff_multiplier": 2.5, "jitter_factor": 1.0, "initial_backoff_ms": 50, "max_backoff_ms": 500}}),
+        json!({"url": url, "resilience": {"initial_backoff_ms": 500}}),
+        json!({"url": url, "resilience": {"max_backoff_ms": 10}}),
+    ];
+    for body in accepted {
+        let spec: WorkerSpec = serde_json::from_value(body.clone()).expect("valid JSON spec");
+        assert!(
+            matches!(
+                service
+                    .create_worker(spec)
+                    .await
+                    .expect_err("queue is uninitialized"),
+                WorkerServiceError::QueueNotInitialized
+            ),
+            "{body} should pass validate_spec"
+        );
+    }
+}
+
+#[tokio::test]
 async fn update_worker_refuses_a_cost_or_labels_the_routers_cannot_read() {
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, "grpc://10.0.0.5:8000", Some("m"));
