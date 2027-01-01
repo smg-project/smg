@@ -1199,6 +1199,60 @@ impl Read for FakeStream {
 
 impl common::ProbeStream for FakeStream {}
 
+fn is_zero_byte_timeout(probe: &common::HttpProbe) -> bool {
+    matches!(
+        probe,
+        common::HttpProbe::Incomplete { body, reason }
+            if body.is_empty()
+                && (reason == "timed out after connect"
+                    || reason == "timed out before EOF after 0 byte(s)"
+                    || reason.starts_with("read after 0 byte(s) (WouldBlock):")
+                    || reason.starts_with("read after 0 byte(s) (TimedOut):")
+                    || reason.starts_with("connect (TimedOut):")
+                    || reason.starts_with("connect (WouldBlock):"))
+    )
+}
+
+fn retry_zero_byte_timeout<T>(
+    max_tries: usize,
+    mut attempt: impl FnMut() -> anyhow::Result<(common::HttpProbe, T)>,
+) -> anyhow::Result<(common::HttpProbe, T)> {
+    let mut stall_reasons = Vec::new();
+    for _ in 0..max_tries {
+        let (probe, ctx) = attempt()?;
+        if is_zero_byte_timeout(&probe) {
+            if let common::HttpProbe::Incomplete { reason, .. } = probe {
+                stall_reasons.push(reason);
+            }
+            continue;
+        }
+        return Ok((probe, ctx));
+    }
+    anyhow::bail!("probe stalled before first byte on all {max_tries} tries: {stall_reasons:?}")
+}
+
+fn check_slow_partial(
+    probe: &common::HttpProbe,
+    server_res: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match probe {
+        common::HttpProbe::Incomplete { body, reason } => {
+            anyhow::ensure!(
+                body.contains("slow-model"),
+                "timed-out partial read must preserve model id: {body:?} (reason: {reason})"
+            );
+            anyhow::ensure!(
+                reason.contains("read after") || reason.contains("timed out before EOF"),
+                "slow partial listener must end on read timeout: {reason}"
+            );
+            server_res.context("slow server")
+        }
+        other => anyhow::bail!(
+            "partial response + read timeout must yield Incomplete carrying body, got {other:?} (server: {server_res:?})"
+        ),
+    }
+}
+
 #[test]
 fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()> {
     // (i) Split headers and body across two writes separated by > 100 ms, then EOF.
@@ -1332,59 +1386,53 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         "refused connection must count as not ours"
     );
 
-    // (iv) Oversized response without EOF stops at max_bytes well before the time limit, keeping
-    // the in-limit prefix of the read that straddles the cap (512 * 7 = 3584 < 3600 < 4000 < 4096).
-    const CAP: usize = 4000;
-    let cap_listener = TcpListener::bind("127.0.0.1:0").context("bind cap listener")?;
-    let cap_port = cap_listener.local_addr()?.port();
-    let (cap_done_tx, cap_done_rx) = mpsc::channel();
-    let cap_server = thread::spawn(move || -> anyhow::Result<()> {
-        let mut stream = accept_within(&cap_listener, FIXTURE_ACCEPT_LIMIT)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-        let mut req = [0u8; 256];
-        let _ = stream.read(&mut req);
-        let mut payload = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
-        payload.resize(3600, b' ');
-        payload.extend_from_slice(br#"{"data":[{"id":"cap-model"}]}"#);
-        payload.extend(std::iter::repeat_n(b'x', 4096));
-        let _ = stream.write_all(&payload);
-        let _ = stream.flush();
-        let _ = cap_done_rx.recv_timeout(Duration::from_secs(6));
-        Ok(())
-    });
-    let cap_started = Instant::now();
-    let cap_res = common::http_get_whole_sync(cap_port, "/v1/models", Duration::from_secs(5), CAP);
-    let cap_elapsed = cap_started.elapsed();
-    let _ = cap_done_tx.send(());
-    let cap_server_res = cap_server.join().expect("cap server thread panicked");
+    // (iv) Byte cap: scripted FakeStream deterministically forces one read that straddles the cap
+    // (independent of TCP segmentation), while the live TCP case pins early stop on an open socket.
+    const SCRIPTED_CAP: usize = 64;
+    let scripted_payload =
+        b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"cap-model\"}]}TRAILING_EXCESS_BYTES_PAST_64";
+    assert!(scripted_payload.len() > SCRIPTED_CAP);
+    let mut cap_stream = FakeStream::new(
+        None,
+        [
+            ReadStep::Bytes(scripted_payload),
+            ReadStep::Bytes(b"never-read"),
+        ],
+    );
+    let cap_res = common::http_get_whole_on(
+        &mut cap_stream,
+        "/v1/models",
+        Instant::now() + Duration::from_secs(4),
+        SCRIPTED_CAP,
+    );
+    assert_eq!(
+        cap_stream.reads_called, 1,
+        "byte-cap exit must stop on the crossing read without reading further"
+    );
     match &cap_res {
         common::HttpProbe::Incomplete { body, reason } => {
             assert!(
-                reason.contains("exceeded 4000 bytes"),
+                reason.contains("exceeded 64 bytes"),
                 "oversized stream must report byte cap, got: {reason}"
             );
             assert_eq!(
                 body.len(),
-                CAP,
+                SCRIPTED_CAP,
                 "crossing read must keep exactly max_bytes bytes"
             );
             assert!(
                 body.contains("cap-model"),
-                "crossing read must preserve in-limit model id: len={}",
-                body.len()
+                "crossing read must preserve in-limit model id: {body:?}"
+            );
+            assert!(
+                !body.contains("EXCESS_BYTES"),
+                "bytes past cap must not be kept: {body:?}"
             );
         }
-        other => {
-            panic!("oversized stream must yield Incomplete, got {other:?} (server: {cap_server_res:?})")
-        }
+        other => panic!("oversized scripted stream must yield Incomplete, got {other:?}"),
     }
-    cap_server_res.context("cap server")?;
-    assert!(
-        cap_elapsed < Duration::from_secs(4),
-        "oversized stream must stop at byte cap well before the 5 s limit; took {cap_elapsed:?}"
-    );
     let mut cap_ours_tries = 0usize;
-    let cap_ours_err = common::ensure_port_not_ours(cap_port, "cap-model", 3, || {
+    let cap_ours_err = common::ensure_port_not_ours(0, "cap-model", 3, || {
         cap_ours_tries += 1;
         cap_res.clone()
     })
@@ -1397,7 +1445,7 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         "{cap_ours_msg}"
     );
     let mut cap_other_tries = 0usize;
-    let cap_other_err = common::ensure_port_not_ours(cap_port, "other-model", 3, || {
+    let cap_other_err = common::ensure_port_not_ours(0, "other-model", 3, || {
         cap_other_tries += 1;
         cap_res.clone()
     })
@@ -1406,6 +1454,47 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     assert!(
         format!("{cap_other_err:#}").contains("could not identify listener"),
         "{cap_other_err:#}"
+    );
+
+    let cap_listener = TcpListener::bind("127.0.0.1:0").context("bind cap listener")?;
+    let cap_port = cap_listener.local_addr()?.port();
+    let (cap_done_tx, cap_done_rx) = mpsc::channel();
+    let cap_server = thread::spawn(move || -> anyhow::Result<()> {
+        let mut stream = accept_within(&cap_listener, FIXTURE_ACCEPT_LIMIT)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+        let mut req = [0u8; 256];
+        let _ = stream.read(&mut req);
+        let _ = stream.write_all(&vec![b'x'; 8192]);
+        let _ = stream.flush();
+        let _ = cap_done_rx.recv_timeout(Duration::from_secs(6));
+        Ok(())
+    });
+    let cap_started = Instant::now();
+    let tcp_cap_res =
+        common::http_get_whole_sync(cap_port, "/v1/models", Duration::from_secs(5), 4096);
+    let cap_elapsed = cap_started.elapsed();
+    let _ = cap_done_tx.send(());
+    let cap_server_res = cap_server.join().expect("cap server thread panicked");
+    match &tcp_cap_res {
+        common::HttpProbe::Incomplete { body, reason } => {
+            assert!(
+                reason.contains("exceeded 4096 bytes"),
+                "oversized TCP stream must report byte cap, got: {reason}"
+            );
+            assert_eq!(
+                body.len(),
+                4096,
+                "oversized TCP stream must cap body length"
+            );
+        }
+        other => {
+            panic!("oversized TCP stream must yield Incomplete, got {other:?} (server: {cap_server_res:?})")
+        }
+    }
+    cap_server_res.context("cap server")?;
+    assert!(
+        cap_elapsed < Duration::from_secs(4),
+        "oversized TCP stream must stop at byte cap well before the 5 s limit; took {cap_elapsed:?}"
     );
 
     // (v) Post-connect read reset after reading our model id preserves the match as Ours.
@@ -1537,9 +1626,7 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
 
     // Overall deadline checked between two reads: read 1 waits past `end` and returns our model
     // id; the top-of-loop deadline check must stop before read 2 (`after-deadline`, then EOF).
-    let mut drip_outcome = None;
-    let mut drip_stalls = Vec::new();
-    for _ in 0..5 {
+    let (drip_res, drip_reads) = retry_zero_byte_timeout(5, || {
         let end = Instant::now() + Duration::from_millis(80);
         let mut drip_stream = FakeStream::new(
             None,
@@ -1552,35 +1639,29 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
             ],
         );
         let res = common::http_get_whole_on(&mut drip_stream, "/v1/models", end, 4096);
-        match &res {
-            common::HttpProbe::Incomplete { body, reason }
-                if body.is_empty()
-                    && (reason == "timed out after connect"
-                        || reason.contains("after 0 byte(s)")) =>
-            {
-                drip_stalls.push(reason.clone());
-                continue;
-            }
-            common::HttpProbe::Incomplete { body, reason } => {
-                assert!(
-                    body.contains("drip-model"),
-                    "between-reads timeout must preserve model id: {body:?} (reason: {reason})"
-                );
-                assert!(
-                    reason.contains("timed out before EOF"),
-                    "must stop at between-reads deadline: {reason}"
-                );
-                drip_outcome = Some(res);
-                break;
-            }
-            other => panic!("between-reads deadline must yield Incomplete, got {other:?}"),
+        Ok((res, drip_stream.reads_called))
+    })?;
+    assert_eq!(
+        drip_reads, 1,
+        "between-reads deadline must stop before read 2"
+    );
+    match &drip_res {
+        common::HttpProbe::Incomplete { body, reason } => {
+            assert!(
+                body.contains("drip-model"),
+                "between-reads timeout must preserve model id: {body:?} (reason: {reason})"
+            );
+            assert!(
+                !body.contains("after-deadline"),
+                "between-reads timeout must not consume read 2: {body:?}"
+            );
+            assert!(
+                reason.contains("timed out before EOF"),
+                "must stop at between-reads deadline: {reason}"
+            );
         }
+        other => panic!("between-reads deadline must yield Incomplete, got {other:?}"),
     }
-    let drip_res = drip_outcome.unwrap_or_else(|| {
-        panic!(
-            "between-reads deadline fixture stalled before read 1 on all 5 tries: {drip_stalls:?}"
-        )
-    });
     let mut drip_tries = 0usize;
     let drip_err = common::ensure_port_not_ours(0, "drip-model", 3, || {
         drip_tries += 1;
@@ -1594,12 +1675,73 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     );
 
     // (vii) Partial response naming our model that then goes silent until the read timeout
-    // preserves the read bytes so the owner check fails as Ours on try 1. Retry up to 5 times if
-    // a host stall expires the 250 ms limit before the first byte arrives.
+    // preserves the read bytes so the owner check fails as Ours on try 1. Retry up to 5 times only
+    // on an explicit zero-byte timeout or connect timeout, never on a zero-byte reset.
     const MAX_SLOW_TRIES: usize = 5;
-    let mut slow_stall_reasons = Vec::new();
-    let mut slow_outcome = None;
-    for _ in 0..MAX_SLOW_TRIES {
+    let mut reset_guard_attempts = 0usize;
+    let (reset_guard_probe, ()) = retry_zero_byte_timeout(MAX_SLOW_TRIES, || {
+        reset_guard_attempts += 1;
+        let mut s = if reset_guard_attempts == 1 {
+            FakeStream::new(None, [ReadStep::Err(ErrorKind::ConnectionReset)])
+        } else {
+            FakeStream::new(
+                None,
+                [
+                    ReadStep::Bytes(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"slow-model\"}]}"),
+                    ReadStep::Err(ErrorKind::WouldBlock),
+                ],
+            )
+        };
+        Ok((
+            common::http_get_whole_on(
+                &mut s,
+                "/v1/models",
+                Instant::now() + Duration::from_secs(4),
+                4096,
+            ),
+            (),
+        ))
+    })?;
+    assert_eq!(
+        reset_guard_attempts, 1,
+        "zero-byte reset must not be retried as a stall"
+    );
+    assert!(
+        check_slow_partial(&reset_guard_probe, Ok(())).is_err(),
+        "zero-byte reset on attempt 1 must fail the case, not retry into a pass"
+    );
+
+    let mut timeout_guard_attempts = 0usize;
+    let (timeout_guard_probe, ()) = retry_zero_byte_timeout(MAX_SLOW_TRIES, || {
+        timeout_guard_attempts += 1;
+        let mut s = if timeout_guard_attempts == 1 {
+            FakeStream::new(None, [ReadStep::Err(ErrorKind::WouldBlock)])
+        } else {
+            FakeStream::new(
+                None,
+                [
+                    ReadStep::Bytes(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"slow-model\"}]}"),
+                    ReadStep::Err(ErrorKind::WouldBlock),
+                ],
+            )
+        };
+        Ok((
+            common::http_get_whole_on(
+                &mut s,
+                "/v1/models",
+                Instant::now() + Duration::from_secs(4),
+                4096,
+            ),
+            (),
+        ))
+    })?;
+    assert_eq!(
+        timeout_guard_attempts, 2,
+        "zero-byte WouldBlock timeout must retry"
+    );
+    check_slow_partial(&timeout_guard_probe, Ok(()))?;
+
+    let (slow_res, (slow_port, slow_server_res)) = retry_zero_byte_timeout(MAX_SLOW_TRIES, || {
         let slow_listener = TcpListener::bind("127.0.0.1:0").context("bind slow listener")?;
         let slow_port = slow_listener.local_addr()?.port();
         let (slow_done_tx, slow_done_rx) = mpsc::channel();
@@ -1629,39 +1771,9 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         let _ = slow_done_tx.send(());
         let _ = slow_prober.join();
         let slow_server_res = slow_server.join().expect("slow server thread panicked");
-        match &slow_res {
-            common::HttpProbe::Incomplete { body, reason }
-                if body.is_empty()
-                    && (reason.contains("after 0 byte(s)")
-                        || reason == "timed out after connect"
-                        || reason.starts_with("connect (TimedOut)")) =>
-            {
-                slow_stall_reasons.push(reason.clone());
-                continue;
-            }
-            common::HttpProbe::Incomplete { body, reason } => {
-                assert!(
-                    body.contains("slow-model"),
-                    "timed-out partial read must preserve model id: {body:?} (reason: {reason})"
-                );
-                assert!(
-                    reason.contains("read after") || reason.contains("timed out before EOF"),
-                    "slow partial listener must end on read timeout: {reason}"
-                );
-                slow_server_res.context("slow server")?;
-                slow_outcome = Some((slow_port, slow_res));
-                break;
-            }
-            other => panic!(
-                "partial response + read timeout must yield Incomplete carrying body, got {other:?} (server: {slow_server_res:?})"
-            ),
-        }
-    }
-    let (slow_port, slow_res) = slow_outcome.unwrap_or_else(|| {
-        panic!(
-            "slow partial fixture stalled before first byte on all {MAX_SLOW_TRIES} tries: {slow_stall_reasons:?}"
-        )
-    });
+        Ok((slow_res, (slow_port, slow_server_res)))
+    })?;
+    check_slow_partial(&slow_res, slow_server_res)?;
     let mut slow_ours_tries = 0usize;
     let slow_ours_err = common::ensure_port_not_ours(slow_port, "slow-model", 3, || {
         slow_ours_tries += 1;
