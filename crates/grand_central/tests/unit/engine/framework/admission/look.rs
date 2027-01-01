@@ -547,3 +547,126 @@ fn a_concurrent_first_report_filling_a_rule_stops_preemption() {
         "the victim stayed listed"
     );
 }
+
+#[test]
+fn hysteresis_reopen_survives_overlapping_restate_without_evicting() {
+    use std::{sync::Barrier, thread};
+
+    use crate::{engine::framework::admission::put_out::PutOut, stages::cost_terms::LoadField};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[
+                (CostTerm::Load(LoadField::Queued), 1.0),
+                (CostTerm::SentRequests, 1.0),
+            ],
+            60.0,
+            Some(&tally),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 59)], start), start);
+    assert!(room.load_limits.open_at(0), "initially open at 59/60");
+    let sent = start + Duration::from_secs(1);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    room.send(&tally, 0, victim.tokens, sent);
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let t1 = sent + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 60)], t1), &room.clock, t1);
+    assert!(!room.load_limits.open_at(0), "closed at 60/60");
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 59)], t2), &room.clock, t2);
+    assert!(
+        !room.load_limits.open_at(0),
+        "stays closed in hysteresis band at 59/60 (> 54)"
+    );
+
+    let start_restate = Arc::new(Barrier::new(2));
+    let restate_begun = Arc::new(Barrier::new(2));
+    let rejudge_deferred = Arc::new(Barrier::new(2));
+
+    let b_start = Arc::clone(&start_restate);
+    let b_begun = Arc::clone(&restate_begun);
+    let b_deferred = Arc::clone(&rejudge_deferred);
+    let t3 = t2 + Duration::from_secs(1);
+    let report_59 = room.loads(&[(0, 59)], t3);
+    let restate_thread = thread::spawn(move || {
+        at_the_look(move || {
+            b_begun.wait();
+            b_deferred.wait();
+        });
+        b_start.wait();
+        room.admitted.reported(&report_59, &room.clock, t3)
+    });
+
+    let a_start = Arc::clone(&start_restate);
+    let a_begun = Arc::clone(&restate_begun);
+    super::at_the_room_step(move || {
+        a_start.wait();
+        a_begun.wait();
+    });
+
+    let outcome = room.load_limits.put_out_checked((0, false), None, true);
+    rejudge_deferred.wait();
+    let _ = restate_thread
+        .join()
+        .expect("overlapping restate thread must complete");
+
+    assert_eq!(
+        outcome,
+        PutOut::None,
+        "deferred rejudge returns PutOut::None without evicting"
+    );
+    assert!(
+        room.load_limits.open_at(0),
+        "overlapping Held::restate must observe armed preempt_reopen and reopen 59/60"
+    );
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "victim must stay listed (not evicted) when hysteresis reopen overlaps Held::restate"
+    );
+
+    // After reopening and clearing preempt_reopen, non-preempted drops honor reopen_at_percent: 90.
+    let t4 = t3 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 60)], t4), &room.clock, t4);
+    assert!(!room.load_limits.open_at(0), "closed back at 60/60");
+    let t5 = t4 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 59)], t5), &room.clock, t5);
+    assert!(
+        !room.load_limits.open_at(0),
+        "non-preempted drop to 59/60 must stay closed under reopen_at_percent: 90"
+    );
+    let t6 = t5 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 54)], t6), &room.clock, t6);
+    assert!(
+        room.load_limits.open_at(0),
+        "drop to 54/60 reopens normally under reopen_at_percent: 90"
+    );
+}

@@ -688,7 +688,7 @@ No part of a load is under zero: every multiplier is above zero, and a signal's 
 So no two sizes cancel in a load.
 A gateway's part under `share` is such a bound too.
 A pool that counted no worker opens with its first counted worker that stands under its ceiling.
-When a queue with `can_preempt` seeks on a closed worker, that worker reopens for the arrival band's level once load is under that ceiling, without waiting for `reopen_at_percent`.
+When a `can_preempt` arrival finds a victim on a closed worker already under the arrival band's ceiling, that worker reopens for that band's level without evicting anyone.
 A ticket still needs a worker with capacity in each required pool to book a turn.
 
 A lower mark needs no clock.

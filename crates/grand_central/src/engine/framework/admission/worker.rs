@@ -1037,10 +1037,6 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
-        self.stabilize_with(notify_resized, 0)
-    }
-
-    pub(super) fn stabilize_with(&self, notify_resized: bool, extra_preempt: u16) -> bool {
         #[cfg(test)]
         super::tests::run_the_wait_step(
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
@@ -1052,7 +1048,7 @@ impl Since {
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         let reads_full = loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut deferred, extra_preempt);
+            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
                 break step.reads_full;
@@ -1088,7 +1084,6 @@ impl Since {
         notify_resized: bool,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
-        extra_preempt: u16,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
@@ -1115,7 +1110,6 @@ impl Since {
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
             let preempt = self.load.preempt_reopen.load(SeqCst);
-            let active = preempt | (extra_preempt * u16::from(was & (NOT_READY | RETIRED) == 0));
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
@@ -1144,7 +1138,7 @@ impl Since {
                         continue;
                     }
                     let bit = over_bit(at, level);
-                    let at_cap = active & (1 << level) != 0;
+                    let at_cap = preempt & (1 << level) != 0;
                     let back = if at_cap { over } else { back };
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)

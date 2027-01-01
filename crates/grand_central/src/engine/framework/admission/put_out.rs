@@ -1126,7 +1126,7 @@ impl LoadLimits {
                 None => probe(listed, false).then_some(listed),
             };
             if let Some(l) = free_on {
-                reopened.set(l.on_workers(pools, |s| s.stabilize_with(true, 1 << level)));
+                reopened.set(l.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged()));
                 return false;
             }
             armed_pools.set(pools);
