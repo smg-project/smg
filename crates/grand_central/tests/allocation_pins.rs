@@ -5,6 +5,8 @@
 
 mod common;
 
+#[path = "allocation_pins/bucket_cut.rs"]
+mod bucket_cut;
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
 #[cfg(feature = "in-process")]
@@ -2526,6 +2528,92 @@ mod in_process {
                     }
                 }
                 drop(filled);
+            }
+        }
+    }
+
+    #[test]
+    fn a_preemptible_list_as_non_pruning_and_steady_prune_allocate_nothing_extra() {
+        use serde_json::json;
+        use smg_grand_central::document::Admission;
+
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 256, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [
+                    { "priority": 0, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                    { "priority": -1, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+                ],
+            },
+        }))
+        .expect("admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let place_one = || {
+            let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&list, &cell)));
+            req.priority = -100;
+            let (placed, wait) = engine.preemptible(|| engine.place(&req));
+            (placed.expect("placed"), wait.expect("listed"))
+        };
+
+        // Warm all 16 shards of Bookings, Listings, and List so every shard has cap >= 4.
+        for _ in 0..4 {
+            let mut warm = Vec::with_capacity(128);
+            for _ in 0..128 {
+                warm.push(place_one());
+            }
+            drop(warm);
+            for _ in 0..16 {
+                drop(place_one());
+            }
+        }
+
+        // Measure non-pruning placement allocations with only 1 live entry on shard 0
+        // (total simultaneous bookings <= 2, below every shard's min non-empty map capacity).
+        let anchor = place_one();
+        for _ in 0..15 {
+            drop(place_one());
+        }
+        let (probe, baseline) = allocations_during(place_one);
+        assert!(baseline > 0);
+        drop((probe, anchor));
+
+        // Steady single-entry prune (each shard holds 1 ended entry, matching eviction steady state).
+        for _ in 0..16 {
+            drop(place_one());
+        }
+        for _ in 0..16 {
+            let (pair, allocs) = allocations_during(place_one);
+            assert_eq!(
+                allocs, baseline,
+                "single-entry list_as prune must add zero heap allocations"
+            );
+            drop(pair);
+        }
+
+        // Steady multi-entry prune (4 ended entries per shard): warm staging buffer once per shard.
+        for round in 0..2 {
+            let mut wave = Vec::with_capacity(64);
+            for _ in 0..64 {
+                wave.push(place_one());
+            }
+            drop(wave);
+            for _ in 0..16 {
+                let (pair, allocs) = allocations_during(place_one);
+                if round == 1 {
+                    assert_eq!(
+                        allocs, baseline,
+                        "steady multi-entry list_as prune must add zero heap allocations"
+                    );
+                }
+                drop(pair);
             }
         }
     }

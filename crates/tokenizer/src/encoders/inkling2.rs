@@ -1,5 +1,7 @@
 //! Native typed Inkling2 prompts. Text segments are never structural tokens.
 
+use std::io::Write;
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -107,32 +109,44 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 
 /// Match the reference renderer's sorted, compact, Unicode JSON dialect.
 fn native_json(value: &Value, legacy_floats: bool) -> Result<String> {
-    Ok(match value {
+    let mut out = Vec::new();
+    write_native_json(&mut out, value, legacy_floats)?;
+    Ok(String::from_utf8(out)?)
+}
+
+fn write_native_json(out: &mut Vec<u8>, value: &Value, legacy_floats: bool) -> Result<()> {
+    match value {
         Value::Object(map) => {
-            let mut keys: Vec<_> = map.keys().collect();
-            keys.sort();
-            let fields = keys
-                .into_iter()
-                .map(|key| {
-                    Ok(format!(
-                        "{}:{}",
-                        serde_json::to_string(key)?,
-                        native_json(&map[key], legacy_floats)?
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            format!("{{{}}}", fields.join(","))
+            out.push(b'{');
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            for (index, (key, item)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, key)?;
+                out.push(b':');
+                write_native_json(out, item, legacy_floats)?;
+            }
+            out.push(b'}');
         }
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|item| native_json(item, legacy_floats))
-                .collect::<Result<Vec<_>>>()?
-                .join(",")
-        ),
-        Value::Number(number) if number.is_f64() => {
-            let text = number.to_string();
+        Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_native_json(out, item, legacy_floats)?;
+            }
+            out.push(b']');
+        }
+        Value::Number(number) => {
+            let start = out.len();
+            serde_json::to_writer(&mut *out, number)?;
+            if !out[start..].contains(&b'e') {
+                return Ok(());
+            }
+            let text = String::from_utf8(out.split_off(start))?;
             if let Some((mantissa, exponent)) = text.split_once('e') {
                 let exponent: i32 = exponent.parse()?;
                 if (-5..16).contains(&exponent) {
@@ -154,23 +168,25 @@ fn native_json(value: &Value, legacy_floats: bool) -> Result<String> {
                             &digits[decimal as usize..]
                         )
                     };
-                    format!("{}{body}", if negative { "-" } else { "" })
+                    write!(out, "{}{body}", if negative { "-" } else { "" })?;
                 } else {
-                    format!(
+                    write!(
+                        out,
                         "{mantissa}e{}{exponent}",
                         if !legacy_floats && exponent >= 0 {
                             "+"
                         } else {
                             ""
                         }
-                    )
+                    )?;
                 }
             } else {
-                text
+                out.extend_from_slice(text.as_bytes());
             }
         }
-        _ => serde_json::to_string(value)?,
-    })
+        _ => serde_json::to_writer(&mut *out, value)?,
+    }
+    Ok(())
 }
 
 fn effort(params: &ChatTemplateParams) -> Result<String> {
@@ -211,20 +227,29 @@ fn tool_call(call: &Value) -> Result<Segment> {
         .get("function")
         .context("Inkling2 tool call requires function")?;
     let name = string(function, "name")?;
+    let parsed_args;
     let args = match function.get("arguments") {
-        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
-            .context("Inkling2 tool arguments must be valid JSON")?,
-        Some(value) => value.clone(),
-        None => json!({}),
+        Some(Value::String(text)) => {
+            parsed_args = serde_json::from_str::<Value>(text)
+                .context("Inkling2 tool arguments must be valid JSON")?;
+            Some(&parsed_args)
+        }
+        Some(value) => Some(value),
+        None => None,
     };
-    if !args.is_object() {
+    if args.is_some_and(|value| !value.is_object()) {
         bail!("Inkling2 tool arguments must be a JSON object");
     }
-    Ok(Segment::Text(format!(
-        "{{\"name\":{},\"args\":{}}}",
-        native_json(&json!(name), true)?,
-        native_json(&args, true)?
-    )))
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(b"{\"name\":");
+    serde_json::to_writer(&mut out, name)?;
+    out.extend_from_slice(b",\"args\":");
+    match args {
+        Some(value) => write_native_json(&mut out, value, true)?,
+        None => out.extend_from_slice(b"{}"),
+    }
+    out.push(b'}');
+    Ok(Segment::Text(String::from_utf8(out)?))
 }
 
 fn message(out: &mut Vec<Segment>, value: &Value, continuation: bool) -> Result<()> {
