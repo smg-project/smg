@@ -2,6 +2,8 @@ use std::sync::mpsc;
 
 use super::*;
 
+mod stack_positions_tests;
+
 #[test]
 fn key_positions_are_powers_of_two_then_full_length() {
     assert_eq!(key_positions(0).collect::<Vec<_>>(), Vec::<usize>::new());

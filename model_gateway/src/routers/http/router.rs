@@ -1420,7 +1420,7 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
-                    let held = (held + edit, attempt.is_stream);
+                    let held = (held + edit, Some(attempt.is_stream));
                     let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
@@ -1429,6 +1429,7 @@ impl Router {
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
+                            grpc: None,
                             routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,
