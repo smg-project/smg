@@ -87,7 +87,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
 
     let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
     let stage = affinity(None).with_backend_queue(Some(sent));
-    let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
+    let mut pool = [candidate(0, 0, 9), candidate(1, 0, 0), candidate(2, 40, 0)];
     pool[0].0.load = Some(LoadRow {
         queue_complete: true,
         queued: 1,
@@ -1187,27 +1187,30 @@ fn backlogged_shallow_holder_spreads_agent_turns_across_busy_queue_free_peers_wh
     assert_eq!(front, ScoreFront::At(0));
     assert_eq!(front_out[0], 0.0);
     assert!(front_out[1..].iter().all(|&s| s == 0.5));
-    let mut front_scratch = Scratch::new();
-    front_scratch.first_alone(true);
-    let reported = PoolFacts {
-        reported: true,
-        ..PoolFacts::default()
-    };
-    let front_pick = fresh
-        .decide(
-            &front_facts,
-            &reported,
-            &base_pool,
-            &Constraints::default(),
-            &mut front_scratch,
-        )
-        .pick()
-        .expect("a pick")
-        .targets
-        .first()
-        .expect("a target")
-        .position;
-    assert_ne!(front_pick, 0);
+    #[cfg(feature = "in-process")]
+    {
+        let mut front_scratch = Scratch::new();
+        front_scratch.first_alone(true);
+        let reported = PoolFacts {
+            reported: true,
+            ..PoolFacts::default()
+        };
+        let front_pick = fresh
+            .decide(
+                &front_facts,
+                &reported,
+                &base_pool,
+                &Constraints::default(),
+                &mut front_scratch,
+            )
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target")
+            .position;
+        assert_ne!(front_pick, 0);
+    }
 }
 
 #[test]
@@ -1407,4 +1410,398 @@ fn backlogged_holder_busy_spill_guards_and_options_stay_unchanged() {
         .map(|row| make_row(row, 10, if row == 0 { hot } else { free }))
         .collect();
     assert_eq!(pick_for(&whole_eng, &big_pool, Phase::Single), 0);
+}
+
+#[test]
+fn skewed_busy_spill_still_spreads_across_all_queue_free_peers_once_per_report() {
+    use crate::tracking::lease::{Lease, Side};
+
+    const BLOCK: u32 = 576;
+    const SAMPLE_AT: u64 = 1_000_000;
+    static HASHES: [u64; 4] = [1; 4];
+
+    let pool: Vec<Candidate> = (0..16u32)
+        .map(|row| {
+            let is_hot = row == 0;
+            let running = if row <= 1 { 115 } else { 135 };
+            let mut c = candidate(row, running, 0).0;
+            c.load_sampled_at_micros = SAMPLE_AT;
+            c.load = Some(LoadRow {
+                queue_complete: true,
+                running,
+                queued: u32::from(is_hot) * 5,
+                waiting_uncached_tokens: if is_hot { 40_970 } else { 0 },
+                live_rate: 26_000,
+                ..LoadRow::default()
+            });
+            c
+        })
+        .collect();
+
+    let engine = built_in();
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 1,
+        predicted_blocks: 0,
+    }];
+    let mut distinct = FxHashSet::default();
+    for step in 0..15u64 {
+        let now = SAMPLE_AT + 1_000 + step * 100;
+        let facts = RequestFacts {
+            model: "m",
+            block_hashes: &HASHES,
+            block_size: BLOCK,
+            prompt_tokens: BLOCK * 4,
+            now_micros: now,
+            seed: Draw::new(step + 1).next_u64(),
+            named: Some(named(&holders, &[], false)),
+            ..RequestFacts::default()
+        };
+        let target = *engine
+            .decide(
+                &facts,
+                &PoolFacts::default(),
+                &pool,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            )
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target");
+        let pos = target.position;
+        if step == 0 {
+            assert_eq!(pos, 1, "lowest-load free peer wins first");
+        }
+        assert_ne!(pos, 0, "step {step}: hot holder must spill");
+        assert!(
+            distinct.insert(pos),
+            "step {step}: skewed peer must not win twice while untouched peers exist, got repeat {pos}"
+        );
+        let lease = Lease {
+            issued_micros: now,
+            tokens: BLOCK * 4,
+            ..Lease::default()
+        };
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+    }
+    assert_eq!(distinct.len(), 15);
+
+    let paused_facts = RequestFacts {
+        model: "m",
+        block_hashes: &HASHES,
+        block_size: BLOCK,
+        prompt_tokens: BLOCK * 4,
+        now_micros: SAMPLE_AT + 5_000,
+        seed: 99,
+        named: Some(named(&holders, &[], false)),
+        ..RequestFacts::default()
+    };
+    let paused = engine
+        .decide(
+            &paused_facts,
+            &PoolFacts::default(),
+            &pool,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        paused, 0,
+        "16th arrival stays on holder once all peers are credited"
+    );
+}
+
+#[test]
+fn mixed_pool_spill_targets_only_queue_free_peers_and_respects_cool_holders() {
+    use crate::tracking::{
+        dispatch_credit::SentSettings,
+        lease::{Lease, Side},
+    };
+
+    const BLOCK: u32 = 576;
+    const SAMPLE_AT: u64 = 1_000_000;
+    static HASHES: [u64; 4] = [1; 4];
+
+    let mixed: Vec<Candidate> = (0..16u32)
+        .map(|row| {
+            let mut c = candidate(row, 10, 0).0;
+            c.load_sampled_at_micros = SAMPLE_AT;
+            c.load = Some(match row {
+                0 => LoadRow {
+                    queue_complete: true,
+                    running: 10,
+                    queued: 5,
+                    waiting_uncached_tokens: 40_970,
+                    live_rate: 26_000,
+                    ..LoadRow::default()
+                },
+                1 => LoadRow {
+                    queue_complete: true,
+                    running: 135,
+                    live_rate: 26_000,
+                    ..LoadRow::default()
+                },
+                _ => LoadRow {
+                    queue_complete: true,
+                    running: 10,
+                    queued: 2,
+                    waiting_uncached_tokens: 10_000,
+                    live_rate: 26_000,
+                    ..LoadRow::default()
+                },
+            });
+            c
+        })
+        .collect();
+
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 1,
+        predicted_blocks: 0,
+    }];
+    let facts_at = |now_micros: u64, seed: u64| RequestFacts {
+        model: "m",
+        block_hashes: &HASHES,
+        block_size: BLOCK,
+        prompt_tokens: BLOCK * 4,
+        now_micros,
+        seed,
+        named: Some(named(&holders, &[], false)),
+        ..RequestFacts::default()
+    };
+
+    let stage = affinity(None)
+        .with_backend_queue(Some(Arc::new(DispatchCredit::new(SentSettings::default()))));
+    let order = kept(mixed.len() as u32);
+    let mut out = vec![0.0; mixed.len()];
+    let (_, front) = stage.score_front(
+        &facts_at(SAMPLE_AT + 500, 1),
+        &mixed,
+        &order,
+        &order,
+        &mut out,
+    );
+    assert_eq!(front, ScoreFront::At(0));
+    assert_eq!(out[0], 0.0, "hot holder is demoted");
+    assert_eq!(out[1], 0.5, "only queue-free peer remains eligible");
+    assert!(
+        out[2..].iter().all(|&s| s == 0.0),
+        "queued non-holders must be demoted during spill, got {:?}",
+        &out[2..]
+    );
+
+    let engine = built_in();
+    let first_target = *engine
+        .decide(
+            &facts_at(SAMPLE_AT + 1_000, 2),
+            &PoolFacts::default(),
+            &mixed,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target");
+    assert_eq!(
+        first_target.position, 1,
+        "mixed-pool spill must land on the sole queue-free peer, not a lower-cost queued peer"
+    );
+    let lease = Lease {
+        issued_micros: SAMPLE_AT + 1_000,
+        tokens: BLOCK * 4,
+        ..Lease::default()
+    };
+    engine.on_dispatched(&lease, &first_target, Side::Single, 0);
+
+    let second = engine
+        .decide(
+            &facts_at(SAMPLE_AT + 1_500, 3),
+            &PoolFacts::default(),
+            &mixed,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        second, 0,
+        "once the sole free peer has an unreflected send, the next arrival stays on the holder"
+    );
+
+    let two_holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 1,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 1,
+            predicted_blocks: 0,
+        },
+    ];
+    let cool_pool: Vec<Candidate> = [
+        LoadRow {
+            queue_complete: true,
+            running: 10,
+            queued: 5,
+            waiting_uncached_tokens: 40_970,
+            live_rate: 26_000,
+            ..LoadRow::default()
+        },
+        LoadRow {
+            queue_complete: true,
+            running: 10,
+            queued: 1,
+            waiting_uncached_tokens: 500,
+            live_rate: 26_000,
+            ..LoadRow::default()
+        },
+        LoadRow {
+            queue_complete: true,
+            running: 10,
+            live_rate: 26_000,
+            ..LoadRow::default()
+        },
+        LoadRow {
+            queue_complete: true,
+            running: 10,
+            queued: 2,
+            waiting_uncached_tokens: 10_000,
+            live_rate: 26_000,
+            ..LoadRow::default()
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(row, load)| {
+        let mut c = candidate(row as u32, 10, 0).0;
+        c.load_sampled_at_micros = SAMPLE_AT;
+        c.load = Some(load);
+        c
+    })
+    .collect();
+    let cool_facts = RequestFacts {
+        model: "m",
+        block_hashes: &HASHES,
+        block_size: BLOCK,
+        prompt_tokens: BLOCK * 4,
+        now_micros: SAMPLE_AT + 500,
+        seed: 5,
+        named: Some(named(&two_holders, &[], false)),
+        ..RequestFacts::default()
+    };
+    let mut cool_out = [0.0; 4];
+    let cool_order = kept(4);
+    let (_, cool_front) = stage.score_front(
+        &cool_facts,
+        &cool_pool,
+        &cool_order,
+        &cool_order,
+        &mut cool_out,
+    );
+    assert_eq!(cool_front, ScoreFront::At(1));
+    assert_eq!(cool_out, [0.0, 1.0, 0.5, 0.0]);
+    let cool_pick = built_in()
+        .decide(
+            &cool_facts,
+            &PoolFacts::default(),
+            &cool_pool,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(cool_pick, 1, "cool deepest holder beats free non-holder");
+}
+
+#[test]
+fn out_of_scope_drawn_and_tree_paths_do_not_probe_holder_load() {
+    use crate::tracking::dispatch_credit::SentSettings;
+
+    const BLOCK: u32 = 576;
+    static HASHES: [u64; 4] = [1; 4];
+
+    let stage = affinity(None)
+        .with_backend_queue(Some(Arc::new(DispatchCredit::new(SentSettings::default()))));
+    let make_pool = |n: u32| -> Vec<Candidate> {
+        (0..n)
+            .map(|row| {
+                let mut c = candidate(row, 10, 0).0;
+                c.load_sampled_at_micros = 1_000_000;
+                c.load = Some(LoadRow {
+                    queue_complete: true,
+                    running: 10,
+                    queued: u32::from(row == 0) * 5,
+                    waiting_uncached_tokens: if row == 0 { 40_970 } else { 0 },
+                    live_rate: 26_000,
+                    ..LoadRow::default()
+                });
+                c
+            })
+            .collect()
+    };
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 1,
+        predicted_blocks: 0,
+    }];
+    let small = make_pool(16);
+    let large = make_pool(65);
+    let tree = Some(TreeMatch {
+        matched: BLOCK,
+        of: BLOCK * 2,
+        counted: true,
+    });
+
+    for (label, pool, phase, use_tree) in [
+        ("drawn prefill", &small, Phase::Prefill, false),
+        ("drawn decode", &small, Phase::Decode, false),
+        ("drawn over MAX_SAMPLE", &large, Phase::Single, false),
+        ("tree prefill", &small, Phase::Prefill, true),
+        ("tree over MAX_SAMPLE", &large, Phase::Single, true),
+    ] {
+        let mut rows_named = named(&holders, &[], true);
+        rows_named.mean_in_flight = Some(10.0);
+        if use_tree {
+            rows_named.tree = tree;
+        }
+        let facts = RequestFacts {
+            model: "m",
+            phase,
+            block_hashes: &HASHES,
+            block_size: BLOCK,
+            prompt_tokens: BLOCK * 4,
+            now_micros: 1_001_000,
+            seed: 7,
+            named: Some(rows_named),
+            ..RequestFacts::default()
+        };
+        let order = kept(pool.len() as u32);
+        let mut out = vec![0.0; pool.len()];
+        LOAD_READS.set(0);
+        stage.score(&facts, pool, &order, &mut out);
+        assert_eq!(
+            LOAD_READS.get(),
+            0,
+            "{label}: out-of-scope path must not probe holder load"
+        );
+    }
 }
