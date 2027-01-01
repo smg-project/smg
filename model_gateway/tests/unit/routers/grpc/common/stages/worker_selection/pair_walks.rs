@@ -210,43 +210,6 @@ fn text(input_tokens: usize) -> PairDemands {
     PairDemands::default().with_context(ContextRequirements::of_counts(input_tokens, 10))
 }
 
-fn pair_unheld_every_pair(
-    pairs: &PdPairIndex,
-    wire: Option<WireConstraint>,
-    context: ContextRequirements,
-    model_id: &str,
-    takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
-) -> Result<(), Response> {
-    if context.binds_nobody() {
-        return Ok(());
-    }
-    let mut largest = None;
-    let mut widest_decode = None;
-    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-        if !WireConstraint::admits(wire, prefill.as_ref()) {
-            continue;
-        }
-        let runtime = prefill.metadata().spec.runtime_type;
-        for decode in partners.iter().filter(|decode| {
-            WireConstraint::admits(wire, decode.as_ref())
-                && decode.metadata().spec.runtime_type == runtime
-                && takes_media(prefill.as_ref(), decode.as_ref())
-        }) {
-            if context.admits(prefill.as_ref(), model_id)
-                && context.admits(decode.as_ref(), model_id)
-            {
-                return Ok(());
-            }
-            let limit = pair_context_length(prefill.as_ref(), decode.as_ref(), model_id);
-            largest = largest.max(limit);
-            if limit.is_none_or(|limit| context.input_fits(limit)) {
-                widest_decode = widest_decode.max(decode.context_length(model_id));
-            }
-        }
-    }
-    context.enforce_for_pair(largest, widest_decode, model_id)
-}
-
 #[test]
 fn a_pick_asks_a_shared_list_of_decodes_once_and_not_once_a_prefill() {
     let last = |usual: Kind, last: Kind| {
@@ -526,7 +489,7 @@ async fn refusal_and_unique_lists_never_read_more_than_pair_by_pair() {
         let fleet = Fleet::new(&prefills, &decodes, mode);
         fleet.reads();
         let takes = |prefill: &dyn Worker, _: &dyn Worker| !image || vision_capable(prefill);
-        let expected = pair_unheld_every_pair(&fleet.pairs, None, context, MODEL, &takes);
+        let expected = pair_unheld_by(&fleet.pairs, None, context, MODEL, &takes);
         let pair_by_pair = fleet.reads();
         let demand = PairDemands::new(image, image).with_context(context);
         let answer = fleet.checked(None, demand, None).await;
@@ -542,7 +505,6 @@ async fn refusal_and_unique_lists_never_read_more_than_pair_by_pair() {
 #[derive(Debug)]
 struct RecoveringPrefill {
     inner: Arc<BasicWorker>,
-    peer: Arc<BasicWorker>,
     triggers_after: usize,
     reads: AtomicUsize,
 }
@@ -623,8 +585,6 @@ impl Worker for RecoveringPrefill {
         if seen == self.triggers_after {
             self.inner
                 .refresh_kv_engine_id(Some("wide-recovered".to_owned()));
-            self.peer
-                .refresh_kv_engine_id(Some("narrow-recovered".to_owned()));
         }
         self.inner.kv_engine_id()
     }
@@ -676,37 +636,49 @@ async fn a_decode_that_takes_the_medias_identity_is_judged_with_each_prefill() {
         }
     }
 
-    let wide = Arc::new(prefill(0, 4096, None));
-    let narrow = Arc::new(prefill(1, 64, None));
-    let registry = Arc::new(WorkerRegistry::new());
-    let recovering: Arc<dyn Worker> = Arc::new(RecoveringPrefill {
-        inner: Arc::clone(&wide),
-        peer: Arc::clone(&narrow),
-        triggers_after: 1,
-        reads: AtomicUsize::new(0),
-    });
-    registry.register(recovering).expect("wide prefill");
-    registry
-        .register(narrow as Arc<dyn Worker>)
-        .expect("narrow prefill");
-    registry
-        .register(Arc::new(of_kind(0, WorkerType::Decode, decode).build()))
-        .expect("decode");
-    let pairs = registry
-        .get_routing_snapshot(MODEL)
-        .pd_pairs(PdWire::Grpc, PdPairingMode::Lenient);
-    let answer = WorkerSelectionStage::with_pd_pair_inputs(
-        MODEL,
-        PlacementInputs::default(),
-        None,
-        demand,
-        &pairs,
-        |_| Ok(()),
-    );
-    assert!(
-        answer.is_ok(),
-        "live engine-id recovery must not produce false context refusal: {answer:?}"
-    );
+    for (known_first, triggers_after) in [(false, 2), (true, 1)] {
+        let wide = Arc::new(prefill(0, 4096, None));
+        let narrow = Arc::new(prefill(1, 64, Some("known")));
+        let recovering = Arc::new(RecoveringPrefill {
+            inner: Arc::clone(&wide),
+            triggers_after,
+            reads: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut prefills: [Arc<dyn Worker>; 2] = [
+            Arc::clone(&recovering) as Arc<dyn Worker>,
+            narrow as Arc<dyn Worker>,
+        ];
+        if known_first {
+            prefills.reverse();
+        }
+        for worker in prefills {
+            registry.register(worker).expect("prefill");
+        }
+        registry
+            .register(Arc::new(of_kind(0, WorkerType::Decode, decode).build()))
+            .expect("decode");
+        let pairs = registry
+            .get_routing_snapshot(MODEL)
+            .pd_pairs(PdWire::Grpc, PdPairingMode::Lenient);
+        let answer = WorkerSelectionStage::with_pd_pair_inputs(
+            MODEL,
+            PlacementInputs::default(),
+            None,
+            demand,
+            &pairs,
+            |_| Ok(()),
+        );
+        let reads = recovering.reads.load(Ordering::Relaxed);
+        assert!(
+            answer.is_ok(),
+            "known_first={known_first}: live engine-id recovery must not produce false context refusal: {answer:?}"
+        );
+        assert!(
+            reads > triggers_after,
+            "known_first={known_first}: recovery must fire during pair_unheld_by (reads={reads}, triggers_after={triggers_after})"
+        );
+    }
 }
 
 #[tokio::test]
@@ -781,7 +753,7 @@ async fn random_pools_are_answered_as_by_asking_every_pair() {
             let expected = if blind {
                 "NoVisionCapablePrefill".to_owned()
             } else {
-                said(pair_unheld_every_pair(pairs, wire, context, MODEL, &takes)).await
+                said(pair_unheld_by(pairs, wire, context, MODEL, &takes)).await
             };
             let demand = PairDemands::new(image, image).with_context(context);
             let answer = fleet.checked(wire, demand, caller).await;

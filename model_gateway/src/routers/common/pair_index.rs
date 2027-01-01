@@ -231,7 +231,8 @@ impl PdPairIndex {
     }
 }
 
-/// Remembers up to two recent decode-list answers by partner-list identity and key.
+/// Remembers up to two recent decode-list answers by partner-list identity and key. Each answer
+/// must cover the whole list and depend only on that list and key while the cache lives.
 pub(crate) struct LastList<'a, K, T>([Option<(&'a Workers, K, T)>; 2]);
 
 impl<'a, K: Copy + PartialEq, T: Copy> LastList<'a, K, T> {
@@ -254,6 +255,8 @@ impl<'a, K: Copy + PartialEq, T: Copy> LastList<'a, K, T> {
         None
     }
 
+    /// Exposed alongside `get` for walks that may exit early and must skip caching a partial scan.
+    /// Store only a complete whole-list answer whose other inputs stay fixed while the cache lives.
     pub(crate) fn set(&mut self, list: &'a Workers, key: K, answer: T) {
         self.0[1] = self.0[0];
         self.0[0] = Some((list, key, answer));
