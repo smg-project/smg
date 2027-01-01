@@ -28,6 +28,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
         prov_levels: AtomicU8::new(0),
+        panic_closed: AtomicU8::new(0),
         judging: ReentrantMutex::new(()),
     })
 }

@@ -180,7 +180,7 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            let free = room.free_at(level);
             stands &= !unbooking && i64::from(free) > i64::from(out);
         }
         if stands && self.before_count() {
@@ -219,8 +219,7 @@ impl LoadLimits {
             let own = on & bit != 0;
             let others = room.turns_out.load(SeqCst).saturating_sub(u32::from(own));
             !self.unbooking_closed()
-                && i64::from(room.free.get(level).map_or(0, |free| free.load(SeqCst)))
-                    > i64::from(others)
+                && i64::from(room.free_at(level)) > i64::from(others)
                 && (!check_usable || !own || usable_exceeds(room, level, others))
                 && (!sized
                     || sized_on & bit == 0
@@ -243,7 +242,7 @@ impl LoadLimits {
             if self.unbooking_closed() {
                 return false;
             }
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
+            let free = room.free_at(level);
             i64::from(free) > i64::from(out)
         })
     }

@@ -1266,6 +1266,8 @@ thread_local! {
     static AT_THE_FLUSH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_REOPEN_CAS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_MOVED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_DEBIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_CLOSING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_FREE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -1289,6 +1291,30 @@ pub(super) fn run_the_moved_step() {
 
 pub(super) fn at_the_moved(step: impl FnOnce() + 'static) {
     AT_THE_MOVED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_debit_step(lowered: bool) {
+    if lowered {
+        if let Some(step) = AT_THE_DEBIT.try_with(RefCell::take).ok().flatten() {
+            step();
+        }
+    }
+}
+
+pub(super) fn at_the_debit(step: impl FnOnce() + 'static) {
+    AT_THE_DEBIT.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_closing_step(closed: bool) {
+    if closed {
+        if let Some(step) = AT_THE_CLOSING.try_with(RefCell::take).ok().flatten() {
+            step();
+        }
+    }
+}
+
+pub(super) fn at_the_closing(step: impl FnOnce() + 'static) {
+    AT_THE_CLOSING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn run_the_free_step(positive: bool) {
