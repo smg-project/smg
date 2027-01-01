@@ -283,7 +283,7 @@ Requests that arrive at the same instant are each checked before any of them is 
 A request whose band no queue takes is never held.
 
 Under a controller a queue's `never` holds, and its other two values act alike: a request is evicted before its first byte alone, and ends.
-On a `single` binding, over gRPC, a standalone gateway re-queues an evicted victim before its first byte; HTTP, `pd-pair`, `epd`, and controllers answer 503.
+On a `single` binding, over gRPC, a standalone gateway re-queues before first byte unless the request names its own `rid`; other paths answer 503.
 The gateway reads `always` as `before_first_byte`.
 
 A queue that states no `priority` is the top queue: it takes every band above the other queues.

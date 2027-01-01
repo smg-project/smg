@@ -6093,3 +6093,178 @@ fn watch_attempt_holds_work_by_pin_ref_not_by_value() {
         "watch_attempt must borrow pinned work instead of capturing it by value ({size} bytes)"
     );
 }
+
+#[tokio::test]
+async fn client_rid_grpc_victim_returns_503_instead_of_requeueing_while_minted_rid_requeues() {
+    use crate::{
+        middleware::TenantRequestMeta,
+        routers::{
+            common::placement::{self, hold::engine_under, tests::engine_registry},
+            error::extract_error_code_from_response,
+        },
+        tenant::TenantKey,
+    };
+
+    for explicit_rid in [Some("client-fixed-rid"), None] {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_stub(GatedScheduler {
+            call_gates: vec![(0, Arc::clone(&arrived), Arc::clone(&release), true)],
+            seen_request_ids: Arc::clone(&seen),
+            ..Default::default()
+        })
+        .await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = register_worker_with_breaker(&registry, port, 5);
+        let policies = Arc::new(engine_registry());
+        policies.set_engine(engine_under(&registry, &grpc_preempt_spec(30_000)));
+        tokio::task::yield_now().await;
+
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let pipeline = Arc::new(
+            RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+                .expect("completion pipeline"),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+
+        let mut req_json = serde_json::json!({
+            "model": MODEL,
+            "prompt": "Hello world",
+            "stream": false,
+        });
+        if let Some(rid) = explicit_rid {
+            req_json["rid"] = serde_json::json!(rid);
+        }
+        let low_req: Arc<CompletionRequest> =
+            Arc::new(serde_json::from_value(req_json).expect("completion request"));
+
+        let (lp, lpol, lc) = (
+            Arc::clone(&pipeline),
+            Arc::clone(&policies),
+            Arc::clone(&comps),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim request driven by this test"
+        )]
+        let low = tokio::spawn(async move {
+            let retry = fast_retry_config(1);
+            placement::watched(
+                &lpol,
+                lp.execute_completion(
+                    low_req,
+                    None,
+                    MODEL.to_string(),
+                    lc,
+                    Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                    None,
+                    Some(&retry),
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("victim reaches gRPC worker");
+        first_response_read(&worker).await;
+
+        let high_answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            placement::watched(
+                &policies,
+                pipeline.execute_completion(
+                    completion_request(false),
+                    Some(interactive_headers()),
+                    MODEL.to_string(),
+                    Arc::clone(&comps),
+                    Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                    None,
+                    Some(&fast_retry_config(1)),
+                ),
+            ),
+        )
+        .await
+        .expect("high completes after preempting victim");
+        assert_eq!(high_answer.status(), http::StatusCode::OK);
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("victim completes")
+            .expect("low task");
+        let ids = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(rid) = explicit_rid {
+            assert_eq!(
+                low_answer.status(),
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "explicit client rid must return 503 instead of re-queueing under the same rid"
+            );
+            assert_eq!(
+                extract_error_code_from_response(&low_answer),
+                placement::PREEMPTED_CODE
+            );
+            assert_eq!(
+                low_answer
+                    .headers()
+                    .get("x-smg-preempted")
+                    .map(http::HeaderValue::as_bytes),
+                Some(b"true".as_slice())
+            );
+            assert_eq!(
+                low_answer
+                    .headers()
+                    .get(http::header::RETRY_AFTER)
+                    .map(http::HeaderValue::as_bytes),
+                Some(b"1".as_slice())
+            );
+            assert_eq!(ids.len(), 2, "victim1 + high only: {ids:?}");
+            assert_eq!(ids[0], rid);
+        } else {
+            assert_eq!(
+                low_answer.status(),
+                http::StatusCode::OK,
+                "minted-id request without client rid must re-queue and complete 200"
+            );
+            assert_eq!(ids.len(), 3, "victim1 + high + victim2: {ids:?}");
+            assert_ne!(
+                ids[0], ids[2],
+                "re-queued attempt must send a fresh engine id: {ids:?}"
+            );
+        }
+        release.notify_waiters();
+    }
+}
+
+#[test]
+fn id_stamp_is_stable_classifies_all_variants() {
+    use helpers::{BatchIdStamp, IdStamp};
+
+    assert!(IdStamp::Exact.is_stable());
+    assert!(IdStamp::Batch(BatchIdStamp {
+        stable_shared: Some("rid-1".to_string()),
+        prefix: "cmpl-",
+        unique_subs: false,
+    })
+    .is_stable());
+    assert!(!IdStamp::Batch(BatchIdStamp {
+        stable_shared: Some("rid-1".to_string()),
+        prefix: "cmpl-",
+        unique_subs: true,
+    })
+    .is_stable());
+    assert!(!IdStamp::Batch(BatchIdStamp {
+        stable_shared: None,
+        prefix: "cmpl-",
+        unique_subs: false,
+    })
+    .is_stable());
+    assert!(!IdStamp::Suffixed { base_len: 5 }.is_stable());
+    assert!(!IdStamp::Minted { prefix: "cmpl-" }.is_stable());
+}

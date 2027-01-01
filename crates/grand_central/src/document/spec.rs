@@ -2257,8 +2257,8 @@ pub struct AdmissionQueue {
     /// after its first byte.
     /// The standalone SMG gateway and the controller both treat `always`
     /// as `before_first_byte`. On eviction before the first byte, a standalone
-    /// gateway re-queues via `put_back` on a `single` binding over gRPC; HTTP,
-    /// `pd-pair`/`epd`, and controllers return HTTP 503.
+    /// gateway re-queues via `put_back` on a `single` binding over gRPC (when
+    /// accepted and not carrying a client `rid`); other paths return HTTP 503.
     /// Enabling eviction in a bound admission without a higher queue that
     /// sets `can_preempt: true` gives a startup warning. The spec still loads.
     #[serde(default, skip_serializing_if = "is_default")]

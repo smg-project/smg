@@ -727,7 +727,10 @@ impl RequestPipeline {
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
-            if prepared && request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) != 1 {
+            if stamp.id.is_stable()
+                || (prepared
+                    && request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) != 1)
+            {
                 if let Some(w) = wait.take() {
                     use std::task::{Context, Waker};
                     if let Some(answer) =

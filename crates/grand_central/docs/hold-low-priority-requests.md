@@ -341,7 +341,7 @@ Under `before_first_byte` a request is put out while it has sent no data frame o
 The engine puts a request back where it is put out before its first data frame.
 Its host's wait ends with a ticket, first among the waiting requests of its queue.
 A program that links the library takes that ticket, and places the request again at its turn.
-On a `single` binding, over gRPC, a standalone SMG gateway re-queues on that ticket; HTTP, `pd-pair`, `epd`, and controllers answer 503: [What the client sees](#what-the-client-sees) lists each answer.
+On a `single` binding, over gRPC, a standalone gateway re-queues unless the request names its own `rid`; other paths answer 503: [What the client sees](#what-the-client-sees) lists each answer.
 
 Only a request whose host waits for that word can be put out.
 An SMG gateway waits for it, alone and under a controller, until the first data frame of a request's answer: [What the client sees](#what-the-client-sees) has its answer.
@@ -610,7 +610,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
-| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | Re-queued on a `single` binding, over gRPC (429 `policy_hold_timeout` if `timeout_ms` elapses); 503 `policy_preempted` (`X-SMG-Preempted: true`, `Retry-After: 1`) on HTTP, `pd-pair`, `epd`, and controllers. |
+| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | Re-queued on a `single` binding, over gRPC, when put-back succeeds without a client `rid` (429 `policy_hold_timeout` at `timeout_ms`); 503 `policy_preempted` (`X-SMG-Preempted: true`, `Retry-After: 1`) otherwise. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
