@@ -2265,3 +2265,131 @@ async fn a_conditional_write_copies_a_closed_record_behind_the_lock() {
         "the write lock is free while an update copies the closed record"
     );
 }
+
+#[tokio::test]
+async fn requeued_running_response_evicts_on_retention_despite_newer_front() {
+    let store = MemoryResponseStorage::with_config(&MemoryConfig {
+        max_responses: 2,
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    let r1 = tenant_record("resp_r1", Some("a"), "open");
+    assert!(store.store_response_if_absent_at(r1, t0).is_ok());
+    for (secs, id) in [(50, "resp_r2"), (55, "resp_r3")] {
+        let mut done = tenant_record(id, Some("a"), "done");
+        done.raw_response["status"] = json!("completed");
+        assert!(store
+            .store_response_if_absent_at(done, t0 + TimeDelta::seconds(secs))
+            .is_ok());
+    }
+    assert_eq!(store.stored_record_count(), Some(2));
+    assert_eq!(store.store.read().order.requeued_earliest, Some(t0));
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(59)), 0);
+    assert_eq!(store.store.read().order.requeued_earliest, Some(t0));
+
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(70)), 1);
+    assert_eq!(store.store.read().order.requeued_earliest, None);
+    assert!(store
+        .get_response(&ResponseId::from("resp_r1"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_response(&ResponseId::from("resp_r3"))
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store
+            .store
+            .read()
+            .order
+            .stamp_of(&ResponseId::from("resp_r3")),
+        Some(t0 + TimeDelta::seconds(55))
+    );
+}
+
+#[tokio::test]
+async fn multiple_requeued_running_responses_evict_in_stamp_order_across_sweeps() {
+    let store = MemoryResponseStorage::with_config(&MemoryConfig {
+        max_responses: 4,
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    for (secs, id) in [(0, "resp_r1"), (20, "resp_r2")] {
+        let open = tenant_record(id, Some("a"), "open");
+        assert!(store
+            .store_response_if_absent_at(open, t0 + TimeDelta::seconds(secs))
+            .is_ok());
+    }
+    for (secs, id) in [(35, "resp_r3"), (40, "resp_r4"), (40, "resp_r5")] {
+        let mut done = tenant_record(id, Some("a"), "done");
+        done.raw_response["status"] = json!("completed");
+        assert!(store
+            .store_response_if_absent_at(done, t0 + TimeDelta::seconds(secs))
+            .is_ok());
+    }
+    assert_eq!(store.stored_record_count(), Some(4));
+    assert_eq!(store.store.read().order.requeued_earliest, Some(t0));
+
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(70)), 1);
+    assert_eq!(
+        store.store.read().order.requeued_earliest,
+        Some(t0 + TimeDelta::seconds(20))
+    );
+    assert!(store
+        .get_response(&ResponseId::from("resp_r1"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_response(&ResponseId::from("resp_r2"))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_response(&ResponseId::from("resp_r4"))
+        .await
+        .unwrap()
+        .is_some());
+
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(85)), 1);
+    assert_eq!(store.store.read().order.requeued_earliest, None);
+    assert!(store
+        .get_response(&ResponseId::from("resp_r2"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_response(&ResponseId::from("resp_r4"))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_response(&ResponseId::from("resp_r5"))
+        .await
+        .unwrap()
+        .is_some());
+
+    assert_eq!(store.evict_at(t0 + TimeDelta::seconds(105)), 2);
+    assert_eq!(store.stored_record_count(), Some(0));
+
+    let clear_store = MemoryResponseStorage::with_config(&MemoryConfig {
+        max_responses: 1,
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    assert!(clear_store
+        .store_response_if_absent_at(tenant_record("resp_c1", Some("a"), "open"), t0)
+        .is_ok());
+    let mut c2 = tenant_record("resp_c2", Some("a"), "done");
+    c2.raw_response["status"] = json!("completed");
+    assert!(clear_store
+        .store_response_if_absent_at(c2, t0 + TimeDelta::seconds(10))
+        .is_ok());
+    assert_eq!(clear_store.store.read().order.requeued_earliest, Some(t0));
+    clear_store.clear();
+    assert_eq!(clear_store.store.read().order.requeued_earliest, None);
+}

@@ -55,6 +55,7 @@ struct Order<K> {
     queue: VecDeque<(DateTime<Utc>, u64, K)>,
     live: HashMap<K, u64>,
     next: u64,
+    requeued_earliest: Option<DateTime<Utc>>,
 }
 
 impl<K> Default for Order<K> {
@@ -63,6 +64,7 @@ impl<K> Default for Order<K> {
             queue: VecDeque::new(),
             live: HashMap::new(),
             next: 0,
+            requeued_earliest: None,
         }
     }
 }
@@ -91,6 +93,7 @@ impl<K: Clone + Eq + Hash> Order<K> {
     fn clear(&mut self) {
         self.queue.clear();
         self.live.clear();
+        self.requeued_earliest = None;
     }
 
     fn compact(&mut self) {
@@ -120,15 +123,22 @@ impl<K: Clone + Eq + Hash> Order<K> {
         mut remove: impl FnMut(&K, Why) -> Fate,
     ) -> usize {
         let mut evicted = 0;
+        let sweep_requeued = self
+            .requeued_earliest
+            .is_some_and(|earliest| bounds.expired(earliest, now));
+        let mut max_kept: Option<DateTime<Utc>> = None;
+        let mut next_requeued: Option<DateTime<Utc>> = None;
         let mut budget = self.queue.len();
         while budget > 0 {
             let Some((stamp, _, _)) = self.queue.front() else {
                 break;
             };
             let why = if bounds.expired(*stamp, now) {
-                Why::Expired
+                Some(Why::Expired)
             } else if bounds.over(len) {
-                Why::Over
+                Some(Why::Over)
+            } else if sweep_requeued {
+                None
             } else {
                 break;
             };
@@ -139,7 +149,11 @@ impl<K: Clone + Eq + Hash> Order<K> {
             if self.live.get(&id) != Some(&seq) {
                 continue;
             }
-            match remove(&id, why) {
+            let fate = match why {
+                Some(reason) => remove(&id, reason),
+                None => Fate::Stays,
+            };
+            match fate {
                 Fate::Removed => {
                     self.live.remove(&id);
                     evicted += 1;
@@ -148,8 +162,20 @@ impl<K: Clone + Eq + Hash> Order<K> {
                 Fate::Absent => {
                     self.live.remove(&id);
                 }
-                Fate::Stays => self.push(stamp, id),
+                Fate::Stays => {
+                    self.push(stamp, id);
+                    if max_kept.is_some_and(|max| stamp < max) {
+                        next_requeued = Some(next_requeued.map_or(stamp, |prev| prev.min(stamp)));
+                    } else {
+                        max_kept = Some(stamp);
+                    }
+                    self.requeued_earliest =
+                        Some(self.requeued_earliest.map_or(stamp, |prev| prev.min(stamp)));
+                }
             }
+        }
+        if sweep_requeued {
+            self.requeued_earliest = next_requeued;
         }
         self.compact();
         evicted
