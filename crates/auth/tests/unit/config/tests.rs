@@ -2,11 +2,30 @@ use super::*;
 
 #[test]
 fn test_role_parsing() {
-    assert_eq!("admin".parse::<Role>().unwrap(), Role::Admin);
-    assert_eq!("ADMIN".parse::<Role>().unwrap(), Role::Admin);
-    assert_eq!("user".parse::<Role>().unwrap(), Role::User);
-    assert_eq!("USER".parse::<Role>().unwrap(), Role::User);
-    assert!("invalid".parse::<Role>().is_err());
+    for raw in ["admin", "ADMIN", "Admin", "aDmIn"] {
+        assert_eq!(raw.parse::<Role>(), Ok(Role::Admin), "raw={raw:?}");
+    }
+    for raw in ["user", "USER", "User", "uSeR"] {
+        assert_eq!(raw.parse::<Role>(), Ok(Role::User), "raw={raw:?}");
+    }
+    for raw in [
+        "",
+        "invalid",
+        "moderator",
+        " admin",
+        "admin ",
+        " user ",
+        "adm\u{0130}n",
+        "u\u{017f}er",
+        "админ",
+        "admin\u{200b}",
+    ] {
+        assert_eq!(
+            raw.parse::<Role>(),
+            Err(format!("Invalid role: {raw}. Valid roles: admin, user")),
+            "raw={raw:?}"
+        );
+    }
 }
 
 #[test]

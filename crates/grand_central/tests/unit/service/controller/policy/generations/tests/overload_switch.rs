@@ -415,7 +415,7 @@ fn a_controllers_door_accepts_a_shadow_whatever_its_catalog_says() {
 }
 
 #[test]
-fn a_controllers_door_refuses_a_load_keeping_stage_at_its_offending_shadow_binding() {
+fn a_controllers_door_accepts_a_load_keeping_shadow_and_refuses_one_without_labels() {
     use crate::{
         document::spec::Needs,
         engine::{
@@ -459,11 +459,10 @@ fn a_controllers_door_refuses_a_load_keeping_stage_at_its_offending_shadow_bindi
     base.scorer("load-keeper", || Box::new(LoadKeeper))
         .expect("free scorer name");
     let served = Controller::served_catalog(base);
-    let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
+    let store = Arc::new(MemoryStore::new());
+    let door = Generations::new(Arc::clone(&store), Arc::new(served));
 
-    // A plain shadow at bindings[0] ahead of a load-keeping shadow at bindings[1] must report
-    // bindings[1].shadow, not bindings[0].shadow.
-    let refused = "\
+    let shadowed_keeper = "\
 apiVersion: smg.policy/v1
 view: { labels: [lane=live, lane=trial] }
 profiles:
@@ -479,18 +478,20 @@ bindings:
     profile: keeping
     shadow: { labels: [lane=trial] }
 ";
-    let err = yaml(&door, refused.to_owned())
-        .expect_err("keeps_loads stage on a shadowed binding must be refused");
-    let err = err.to_string();
-    assert!(
-        err.contains(
-            "bindings[1].shadow: a `shadow` whose profile has a stage that keeps worker load reports"
-        ),
-        "unexpected error: {err}"
-    );
+    yaml(&door, shadowed_keeper.to_owned())
+        .expect("keeps_loads stage on a shadowed binding must be accepted");
+    assert!(store.deciding(|world| {
+        world
+            .copies_world()
+            .expect("copies world stands")
+            .spec()
+            .engine()
+            .keeps_loads()
+    }));
 
-    // A live-only load-keeping binding beside a shadowed round-robin binding remains valid.
-    let accepted = "\
+    // A live-only load-keeping binding beside a shadowed plain binding stays valid with no
+    // load-keeping stage on the copies engine.
+    let live_only_keeper = "\
 apiVersion: smg.policy/v1
 view: { labels: [lane=live, lane=trial] }
 profiles:
@@ -505,8 +506,17 @@ bindings:
     profile: plain
     shadow: { labels: [lane=trial] }
 ";
-    yaml(&door, accepted.to_owned())
+    yaml(&door, live_only_keeper.to_owned())
         .expect("live-only load-keeping stage beside a plain shadow remains valid");
+    assert!(store.deciding(|world| {
+        world.spec().engine().keeps_loads()
+            && !world
+                .copies_world()
+                .expect("copies world stands")
+                .spec()
+                .engine()
+                .keeps_loads()
+    }));
 
     // A shadow with no labels (gateway-only smg.ai/shadow sets) is refused on a controller.
     let no_labels = "\

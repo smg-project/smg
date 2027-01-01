@@ -15,6 +15,7 @@ use crate::{
         DemandFacts,
     },
     service::{
+        elector::Take,
         proto::{self, worker_event::Event},
         replication::{Entry, Event as Written},
     },
@@ -322,6 +323,13 @@ pub(crate) fn rank_row(event: Event) -> Option<proto::RankRow> {
     Some(proto::RankRow { made: Some(made) })
 }
 
+/// States the take that wrote `told`, where known.
+pub(crate) fn stamp(told: &mut proto::WorkerEvent, take: Option<&Take>) {
+    if let Some(take) = take {
+        (told.acquired_at_micros, told.acquired_by) = (take.stamp, take.holder.clone());
+    }
+}
+
 pub(crate) fn event(
     event: Event,
     seq: u64,
@@ -333,6 +341,7 @@ pub(crate) fn event(
         membership_epoch,
         event: Some(event),
         term,
+        ..Default::default()
     }
 }
 

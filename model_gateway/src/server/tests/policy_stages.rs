@@ -135,13 +135,15 @@ async fn the_stock_table_refuses_a_document_that_names_a_hosts_stage() {
 #[tokio::test]
 async fn the_rank_option_beside_a_supplied_document_is_refused_by_name() {
     let config = RouterConfig {
+        prefill_dp_aware: false,
         dp_minimum_tokens_scheduler: true,
         ..configuration()
     };
     let host = Extensions::new().policy_stages(host_stages());
     let ended = refusal(config, host).await;
     assert!(
-        ended.starts_with("Grand Central: dp_minimum_tokens_scheduler = true: "),
+        ended.starts_with("Grand Central: dp_minimum_tokens_scheduler = true: ")
+            && !ended.contains("--grand-central off"),
         "{ended}"
     );
 }

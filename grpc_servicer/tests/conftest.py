@@ -61,10 +61,12 @@ def nothing_of_the_launchers_in_the_environment():
     from smg_grpc_servicer.sglang import start_defaults as sglang_start_defaults
     from smg_grpc_servicer.sglang import warmup as sglang_warmup
     from smg_grpc_servicer.tokenspeed import warmup as tokenspeed_warmup
+    from smg_grpc_servicer.vllm import start_defaults as vllm_start_defaults
     from smg_grpc_servicer.vllm import warmup as vllm_warmup
 
     names = (
         vllm.SERVICER_IMPL_ENV,
+        vllm_start_defaults.START_DEFAULTS_ENV,
         sglang.SERVICER_IMPL_ENV,
         sglang.METRICS_PORT_ENV,
         sglang_start_defaults.START_DEFAULTS_ENV,

@@ -296,12 +296,57 @@ def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):
 
 
 def test_a_setting_no_document_says_is_one_error_row_and_a_failing_exit():
-    # The document has no rank policy, so the minimum-tokens scheduler has none.
-    answer = launcher("--dp-minimum-tokens-scheduler", "--print-policy-spec")
+    # The document has no rank policy for grouped workers, so the minimum-tokens scheduler refuses.
+    answer = launcher(
+        "--prefill-dp-aware", "false", "--dp-minimum-tokens-scheduler", "--print-policy-spec"
+    )
     assert answer.returncode == 1, answer.stderr
     assert answer.stdout == ""
     assert answer.stderr.startswith("error: dp_minimum_tokens_scheduler = true: "), answer.stderr
+    assert "--grand-central off" in answer.stderr, answer.stderr
     assert "Traceback" not in answer.stderr
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
+def test_the_print_under_a_controller_describes_the_warning_without_off():
+    answer = launcher(
+        "--grand-central-address",
+        "ctrl:30100",
+        "--enable-igw",
+        "--pd-disaggregation",
+        "--policy",
+        "consistent_hashing",
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--routing-key-override",
+        "--routing-key-headers",
+        "x-other",
+        "--print-policy-spec",
+    )
+    assert answer.returncode == 1, answer.stderr
+    assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
+    assert "a start under a controller warns once" in answer.stderr, answer.stderr
+    assert "501 no_policy_plan_for_model" in answer.stderr, answer.stderr
+    assert "until the controller's first spec arrives" in answer.stderr, answer.stderr
+    assert "--grand-central off" not in answer.stderr, answer.stderr
+    assert "refuses these flags" not in answer.stderr, answer.stderr
+
+    refused = launcher(
+        "--grand-central",
+        "off",
+        "--grand-central-address",
+        "ctrl:30100",
+        "--print-policy-spec",
+    )
+    assert refused.returncode == 1, refused.stderr
+    assert refused.stdout == "", refused.stdout
+    assert "grand_central_address" in refused.stderr, refused.stderr
+    assert "set --grand-central on" in refused.stderr, refused.stderr
 
 
 @pytest.mark.parametrize("source", ["flag", "environment"])

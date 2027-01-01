@@ -114,3 +114,78 @@ fn a_slot_by_kind_takes_sixty_four_bytes_and_one_with_no_kind_thirty_two() {
     assert_eq!(size_of::<Shard<PLAIN>>(), 128);
     assert_eq!(size_of::<Shard<EVERY>>(), 256);
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn take_over_clears_stale_past_bound_and_restores_replayed_refunds() {
+    let budget = Budget::of([Some(10_000), Some(10_000), None, None, None, None], 1.0);
+    let superseded = Superseded::new();
+    let shard_index = 3u64;
+    let overflow_tenant = (shard_index << 32) | 1;
+    let tracked = (shard_index << 32) | 2;
+    let at = 1_000;
+
+    let mut held = Tenants::<PLAIN>::default();
+    assert!(held.fill(
+        (1..TENANTS + 1).map(|k| (k as u64, Counter::default())),
+        [Counter::default(); 2],
+        0,
+    ));
+    let (answer, _, _) = held.charge(overflow_tenant, (&budget, &budget), 100.0, at, &superseded);
+    assert_eq!(answer, Answer::PastBound);
+    assert_eq!(held.rows(false).expect("within bound").1, 1 << shard_index);
+
+    let mut next = Tenants::<PLAIN>::default();
+    let seeded = Counter {
+        spent: [1.0, 100.0],
+        refilled_at: at,
+    };
+    assert!(next.fill([(tracked, seeded)].into_iter(), [Counter::default(); 2], 0));
+    held.take_over(&mut next);
+
+    let (rows, blocked, _) = held.rows(true).expect("within bound");
+    assert_eq!(blocked, 0, "fresh snapshot must clear stale past_bound");
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(held.drain_dirty(0), Drained::Unchanged(_)));
+
+    held.true_up(tracked, (&budget, &budget), -40.0, at, true);
+    assert_eq!(
+        held.spent(tracked),
+        Some([1.0, 60.0]),
+        "replayed negative delta must refund once past_bound is cleared"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn take_over_preserves_incoming_past_bound_and_keeps_replayed_refunds_blocked() {
+    let budget = Budget::of([Some(10_000), Some(10_000), None, None, None, None], 1.0);
+    let shard_index = 3u64;
+    let tracked = (shard_index << 32) | 2;
+    let at = 1_000;
+
+    let held = Tenants::<PLAIN>::default();
+    let mut incoming = Tenants::<PLAIN>::default();
+    let seeded = Counter {
+        spent: [1.0, 100.0],
+        refilled_at: at,
+    };
+    assert!(incoming.fill([(tracked, seeded)].into_iter(), [Counter::default(); 2], 0));
+    incoming.pass_uncounted_beside(tracked);
+
+    held.take_over(&mut incoming);
+
+    assert_eq!(held.uncounted_beside(tracked), 1);
+    assert_eq!(
+        held.rows(false).expect("within bound").1,
+        1 << shard_index,
+        "incoming past_bound must remain set after take_over"
+    );
+
+    held.true_up(tracked, (&budget, &budget), -40.0, at, true);
+    assert_eq!(
+        held.spent(tracked),
+        Some([1.0, 100.0]),
+        "replayed negative delta must stay blocked when incoming past_bound is true"
+    );
+}

@@ -519,7 +519,10 @@ async fn an_admissions_hold_and_load_limits_are_not_asked_of_a_provider() {
 #[tokio::test]
 async fn a_provider_request_that_no_rate_limit_takes_is_not_charged() {
     let limit = || json!({ "requests_per_minute": 1, "tokens_per_minute": 1 });
-    let off = RouterConfig::default();
+    let off = RouterConfig {
+        grand_central: false,
+        ..RouterConfig::default()
+    };
     assert!(!off.grand_central);
     for (why, config) in [
         ("Grand Central off", off),

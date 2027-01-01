@@ -3,10 +3,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::WorkerId;
-use crate::{
-    identity::basic::{RuntimeType, Worker},
-    labels::shadow_set,
-};
+use crate::{identity::basic::Worker, labels::shadow_set, runtime_profile::RuntimeProfile};
 
 /// One active model alias passed to `Generation::of_fleet` when a fleet generation publishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +166,7 @@ impl AliasClaims {
 }
 
 pub(super) fn is_self_hosted(worker: &dyn Worker) -> bool {
-    worker.metadata().spec.runtime_type != RuntimeType::External
+    RuntimeProfile::of(worker.metadata().spec.runtime_type).is_self_hosted()
 }
 
 /// None for a shadow worker, so no list of a model's workers holds it.

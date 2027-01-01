@@ -11,7 +11,7 @@ use tonic::Status;
 use super::{encoder_cache, media::process_media_refs, trace::RequestTrace, State};
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, QueuedTokens},
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
@@ -79,6 +79,22 @@ fn python_bool(value: bool) -> &'static str {
         "True"
     } else {
         "False"
+    }
+}
+
+fn queued_tokens(
+    req: &vllm::GenerateRequest,
+    has_flag: bool,
+    prompt: u32,
+    model: &super::VllmModelInfo,
+) -> QueuedTokens {
+    if has_flag
+        && engine_zmq_adapter::may_pull_remote_prefill(&model.kv_connector, &model.kv_role)
+        && engine_zmq_adapter::allows_remote_prefill(req)
+    {
+        QueuedTokens::Uncached(prompt.min(model.pd_local_tail.max(1)))
+    } else {
+        QueuedTokens::Prompt(prompt)
     }
 }
 
@@ -274,6 +290,7 @@ async fn submit(
         }
         _ => 0,
     };
+    let queued = queued_tokens(&req, owed.is_some(), prompt_tokens, &state.model);
     let (max_tokens, n) = req
         .sampling_params
         .as_ref()
@@ -294,6 +311,11 @@ async fn submit(
             return Err(status);
         }
     };
+    let probe = if state.model.log_stats == Some(false) {
+        PrefillProbe::armed(Instant::now())
+    } else {
+        PrefillProbe::default()
+    };
     let rank = subs
         .iter()
         .find(|sub| sub.index() == 0)
@@ -304,7 +326,7 @@ async fn submit(
     state
         .shared
         .loads
-        .submitted(rank, &request_id, prompt_tokens);
+        .submitted_queued(rank, &request_id, queued);
     let loads = PendingGuard::new(Arc::clone(state), &request_id);
     let metrics = state.shared.metrics.request(
         arrival,
@@ -316,11 +338,11 @@ async fn submit(
     let mut choices = Choices::new();
     for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
-        // The prefill sample comes from the engine's timing, so the probe stays unarmed.
+        // Armed only when engine stats are off; otherwise engine timing supplies the sample.
         let load = ChoiceLoad::new(
             state.shared.engine.rank_for_engine(sub.engine_id()),
             sub.index(),
-            PrefillProbe::default(),
+            probe,
         );
         choices.push(StopMatched::new(
             Plain::new(
