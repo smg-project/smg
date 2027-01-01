@@ -1,4 +1,9 @@
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{json, Value};
 use smg_worker::{
@@ -1794,4 +1799,728 @@ async fn unreported_worker_keeps_no_report_bypass_under_report_only_request_rule
         "unreported worker must allow preemption under no-report bypass"
     );
     drop(low);
+}
+
+#[test]
+fn two_returning_sized_turns_hold_back_when_request_limit_refuses_one_of_two_workers() {
+    use crate::{
+        engine::Ticket,
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for order in ["first-fit", "best-fit"] {
+        for reopen_at in [50_u8, 100] {
+            let limits = json!([
+                { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                {
+                    "limit": 100,
+                    "reopen_at_percent": reopen_at,
+                    "metrics": [
+                        { "name": "load.running", "multiplier": 10 },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }
+            ]);
+            let doc = delayed_cap_spec(
+                json!({
+                    "load_limits": { "single": limits },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{
+                            "priority": -1,
+                            "size": 16,
+                            "timeout_ms": 600_000,
+                            "order": order
+                        }]
+                    }
+                }),
+                json!({}),
+            );
+            let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place = |ticket: Option<Ticket>| {
+                engine
+                    .place(&PlaceRequest {
+                        ticket,
+                        ..sized_req(&members, &[1_u32; 10], 0, -100)
+                    })
+                    .map(Placement::kept)
+            };
+            let report = |running: [i32; 2]| {
+                let of = |at: usize| (list[at].url().to_owned(), report_with(running[at], 0));
+                publish_reports(engine, &HashMap::from([of(0), of(1)]));
+            };
+            let mut running = [(); 2].map(|()| {
+                let mut placed = place(None).expect("one request a worker");
+                placed.sent(Side::Single);
+                placed
+            });
+            let tickets = [(); 2].map(|()| {
+                let Err(Unplaced::Held(ticket)) = place(None) else {
+                    panic!("{order}: both workers are full");
+                };
+                ticket
+            });
+            for placed in &mut running {
+                placed.ended(Side::Single, ok);
+            }
+            let turned = || tickets.map(|at| engine.tickets.turned_for(at.id, MODEL, 1));
+            assert_eq!(turned(), [true, true], "{order}: both turns out");
+
+            report([10, 0]);
+            if reopen_at == 50 {
+                report([8, 0]);
+            }
+
+            let Err(Unplaced::Held(t1_again)) = place(Some(tickets[0])) else {
+                panic!(
+                    "{order} ({reopen_at}%): first return must wait again with usable=1, others=1"
+                );
+            };
+            assert_eq!(t1_again.id, tickets[0].id);
+            engine.wake_tickets(Instant::now());
+            assert!(
+                !turned()[0],
+                "{order} ({reopen_at}%): first ticket stays queued while second turn is out"
+            );
+
+            let mut second =
+                place(Some(tickets[1])).expect("second return passes with usable=1, others=0");
+            assert_eq!(second.worker.url(), list[1].url());
+            second.sent(Side::Single);
+            assert!(
+                !turned()[0],
+                "{order} ({reopen_at}%): first ticket stays queued once the usable worker fills"
+            );
+
+            report([5, 0]);
+            assert!(
+                turned()[0],
+                "{order} ({reopen_at}%): first ticket wakes once refused worker reopens"
+            );
+            let first = place(Some(t1_again)).expect("reopened worker places first ticket");
+            assert_eq!(first.worker.url(), list[0].url());
+            drop((first, second));
+        }
+
+        let sig_doc = delayed_cap_spec(
+            json!({
+                "load_limits": {
+                    "single": [
+                        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": "signal.cap", "metrics": [{ "name": "request.prompt_tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 16,
+                        "timeout_ms": 600_000,
+                        "order": order
+                    }]
+                }
+            }),
+            json!({ "cap": { "unit": "tokens", "max_age_ms": 60_000 } }),
+        );
+        let engine = hosted_with(&sig_doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&members, &[1_u32; 10], 0, -100)
+                })
+                .map(Placement::kept)
+        };
+        let report_caps = |caps: [f64; 2]| {
+            let of = |at: usize| (list[at].url().to_owned(), report_cap(caps[at]));
+            publish_reports(engine, &HashMap::from([of(0), of(1)]));
+        };
+        report_caps([100.0, 100.0]);
+        let mut running = [(); 2].map(|()| {
+            let mut placed = place(None).expect("one request a worker");
+            placed.sent(Side::Single);
+            placed
+        });
+        let tickets = [(); 2].map(|()| {
+            let Err(Unplaced::Held(ticket)) = place(None) else {
+                panic!("{order}: signal cap workers full");
+            };
+            ticket
+        });
+        for placed in &mut running {
+            placed.ended(Side::Single, ok);
+        }
+        report_caps([0.0, 100.0]);
+
+        let Err(Unplaced::Held(t1_again)) = place(Some(tickets[0])) else {
+            panic!("{order}: signal.cap == 0 must make first returning turn wait again");
+        };
+        assert_eq!(t1_again.id, tickets[0].id);
+        let mut second = place(Some(tickets[1])).expect("second returning turn takes worker 1");
+        assert_eq!(second.worker.url(), list[1].url());
+        second.sent(Side::Single);
+
+        report_caps([100.0, 100.0]);
+        assert!(engine.tickets.turned_for(t1_again.id, MODEL, 1));
+        let first = place(Some(t1_again)).expect("positive signal.cap wakes first ticket");
+        assert_eq!(first.worker.url(), list[0].url());
+        drop((first, second));
+    }
+}
+
+#[test]
+fn returning_sized_turn_behind_request_limit_refusal_respects_full_queue_and_skips_worker_scans() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use smg_worker::{
+        identity::basic::Worker,
+        test_support::{count_worker_reads, ready_worker},
+    };
+
+    use crate::{
+        engine::{in_process::task::tests::url, Ticket},
+        tracking::Placed,
+    };
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    for order in ["first-fit", "best-fit"] {
+        for (queue_size, expect_full) in [(4_u16, false), (1, true)] {
+            let doc = cap_spec(
+                json!({
+                    "load_limits": {
+                        "single": [
+                            { "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] },
+                            {
+                                "limit": 100,
+                                "metrics": [
+                                    { "name": "load.running", "multiplier": 10 },
+                                    { "name": "request.prompt_tokens" }
+                                ]
+                            }
+                        ]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{
+                            "priority": -1,
+                            "size": queue_size,
+                            "timeout_ms": 600_000,
+                            "order": order
+                        }]
+                    }
+                }),
+                json!({}),
+            );
+            let engine = hosted_with(&doc, &catalog);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([
+                count_worker_reads(ready_worker(&url(0), MODEL), Arc::clone(&reads)),
+                count_worker_reads(ready_worker(&url(1), MODEL), Arc::clone(&reads)),
+            ]);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place_guard = |ticket: Option<Ticket>| {
+                engine
+                    .place(&PlaceRequest {
+                        ticket,
+                        ..sized_req(&members, &[1_u32; 10], 0, -100)
+                    })
+                    .map(|p| {
+                        let w = Arc::clone(&p.worker);
+                        let side = Box::new(p.kept().sides().0);
+                        (
+                            Arc::clone(&w),
+                            Placed::by_engine(w, Some(side), None).guard(None),
+                        )
+                    })
+            };
+            let report = |running: [i32; 2]| {
+                let of = |at: usize| (list[at].url().to_owned(), report_with(running[at], 0));
+                publish_reports(engine, &HashMap::from([of(0), of(1)]));
+            };
+            let g0 = place_guard(None).expect("fills worker 0");
+            let g1 = place_guard(None).expect("fills worker 1");
+            let Err(Unplaced::Held(t1)) = place_guard(None) else {
+                panic!("{order}: t1 queued");
+            };
+            drop(g0);
+            report([0, 0]);
+            assert!(engine.tickets.turned_for(t1.id, MODEL, 1));
+            let Err(Unplaced::Held(t2)) = place_guard(None) else {
+                panic!("{order}: t2 queued");
+            };
+            drop(g1);
+            report([0, 0]);
+            assert!(engine.tickets.turned_for(t2.id, MODEL, 1));
+            let Err(Unplaced::Held(t3)) = place_guard(None) else {
+                panic!("{order}: t3 queued");
+            };
+            assert!(!engine.tickets.turned_for(t3.id, MODEL, 1));
+
+            report([10, 0]);
+            reads.store(0, SeqCst);
+            let first_ret = place_guard(Some(t1));
+            let return_reads = reads.load(SeqCst);
+            if expect_full {
+                match first_ret {
+                    Err(Unplaced::Shed {
+                        reason: ShedReason::FlowLimit,
+                        ..
+                    }) => {}
+                    Ok((w, _)) => {
+                        panic!(
+                            "{order}: full queue must shed returning turn, placed on {}",
+                            w.url()
+                        )
+                    }
+                    Err(other) => {
+                        panic!("{order}: full queue must shed with FlowLimit, got {other:?}")
+                    }
+                }
+            } else {
+                let Err(Unplaced::Held(t1_again)) = first_ret else {
+                    panic!("{order}: non-full queue must hold returning turn again");
+                };
+                assert_eq!(t1_again.id, t1.id);
+            }
+            assert_eq!(
+                return_reads, 0,
+                "{order} (full={expect_full}): returning turn refusal must not scan workers"
+            );
+            reads.store(0, SeqCst);
+            engine.wake_tickets(Instant::now());
+            assert_eq!(
+                reads.load(SeqCst),
+                0,
+                "{order} (full={expect_full}): deferred wake with usable=1, turns_out=1 must not scan workers"
+            );
+            assert!(
+                !engine.tickets.turned_for(t3.id, MODEL, 1),
+                "{order} (full={expect_full}): t3 stays queued while t2 holds the one usable worker"
+            );
+
+            let (w2, g2) = place_guard(Some(t2)).expect("t2 places on usable worker 1");
+            assert_eq!(w2.url(), list[1].url());
+            report([0, 0]);
+            let next_id = if expect_full { t3.id } else { t1.id };
+            assert!(engine.tickets.turned_for(next_id, MODEL, 1));
+            let (w_next, g_next) = place_guard(Some(if expect_full { t3 } else { t1 }))
+                .expect("reopened worker places next ticket");
+            assert_eq!(w_next.url(), list[0].url());
+            drop((g2, g_next));
+        }
+    }
+}
+
+#[test]
+fn returning_sized_pair_turn_waits_again_when_request_limit_refuses_a_side_worker() {
+    use crate::{
+        engine::Ticket,
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for order in ["first-fit", "best-fit"] {
+        for refuse_decode in [false, true] {
+            let prefill_limits = if refuse_decode {
+                json!([{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }])
+            } else {
+                json!([
+                    { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                    {
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "load.running", "multiplier": 10 },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    }
+                ])
+            };
+            let decode_limits = if refuse_decode {
+                json!([
+                    { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                    {
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "load.running", "multiplier": 10 },
+                            { "name": "request.max_output_tokens" }
+                        ]
+                    }
+                ])
+            } else {
+                json!([{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }])
+            };
+            let doc: PolicySpec = serde_json::from_value(json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "profiles": {
+                    "p": {
+                        "sent_report_delay_ms": 60_000,
+                        "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                        "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                        "pick": "best"
+                    },
+                    "d": {
+                        "sent_report_delay_ms": 60_000,
+                        "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                        "score": [{ "least-cost": { "terms": { "load.queued": 1 }, "unreported": "missing-as-zero" } }],
+                        "pick": "best"
+                    }
+                },
+                "admissions": {
+                    "pair_cap": {
+                        "load_limits": {
+                            "prefill": prefill_limits,
+                            "decode": decode_limits
+                        },
+                        "scheduler": {
+                            "retry_after_s": { "min": 1, "max": 2 },
+                            "queues": [{
+                                "priority": -1,
+                                "size": 16,
+                                "timeout_ms": 600_000,
+                                "order": order
+                            }]
+                        }
+                    }
+                },
+                "bindings": [{
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "p", "decode": "d" },
+                    "admission": "pair_cap"
+                }]
+            }))
+            .expect("valid pair spec");
+            let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+            let prefills = side("prefill", WorkerType::Prefill, 2);
+            let decodes = side("decode", WorkerType::Decode, 2);
+            let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+            let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+            let place = |ticket: Option<Ticket>| {
+                engine
+                    .place(&PlaceRequest {
+                        priority: -100,
+                        ticket,
+                        prompt: Prompt {
+                            tokens: Some(&[1_u32; 10]),
+                            ..Prompt::NONE
+                        },
+                        max_output_tokens: 10,
+                        ..PlaceRequest::of(MODEL, WorkerLists::Pair(paired(&published, &classes)))
+                    })
+                    .map(Placement::kept)
+            };
+            let report = |p: [i32; 2], d: [i32; 2]| {
+                publish_reports(
+                    engine,
+                    &HashMap::from([
+                        (prefills[0].url().to_owned(), report_with(p[0], 0)),
+                        (prefills[1].url().to_owned(), report_with(p[1], 0)),
+                        (decodes[0].url().to_owned(), report_with(d[0], 0)),
+                        (decodes[1].url().to_owned(), report_with(d[1], 0)),
+                    ]),
+                );
+            };
+            let mut active = [(); 2].map(|()| {
+                let mut placed = place(None).expect("fills one pair slot");
+                placed.sent(Side::Prefill);
+                placed.sent(Side::Decode);
+                placed
+            });
+            let tickets = [(); 2].map(|()| {
+                let Err(Unplaced::Held(t)) = place(None) else {
+                    panic!("{order}: pair pool full");
+                };
+                t
+            });
+            for placed in &mut active {
+                placed.ended(Side::Prefill, ok);
+                placed.ended(Side::Decode, ok);
+            }
+            assert!(engine.tickets.turned_for(tickets[0].id, MODEL, 3));
+            assert!(engine.tickets.turned_for(tickets[1].id, MODEL, 3));
+
+            if refuse_decode {
+                report([0, 0], [10, 0]);
+            } else {
+                report([10, 0], [0, 0]);
+            }
+            let Err(Unplaced::Held(t1_again)) = place(Some(tickets[0])) else {
+                panic!("{order} (decode={refuse_decode}): first pair return must wait again");
+            };
+            assert_eq!(t1_again.id, tickets[0].id);
+
+            let mut second = place(Some(tickets[1])).expect("second pair return places");
+            if refuse_decode {
+                assert_eq!(
+                    second.decode.as_ref().expect("decode").url(),
+                    decodes[1].url()
+                );
+            } else {
+                assert_eq!(second.worker.url(), prefills[1].url());
+            }
+            second.sent(Side::Prefill);
+            second.sent(Side::Decode);
+            assert!(!engine.tickets.turned_for(t1_again.id, MODEL, 3));
+
+            report([0, 0], [0, 0]);
+            assert!(engine.tickets.turned_for(t1_again.id, MODEL, 3));
+            let first = place(Some(t1_again)).expect("reopened pair side places first ticket");
+            if refuse_decode {
+                assert_eq!(
+                    first.decode.as_ref().expect("decode").url(),
+                    decodes[0].url()
+                );
+            } else {
+                assert_eq!(first.worker.url(), prefills[0].url());
+            }
+            drop((first, second));
+        }
+    }
+}
+
+#[test]
+fn returning_turn_request_limit_respects_lowered_band_level_and_skips_fifo() {
+    use crate::{
+        engine::Ticket,
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let limits = json!([
+        { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+        {
+            "limit": 100,
+            "metrics": [
+                { "name": "load.running", "multiplier": 10 },
+                { "name": "request.prompt_tokens" }
+            ]
+        }
+    ]);
+
+    let fifo_doc = delayed_cap_spec(
+        json!({
+            "load_limits": { "single": limits },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{
+                    "priority": -1,
+                    "size": 16,
+                    "timeout_ms": 600_000,
+                    "order": "fifo"
+                }]
+            }
+        }),
+        json!({}),
+    );
+    let fifo = hosted_with(&fifo_doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place_fifo = |ticket: Option<Ticket>| {
+        fifo.place(&PlaceRequest {
+            ticket,
+            ..sized_req(&members, &[1_u32; 10], 0, -100)
+        })
+        .map(Placement::kept)
+    };
+    let mut blockers = [(); 4].map(|()| {
+        let mut p = place_fifo(None).expect("fills 2/2 on both workers");
+        p.sent(Side::Single);
+        p
+    });
+    let fifo_tickets = [(); 2].map(|()| {
+        let Err(Unplaced::Held(t)) = place_fifo(None) else {
+            panic!("fifo tickets must queue");
+        };
+        t
+    });
+    for p in &mut blockers {
+        p.ended(Side::Single, ok);
+    }
+    publish_reports(
+        fifo,
+        &HashMap::from([
+            (list[0].url().to_owned(), report_with(10, 0)),
+            (list[1].url().to_owned(), report_with(0, 0)),
+        ]),
+    );
+    let mut f1 = place_fifo(Some(fifo_tickets[0]))
+        .expect("fifo ignores separate request-only refusal on return");
+    f1.sent(Side::Single);
+    let f2 = place_fifo(Some(fifo_tickets[1])).expect("second fifo turn places");
+    drop((f1, f2));
+
+    for order in ["first-fit", "best-fit"] {
+        let banded_doc = delayed_cap_spec(
+            json!({
+                "load_limits": { "single": limits },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        { "priority": 0, "size": 16, "timeout_ms": 600_000, "order": order },
+                        {
+                            "priority": -100,
+                            "size": 16,
+                            "timeout_ms": 600_000,
+                            "limit_percent": 50,
+                            "order": order
+                        }
+                    ]
+                }
+            }),
+            json!({}),
+        );
+        let engine = hosted_with(&banded_doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |priority: i32, ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&members, &[1_u32; 10], 0, priority)
+                })
+                .map(Placement::kept)
+        };
+        let report = |running: [i32; 2]| {
+            let of = |at: usize| (list[at].url().to_owned(), report_with(running[at], 0));
+            publish_reports(engine, &HashMap::from([of(0), of(1)]));
+        };
+        let mut active = [(); 4].map(|()| {
+            let mut p = place(0, None).expect("fills 2/2 on both workers");
+            p.sent(Side::Single);
+            p
+        });
+        let low = [(); 2].map(|()| {
+            let Err(Unplaced::Held(t)) = place(-100, None) else {
+                panic!("{order}: low-band ticket queued");
+            };
+            t
+        });
+        for p in &mut active {
+            p.ended(Side::Single, ok);
+        }
+        assert!(engine.tickets.turned_for(low[0].id, MODEL, 1));
+        assert!(engine.tickets.turned_for(low[1].id, MODEL, 1));
+
+        report([6, 0]);
+        let Err(Unplaced::Held(low0_again)) = place(-100, Some(low[0])) else {
+            panic!(
+                "{order}: load 60 exceeds 50% level ceiling on worker 0 so low[0] must wait again"
+            );
+        };
+        assert_eq!(low0_again.id, low[0].id);
+        let mut low1_placed = place(-100, Some(low[1])).expect("low[1] places on worker 1");
+        assert_eq!(low1_placed.worker.url(), list[1].url());
+        low1_placed.sent(Side::Single);
+
+        report([3, 0]);
+        assert!(engine.tickets.turned_for(low0_again.id, MODEL, 1));
+        let mut low0_placed = place(-100, Some(low0_again)).expect("low[0] places on worker 0");
+        assert_eq!(low0_placed.worker.url(), list[0].url());
+        low0_placed.sent(Side::Single);
+        low0_placed.ended(Side::Single, ok);
+        low1_placed.ended(Side::Single, ok);
+
+        let mut high_fill = [(); 4].map(|()| {
+            let mut p = place(0, None).expect("fills 2/2 on both workers for band 0");
+            p.sent(Side::Single);
+            p
+        });
+        let high = [(); 2].map(|()| {
+            let Err(Unplaced::Held(t)) = place(0, None) else {
+                panic!("{order}: high-band ticket queued");
+            };
+            t
+        });
+        for p in &mut high_fill {
+            p.ended(Side::Single, ok);
+        }
+        report([6, 0]);
+        let h0 = place(0, Some(high[0])).expect("band 0 ceiling is 100 so both workers are usable");
+        let h1 = place(0, Some(high[1])).expect("second band 0 turn places");
+        drop((h0, h1));
+
+        let aged_doc = delayed_cap_spec(
+            json!({
+                "load_limits": {
+                    "single": [
+                        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                        {
+                            "limit": 100,
+                            "metrics": [
+                                { "name": "load.running", "multiplier": 10 },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }
+                    ]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 16,
+                        "timeout_ms": 600_000,
+                        "starvation_threshold_ms": 5_000,
+                        "order": order
+                    }]
+                }
+            }),
+            json!({}),
+        );
+        let aged_engine = hosted_with(&aged_doc, &StageRegistry::builtin().holding_requests());
+        let aged_list = pool(2);
+        let aged_members = PublishedList::new(Arc::clone(&aged_list));
+        let place_aged = |ticket: Option<Ticket>| {
+            aged_engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&aged_members, &[1_u32; 10], 0, -100)
+                })
+                .map(Placement::kept)
+        };
+        let report_aged = |running: [i32; 2]| {
+            let of = |at: usize| (aged_list[at].url().to_owned(), report_with(running[at], 0));
+            publish_reports(aged_engine, &HashMap::from([of(0), of(1)]));
+        };
+        let mut fill = [(); 2].map(|()| {
+            let mut p = place_aged(None).expect("fills 1/1 on both workers");
+            p.sent(Side::Single);
+            p
+        });
+        let aged_tickets = [(); 2].map(|()| {
+            let Err(Unplaced::Held(t)) = place_aged(None) else {
+                panic!("{order}: aged test ticket queued");
+            };
+            t
+        });
+        report_aged([10, 10]);
+        for p in &mut fill {
+            p.ended(Side::Single, ok);
+        }
+        assert!(!aged_engine.tickets.turned_for(aged_tickets[0].id, MODEL, 1));
+        aged_engine.sweep(Instant::now() + Duration::from_secs(10));
+        assert!(aged_engine.tickets.turned_for(aged_tickets[0].id, MODEL, 1));
+        assert!(aged_engine.tickets.turned_for(aged_tickets[1].id, MODEL, 1));
+        report_aged([10, 0]);
+        let a0 = place_aged(Some(aged_tickets[0]))
+            .expect("starved aged turn bypasses usable check on return");
+        assert_eq!(a0.worker.url(), aged_list[1].url());
+        drop(a0);
+    }
 }
