@@ -1221,6 +1221,8 @@ pub(super) struct Since {
     sizing_slot: AtomicU32,
     /// Lower-band (`level > 0`) `over_bit` mask reopened from hysteresis while pool may be narrow.
     reopened: AtomicU64,
+    /// Marks closed solely by the narrow reopen cap while strictly below ceiling.
+    narrow_closed: AtomicU64,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
@@ -1795,7 +1797,7 @@ type Key = (WorkerId, u16);
 pub(crate) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
-    pub(super) reopens: Vec<(Arc<Since>, u64, u64)>,
+    pub(super) reopens: Vec<(Arc<Since>, u64, [u64; BandEntries::MOST])>,
 }
 
 impl Drop for DeferredPayloads {
@@ -2205,7 +2207,7 @@ impl Held {
                 }
             }
             let judging = load.judging.lock();
-            let (reopened, mut rtrack) = (since.reopened.load(SeqCst), (0, 0));
+            let (reopened, mut rtrack) = (since.reopened.load(SeqCst), (0, 0, 0));
             for (at, ((rule, stated), part)) in
                 load_limits.readings(load).zip(&member.parts).enumerate()
             {
@@ -2299,14 +2301,8 @@ impl Held {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
                     let judge = (was, at, level, reopened);
-                    rule_over = rule_over
-                        || since.judge_level(
-                            judge,
-                            (rule, (over, back), held, added),
-                            0,
-                            &mut rtrack,
-                        );
-                    if rule_over {
+                    let out = (&mut rule_over, &mut rtrack);
+                    if since.judge_level(judge, (rule, (over, back), held, added), 0, out) {
                         is |= bit;
                     }
                 }
@@ -2347,11 +2343,11 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained, deferred_reopen) = since.restated(was, is, rtrack);
-            if deferred_reopen != 0 {
+            let (mut cleared, mut gained, armed) = since.restated(was, is, rtrack);
+            if armed.0 != 0 {
                 payloads
                     .reopens
-                    .push((Arc::clone(&member.since), was, deferred_reopen));
+                    .push((Arc::clone(&member.since), armed.0, armed.1));
             }
             drop(judging);
             drop(turn);
@@ -2417,6 +2413,7 @@ impl Held {
             m.since.mark_sizing_dirty();
             if was & NOT_READY == 0 {
                 m.since.reopened.store(0, SeqCst);
+                m.since.narrow_closed.store(0, SeqCst);
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
@@ -2532,6 +2529,7 @@ impl Held {
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
                         reopened: AtomicU64::new(0),
+                        narrow_closed: AtomicU64::new(0),
                         reopen_gen: Default::default(),
                     });
                     (since, None)
@@ -4499,11 +4497,11 @@ impl Admitted {
             pending_latches.dedup();
             for &num in &*pending_latches {
                 if let Some(&idx) = known_by_number.get(&num) {
-                    known[idx].load_limits.settle_wide();
+                    known[idx].load_limits.settle_wide(&payloads.reopens);
                 }
             }
-            for (since, was, gained) in payloads.reopens.drain(..) {
-                since.arm_settled_reopen(was, gained);
+            for (since, mask, gens) in payloads.reopens.drain(..) {
+                since.reconcile_wide(mask, gens);
             }
             for num in pending_latches.drain(..) {
                 if let Some(&idx) = known_by_number.get(&num) {
@@ -4694,10 +4692,12 @@ impl Admitted {
     /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
         for known in &*known {
-            known.load_limits.settle_wide();
+            known.load_limits.settle_wide(&payloads.reopens);
         }
-        for (since, was, gained) in payloads.reopens.drain(..) {
-            since.arm_settled_reopen(was, gained);
+        #[cfg(test)]
+        tests::run_the_settle_step();
+        for (since, mask, gens) in payloads.reopens.drain(..) {
+            since.reconcile_wide(mask, gens);
         }
         for known in &*known {
             known.load_limits.latched();
