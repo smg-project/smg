@@ -398,8 +398,10 @@ pub struct EngineHost {
     /// controller's address ([`Self::wait_place`]): fewer than its bound
     /// on requests in flight (`RouterConfig::hold_room`). `None` where
     /// nothing bounds them here: with that bound off, and with no
-    /// controller, where the spec's own check holds its caps under it.
+    /// controller; bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
     hold_room: Option<TokenBucket>,
+    /// Outer concurrency limiter checked by `wait_place` to skip `hold_room` while bypassed.
+    outer_limiter: Option<Arc<TokenBucket>>,
     single_pool_holds: Arc<SinglePoolHolds>,
 }
 
@@ -551,6 +553,11 @@ impl PolicyRegistry {
         self.host.pd_pairing_mode = mode;
         self
     }
+
+    pub(crate) fn with_outer_limiter(mut self, limiter: Option<Arc<TokenBucket>>) -> Self {
+        self.host.outer_limiter = limiter;
+        self
+    }
 }
 
 /// The host's public methods under the registry's own path, so a call such as
@@ -623,6 +630,7 @@ impl EngineHost {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            outer_limiter: None,
             single_pool_holds: Arc::default(),
         }
     }
@@ -1001,6 +1009,9 @@ impl EngineHost {
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
     /// gateway's bound on requests in flight, and that request does not wait.
     pub(crate) fn wait_place(&self) -> Result<Option<HoldPlace>, TryAcquireError> {
+        if self.outer_limiter.as_ref().is_some_and(|b| b.is_bypassed()) {
+            return Ok(None);
+        }
         let Some(room) = self.hold_room.clone() else {
             return Ok(None);
         };

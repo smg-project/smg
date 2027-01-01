@@ -514,7 +514,7 @@ class RouterArgs:
     engine_metrics: bool = False
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
-    grand_central: str = "off"
+    grand_central: str = "on"
     # Follow the worker list at the controller's gateway listener (HOST:PORT).
     grand_central_address: str | None = None
     grand_central_answer_wait_ms: int = 5
@@ -1112,7 +1112,8 @@ class RouterArgs:
             choices=["on", "off"],
             default=RouterArgs.grand_central,
             help=(
-                "Choose off for the classic routing policies or on for Grand Central."
+                "Choose on (the default) for Grand Central or off to keep the classic routing"
+                " policies for this release."
                 " With on, the routing options keep their meaning through a policy document."
                 f" Under a provider backend alone (such as --{prefix}backend openai, without"
                 f" --{prefix}enable-igw) the gateway places by no routing policy: on without a"
@@ -2682,8 +2683,9 @@ class RouterArgs:
                 " responses. -1 (default) bounds single-model fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
                 " (unstated peers take the reporting mean; fallback 1024/core,"
-                " min 4096, when none reports, multi-model, labeled pools,"
-                " or holding spec); 0 disables it."
+                " min 4096, when none reports, multi-model, or labeled pools;"
+                " disabled process-wide while any bound scheduler holds);"
+                " 0 disables it."
             ),
         )
         rate_limit_group.add_argument(
@@ -2708,7 +2710,8 @@ class RouterArgs:
             help=(
                 "Sustained admission rate in requests per second, bursting up"
                 " to --max-concurrent-requests, which keeps bounding standing"
-                " concurrency. Unset or 0 = no rate limit."
+                " concurrency (except -1 beside a policy spec scheduler)."
+                " Unset or 0 = no rate limit."
             ),
         )
         rate_limit_group.add_argument(

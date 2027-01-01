@@ -7,6 +7,9 @@ use crate::{block::hash_token_ids, ContentHash, XXH3_SEED};
 
 const MULTIMODAL_KEY_DOMAIN_TAG: u8 = 3;
 const MULTIMODAL_SEED_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+const MULTIMODAL_ONESHOT_CAP: usize = 240;
+const MULTIMODAL_ONESHOT_MAX_ID: usize = 223;
+const INLINE_MEDIA_SPANS: usize = 16;
 
 /// One multimodal item's identifier and placeholder token span `[offset, offset + length)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,10 +81,21 @@ pub fn namespaced_request_content_hashes(
 /// Mixes one `(identifier, relative_offset)` multimodal extra key into `block_seed` under domain
 /// tag `3`, order-sensitively.
 pub fn fold_multimodal_key(block_seed: u64, identifier: &str, relative_offset: i64) -> u64 {
-    let mut hasher = Xxh3::with_seed(block_seed ^ MULTIMODAL_SEED_MIX);
+    let seed = block_seed ^ MULTIMODAL_SEED_MIX;
+    let id = identifier.as_bytes();
+    if id.len() <= MULTIMODAL_ONESHOT_MAX_ID {
+        let mut buf = [0u8; MULTIMODAL_ONESHOT_CAP];
+        buf[0] = MULTIMODAL_KEY_DOMAIN_TAG;
+        buf[1..9].copy_from_slice(&(id.len() as u64).to_le_bytes());
+        let offset_at = 9 + id.len();
+        buf[9..offset_at].copy_from_slice(id);
+        buf[offset_at..offset_at + 8].copy_from_slice(&relative_offset.to_le_bytes());
+        return xxh3_64_with_seed(&buf[..offset_at + 8], seed);
+    }
+    let mut hasher = Xxh3::with_seed(seed);
     hasher.update(&[MULTIMODAL_KEY_DOMAIN_TAG]);
-    hasher.update(&(identifier.len() as u64).to_le_bytes());
-    hasher.update(identifier.as_bytes());
+    hasher.update(&(id.len() as u64).to_le_bytes());
+    hasher.update(id);
     hasher.update(&relative_offset.to_le_bytes());
     hasher.digest()
 }
@@ -102,6 +116,16 @@ pub fn request_content_hashes_with_media(
     }
     if media.is_sorted_by_key(|span| span.offset) {
         hash_sorted_media(token_ids, block_size, seed, media)
+    } else if media.len() <= INLINE_MEDIA_SPANS {
+        let mut sorted = [MediaSpan {
+            identifier: "",
+            offset: 0,
+            length: 0,
+        }; INLINE_MEDIA_SPANS];
+        let slice = &mut sorted[..media.len()];
+        slice.copy_from_slice(media);
+        slice.sort_by_key(|span| span.offset);
+        hash_sorted_media(token_ids, block_size, seed, slice)
     } else {
         let mut sorted = media.to_vec();
         sorted.sort_by_key(|span| span.offset);

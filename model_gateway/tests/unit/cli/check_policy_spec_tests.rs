@@ -131,3 +131,110 @@ fn a_path_whose_document_was_never_loaded_is_refused() {
         "{refusal}"
     );
 }
+
+#[test]
+fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefill() {
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
+    use super::warning_rows;
+    use crate::{
+        config::RoutingMode,
+        observability::logging::test_support::{Capture, TestSubscriber},
+        server::policy_spec_checked,
+    };
+
+    let check = |document: PolicySpec, mode: RoutingMode| {
+        let config = ServerConfig::minimal(RouterConfig {
+            grand_central: true,
+            mode,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        });
+        let capture = Capture::default();
+        let subscriber = TestSubscriber::install(warning_rows(BoxMakeWriter::new(capture.clone())));
+        let result = policy_spec_checked(&config, Extensions::default());
+        drop(subscriber);
+        result.expect("the supplied document passes");
+        capture.text()
+    };
+    fn bucket_rows(said: &str) -> Vec<&str> {
+        said.lines()
+            .filter(|line| line.contains("only scores `prefill`"))
+            .collect()
+    }
+    fn one_bucket_row<'a>(said: &'a str, label: &str) -> &'a str {
+        let rows = bucket_rows(said);
+        assert_eq!(rows.len(), 1, "{label}: {said}");
+        rows[0]
+    }
+    let parse = |json: &str| serde_json::from_str::<PolicySpec>(json).expect("a valid document");
+    let regular = RoutingMode::Regular {
+        worker_urls: Vec::new(),
+    };
+    let pair_mode = RoutingMode::PrefillDecode {
+        prefill_urls: Vec::new(),
+        decode_urls: Vec::new(),
+        prefill_policy: None,
+        decode_policy: None,
+    };
+
+    let single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"b"}]}"#,
+    );
+    let said = check(single, regular.clone());
+    let row = one_bucket_row(&said, "single warns once");
+    assert!(row.starts_with("WARNING:"), "{row}");
+    for expected in ["outside `prefill`", "0.0", "random routing"] {
+        assert!(row.contains(expected), "{expected}: {row}");
+    }
+    assert!(
+        row.ends_with("generation=1 bindings=0 (single, profile b)"),
+        "{row}"
+    );
+
+    let implicit = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}}}"#,
+    );
+    let said = check(implicit, regular);
+    let row = one_bucket_row(&said, "implicit single warns once");
+    assert!(row.starts_with("WARNING:"), "{row}");
+    assert!(
+        row.ends_with("generation=1 bindings=0 (single, profile b)"),
+        "{row}"
+    );
+
+    let decode_bucket = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "rr":{"filter":["healthy"],"pick":"round-robin"},
+              "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}
+            },
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                         "profile":{"prefill":"rr","decode":"b"}}]}"#,
+    );
+    let said = check(decode_bucket, pair_mode.clone());
+    let row = one_bucket_row(&said, "pd-pair decode warns once");
+    assert!(row.starts_with("WARNING:"), "{row}");
+    assert!(
+        row.ends_with("generation=1 bindings=0 (decode, profile b)"),
+        "{row}"
+    );
+
+    let prefill_bucket = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "rr":{"filter":["healthy"],"pick":"round-robin"},
+              "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}
+            },
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                         "profile":{"prefill":"b","decode":"rr"}}]}"#,
+    );
+    let said = check(prefill_bucket, pair_mode);
+    assert!(
+        bucket_rows(&said).is_empty(),
+        "pd-pair prefill emits zero warnings: {said}"
+    );
+}

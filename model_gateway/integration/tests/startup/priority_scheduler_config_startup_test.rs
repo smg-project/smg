@@ -16,6 +16,7 @@ fn an_unusable_priority_scheduler_config_refuses_to_start() {
         let path = path.to_str().expect("a UTF-8 path");
         let launch = launch(
             &[
+                "--disable-pd-admission",
                 "--priority-scheduler-enabled",
                 "--priority-scheduler-config",
                 path,
@@ -70,7 +71,7 @@ fn an_unknown_key_or_default_max_class_name_refuses_to_start() {
         ),
     ];
     for (name, flags, named) in cases {
-        let mut args = vec!["--priority-scheduler-enabled"];
+        let mut args = vec!["--disable-pd-admission", "--priority-scheduler-enabled"];
         args.extend(flags);
         let launch = launch(&args, Until::Bound, &dir.path().join(format!("{name}.log")));
         let log = &launch.log;
@@ -104,6 +105,7 @@ fn a_known_default_max_class_name_in_any_case_starts() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let launch = launch(
         &[
+            "--disable-pd-admission",
             "--priority-scheduler-enabled",
             "--priority-scheduler-default-max-class",
             "Interactive",

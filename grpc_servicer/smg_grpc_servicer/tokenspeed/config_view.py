@@ -54,7 +54,8 @@ class ServerArgsSection:
     # Speculative decoding: the algorithm when one is set, and its draft window.
     speculative_algorithm: Any
     speculative_num_draft_tokens: int | None
-    # The admission window, under TokenSpeed's spelling or the frontend's; 0 when unset.
+    # The group-wide admission window (on decode, includes each attention-DP
+    # rank's extra resident slots, not only execution concurrency); 0 when unset.
     running_window: int
     # The scheduler's step budget in prompt tokens, when the args carry one as
     # a count: the chunk size under chunked prefill, else the prefill budget.
@@ -77,6 +78,8 @@ class ServerArgsSection:
     @classmethod
     def read(cls, server_args: Any) -> ServerArgsSection:
         mapping = getattr(server_args, "mapping", None)
+        dp_size = positive_int(getattr(getattr(mapping, "attn", None), "dp_size", None))
+        mode = getattr(server_args, "disaggregation_mode", "null") or "null"
         return cls(
             model=str(
                 getattr(server_args, "model", None) or getattr(server_args, "model_path", "") or ""
@@ -91,27 +94,21 @@ class ServerArgsSection:
             weight_version=str(getattr(server_args, "weight_version", "") or ""),
             revision=getattr(server_args, "revision", None),
             reasoning_parser=getattr(server_args, "reasoning_parser", None),
-            attention_dp_size=positive_int(
-                getattr(getattr(mapping, "attn", None), "dp_size", None)
-            ),
+            attention_dp_size=dp_size,
             world_size=positive_int(getattr(mapping, "world_size", None))
             or positive_int(getattr(server_args, "world_size", None)),
             speculative_algorithm=getattr(server_args, "speculative_algorithm", None) or None,
             speculative_num_draft_tokens=positive_int(
                 getattr(server_args, "speculative_num_draft_tokens", None)
             ),
-            running_window=int(
-                getattr(server_args, "max_num_seqs", 0)
-                or getattr(server_args, "max_running_requests", 0)
-                or 0
-            ),
+            running_window=_running_window(server_args, dp_size, mode),
             chunked_prefill_size=positive_int(getattr(server_args, "chunked_prefill_size", None)),
             max_prefill_tokens=positive_int(getattr(server_args, "max_prefill_tokens", None)),
             max_model_len=positive_int(getattr(server_args, "max_model_len", None)),
             page_size=int(getattr(server_args, "page_size", 0) or 0),
             max_total_num_tokens=int(getattr(server_args, "max_total_num_tokens", 0) or 0),
             kv_events_config=getattr(server_args, "kv_events_config", None),
-            disaggregation_mode=getattr(server_args, "disaggregation_mode", "null") or "null",
+            disaggregation_mode=mode,
             disaggregation_bootstrap_port=int(
                 getattr(server_args, "disaggregation_bootstrap_port", 0) or 0
             ),
@@ -122,6 +119,36 @@ class ServerArgsSection:
                 getattr(server_args, "constrained_decoding", None)
             ),
         )
+
+
+def _running_window(server_args: Any, dp_size: int | None, disaggregation_mode: str) -> int:
+    """Group-wide resident window; on decode adds each rank's extra slots."""
+    base = (
+        positive_int(getattr(server_args, "max_num_seqs", None))
+        or positive_int(getattr(server_args, "max_running_requests", None))
+        or 0
+    )
+    if base <= 0 or disaggregation_mode != "decode":
+        return base
+    extra = positive_int(getattr(server_args, "disaggregation_decode_extra_slots", None)) or 0
+    if extra <= 0:
+        return base
+    width = dp_size or 1
+    return (base // width + extra) * width
+
+
+def advertise_running_window(args_dict: dict[str, Any], args: ServerArgsSection) -> None:
+    """Advertise the effective decode running window in ``server_args`` for gateway discovery."""
+    if args.disaggregation_mode != "decode" or args.running_window <= 0:
+        return
+    key = (
+        "max_running_requests"
+        if positive_int(args_dict.get("max_num_seqs")) is None
+        and positive_int(args_dict.get("max_running_requests")) is not None
+        else "max_num_seqs"
+    )
+    if positive_int(args_dict.get(key)) != args.running_window:
+        args_dict[key] = args.running_window
 
 
 @dataclasses.dataclass(frozen=True)
