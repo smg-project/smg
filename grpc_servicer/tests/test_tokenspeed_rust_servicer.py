@@ -2169,3 +2169,548 @@ def test_the_launcher_names_the_bootstrap_port_bound_beside_the_engine(mode, por
     args = FakeServerArgs(disaggregation_mode=mode, disaggregation_bootstrap_port=port)
     assert rust.bootstrap_ports(args) == ports
     assert rust.TokenSpeedLauncher().listener_ports(args) == ports
+
+
+class _FakeHostProcess:
+    """``tokenspeed.runtime.engine.rust_host.HostProcess`` surface for tests."""
+
+    def __init__(self, pid: int, *, stubborn: bool = False) -> None:
+        self.pid = pid
+        self.exitcode: int | None = None
+        self.events: list[str] = []
+        self._stubborn = stubborn
+
+    def is_alive(self) -> bool:
+        return self.exitcode is None
+
+    def terminate(self) -> None:
+        self.events.append("terminate")
+        if not self._stubborn:
+            self.exitcode = -signal.SIGTERM
+
+    def kill(self) -> None:
+        self.events.append("kill")
+        self.exitcode = -signal.SIGKILL
+
+    def join(self, timeout: float | None = None) -> None:
+        self.events.append("join")
+
+
+def _stub_host_rank_launch(
+    monkeypatch,
+    *,
+    ranks: int = 2,
+    producer_configs: dict | None = None,
+    refusals: list[str] | None = None,
+    stubborn_ranks: set[int] = frozenset(),
+    start_error: Exception | None = None,
+    start_ranks_override: object = ...,
+    include_encode_ranks: bool = True,
+    include_optional_hooks: bool = True,
+    ready_report: dict | None = None,
+) -> dict:
+    """Stub ``tokenspeed.runtime.entrypoints.engine`` as shipped by
+    ``tokenspeed >= 0.1.1.post20261231`` (``ts-host`` without ``run_event_loop``)."""
+    recorded: dict = {
+        "calls": [],
+        "starts": [],
+        "procs": [],
+        "readers": [],
+        "metrics_server": None,
+        "relay": None,
+    }
+    port_args = SimpleNamespace(name="port-args", metrics_producer_configs={})
+
+    class PortArgs:
+        @staticmethod
+        def init_new(server_args):
+            recorded["calls"].append("port_args")
+            return port_args
+
+    class MetricsService:
+        def prepare(self, server_args):
+            recorded["calls"].append("metrics_service.prepare")
+
+        def start(self, server_args, ports):
+            recorded["calls"].append("metrics_service.start")
+            if producer_configs:
+                ports.metrics_producer_configs = dict(producer_configs)
+
+        def close(self, timeout: float = 2.0):
+            recorded["calls"].append(f"metrics_service.close:{timeout}")
+
+    class MetricsServer:
+        def __init__(self) -> None:
+            self._should_exit = False
+
+        @property
+        def should_exit(self) -> bool:
+            return self._should_exit
+
+        @should_exit.setter
+        def should_exit(self, value: bool) -> None:
+            self._should_exit = value
+            recorded["calls"].append(f"metrics_server.should_exit:{value}")
+
+    class MetricsRelay:
+        def __init__(self, configs):
+            self.configs = configs
+            self.endpoint = "ipc:///tmp/fake-ts-metrics-relay"
+            recorded["relay"] = self
+            recorded["calls"].append("metrics_relay.start")
+
+        def close(self, timeout: float = 2.0):
+            recorded["calls"].append(f"metrics_relay.close:{timeout}")
+
+    def launch_metrics_server(server_args):
+        recorded["calls"].append("launch_metrics_server")
+        server = MetricsServer()
+        recorded["metrics_server"] = server
+        return server
+
+    def rust_host_refusals(server_args):
+        recorded["calls"].append("rust_host_refusals")
+        return list(refusals or ())
+
+    def prepare_model_and_tokenizer(model, tokenizer):
+        recorded["calls"].append("prepare_model_and_tokenizer")
+        return f"/local/{model}", f"/local/{tokenizer or model}"
+
+    def _make_starter(kind: str):
+        def starter(
+            server_args,
+            ports,
+            metrics_relay,
+            parent_death_signal,
+            *,
+            stop_requested=None,
+        ):
+            recorded["calls"].append(kind)
+            recorded["starts"].append(
+                {
+                    "kind": kind,
+                    "server_args": server_args,
+                    "port_args": ports,
+                    "metrics_relay": metrics_relay,
+                    "parent_death_signal": parent_death_signal,
+                    "handlers_in": callable(signal.getsignal(signal.SIGUSR1))
+                    and callable(signal.getsignal(signal.SIGQUIT)),
+                }
+            )
+            if start_error is not None:
+                raise start_error
+            procs, readers = [], []
+            for rank in range(ranks):
+                proc = _FakeHostProcess(3000 + rank, stubborn=rank in stubborn_ranks)
+                reader, writer = _fake_pipe()
+                writer.send(ready_report or {"status": "ready", "pid": proc.pid})
+                procs.append(proc)
+                readers.append(reader)
+            recorded["procs"].extend(procs)
+            recorded["readers"].extend(readers)
+            return procs, readers
+
+        return starter
+
+    attrs: dict = dict(
+        configure_logger=lambda args: recorded["calls"].append("configure_logger"),
+        _set_envs_and_config=lambda args: recorded["calls"].append("set_envs_and_config"),
+        _scheduler_ranks=lambda args: range(ranks),
+        PortArgs=PortArgs,
+        TorchMemorySaverAdapter=SimpleNamespace(create=lambda **kw: None),
+        prepare_model_and_tokenizer=prepare_model_and_tokenizer,
+    )
+    if include_optional_hooks:
+        attrs.update(
+            metrics_service=MetricsService(),
+            launch_metrics_server=launch_metrics_server,
+            MetricsRelay=MetricsRelay,
+            rust_host_refusals=rust_host_refusals,
+        )
+    if start_ranks_override is ...:
+        attrs["_start_ranks"] = _make_starter("_start_ranks")
+    elif start_ranks_override is not None:
+        attrs["_start_ranks"] = start_ranks_override
+    if include_encode_ranks:
+        attrs["_start_encode_ranks"] = _make_starter("_start_encode_ranks")
+
+    _install(monkeypatch, "tokenspeed.runtime.entrypoints.engine", **attrs)
+    monkeypatch.setattr(
+        rust_lifecycle.multiprocessing, "get_start_method", lambda allow_none=False: "spawn"
+    )
+    recorded["port_args"] = port_args
+    return recorded
+
+
+@pytest.mark.parametrize(
+    ("mode", "has_dp"),
+    [("null", False), ("decode", False), ("null", True)],
+    ids=["plain", "decode", "attention-dp"],
+)
+def test_launch_scheduler_ranks_starts_modern_ts_host_ranks_in_process(
+    monkeypatch, caplog, restore_fault_signals, mode, has_dp
+):
+    """Modern TokenSpeed (no ``run_event_loop``, exposes ``_start_ranks``)
+    launches ``ts-host`` ranks directly from the servicer without spawning a
+    second Python/PyTorch headless launcher or logging a fallback warning."""
+    recorded = _stub_host_rank_launch(monkeypatch, ranks=2, producer_configs={"plugin": {"x": 1}})
+    monkeypatch.setattr(
+        rust.multiprocessing,
+        "get_context",
+        lambda method: pytest.fail(f"a {method} launcher child was started"),
+    )
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+    args = FakeServerArgs(
+        disaggregation_mode=mode,
+        mapping=SimpleNamespace(
+            attn=SimpleNamespace(dp_size=2 if has_dp else 1, has_dp=has_dp), rank=None
+        ),
+    )
+    headless = rust.headless_server_args(args, handshake_port=24321)
+
+    with caplog.at_level("INFO"):
+        engine = rust.launch_scheduler_ranks(headless)
+
+    assert isinstance(engine, rust_lifecycle.EngineProcessGroup)
+    assert engine.pids == [3000, 3001] and engine.poll() is None
+    assert recorded["calls"] == [
+        "configure_logger",
+        "set_envs_and_config",
+        "rust_host_refusals",
+        "metrics_service.prepare",
+        "launch_metrics_server",
+        "port_args",
+        "prepare_model_and_tokenizer",
+        "metrics_service.start",
+        "metrics_relay.start",
+        "_start_ranks",
+    ]
+    (start,) = recorded["starts"]
+    assert start["kind"] == "_start_ranks"
+    assert start["server_args"] is headless
+    assert start["port_args"] is recorded["port_args"]
+    assert start["metrics_relay"] is recorded["relay"]
+    assert start["parent_death_signal"] is True
+    assert start["handlers_in"] is True
+    assert headless.model == "/local/org/m" and headless.tokenizer == "/local/org/m"
+    _wait_until(
+        lambda: "TokenSpeed scheduler: 2 scheduler process(es) ready" in caplog.text,
+        "the ready log line never appeared",
+    )
+    assert all(reader.closed for reader in recorded["readers"])
+    assert "run_event_loop" not in caplog.text
+    assert "left to TokenSpeed's headless launcher" not in caplog.text
+
+
+def test_launch_scheduler_ranks_modern_host_handles_minimal_hooks_and_failed_ready(
+    monkeypatch, caplog, restore_fault_signals
+):
+    """A modern host launcher without optional metrics/refusal hooks still
+    launches in-process, and a non-ready report faults the group, closes pipe
+    readers, and terminates all host ranks."""
+    recorded = _stub_host_rank_launch(monkeypatch, ranks=1, include_optional_hooks=False)
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+    engine = rust.launch_scheduler_ranks(
+        rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+    )
+    assert isinstance(engine, rust_lifecycle.EngineProcessGroup) and engine.pids == [3000]
+    assert recorded["starts"][0]["metrics_relay"] is None
+    _wait_until(
+        lambda: all(reader.closed for reader in recorded["readers"]),
+        "ready pipe readers were not closed",
+    )
+    engine.terminate()
+
+    recorded_bad = _stub_host_rank_launch(
+        monkeypatch,
+        ranks=2,
+        producer_configs={"plugin": {}},
+        ready_report={"status": "error", "message": "oom"},
+    )
+    with caplog.at_level("ERROR"):
+        bad_engine = rust.launch_scheduler_ranks(
+            rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+        )
+        _wait_until(lambda: bad_engine.poll() == 1, "failed host ready report never faulted group")
+    assert all(reader.closed for reader in recorded_bad["readers"])
+    assert [proc.events[0] for proc in recorded_bad["procs"]] == ["terminate", "terminate"]
+    assert recorded_bad["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+
+
+def test_launch_scheduler_ranks_starts_modern_encode_ranks_and_skips_refusals(
+    monkeypatch, restore_fault_signals
+):
+    """EPD encode launches on modern TokenSpeed use ``_start_encode_ranks``
+    and skip ``rust_host_refusals``, matching ``launch_scheduler_headless``."""
+    recorded = _stub_host_rank_launch(
+        monkeypatch, ranks=1, refusals=["--disaggregation-mode encode"]
+    )
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+    headless = rust.headless_server_args(
+        FakeServerArgs(disaggregation_mode="encode"), handshake_port=24321
+    )
+
+    engine = rust.launch_scheduler_ranks(headless)
+
+    assert isinstance(engine, rust_lifecycle.EngineProcessGroup)
+    assert engine.pids == [3000]
+    assert "rust_host_refusals" not in recorded["calls"]
+    assert recorded["starts"][0]["kind"] == "_start_encode_ranks"
+    assert recorded["starts"][0]["metrics_relay"] is None
+    assert recorded["starts"][0]["parent_death_signal"] is True
+
+
+def test_launch_scheduler_ranks_host_shutdown_kills_stubborn_ranks_and_closes_metrics(
+    monkeypatch, restore_fault_signals
+):
+    """Shutdown terminates every ``HostProcess``, escalates stubborn ranks to
+    ``SIGKILL`` after the grace period, and closes the metrics relay, server,
+    and service in LIFO order; rank ``SIGUSR1`` faults and partial-start errors
+    clean up the same resources."""
+    recorded = _stub_host_rank_launch(
+        monkeypatch, ranks=2, producer_configs={"plugin": {}}, stubborn_ranks={1}
+    )
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+    engine = rust.launch_scheduler_ranks(
+        rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+    )
+    engine._manager._grace_secs = 0.01
+
+    engine.terminate()
+
+    assert recorded["procs"][0].events[:2] == ["terminate", "join"]
+    assert recorded["procs"][1].events == ["terminate", "join", "kill", "join"]
+    assert recorded["procs"][1].exitcode == -signal.SIGKILL
+    teardown = recorded["calls"][-3:]
+    assert teardown == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+
+    # A rank SIGUSR1 fault ends the group and tears down every peer + metrics.
+    recorded_fault = _stub_host_rank_launch(monkeypatch, ranks=2, producer_configs={"plugin": {}})
+    engine_fault = rust.launch_scheduler_ranks(
+        rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+    )
+    signal.raise_signal(signal.SIGUSR1)
+    assert engine_fault.poll() == 1
+    assert [proc.events[0] for proc in recorded_fault["procs"]] == ["terminate", "terminate"]
+    assert recorded_fault["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+
+    # A spawn error cleans up already-started metrics resources before re-raising.
+    recorded_err = _stub_host_rank_launch(
+        monkeypatch,
+        ranks=1,
+        producer_configs={"plugin": {}},
+        start_error=RuntimeError("ts-host spawn failed"),
+    )
+    with pytest.raises(RuntimeError, match="ts-host spawn failed"):
+        rust.launch_scheduler_ranks(
+            rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+        )
+    assert recorded_err["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+
+    # Host refusals raise before starting metrics or ranks.
+    recorded_refused = _stub_host_rank_launch(monkeypatch, refusals=["bad publisher"])
+    with pytest.raises(NotImplementedError, match="The engine host does not support bad publisher"):
+        rust.launch_scheduler_ranks(
+            rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+        )
+    assert "metrics_service.prepare" not in recorded_refused["calls"]
+    assert "_start_ranks" not in recorded_refused["calls"]
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_reason"),
+    [
+        (None, "missing _start_ranks"),
+        (lambda only_one_arg: None, "incompatible _start_ranks signature"),
+    ],
+    ids=["neither-present", "incompatible-host-signature"],
+)
+def test_launch_scheduler_ranks_falls_back_when_neither_host_nor_legacy_is_usable(
+    monkeypatch, caplog, override, expected_reason
+):
+    """When neither a compatible ``_start_ranks`` nor legacy ``run_event_loop``
+    is available, ``launch_scheduler_ranks`` falls back cleanly to
+    ``launch_headless_scheduler`` before any preparation runs."""
+    recorded = _stub_host_rank_launch(
+        monkeypatch, start_ranks_override=override, include_encode_ranks=False
+    )
+    fallback = object()
+    launched: list = []
+    monkeypatch.setattr(
+        rust, "launch_headless_scheduler", lambda headless: launched.append(headless) or fallback
+    )
+    headless = rust.headless_server_args(FakeServerArgs(), handshake_port=1)
+
+    with caplog.at_level("WARNING", logger=rust.logger.name):
+        assert rust.launch_scheduler_ranks(headless) is fallback
+
+    assert launched == [headless] and recorded["calls"] == []
+    assert "left to TokenSpeed's headless launcher in a spawned process" in caplog.text
+    assert expected_reason in caplog.text
+    assert "run_event_loop" in caplog.text
+
+
+def test_launch_scheduler_ranks_narrows_import_fallback_to_missing_launcher_module(
+    monkeypatch, caplog
+):
+    """Missing ``tokenspeed.runtime.entrypoints.engine`` falls back to the
+    spawned headless launcher, while broken transitive dependencies or native
+    extension load errors inside that module re-raise immediately."""
+    import importlib.machinery
+
+    for name in list(sys.modules):
+        if name == "tokenspeed" or name.startswith("tokenspeed."):
+            monkeypatch.delitem(sys.modules, name)
+    for pkg in ("tokenspeed", "tokenspeed.runtime", "tokenspeed.runtime.entrypoints"):
+        mod = _install(monkeypatch, pkg)
+        mod.__path__ = []
+
+    fallback = object()
+    launched: list = []
+    monkeypatch.setattr(
+        rust, "launch_headless_scheduler", lambda headless: launched.append(headless) or fallback
+    )
+    headless = rust.headless_server_args(FakeServerArgs(), handshake_port=1)
+
+    with caplog.at_level("WARNING", logger=rust.logger.name):
+        assert rust.launch_scheduler_ranks(headless) is fallback
+    assert launched == [headless]
+    assert "left to TokenSpeed's headless launcher in a spawned process" in caplog.text
+
+    def _install_failing_engine_import(error: BaseException) -> None:
+        monkeypatch.delitem(sys.modules, "tokenspeed.runtime.entrypoints.engine", raising=False)
+
+        class _FailingLoader:
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, module):
+                raise error
+
+        class _FailingFinder:
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == "tokenspeed.runtime.entrypoints.engine":
+                    return importlib.machinery.ModuleSpec(fullname, _FailingLoader())
+                return None
+
+        monkeypatch.setattr(sys, "meta_path", [_FailingFinder(), *sys.meta_path])
+
+    launched.clear()
+    _install_failing_engine_import(
+        ModuleNotFoundError("No module named 'tokenspeed_engine'", name="tokenspeed_engine")
+    )
+    with pytest.raises(ModuleNotFoundError, match="tokenspeed_engine"):
+        rust.launch_scheduler_ranks(headless)
+    assert launched == []
+
+    _install_failing_engine_import(ImportError("libfoo.so: cannot open shared object file"))
+    with pytest.raises(ImportError, match="libfoo.so"):
+        rust.launch_scheduler_ranks(headless)
+    assert launched == []
+
+
+@pytest.mark.parametrize("ranks", [1, 2], ids=["single-rank", "all-ranks-exited"])
+def test_launch_scheduler_ranks_self_exit_of_all_ranks_closes_metrics_resources(
+    monkeypatch, restore_fault_signals, ranks
+):
+    """When a single rank (or every rank) exits before the next supervision
+    poll, ``EngineProcessGroup.poll()`` still shuts down held node-owned
+    metrics resources exactly once."""
+    recorded = _stub_host_rank_launch(monkeypatch, ranks=ranks, producer_configs={"plugin": {}})
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+    engine = rust.launch_scheduler_ranks(
+        rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+    )
+    _wait_until(
+        lambda: all(reader.closed for reader in recorded["readers"]),
+        "ready pipe readers were not closed",
+    )
+
+    for proc in recorded["procs"]:
+        proc.exitcode = 1
+
+    assert engine.poll() == 1
+    rust_lifecycle.terminate_engine(engine)
+    assert engine.poll() == 1
+    assert recorded["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+    assert recorded["calls"].count("metrics_relay.close:2.0") == 1
+
+
+@pytest.mark.parametrize(
+    "fail_target",
+    ["watch_ready", "EngineProcessGroup"],
+    ids=["watch_ready-fails", "EngineProcessGroup-fails"],
+)
+def test_launch_scheduler_ranks_cleans_up_host_ranks_on_post_spawn_error(
+    monkeypatch, restore_fault_signals, fail_target
+):
+    """An exception raised after ``host_starter`` returns running ``ts-host``
+    ranks terminates those ranks, closes ready pipe readers, and tears down
+    node-owned metrics resources before re-raising."""
+    recorded = _stub_host_rank_launch(monkeypatch, ranks=2, producer_configs={"plugin": {}})
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(f"{fail_target} boom")
+
+    if fail_target == "watch_ready":
+        monkeypatch.setattr(rust.SchedulerProcesses, "watch_ready", boom)
+    else:
+        monkeypatch.setattr(rust, "EngineProcessGroup", boom)
+
+    with pytest.raises(RuntimeError, match=f"{fail_target} boom"):
+        rust.launch_scheduler_ranks(
+            rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+        )
+
+    assert [proc.events[0] for proc in recorded["procs"]] == ["terminate", "terminate"]
+    assert all(reader.closed for reader in recorded["readers"])
+    assert recorded["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]

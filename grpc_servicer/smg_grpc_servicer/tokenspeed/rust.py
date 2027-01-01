@@ -51,6 +51,7 @@ import contextlib
 import copy
 import dataclasses
 import importlib
+import inspect
 import json
 import logging
 import multiprocessing
@@ -600,13 +601,99 @@ def launch_headless_scheduler(server_args: Any) -> EngineProcess:
     return EngineProcess(process)
 
 
+_LAUNCHER_MODULE = "tokenspeed.runtime.entrypoints.engine"
+
+
+def _is_missing_launcher_module(error: BaseException) -> bool:
+    name = error.name if isinstance(error, ModuleNotFoundError) else None
+    return bool(name) and (name == _LAUNCHER_MODULE or _LAUNCHER_MODULE.startswith(f"{name}."))
+
+
+def _host_rank_starter(launcher: Any, server_args: Any) -> tuple[Any, str]:
+    mode = getattr(server_args, "disaggregation_mode", None)
+    name = "_start_encode_ranks" if mode == "encode" else "_start_ranks"
+    starter = getattr(launcher, name, None)
+    if not callable(starter):
+        return None, f"missing {name}"
+    try:
+        inspect.signature(starter).bind(server_args, None, None, True)
+    except TypeError as error:
+        return None, f"incompatible {name} signature ({error})"
+    except ValueError:
+        pass
+    return starter, ""
+
+
+def _launch_host_ranks(launcher: Any, host_starter: Any, server_args: Any) -> EngineProcessGroup:
+    refusals_fn: Any = getattr(launcher, "rust_host_refusals", None)
+    if getattr(server_args, "disaggregation_mode", None) != "encode" and callable(refusals_fn):
+        refusals: Any = refusals_fn(server_args)
+        if refusals:
+            raise NotImplementedError(f"The engine host does not support {', '.join(refusals)} yet")
+    cleanup = contextlib.ExitStack()
+    rank_procs: list[Any] = []
+    rank_readers: list[Any] = []
+    try:
+        if (metrics_service := getattr(launcher, "metrics_service", None)) is not None:
+            metrics_service.prepare(server_args)
+            cleanup.callback(metrics_service.close, timeout=2.0)
+        launch_metrics: Any = getattr(launcher, "launch_metrics_server", None)
+        if callable(launch_metrics) and (server := launch_metrics(server_args)) is not None:
+            cleanup.callback(setattr, server, "should_exit", True)
+        port_args = launcher.PortArgs.init_new(server_args)
+        prepare = launcher.prepare_model_and_tokenizer
+        server_args.model, server_args.tokenizer = prepare(server_args.model, server_args.tokenizer)
+        latch = FaultLatch()
+        on_fault_signal(latch, signal.SIGUSR1, signal.SIGQUIT, what="TokenSpeed scheduler")
+        if metrics_service is not None:
+            metrics_service.start(server_args, port_args)
+        relay_cls: Any = getattr(launcher, "MetricsRelay", None)
+        configs = getattr(port_args, "metrics_producer_configs", None)
+        relay: Any = relay_cls(configs) if callable(relay_cls) and configs else None
+        if relay is not None:
+            cleanup.callback(relay.close, timeout=2.0)
+        processes, readers = host_starter(server_args, port_args, relay, True)
+        rank_procs = list(processes)
+        rank_readers = list(readers)
+
+        def wait_ready() -> list[dict]:
+            try:
+                return wait_for_ready_reports(rank_readers, rank_procs)
+            finally:
+                for reader in rank_readers:
+                    with contextlib.suppress(Exception):
+                        reader.close()
+
+        held = (argparse.Namespace(shutdown=cleanup.close),)
+        ranks = SchedulerProcesses(rank_procs, ready=wait_ready, holding=held)
+        engine = latch.attach(EngineProcessGroup(ranks))
+        ranks.watch_ready("TokenSpeed scheduler", on_failure=engine.fault)
+    except BaseException:
+        for reader in rank_readers:
+            with contextlib.suppress(Exception):
+                reader.close()
+        try:
+            if rank_procs:
+                SchedulerProcesses(rank_procs).shutdown()
+        finally:
+            cleanup.close()
+        raise
+    logger.info(
+        "Started %d scheduler rank process(es) from the servicer process: pids %s",
+        len(ranks.processes),
+        ", ".join(str(pid) for pid in ranks.pids),
+    )
+    return engine
+
+
 def launch_scheduler_ranks(server_args: Any) -> EngineProcessGroup | EngineProcess:
     """Start the scheduler rank processes from this process, the way
     TokenSpeed's headless launcher (``launch_scheduler_headless``, what ``ts
     serve --headless`` runs) starts them: the environment and start method it
-    sets, one process per rank of this node on TokenSpeed's own scheduler
-    entry point (or its data-parallel controller), each with a pipe for its
-    ready report. ``server_args`` are the headless ones
+    sets, one ``ts-host`` process per rank via ``_start_ranks`` /
+    ``_start_encode_ranks`` (attention-DP included) or, on older builds,
+    ``run_event_loop`` (or its data-parallel controller), each with a pipe for
+    its ready report. ``server_args`` are the headless ones
     (:func:`headless_server_args`), so the ranks dial the servicer's
     handshake. This process has already imported TokenSpeed for the
     servicer's own facts, so hosting the launch here costs no second
@@ -632,27 +719,34 @@ def launch_scheduler_ranks(server_args: Any) -> EngineProcessGroup | EngineProce
             "(not on the main thread)"
         )
         return launch_headless_scheduler(server_args)
+    host_reason = ""
     try:
-        from tokenspeed.runtime.entrypoints import engine as launcher
+        launcher = importlib.import_module(_LAUNCHER_MODULE)
 
         set_envs_and_config = launcher._set_envs_and_config
-        scheduler_ranks = launcher._scheduler_ranks
-        run_event_loop = launcher.run_event_loop
-        run_data_parallel_controller_process = launcher.run_data_parallel_controller_process
         prepare_model_and_tokenizer = launcher.prepare_model_and_tokenizer
         configure_logger = launcher.configure_logger
         port_args_type = launcher.PortArgs
-        memory_saver_type = launcher.TorchMemorySaverAdapter
+        host_starter, host_reason = _host_rank_starter(launcher, server_args)
+        if host_starter is None:
+            scheduler_ranks = launcher._scheduler_ranks
+            run_event_loop = launcher.run_event_loop
+            run_data_parallel_controller_process = launcher.run_data_parallel_controller_process
+            memory_saver_type = launcher.TorchMemorySaverAdapter
     except (ImportError, AttributeError) as error:
+        if isinstance(error, ImportError) and not _is_missing_launcher_module(error):
+            raise
         logger.warning(
             "Scheduler launch left to TokenSpeed's headless launcher in a spawned process: %s",
-            error,
+            f"{host_reason} ({error})" if host_reason else error,
         )
         return launch_headless_scheduler(server_args)
 
     configure_logger(server_args)
     set_envs_and_config(server_args)
     ensure_spawn_start_method("TokenSpeed scheduler")
+    if host_starter is not None:
+        return _launch_host_ranks(launcher, host_starter, server_args)
     port_args = port_args_type.init_new(server_args)
     server_args.model, server_args.tokenizer = prepare_model_and_tokenizer(
         server_args.model, server_args.tokenizer
