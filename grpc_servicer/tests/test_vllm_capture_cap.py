@@ -453,11 +453,15 @@ def _main_module(spec_name: str | None) -> types.ModuleType:
 
 
 @pytest.fixture(autouse=True)
-def python_servicer(monkeypatch):
+def python_servicer(monkeypatch, request):
     """These parses derive the Python servicer's capture cap: since the Rust
     servicer became the default, the Python one is an explicit choice (a test
-    that sets the flag to rust still does so on its namespace)."""
+    that sets the flag to rust still does so on its namespace). Pin GPU
+    capability detection to None so hardware-agnostic cases stay deterministic
+    on GPU runners."""
     monkeypatch.setenv("SMG_VLLM_SERVICER_IMPL", "python")
+    if "detect_compute_capability" not in request.node.name:
+        monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: None, raising=False)
 
 
 @pytest.fixture
@@ -794,3 +798,332 @@ def test_the_python_path_ends_a_hold_nothing_released_before_the_launchers_corou
         rust_lifecycle.DEPRECATION_LINE % rust.SERVICER_IMPL_ENV,
         "from the launcher's coroutine",
     ]
+
+
+# ---------------------------------------------------------------------------
+# SM 9.0+ compute-capability default ceiling (1024) and vLLM 0.35.0 fields
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class CompilationConfigV035:
+    """vLLM 0.35.0 CompilationConfig with both split and legacy capture fields."""
+
+    cudagraph_mode: object = None
+    cudagraph_capture_sizes: list | None = None
+    max_cudagraph_capture_size: int | None = None
+    prefill_cudagraph_capture_token_sizes: list | None = None
+    max_prefill_cudagraph_capture_tokens: int | None = None
+    decode_cudagraph_capture_request_sizes: list | None = None
+    max_decode_cudagraph_capture_requests: int | None = None
+    max_decode_cudagraph_capture_tokens: int | None = None
+
+
+@dataclasses.dataclass
+class CompilationConfigSplitOnly:
+    """Future CompilationConfig with only split capture fields."""
+
+    cudagraph_mode: object = None
+    prefill_cudagraph_capture_token_sizes: list | None = None
+    max_prefill_cudagraph_capture_tokens: int | None = None
+    decode_cudagraph_capture_request_sizes: list | None = None
+    max_decode_cudagraph_capture_requests: int | None = None
+
+
+@pytest.mark.parametrize(
+    ("capability", "max_num_seqs", "step", "setting", "cap", "source"),
+    [
+        ((9, 0), None, None, None, 1024, "derived"),
+        ((9, 0), None, 16384, None, 1024, "derived"),
+        ((9, 0), None, None, "auto", 1024, "derived"),
+        ((10, 0), None, None, None, 1024, "derived"),
+        ((12, 0), None, 16384, None, 1024, "derived"),
+        ((9, 0), None, 768, None, 768, "derived"),
+        ((9, 0), None, 300, None, None, "window"),
+        ((9, 0), 160, None, None, 1024, "derived"),
+        ((9, 0), 256, 16384, None, 1024, "derived"),
+        ((9, 0), 512, 16384, None, 1024, "derived"),
+        ((9, 0), 32, 16384, None, 1024, "derived"),
+        ((9, 0), None, None, "engine", None, "engine"),
+        ((9, 0), None, None, "512", None, "window"),
+        ((9, 0), 32, 16384, "512", 512, "derived"),
+        ((9, 0), None, None, "2048", 2048, "derived"),
+    ],
+)
+def test_sm90_and_above_raises_default_ceiling_to_1024_even_without_max_num_seqs(
+    capability, max_num_seqs, step, setting, cap, source
+):
+    decision = derive_capture_cap(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=step,
+        setting=setting,
+        compute_capability=capability,
+    )
+    assert decision.cap == cap
+    assert decision.source == source
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (8, 9), (7, 5), None])
+def test_pre_sm90_and_undetected_gpus_keep_512_default_ceiling(capability):
+    assert ceiling_from_setting(None, compute_capability=capability) == 512
+    assert ceiling_from_setting("auto", compute_capability=capability) == 512
+    unset = derive_capture_cap(
+        max_num_seqs=None, max_num_batched_tokens=None, compute_capability=capability
+    )
+    assert unset.cap is None
+    assert unset.source == "window"
+    small = derive_capture_cap(
+        max_num_seqs=32, max_num_batched_tokens=16384, compute_capability=capability
+    )
+    assert small.cap == 512
+    assert small.source == "derived"
+
+
+def test_ceiling_from_setting_uses_1024_default_on_sm90_and_names_it_in_errors():
+    assert ceiling_from_setting(None, compute_capability=(9, 0)) == 1024
+    assert ceiling_from_setting("auto", compute_capability=(10, 0)) == 1024
+    assert ceiling_from_setting("engine", compute_capability=(9, 0)) is None
+    assert ceiling_from_setting("512", compute_capability=(9, 0)) == 512
+    with pytest.raises(ValueError) as error:
+        ceiling_from_setting("bad", compute_capability=(9, 0))
+    assert CAPTURE_CAP_ENV in str(error.value)
+    assert "1024 by default" in str(error.value)
+
+
+def _install_fake_vllm_platform(monkeypatch, *, is_cuda: bool, capability: object, error=None):
+    def _get_capability():
+        if error is not None:
+            raise error
+        return capability
+
+    vllm_mod = types.ModuleType("vllm")
+    vllm_mod.__path__ = []
+    platforms_mod = types.ModuleType("vllm.platforms")
+    platforms_mod.current_platform = types.SimpleNamespace(
+        is_cuda=lambda: is_cuda,
+        get_device_capability=_get_capability,
+    )
+    monkeypatch.setitem(sys.modules, "vllm", vllm_mod)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms_mod)
+
+
+def _install_fake_torch(monkeypatch, *, hip=None, available=True, capability=(9, 0), error=None):
+    def _get_capability():
+        if error is not None:
+            raise error
+        return capability
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.version = types.SimpleNamespace(hip=hip)
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: available,
+        get_device_capability=_get_capability,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+
+def test_detect_compute_capability_prefers_vllm_platform_and_rejects_non_cuda(monkeypatch):
+    _install_fake_torch(monkeypatch, hip=None, available=True, capability=(9, 4))
+
+    _install_fake_vllm_platform(
+        monkeypatch, is_cuda=True, capability=types.SimpleNamespace(major=9, minor=0)
+    )
+    assert capture_cap.detect_compute_capability() == (9, 0)
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=(10, 0))
+    assert capture_cap.detect_compute_capability() == (10, 0)
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=(8, 0))
+    assert capture_cap.detect_compute_capability() == (8, 0)
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=None)
+    assert capture_cap.detect_compute_capability() is None
+
+    # Non-CUDA vLLM platforms (ROCm/CPU/TPU) must never fall through to torch.cuda.
+    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=(9, 4))
+    assert capture_cap.detect_compute_capability() is None
+
+    _install_fake_vllm_platform(
+        monkeypatch, is_cuda=True, capability=None, error=RuntimeError("nvml failed")
+    )
+    assert capture_cap.detect_compute_capability() is None
+
+
+def test_detect_compute_capability_falls_back_to_loaded_torch_cuda_excluding_rocm(monkeypatch):
+    vllm_mod = types.ModuleType("vllm")
+    vllm_mod.__path__ = []
+    monkeypatch.setitem(sys.modules, "vllm", vllm_mod)
+    monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    assert capture_cap.detect_compute_capability() is None
+
+    _install_fake_torch(monkeypatch, hip=None, available=True, capability=(9, 0))
+    assert capture_cap.detect_compute_capability() == (9, 0)
+
+    _install_fake_torch(monkeypatch, hip="6.2.0", available=True, capability=(9, 4))
+    assert capture_cap.detect_compute_capability() is None
+
+    _install_fake_torch(monkeypatch, hip=None, available=False, capability=(9, 0))
+    assert capture_cap.detect_compute_capability() is None
+
+    _install_fake_torch(
+        monkeypatch, hip=None, available=True, error=RuntimeError("cuda unavailable")
+    )
+    assert capture_cap.detect_compute_capability() is None
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0)])
+def test_sm90_parse_derives_1024_without_max_num_seqs_and_respects_opt_outs(
+    parser_class, monkeypatch, capability
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: capability, raising=False)
+
+    grpc_parsed = _serve_parser(parser_class).parse_args(["--grpc", "m"])
+    assert grpc_parsed.max_cudagraph_capture_size == 1024
+
+    headless_parsed = _serve_parser(parser_class).parse_args(["--headless", "m"])
+    assert headless_parsed.max_cudagraph_capture_size == 1024
+
+    http_parsed = _serve_parser(parser_class).parse_args(["m"])
+    assert http_parsed.max_cudagraph_capture_size is None
+
+    monkeypatch.setenv(CAPTURE_CAP_ENV, "engine")
+    opt_out = _serve_parser(parser_class).parse_args(["--grpc", "m"])
+    assert opt_out.max_cudagraph_capture_size is None
+
+    monkeypatch.setenv(CAPTURE_CAP_ENV, "512")
+    capped_512 = _serve_parser(parser_class).parse_args(["--grpc", "m"])
+    assert capped_512.max_cudagraph_capture_size is None
+
+
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9), None])
+def test_pre_sm90_parse_keeps_512_ceiling_and_leaves_unstated_window_to_engine(
+    parser_class, monkeypatch, capability
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: capability, raising=False)
+
+    unset = _serve_parser(parser_class).parse_args(["--grpc", "m"])
+    assert unset.max_cudagraph_capture_size is None
+
+    small = _serve_parser(parser_class).parse_args(["--grpc", *DRILL])
+    assert small.max_cudagraph_capture_size == 512
+
+
+def test_vllm_035_compilation_config_sets_split_fields_without_deprecated_cap(monkeypatch):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    default_v035 = CompilationConfigV035(
+        prefill_cudagraph_capture_token_sizes=[],
+        decode_cudagraph_capture_request_sizes=[],
+    )
+    parsed = _namespace(
+        max_num_seqs=None, max_num_batched_tokens=None, compilation_config=default_v035
+    )
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap == 1024
+    assert parsed.max_cudagraph_capture_size is None
+    assert parsed.compilation_config is not default_v035
+    assert parsed.compilation_config.max_prefill_cudagraph_capture_tokens == 1024
+    assert parsed.compilation_config.max_decode_cudagraph_capture_requests == 1024
+    assert parsed.compilation_config.max_cudagraph_capture_size is None
+    assert default_v035.max_prefill_cudagraph_capture_tokens is None
+    assert default_v035.max_decode_cudagraph_capture_requests is None
+
+
+def test_vllm_split_only_config_and_top_level_and_dict_work_without_legacy_field(monkeypatch):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+
+    default_split = CompilationConfigSplitOnly()
+    split_only = argparse.Namespace(
+        max_num_seqs=None, max_num_batched_tokens=None, compilation_config=default_split
+    )
+    assert apply_capture_cap(split_only, environ={}).cap == 1024
+    assert split_only.compilation_config is not default_split
+    assert split_only.compilation_config.max_prefill_cudagraph_capture_tokens == 1024
+    assert split_only.compilation_config.max_decode_cudagraph_capture_requests == 1024
+    assert not hasattr(split_only, "max_cudagraph_capture_size")
+    assert default_split.max_prefill_cudagraph_capture_tokens is None
+
+    top_level = argparse.Namespace(
+        max_num_seqs=None,
+        max_num_batched_tokens=None,
+        max_prefill_cudagraph_capture_tokens=None,
+        max_decode_cudagraph_capture_requests=None,
+        compilation_config=CompilationConfigV035(),
+    )
+    assert apply_capture_cap(top_level, environ={}).cap == 1024
+    assert top_level.max_prefill_cudagraph_capture_tokens == 1024
+    assert top_level.max_decode_cudagraph_capture_requests == 1024
+    assert top_level.compilation_config == CompilationConfigV035()
+
+    raw_dict = {
+        "max_prefill_cudagraph_capture_tokens": None,
+        "max_decode_cudagraph_capture_requests": None,
+    }
+    dict_parsed = argparse.Namespace(
+        max_num_seqs=None, max_num_batched_tokens=None, compilation_config=raw_dict
+    )
+    assert apply_capture_cap(dict_parsed, environ={}).cap == 1024
+    assert dict_parsed.compilation_config == {
+        "max_prefill_cudagraph_capture_tokens": 1024,
+        "max_decode_cudagraph_capture_requests": 1024,
+    }
+    assert raw_dict["max_prefill_cudagraph_capture_tokens"] is None
+
+
+def test_older_vllm_config_still_uses_max_cudagraph_capture_size_on_sm90(monkeypatch):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+
+    with_flag = _namespace(max_num_seqs=None, max_num_batched_tokens=None)
+    assert apply_capture_cap(with_flag, environ={}).cap == 1024
+    assert with_flag.max_cudagraph_capture_size == 1024
+    assert with_flag.compilation_config == CompilationConfig()
+
+    default_old = CompilationConfig()
+    without_flag = argparse.Namespace(
+        max_num_seqs=None, max_num_batched_tokens=None, compilation_config=default_old
+    )
+    assert apply_capture_cap(without_flag, environ={}).cap == 1024
+    assert without_flag.compilation_config.max_cudagraph_capture_size == 1024
+    assert default_old.max_cudagraph_capture_size is None
+
+
+@pytest.mark.parametrize("max_num_seqs", [None, 32])
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"max_cudagraph_capture_size": 256},
+        {"cudagraph_capture_sizes": [1, 2, 4]},
+        {"compilation_config": CompilationConfig(max_cudagraph_capture_size=256)},
+        {"compilation_config": CompilationConfig(cudagraph_capture_sizes=[8])},
+        {"compilation_config": CompilationConfigV035(max_prefill_cudagraph_capture_tokens=256)},
+        {"compilation_config": CompilationConfigV035(max_decode_cudagraph_capture_requests=128)},
+        {"compilation_config": CompilationConfigV035(max_decode_cudagraph_capture_tokens=256)},
+        {
+            "compilation_config": CompilationConfigV035(
+                prefill_cudagraph_capture_token_sizes=[1, 2, 4]
+            )
+        },
+        {
+            "compilation_config": CompilationConfigV035(
+                decode_cudagraph_capture_request_sizes=[1, 2, 4]
+            )
+        },
+        {"compilation_config": '{"max_prefill_cudagraph_capture_tokens": 256}'},
+        {"compilation_config": '{"max_decode_cudagraph_capture_requests": 128}'},
+        {"max_prefill_cudagraph_capture_tokens": 256},
+        {"max_decode_cudagraph_capture_requests": 128},
+        {"compilation_config": CompilationConfigV035(cudagraph_mode="NONE")},
+        {"enforce_eager": True},
+        {"speculative_config": {"method": "ngram"}},
+    ],
+)
+def test_sm90_never_overrides_explicit_legacy_or_vllm_035_operator_settings(
+    monkeypatch, max_num_seqs, values
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    parsed = _namespace(max_num_seqs=max_num_seqs, max_num_batched_tokens=16384, **values)
+    before = dict(vars(parsed))
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert vars(parsed) == before

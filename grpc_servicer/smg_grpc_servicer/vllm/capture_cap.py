@@ -49,6 +49,7 @@ import dataclasses
 import json
 import logging
 import os
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -63,10 +64,42 @@ ENGINE = "engine"
 # 1024 one (a knob ceiling between the two is kept out where it could), see
 # `derive_capture_cap`.
 DEFAULT_CEILING = 512
+DEFAULT_CEILING_SM90 = 1024
+SM90_MIN_CAPABILITY = (9, 0)
 ENGINE_DEFAULT_CEILING = 512
 ENGINE_PLATFORM_CEILING = 1024
+_SPLIT_CAP_FIELDS = (
+    "max_prefill_cudagraph_capture_tokens",
+    "max_decode_cudagraph_capture_requests",
+)
+_EXTRA_CAP_FIELDS = (*_SPLIT_CAP_FIELDS, "max_decode_cudagraph_capture_tokens")
+_EXTRA_SIZE_FIELDS = (
+    "prefill_cudagraph_capture_token_sizes",
+    "decode_cudagraph_capture_request_sizes",
+)
 # The engine's flags that set the cap outright, for the messages.
 CAP_FLAGS = "--max-cudagraph-capture-size / --cudagraph-capture-sizes (or --compilation-config)"
+
+
+def detect_compute_capability() -> tuple[int, int] | None:
+    try:
+        try:
+            from vllm.platforms import current_platform
+        except ImportError:
+            torch = sys.modules.get("torch")
+            cuda = getattr(torch, "cuda", None)
+            if cuda is None or getattr(getattr(torch, "version", None), "hip", None) is not None:
+                return None
+            cap = cuda.get_device_capability() if cuda.is_available() else None
+        else:
+            cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
+        if cap is None:
+            return None
+        if hasattr(cap, "major") and hasattr(cap, "minor"):
+            return (int(cap.major), int(cap.minor))
+        return (int(cap[0]), int(cap[1])) if isinstance(cap, tuple) and len(cap) >= 2 else None
+    except Exception:
+        return None
 
 
 def grid_floor(size: int) -> int:
@@ -110,14 +143,18 @@ class CaptureCap:
         return self.cap is not None
 
 
-def ceiling_from_setting(setting: str | None) -> int | None:
+def ceiling_from_setting(
+    setting: str | None, *, compute_capability: tuple[int, int] | None = None
+) -> int | None:
     """The derivation's ceiling for a value of :data:`CAPTURE_CAP_ENV`:
     ``None`` for ``engine`` (the opt-out), :data:`DEFAULT_CEILING` for
     ``auto`` or unset, an integer rounded down to the grid; ``ValueError``
     names the variable and the value for anything else."""
+    is_sm90 = compute_capability is not None and compute_capability >= SM90_MIN_CAPABILITY
+    default = DEFAULT_CEILING_SM90 if is_sm90 else DEFAULT_CEILING
     text = (setting or "").strip().lower()
     if text in ("", AUTO):
-        return DEFAULT_CEILING
+        return default
     if text == ENGINE:
         return None
     if text.isdigit() and int(text) >= 1:
@@ -125,7 +162,7 @@ def ceiling_from_setting(setting: str | None) -> int | None:
     raise ValueError(
         f"{CAPTURE_CAP_ENV}={setting!r}: expected {AUTO} (the default), {ENGINE} (the "
         f"engine's own capture cap) or a positive integer (the ceiling of the derived cap, "
-        f"{DEFAULT_CEILING} by default)"
+        f"{default} by default)"
     )
 
 
@@ -139,12 +176,13 @@ def derive_capture_cap(
     cudagraph_mode: Any = None,
     speculative: bool = False,
     setting: str | None = None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> CaptureCap:
     """The capture cap for a launch, from the scheduler's two sizes and the
     settings that make the engine's default the better one (the module's
     docstring has the table); ``ValueError`` for a ``setting`` the knob does
     not take."""
-    ceiling = ceiling_from_setting(setting)
+    ceiling = ceiling_from_setting(setting, compute_capability=compute_capability)
     if ceiling is None:
         return CaptureCap(
             None,
@@ -278,6 +316,14 @@ def _field(config: Any, name: str) -> Any:
     return getattr(config, name, None)
 
 
+def _first_setting(parsed: Any, config: Any, names: tuple[str, ...], *, positive: bool) -> Any:
+    for name in names:
+        for raw in (getattr(parsed, name, None), _field(config, name)):
+            if val := (_positive_int_from_text(raw) if positive else raw):
+                return val
+    return None
+
+
 def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
     """The keyword arguments of :func:`derive_capture_cap`, read off a
     launcher's parsed namespace (the engine's flags: the scheduler's sizes,
@@ -287,9 +333,13 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
     explicit_cap = getattr(parsed, "max_cudagraph_capture_size", None)
     if explicit_cap is None:
         explicit_cap = _field(config, "max_cudagraph_capture_size")
+    if _positive_int_from_text(explicit_cap) is None:
+        explicit_cap = _first_setting(parsed, config, _EXTRA_CAP_FIELDS, positive=True)
     explicit_sizes = getattr(parsed, "cudagraph_capture_sizes", None)
     if not explicit_sizes:
         explicit_sizes = _field(config, "cudagraph_capture_sizes")
+    if not explicit_sizes:
+        explicit_sizes = _first_setting(parsed, config, _EXTRA_SIZE_FIELDS, positive=False)
     return {
         "max_num_seqs": _positive_int_from_text(getattr(parsed, "max_num_seqs", None)),
         "max_num_batched_tokens": _positive_int_from_text(
@@ -301,7 +351,24 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
         "cudagraph_mode": _field(config, "cudagraph_mode"),
         "speculative": bool(getattr(parsed, "speculative_config", None)),
         "setting": environ.get(CAPTURE_CAP_ENV),
+        "compute_capability": detect_compute_capability(),
     }
+
+
+def _apply_split_cap(parsed: Any, value: int) -> bool:
+    config = _compilation_config(parsed)
+    for target, is_cfg in ((parsed, False), (config, True)):
+        if is_cfg and isinstance(target, Mapping) and all(k in target for k in _SPLIT_CAP_FIELDS):
+            parsed.compilation_config = {**target, **{k: value for k in _SPLIT_CAP_FIELDS}}
+            return True
+        if not isinstance(target, Mapping) and all(hasattr(target, k) for k in _SPLIT_CAP_FIELDS):
+            if is_cfg:
+                target = copy.deepcopy(target)
+                parsed.compilation_config = target
+            for k in _SPLIT_CAP_FIELDS:
+                setattr(target, k, value)
+            return True
+    return False
 
 
 def apply_capture_cap(parsed: Any, environ: Mapping[str, str] = os.environ) -> CaptureCap:
@@ -314,6 +381,8 @@ def apply_capture_cap(parsed: Any, environ: Mapping[str, str] = os.environ) -> C
     derivation does not take."""
     cap = derive_capture_cap(**launch_settings(parsed, environ))
     if cap.cap is None:
+        return cap
+    if _apply_split_cap(parsed, cap.cap):
         return cap
     if hasattr(parsed, "max_cudagraph_capture_size"):
         parsed.max_cudagraph_capture_size = cap.cap
