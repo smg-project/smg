@@ -10,7 +10,7 @@ use engine_zmq_client::{
     protocol::vllm::{
         lora::LoraRequest,
         multimodal::{MmFeatureSpec, PlaceholderRange},
-        request::EngineCoreRequest,
+        request::{EngineCoreRequest, MmFeaturesPayload},
         sampling::EngineCoreSamplingParams,
     },
     EngineCoreClient,
@@ -743,24 +743,45 @@ async fn a_zmq_add_brings_its_adapter_and_media_to_events_and_truth() -> anyhow:
         mm_hash: None,
     };
     let lora = || LoraRequest::new("a".to_string(), 7, "/adapters/a".to_string(), false, false);
-    let cases = [
+    let raw_feature = Value::Array(vec![Value::Map(vec![
+        (
+            Value::from("data"),
+            Value::Map(vec![(Value::from("extra"), Value::Boolean(true))]),
+        ),
+        (Value::from("modality"), Value::from("image")),
+        (Value::from("identifier"), Value::from("raw")),
+        (
+            Value::from("mm_position"),
+            Value::Map(vec![
+                (Value::from("offset"), Value::from(2u64)),
+                (Value::from("length"), Value::from(4u64)),
+            ]),
+        ),
+    ])]);
+    let cases: [(_, _, Option<MmFeaturesPayload>); 5] = [
         (None, None, None),
         (None, Some(lora()), None),
-        (None, None, Some(vec![feature("image", 1, 2)])),
-        (Some("s"), Some(lora()), Some(vec![feature("image", 6, 3)])),
+        (None, None, Some(vec![feature("image", 2, 4)].into())),
+        (
+            Some("s"),
+            Some(lora()),
+            Some(vec![feature("image", 6, 3)].into()),
+        ),
+        (None, None, Some(MmFeaturesPayload::Raw(raw_feature))),
     ];
     let mirrored = [
         partition(None, None, &[]),
         partition(None, Some((7, "a")), &[]),
-        partition(None, None, &[("image", 1, 2)]),
+        partition(None, None, &[("image", 2, 4)]),
         partition(Some("s"), Some((7, "a")), &[("image", 6, 3)]),
+        partition(None, None, &[("raw", 2, 4)]),
     ];
-    for (index, (salt, lora_request, features)) in cases.into_iter().enumerate() {
+    for (index, (salt, lora_request, mm_features)) in cases.into_iter().enumerate() {
         assert_eq!(truth(&engine, &prompt, &mirrored[index]), 0, "case {index}");
         let request = EngineCoreRequest {
             cache_salt: salt.map(str::to_string),
             lora_request,
-            mm_features: features.map(Into::into),
+            mm_features,
             ..add(format!("add-{index}"), &prompt)
         };
         to_its_end(&client, request).await?;
@@ -771,32 +792,50 @@ async fn a_zmq_add_brings_its_adapter_and_media_to_events_and_truth() -> anyhow:
     let seen: Vec<_> = relayed
         .into_iter()
         .map(|stored| {
+            let ids: Vec<_> = stored.blocks.iter().map(|b| b.lora_id).collect();
             let keys: Vec<_> = stored.blocks.into_iter().map(|b| b.extra_keys).collect();
-            (stored.lora_name, stored.cache_salt, keys)
+            (stored.lora_name, stored.cache_salt, ids, keys)
         })
         .collect();
     let (name, salt) = (Some("a".to_string()), Some("s".to_string()));
     assert_eq!(
         seen,
         [
-            (None, None, vec![keyed(vec![]), keyed(vec![])]),
+            (
+                None,
+                None,
+                vec![None; 2],
+                vec![keyed(vec![]), keyed(vec![])]
+            ),
             (
                 name.clone(),
                 None,
+                vec![Some(7); 2],
                 vec![keyed(vec![text("a")]), keyed(vec![text("a")])]
             ),
             (
                 None,
                 None,
-                vec![keyed(vec![media("image", 1)]), keyed(vec![])]
+                vec![None; 2],
+                vec![
+                    keyed(vec![media("image", 2)]),
+                    keyed(vec![media("image", -2)])
+                ]
             ),
             (
                 name,
                 salt,
+                vec![Some(7); 2],
                 vec![
                     keyed(vec![text("a"), text("s")]),
                     keyed(vec![text("a"), media("image", 2)])
                 ]
+            ),
+            (
+                None,
+                None,
+                vec![None; 2],
+                vec![keyed(vec![media("raw", 2)]), keyed(vec![media("raw", -2)])]
             ),
         ]
     );
@@ -816,10 +855,6 @@ async fn zero_length_media_spans_match_plain_cache_and_events() -> anyhow::Resul
 
     let zero_cases = [
         ("inside block 0", partition(None, None, &[("ghost", 2, 0)])),
-        (
-            "at block 0 start",
-            partition(None, None, &[("ghost", 0, 0)]),
-        ),
         (
             "across blocks",
             partition(None, None, &[("a", 0, 0), ("b", 2, 0), ("c", 6, 0)]),
@@ -849,6 +884,74 @@ async fn zero_length_media_spans_match_plain_cache_and_events() -> anyhow::Resul
         let (_, hit_zero) = run(&plain_engine, &format!("hit-{label}"), &prompt, 1, case).await?;
         assert_eq!(hit_zero, 8, "{label}: zero-length hits plain cache");
     }
+
+    let decode_prompt: Vec<u32> = (1..=8).collect();
+    let decode_plain = Engine::spawn(params());
+    let (decode_plain_out, decode_plain_cached) = run(
+        &decode_plain,
+        "decode-plain",
+        &decode_prompt,
+        5,
+        &Partition::default(),
+    )
+    .await?;
+    assert_eq!(decode_plain_cached, 0);
+    assert_eq!(decode_plain_out.len(), 5);
+    let decode_plain_batches = batches(&decode_plain).await?;
+    let mut full_decode = decode_prompt.clone();
+    full_decode.extend_from_slice(&decode_plain_out);
+    let decode_plain_keys = reference_keys(&full_decode, None, None, &[]);
+    assert_eq!(decode_plain_keys.len(), 3);
+    assert_eq!(
+        block_hashes(&stores(&decode_plain_batches)),
+        decode_plain_keys
+    );
+
+    let decode_zero = partition(None, None, &[("ghost", 10, 0)]);
+    let decode_engine = Engine::spawn(params());
+    let (decode_out, decode_cached) = run(
+        &decode_engine,
+        "decode-zero",
+        &decode_prompt,
+        5,
+        &decode_zero,
+    )
+    .await?;
+    assert_eq!(decode_cached, 0);
+    assert_eq!(decode_out, decode_plain_out);
+    let decode_events = batches(&decode_engine).await?;
+    assert_eq!(decode_events, decode_plain_batches);
+    for stored in stores(&relayed(&decode_events, Wire::Vllm)?) {
+        for block in &stored.blocks {
+            assert!(
+                block.extra_keys.is_empty(),
+                "decode block [8, 12): {block:?}"
+            );
+        }
+    }
+    assert_eq!(
+        decode_engine.cached_tokens_for(&full_decode).cached_tokens,
+        12
+    );
+    assert_eq!(truth(&decode_engine, &full_decode, &decode_zero), 12);
+    let (_, decode_hit_plain) = run(
+        &decode_engine,
+        "decode-hit-plain",
+        &full_decode,
+        1,
+        &Partition::default(),
+    )
+    .await?;
+    assert_eq!(decode_hit_plain, 12);
+    let (_, decode_hit_zero) = run(
+        &decode_plain,
+        "decode-hit-zero",
+        &full_decode,
+        1,
+        &decode_zero,
+    )
+    .await?;
+    assert_eq!(decode_hit_zero, 12);
 
     let real_only = partition(None, None, &[("real", 1, 2)]);
     let mixed = partition(None, None, &[("ghost", 2, 0), ("real", 1, 2)]);

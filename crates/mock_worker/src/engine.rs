@@ -652,9 +652,8 @@ pub struct RequestNamespace {
 }
 
 impl RequestNamespace {
-    fn lora(&self) -> Option<(Option<i64>, &str)> {
-        let lora = self.lora.as_ref()?;
-        (!lora.name.is_empty()).then_some((lora.id, lora.name.as_str()))
+    fn adapter(&self) -> Option<&AdapterNamespace> {
+        self.lora.as_ref().filter(|lora| !lora.name.is_empty())
     }
 
     /// The items that overlap the block at `start`, each with its offset from `start`.
@@ -1921,8 +1920,7 @@ impl Engine {
         namespace: Option<&RequestNamespace>,
     ) -> CacheTruth {
         let bs = self.shared.block_size.max(1);
-        let seed = namespace_seed(cache_salt, namespace);
-        let keys = namespaced_blocks(token_ids, bs as usize, seed, namespace).0;
+        let keys = namespaced_blocks(token_ids, bs as usize, cache_salt, namespace).0;
         let prompt_len = token_ids.len() as u32;
         let (local, aligned) = self.shared.match_prefix_aligned(&keys, Some(prompt_len));
         let (matched, restored) = if aligned {
@@ -2419,7 +2417,7 @@ fn arrival_oracle_tokens(
     params: &EngineParams,
     ids: &[u32],
     keys: &[u64],
-    seed: u64,
+    cache_salt: Option<&str>,
     namespace: Option<&RequestNamespace>,
     prompt_len: u32,
 ) -> u32 {
@@ -2451,7 +2449,7 @@ fn arrival_oracle_tokens(
         let engine_keys = if engine.block_size == params.block_size {
             keys
         } else {
-            owned = namespaced_blocks(ids, engine.block_size as usize, seed, namespace).0;
+            owned = namespaced_blocks(ids, engine.block_size as usize, cache_salt, namespace).0;
             &owned
         };
         let (local, aligned) = engine.match_prefix_aligned(engine_keys, None);
@@ -2477,7 +2475,7 @@ fn arrival_oracle_tokens(
         let class_keys = if bs == params.block_size {
             keys
         } else {
-            owned = namespaced_blocks(ids, bs as usize, seed, namespace).0;
+            owned = namespaced_blocks(ids, bs as usize, cache_salt, namespace).0;
             &owned
         };
         let total = max_local + l3_match_prefix(class_keys, max_local, l3_on);
@@ -2505,16 +2503,19 @@ fn handle_msg(
                 return;
             }
             let cache_salt = normalize_salt(cache_salt);
-            let seed = namespace_seed(cache_salt.as_deref(), namespace.as_deref());
             let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-            let (keys, rolling_hash) =
-                namespaced_blocks(ids, params.block_size as usize, seed, namespace.as_deref());
+            let (keys, rolling_hash) = namespaced_blocks(
+                ids,
+                params.block_size as usize,
+                cache_salt.as_deref(),
+                namespace.as_deref(),
+            );
             let oracle_tokens = arrival_oracle_tokens(
                 shared,
                 params,
                 ids,
                 &keys,
-                seed,
+                cache_salt.as_deref(),
                 namespace.as_deref(),
                 req.prompt_token_ids.len() as u32,
             );
@@ -3211,9 +3212,8 @@ impl SchedulerState {
         p: &EngineParams,
     ) {
         let cache_salt = normalize_salt(cache_salt);
-        let seed = salt_seed(cache_salt.as_deref());
         let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-        let blocks = prompt_blocks_with_seed(ids, p.block_size as usize, seed);
+        let blocks = namespaced_blocks(ids, p.block_size as usize, cache_salt.as_deref(), None);
         self.enqueue_with_oracle(req, key_ids, (cache_salt, None), blocks, p, 0);
     }
 
@@ -3839,12 +3839,11 @@ impl SchedulerState {
             ids.extend_from_slice(output);
             ids
         });
-        let namespace = r.namespace.as_deref();
         let (keys, rolling_hash) = namespaced_blocks(
             seq_key.as_deref().unwrap_or(&seq),
             p.block_size.max(1) as usize,
-            namespace_seed(r.cache_salt.as_deref(), namespace),
-            namespace,
+            r.cache_salt.as_deref(),
+            r.namespace.as_deref(),
         );
         self.waiting.push_front(WaitingReq {
             req: NewRequest {
@@ -3917,13 +3916,13 @@ impl SchedulerState {
         debug_assert_eq!(token_ids.len(), bs);
         let parent = idx.checked_sub(1).map(|pos| r.held[pos] as i64);
         let namespace = r.namespace.as_deref();
-        let lora = namespace.and_then(RequestNamespace::lora);
+        let adapter = namespace.and_then(RequestNamespace::adapter);
         let salt = r.cache_salt.as_deref().filter(|_| idx == 0);
         let block = common::KvBlock {
             block_hash: key as i64,
             token_ids,
             block_size: p.block_size as i32,
-            lora_id: lora.and_then(|(id, _)| id),
+            lora_id: adapter.and_then(|a| a.id),
             cache_level: None,
             extra_keys: extra_keys(namespace, salt, idx * bs, bs),
         };
@@ -3942,8 +3941,7 @@ impl SchedulerState {
                         parent_block_hash: parent,
                         group_idx: Some(group_idx as u32),
                         kv_cache_spec_kind: Some(group.kind.clone()),
-                        kv_cache_spec_sliding_window: None,
-                        lora_name: lora.map(|(_, name)| name.to_string()),
+                        lora_name: adapter.map(|a| a.name.clone()),
                         cache_salt: r.cache_salt.clone(),
                         ..Default::default()
                     },
@@ -4143,7 +4141,7 @@ impl SchedulerState {
         let request = &running[idx];
         let cache_salt = request.cache_salt.clone();
         let namespace = request.namespace.as_deref();
-        let lora = namespace.and_then(RequestNamespace::lora);
+        let adapter = namespace.and_then(RequestNamespace::adapter);
         let held = &request.held;
         let prompt_tokens = request.prompt_tokens as usize;
         let resend_boundary = (prompt_tokens.max(1) - 1) / block_size;
@@ -4162,7 +4160,7 @@ impl SchedulerState {
                         block_hash: c.key as i64,
                         token_ids: c.tokens,
                         block_size: p.block_size as i32,
-                        lora_id: lora.and_then(|(id, _)| id),
+                        lora_id: adapter.and_then(|a| a.id),
                         cache_level: None,
                         extra_keys,
                     },
@@ -4189,7 +4187,7 @@ impl SchedulerState {
                         kv_cache_spec_kind: Some(group.kind.clone()),
                         kv_cache_spec_sliding_window: (group.sliding_window > 0)
                             .then_some(group.sliding_window),
-                        lora_name: lora.map(|(_, name)| name.to_string()),
+                        lora_name: adapter.map(|a| a.name.clone()),
                         cache_salt: cache_salt.clone(),
                         ..Default::default()
                     },
@@ -4348,8 +4346,8 @@ fn salt_seed(salt: Option<&str>) -> u64 {
 
 fn namespace_seed(cache_salt: Option<&str>, namespace: Option<&RequestNamespace>) -> u64 {
     let seed = salt_seed(cache_salt);
-    let lora = namespace.and_then(RequestNamespace::lora);
-    lora.map_or(seed, |(_, name)| fold_text(seed, LORA_DOMAIN, name))
+    let adapter = namespace.and_then(RequestNamespace::adapter);
+    adapter.map_or(seed, |a| fold_text(seed, LORA_DOMAIN, &a.name))
 }
 
 fn fold_media(
@@ -4391,7 +4389,7 @@ fn extra_keys(
 ) -> Vec<common::KvBlockExtraKey> {
     use common::kv_block_extra_key::Key;
     let text = |text: &str| Key::Text(text.to_string());
-    let lora = namespace.and_then(RequestNamespace::lora);
+    let adapter = namespace.and_then(RequestNamespace::adapter);
     let media = namespace
         .into_iter()
         .flat_map(|namespace| namespace.media_in(start, block_size))
@@ -4399,7 +4397,8 @@ fn extra_keys(
             let identifier = identifier.to_string();
             Key::Multimodal(common::KvMultimodalKey { identifier, offset })
         });
-    lora.map(|(_, name)| text(name))
+    adapter
+        .map(|a| text(&a.name))
         .into_iter()
         .chain(media)
         .chain(salt.map(text))
@@ -4590,20 +4589,17 @@ fn hit_over_groups_step(
 }
 
 fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
-    prompt_blocks_with_seed(ids, block_size, FNV_OFFSET)
-}
-
-fn prompt_blocks_with_seed(ids: &[u32], block_size: usize, seed: u64) -> (Vec<u64>, u64) {
-    namespaced_blocks(ids, block_size, seed, None)
+    namespaced_blocks(ids, block_size, None, None)
 }
 
 /// The key of each full block, and the hash after the partial one that output tokens continue.
 fn namespaced_blocks(
     ids: &[u32],
     block_size: usize,
-    seed: u64,
+    cache_salt: Option<&str>,
     namespace: Option<&RequestNamespace>,
 ) -> (Vec<u64>, u64) {
+    let seed = namespace_seed(cache_salt, namespace);
     let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
     if block_size == 0 {
         return (Vec::new(), hash(seed, ids));
@@ -6742,11 +6738,11 @@ mod tests {
         assert_eq!(salt_seed(None), FNV_OFFSET);
         assert_eq!(salt_seed(Some("")), FNV_OFFSET);
         assert_eq!(
-            prompt_blocks_with_seed(&prompt, 4, salt_seed(None)),
+            namespaced_blocks(&prompt, 4, None, None),
             prompt_blocks(&prompt, 4)
         );
         assert_eq!(
-            prompt_blocks_with_seed(&prompt, 4, salt_seed(Some(""))),
+            namespaced_blocks(&prompt, 4, Some(""), None),
             prompt_blocks(&prompt, 4)
         );
 
@@ -6891,11 +6887,10 @@ mod tests {
         for block_size in [1usize, 4usize] {
             let mut by_salt: Vec<(&str, KeySet)> = Vec::new();
             for (salt, prompt) in cases {
-                let keys: KeySet =
-                    prompt_blocks_with_seed(prompt, block_size, salt_seed(Some(salt)))
-                        .0
-                        .into_iter()
-                        .collect();
+                let keys: KeySet = namespaced_blocks(prompt, block_size, Some(salt), None)
+                    .0
+                    .into_iter()
+                    .collect();
                 assert!(!keys.is_empty());
                 for (prev_salt, prev_keys) in &by_salt {
                     assert!(
@@ -6906,7 +6901,7 @@ mod tests {
                 by_salt.push((salt, keys));
             }
         }
-        let bs4_short = prompt_blocks_with_seed(
+        let bs4_short = namespaced_blocks(
             &[
                 0x3030_3030,
                 0x3030_3030,
@@ -6918,11 +6913,11 @@ mod tests {
                 10,
             ],
             4,
-            salt_seed(Some("a")),
+            Some("a"),
+            None,
         )
         .0;
-        let bs4_long =
-            prompt_blocks_with_seed(&[7, 8, 9, 10], 4, salt_seed(Some("a0000000000000000"))).0;
+        let bs4_long = namespaced_blocks(&[7, 8, 9, 10], 4, Some("a0000000000000000"), None).0;
         assert_ne!(
             bs4_short[1], bs4_long[0],
             "block_size=4: 16-byte token block under 'a' must not collide with salt 'a' + 16*'0'"
@@ -6983,7 +6978,7 @@ mod tests {
 
         let mut seq_after_preempt = prompt.clone();
         seq_after_preempt.extend_from_slice(&out_prefix[..4]);
-        let want_keys = prompt_blocks_with_seed(&seq_after_preempt, 4, salt_seed(Some("pre-s"))).0;
+        let want_keys = namespaced_blocks(&seq_after_preempt, 4, Some("pre-s"), None).0;
         assert_eq!(st.waiting[0].cache_salt.as_deref(), Some("pre-s"));
         assert_eq!(st.waiting[0].keys, want_keys);
         assert_eq!(
@@ -7063,7 +7058,7 @@ mod tests {
         assert_eq!(stored[0].cache_salt.as_deref(), Some("pre-evict"));
         assert_eq!(
             stored[0].blocks[0].block_hash as u64,
-            prompt_blocks_with_seed(&prompt, 4, salt_seed(Some("pre-evict"))).0[0]
+            namespaced_blocks(&prompt, 4, Some("pre-evict"), None).0[0]
         );
     }
 
@@ -7076,7 +7071,7 @@ mod tests {
         };
         let prompt: Vec<u32> = (31..=36).collect();
         let full: Vec<u32> = prompt.iter().copied().chain([401, 402]).collect();
-        let want_keys = prompt_blocks_with_seed(&full, 4, salt_seed(Some("s-pre"))).0;
+        let want_keys = namespaced_blocks(&full, 4, Some("s-pre"), None).0;
         let mut st = SchedulerState::new();
         let (r, _rx) = req("pre-unstored", prompt, 4);
         st.enqueue_salted(r, None, Some("s-pre".into()), &p);
@@ -7154,7 +7149,7 @@ mod tests {
         assert_eq!(done, Some((0, 9, 0)));
         assert_eq!(tokens.len(), 9);
         assert_eq!(stores.len(), 2, "two full decode blocks");
-        let want_keys = prompt_blocks_with_seed(&tokens, 4, salt_seed(Some("empty-s"))).0;
+        let want_keys = namespaced_blocks(&tokens, 4, Some("empty-s"), None).0;
         assert_ne!(want_keys, Engine::block_keys(&tokens, 4));
         assert_eq!(stores[0].cache_salt.as_deref(), Some("empty-s"));
         assert_eq!(stores[0].parent_block_hash, None);
@@ -7477,7 +7472,7 @@ mod tests {
             Some("fl-l3-s1"),
         )
         .await;
-        let salted_p4 = prompt_blocks_with_seed(&p4, 4, salt_seed(Some("fl-l3-s1"))).0;
+        let salted_p4 = namespaced_blocks(&p4, 4, Some("fl-l3-s1"), None).0;
         {
             let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
             for k in &salted_p4[..2] {
@@ -7998,9 +7993,8 @@ mod tests {
             }
             let receiver = &l3_engines[count - 1].shared;
             L3_PREFIX_SCANS.set(0);
-            let oracle = arrival_oracle_tokens(
-                receiver, &l3_params, &l3_ids, &l3_keys, FNV_OFFSET, None, 32,
-            );
+            let oracle =
+                arrival_oracle_tokens(receiver, &l3_params, &l3_ids, &l3_keys, None, None, 32);
             assert_eq!(
                 oracle, 16,
                 "warm peer's 2 local blocks extend with L3 blocks 2..4 to 16 oracle tokens"
@@ -9250,8 +9244,8 @@ mod tests {
         let mut st = SchedulerState::new();
         let prompt8: Vec<u32> = (0..8).collect();
         let prompt12: Vec<u32> = (0..12).collect();
-        let keys_a = prompt_blocks_with_seed(&prompt12, 4, salt_seed(Some("ev-a"))).0;
-        let keys_b = prompt_blocks_with_seed(&prompt12, 4, salt_seed(Some("ev-b"))).0;
+        let keys_a = namespaced_blocks(&prompt12, 4, Some("ev-a"), None).0;
+        let keys_b = namespaced_blocks(&prompt12, 4, Some("ev-b"), None).0;
         assert_ne!(keys_a, keys_b);
         assert_ne!(keys_a, Engine::block_keys(&prompt12, 4));
 
@@ -9389,7 +9383,7 @@ mod tests {
             assert_eq!(out.len(), 4, "{tag}");
             let mut full = prompt.clone();
             full.extend_from_slice(out);
-            let want_keys = prompt_blocks_with_seed(&full, 4, salt_seed(want_salt)).0;
+            let want_keys = namespaced_blocks(&full, 4, want_salt, None).0;
             assert_eq!(want_keys.len(), 3, "{tag}");
 
             let prompt_store = stores
@@ -10792,7 +10786,7 @@ mod tests {
         while !st.is_idle() {
             steps.push(st.step(&ps));
         }
-        let h0 = prompt_blocks_with_seed(&[1, 2, 201, 202], 4, salt_seed(Some("s1"))).0[0];
+        let h0 = namespaced_blocks(&[1, 2, 201, 202], 4, Some("s1"), None).0[0];
         let fin = stored_events(steps.last().and_then(|s| s.batch.as_ref()).expect("batch"));
         let ms = fin
             .iter()
@@ -18686,7 +18680,7 @@ mod tests {
         };
         let prompt: Vec<u32> = (1..=10).collect();
         assert_eq!(
-            namespaced_blocks(&prompt, 4, FNV_OFFSET, Some(&zero_only)),
+            namespaced_blocks(&prompt, 4, None, Some(&zero_only)),
             prompt_blocks(&prompt, 4)
         );
         assert!(extra_keys(Some(&zero_only), None, 0, 4).is_empty());
@@ -18694,7 +18688,7 @@ mod tests {
     }
 
     #[test]
-    fn request_namespace_lora_preserves_name_without_id_and_skips_empty_name() {
+    fn request_namespace_adapter_preserves_name_without_id_and_skips_empty_name() {
         let mk = |id: Option<i64>, name: &str| RequestNamespace {
             lora: Some(AdapterNamespace {
                 id,
@@ -18702,10 +18696,35 @@ mod tests {
             }),
             media: Vec::new(),
         };
-        assert_eq!(RequestNamespace::default().lora(), None);
-        assert_eq!(mk(Some(9), "").lora(), None);
-        assert_eq!(mk(Some(7), "a").lora(), Some((Some(7), "a")));
-        assert_eq!(mk(None, "a").lora(), Some((None, "a")));
+        assert_eq!(RequestNamespace::default().adapter(), None);
+        assert_eq!(mk(Some(9), "").adapter(), None);
+        assert_eq!(
+            mk(Some(7), "a").adapter(),
+            Some(&AdapterNamespace {
+                id: Some(7),
+                name: "a".to_string(),
+            })
+        );
+        assert_eq!(
+            mk(None, "a").adapter(),
+            Some(&AdapterNamespace {
+                id: None,
+                name: "a".to_string(),
+            })
+        );
+        let probe = vec![1, 2, 3, 4];
+        assert_eq!(
+            namespaced_blocks(&probe, 4, None, Some(&mk(Some(9), ""))),
+            prompt_blocks(&probe, 4)
+        );
+        assert_ne!(
+            namespaced_blocks(&probe, 4, None, Some(&mk(Some(7), "a"))),
+            prompt_blocks(&probe, 4)
+        );
+        assert_eq!(
+            namespaced_blocks(&probe, 4, None, Some(&mk(Some(7), "a"))),
+            namespaced_blocks(&probe, 4, None, Some(&mk(None, "a")))
+        );
 
         let p = EngineParams {
             block_size: 4,
@@ -18715,8 +18734,7 @@ mod tests {
         for want_id in [Some(7), None] {
             let ns = Arc::new(mk(want_id, "a"));
             let prompt = vec![1, 2, 3, 4];
-            let seed = namespace_seed(None, Some(&ns));
-            let (keys, _) = namespaced_blocks(&prompt, 4, seed, Some(&ns));
+            let (keys, _) = namespaced_blocks(&prompt, 4, None, Some(&ns));
             let (tx, _rx) = mpsc::unbounded_channel();
             let mut st = SchedulerState::new();
             assert!(st.pool.register(keys[0]));
@@ -18772,5 +18790,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn media_namespace_partitions_mixed_block_size_l3_arrival_oracle() {
+        async fn run_one(
+            engine: &Engine,
+            id: &str,
+            prompt: Vec<u32>,
+            namespace: Option<Arc<RequestNamespace>>,
+        ) -> RequestRecord {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            engine.submit_partitioned(
+                NewRequest {
+                    request_id: id.to_string(),
+                    prompt_token_ids: prompt,
+                    max_new: 1,
+                    choice: 0,
+                    events: tx,
+                },
+                None,
+                namespace,
+            );
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("request completes")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            records_since(0, usize::MAX)
+                .into_iter()
+                .find(|r| r.request_id == id)
+                .expect("request record")
+        }
+
+        let _tier_fleet = TIER_FLEET.lock().await;
+        let fast = TimingModel::Linear {
+            prefill_tps: 1e9,
+            decode_base_ms: 0.0,
+            decode_per_req_ms: 0.0,
+        };
+        let l3_peer4 = Engine::spawn_named(
+            EngineParams {
+                block_size: 4,
+                global_l3_blocks: 1024,
+                global_l3_ms_per_token: 0.0,
+                timing: fast.clone(),
+                ..Default::default()
+            },
+            "media-oracle-l3-bs4".into(),
+            true,
+        );
+        let l3_recv6 = Engine::spawn_named(
+            EngineParams {
+                block_size: 6,
+                global_l3_blocks: 0,
+                timing: fast,
+                ..Default::default()
+            },
+            "media-oracle-l3-bs6".into(),
+            true,
+        );
+        let media_ns = |id: &str| {
+            Arc::new(RequestNamespace {
+                lora: None,
+                media: vec![BlockMedia {
+                    identifier: id.to_string(),
+                    offset: 1,
+                    length: 2,
+                }],
+            })
+        };
+        let img_a = media_ns("l3-img-a");
+        let img_b = media_ns("l3-img-b");
+        let p4: Vec<u32> = (99_700..99_734).collect();
+        run_one(
+            &l3_peer4,
+            "media-l3bs-warm",
+            p4[..8].to_vec(),
+            Some(img_a.clone()),
+        )
+        .await;
+        let ns_p4 = namespaced_blocks(&p4, 4, None, Some(&img_a)).0;
+        {
+            let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
+            for k in &ns_p4[..2] {
+                if let Some(t) = l3.tick_of.remove(k) {
+                    l3.lru.remove(&(t, *k));
+                }
+            }
+            l3.insert(&ns_p4[2..6], 1024);
+            assert_eq!(
+                l3.match_prefix(&ns_p4),
+                0,
+                "tier alone must match no prefix before extending the peer's local hit"
+            );
+        }
+        let rec = run_one(&l3_recv6, "media-l3bs-hit", p4.clone(), Some(img_a)).await;
+        assert_eq!(
+            rec.oracle_tokens, 24,
+            "other-block-size score_class extends local match with media-namespaced L3 blocks"
+        );
+        let rec = run_one(&l3_recv6, "media-l3bs-other", p4.clone(), Some(img_b)).await;
+        assert_eq!(rec.oracle_tokens, 0);
+        let rec = run_one(&l3_recv6, "media-l3bs-none", p4, None).await;
+        assert_eq!(rec.oracle_tokens, 0);
     }
 }

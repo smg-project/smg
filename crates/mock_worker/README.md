@@ -475,8 +475,8 @@ saturating difference, and omits `prefill_stats` when it has no output tokens
 and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
 rank under `--prefill-engine true`) keys its prefix cache by the request's
 `cache_salt` as opaque bytes, by its adapter's name (`lora_request`) and by its
-typed media (`mm_features`), and stamps the salt on stored KV events; no salt
-and an empty salt share the unsalted cache, and `POST /admin/truth/{worker}`
+media (`mm_features`, typed or raw), and stamps the salt on stored KV events; no
+salt and an empty salt share the unsalted cache, and `POST /admin/truth/{worker}`
 queries the unsalted cache with no adapter and no media.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
