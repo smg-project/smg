@@ -638,6 +638,7 @@ pub(crate) struct LoadLimits {
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
     pools: [PoolRoom; POOLS],
+    exact_rule: [Option<usize>; POOLS],
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
@@ -711,9 +712,27 @@ impl LoadLimits {
             }
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
-            if hold.entries.sizes_tickets() {
-                let slot = &mut pools[rule.pool].sizing;
-                slot.get_or_insert_with(Sizing::new);
+        }
+        let mut exact_rule = [None; POOLS];
+        if hold.entries.sizes_tickets() {
+            for (pool, slot) in pools.iter_mut().enumerate() {
+                if queue_pools & (1 << pool) == 0 {
+                    continue;
+                }
+                let mut pr = rules.iter().enumerate().filter(|(_, r)| r.pool == pool);
+                exact_rule[pool] = pr
+                    .next()
+                    .filter(|(_, r)| {
+                        pr.next().is_none()
+                            && r.reads_sends()
+                            && !r.reads_request()
+                            && r.terms.in_flight == 0.0
+                            && r.capacity.is_none()
+                            && r.bound.is_finite()
+                    })
+                    .map(|(i, _)| i);
+                let levels = exact_rule[pool].map_or(0, |_| hold.entries.levels());
+                slot.sizing = Some(Sizing::with_summary(levels));
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -731,6 +750,7 @@ impl LoadLimits {
             bands,
             rules: Arc::clone(rules),
             pools,
+            exact_rule,
             filtered_pools,
             local_pools,
             queue_pools,
@@ -1231,8 +1251,8 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
-    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    /// Leaf lock held across each judgment of marks and room, taken after a booking shard, `kept`,
+    /// sizing, or preemption shard. Reentrant: `Held::restate` holds it across `Since::restated`.
     judging: ReentrantMutex<()>,
 }
 
@@ -2110,6 +2130,7 @@ impl Held {
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            sized_pool.then(|| since.mark_sizing_dirty());
             let at = report
                 .filter(|(r, _)| r.row.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
@@ -2341,7 +2362,7 @@ impl Held {
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
-                sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
+                sizing.refresh_slot_in(since.sizing_slot.load(Acquire), load, (load_limits, pool));
             }
             if (cleared
                 || gained
@@ -2371,6 +2392,7 @@ impl Held {
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.mark(NOT_READY);
+            m.since.mark_sizing_dirty();
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }

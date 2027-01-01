@@ -3,6 +3,8 @@ use std::sync::{
     Arc,
 };
 
+use tokio::runtime::Handle;
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{backend::UsageSettlement, backend_in_use::Backend};
@@ -66,16 +68,25 @@ impl SharedReservationHandle {
     /// Abandon keeps the reserved debit rather than refunding it; already-admitted budget is not
     /// returned.
     fn abandon_if_open(self: &Arc<Self>) {
-        if self.try_transition(ReservationState::Abandoned) {
-            let backend = self.backend.clone();
-            let request_charge_id = self.request_charge_id;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "best-effort abandon cleanup; must not block the caller's Drop"
-            )]
-            tokio::spawn(async move {
-                backend.abandon(request_charge_id).await;
-            });
+        if !self.try_transition(ReservationState::Abandoned) {
+            return;
+        }
+        let request_charge_id = self.request_charge_id;
+        match &self.backend {
+            Backend::Local(local) => local.abandon_now(request_charge_id),
+            Backend::Dyn(_) => {
+                let Ok(runtime) = Handle::try_current() else {
+                    warn!(
+                        %request_charge_id,
+                        "rate-limit reservation dropped without a Tokio runtime; skipping detached abandon"
+                    );
+                    return;
+                };
+                let backend = self.backend.clone();
+                runtime.spawn(async move {
+                    backend.abandon(request_charge_id).await;
+                });
+            }
         }
     }
 }

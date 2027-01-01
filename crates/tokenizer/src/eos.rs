@@ -4,21 +4,25 @@ use serde_json::Value;
 
 use crate::traits::TokenIdType;
 
+fn eos_id(value: &Value) -> Option<TokenIdType> {
+    value.as_u64().and_then(|id| TokenIdType::try_from(id).ok())
+}
+
 fn collect_eos_ids(cfg: &Value, ids: &mut BTreeSet<TokenIdType>) {
     match cfg.get("eos_token_id") {
-        Some(Value::Number(n)) => {
-            if let Some(id) = n.as_u64() {
-                ids.insert(id as TokenIdType);
-            }
-        }
         Some(Value::Array(arr)) => {
             for v in arr {
-                if let Some(id) = v.as_u64() {
-                    ids.insert(id as TokenIdType);
+                if let Some(id) = eos_id(v) {
+                    ids.insert(id);
                 }
             }
         }
-        _ => {}
+        Some(v) => {
+            if let Some(id) = eos_id(v) {
+                ids.insert(id);
+            }
+        }
+        None => {}
     }
 }
 
@@ -110,5 +114,47 @@ mod tests {
         assert_eq!(with_tokenizer_eos(vec![2, 7], Some(7)), vec![2, 7]);
         assert_eq!(with_tokenizer_eos(vec![2, 7], None), vec![2, 7]);
         assert_eq!(with_tokenizer_eos(Vec::new(), Some(1)), vec![1]);
+    }
+
+    #[test]
+    fn test_collect_ignores_u32_overflow_and_non_u32_values_while_keeping_bounds() {
+        for raw in [
+            r#"{"eos_token_id": 4294967296}"#,
+            r#"{"eos_token_id": 4294967298}"#,
+            r#"{"eos_token_id": 18446744073709551615}"#,
+            r#"{"eos_token_id": -1}"#,
+            r#"{"eos_token_id": 1.5}"#,
+            r#"{"eos_token_id": "42"}"#,
+            r#"{"eos_token_id": null}"#,
+        ] {
+            let cfg: Value = serde_json::from_str(raw).unwrap();
+            let mut ids = BTreeSet::new();
+            collect_eos_ids(&cfg, &mut ids);
+            assert!(ids.is_empty(), "expected empty for {raw}, got {ids:?}");
+        }
+
+        let mixed: Value = serde_json::from_str(
+            r#"{"eos_token_id": [0, 10, 4294967295, 4294967296, 18446744073709551615, -1, 1.5, "99"]}"#,
+        )
+        .unwrap();
+        let mut ids = BTreeSet::new();
+        collect_eos_ids(&mixed, &mut ids);
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![0, 10, u32::MAX]);
+    }
+
+    #[test]
+    fn test_load_eos_token_ids_ignores_out_of_range_ids_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"eos_token_id": 4294967296}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"eos_token_id": [2, 4294967297, 4294967295]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_eos_token_ids(dir.path()), vec![2, u32::MAX]);
     }
 }
