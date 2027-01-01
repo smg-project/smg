@@ -2298,8 +2298,8 @@ impl ProtoStream {
 }
 
 impl FanoutChild for ProtoStream {
-    fn next_item(&mut self) -> FanoutNextFuture<'_> {
-        Box::pin(self.next())
+    fn next_item(&mut self) -> impl Future<Output = FanoutItem> + Send {
+        self.next()
     }
 
     fn mark_completed(&mut self) {
@@ -2319,13 +2319,10 @@ impl FanoutChild for ProtoStream {
     }
 }
 
-/// Boxed future returned by [`FanoutChild::next_item`], breaking the RPITIT cycle with [`ProtoStream`].
-pub type FanoutNextFuture<'a> = Pin<Box<dyn Future<Output = FanoutItem> + Send + 'a>>;
-
 /// What a fan-out needs from a child stream.
 pub trait FanoutChild: Send + Sync + 'static {
     /// The child's next response, or `None` once it has ended.
-    fn next_item(&mut self) -> FanoutNextFuture<'_>;
+    fn next_item(&mut self) -> impl Future<Output = FanoutItem> + Send;
 
     /// Mark the child completed so dropping it sends no abort.
     fn mark_completed(&mut self);
@@ -2355,8 +2352,8 @@ pub struct FanoutStream<C = ProtoStream> {
 
 #[cfg(test)]
 impl<C: FanoutChild> FanoutChild for FanoutStream<C> {
-    fn next_item(&mut self) -> FanoutNextFuture<'_> {
-        Box::pin(self.next())
+    fn next_item(&mut self) -> impl Future<Output = FanoutItem> + Send {
+        self.next()
     }
 
     fn mark_completed(&mut self) {

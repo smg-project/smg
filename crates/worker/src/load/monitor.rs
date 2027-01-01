@@ -134,7 +134,6 @@ use crate::{
         WorkerRegistry,
     },
     runtime::WorkerRuntime,
-    sync_barrier::SyncBox,
     value_bounds,
     worker::{
         LoadRecord, LoadReportSource, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot,
@@ -1312,29 +1311,29 @@ fn age_at(stated: &mut Option<Instant>, kept: bool, at: Instant) -> Option<u32> 
 
 /// Load monitoring service that subscribes to `WorkerRegistry` events.
 pub struct WorkerMonitor<G> {
-    worker_registry: SyncBox<Arc<WorkerRegistry<G>>>,
+    worker_registry: Arc<WorkerRegistry<G>>,
     sink: Arc<dyn LoadSink>,
     pub worker_load_manager: Arc<WorkerLoadManager>,
     default_interval: Duration,
     engine_metrics: bool,
     conditional_polling: bool,
-    load_state: SyncBox<Arc<LoadState<G>>>,
-    native_loads_memo: SyncBox<Arc<DashMap<String, NativeLoadsFile>>>,
-    group_handles: SyncBox<Mutex<HashMap<WorkerGroupKey, GroupState>>>,
-    polls: SyncBox<Mutex<PollOrder>>,
+    load_state: Arc<LoadState<G>>,
+    native_loads_memo: Arc<DashMap<String, NativeLoadsFile>>,
+    group_handles: Mutex<HashMap<WorkerGroupKey, GroupState>>,
+    polls: Mutex<PollOrder>,
     delivered: Condvar,
     fetching: Arc<Mutex<FxHashMap<usize, u64>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     eviction_flush_task: Mutex<Option<JoinHandle<()>>>,
     liveness_sweep_task: Mutex<Option<JoinHandle<()>>>,
     /// The sink is called under this map's lock at a record and at a poll's answer.
-    pushed_reports: SyncBox<Mutex<FxHashMap<String, PushedFile>>>,
-    polled_dp_ranks: SyncBox<Mutex<FxHashMap<String, PolledRankWidth>>>,
-    pending_pushed: SyncBox<Mutex<FxHashMap<usize, Arc<dyn Worker>>>>,
+    pushed_reports: Mutex<FxHashMap<String, PushedFile>>,
+    polled_dp_ranks: Mutex<FxHashMap<String, PolledRankWidth>>,
+    pending_pushed: Mutex<FxHashMap<usize, Arc<dyn Worker>>>,
     pushed_notify: Arc<Notify>,
     pushed_flush_task: Mutex<Option<JoinHandle<()>>>,
     poll_counts: Arc<PollCounts>,
-    classic: Option<SyncBox<Arc<ClassicLoadSink<G>>>>,
+    classic: Option<Arc<ClassicLoadSink<G>>>,
 }
 
 type MemberAnswer = (Arc<dyn Worker>, Option<WorkerLoadResponse>);
@@ -1414,7 +1413,7 @@ impl<G: Generation> WorkerMonitor<G> {
             conditional_polling,
         );
         monitor.worker_load_manager = worker_load_manager;
-        monitor.classic = Some(SyncBox::new(classic));
+        monitor.classic = Some(classic);
         monitor
     }
 
@@ -1429,24 +1428,24 @@ impl<G: Generation> WorkerMonitor<G> {
     ) -> Self {
         let load_state = Arc::new(LoadState::new(Arc::clone(&worker_registry)));
         Self {
-            worker_registry: SyncBox::new(worker_registry),
+            worker_registry,
             sink,
             worker_load_manager: Arc::new(WorkerLoadManager::new()),
             default_interval: Duration::from_secs(default_interval_secs.max(1)),
             engine_metrics,
             conditional_polling,
-            load_state: SyncBox::new(load_state),
-            native_loads_memo: SyncBox::new(Arc::new(DashMap::new())),
-            group_handles: SyncBox::new(Mutex::new(HashMap::new())),
-            polls: SyncBox::new(Mutex::new(PollOrder::default())),
+            load_state,
+            native_loads_memo: Arc::new(DashMap::new()),
+            group_handles: Mutex::new(HashMap::new()),
+            polls: Mutex::new(PollOrder::default()),
             delivered: Condvar::new(),
             fetching: Arc::new(Mutex::new(FxHashMap::default())),
             event_task: Mutex::new(None),
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
-            pushed_reports: SyncBox::new(Mutex::new(FxHashMap::default())),
-            polled_dp_ranks: SyncBox::new(Mutex::new(FxHashMap::default())),
-            pending_pushed: SyncBox::new(Mutex::new(FxHashMap::default())),
+            pushed_reports: Mutex::new(FxHashMap::default()),
+            polled_dp_ranks: Mutex::new(FxHashMap::default()),
+            pending_pushed: Mutex::new(FxHashMap::default()),
             pushed_notify: Arc::new(Notify::new()),
             pushed_flush_task: Mutex::new(None),
             poll_counts: Arc::new(PollCounts::default()),
@@ -2704,7 +2703,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
         let mut flusher = self.eviction_flush_task.lock();
         if flusher.as_ref().is_none_or(JoinHandle::is_finished) {
-            let load_state = Arc::clone(&*self.load_state);
+            let load_state = Arc::clone(&self.load_state);
             let monitor = Arc::downgrade(self);
             #[expect(
                 clippy::disallowed_methods,

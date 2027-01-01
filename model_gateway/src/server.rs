@@ -1311,7 +1311,6 @@ impl Default for Extensions {
 /// application-wide layer with nothing to do is left uninstalled.
 trait LayerIfSome<L> {
     fn layer_if_some(self, layer: Option<L>) -> Self;
-    fn route_layer_if_some(self, layer: Option<L>) -> Self;
 }
 
 impl<S, L> LayerIfSome<L> for Router<S>
@@ -1326,13 +1325,6 @@ where
     fn layer_if_some(self, layer: Option<L>) -> Self {
         match layer {
             Some(layer) => self.layer(layer),
-            None => self,
-        }
-    }
-
-    fn route_layer_if_some(self, layer: Option<L>) -> Self {
-        match layer {
-            Some(layer) => self.route_layer(layer),
             None => self,
         }
     }
@@ -1412,12 +1404,12 @@ pub fn build_apps(
         middleware::TenantResolutionState::new(&app_state.context.router_config)?;
     // Whether a serving key is configured is fixed at start-up (a reload swaps the keys, never
     // their presence), so deciding at build time is safe.
-    let serving_auth_layer = serving_auth_config.is_enabled().then(|| {
-        axum::middleware::from_fn_with_state(
-            serving_auth_config.clone(),
-            middleware::auth_middleware,
-        )
-    });
+    let serving_auth = serving_auth_config
+        .is_enabled()
+        .then(|| serving_auth_config.clone());
+    let serving_auth_layer = serving_auth
+        .as_ref()
+        .map(|cfg| axum::middleware::from_fn_with_state(cfg.clone(), middleware::auth_middleware));
 
     let admission_mode = middleware::scheduler::AdmissionMode::from_config(
         &app_state.context.router_config,
@@ -1435,27 +1427,27 @@ pub fn build_apps(
     // Invariant: a request parked at admission keeps its body unread; bodies are collected only at
     // handler extraction, after a permit is granted.
     let (priority_admission, legacy_limit) = match &admission_mode {
-        middleware::scheduler::AdmissionMode::Priority(scheduler_state) => (
-            Some(axum::middleware::from_fn_with_state(
-                scheduler_state.clone(),
-                middleware::scheduler::priority_admission_middleware,
-            )),
-            None,
-        ),
+        middleware::scheduler::AdmissionMode::Priority(scheduler_state) => {
+            (Some(scheduler_state.clone()), None)
+        }
         middleware::scheduler::AdmissionMode::Legacy
             if app_state.context.rate_limiter.is_some() =>
         {
-            (
-                None,
-                Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
-            )
+            (None, Some(app_state.clone()))
         }
         middleware::scheduler::AdmissionMode::Legacy => (None, None),
     };
-    let wasm_layer = (app_state.context.router_config.enable_wasm
+    let wasm_state = (app_state.context.router_config.enable_wasm
         && app_state.context.wasm_manager.is_some())
-    .then(|| axum::middleware::from_fn_with_state(app_state.clone(), middleware::wasm_middleware));
+    .then(|| app_state.clone());
 
+    // One stack: axum boxes routes once per `route_layer` call. Optional layers carry `Option`
+    // inline so `S` stays unnested instead of 2^N `InertService` growth.
+    let typed_protection = tower::ServiceBuilder::new()
+        .layer(middleware::MessagesErrorEnvelopeLayer)
+        .layer(middleware::WasmLayer(wasm_state.clone()))
+        .layer(middleware::ServingAuthLayer(serving_auth.clone()))
+        .layer(tenant_resolution_state.clone().layer());
     let access_log_fields = middleware::AccessLogFields::from_fields(
         &app_state.context.router_config.access_log_fields,
     );
@@ -1468,8 +1460,8 @@ pub fn build_apps(
     let own_request_id = own_request_id_layer(policies.engine(), pushed);
     let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let websocket_enabled = app_state.context.router_config.enable_responses_websocket;
-    let tenant_binding_guard =
-        websocket_enabled.then(|| axum::middleware::from_fn(responses_ws::tenant_binding_guard));
+    let typed_protection =
+        typed_protection.layer(responses_ws::TenantBindingGuardLayer(websocket_enabled));
     let typed_routes = Router::new()
         .route("/v1/responses", post(v1_responses))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
@@ -1514,9 +1506,14 @@ pub fn build_apps(
         .route("/v1/decisions", post(v1_decisions))
         .route("/v1/systemone", post(v1_systemone))
         // The body-read bound stays innermost so a stalled upload releases its admission permit.
-        // Optional layers use `route_layer_if_some` to avoid 2^N `InertService` type nesting.
         .route_layer(
-            tower::ServiceBuilder::new()
+            typed_protection
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission.clone(),
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(
+                    legacy_limit.clone(),
+                ))
                 .layer(
                     middleware::SseKeepAlive::from_config(&app_state.context.router_config).layer(),
                 )
@@ -1528,14 +1525,7 @@ pub fn build_apps(
                     middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
                         .layer(),
                 ),
-        )
-        .route_layer_if_some(legacy_limit.clone())
-        .route_layer_if_some(priority_admission.clone())
-        .route_layer_if_some(tenant_binding_guard)
-        .route_layer(tenant_resolution_state.clone().layer())
-        .route_layer_if_some(serving_auth_layer.clone())
-        .route_layer_if_some(wasm_layer.clone())
-        .route_layer(middleware::MessagesErrorEnvelopeLayer);
+        );
     let plain_protected_routes = Router::new()
         .route("/v1/tokenize", post(v1_tokenize))
         .route("/v1/detokenize", post(v1_detokenize))
@@ -1549,26 +1539,42 @@ pub fn build_apps(
             post(v1_realtime_transcription_session),
         )
         .route_layer(
-            middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).layer(),
-        )
-        .route_layer_if_some(legacy_limit.clone())
-        .route_layer_if_some(priority_admission.clone())
-        .route_layer(tenant_resolution_state.clone().layer())
-        .route_layer_if_some(serving_auth_layer.clone())
-        .route_layer_if_some(wasm_layer)
-        .route_layer(middleware::MessagesErrorEnvelopeLayer);
+            tower::ServiceBuilder::new()
+                .layer(middleware::MessagesErrorEnvelopeLayer)
+                .layer(middleware::WasmLayer(wasm_state))
+                .layer(middleware::ServingAuthLayer(serving_auth.clone()))
+                .layer(tenant_resolution_state.clone().layer())
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission.clone(),
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(
+                    legacy_limit.clone(),
+                ))
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .layer(),
+                ),
+        );
     let protected_routes = typed_routes.merge(plain_protected_routes);
 
     let realtime_routes = Router::new()
         .route("/v1/realtime", get(v1_realtime_ws))
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
         .route_layer(
-            middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).layer(),
-        )
-        .route_layer_if_some(legacy_limit.clone())
-        .route_layer_if_some(priority_admission.clone())
-        .route_layer(tenant_resolution_state.clone().layer())
-        .route_layer_if_some(serving_auth_layer.clone());
+            tower::ServiceBuilder::new()
+                .layer(middleware::ServingAuthLayer(serving_auth.clone()))
+                .layer(tenant_resolution_state.clone().layer())
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission.clone(),
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(
+                    legacy_limit.clone(),
+                ))
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .layer(),
+                ),
+        );
     let realtime_routes = if websocket_enabled {
         let max_payload_bytes = max_payload_size.min(responses_ws::MAX_PAYLOAD_BYTES);
         let dispatch = responses_ws::Dispatch {
@@ -1614,16 +1620,18 @@ pub fn build_apps(
         middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).stall_only();
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
-        .route_layer(upload_body.layer())
-        .route_layer_if_some(legacy_limit)
-        .route_layer_if_some(priority_admission)
         .route_layer(
             tower::ServiceBuilder::new()
+                .layer(middleware::ServingAuthLayer(serving_auth))
                 .layer(tenant_resolution_state.layer())
                 // A refusal reads the rest of an upload under this route's bounds.
-                .layer(Extension(upload_body)),
-        )
-        .route_layer_if_some(serving_auth_layer);
+                .layer(Extension(upload_body))
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission,
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(legacy_limit))
+                .layer(upload_body.layer()),
+        );
 
     // Each route names its builder at its own call: the control plane's route list is checked
     // against those calls.

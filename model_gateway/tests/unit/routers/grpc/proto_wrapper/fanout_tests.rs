@@ -26,9 +26,11 @@ struct Scripted {
 }
 
 impl FanoutChild for Scripted {
-    fn next_item(&mut self) -> FanoutNextFuture<'_> {
+    fn next_item(
+        &mut self,
+    ) -> impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>> + Send {
         let item = self.items.pop_front();
-        Box::pin(async move { item })
+        async move { item }
     }
 
     fn mark_completed(&mut self) {

@@ -442,7 +442,10 @@ impl DispatchCredit {
         word: &dyn Fn(&Self, &RankCredit) -> u64,
     ) {
         let (teller, copied) = told;
-        let root = self.follows.get().map_or(self, |leader| Arc::as_ref(leader));
+        let root = self
+            .follows
+            .get()
+            .map_or(self, |leader| Arc::as_ref(leader));
         let heirs = root.heirs.get().map(|heirs| heirs.lock());
         for (at, made, heir) in heirs.iter().flat_map(|heirs| heirs.iter()) {
             let missed = std::ptr::eq(at.as_ptr(), root) && teller < *made && *made <= copied;

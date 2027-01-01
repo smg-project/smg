@@ -338,21 +338,28 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
 #[test]
 fn a_cell_of_many_values_falls_on_a_small_stack() {
     let (engine, list): (_, Arc<[Arc<dyn Worker>]>) = (engine(), Arc::new([]));
-    let mut cell = ListCell::default();
-    for under in 0..20_000 {
-        let made = crate::sync_barrier::SyncBox::new(Made {
+    let mut tail: Option<crate::sync_barrier::SyncBox<Made>> = None;
+    for under in 0..19_999 {
+        let next = tail.map_or_else(OnceLock::new, OnceLock::from);
+        tail = Some(crate::sync_barrier::SyncBox::new(Made {
             under,
             warned: false,
             members: engine.pool_members(&list),
-            next: cell,
-        });
-        cell = ListCell(
-            OnceLock::from(made),
-            None,
-            #[cfg(feature = "follower")]
-            OnceLock::new(),
-        );
+            next,
+        }));
     }
+    let first = Box::new(Made {
+        under: 19_999,
+        warned: false,
+        members: engine.pool_members(&list),
+        next: tail.map_or_else(OnceLock::new, OnceLock::from),
+    });
+    let cell = ListCell(
+        OnceLock::from(first),
+        None,
+        #[cfg(feature = "follower")]
+        OnceLock::new(),
+    );
     let small = thread::Builder::new().stack_size(64 * 1024);
     let fall = small.spawn(move || drop(cell)).expect("a thread starts");
     fall.join().expect("the values fall");

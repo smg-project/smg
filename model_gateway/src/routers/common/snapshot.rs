@@ -63,7 +63,6 @@ pub(crate) struct EncodeColumns {
 const KEPT_SPELLINGS: usize = 4;
 
 #[derive(Debug)]
-#[repr(align(128))]
 struct SnapshotInner {
     routing: Arc<RoutingSnapshot>,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
@@ -87,6 +86,7 @@ struct SnapshotInner {
 /// Every role in a PD or EPD selection must come from one generation; two lookups could pair
 /// workers that never coexisted. Alignment keeps the pools off the cache line every request writes.
 #[derive(Debug)]
+#[repr(align(128))]
 pub struct ModelWorkerSnapshot(SyncBox<SnapshotInner>);
 
 impl ModelWorkerSnapshot {
