@@ -256,7 +256,36 @@ impl<'a> Live<'a> {
 
     #[inline(always)]
     pub(crate) fn unread_loads(&self, pool: &PoolRecords) -> Option<&'a Arc<LoadSnapshot>> {
-        self.loads.filter(|l| pool.regular && l.has_unread())
+        self.loads.filter(|l| pool.unread_role && l.has_unread())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pair_unread<'p, const DRAW: bool>(
+        &self,
+        (engine, pool, workers): (&Engine, &'p PoolRecords, &'p [Arc<dyn Worker>]),
+        loads: &'p Arc<LoadSnapshot>,
+        facts: &RequestFacts<'p>,
+    ) -> Option<DecodeKv<'p>> {
+        if workers.is_empty() || pool.states.is_empty() {
+            return None;
+        }
+        if !engine.needs_for_phase(facts.phase).loads || !loads.has_unread_for_model(facts.model) {
+            return None;
+        }
+        let covered = !DRAW && {
+            let held = pool.reported.load();
+            let hit = held.as_deref().filter(|r| r.is_of(loads));
+            let make = || pool.convert(workers, loads, self, &held);
+            let made = hit.is_none().then(make).flatten();
+            hit.or(made.as_deref())
+                .filter(|r| !r.unread.is_empty())?
+                .unread_covered
+        };
+        let u = super::view::UnreadView::Drawn(loads.unread_table(), &pool.states, workers);
+        let mut kv = facts.decode_kv.copied().unwrap_or_default();
+        kv.unread = Some((u, covered));
+        Some(kv)
     }
 
     #[cold]
@@ -269,7 +298,7 @@ impl<'a> Live<'a> {
         run: impl FnOnce(&mut RequestFacts<'_>) -> R,
     ) -> R {
         use super::view::UnreadView;
-        let needed = !workers.is_empty() && engine.needs_for_phase(Phase::Single).loads;
+        let needed = !workers.is_empty() && engine.needs_for_phase(facts.phase).loads;
         if !needed || !loads.has_unread_for_model(facts.model) {
             return run(facts);
         }
@@ -288,8 +317,7 @@ impl<'a> Live<'a> {
             }
         };
         let view = DecodeKv {
-            covered,
-            unread: Some(unread),
+            unread: Some((unread, covered)),
             ..Default::default()
         };
         let mut copy = RequestFacts {
@@ -842,6 +870,7 @@ type Held = Guard<Option<Arc<Reported>>>;
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     regular: bool,
+    unread_role: bool,
     ids: Box<[WorkerId]>,
     demand_facts: Option<Box<[DemandFacts]>>,
     least: LeastStated,
@@ -977,10 +1006,13 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        let regular = fixed.iter().all(|row| row.role == Role::Single);
+        let prefill = |r: &Candidate| matches!(r.role, Role::Single | Role::Prefill);
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
-            regular: fixed.iter().all(|row| row.role == Role::Single),
+            regular,
+            unread_role: !fixed.is_empty() && (regular || fixed.iter().all(prefill)),
             fixed,
             ids,
             demand_facts,
@@ -1791,7 +1823,7 @@ impl PoolRecords {
         }
         let mut all = true;
         let scored_table = loads.scored_rows();
-        let check_unread = self.regular && loads.has_unread() && !self.states.is_empty();
+        let check_unread = self.unread_role && loads.has_unread() && !self.states.is_empty();
         let unread_table = loads.unread_table();
         let mut unread = vec![None; usize::from(check_unread) * self.fixed.len()];
         let (mut any_unread, mut unread_covered) = (false, check_unread);

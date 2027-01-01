@@ -529,10 +529,13 @@ impl LeastLoad {
         // here has at most one report, so it needs no alternative price.
         let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
         let mut deferred = None;
+        #[cfg(feature = "in-process")]
         let unread_on = KV
             && facts
                 .decode_kv
-                .is_some_and(|v| v.pages.is_empty() && v.covered);
+                .is_some_and(|v| v.unread.is_some_and(|(_, c)| c));
+        #[cfg(not(feature = "in-process"))]
+        let unread_on = false;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {

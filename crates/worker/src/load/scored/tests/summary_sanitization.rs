@@ -313,3 +313,149 @@ fn summary_matches_specification_independent_of_rank_order() {
         }
     }
 }
+
+#[test]
+fn running_prefill_tokens_handles_none_zero_negative_multirank_rebasing_and_overflow() {
+    use std::time::Duration;
+
+    let base = *LOAD_CLOCK_ANCHOR;
+    let est_rank = |dp_rank: i32, work: Option<f64>, rate: Option<f64>, at: Option<Instant>| {
+        SchedulerLoadSnapshot {
+            dp_rank,
+            num_running_reqs: 1,
+            estimated_running_prefill_tokens: work,
+            estimated_prefill_token_rate: rate,
+            sampled_at: at,
+            ..Default::default()
+        }
+    };
+
+    // Non-TokenSpeed runtimes omit estimated_running_prefill_tokens.
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&report(vec![est_rank(0, None, None, None)]), base),
+        None
+    );
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&report(vec![]), base),
+        None
+    );
+
+    // Zero and positive single-rank values preserve exact token counts.
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(
+            &report(vec![est_rank(0, Some(0.0), Some(8_000.0), None)]),
+            base
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(
+            &report(vec![est_rank(0, Some(32_000.0), None, None)]),
+            base
+        ),
+        Some(32_000)
+    );
+
+    // Multi-rank DP sums across all ranks and rebases older ranks forward to the newest sample.
+    let later = base + Duration::from_secs(1);
+    let dp_ordered = report(vec![
+        est_rank(0, Some(24_000.0), Some(8_000.0), Some(base)),
+        est_rank(1, Some(10_000.0), Some(4_000.0), Some(later)),
+    ]);
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&dp_ordered, base),
+        Some(26_000)
+    );
+    let dp_unordered = report(vec![
+        est_rank(1, Some(10_000.0), Some(4_000.0), Some(later)),
+        est_rank(0, Some(24_000.0), Some(8_000.0), Some(base)),
+    ]);
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&dp_unordered, base),
+        Some(26_000)
+    );
+
+    // Negative or non-finite estimates or rates reject cleanly.
+    for bad in [-1.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            ScoredSummary::running_prefill_tokens(
+                &report(vec![est_rank(0, Some(bad), Some(8_000.0), None)]),
+                base
+            ),
+            None,
+            "bad work={bad:?}"
+        );
+        assert_eq!(
+            ScoredSummary::running_prefill_tokens(
+                &report(vec![est_rank(0, Some(1_000.0), Some(bad), None)]),
+                base
+            ),
+            None,
+            "bad rate={bad:?}"
+        );
+    }
+
+    // Partial coverage, duplicate rank IDs, unverified rank width, placeholders, and rollups return None.
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(
+            &report(vec![
+                est_rank(0, Some(16_000.0), Some(8_000.0), None),
+                est_rank(1, None, None, None),
+            ]),
+            base
+        ),
+        None
+    );
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(
+            &report(vec![
+                est_rank(0, Some(16_000.0), None, None),
+                est_rank(0, Some(8_000.0), None, None),
+            ]),
+            base
+        ),
+        None
+    );
+    let mut unverified = report(vec![est_rank(0, Some(16_000.0), None, None)]);
+    unverified.dp_rank_count_unverified = true;
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&unverified, base),
+        None
+    );
+    let mut missing_rank = report(vec![est_rank(0, Some(16_000.0), None, None)]);
+    missing_rank.dp_rank_count = 2;
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&missing_rank, base),
+        None
+    );
+    let mut placeholder = est_rank(0, Some(16_000.0), None, None);
+    placeholder.is_placeholder = true;
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&report(vec![placeholder]), base),
+        None
+    );
+    let mut excluded = est_rank(0, Some(16_000.0), None, None);
+    excluded.verdict_excluded = true;
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&report(vec![excluded]), base),
+        None
+    );
+    let mut rollup = est_rank(0, Some(16_000.0), None, None);
+    rollup.worker = Some("http://peer:8000".into());
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(&report(vec![rollup]), base),
+        None
+    );
+
+    // Huge finite values saturate to u32::MAX without overflow.
+    assert_eq!(
+        ScoredSummary::running_prefill_tokens(
+            &report(vec![
+                est_rank(0, Some(f64::MAX), None, None),
+                est_rank(1, Some(f64::MAX), None, None),
+            ]),
+            base
+        ),
+        Some(u32::MAX)
+    );
+}

@@ -2982,10 +2982,10 @@ mod unread_prompt_tests {
         fn view<'a>(rows: &'a [Option<(u32, u8)>], covered: bool) -> DecodeKv<'a> {
             DecodeKv {
                 pages: &[],
-                covered,
+                covered: false,
                 mean_active_tokens: 0,
                 pool_rows: 0,
-                unread: Some(UnreadView::Joined(rows)),
+                unread: Some((UnreadView::Joined(rows), covered)),
             }
         }
     }
@@ -3344,14 +3344,19 @@ mod unread_prompt_tests {
             (spec.engine(), &grpc_pool, &fx.workers),
             &mut fleet_facts,
             false,
-            |f| f.decode_kv.is_some_and(|v| v.pages.is_empty() && v.covered)
+            |f| f
+                .decode_kv
+                .is_some_and(|v| v.pages.is_empty() && v.unread.is_some_and(|(_, c)| c))
         ));
         let empty_drawn = DecodeKv {
             pages: &[],
             covered: false,
             mean_active_tokens: 0,
             pool_rows: 0,
-            unread: Some(UnreadView::Drawn(snap.unread_table(), &[], &fx.workers)),
+            unread: Some((
+                UnreadView::Drawn(snap.unread_table(), &[], &fx.workers),
+                false,
+            )),
         };
         let empty_facts = RequestFacts {
             decode_kv: Some(&empty_drawn),
@@ -3889,5 +3894,668 @@ mod unread_prompt_tests {
                 .position,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn pd_prefill_least_load_prices_estimated_running_and_pending_while_decode_stays_unaffected(
+    ) {
+        use smg_worker::identity::basic::RuntimeType;
+
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                framework::pair_classes::PartnerClasses, InProcess, PairAdmission, PairLists,
+                PlaceRequest, PublishedList, WorkerLists,
+            },
+        };
+
+        #[derive(Debug)]
+        struct OpenPair;
+        impl PairAdmission for OpenPair {
+            fn has_capacity(&self, _: usize) -> bool {
+                true
+            }
+            fn has_room(&self, _: usize) -> bool {
+                true
+            }
+            fn open_sides(&self) -> (bool, bool) {
+                (true, true)
+            }
+        }
+
+        let make = |url: &str, wt: WorkerType, model: &str| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(url)
+                .worker_type(wt)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(model))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+
+        for (use_estimated, preset) in [
+            (true, "least_load"),
+            (true, "power_of_two"),
+            (false, "least_load"),
+            (false, "power_of_two"),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::new(LoadReaders::Blind),
+                60,
+                false,
+                true,
+            ));
+            let p0 = make("grpc://pd-p0:50051", WorkerType::Prefill, "m-pd");
+            let p1 = make("grpc://pd-p1:50051", WorkerType::Prefill, "m-pd");
+            let d0 = make("grpc://pd-d0:50051", WorkerType::Decode, "m-pd");
+            let d1 = make("grpc://pd-d1:50051", WorkerType::Decode, "m-pd");
+            for w in [&p0, &p1, &d0, &d1] {
+                registry.register(Arc::clone(w)).expect("register");
+            }
+            let at = Instant::now();
+            let push_p = |heavy: bool| {
+                let mut rec = EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: 1,
+                    ..Default::default()
+                };
+                if use_estimated {
+                    rec.estimated_running_prefill_tokens =
+                        Some(if heavy { 32_000.0 } else { 512.0 });
+                    rec.estimated_prefill_token_rate = Some(8_000.0);
+                } else {
+                    rec.prefill_pending_tokens = Some(if heavy { 32_000 } else { 512 });
+                }
+                rec
+            };
+            monitor.apply_pushed_load(&p0, 0, &push_p(true), at);
+            monitor.apply_pushed_load(&p1, 0, &push_p(false), at);
+            // d0 has fewer running decode requests (1 vs 50) even though its payload carries
+            // 100k prefill unread fields (> 50 * 1024); Role::Decode must ignore prefill unread.
+            monitor.apply_pushed_load(
+                &d0,
+                0,
+                &EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: 1,
+                    estimated_running_prefill_tokens: Some(100_000.0),
+                    estimated_prefill_token_rate: Some(8_000.0),
+                    prefill_pending_tokens: Some(100_000),
+                    ..Default::default()
+                },
+                at,
+            );
+            monitor.apply_pushed_load(
+                &d1,
+                0,
+                &EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: 50,
+                    estimated_running_prefill_tokens: Some(0.0),
+                    estimated_prefill_token_rate: Some(8_000.0),
+                    prefill_pending_tokens: Some(0),
+                    ..Default::default()
+                },
+                at,
+            );
+            monitor.flush_pushed_for_test();
+
+            let mut doc = PolicySpec::pair_presets(preset, preset).expect("pair presets");
+            doc.generation = 1;
+            let spec = AppliedSpec::validate(&doc).expect("valid pd spec");
+            let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+            engine.set_registry(Arc::clone(&registry) as _);
+            engine.set_loads(monitor.subscribe());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns engine upkeep and aborts it on return"
+            )]
+            let task = tokio::spawn(engine.run());
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+            let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0), Arc::clone(&d1)]);
+            let p_list = PublishedList::with_summary(
+                Arc::clone(&p_workers),
+                PoolRoutingSummary::from_workers(&p_workers),
+            );
+            let d_list = PublishedList::with_summary(
+                Arc::clone(&d_workers),
+                PoolRoutingSummary::from_workers(&d_workers),
+            );
+            let both = [0, 1];
+            let classes = PartnerClasses::number(2, [both.as_slice(), both.as_slice()]);
+            let req = PlaceRequest::of(
+                "m-pd",
+                WorkerLists::Pair(PairLists {
+                    prefill: p_list.lent(),
+                    decode: d_list.lent(),
+                    classes: &classes,
+                    admission: &OpenPair,
+                    prefill_places: None,
+                    decode_places: None,
+                    prefill_stalled: &[],
+                    prefill_held: &[],
+                    decode_stalled: &[],
+                    decode_held: &[],
+                }),
+            );
+            let before = URL_LOOKUPS.with(Cell::get);
+            let mut picked_heavy_prefill = 0usize;
+            let mut picked_heavy_decode = 0usize;
+            for _ in 0..40 {
+                let placed = engine.place(&req).expect("placed pair");
+                if placed.worker.url() == p0.url() {
+                    picked_heavy_prefill += 1;
+                }
+                if placed.decode.as_ref().expect("decode").url() == d1.url() {
+                    picked_heavy_decode += 1;
+                }
+            }
+            assert_eq!(URL_LOOKUPS.with(Cell::get) - before, 0);
+            task.abort();
+            assert_eq!(
+                picked_heavy_prefill, 0,
+                "use_estimated={use_estimated} preset={preset}: 32k running prefill must not tie 512-token peer"
+            );
+            assert_eq!(
+                picked_heavy_decode, 0,
+                "use_estimated={use_estimated} preset={preset}: decode must stay unaffected by prefill unread"
+            );
+        }
+
+        // PD pair with 3 Prefill workers (forcing LeastLoad::walk) and Decode active KV pages:
+        // Prefill routes by unread work while Decode routes by active KV tokens.
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let p0 = make("grpc://pd-kv-p0:50051", WorkerType::Prefill, "m-pd-kv");
+        let p1 = make("grpc://pd-kv-p1:50051", WorkerType::Prefill, "m-pd-kv");
+        let p2 = make("grpc://pd-kv-p2:50051", WorkerType::Prefill, "m-pd-kv");
+        let d0: Arc<dyn Worker> = {
+            let w = BasicWorkerBuilder::new("grpc://pd-kv-d0:50051")
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m-pd-kv"))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let d1: Arc<dyn Worker> = {
+            let w = BasicWorkerBuilder::new("grpc://pd-kv-d1:50051")
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m-pd-kv"))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        for w in [&p0, &p1, &p2, &d0, &d1] {
+            registry.register(Arc::clone(w)).expect("register kv pair");
+        }
+        let at = Instant::now();
+        for (w, running, est) in [(&p0, 1, 32_000.0), (&p1, 1, 16_000.0), (&p2, 2, 128.0)] {
+            monitor.apply_pushed_load(
+                w,
+                0,
+                &EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: running,
+                    estimated_running_prefill_tokens: Some(est),
+                    estimated_prefill_token_rate: Some(8_000.0),
+                    ..Default::default()
+                },
+                at,
+            );
+        }
+        // d0 holds 50k active KV tokens vs d1's 1k active KV tokens (both 1 running req);
+        // Decode must choose d1 by active KV while Prefill walk chooses p2 by unread.
+        monitor.apply_pushed_load(
+            &d0,
+            0,
+            &EngineLoad {
+                dp_rank_count: Some(1),
+                dp_rank_mask: Some(1),
+                running_requests: 1,
+                active_token_usage: Some(0.5),
+                max_total_num_tokens: Some(100_000),
+                ..Default::default()
+            },
+            at,
+        );
+        monitor.apply_pushed_load(
+            &d1,
+            0,
+            &EngineLoad {
+                dp_rank_count: Some(1),
+                dp_rank_mask: Some(1),
+                running_requests: 1,
+                active_token_usage: Some(0.01),
+                max_total_num_tokens: Some(100_000),
+                ..Default::default()
+            },
+            at,
+        );
+        monitor.flush_pushed_for_test();
+        let snap = monitor.load_snapshot();
+        assert!(!snap.decode_pages().is_empty());
+        assert!(snap.has_unread_for_model("m-pd-kv"));
+
+        let mut doc = PolicySpec::pair_presets("least_load", "least_load").expect("pair");
+        doc.generation = 1;
+        let spec = AppliedSpec::validate(&doc).expect("valid");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        engine.set_registry(Arc::clone(&registry) as _);
+        engine.set_loads(monitor.subscribe());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns engine upkeep and aborts it on return"
+        )]
+        let task = tokio::spawn(engine.run());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let p_workers: Arc<[Arc<dyn Worker>]> =
+            Arc::from([Arc::clone(&p0), Arc::clone(&p1), Arc::clone(&p2)]);
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0), Arc::clone(&d1)]);
+        let p_list = PublishedList::with_summary(
+            Arc::clone(&p_workers),
+            PoolRoutingSummary::from_workers(&p_workers),
+        );
+        let d_list = PublishedList::with_summary(
+            Arc::clone(&d_workers),
+            PoolRoutingSummary::from_workers(&d_workers),
+        );
+        let both = [0, 1];
+        let classes =
+            PartnerClasses::number(2, [both.as_slice(), both.as_slice(), both.as_slice()]);
+        let req = PlaceRequest::of(
+            "m-pd-kv",
+            WorkerLists::Pair(PairLists {
+                prefill: p_list.lent(),
+                decode: d_list.lent(),
+                classes: &classes,
+                admission: &OpenPair,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            }),
+        );
+        let before = URL_LOOKUPS.with(Cell::get);
+        for _ in 0..20 {
+            let placed = engine.place(&req).expect("placed kv+unread pair");
+            assert_eq!(placed.worker.url(), p2.url());
+            assert_eq!(placed.decode.as_ref().expect("decode").url(), d1.url());
+        }
+        // One model-bucket lookup per call for decode active-KV mean; zero per-worker URL lookups.
+        assert_eq!(URL_LOOKUPS.with(Cell::get) - before, 20);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn pd_unread_covers_drawn_pairs_epd_shadows_and_decode_phase_guard() {
+        use std::collections::BTreeMap;
+
+        use crate::{
+            document::{spec::ShadowSpec, AppliedSpec, PolicySpec},
+            engine::{
+                decision::ShadowKind,
+                explain::shadow::ShadowSide,
+                framework::{pair_classes::PartnerClasses, EncodeItems, EncoderFacts},
+                view::{Identity, Phase},
+                EncodeLists, FixedFacts, InProcess, PairAdmission, PairLists, PlaceRequest,
+                PublishedList, WorkerLists,
+            },
+            store::EncodeHandoff,
+        };
+
+        #[derive(Debug)]
+        struct OpenPair;
+        impl PairAdmission for OpenPair {
+            fn has_capacity(&self, _: usize) -> bool {
+                true
+            }
+            fn has_room(&self, _: usize) -> bool {
+                true
+            }
+            fn open_sides(&self) -> (bool, bool) {
+                (true, true)
+            }
+        }
+
+        // Decode phase must never index a prefill unread view, even for a Role::Single candidate.
+        let rows = [Some((32_000, 0))];
+        let kv = DecodeKv {
+            unread: Some((UnreadView::Joined(&rows), true)),
+            ..Default::default()
+        };
+        let single_cand = Candidate {
+            role: Role::Single,
+            position: 0,
+            ..Default::default()
+        };
+        let single_facts = RequestFacts {
+            phase: Phase::Single,
+            decode_kv: Some(&kv),
+            ..Default::default()
+        };
+        let decode_facts = RequestFacts {
+            phase: Phase::Decode,
+            decode_kv: Some(&kv),
+            ..Default::default()
+        };
+        assert_eq!(single_facts.unread_at(&single_cand), Some((32_000, 0)));
+        assert_eq!(decode_facts.unread_at(&single_cand), None);
+
+        let make = |url: String, wt: WorkerType, model: &str| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(url)
+                .worker_type(wt)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(model))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let push_est = |monitor: &Arc<WorkerMonitor>, w: &Arc<dyn Worker>, running, est, at| {
+            monitor.apply_pushed_load(
+                w,
+                0,
+                &EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: running,
+                    estimated_running_prefill_tokens: Some(est),
+                    estimated_prefill_token_rate: Some(8_000.0),
+                    ..Default::default()
+                },
+                at,
+            );
+        };
+        let prefill_shadow_counts = |engine: &InProcess| -> (u64, u64) {
+            let (mut agreed, mut other) = (0, 0);
+            let _ = engine.shadow_counts(|c| {
+                if c.side == ShadowSide::Prefill {
+                    match c.kind {
+                        ShadowKind::Agreed => agreed += c.count,
+                        ShadowKind::OtherTarget | ShadowKind::OtherOutcome => other += c.count,
+                        _ => {}
+                    }
+                }
+            });
+            (agreed, other)
+        };
+
+        // 1) 8x8 power_of_two PD pair exercises PoolRecords::decide_pair_drawn (WRITTEN_PAIR_FROM=8).
+        {
+            let registry = Arc::new(WorkerRegistry::new());
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::new(LoadReaders::Blind),
+                60,
+                false,
+                true,
+            ));
+            let at = Instant::now();
+            let prefills: Vec<Arc<dyn Worker>> = (0..8)
+                .map(|i| {
+                    make(
+                        format!("grpc://drawn-p{i}:50051"),
+                        WorkerType::Prefill,
+                        "m-drawn",
+                    )
+                })
+                .collect();
+            let decodes: Vec<Arc<dyn Worker>> = (0..8)
+                .map(|i| {
+                    make(
+                        format!("grpc://drawn-d{i}:50051"),
+                        WorkerType::Decode,
+                        "m-drawn",
+                    )
+                })
+                .collect();
+            for w in prefills.iter().chain(&decodes) {
+                registry.register(Arc::clone(w)).expect("register drawn");
+            }
+            // p0 has 1 running req (32k unread); p1..p7 have 2 running reqs (128 unread).
+            // Without unread on decide_pair_drawn, p0 strictly beats every peer; with it, p0 loses every draw.
+            push_est(&monitor, &prefills[0], 1, 32_000.0, at);
+            for w in &prefills[1..] {
+                push_est(&monitor, w, 2, 128.0, at);
+            }
+            for w in &decodes {
+                monitor.apply_pushed_load(
+                    w,
+                    0,
+                    &EngineLoad {
+                        dp_rank_count: Some(1),
+                        dp_rank_mask: Some(1),
+                        running_requests: 1,
+                        ..Default::default()
+                    },
+                    at,
+                );
+            }
+            monitor.flush_pushed_for_test();
+
+            let mut doc =
+                PolicySpec::pair_presets("power_of_two", "power_of_two").expect("pair presets");
+            doc.generation = 1;
+            let spec = AppliedSpec::validate(&doc).expect("valid");
+            let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+            engine.set_registry(Arc::clone(&registry) as _);
+            engine.set_loads(monitor.subscribe());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns engine upkeep and aborts it on return"
+            )]
+            let task = tokio::spawn(engine.run());
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from(prefills.clone());
+            let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from(decodes);
+            let p_list = PublishedList::with_summary(
+                Arc::clone(&p_workers),
+                PoolRoutingSummary::from_workers(&p_workers),
+            );
+            let d_list = PublishedList::with_summary(
+                Arc::clone(&d_workers),
+                PoolRoutingSummary::from_workers(&d_workers),
+            );
+            let all_d: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+            let classes = PartnerClasses::number(8, (0..8).map(|_| all_d.as_slice()));
+            let req = PlaceRequest::of(
+                "m-drawn",
+                WorkerLists::Pair(PairLists {
+                    prefill: p_list.lent(),
+                    decode: d_list.lent(),
+                    classes: &classes,
+                    admission: &OpenPair,
+                    prefill_places: None,
+                    decode_places: None,
+                    prefill_stalled: &[],
+                    prefill_held: &[],
+                    decode_stalled: &[],
+                    decode_held: &[],
+                }),
+            );
+            let before = URL_LOOKUPS.with(Cell::get);
+            let mut picked_p0 = 0usize;
+            for _ in 0..64 {
+                let placed = engine.place(&req).expect("placed drawn pair");
+                if placed.worker.url() == prefills[0].url() {
+                    picked_p0 += 1;
+                }
+            }
+            assert_eq!(URL_LOOKUPS.with(Cell::get) - before, 0);
+            task.abort();
+            assert_eq!(
+                picked_p0, 0,
+                "8x8 drawn power_of_two must price unread and never pick 32k p0 over 128-token peers"
+            );
+        }
+
+        // 2) PD shadow (ask_sides) and EPD (live + shadow) price prefill unread work.
+        for is_epd in [false, true] {
+            let model = if is_epd { "m-epd-sh" } else { "m-pd-sh" };
+            let registry = Arc::new(WorkerRegistry::new());
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::new(LoadReaders::Blind),
+                60,
+                false,
+                true,
+            ));
+            let at = Instant::now();
+            let p0 = make(
+                format!("grpc://{model}-p0:50051"),
+                WorkerType::Prefill,
+                model,
+            );
+            let p1 = make(
+                format!("grpc://{model}-p1:50051"),
+                WorkerType::Prefill,
+                model,
+            );
+            let d0 = make(
+                format!("grpc://{model}-d0:50051"),
+                WorkerType::Decode,
+                model,
+            );
+            let d1 = make(
+                format!("grpc://{model}-d1:50051"),
+                WorkerType::Decode,
+                model,
+            );
+            let e0 = make(
+                format!("grpc://{model}-e0:50051"),
+                WorkerType::Regular,
+                model,
+            );
+            for w in [&p0, &p1, &d0, &d1, &e0] {
+                registry.register(Arc::clone(w)).expect("register");
+            }
+            push_est(&monitor, &p0, 1, 32_000.0, at);
+            push_est(&monitor, &p1, 2, 128.0, at);
+            for w in [&d0, &d1] {
+                monitor.apply_pushed_load(
+                    w,
+                    0,
+                    &EngineLoad {
+                        dp_rank_count: Some(1),
+                        dp_rank_mask: Some(1),
+                        running_requests: 1,
+                        ..Default::default()
+                    },
+                    at,
+                );
+            }
+            monitor.flush_pushed_for_test();
+
+            let mut doc = if is_epd {
+                PolicySpec::epd_presets("least_load", "least_load", "least_load")
+                    .expect("epd presets")
+            } else {
+                PolicySpec::pair_presets("least_load", "least_load").expect("pair presets")
+            };
+            let twin = doc.profiles.get("prefill").expect("prefill").clone();
+            doc.profiles.insert("prefill-next".into(), twin);
+            doc.bindings[0].compare = Some(ShadowSpec::Sides(BTreeMap::from([(
+                "prefill".to_owned(),
+                "prefill-next".to_owned(),
+            )])));
+            doc.generation = 1;
+            let spec = AppliedSpec::validate(&doc).expect("valid");
+            let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+            engine.set_registry(Arc::clone(&registry) as _);
+            engine.set_loads(monitor.subscribe());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns engine upkeep and aborts it on return"
+            )]
+            let task = tokio::spawn(engine.run());
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+            let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0), Arc::clone(&d1)]);
+            let e_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&e0)]);
+            let p_list = PublishedList::with_summary(
+                Arc::clone(&p_workers),
+                PoolRoutingSummary::from_workers(&p_workers),
+            );
+            let d_list = PublishedList::with_summary(
+                Arc::clone(&d_workers),
+                PoolRoutingSummary::from_workers(&d_workers),
+            );
+            let e_list = PublishedList::with_facts(Arc::clone(&e_workers), |_| FixedFacts {
+                vision: true,
+                ..FixedFacts::default()
+            });
+            let both = [0, 1];
+            let classes = PartnerClasses::number(2, [both.as_slice(), both.as_slice()]);
+            let pair = PairLists {
+                prefill: p_list.lent(),
+                decode: d_list.lent(),
+                classes: &classes,
+                admission: &OpenPair,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            };
+            let enc_facts = [EncoderFacts {
+                class: 1,
+                handoff: EncodeHandoff::Rendezvous,
+                references: false,
+            }];
+            let keys = [Identity::plain("img-0")];
+            let items = EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            };
+            let mut req = if is_epd {
+                PlaceRequest::of(
+                    model,
+                    WorkerLists::Encode(EncodeLists::of(pair, e_list.lent(), &enc_facts, &[1, 1])),
+                )
+            } else {
+                PlaceRequest::of(model, WorkerLists::Pair(pair))
+            };
+            if is_epd {
+                req.encode = Some(items);
+            }
+            for _ in 0..20 {
+                let placed = engine.place(&req).expect("placed shadow pair");
+                assert_eq!(placed.worker.url(), p1.url(), "is_epd={is_epd} live pick");
+            }
+            let (agreed, different) = prefill_shadow_counts(engine);
+            task.abort();
+            assert_eq!(
+                (agreed, different),
+                (20, 0),
+                "is_epd={is_epd}: prefill shadow must also price unread and agree with live"
+            );
+        }
     }
 }

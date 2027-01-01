@@ -561,6 +561,22 @@ impl Reading {
     }
 
     fn eligible_unread(&self) -> Option<(u32, u8)> {
+        if self.scored() {
+            if let Some(t) = ScoredSummary::running_prefill_tokens(&self.load, self.sampled_at) {
+                let sum = self.load.loads.iter().fold(t, |s, r| {
+                    s.saturating_add(r.num_waiting_uncached_tokens.max(0) as u32)
+                });
+                let pending = self.load.source == LoadReportSource::Events
+                    && matches!(
+                        self.load.loads.as_slice(),
+                        [r] if r.num_running_reqs == 0 && r.num_waiting_reqs == 0
+                            && r.prefill_pending_tokens > Some(0)
+                    );
+                if sum > 0 || !pending {
+                    return Some((sum, 0));
+                }
+            }
+        }
         let [row] = self.load.loads.as_slice() else {
             return None;
         };
@@ -1542,13 +1558,13 @@ impl LoadSnapshot {
         self.scored_rows.overlap_table()
     }
 
-    /// Whether any scored regular worker carries an eligible single-rank pushed unread count.
+    /// Whether any scored `Regular` or `Prefill` worker carries an eligible unread prompt count.
     #[inline(always)]
     pub fn has_unread(&self) -> bool {
         self.unread.total > 0
     }
 
-    /// Whether any scored regular worker for `model` (or the fleet when unspecified) states unread.
+    /// Whether any scored `Regular` or `Prefill` worker for `model` (or the fleet) states unread.
     #[inline]
     pub fn has_unread_for_model(&self, model: &str) -> bool {
         match model {
@@ -1557,13 +1573,13 @@ impl LoadSnapshot {
         }
     }
 
-    /// Borrow the eligible single-rank unread prompt column once for O(1) lookups by [`LoadKey`].
+    /// Borrow the eligible unread prompt column once for O(1) lookups by [`LoadKey`].
     #[inline(always)]
     pub fn unread_table(&self) -> UnreadTable<'_> {
         self.scored_rows.unread_table()
     }
 
-    /// Slot-less fallback for eligible `(prefill_pending_tokens, observe_lead_ms)`.
+    /// Slot-less fallback for eligible `(unread_tokens, observe_lead_ms)`.
     #[inline]
     pub fn unread_for(&self, worker: &dyn Worker) -> Option<(u32, u8)> {
         self.entries
@@ -1926,11 +1942,14 @@ fn worker_unread_models(w: &dyn Worker) -> Arc<[Arc<str>]> {
     Arc::from(out)
 }
 
+fn is_unread_role(t: WorkerType) -> bool {
+    matches!(t, WorkerType::Regular | WorkerType::Prefill)
+}
+
 #[cfg(any(test, feature = "test-util"))]
 fn test_unread_models(sample: &Reading, w: Option<&dyn Worker>) -> Option<Arc<[Arc<str>]>> {
     sample.eligible_unread()?;
-    let reg =
-        |w: &dyn Worker| (*w.worker_type() == WorkerType::Regular).then(|| worker_unread_models(w));
+    let reg = |w: &dyn Worker| is_unread_role(*w.worker_type()).then(|| worker_unread_models(w));
     w.map_or_else(|| Some(Arc::from([])), reg)
 }
 
@@ -2361,9 +2380,7 @@ impl<G: Generation> LoadState<G> {
                         skipped += report.load.loads.len();
                         continue;
                     }
-                    if *worker.worker_type() == WorkerType::Regular
-                        && report.eligible_unread().is_some()
-                    {
+                    if is_unread_role(*worker.worker_type()) && report.eligible_unread().is_some() {
                         match self.unread_models_for(&worker) {
                             Some(models) => unread = Some(models),
                             None => continue,
@@ -2842,6 +2859,10 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
                         && o.num_waiting_reqs == n.num_waiting_reqs
                         && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
                         && o.prefill_pending_tokens == n.prefill_pending_tokens
+                        && o.estimated_running_prefill_tokens.map(f64::to_bits)
+                            == n.estimated_running_prefill_tokens.map(f64::to_bits)
+                        && o.estimated_prefill_token_rate.map(f64::to_bits)
+                            == n.estimated_prefill_token_rate.map(f64::to_bits)
                         && o.max_running_requests == n.max_running_requests
                 })
         })

@@ -274,6 +274,36 @@ impl ScoredSummary {
         };
         (summary, oldest.unwrap_or(sampled_at))
     }
+
+    /// Sum valid `estimated_running_prefill_tokens` across all ranks, rebasing to the newest sample.
+    pub fn running_prefill_tokens(report: &WorkerLoadResponse, sampled_at: Instant) -> Option<u32> {
+        let n = usize::try_from(report.dp_rank_count).ok()?;
+        if report.dp_rank_count_unverified || n == 0 || report.loads.len() != n {
+            return None;
+        }
+        let ok = |x: f64| x.is_finite() && x >= 0.0;
+        let (mut seen, mut last, mut ord, mut uniq) = (0u64, -1i32, true, true);
+        let mut newest = report.loads[0].sampled_at.unwrap_or(sampled_at);
+        for r in &report.loads {
+            let (id, w) = (r.dp_rank, r.estimated_running_prefill_tokens?);
+            let valid = !r.verdict_excluded && !r.is_placeholder && r.worker.is_none() && id >= 0;
+            if !valid || !ok(w) || !r.estimated_prefill_token_rate.is_none_or(ok) {
+                return None;
+            }
+            (ord, last) = (ord && last < id, id);
+            let b = 1u64.checked_shl(id as u32);
+            uniq &= b.is_some_and(|b| seen & b == 0);
+            seen |= b.unwrap_or(0);
+            newest = newest.max(r.sampled_at.unwrap_or(sampled_at));
+        }
+        let (cap, mut sum) = (f64::from(u32::MAX), 0.0f64);
+        for r in &report.loads {
+            let dt = newest.saturating_duration_since(r.sampled_at.unwrap_or(sampled_at));
+            let rate = r.estimated_prefill_token_rate.unwrap_or(0.0) * dt.as_secs_f64();
+            sum += (r.estimated_running_prefill_tokens.unwrap_or(0.0) - rate).clamp(0.0, cap);
+        }
+        (ord || uniq).then_some(sum.round().min(cap) as u32)
+    }
 }
 
 #[inline]
@@ -395,7 +425,7 @@ pub(super) struct ScoredRows {
     overlaps: SparseColumn<Arc<[OverlapRank]>>,
     /// Kept running windows that no scored row states. Address 0, a test's, is any worker's.
     windows: SparseColumn<(usize, NonZeroU32)>,
-    /// Eligible single-rank pushed `(tokens, observe_lead_ms)` packed with `1 << 40` per slot.
+    /// Eligible unread `(tokens, observe_lead_ms)` packed with `1 << 40` per slot.
     unread: SparseColumn<(usize, NonZeroU64)>,
 }
 
@@ -500,14 +530,14 @@ impl<'a> OverlapTable<'a> {
     }
 }
 
-/// Borrowed view of [`super::state::LoadSnapshot`]'s eligible single-rank unread prompt column.
+/// Borrowed view of [`super::state::LoadSnapshot`]'s eligible unread prompt column.
 #[derive(Clone, Copy, Debug)]
 pub struct UnreadTable<'a> {
     pages: &'a [Option<Arc<UnreadRowPage>>],
 }
 
 impl<'a> UnreadTable<'a> {
-    /// `(prefill_pending_tokens, observe_lead_ms)` for `key`, verified against `worker`:
+    /// `(unread_tokens, observe_lead_ms)` for `key`, verified against `worker`:
     /// `observe_lead_ms` is how long after the row's sample instant the count may have been
     /// read (the pushed one-way margin; 0 for ZMQ).
     #[inline(always)]
