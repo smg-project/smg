@@ -61,14 +61,14 @@ impl Floors {
         let _ = self.door.set(door);
     }
 
-    /// Pass only floors above `term` for which [`unbelieved`] returned `None`; the gap is charged
-    /// from the higher of `term` and the last floor sent.
+    /// Pass only believed floors; `floor <= term` is kept, else gaps charge from `said.max(term)`.
     pub(crate) fn say(&self, floor: u64, term: u64) -> Told {
         let Some(door) = self.door.get() else {
             return Told::Kept;
         };
         let mut words = self.words.lock();
-        if words.said >= floor {
+        let base = words.said.max(term);
+        if floor <= base {
             return Told::Kept;
         }
         if floor >= FLOOR_REACH {
@@ -76,8 +76,8 @@ impl Floors {
             words.past = true;
             return Told::Past { first };
         }
-        let moved = floor - words.said.max(term) + 1;
-        if words.spent + moved > FLOORS_SPENT_MAX {
+        let moved = (floor - base).saturating_add(1);
+        if words.spent.saturating_add(moved) > FLOORS_SPENT_MAX {
             let first = !words.out;
             words.out = true;
             return Told::Spent { first };
