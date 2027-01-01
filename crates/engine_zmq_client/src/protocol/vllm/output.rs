@@ -144,13 +144,15 @@ where
 
 impl SpecDecodeMetrics {
     /// Accepted draft tokens over the request, as the Python servicer sums them (`sum(j * n for j,
-    /// n in enumerate(histogram))`).
+    /// n in enumerate(histogram))`), saturating at `u64::MAX` on overflow.
     pub fn accepted_tokens(&self) -> u64 {
         self.histogram
             .iter()
             .enumerate()
-            .map(|(accepted, steps)| accepted as u64 * steps)
-            .sum()
+            .fold(0u64, |total, (accepted, &steps)| {
+                let accepted = u64::try_from(accepted).unwrap_or(u64::MAX);
+                total.saturating_add(accepted.saturating_mul(steps))
+            })
     }
 }
 
@@ -1438,6 +1440,38 @@ mod tests {
         assert!(
             inline <= 296,
             "EngineCoreOutput is {inline} bytes inline; a payload most outputs do not carry belongs in a box"
+        );
+    }
+
+    #[test]
+    fn spec_decode_accepted_tokens_saturates_on_overflowing_histogram() {
+        let with_hist = |histogram: Vec<u64>| SpecDecodeMetrics {
+            histogram,
+            ..Default::default()
+        };
+        assert_eq!(with_hist(vec![]).accepted_tokens(), 0);
+        assert_eq!(with_hist(vec![u64::MAX]).accepted_tokens(), 0);
+        assert_eq!(with_hist(vec![1, 3, 1]).accepted_tokens(), 5);
+        assert_eq!(with_hist(vec![0, 2, 3, 4]).accepted_tokens(), 20);
+        assert_eq!(with_hist(vec![0, 0, u64::MAX]).accepted_tokens(), u64::MAX);
+        assert_eq!(with_hist(vec![0, u64::MAX, 1]).accepted_tokens(), u64::MAX);
+
+        let outputs = batch(vec![EngineCoreOutput {
+            request_id: "req-overflow".into(),
+            spec_decode_metrics: Some(Box::new(with_hist(vec![0, 0, u64::MAX]))),
+            ..Default::default()
+        }]);
+        let decoded = decode_engine_core_outputs(&encoded_frame(&outputs))
+            .unwrap()
+            .into_request_batch()
+            .unwrap();
+        assert_eq!(
+            decoded.outputs[0]
+                .spec_decode_metrics
+                .as_deref()
+                .unwrap()
+                .accepted_tokens(),
+            u64::MAX
         );
     }
 }

@@ -1139,6 +1139,7 @@ impl GrandCentral for Service {
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
+        let watching = watching.resumed_by(asked);
         let caught_up = watching.caught_up();
         let mut response = Response::new(watching);
         if caught_up {

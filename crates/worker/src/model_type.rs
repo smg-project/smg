@@ -218,13 +218,36 @@ impl ModelType {
     }
 }
 
+const MAX_DISPLAY_BYTES: usize = {
+    let mut total = 0;
+    let mut i = 0;
+    while i < CAPABILITY_NAMES.len() {
+        total += CAPABILITY_NAMES[i].1.len() + 1;
+        i += 1;
+    }
+    total
+};
+
 impl std::fmt::Display for ModelType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names = self.as_capability_names();
-        if names.is_empty() {
-            write!(f, "none")
+        let mut buf = [0u8; MAX_DISPLAY_BYTES];
+        let mut len = 0;
+        for &(flag, name) in CAPABILITY_NAMES {
+            if self.contains(flag) {
+                if len > 0 {
+                    buf[len] = b',';
+                    len += 1;
+                }
+                let bytes = name.as_bytes();
+                buf[len..len + bytes.len()].copy_from_slice(bytes);
+                len += bytes.len();
+            }
+        }
+        if len == 0 {
+            f.write_str("none")
         } else {
-            write!(f, "{}", names.join(","))
+            let rendered = std::str::from_utf8(&buf[..len]).map_err(|_| std::fmt::Error)?;
+            f.write_str(rendered)
         }
     }
 }
@@ -235,10 +258,12 @@ impl Serialize for ModelType {
         S: serde::Serializer,
     {
         use serde::ser::SerializeSeq;
-        let names = self.as_capability_names();
-        let mut seq = serializer.serialize_seq(Some(names.len()))?;
-        for name in names {
-            seq.serialize_element(name)?;
+        let count = (self.bits() & Self::all().bits()).count_ones() as usize;
+        let mut seq = serializer.serialize_seq(Some(count))?;
+        for &(flag, name) in CAPABILITY_NAMES {
+            if self.contains(flag) {
+                seq.serialize_element(name)?;
+            }
         }
         seq.end()
     }
@@ -398,6 +423,8 @@ impl std::fmt::Display for Endpoint {
 
 #[cfg(test)]
 mod tests {
+    use serde::{de::value::Error as ValueError, ser, Serialize};
+
     use super::{Endpoint, ModelType};
 
     #[test]
@@ -412,6 +439,214 @@ mod tests {
                 ModelType::FULL_LLM.supports_endpoint(endpoint),
                 "FULL_LLM does not support {endpoint}"
             );
+        }
+    }
+
+    struct SeqCapture {
+        len_hint: Option<usize>,
+        items: Vec<String>,
+    }
+
+    struct SeqCaptureSerializer;
+
+    fn unexpected_kind() -> ValueError {
+        ser::Error::custom("expected sequence")
+    }
+
+    impl ser::Serializer for SeqCaptureSerializer {
+        type Ok = SeqCapture;
+        type Error = ValueError;
+        type SerializeSeq = SeqCapture;
+        type SerializeTuple = ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleStruct = ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleVariant = ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeMap = ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeStruct = ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeStructVariant = ser::Impossible<Self::Ok, Self::Error>;
+
+        fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+            Ok(SeqCapture {
+                len_hint: len,
+                items: Vec::new(),
+            })
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStruct, Self::Error> {
+            Err(unexpected_kind())
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, Self::Error> {
+            Err(unexpected_kind())
+        }
+    }
+
+    impl ser::SerializeSeq for SeqCapture {
+        type Ok = SeqCapture;
+        type Error = ValueError;
+
+        fn serialize_element<T: ?Sized + Serialize>(
+            &mut self,
+            value: &T,
+        ) -> Result<(), Self::Error> {
+            let s = serde_json::to_string(value).expect("string element");
+            self.items.push(serde_json::from_str(&s).expect("unquote"));
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(self)
+        }
+    }
+
+    #[test]
+    fn display_and_serialize_match_reference_across_every_bitflag_combination() {
+        for raw in 0..=ModelType::all().bits() {
+            let mt = ModelType::from_bits(raw).expect("valid combination");
+            let names = mt.as_capability_names();
+            let expected_display = if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(",")
+            };
+            assert_eq!(format!("{mt}"), expected_display, "raw={raw:#06x}");
+
+            let expected_json = serde_json::to_string(&names).unwrap();
+            let actual_json = serde_json::to_string(&mt).unwrap();
+            assert_eq!(actual_json, expected_json, "raw={raw:#06x}");
+            assert_eq!(
+                serde_json::from_str::<ModelType>(&actual_json).unwrap(),
+                mt,
+                "raw={raw:#06x}"
+            );
+        }
+
+        for mt in [
+            ModelType::empty(),
+            ModelType::EMBED_MODEL,
+            ModelType::LLM,
+            ModelType::FULL_LLM,
+            ModelType::all(),
+            ModelType::from_bits_retain(0xF000),
+            ModelType::from_bits_retain(0xF000 | ModelType::CHAT.bits()),
+        ] {
+            let expected = mt.as_capability_names();
+            let expected_display = if expected.is_empty() {
+                "none".to_string()
+            } else {
+                expected.join(",")
+            };
+            assert_eq!(format!("{mt}"), expected_display, "{mt:?}");
+            let captured = mt.serialize(SeqCaptureSerializer).unwrap();
+            assert_eq!(captured.len_hint, Some(expected.len()), "{mt:?}");
+            assert_eq!(captured.items, expected, "{mt:?}");
         }
     }
 }

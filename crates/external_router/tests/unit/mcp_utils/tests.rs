@@ -2023,3 +2023,73 @@ fn collect_namespace_function_names_preserves_user_routing() {
         HashSet::from(["weather.lookup".into(), "travel.lookup".into()])
     );
 }
+
+#[test]
+fn is_http_server_url_and_dials_accept_case_insensitive_http_schemes() {
+    for valid in [
+        "http://mcp.example.com/mcp",
+        "https://mcp.example.com/mcp",
+        "HTTP://mcp.example.com/mcp",
+        "HTTPS://mcp.example.com/mcp",
+        "HtTp://mcp.example.com/mcp",
+        "HtTpS://mcp.example.com/mcp",
+    ] {
+        assert!(is_http_server_url(valid), "expected http(s) URL: {valid}");
+        assert!(dials_server_url(valid), "expected dialable URL: {valid}");
+    }
+
+    assert!(is_http_server_url("HTTPS://mcp.example.com/sse"));
+    assert!(
+        !dials_server_url("HTTPS://mcp.example.com/sse"),
+        "SSE path must remain undialable regardless of scheme case"
+    );
+
+    for invalid in [
+        "",
+        "http",
+        "http:/mcp.example.com",
+        "https:",
+        "ftp://mcp.example.com/mcp",
+        "FTP://mcp.example.com/mcp",
+        "ws://mcp.example.com/mcp",
+        "javascript:alert(1)",
+        "abcdefé",
+    ] {
+        assert!(
+            !is_http_server_url(invalid),
+            "expected non-http(s) URL rejected: {invalid}"
+        );
+        assert!(
+            !dials_server_url(invalid),
+            "expected non-http(s) URL undialable: {invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connect_mcp_servers_accepts_uppercase_http_scheme() {
+    let url = serve_local_mcp_server(LocalServer {
+        tools: Some(&["echo"]),
+        ..Default::default()
+    })
+    .await;
+    let upper_url = url.replacen("http://", "HTTP://", 1);
+    let (orchestrator, registry) = create_test_orchestrator_no_builtin().await;
+
+    let bindings = connect_mcp_servers(
+        &orchestrator,
+        &registry,
+        &[McpServerInput {
+            label: "upper".to_string(),
+            url: Some(upper_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        }],
+    )
+    .await;
+
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].label, "upper");
+    assert!(bindings[0].list_error.is_none());
+}

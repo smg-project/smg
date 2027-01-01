@@ -663,3 +663,53 @@ fn the_address_defaults_to_a_listener_that_binds_one() {
         Ok(Some("10.0.0.7:40123".to_owned()))
     );
 }
+
+#[test]
+fn bracketed_ipv4_advertise_addresses_are_refused() {
+    let mut config = valid();
+    for bad in [
+        "[127.0.0.1]",
+        "[10.0.0.7]",
+        "[0.0.0.0]",
+        "[127.0.0.1]:30100",
+        "[example.com]",
+        "[]",
+        "[::1",
+        "::1]",
+    ] {
+        let expected = Err(ConfigError::MalformedAdvertiseAddress(bad.to_owned()));
+        assert_eq!(dialable(bad, 30100), expected, "{bad}");
+        config.election.advertise = Some(bad.to_owned());
+        assert_eq!(config.validate(), expected.clone().map(|_| ()), "{bad}");
+        assert_eq!(
+            config.election.address(loopback(30100)),
+            expected.map(Some),
+            "{bad}"
+        );
+    }
+
+    for (good, expected) in [
+        ("[fd00::7]", "[fd00::7]:30100"),
+        ("[fd00::7]:31000", "[fd00::7]:31000"),
+        ("[::ffff:10.0.0.7]", "[::ffff:10.0.0.7]:30100"),
+        ("127.0.0.1", "127.0.0.1:30100"),
+        ("10.0.0.7", "10.0.0.7:30100"),
+    ] {
+        assert_eq!(dialable(good, 30100).as_deref(), Ok(expected), "{good}");
+        config.election.advertise = Some(good.to_owned());
+        assert_eq!(config.validate(), Ok(()), "{good}");
+        assert_eq!(
+            config.election.address(loopback(30100)),
+            Ok(Some(expected.to_owned())),
+            "{good}"
+        );
+    }
+
+    for wildcard in ["[::]", "[::ffff:0.0.0.0]"] {
+        assert_eq!(
+            dialable(wildcard, 30100),
+            Err(ConfigError::WildcardAdvertiseAddress(wildcard.to_owned())),
+            "{wildcard}"
+        );
+    }
+}
