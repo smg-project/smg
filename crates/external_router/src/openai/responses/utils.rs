@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt};
 
 use openai_protocol::{
     event_types::is_response_event,
     responses::{ResponseTool, ResponsesRequest},
 };
-use serde::{Deserialize, Serialize};
+use serde::{de, Serialize};
 use serde_json::{json, Map, Value};
 use smg_mcp::McpToolSession;
 use tracing::warn;
@@ -88,10 +88,86 @@ thread_local! {
     static DOM_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(Deserialize)]
+struct ValidJson;
+
+impl<'de> de::Deserialize<'de> for ValidJson {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for ValidJson {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(Self)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(Self)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<Self, Self>()?.is_some() {}
+        Ok(Self)
+    }
+}
+
 struct EventTypeProbe<'a> {
-    #[serde(rename = "type", default, borrow)]
     event_type: Option<&'a str>,
+}
+
+impl<'de: 'a, 'a> de::Deserialize<'de> for EventTypeProbe<'a> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+
+        impl<'de> de::Visitor<'de> for ProbeVisitor {
+            type Value = EventTypeProbe<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut event_type = None;
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    if key == "type" {
+                        event_type = map.next_value::<Option<&'de str>>()?;
+                    } else {
+                        map.next_value::<ValidJson>()?;
+                    }
+                }
+                Ok(EventTypeProbe { event_type })
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
 }
 
 fn rebuild_sse_block(block: &str, new_payload: &str) -> String {

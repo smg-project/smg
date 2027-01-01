@@ -547,7 +547,7 @@ fn delta_blocks_skip_dom_parse_with_or_without_event_header() {
 
     let body = hello_request();
     let cases = [
-        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\"}",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\",\"seq\":42,\"neg\":-7,\"score\":1.5,\"ok\":true,\"none\":null,\"items\":[1,-2,3.5,false,null,\"x\",{\"k\":\"v\"}]}",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\"}",
         "event: message\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}",
         "event: response.created\ndata: {\"type\":\"response.output_text.delta\",\"response\":{\"store\":false}}",
@@ -668,6 +668,41 @@ fn malformed_empty_and_non_object_blocks_return_none() {
     );
 }
 
+#[tracing_test::traced_test]
+#[test]
+fn lone_surrogate_in_discarded_delta_field_falls_through_and_warns() {
+    use super::DOM_PARSES;
+
+    let body = hello_request();
+    for block in [
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\uD800\"}",
+        "data: {\"type\":\"response.output_text.delta\",\"items\":[\"\\uDC00\"]}",
+        "data: {\"type\":\"response.output_text.delta\",\"nested\":{\"\\uD800\":1}}",
+    ] {
+        let before = DOM_PARSES.get();
+        assert!(rewrite_streaming_block(block, &body, None).is_none());
+        assert_eq!(
+            DOM_PARSES.get() - before,
+            1,
+            "lone surrogate must fail probe and reach Value warning path: {block}"
+        );
+    }
+    assert!(logs_contain("Failed to parse streaming JSON payload"));
+
+    use serde::de::{value::Error as DeError, Visitor};
+
+    let probe_err = serde_json::from_str::<super::EventTypeProbe>("[]")
+        .err()
+        .expect("array rejected by EventTypeProbe")
+        .to_string();
+    assert!(probe_err.contains("a JSON object"), "{probe_err}");
+    let valid_err = Visitor::visit_bytes::<DeError>(super::ValidJson, b"")
+        .err()
+        .expect("bytes rejected by ValidJson")
+        .to_string();
+    assert!(valid_err.contains("a JSON value"), "{valid_err}");
+}
+
 #[test]
 fn rebuild_sse_block_preserves_exact_line_layout_for_all_shapes() {
     use super::rebuild_sse_block;
@@ -695,6 +730,10 @@ fn rebuild_sse_block_preserves_exact_line_layout_for_all_shapes() {
         "event: response.created\ndata: {}"
     );
     assert_eq!(rebuild_sse_block("", "{}"), "data: {}");
+    assert_eq!(
+        rebuild_sse_block("event: x\ndata:old\nid: 1", "{}"),
+        "event: x\ndata: {}\nid: 1"
+    );
     assert_eq!(
         rebuild_sse_block("\nevent: x\ndata: a", "{}"),
         "\nevent: x\ndata: {}"
