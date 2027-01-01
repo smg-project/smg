@@ -226,9 +226,18 @@ impl InProcess {
     pub(crate) fn clear_kept_loads(&self) {
         self.loads.clear_kept();
     }
+
+    /// Permanently retires an engine that has left the world and will never be applied again,
+    /// invalidating every [`Loaded`] handle (`still_in_force` stays false) and clearing kept loads.
+    #[cfg(feature = "controller")]
+    pub(crate) fn retire(&self) {
+        self.applied.store(0, Ordering::Release);
+        self.loads.clear_kept();
+    }
 }
 
 #[cfg(feature = "controller")]
+#[derive(Clone)]
 pub(crate) enum RevisionChange {
     Set(WorkerId, u64),
     Replace {
@@ -239,6 +248,24 @@ pub(crate) enum RevisionChange {
     Remove(WorkerId),
     Snapshot(Vec<(WorkerId, u64)>),
     None,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Clone)]
+pub(crate) struct GenNotify(Arc<watch::Sender<u64>>, Option<Arc<AtomicU64>>);
+
+#[cfg(feature = "controller")]
+impl GenNotify {
+    pub(crate) fn new(tx: Arc<watch::Sender<u64>>, n: u64) -> Self {
+        Self(tx, (n > 1).then(|| Arc::new(AtomicU64::new(n))))
+    }
+
+    pub(crate) fn finish(self, g: u64) {
+        if self.1.is_none_or(|n| n.fetch_sub(1, Ordering::AcqRel) == 1) {
+            self.0
+                .send_if_modified(|c| (g > *c).then(|| *c = g).is_some());
+        }
+    }
 }
 
 #[cfg(feature = "controller")]
@@ -292,7 +319,7 @@ enum KeeperWork {
         document: Arc<InForce>,
         members: Vec<WorkerId>,
         generation: u64,
-        notify: Arc<watch::Sender<u64>>,
+        notify: Option<GenNotify>,
     },
 }
 
@@ -394,14 +421,9 @@ fn run_keeper_work(engine: &InProcess, work: KeeperWork) {
             let new = document.spec.engine().hearing(|made| made == own);
             let word = Membership::Snapshot(&members);
             engine.word_caught(|| new.membership_keepers(&word));
-            notify.send_if_modified(|cur| {
-                if generation > *cur {
-                    *cur = generation;
-                    true
-                } else {
-                    false
-                }
-            });
+            if let Some(notify) = notify {
+                notify.finish(generation);
+            }
         }
     }
 }
@@ -430,7 +452,7 @@ impl KeeperDispatch {
         members: Vec<WorkerId>,
         revisions: Vec<(WorkerId, u64)>,
         generation: u64,
-        notify: Arc<watch::Sender<u64>>,
+        notify: Option<GenNotify>,
     ) {
         let mut state = self.state.lock();
         apply_revision_change(&mut state.revisions, RevisionChange::Snapshot(revisions));
@@ -583,7 +605,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn keep_loads_if_reads(self, newest: &Arc<LoadSnapshot>, list_revision: u64) {
         if self.document.reads_loads {
             let generation = self.document.spec.generation();
-            let current = || self.object.document.load().spec.generation() == generation;
+            let current = || self.still_in_force();
             self.object
                 .loads
                 .keep_for(generation, list_revision, current, newest);

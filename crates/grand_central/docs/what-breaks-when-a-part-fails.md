@@ -280,8 +280,9 @@ The controller tells the gateway when a request's turn has come, and the gateway
   Put-backs and returning non-starved `first-fit` or `best-fit` turns can wait past that cap and count in `smg_policy_admission_held`.
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
-- Each held request uses one of its gateway's `--max-concurrent-requests` places.
-- Every gateway, standalone or under a controller, keeps at most one request fewer than that limit waiting or returning: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
+- When an explicit positive `--max-concurrent-requests` is set, each held request uses one of those places; default `-1` disables that outer bound while an active `scheduler` holds requests.
+- With an explicit positive bound, every gateway, standalone or under a controller, keeps at most one request fewer than that limit waiting or returning.
+  The next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
 
 ## A worker fails
 

@@ -536,7 +536,7 @@ A failed HTTP poll preserves the previous report.
 A successful response omitting a virtual worker's rank withdraws its report.
 Until the rank reports again, it adds no measured capacity, treats absent report metrics as zero, and still enforces local sends.
 Only a limit that also counts sends can hold a request.
-No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
+No request of another band is held, and default `--max-concurrent-requests -1` disables that outer bound beside a `scheduler` (an explicit positive bound still counts each held request).
 
 ## A prefill-decode pair
 
@@ -635,18 +635,17 @@ They work with a hold like this:
 | The gateway's mechanism | With a hold |
 |---|---|
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
-| The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
+| The request queue, `--queue-size` and `--queue-timeout-secs` | Bypassed under default `--max-concurrent-requests -1` unless `--rate-limit-tokens-per-second` is set; otherwise stays ahead of the hold, excluding ticket wait time from its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
 | The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
-A gateway alone refuses a spec whose schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
-That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
-Under a controller a scheduler's cap counts for all the gateways, so no gateway refuses a spec by it.
-Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
-It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
+Under default `--max-concurrent-requests -1`, the gateway disables its outer concurrency bound process-wide while any bound `scheduler` holds requests.
+With an explicit positive `--max-concurrent-requests`, a gateway alone refuses a spec whose schedulers' caps reach that bound.
+Under a controller a scheduler's cap is fleet-wide, so no gateway refuses a spec by it.
+With an explicit positive bound there, each gateway keeps fewer held requests than that limit, refusing the next with 429 `policy_hold_full` and `Retry-After: 1`.
 
-A standalone gateway keeps that same per-gateway limit on held and returning requests whenever `--max-concurrent-requests` is active.
+A standalone gateway keeps that same per-gateway limit on held and returning requests with an explicit positive `--max-concurrent-requests`.
 Each held request keeps its permit across its turn until placement, so a returning `first-fit` or `best-fit` turn waits past `size` without exhausting in-flight slots.
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.

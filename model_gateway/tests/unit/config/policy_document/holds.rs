@@ -99,6 +99,38 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
 }
 
 #[test]
+fn default_unset_concurrency_allows_deep_scheduler_while_explicit_enforces_bound() {
+    let default_bound = effective_max_concurrent_requests(-1).expect("default host bound");
+    let needed = (default_bound / usize::from(u16::MAX)) + 1;
+    let names: Vec<String> = (0..needed).map(|i| format!("q{i}")).collect();
+    let entries: Vec<(&str, Option<u16>)> = names
+        .iter()
+        .map(|name| (name.as_str(), Some(u16::MAX)))
+        .collect();
+    let deep = holding(&entries);
+
+    assert_eq!(
+        hosted(false, -1, &deep),
+        Ok(()),
+        "default -1 must not refuse a deep scheduler queue on small hosts"
+    );
+    assert_eq!(
+        hosted(true, -1, &deep),
+        refused("q0", "scheduler", "written", BESIDE_SCHEDULER)
+    );
+    let explicit = holding(&[("batch", Some(16))]);
+    assert_eq!(
+        hosted(false, 16, &explicit),
+        refused(
+            "batch",
+            "scheduler.size",
+            "unset (its queues' sizes sum to 16)",
+            HOLDS_REACH_IN_FLIGHT,
+        )
+    );
+}
+
+#[test]
 fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     let spec = |scheduled: bool| -> PolicySpec {
         let sched = if scheduled {

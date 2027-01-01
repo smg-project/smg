@@ -204,7 +204,8 @@ lru = { workspace = true }
 zip = "9.0"
 # The KV-index exactness tests run the mock engine's streams through the
 # relay's decoder and normalizer into the gateway's index.
-engine-servicer.workspace = true
+engine-servicer = { workspace = true, features = ["test-util"] }
+smg-grpc-client = { workspace = true, features = ["engine-port", "test-util"] }
 rmp-serde.workspace = true
 
 [lints]

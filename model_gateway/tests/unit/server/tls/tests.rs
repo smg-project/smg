@@ -1132,7 +1132,8 @@ async fn http2_connection_window_only_affects_the_data_listener() {
                 data: Router::new(),
                 admin: Some(Router::new()),
             };
-            let (data, admin) = serve_listeners(listeners, apps, mode(), mode(), &config).unwrap();
+            let (data, admin) =
+                serve_listeners(listeners, apps, mode(), mode(), &config, false).unwrap();
             let mut tasks = JoinSet::new();
             tasks.spawn(data);
             tasks.spawn(admin);

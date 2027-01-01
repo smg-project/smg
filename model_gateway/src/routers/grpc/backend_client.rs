@@ -30,8 +30,8 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     connection::engine::{
-        AdminAnswer, ConnectorDefault, EngineConnectError, EngineConnection, EngineConnector,
-        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        AdminAnswer, AdminResult, ConnectorDefault, EngineConnectError, EngineConnection,
+        EngineConnector, HealthAnswer, LoadRecordStream, LoadSource, RankSet, ZmqLink,
     },
     health::liveness,
     identity::{
@@ -409,6 +409,17 @@ impl EngineConnection for BackendClient {
             }
         };
         Ok(AdminAnswer { success, message })
+    }
+
+    async fn flush_cache_ranks(&self, timeout_s: f32, ok: &mut RankSet) -> AdminResult {
+        match self {
+            Self::Grpc(_) => self.flush_cache(timeout_s).await,
+            Self::Zmq(c) => {
+                let wait = flush_reply_wait(timeout_s);
+                let (success, message) = c.flush_cache_ranks(timeout_s, wait, ok).await?;
+                Ok(AdminAnswer { success, message })
+            }
+        }
     }
 
     async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
@@ -839,6 +850,10 @@ impl EngineConnection for Fronted {
 
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
         self.front.flush_cache(timeout_s).await
+    }
+
+    async fn flush_cache_ranks(&self, timeout_s: f32, ok: &mut RankSet) -> AdminResult {
+        self.front.flush_cache_ranks(timeout_s, ok).await
     }
 
     async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
@@ -2625,6 +2640,11 @@ pub(crate) mod tests {
             NoEngine.flush_cache(timeout_s).await
         }
 
+        async fn flush_cache_ranks(&self, timeout_s: f32, ok: &mut RankSet) -> AdminResult {
+            self.tell("flush_cache_ranks");
+            NoEngine.flush_cache_ranks(timeout_s, ok).await
+        }
+
         async fn start_profile(
             &self,
             options: &ProfileOptions,
@@ -2690,6 +2710,7 @@ pub(crate) mod tests {
         fronted.health_check().await.ok();
         fronted.get_loads().await.ok();
         fronted.flush_cache(1.0).await.ok();
+        fronted.flush_cache_ranks(1.0, &mut None).await.ok();
         fronted.start_profile(&ProfileOptions::default()).await.ok();
         fronted.stop_profile().await.ok();
         fronted.model_labels().await.ok();
@@ -2707,6 +2728,7 @@ pub(crate) mod tests {
                 "health_check",
                 "get_loads",
                 "flush_cache",
+                "flush_cache_ranks",
                 "start_profile",
                 "stop_profile",
                 "model_labels",
@@ -2809,7 +2831,7 @@ pub(crate) mod tests {
             sources.len()
         );
         for known in [
-            "integration/tests/api_tests.rs",
+            "integration/tests/http_api_suite.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
             "../bindings/python/src/lib.rs",

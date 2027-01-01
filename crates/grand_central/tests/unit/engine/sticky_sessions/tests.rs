@@ -1,6 +1,7 @@
 use super::*;
 
 mod claims;
+mod departed;
 mod expiry;
 #[cfg(debug_assertions)]
 mod invariants;
