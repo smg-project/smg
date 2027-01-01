@@ -98,11 +98,117 @@ pub(crate) fn states_failure(answer: &[u8]) -> bool {
     if !marks.into_iter().any(marked) {
         return false;
     }
-    let mut de = serde_json::Deserializer::from_slice(answer);
+    let mut de = Scan(answer, 128, false, [0; 30]);
     Shape::Top
         .deserialize(&mut de)
-        .and_then(|failed| de.end().map(|()| failed))
+        .and_then(|failed| ok(de.ws().is_none().then_some(failed)))
         .unwrap_or(true)
+}
+
+type Res<T> = Result<T, de::value::Error>;
+fn ok<T>(o: Option<T>) -> Res<T> {
+    o.ok_or_else(|| de::Error::custom(""))
+}
+fn hex(s: &mut &[u8]) -> Option<u16> {
+    *s = s.strip_prefix(b"\\u")?;
+    let w = s.split_off(..4).filter(|w| w[0].is_ascii_hexdigit())?;
+    u16::from_str_radix(std::str::from_utf8(w).ok()?, 16).ok()
+}
+/// Validates a JSON string in place, buffering up to 30 decoded UTF-8 bytes for key/value matching.
+fn scan_str<'b>(s: &mut &[u8], buf: &'b mut [u8; 30]) -> Option<&'b str> {
+    let (mut r, mut len, mut t) = (s.strip_prefix(b"\"")?, 0, [0; 4]);
+    loop {
+        let k = r.iter().position(|&b| b < 32 || b == b'"' || b == b'\\')?;
+        let x = if k > 0 {
+            std::str::from_utf8(r.split_off(..k)?).ok()?
+        } else if let Some(rest) = r.strip_prefix(b"\"") {
+            *s = rest;
+            return std::str::from_utf8(buf.get(..len).unwrap_or(b"*")).ok();
+        } else if let Some(p) = memchr::memchr(*r.strip_prefix(b"\\")?.first()?, b"\"\\/bfnrt") {
+            r = &r[2..];
+            &"\"\\/\x08\x0c\n\r\t"[p..=p]
+        } else {
+            let u = hex(&mut r)?;
+            let p = [u, if u >> 10 == 0x36 { hex(&mut r)? } else { 0 }];
+            char::decode_utf16(p).next()?.ok()?.encode_utf8(&mut t)
+        };
+        let d = buf.get_mut(len..len + x.len()).unwrap_or(&mut []);
+        d.copy_from_slice(&x.as_bytes()[..d.len()]);
+        len = (len + x.len()).min(31);
+    }
+}
+struct Scan<'a>(&'a [u8], u8, bool, [u8; 30]);
+impl<'a> Scan<'a> {
+    fn ws(&mut self) -> Option<u8> {
+        self.0 = &self.0[self.0.iter().take_while(|b| b" \n\t\r".contains(b)).count()..];
+        self.0.first().copied()
+    }
+    fn take<T: Deserialize<'a>>(&mut self) -> Res<()> {
+        let mut it = serde_json::Deserializer::from_slice(self.0).into_iter::<T>();
+        ok(it.next().and_then(Result::ok)).map(|_| self.0 = &self.0[it.byte_offset()..])
+    }
+    fn nest<T>(&mut self, o: u8, c: u8, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let s = ok((self.1 > 1 && self.ws() == Some(o)).then(|| &self.0[1..]))?;
+        let mut sub = Scan(s, self.1 - 1, true, [0; 30]);
+        let out = f(&mut sub)?;
+        ok((sub.ws() == Some(c)).then(|| self.0 = &sub.0[1..])).map(|()| out)
+    }
+    fn next<T: DeserializeSeed<'a>>(&mut self, c: u8, k: bool, s: T) -> Res<Option<T::Value>> {
+        let (b, r, f) = (ok(self.ws())?, self.0, std::mem::take(&mut self.2));
+        if b == c {
+            return Ok(None);
+        }
+        self.0 = ok(f.then_some(r).or_else(|| r.strip_prefix(b",")))?;
+        ok(self.ws().filter(|&b| b != c && (!k || b == b'"')))?;
+        s.deserialize(self).map(Some)
+    }
+}
+impl<'de> Deserializer<'de> for &mut Scan<'de> {
+    type Error = de::value::Error;
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        match ok(self.ws())? {
+            b'"' => ok(scan_str(&mut self.0, &mut self.3)).and_then(|s| v.visit_str(s)),
+            b'[' => self.deserialize_seq(v),
+            b'{' => self.deserialize_map(v),
+            b'n' => self.take::<Value>().and_then(|()| v.visit_unit()),
+            _ => self.take::<Value>().and_then(|()| v.visit_bool(true)),
+        }
+    }
+    fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        self.nest(b'[', b']', |s| v.visit_seq(s))
+    }
+    fn deserialize_map<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        self.nest(b'{', b'}', |s| v.visit_map(s))
+    }
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        match self.ws() {
+            Some(b'n') => self.take::<Value>().and_then(|()| v.visit_none()),
+            _ => v.visit_some(self),
+        }
+    }
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        self.take::<IgnoredAny>().and_then(|()| v.visit_unit())
+    }
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct tuple tuple_struct struct enum identifier
+    }
+}
+impl<'a> SeqAccess<'a> for Scan<'a> {
+    type Error = de::value::Error;
+    fn next_element_seed<T: DeserializeSeed<'a>>(&mut self, s: T) -> Res<Option<T::Value>> {
+        self.next(b']', false, s)
+    }
+}
+impl<'a> MapAccess<'a> for Scan<'a> {
+    type Error = de::value::Error;
+    fn next_key_seed<K: DeserializeSeed<'a>>(&mut self, s: K) -> Res<Option<K::Value>> {
+        self.next(b'}', true, s)
+    }
+    fn next_value_seed<V: DeserializeSeed<'a>>(&mut self, s: V) -> Res<V::Value> {
+        ok((self.ws() == Some(b':')).then(|| self.0 = &self.0[1..]))?;
+        s.deserialize(self)
+    }
 }
 
 /// Streamed JSON structure shapes for `states_failure`; `bool` means "states a failure".

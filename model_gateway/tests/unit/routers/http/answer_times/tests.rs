@@ -706,60 +706,274 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         assert_eq!(allocated, 0, "{name}: bytes states_failure allocated");
     }
 
-    // 100k-deep nesting stops at serde_json's depth-128 limit with fixed error allocation (no O(depth) growth).
+    // 100k-deep nesting stops at serde_json's depth-128 limit with 0 B heap allocation.
     assert!(states_failure(deep_error_100k.as_bytes()));
     let deep_allocated = bytes_allocated_during(|| {
         assert!(states_failure(deep_error_100k.as_bytes()));
     });
-    assert!(
-        deep_allocated <= 8192,
-        "deep_error_100k: allocated {deep_allocated} B (limit 8192 B)"
+    assert_eq!(
+        deep_allocated, 0,
+        "deep_error_100k: bytes states_failure allocated"
     );
 
-    // Escaped strings in checked fields and keys use serde_json's single reusable decode buffer:
-    // <= 2x body for leading escapes (below the reference's > 2x) and <= 4x for these trailing or
-    // repeated-escape fixtures (~5x general ceiling with allocator rounding), with no Value copy.
-    for (name, body, expected, factor) in [
-        ("128k_escaped_error", big_escaped_error.as_bytes(), true, 2),
+    let big_2mb_detail = format!(
+        r#"{{"finish_reason":{{"type":"stop","detail":"\n{}"}},"text":"error"}}"#,
+        "a".repeat(2 << 20)
+    );
+    let big_2mb_error = format!(r#"{{"error":"{}\n"}}"#, "a".repeat(2 << 20));
+    let big_2mb_bad_tail = format!(
+        r#"{{"finish_reason":{{"type":"stop","detail":"\n{}\ud800"}},"text":"error"}}"#,
+        "a".repeat(2 << 20)
+    );
+
+    // Escaped strings in checked fields, discarded details, and keys must validate in O(1) stack
+    // space with 0 B heap allocation regardless of escape placement or payload size.
+    for (name, body, expected) in [
+        ("128k_escaped_error", big_escaped_error.as_bytes(), true),
         (
             "128k_end_escaped_error",
             big_end_escaped_error.as_bytes(),
             true,
-            4,
         ),
         (
             "128k_multi_escaped_error",
             big_multi_escaped_error.as_bytes(),
             true,
-            4,
         ),
+        ("128k_escaped_detail", big_escaped_detail.as_bytes(), false),
+        ("128k_escaped_key", big_escaped_key.as_bytes(), false),
         (
-            "128k_escaped_detail",
-            big_escaped_detail.as_bytes(),
+            "three_escaped_fields",
+            three_escaped_fields.as_bytes(),
             false,
-            2,
         ),
-        ("128k_escaped_key", big_escaped_key.as_bytes(), false, 2),
+        ("2mb_escaped_detail", big_2mb_detail.as_bytes(), false),
+        ("2mb_escaped_error", big_2mb_error.as_bytes(), true),
+        ("2mb_escaped_bad_tail", big_2mb_bad_tail.as_bytes(), true),
     ] {
         assert_eq!(states_failure(body), expected, "{name}");
         let allocated = bytes_allocated_during(|| {
             assert_eq!(states_failure(body), expected, "{name}");
         });
-        let bound = (body.len() as u64) * factor;
-        assert!(
-            allocated <= bound,
-            "{name}: allocated {allocated} B (decode-buffer bound {bound} B)"
-        );
+        assert_eq!(allocated, 0, "{name}: bytes states_failure allocated");
+    }
+}
+
+#[test]
+fn states_failure_matches_reference_on_escaped_strings_and_fuzz() {
+    let pad40 = "a".repeat(40);
+    let pad128k = "a".repeat(128 << 10);
+    let mut byte_cases: Vec<Vec<u8>> = [
+        // Escaped keys and target values (including 30-byte sentinel vs 31-byte non-sentinel).
+        r#"{"\u0065rror":"x"}"#,
+        r#"{"err\u006fr":"x"}"#,
+        r#"{"\u0065rror":"\u0000"}"#,
+        r#"{"\u0065rror":"\n"}"#,
+        r#"{"\u0065rror":"\uD83D\uDE00"}"#,
+        r#"{"\u0066inish_reason":"\u0061bort"}"#,
+        r#"{"\u006deta_info":{"\u0065rror":"x"}}"#,
+        r#"{"\u0063hoices":[{"\u0066inish_reason":"fai\u006ced"}]}"#,
+        r#"{"\u006fbject":"\u0065\u0072\u0072\u006f\u0072"}"#,
+        r#"{"\u0074ype":"er\u0072or"}"#,
+        r#"{"object":"\u0065rrorx","text":"error"}"#,
+        r#"{"object":{"\u0024serde_json::private::RawValue":"\"error\""},"text":"error"}"#,
+        r#"{"object":{"\u0024serde_json::private::RawValue!":"\"error\""},"text":"error"}"#,
+        r#"{"object":{"$serde_json::private::RawValu\u0065":"\"error\""},"text":"error"}"#,
+        // All RFC 8259 simple escapes, BMP escapes, and surrogate pairs (including 30-byte boundary).
+        r#"{"finish_reason":{"type":"stop","detail":"\"\\\/\b\f\n\r\t"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u0000\u001f\u007f\u00e9\ud7ff\ue000\uffff"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\uDC00\uD83D\uDE00\uDBFF\uDFFF"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"12345678901234567890123456\uD83D\uDE00"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"1234567890123456789012345678\uD83D\uDE00"},"text":"error"}"#,
+        // Invalid escapes, truncated escapes, invalid hex digits (including signed `+`/`-`).
+        r#"{"finish_reason":{"type":"stop","detail":"\a"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\0"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\'"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\U0065"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\ "},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u1"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u12"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u123"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u123g"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u+041"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u-041"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\u 041"},"text":"error"}"#,
+        "{\"error\":\"\\",
+        "{\"\\u0065rror\":\"\\",
+        // Lone high and low surrogates in keys and values.
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uDBFF"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uDC00"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uDFFF"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800a"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\n"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\\"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\u"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\u123"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\u0041"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\uD800"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\uD800\uDC00"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uD800\uE000"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uDC00\uD800"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\uDC00\uDC00"},"text":"error"}"#,
+        r#"{"\uD800":1,"text":"error"}"#,
+        r#"{"\uDC00":1,"text":"error"}"#,
+        // Structural, comma, whitespace, and number edge cases.
+        r#"{"error":null,}"#,
+        r#"{"error":[1,]}"#,
+        r#"{"error":[,]}"#,
+        r#"{,"text":"error"}"#,
+        r#"{"text":"error" "a":1}"#,
+        r#"{"meta_info":nullx,"text":"error"}"#,
+        r#"{"meta_info":null"a","text":"error"}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1.7976931348623157e308}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1.7976931348623159e308}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":0e9999999999999}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1e-9999999999999}}"#,
+        r#"{"error":-0}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":00}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1.}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1e}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1e+}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":123"a"}}"#,
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":123true}}"#,
+    ]
+    .into_iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+
+    // Past-buffer (> 30 B and 128 KiB) malformed tails must still be rejected.
+    for pad in [&pad40, &pad128k] {
+        for tail in [r"\ud800", r"\udc00", r"\x", r"\u12", r"\u+041"] {
+            byte_cases.push(
+                format!(
+                    r#"{{"finish_reason":{{"type":"stop","detail":"\n{pad}{tail}"}},"text":"error"}}"#
+                )
+                .into_bytes(),
+            );
+            byte_cases.push(format!(r#"{{"\n{pad}{tail}":1,"text":"error"}}"#).into_bytes());
+        }
     }
 
-    // The single decode buffer is reused across multiple escaped fields in one body (< 1x body).
-    assert!(!states_failure(three_escaped_fields.as_bytes()));
-    let reused_allocated = bytes_allocated_during(|| {
-        assert!(!states_failure(three_escaped_fields.as_bytes()));
-    });
-    assert!(
-        reused_allocated < three_escaped_fields.len() as u64,
-        "three_escaped_fields: allocated {reused_allocated} B (expected reuse below {} B)",
-        three_escaped_fields.len()
+    // Every unescaped control byte 0x00..=0x1F is rejected; 0x20 and 0x7F are accepted.
+    for b in 0u8..=0x20 {
+        let mut v = br#"{"finish_reason":{"type":"stop","detail":"abc"#.to_vec();
+        v.push(b);
+        v.extend_from_slice(br#""},"text":"error"}"#);
+        byte_cases.push(v);
+    }
+    byte_cases.push(
+        b"{\"finish_reason\":{\"type\":\"stop\",\"detail\":\"a\x7fb\"},\"text\":\"error\"}"
+            .to_vec(),
     );
+    byte_cases.push(b"{\"text\":\"error\"}\x0c".to_vec());
+    byte_cases.push(b"{\"text\":\"error\"}\x0b".to_vec());
+
+    // Invalid UTF-8 sequences inside checked values and keys (including truncated before `\` and `"`).
+    for bad_utf8 in [
+        &b"\x80"[..],
+        b"\xc0\xaf",
+        b"\xed\xa0\x80",
+        b"\xf4\x90\x80\x80",
+        b"\xc3\\n",
+        b"\xe2\x82\\n",
+        b"\xf0\x9f\x98\\n",
+        b"\xc3",
+        b"\xff",
+    ] {
+        let mut val_case = br#"{"finish_reason":{"type":"stop","detail":"\n"#.to_vec();
+        val_case.extend_from_slice(pad40.as_bytes());
+        val_case.extend_from_slice(bad_utf8);
+        val_case.extend_from_slice(br#""},"text":"error"}"#);
+        byte_cases.push(val_case);
+
+        let mut key_case = br#"{"\n"#.to_vec();
+        key_case.extend_from_slice(pad40.as_bytes());
+        key_case.extend_from_slice(bad_utf8);
+        key_case.extend_from_slice(br#"":1,"text":"error"}"#);
+        byte_cases.push(key_case);
+    }
+
+    // Deterministic differential fuzzing across synthesized JSON shapes, escapes, and truncations.
+    let keys = [
+        r#""error""#,
+        r#""\u0065rror""#,
+        r#""object""#,
+        r#""\u006fbject""#,
+        r#""type""#,
+        r#""\u0074ype""#,
+        r#""finish_reason""#,
+        r#""\u0066inish_reason""#,
+        r#""meta_info""#,
+        r#""choices""#,
+        r#""other""#,
+        r#""\nlong_escaped_key_past_thirty_bytes_0123456789""#,
+    ];
+    let vals = [
+        "null",
+        "true",
+        "false",
+        "0",
+        "-1",
+        "1.5",
+        "1e400",
+        r#""""#,
+        r#""error""#,
+        r#""\u0065rror""#,
+        r#""abort""#,
+        r#""fai\u006ced""#,
+        r#""stop""#,
+        r#""\n\t\r\"\\\/\b\f""#,
+        r#""\uD83D\uDE00""#,
+        r#""\uD800""#,
+        r#""\uDC00""#,
+        r#""\x""#,
+        r#""\n0123456789012345678901234567890123456789""#,
+        "[]",
+        "{}",
+        r#"{"type":"stop","d":"\n0123456789012345678901234567890123456789"}"#,
+        r#"{"\u0074ype":"\u0061bort"}"#,
+        r#"[{"finish_reason":"stop"}]"#,
+    ];
+    let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for _ in 0..500 {
+        let k1 = keys[next() % keys.len()];
+        let v1 = vals[next() % vals.len()];
+        let k2 = keys[next() % keys.len()];
+        let v2 = vals[next() % vals.len()];
+        if (k1 == r#""meta_info""# && v1 == "[]") || (k2 == r#""meta_info""# && v2 == "[]") {
+            continue;
+        }
+        let body = match next() % 5 {
+            0 => format!(r#"{{{k1}:{v1},"note":"error"}}"#),
+            1 => format!(r#"{{{k1}:{v1},{k2}:{v2},"note":"error"}}"#),
+            2 => format!(r#"[{{{k1}:{v1}}},{{{k2}:{v2},"note":"error"}}]"#),
+            3 => format!(r#"{{"meta_info":{{{k1}:{v1}}},"note":"error"}}"#),
+            _ => {
+                let s = format!(r#"{{{k1}:{v1},{k2}:{v2},"note":"error"}}"#);
+                let cut = 1 + (next() % s.len());
+                s[..cut].to_owned()
+            }
+        };
+        byte_cases.push(body.into_bytes());
+    }
+
+    for (idx, body) in byte_cases.iter().enumerate() {
+        let got = states_failure(body);
+        let expected = reference_states_failure(body);
+        let preview = String::from_utf8_lossy(&body[..body.len().min(120)]);
+        assert_eq!(
+            got,
+            expected,
+            "case {idx} disagreed (len={}): {preview}",
+            body.len()
+        );
+    }
 }
