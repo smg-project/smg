@@ -22,8 +22,13 @@ use engine_servicer::{
 };
 use engine_zmq_client::{
     codec::OpaqueValue,
-    mock_engine::{connect_to_frontend, default_ready_response},
-    protocol::handshake::EngineCoreReadyResponse,
+    mock_engine::{connect_to_frontend, default_ready_response, EngineInbound},
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::output::{
+            EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        },
+    },
     EngineId,
 };
 use futures::{
@@ -903,6 +908,9 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
     for engine in &engines {
         assert_eq!(engine.init.parallel_config, parallel_config);
     }
+    let mut engines = engines.into_iter();
+    let (mut rank0_in, mut rank0_out) = engines.next().expect("rank 0").split();
+    let (mut rank1_in, mut rank1_out) = engines.next().expect("rank 1").split();
     timed("engine ready", async {
         while !handle.engine_ready() {
             tokio::task::yield_now().await;
@@ -912,7 +920,30 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
     assert_eq!(handle.last_error(), None);
 
     let client = timed("connect vllm", connect_vllm(incoming_tx.clone())).await;
-    let health = timed("health check", client.health_check()).await;
+    let (health, ()) = tokio::join!(
+        timed("health check", client.health_check()),
+        timed("answer health probe", async {
+            let (rank, out, inbound) = tokio::select! {
+                inbound = rank0_in.recv() => (0u32, &mut rank0_out, inbound),
+                inbound = rank1_in.recv() => (1u32, &mut rank1_out, inbound),
+            };
+            let EngineInbound::Add(probe) = inbound.expect("probe add") else {
+                panic!("expected Add");
+            };
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: rank,
+                outputs: vec![EngineCoreOutput {
+                    request_id: probe.request_id.clone().into(),
+                    new_token_ids: vec![7],
+                    finish_reason: Some(EngineCoreFinishReason::Length),
+                    ..Default::default()
+                }],
+                finished_requests: Some(BTreeSet::from([probe.request_id])),
+                ..Default::default()
+            });
+            out.send_outputs(&batch).await.expect("probe output");
+        }),
+    );
     assert!(health.expect("health check").healthy);
     let mut stream = timed("subscribe", client.subscribe_kv_events_with_load_records(0))
         .await

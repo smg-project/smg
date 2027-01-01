@@ -51,7 +51,6 @@ use crate::{
 pub(crate) const SERVICE_NAME: &str = "vllm.grpc.engine.VllmEngine";
 pub(crate) const SERVER_TYPE: &str = "vllm-grpc";
 const WIRE: &str = "vllm";
-const HEALTHY: &str = "Health";
 
 /// What `GetModelInfo` reports.
 #[derive(Debug, Clone, Default)]
