@@ -28,10 +28,8 @@ ROUND_ROBIN_ROW = (
     '"round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin"'
 )
 
-# A spec with a hold: an admission under ``enforce``. A gateway takes it.
+# A spec with a hold: a written scheduler always enforces. A gateway takes it.
 HOLDING = """apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -44,7 +42,6 @@ admissions:
         - limit: 4
           metrics: [{ name: load.queued }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -120,6 +117,113 @@ def test_the_print_is_the_document_alone(printed):
     assert document["profiles"] and document["bindings"]
 
 
+@pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
+def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, interval_ms):
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_protection=True,
+        load_monitor_interval_ms=interval_ms,
+    )
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
+    assert len(limits) == 2
+    assert all("reopen_at_percent" not in limit for limit in limits)
+
+
+def test_printed_spec_tells_stated_thresholds_from_omitted(capfd):
+    for kwargs, expected in [
+        ({}, []),
+        ({"worker_overload_waiting_requests": 8}, ["load.queued"]),
+        ({"worker_overload_token_usage": 0.8}, ["load.active_kv_permille"]),
+        ({"worker_overload_protection": True}, ["load.queued", "load.active_kv_permille"]),
+    ]:
+        _Router(worker_urls=[], print_policy_spec=True, **kwargs).start()
+        document = yaml.safe_load(capfd.readouterr().out)
+        if not expected:
+            assert not document.get("admissions"), kwargs
+            assert document["bindings"][0]["overload"]["enabled"] is False
+        else:
+            limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
+            assert [entry["metrics"][0]["name"] for entry in limits] == expected, kwargs
+
+
+def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_protection=False,
+    )
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    assert not document.get("admissions")
+    assert document["bindings"]
+    for binding in document["bindings"]:
+        assert binding["overload"]["enabled"] is False
+        assert "admission" not in binding
+
+
+def test_explicit_none_disables_individual_signal_on_pd(capfd):
+    from smg.router import Router
+    from smg.router_args import RouterArgs
+
+    pd = {
+        "worker_urls": [],
+        "pd_disaggregation": True,
+        "prefill_urls": [("http://p:8000", None)],
+        "decode_urls": ["http://d:8000"],
+        "print_policy_spec": True,
+    }
+    for kwargs, expected_metrics in [
+        ({}, ["load.queued", "load.active_kv_permille"]),
+        ({"worker_overload_waiting_requests": None}, ["load.active_kv_permille"]),
+        ({"worker_overload_token_usage": None}, ["load.queued"]),
+        (
+            {
+                "worker_overload_waiting_requests": None,
+                "worker_overload_token_usage": None,
+            },
+            [],
+        ),
+    ]:
+        _Router(**pd, **kwargs).start()
+        document = yaml.safe_load(capfd.readouterr().out)
+        if not expected_metrics:
+            assert not document.get("admissions"), kwargs
+            assert all(b["overload"]["enabled"] is False for b in document["bindings"]), kwargs
+        else:
+            limits = document["admissions"]["worker_load_pd_pair"]["load_limits"]["prefill"]
+            assert [entry["metrics"][0]["name"] for entry in limits] == expected_metrics, kwargs
+
+    Router.from_args(RouterArgs(**pd, worker_overload_waiting_requests=None)).start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    limits = document["admissions"]["worker_load_pd_pair"]["load_limits"]["prefill"]
+    assert [entry["metrics"][0]["name"] for entry in limits] == ["load.active_kv_permille"]
+
+
+def test_print_shed_only_warns_on_stderr_and_keeps_stdout_yaml_only(capfd):
+    _Router(worker_urls=[], print_policy_spec=True, worker_overload_shed=True).start()
+    captured = capfd.readouterr()
+    document = yaml.safe_load(captured.out)
+    assert not document.get("admissions")
+    assert document["bindings"][0]["overload"] == {
+        "enabled": False,
+        "shed_when_all_vetoed": True,
+    }
+    assert "WARNING: Grand Central: --worker-overload-shed" in captured.err
+
+    _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_shed=True,
+        worker_overload_protection=True,
+    ).start()
+    protected = capfd.readouterr()
+    assert yaml.safe_load(protected.out)["admissions"]["worker_load_single"]
+    assert protected.err == ""
+
+
 def test_the_print_holds_the_schedulers_default_cap():
     # A start caps every tenant at the default class: the print states that cap.
     line = [*WORKER, "--policy", "round_robin", "--priority-scheduler-default-max-class"]
@@ -171,10 +275,11 @@ def test_a_warning_of_a_start_is_a_warning_row_on_stderr(printed, spec):
     assert answer.returncode == 0, answer.stderr
     assert answer.stdout == passes(path, ROUND_ROBIN_ROW)
     rows = [row for row in answer.stderr.splitlines() if row.startswith("WARNING: ")]
-    assert len(rows) == 1, answer.stderr
+    assert len(rows) == 2, answer.stderr
     assert rows[0].startswith(
         "WARNING: Grand Central: the policy spec in force binds no plan for the requests"
     )
+    assert rows[1].endswith("gateway ignores bindings[0].overload.enabled")
 
 
 def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):

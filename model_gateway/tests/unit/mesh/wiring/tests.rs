@@ -11,9 +11,14 @@ use tokio::time::sleep;
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig, policies::SelectWorkerInfo,
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    config::types::PolicyConfig,
+    policies::SelectWorkerInfo,
+    routers::{
+        common::placement::tests::engine_registry, grpc::backend_client::BasicWorkerBuilder,
+    },
 };
+
+mod shared_prefixes;
 
 fn empty_cluster_state() -> ClusterState {
     Arc::new(RwLock::new(BTreeMap::new()))
@@ -25,7 +30,7 @@ fn started(mesh: &MeshKV) -> Arc<MeshAdapters> {
         "node-a".into(),
         Arc::new(WorkerRegistry::new()),
         empty_cluster_state(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(engine_registry()),
     )
 }
 
@@ -38,12 +43,9 @@ async fn start_wires_worker_inbound_end_to_end() {
         "node-a".into(),
         registry.clone(),
         empty_cluster_state(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(engine_registry()),
     );
 
-    // A put through the adapter echoes back through the namespace
-    // subscription, exercising the registered prefix and the live
-    // inbound loop end to end.
     let state = WorkerState {
         worker_id: "w1".into(),
         model_id: "llama-3".into(),
@@ -66,7 +68,7 @@ async fn start_wires_worker_inbound_end_to_end() {
 }
 
 #[tokio::test]
-async fn tree_adapter_registers_and_flips_populate_flag() {
+async fn classic_tree_adapter_registers_and_flips_populate_flag() {
     let mesh = MeshKV::new("node-a".into());
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let _adapters = MeshAdapters::start(
@@ -77,8 +79,6 @@ async fn tree_adapter_registers_and_flips_populate_flag() {
         policy_registry.clone(),
     );
 
-    // A fresh model → policy created on demand should inherit the
-    // adapter + populate flag from the registry.
     let policy = policy_registry.get_policy_or_default("llama-3");
     let cache_aware = as_cache_aware(policy.as_ref()).expect("cache_aware default policy");
     assert!(
@@ -121,8 +121,13 @@ async fn peer_list_reports_alive_only() {
             },
         ),
     ])));
+    let members = smg_mesh::MemberTable::new(Arc::clone(&state), "node-a");
     let peers = ClusterStatePeerList::new(state, "node-a".into());
-    assert_eq!(peers.alive_peers(), vec!["node-b".to_string()]);
+    for (pod, socket) in [("router-0", "127.0.0.1:9001"), ("node-d", "127.0.0.1:9003")] {
+        let (_, discovery) = members.pod_ready(pod, socket.into()).expect("probe target");
+        assert_eq!(discovery.status(), NodeStatus::Alive);
+        assert_eq!(peers.alive_peers(), ["node-b"], "{pod}");
+    }
 }
 
 #[tokio::test]
@@ -137,14 +142,9 @@ fn cache_aware_policy_config() -> PolicyConfig {
     PolicyConfig::cache_aware(0.5, 32, 1.5, 60, 128)
 }
 
-/// The atomic setter must reach model policies that already exist
-/// before wiring runs — not just future-created ones. Regression
-/// guard for the propagation path in `set_mesh_tree_sync`.
 #[tokio::test]
-async fn start_propagates_to_preexisting_model_policies() {
+async fn classic_start_propagates_to_preexisting_model_policies() {
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
-    // Create a per-model cache-aware policy BEFORE wiring runs, so
-    // it lives in `model_policies` at attach time.
     let preexisting = policy_registry.get_policy_or_default("qwen2");
     let cache_aware = as_cache_aware(preexisting.as_ref()).expect("cache_aware model policy");
     assert!(
@@ -167,11 +167,8 @@ async fn start_propagates_to_preexisting_model_policies() {
     );
 }
 
-/// `set_mesh_tree_sync(None)` must undo both flips atomically so
-/// the hot path stops emitting deltas and stops populating the
-/// index — otherwise we'd keep growing an index nothing reads.
 #[tokio::test]
-async fn detach_clears_populate_flag() {
+async fn classic_detach_clears_populate_flag() {
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let mesh = MeshKV::new("node-a".into());
     let _adapters = MeshAdapters::start(
@@ -192,13 +189,8 @@ async fn detach_clears_populate_flag() {
     );
 }
 
-/// Every producer-side hash-index write must publish a matching
-/// `TreeDelta` — this is what closes #1578. Deleting either
-/// `sync_local_insert` call at the two `select_worker_*` sites
-/// makes this test fail (the pending buffer stays empty on the
-/// exercised branch), which is the regression guard we lacked.
 #[tokio::test]
-async fn producer_hook_publishes_delta_on_select_worker() {
+async fn classic_producer_hook_publishes_delta_on_select_worker() {
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let mesh = MeshKV::new("node-a".into());
     let adapters = MeshAdapters::start(
@@ -209,9 +201,8 @@ async fn producer_hook_publishes_delta_on_select_worker() {
         policy_registry.clone(),
     );
 
-    // Workers with no model_id → select_worker derives
-    // UNKNOWN_MODEL_ID; assert on the same bucket the delta
-    // lands under.
+    // Workers with no model_id make select_worker derive UNKNOWN_MODEL_ID; assert on the same
+    // bucket the delta lands under.
     let workers: Vec<Arc<dyn Worker>> = vec![
         Arc::new(
             BasicWorkerBuilder::new("http://w1:8000")
@@ -238,8 +229,6 @@ async fn producer_hook_publishes_delta_on_select_worker() {
         "no delta should be pending before any request",
     );
 
-    // Drive a string request — populates the string tree and
-    // must call `sync_local_insert`.
     let _ = policy.select_worker(
         &workers,
         &SelectWorkerInfo {
@@ -255,8 +244,6 @@ async fn producer_hook_publishes_delta_on_select_worker() {
         "string select_worker must publish at least one TreeDelta (got {after_string})",
     );
 
-    // Drive a token request — populates the token tree and
-    // must call `sync_local_insert` on the other branch.
     let tokens: Vec<u32> = (0..32).collect();
     let _ = policy.select_worker(
         &workers,
@@ -281,7 +268,7 @@ async fn producer_hook_publishes_delta_on_select_worker() {
 /// cannot distinguish "delta legitimately unknown" from "no
 /// policy on this node" and drives spurious repair traffic.
 #[tokio::test]
-async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
+async fn classic_bridge_returns_fallbacks_when_no_cache_aware_policy() {
     use crate::mesh::adapters::tree_sync::TreeRepairPage;
 
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
@@ -305,6 +292,7 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
         entries: Vec::new(),
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(
         handle.apply_repair_page(&page),
@@ -313,21 +301,15 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
     );
 }
 
-/// A cache-aware default policy (no per-model entry, no PD roles)
-/// must be reachable through the bridge — that's the shape a
-/// single-model non-PD deployment has, and the fallback CodeRabbit
-/// flagged as missing.
 #[tokio::test]
-async fn bridge_dispatches_through_default_policy() {
+async fn classic_bridge_dispatches_through_default_policy() {
     use kv_index::hash_node_path;
 
     use crate::mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage};
 
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
-    // Do NOT touch `get_policy_or_default("m")` — we want the
-    // default policy path, not a per-model entry. Seed the default
-    // policy's string tree through a repair page (the path with its
-    // hash) so `apply_known_remote_insert` has something to resolve.
+    // Do NOT call `get_policy_or_default(UNKNOWN_MODEL_ID)`: the test needs the default policy
+    // path, not a per-model entry.
     let default_policy = policy_registry.get_default_policy();
     let cache_aware =
         as_cache_aware(default_policy.as_ref()).expect("default policy is cache-aware");
@@ -344,6 +326,7 @@ async fn bridge_dispatches_through_default_policy() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(cache_aware.apply_repair_page(&seed), 1);
 
@@ -358,10 +341,6 @@ async fn bridge_dispatches_through_default_policy() {
         "bridge must reach default_policy for models without a per-model entry",
     );
 
-    // apply_repair_page over the same model should reach the
-    // default policy too — empty page trivially returns 0
-    // entries applied, but the fact that it does not panic
-    // proves the chain walked.
     let page = TreeRepairPage {
         session_id: uuid::Uuid::nil(),
         model_id: UNKNOWN_MODEL_ID.into(),
@@ -370,6 +349,7 @@ async fn bridge_dispatches_through_default_policy() {
         entries: Vec::new(),
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
 }

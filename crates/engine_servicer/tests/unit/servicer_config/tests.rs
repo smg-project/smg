@@ -10,9 +10,6 @@ fn valid() -> ServicerConfig {
     ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "tcp://127.0.0.1:1")
 }
 
-/// What a lifecycle owner gets when it says nothing beyond the endpoints:
-/// one engine, no tokenizer directory, the crate's start-up bounds and
-/// its engine-silence bound.
 #[test]
 fn a_new_config_keeps_the_endpoints_and_carries_the_crate_defaults() {
     let config = valid();
@@ -48,8 +45,6 @@ fn a_new_config_keeps_the_endpoints_and_carries_the_crate_defaults() {
     config.validate().expect("the defaults are valid");
 }
 
-/// No prefill allowance (`0` tokens per second) is a valid choice: the
-/// bound is then the silence window alone.
 #[test]
 fn no_prefill_allowance_is_valid() {
     let mut config = valid();
@@ -57,8 +52,6 @@ fn no_prefill_allowance_is_valid() {
     config.validate().expect("valid");
 }
 
-/// A metrics listener is opt-in: a `host:port` of its own, on a port
-/// other than the gRPC one (two ephemeral ports are two ports).
 #[test]
 fn a_metrics_bind_address_is_optional_and_its_own() {
     let mut config = valid();
@@ -68,8 +61,6 @@ fn a_metrics_bind_address_is_optional_and_its_own() {
     config.validate().expect("valid");
 }
 
-/// An IPC handshake endpoint (the tests' choice) and no ceiling are valid
-/// too.
 #[test]
 fn an_ipc_handshake_and_no_ceiling_are_valid() {
     let mut config = valid();
@@ -78,8 +69,6 @@ fn an_ipc_handshake_and_no_ceiling_are_valid() {
     config.validate().expect("valid");
 }
 
-/// Each check refuses with the message that names its field, the texts
-/// the lifecycle owner shows as they were.
 #[test]
 fn validate_names_the_field_at_fault() {
     let refusal = |config: ServicerConfig| match config.validate() {
@@ -148,10 +137,6 @@ fn validate_names_the_field_at_fault() {
     );
 }
 
-/// A `tcp://<host>:<port>` base serves engines on other hosts: the handshake
-/// binds at that same address and the data plane binds ephemeral ports on
-/// `<host>`. Wildcards, port 0, userinfo, and a mismatched `handshake_address`
-/// are refused before anything binds.
 #[test]
 fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
     for address in [
@@ -191,4 +176,88 @@ fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
             "expected {invalid_tcp} to be rejected"
         );
     }
+}
+
+#[test]
+fn ipc_endpoints_with_empty_paths_or_reserved_smg_names_are_rejected() {
+    for invalid_base in [
+        "ipc://",
+        "ipc:///tmp/.smg-engine",
+        "ipc:///tmp/.smg",
+        "ipc:///tmp/.smg-",
+    ] {
+        let config = ServicerConfig::new("127.0.0.1:0", invalid_base, "tcp://127.0.0.1:1");
+        assert!(
+            matches!(config.validate(), Err(ServicerError::InvalidConfig(_))),
+            "expected base {invalid_base} to be rejected"
+        );
+    }
+    for invalid_hs in ["ipc://", "ipc:///tmp/.smg-handshake"] {
+        let config = ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", invalid_hs);
+        assert!(
+            matches!(config.validate(), Err(ServicerError::InvalidConfig(_))),
+            "expected handshake {invalid_hs} to be rejected"
+        );
+    }
+    let allowed = ServicerConfig::new(
+        "127.0.0.1:0",
+        "ipc:///tmp/.smg-dir/engine",
+        "ipc:///tmp/.smg-dir/handshake",
+    );
+    allowed.validate().expect("parent directory name is free");
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_endpoints_without_side_name_room_in_sun_path_are_rejected() {
+    use std::os::unix::net::SocketAddr;
+
+    let max_hsock = (1..200)
+        .map(|n| format!("/{}/hsock", "d".repeat(n)))
+        .take_while(|p| SocketAddr::from_pathname(p).is_ok())
+        .last()
+        .unwrap();
+    let cfg = ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", format!("ipc://{max_hsock}"));
+    assert!(
+        matches!(cfg.validate(), Err(ServicerError::InvalidConfig(_))),
+        "max-length 5-byte hsock leaves no room for .smg-?"
+    );
+
+    let fit_hsock = max_hsock.replacen("/d", "/", 1);
+    ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", format!("ipc://{fit_hsock}"))
+        .validate()
+        .expect("1 byte shorter fits .smg-?");
+
+    let fit_6 = fit_hsock.replace("hsock", "h.sock");
+    ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", format!("ipc://{fit_6}"))
+        .validate()
+        .expect("max-length 6-byte name fits .smg-?");
+
+    let root_hs = ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", "ipc:///");
+    assert!(matches!(
+        root_hs.validate(),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+
+    let max_base = (1..200)
+        .map(|n| format!("/{}/e", "d".repeat(n)))
+        .take_while(|b| SocketAddr::from_pathname(format!("{b}-out.sock")).is_ok())
+        .last()
+        .unwrap();
+    ServicerConfig::new(
+        "127.0.0.1:0",
+        format!("ipc://{max_base}"),
+        "tcp://127.0.0.1:1",
+    )
+    .validate()
+    .expect("exact max -out.sock fits");
+    let over_base = ServicerConfig::new(
+        "127.0.0.1:0",
+        format!("ipc://{max_base}x"),
+        "tcp://127.0.0.1:1",
+    );
+    assert!(matches!(
+        over_base.validate(),
+        Err(ServicerError::InvalidConfig(_))
+    ));
 }

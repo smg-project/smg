@@ -84,11 +84,18 @@ impl ProxyRequest {
     }
 }
 
-/// JSON when the content type says JSON and the bytes parse; otherwise text,
-/// capped at `BODY_CAP`. When `truncated_by_read` is true, the bytes were
-/// already cut off while reading the response stream, so JSON parsing is
-/// skipped (the bytes are not valid JSON by construction) and the result is
-/// always reported truncated.
+fn is_json_media_type(ct: &str) -> bool {
+    let (_, s) = match ct.split(';').next().unwrap_or("").trim().split_once('/') {
+        Some(p) if !p.0.is_empty() && !p.1.contains('/') => p,
+        _ => return false,
+    };
+    let suf = s.rsplit_once('+');
+    s.eq_ignore_ascii_case("json")
+        || suf.is_some_and(|(b, x)| !b.is_empty() && x.eq_ignore_ascii_case("json"))
+}
+
+/// When `truncated_by_read` is true the bytes were cut off while reading, so JSON parsing is
+/// skipped and the result is always reported truncated.
 pub(crate) fn parse_body(
     content_type: Option<&HeaderValue>,
     bytes: &[u8],
@@ -102,7 +109,7 @@ pub(crate) fn parse_body(
     }
     let is_json = content_type
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("json"));
+        .is_some_and(is_json_media_type);
     if is_json {
         if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
             return (v, false);
@@ -116,7 +123,6 @@ pub(crate) fn parse_body(
     )
 }
 
-/// The worker has nowhere to send control calls, or nothing to send them with.
 fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     RlError::NoControlEndpoint {
         worker_id: worker.id.clone(),
@@ -141,6 +147,43 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.control_dial_url == live.control_dial_url
 }
 
+struct FlushFlag(Option<Value>);
+
+impl<'de> serde::Deserialize<'de> for FlushFlag {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlushFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<FlushFlag, A::Error> {
+                let mut flush = None;
+                while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if k == "flush_cache" {
+                        flush = Some(m.next_value()?);
+                    } else {
+                        let _ = m.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(FlushFlag(flush))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
+    req.path == "flush_cache"
+        || (req.method == Method::POST
+            && req.path.starts_with("update_weights_")
+            && !req.path.contains('/')
+            && (req.body.is_empty()
+                || serde_json::from_slice::<FlushFlag>(&req.body)
+                    .is_ok_and(|f| f.0 != Some(Value::Bool(false)))))
+}
+
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
 /// 4xx/5xx is a successful proxy with that status in the outcome.
 pub async fn call_worker(
@@ -148,24 +191,26 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
-    call_worker_matching(state, worker, req, None).await
+    let outcome = call_worker_matching(state, worker, req, None).await?;
+    if flushes_cache(req) && outcome.is_success() && outcome.body["success"] != false {
+        let dp = worker.is_dp_aware.then(|| worker.base_url.clone());
+        state
+            .finish_flush(vec![(worker.id.clone(), worker.url.clone(), dp)])
+            .await;
+    }
+    Ok(outcome)
 }
 
-/// [`call_worker`] with an optional fan-out [`Selector`] re-evaluated against
-/// the live worker at concurrency-slot admission so selector-dependent health
-/// transitions (such as `health=ready` -> `draining`) are rejected while
-/// unrelated health changes on non-health selectors (such as `engine=sglang`
-/// moving `NotReady` -> `Ready`) still succeed.
+/// The selector is re-evaluated against the live worker at slot admission, so selector-dependent
+/// health transitions are rejected and unrelated health changes still succeed.
 pub(crate) async fn call_worker_matching(
     state: &RlState,
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
     selector: Option<&Selector>,
 ) -> Result<RlCallOutcome, RlError> {
-    // Re-read the worker from the live view at concurrency-slot admission so
-    // queued fan-out calls never send through a stale TLS policy or redirect
-    // to a worker whose endpoint, labels, or selector match changed while
-    // waiting in line.
+    // Re-read the worker at concurrency-slot admission so queued fan-out calls never use a stale
+    // TLS policy or a worker whose endpoint, labels or selector match changed.
     let live = state.view.get(&worker.id).ok_or_else(|| {
         no_control_endpoint(
             worker,
@@ -204,9 +249,8 @@ pub(crate) async fn call_worker_matching(
     })?;
     let dial_base = worker.control_dial_url.as_deref().unwrap_or(control_url);
     let url = req.url_for(dial_base);
-    // The worker's client carries the gateway's request timeout; a refit
-    // can outlive it, so the control deadline is set per request, as the
-    // gateway's own flush/profile admin calls do.
+    // The worker's client carries the gateway's request timeout, which a refit can outlive, so the
+    // control deadline is set per request.
     let mut builder = client
         .request(req.method.clone(), &url)
         .timeout(Duration::from_secs(state.config.control_timeout_secs));
@@ -257,8 +301,6 @@ pub(crate) async fn call_worker_matching(
     };
     let status = response.status().as_u16();
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
-    // Bounded streaming read: stop once BODY_CAP bytes are collected instead
-    // of buffering an unbounded upstream body.
     let mut collected: Vec<u8> = Vec::new();
     let mut truncated_by_read = false;
     loop {
@@ -314,11 +356,6 @@ pub(crate) async fn call_worker_matching(
     Ok(outcome)
 }
 
-/// Send `req` to `worker` as a control call on its engine connection: the
-/// route is the method, its JSON body (a map, or nothing) the argument, and
-/// the ranks' replies come back in the route's own shape (see
-/// [`route_answer`]). The connection carries the engine's POST operations
-/// only: any other method, or a route below one segment, has no call.
 async fn call_over_engine_connection(
     state: &RlState,
     worker: &RlWorkerInfo,
@@ -335,9 +372,8 @@ async fn call_over_engine_connection(
             ),
         ));
     }
-    // An empty object is the route's defaults, as no body is (callers send
-    // `{}` to the routes whose framework requires a JSON body), so it is a
-    // call without an argument.
+    // An empty object means the route's defaults, as no body does (callers send `{}` where the
+    // framework requires a JSON body), so it is a call without an argument.
     let body = if req.body.is_empty() {
         None
     } else {
@@ -375,8 +411,6 @@ async fn call_over_engine_connection(
                 message,
             });
         }
-        // The connection cannot carry the call: the same answer as a worker
-        // without a control endpoint, with the engine's reason and the way out.
         Err(CallFailure::Unsupported(message)) => {
             return Err(no_control_endpoint(
                 worker,

@@ -1,6 +1,6 @@
 [package]
 name = "smg-worker"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 description = "Worker wire types, settings and optional runtime for SMG"
 license = "Apache-2.0"
@@ -112,6 +112,7 @@ wfaas = { workspace = true, optional = true }
 # The test servers speak HTTP/2 to the prior-knowledge clients.
 axum = { workspace = true, features = ["http2"] }
 base64 = "0.23"
+criterion = "0.8"
 http.workspace = true
 openssl = "0.10.81"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
@@ -119,6 +120,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # The test support's scripted engine, in a test build that asks no `test-util`.
 tonic-prost.workspace = true
 tracing-test = "0.2"
+
+[[bench]]
+name = "kv_event_batch"
+harness = false
+required-features = ["runtime"]
 
 [build-dependencies]
 # The generator, with the feature `tonic-prost-build` gives the engine

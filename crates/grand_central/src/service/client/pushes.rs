@@ -1,14 +1,3 @@
-//! A controller's pushed policy document, put in force on its host's own
-//! engine.
-//!
-//! A host under a controller keeps an engine of its own, which decides the
-//! requests the controller answers no decision for. The controller pushes
-//! its document over the session ([`Link::spec_pushes`]), so that engine
-//! decides under the document the controller runs. [`apply_pushes`] reads
-//! each push by the pass every source's document takes, hands its host a
-//! document to put in force, and answers the controller
-//! ([`Link::spec_ack`]).
-
 use std::num::NonZeroU32;
 
 use tokio::{
@@ -30,135 +19,81 @@ use crate::{
     store::StaleGeneration,
 };
 
-/// Reads the documents the controller pushes over `link` and has each put
-/// in force on `engine`, the host's own, for as long as the future is
-/// polled. The call ends where its future is dropped and nowhere else: its
-/// host drops it at shutdown. A panic of `put` unwinds out of it.
-///
-/// The pass and `put` run on the thread that polls the future, and a pass
-/// validates for tens of milliseconds. A host that keeps its request
-/// threads free of that polls the future on a blocking thread of its
-/// runtime, raced there against the host's own shutdown signal: a
-/// blocking task cannot be aborted, and a runtime's drop waits for every
-/// one to end. The future yields once behind each push, so a race that
-/// looks at its signal first hears it ahead of the next push, even one
-/// that arrived under the push before. A host under a link's keeper
-/// writes none of that: the keeper starts such a reader, stops it and
-/// waits for it
-/// ([`LinkKeeper::read_pushes`](crate::service::worker_follower::LinkKeeper::read_pushes)).
-///
-/// Each push takes the pass every source's document takes: the size bound,
-/// the form, the digest, then the validator over `catalog`, the stages the
-/// host validated its running document over, and `denied_headers`, the
-/// header names it denies a document's view. A push the pass refuses is
-/// answered refused in the pass's own words, and the document before
-/// stands.
-///
-/// **The number is the engine's own.** A pushed document runs under the
-/// next number of `engine`, whatever its bytes write and whatever number
-/// the controller pushed it under. A controller's number starts again with
-/// its process, and an engine's only rises ([`InProcess::apply`]). The
-/// controller's number goes back in the answer and into every later hello
-/// of the link, and nowhere else.
-///
-/// **A document the engine runs already is taken, and nothing is
-/// applied.** The test is the document's digest against the standing
-/// one's, never a number: a controller can push its document behind every
-/// welcome. It holds too where the document the host started under is the
-/// controller's, but for one case. Where that start read a `share` of
-/// `auto` as one host alone and `catalog` states a count of hosts, the
-/// document's first push is put in force as any other is, under the next
-/// number: its `auto` follows the count from there.
-///
-/// Any other document is handed to `put`, with the generation it validated
-/// into. `put` puts that generation in force and answers what
-/// [`InProcess::apply`] answered, and the push is answered taken behind
-/// its `Ok`. A host with nothing to do around that call passes
-/// `|_, spec| engine.apply(spec)`. A `put` that answers
-/// [`StaleGeneration`], as where its host applied a document beside this
-/// call, is answered refused in that error's words. Nothing is tried
-/// again: the controller's next push is the retry.
-///
-/// One push is read at a time, in the link's order, and one that another
-/// replaced unread is answered by nothing. One reader a link: a second
-/// reads the same pushes and answers each again. A reader that starts
-/// behind a push reads the last one first ([`Link::spec_pushes`]). The
-/// future is `Send` where `put` is.
-///
-/// **The engine's host is under a controller from the first poll.** Such a
-/// host hears no load report: its controller alone hears them. So a load
-/// limit of `engine` that reads a load report counts nothing there. Its
-/// series show no row of it, its log says no turn of it, and it holds no
-/// request that states no ticket.
-///
-/// **The engine is stated the controller's count of gateways.** Each frame
-/// of a controller states how many gateways are present with it
-/// (`ControllerFrame.gateways`). The call states the count to `engine` as
-/// its count of hosts ([`InProcess::set_hosts`]): the one the link read
-/// last at the first poll, then each one that differs, and at each push
-/// the one that the link holds, ahead of the push's document. A frame's
-/// count is kept ahead of its push, so a document is put in force under
-/// the count of its own frame. So where an admission's `share` is `auto`,
-/// the value of one that writes none, `engine` decides the requests its
-/// controller leaves to it at one part in that many. No count is stated
-/// while the link read none: the count `engine` holds stands, and so it
-/// does while no session stands. A controller tells a count that moved to
-/// a session whose hello says that its gateway reads its counts
-/// (`Hello.reads_counts`): every hello of the link says so.
-///
-/// A controller of a build before the field states no count, and its
-/// welcome shows it: the link reads one host from that welcome on.
-/// `engine` is stated that one, and takes the whole of each limit as one
-/// host alone. Under a controller that states its count `engine` awaits a
-/// first one while a session stands: for one grace period behind the
-/// controller's take and one pass of its sweep at the most. Where the link
-/// holds no count and no session stood for one grace period it reads one
-/// host too, so `engine` awaits no count through a controller's outage.
-///
-/// The call is what states the count, so a host that makes it says the
-/// word on `catalog` ([`StageRegistry::stating_hosts`]). Over a catalog
-/// that does not say it a pushed `auto` reads as one host alone, whatever
-/// the call stated: `engine` takes the whole of each limit. A host under a
-/// link's keeper says nothing: the keeper's reader says the word on the
-/// catalog it is handed.
-///
-/// Each hello of `link` states the digest of `engine`'s spec in force. A
-/// hello states the settings digest once the host names its breaker
-/// settings ([`Link::state_breaker_settings`]); a keeper names them from
-/// its `Objects`.
+/// Use one reader per link to avoid duplicate replies. Rebinding fences only subsequent gateway
+/// counts and new push admissions to the last reader on an engine (earlier ones stay muted even
+/// after it ends); an already-admitted `put` can still finish, so drain the previous reader first
+/// for an exclusive policy handoff. `put` must apply the engine's next generation as given and
+/// return [`InProcess::apply`]'s result.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
     catalog: &StageRegistry,
     denied_headers: &[&str],
+    put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
+) {
+    let writer = bind_engine(link, engine);
+    read_pushes(
+        link,
+        engine,
+        writer.generation,
+        catalog,
+        denied_headers,
+        put,
+    )
+    .await;
+}
+
+#[must_use = "dropping the guard retires the reader's generation, so it ignores later counts and pushes"]
+struct HostsWriter<'a> {
+    engine: &'a InProcess,
+    generation: u64,
+}
+
+impl Drop for HostsWriter<'_> {
+    fn drop(&mut self) {
+        self.engine.retire_hosts_writer(self.generation);
+    }
+}
+
+fn bind_engine<'a>(link: &Link, engine: &'a InProcess) -> HostsWriter<'a> {
+    engine.asks_a_controller();
+    HostsWriter {
+        engine,
+        generation: engine.claim_hosts_writer(link.hashing()),
+    }
+}
+
+async fn read_pushes(
+    link: &Link,
+    engine: &InProcess,
+    reader_generation: u64,
+    catalog: &StageRegistry,
+    denied_headers: &[&str],
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
-    engine.asks_a_controller();
     let mut pushes = link.spec_pushes();
     let mut counts = link.gateways();
-    // The count that a frame stated ahead of this reader's start.
-    state_hosts(engine, *counts.borrow_and_update());
-    link.read_spec_from(engine.digest_in_force());
+    if state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+        link.read_spec_from(engine.digest_in_force());
+    }
     loop {
         let push = tokio::select! {
-            // The push's arm first: the count that stands beside a push is
-            // stated below, so the count's own arm is left a frame with no
-            // push.
             biased;
-            push = pushes.next() => push,
+            push = pushes.next_in_session() => push,
             Ok(()) = counts.changed() => {
-                state_hosts(engine, *counts.borrow_and_update());
+                let _ = state_hosts(engine, reader_generation, *counts.borrow_and_update());
                 continue;
             }
         };
-        let Some(push) = push else {
+        let Some((session, push)) = push else {
             break;
         };
-        // The count that the link holds now, ahead of the document: a frame
-        // states its count beside its push, and the link keeps the count
-        // first. So the document is put in force under its own frame's
-        // count, whichever of the two the reader's poll found first.
-        state_hosts(engine, *counts.borrow_and_update());
+        // The link records any count update before the frame's push. Read again
+        // to include that update or a newer one, whichever arm ran first.
+        if !state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+            task::yield_now().await;
+            continue;
+        }
         let generation = push.generation;
         let answer = match taken(&push, engine, catalog, denied_headers, &mut put) {
             Ok(applied) => {
@@ -172,26 +107,21 @@ pub async fn apply_pushes(
                 Err(refused.to_string())
             }
         };
-        link.spec_ack(generation, answer);
-        // A turn for a signal the future is raced against: a push that
-        // arrived under this one is not read in the poll that answered it.
+        link.spec_ack_in_session(session, generation, answer);
         task::yield_now().await;
     }
 }
 
-/// States `gateways`, the count that the controller told last over the
-/// link, to `engine` as its count of hosts ([`InProcess::set_hosts`]). No
-/// count is stated to it while the link read none: the count that the
-/// engine holds stands.
-fn state_hosts(engine: &InProcess, gateways: u32) {
-    if let Some(hosts) = NonZeroU32::new(gateways) {
-        engine.set_hosts(hosts);
-    }
+/// Returns `true` while this reader still holds the engine's generation, even when `gateways` is
+/// zero (the link has no count yet, leaving the engine's count unchanged). Returns `false` once
+/// retired or superseded, in which case the push arm drops the push unanswered.
+fn state_hosts(engine: &InProcess, reader_generation: u64, gateways: u32) -> bool {
+    let active = engine.set_hosts_for(reader_generation, NonZeroU32::new(gateways));
+    #[cfg(test)]
+    tests::observe_hosts_check(engine, reader_generation, active);
+    active
 }
 
-/// Has `push`'s document put in force where the engine does not run it
-/// already. `Ok(true)`: `put` took it. `Ok(false)`: the engine runs it, and
-/// nothing was applied.
 fn taken(
     push: &SpecPush,
     engine: &InProcess,
@@ -199,9 +129,6 @@ fn taken(
     denied_headers: &[&str],
     put: &mut impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) -> Result<bool, SpecRejected> {
-    // A push its pass refuses is one document the engine was handed and
-    // refused: the engine counts it for its host's scrape. A `put` that
-    // refuses answers the engine's own apply, which counted it there.
     let (next, document) =
         passed(push, engine, catalog, denied_headers).inspect_err(|_| engine.spec_rejected())?;
     let Some(spec) = next else {
@@ -211,9 +138,7 @@ fn taken(
     Ok(true)
 }
 
-/// The pass of `push`'s document against the one `engine` runs
-/// ([`pushed_against`]): the generation it validated into, none where the
-/// engine runs that document already, and the document as read.
+/// Validates even a digest match because the digest omits fields such as `kind`.
 fn passed(
     push: &SpecPush,
     engine: &InProcess,
@@ -224,41 +149,20 @@ fn passed(
         let named = &push.format;
         SpecRejected::Unreadable(format!("the format {named:?} is neither yaml nor json"))
     })?;
-    // The handle is let go ahead of the apply: the standing document is the
-    // engine's to free.
+    // Release the handle before apply so the engine can free the standing spec.
     let standing = engine.spec();
     pushed_against(&standing, catalog, denied_headers, &push.document, format)
 }
 
-/// A reader of a link's pushes on a blocking thread of its runtime: what a
-/// link's keeper starts, stops and waits for
-/// ([`LinkKeeper::read_pushes`](crate::service::worker_follower::LinkKeeper::read_pushes)).
-/// Dropped unstopped, it ends without the wait [`Self::stop`] makes.
 pub(crate) struct PushReader {
-    /// Ends the reader where it is dropped.
+    _writer: HostsWriter<'static>,
     stop: oneshot::Sender<()>,
-    /// Ends once the reader's thread has ended.
     read: JoinHandle<()>,
 }
 
 impl PushReader {
-    /// Starts [`apply_pushes`] over `link`, polled on a blocking thread of
-    /// the runtime the call is made in, so no other thread of that runtime
-    /// waits for a pass.
-    ///
-    /// A blocking thread cannot be aborted, and a runtime's end waits for
-    /// each one. So the reader is raced there against a signal that fires
-    /// where the answered reader is stopped or dropped, and where the
-    /// runtime drops the task that holds the signal's other end. The race
-    /// looks at the signal first, and [`apply_pushes`] yields behind each
-    /// push: once the signal fired, a push that waits behind the one in
-    /// hand is not read. A reader that ends by itself says so in one error
-    /// line and is not started again: the document in force then stays.
-    ///
-    /// The reader states the controller's count of gateways to `engine`
-    /// ([`apply_pushes`]), so it says the word of a host that states one
-    /// on `catalog` ([`StageRegistry::stating_hosts`]): a pushed document's
-    /// `share: auto` follows that count here.
+    /// The runtime waits for blocking tasks it cannot abort, so dropping the supervisor must drop
+    /// `alive` too.
     pub(crate) fn start(
         link: Link,
         engine: &'static InProcess,
@@ -266,9 +170,10 @@ impl PushReader {
         denied_headers: Vec<String>,
         put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
     ) -> Self {
-        // Said here, ahead of the reader's thread: the host's first
-        // request finds the word.
-        engine.asks_a_controller();
+        // Bind before spawning so a delayed thread cannot overwrite a replacement's hashing cell
+        // or gateway count.
+        let writer = bind_engine(&link, engine);
+        let reader_generation = writer.generation;
         let catalog = catalog.stating_hosts();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -276,11 +181,9 @@ impl PushReader {
         let polling = runtime.clone();
         let mut thread = runtime.spawn_blocking(move || {
             let denied: Vec<&str> = denied_headers.iter().map(String::as_str).collect();
-            let pushes = apply_pushes(&link, engine, &catalog, &denied, put);
+            let pushes = read_pushes(&link, engine, reader_generation, &catalog, &denied, put);
             polling.block_on(async {
                 tokio::select! {
-                    // The signal first: once it fired, a push that waits
-                    // behind the one in hand is not read.
                     biased;
                     _ = gone => {}
                     () = pushes => {}
@@ -289,8 +192,6 @@ impl PushReader {
         });
         let read = runtime.spawn(async move {
             tokio::select! {
-                // The owner's word, or its drop: the reader's thread is
-                // told, and this task ends once that thread has.
                 _ = stopped => {
                     drop(alive);
                     if let Err(end) = thread.await {
@@ -303,12 +204,15 @@ impl PushReader {
                 ),
             }
         });
-        Self { stop, read }
+        Self {
+            _writer: writer,
+            stop,
+            read,
+        }
     }
 
-    /// Ends the reader and waits for its thread: for one push at the most,
-    /// with its pass and its apply.
     pub(crate) async fn stop(self) {
+        drop(self._writer);
         drop(self.stop);
         if let Err(error) = self.read.await {
             warn!(%error, "the reader of the controller's policy specs did not end clean");

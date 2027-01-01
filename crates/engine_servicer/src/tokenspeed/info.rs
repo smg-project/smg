@@ -1,42 +1,31 @@
-//! The informational RPCs: `HealthCheck` (the Python servicer's one-token
-//! probe of the scheduler), `GetModelInfo`, `GetServerInfo`, `GetLoads`.
-//! Metadata comes from the launcher's config (what the Python servicer reads
-//! off TokenSpeed's `ModelConfig` and `ServerArgs`) and from the handshake.
-
 use std::{sync::Arc, time::Duration};
 
 use engine_zmq_adapter::ZmqEngineClient;
 use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use prost_types::Timestamp;
+use rustc_hash::FxHashMap;
 use smg_grpc_client::tokenspeed_proto as ts;
 use tonic::Status;
 
 use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries, rank_entry, Capacity, RankFigures},
-    proto_json::{insert_capacity, struct_from_json},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
+    proto_json::{insert_capacity, struct_from_json, value_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
 
-/// What `HealthCheck` says of a scheduler that answered the probe, or
-/// pushed anything while it was out (the Python servicer's words).
+/// What `HealthCheck` says of a scheduler that answered the probe, or pushed anything
+/// while it was out (the Python servicer's words).
 const PASSED: &str = "Health check passed";
 
-/// `HealthCheck`: unhealthy with the engine link down or the drain
-/// announced, as every wire; else the Python servicer's deep probe, a
-/// one-token request through [`generate::generate`], healthy once the
-/// scheduler pushed anything since the probe started or answered it,
-/// unhealthy the moment the probe fails, unhealthy at the servicer's bound
-/// with neither ([`health_probe::run`]). A disaggregated role (prefill,
-/// decode, encode) answers shallow, as the Python servicer does: its
-/// requests pair with a peer, so a lone probe would not reach the scheduler.
+/// A disaggregated role answers shallow, as the Python servicer does: its requests pair with a
+/// peer, so a lone probe would not reach the scheduler.
 pub(super) async fn health_check(state: &Arc<State>) -> ts::HealthCheckResponse {
     health_check_with(state, state.health_probe_timeout).await
 }
 
-/// [`health_check`] with the probe's bound given.
 pub(super) async fn health_check_with(
     state: &Arc<State>,
     timeout: Duration,
@@ -73,12 +62,7 @@ pub(super) async fn health_check_with(
     }
 }
 
-/// The probe, as the Python servicer sends it: one token from the prompt
-/// `[0]` at temperature zero under a `HEALTH_CHECK_` id, resolved at its
-/// first output. It is the servicer's own, counted neither as a client's
-/// request nor as load ([`RequestOrigin::HealthProbe`]). Dropping it before
-/// the output aborts the request on the scheduler, as a client's stream
-/// does.
+/// Dropping the probe before its output aborts the request on the scheduler.
 async fn probe(state: &Arc<State>) -> Result<(), Status> {
     let request = ts::GenerateRequest {
         request_id: health_probe::probe_request_id(),
@@ -104,8 +88,6 @@ async fn probe(state: &Arc<State>) -> Result<(), Status> {
     }
 }
 
-/// `GetModelInfo`: the launcher's config, with the handshake's context length
-/// as the fallback for a launcher that reported none.
 pub(super) fn model_info(state: &State) -> ts::GetModelInfoResponse {
     let model = &state.model;
     let max_context_length = state.shared.context_window(model.max_context_length);
@@ -136,37 +118,25 @@ pub(super) fn model_info(state: &State) -> ts::GetModelInfoResponse {
     }
 }
 
-/// `GetServerInfo`: the launcher's `server_args` (the Router's label source)
-/// and a `scheduler_info` of the handshake's capacity figures over the
-/// launcher's entries, as the Python servicer reports them.
 pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
     let model = &state.model;
     let ready = state.shared.ready();
     let max_total_num_tokens = state.shared.kv_capacity_tokens();
     let mut scheduler_info = struct_from_json(&model.scheduler_info_json);
     if let Some(ready) = ready {
-        let epochs = state
-            .shared
-            .engine
-            .client
-            .get()
+        let client = state.shared.engine.client.get();
+        let epochs = client
             .map(ZmqEngineClient::cache_trace_epochs)
             .unwrap_or_default();
-        scheduler_info.fields.insert(
-            "cache_trace_epochs".to_string(),
-            prost_types::Value {
-                kind: Some(prost_types::value::Kind::ListValue(
-                    prost_types::ListValue {
-                        values: epochs
-                            .into_iter()
-                            .map(|epoch| prost_types::Value {
-                                kind: Some(prost_types::value::Kind::StringValue(epoch)),
-                            })
-                            .collect(),
-                    },
-                )),
-            },
-        );
+        let mut report = |key: &str, value: serde_json::Value| {
+            let fields = &mut scheduler_info.fields;
+            fields.insert(key.to_string(), value_from_json(value));
+        };
+        report("cache_trace_epochs", epochs.into());
+        if let Some((endpoints, identity)) = client.and_then(ZmqEngineClient::peer_prefix) {
+            report("peer_prefix_endpoints", endpoints.into());
+            report("peer_prefix_identity", identity.into());
+        }
         insert_capacity(
             &mut scheduler_info,
             max_total_num_tokens,
@@ -190,38 +160,54 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
     }
 }
 
-/// `GetLoads`: the per-rank load piggybacked on engine output, in the gRPC
-/// response shape the Python servicer derives from the scheduler's load
-/// replies, including resident and pending uncached tokens when reported.
-/// The servicer estimates queued work only when the engine omits it, and
-/// supplies the throughput and hit rate from its own bookkeeping.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     if state.encode_role.is_some() {
-        // An encode worker has no scheduler: its engine runs the vision
-        // tower alone, with no running batch, no waiting queue and no KV
-        // cache, and its encode path feeds no load figure. The answer is
-        // the Python servicer's: no rank, an empty aggregate; the load
-        // record the relay and the records-only stream read from here is
-        // then none, so nothing is pushed for the role either.
+        // An encode worker has no scheduler, so it answers as the Python servicer does: no rank, an
+        // empty aggregate.
         return Ok(ts::GetLoadsResponse {
             timestamp: chrono::Utc::now().to_rfc3339(),
             version: "tokenspeed".to_string(),
             dp_rank_count: 0,
             loads: Vec::new(),
             aggregate: Some(ts::AggregateMetrics::default()),
+            dp_rank_count_verified: false,
         });
     }
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, aggregate) = rank_entries(
-        client.get_loads().loads,
-        capacity.max_total_num_tokens,
-        ranks,
-        dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
+    let observed = client.rank_loads_by_rank();
+    let waiting = waiting_by_rank(
+        observed
+            .loads
+            .iter()
+            .map(|row| (row.snapshot.dp_rank, row.waiting_uncached_tokens)),
     );
+    let mut snapshot = observed.into_worker_load_response();
+    let now = std::time::Instant::now();
+    for load in &mut snapshot.loads {
+        if let Some(sampled_at) = load.sampled_at {
+            load.rebase_prefill_work(sampled_at, now);
+        }
+    }
+    let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
+        snapshot,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
+        dp_rank,
+        |load, figures| {
+            let waiting = waiting.get(&load.dp_rank).copied();
+            reported_entry(state, load, figures, max_running_requests, waiting)
+        },
+        |dp_rank, max_total_num_tokens| {
+            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+        },
+    );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let aggregate = ts::AggregateMetrics {
         total_running_reqs: aggregate.running,
         total_waiting_reqs: aggregate.waiting,
@@ -236,39 +222,47 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         loads,
         aggregate: Some(aggregate),
+        dp_rank_count_verified,
     })
 }
 
-/// One rank's entry of [`loads`], built as that answer builds it and read
-/// alone: no timestamp, no version, no vector of the other ranks and this
-/// rank's estimate only, for the record the relay attaches to every batch
-/// and tick. `None` names the answer's first entry, rank 0 (a connected
-/// engine makes it a rank); a rank past the connected ones has no entry, and
-/// an encode worker has none at all (it answers `GetLoads` with no rank).
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<ts::SchedulerLoad> {
-    let client = state.shared.engine().ok()?;
+/// `None` names the lowest managed rank; an unmanaged rank has no entry, and an encode worker has
+/// none at all.
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(ts::SchedulerLoad, Sample)> {
+    let client = state.shared.live_engine().ok()?;
     if state.encode_role.is_some() {
         return None;
     }
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
-    rank_entry(
-        |index| client.rank_load(index),
-        capacity.max_total_num_tokens,
-        state.shared.rank_count(state.model.data_parallel_size),
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
+    rank_entry_with_status(
+        |rank| crate::load_report::client_sample(client, rank),
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |rank| unreported_entry(state, rank, &capacity),
+        |sample, figures| {
+            let (load, waiting) = (&sample.snapshot, sample.waiting_uncached_tokens);
+            reported_entry(state, load, figures, max_running_requests, waiting)
+        },
+        |rank, max_total_num_tokens| {
+            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
+        },
     )
 }
 
 /// Engine-reported queued work takes precedence over the servicer's
 /// estimate, including a reported zero.
-fn reported_entry(
+pub(super) fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    capacity: &Capacity,
-    client: &ZmqEngineClient,
+    max_running_requests: i32,
+    waiting_uncached_tokens: Option<u64>,
 ) -> ts::SchedulerLoad {
     let estimate = state
         .shared
@@ -276,22 +270,22 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     ts::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
-        max_total_num_tokens: capacity.max_total_num_tokens,
-        max_running_requests: capacity.max_running_requests,
+        max_total_num_tokens: figures.max_total_num_tokens,
+        max_running_requests,
         token_usage: figures.usage,
         utilization: figures.usage,
-        // The direct TokenSpeed wire reports active pages, excluding
-        // retained cache (unlike the Python legacy GetLoad projection).
-        active_token_usage: Some(figures.usage),
+        // The direct TokenSpeed wire reports active pages, excluding retained cache, unlike the
+        // Python legacy GetLoad projection.
+        active_token_usage: Some(load.active_token_usage.unwrap_or(figures.usage)),
         num_resident_tokens: load.num_resident_tokens,
-        // The shared snapshot maps absence to zero; read the wire's presence here.
-        num_waiting_uncached_tokens: client
-            .engine_load(load.dp_rank as u32)
-            .and_then(|load| load.num_waiting_uncached_tokens)
+        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
+        num_waiting_uncached_tokens: waiting_uncached_tokens
             .map_or(estimate.queued_token_work, |tokens| {
                 i32::try_from(tokens).unwrap_or(i32::MAX)
             }),
@@ -302,14 +296,36 @@ fn reported_entry(
     }
 }
 
-/// A connected rank no load tail has reported yet: a zero-filled entry with
-/// the servicer's own figures for the rank (see [`rank_entries`]).
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
+fn waiting_by_rank(rows: impl IntoIterator<Item = (i32, Option<u64>)>) -> FxHashMap<i32, u64> {
+    let mut waiting = FxHashMap::default();
+    for (rank, tokens) in rows {
+        if rank < 0 {
+            continue;
+        }
+        match tokens {
+            Some(tokens) => {
+                waiting.insert(rank, tokens);
+            }
+            None => {
+                waiting.remove(&rank);
+            }
+        }
+    }
+    waiting
+}
+
+fn unreported_entry(
+    state: &State,
+    dp_rank: i32,
+    max_running_requests: i32,
+    max_total_num_tokens: i32,
+) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     ts::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
-        max_running_requests: capacity.max_running_requests,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_running_requests,
+        max_total_num_tokens,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
@@ -317,3 +333,7 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::Sch
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/tokenspeed/info/waiting_by_rank_tests.rs"]
+mod waiting_by_rank_tests;

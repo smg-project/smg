@@ -1,15 +1,3 @@
-//! One placement names both workers from the same generation. Sending both sides at once
-//! books both at placement regardless of `DecodePick`.
-//!
-//! In turn, a prefill status of 400 or higher suppresses the decode send and releases
-//! any booked decode when the placement drops. After success, only a decode still marked
-//! chosen gets a second ask. A decode booked with its prefill stays selected, as does
-//! the decode picked by the gateway's classic policies.
-//!
-//! Retries mark both selected workers tried, even an unsent decode. Each side skips its
-//! tried workers independently while it has an eligible untried alternative. A prefill
-//! failure sets the attempt's status regardless of the decode's reply (see `caller/rule.rs`).
-
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -132,7 +120,6 @@ fn a_pairs_retry_names_both_workers_it_tried_and_steps_aside_from_each() {
         "nothing else is left: the one pair takes the retries"
     );
 
-    // A 502 marks the prefill tried without excluding it under the rule in `caller/rule.rs`.
     let failing = prefill(0);
     let sends = move |worker: &dyn Worker| if worker.url() == failing { 502 } else { 200 };
     let (program, _loads, _task) =
@@ -153,7 +140,6 @@ fn a_pairs_retry_names_both_workers_it_tried_and_steps_aside_from_each() {
     );
 }
 
-/// Both refusals name the decode side. Only a list emptied by filtering names the filter.
 #[test]
 fn a_side_that_cannot_be_sent_to_takes_no_request() {
     let fleet = fleet(2, 3);
@@ -210,8 +196,6 @@ fn a_side_that_cannot_be_sent_to_takes_no_request() {
     );
 }
 
-/// When both sides go out at once, both dispatches precede either send. Each side completes
-/// with its own status, even when the other side determines the attempt's answer.
 #[tokio::test(start_paused = true)]
 async fn the_engine_hears_both_sides_of_a_pair() {
     for when in [DecodePick::WithPrefill, DecodePick::AfterPrefill] {
@@ -276,7 +260,6 @@ async fn the_engine_hears_both_sides_of_a_pair() {
     }
 }
 
-/// Both lists must come from the generation published after the membership change.
 #[test]
 fn a_pair_is_placed_over_the_generation_that_stands() {
     let fleet = fleet(1, 2);
@@ -306,8 +289,6 @@ fn a_pair_is_placed_over_the_generation_that_stands() {
     assert_eq!(times.get(joined.as_str()), Some(&2), "{times:?}");
 }
 
-/// The spec sets decode timing (`plans.pd-pair.decode`). Gateway settings default to
-/// booking both sides together and expose no switch for this.
 pub(crate) fn picked(
     when: DecodePick,
     prefill: PolicySettings,
@@ -336,8 +317,6 @@ pub(crate) fn in_turn(
     (program.in_turn(), loads, task)
 }
 
-/// The decode guard counts from placement. If the second ask changes the decode, its
-/// count under the routing key must move too.
 #[test]
 fn a_decode_asked_again_is_picked_as_the_decodes_stand_behind_the_prefills_answer() {
     const KEY: &str = "session-7";
@@ -353,7 +332,6 @@ fn a_decode_asked_again_is_picked_as_the_decodes_stand_behind_the_prefills_answe
         let fleet = fleet(1, 2);
         let (idle, busy) = (Arc::clone(&fleet[1]), Arc::clone(&fleet[2]));
         busy.increment_load();
-        // Sample the prefill send before adding load to the first decode.
         let counted = Arc::new(Mutex::new(Vec::new()));
         let counts = Arc::clone(&counted);
         let sends = move |worker: &dyn Worker| {
@@ -397,8 +375,6 @@ fn a_decode_asked_again_is_picked_as_the_decodes_stand_behind_the_prefills_answe
     }
 }
 
-/// The first decode guard spans the second ask. With the same key, `counted_on_decode`
-/// discounts this request so one other request doesn't make the count reach two.
 #[test]
 fn a_decode_asked_again_is_read_without_the_request_its_guard_counts_there() {
     const KEY: &str = "session-7";
@@ -461,8 +437,6 @@ fn a_pair_in_turn_under_a_document_that_books_both_sides_takes_its_turns() {
     assert_eq!(sends(&answers), expected);
 }
 
-/// In turn, prefill completion releases its guard before the decode send under either
-/// decode setting. Sending both at once keeps the guard through both sends.
 #[test]
 fn a_prefill_that_answered_in_turn_holds_the_request_no_more() {
     let turns = PolicySettings::RoundRobin;
@@ -494,7 +468,6 @@ fn a_prefill_that_answered_in_turn_holds_the_request_no_more() {
     }
 }
 
-/// Even an unsent decode counts the request during prefill. Its guard ends with the attempt.
 #[test]
 fn a_prefill_that_fails_in_turn_sends_no_decode() {
     let fleet = fleet(2, 1);
@@ -527,7 +500,6 @@ fn a_prefill_that_fails_in_turn_sends_no_decode() {
     assert_eq!(fleet[2].load(), 0, "every guard ended with its attempt");
 }
 
-/// The second ask needs the retry's tried list too, or it would pick the lighter decode again.
 #[test]
 fn a_retry_in_turn_names_the_decode_it_did_not_try_at_its_second_ask() {
     let fewest = PolicySettings::PowerOfTwo {
@@ -550,8 +522,6 @@ fn a_retry_in_turn_names_the_decode_it_did_not_try_at_its_second_ask() {
     );
 }
 
-/// Creating the guard sends no event. A successful second ask issues the decode before
-/// prefill completion. The route reports decode dispatch after that completion.
 #[tokio::test(start_paused = true)]
 async fn the_engine_hears_a_decode_asked_again_at_its_ask_its_send_and_its_end() {
     for when in [DecodePick::AfterPrefill, DecodePick::WithPrefill] {
@@ -622,9 +592,6 @@ async fn the_engine_hears_a_decode_asked_again_at_its_ask_its_send_and_its_end()
         };
         assert_eq!(taken(&heard), served, "picked {when:?}");
 
-        // The lone decode is unready, so the second ask sheds without issuing a side. Picking a
-        // decode that can't be sent to would issue and release one (`Unplaced::NoWorkers`).
-        // On fallback, dispatch of the original decode is reported before prefill completion.
         if matches!(when, DecodePick::AfterPrefill) {
             stalls.store(true, Ordering::Relaxed);
             assert_eq!(program.serve(&PLAIN).status, 200);

@@ -1,17 +1,3 @@
-//! A chat turn with an image, sent to an encode, a prefill and a decode
-//! worker of the SGLang wire, takes the prepared-input road: the gateway
-//! hands the image reference to the encode worker, the prefill worker answers
-//! the layout of the prompt before any output, and the decode worker
-//! generates from that layout. A text turn of the same workers is served by
-//! the pair alone. The workers are the mock engine in its three roles,
-//! registered by the startup job from the router configuration, each
-//! reporting in its server info the capability the road reads, as its engine
-//! does. The mock refuses what the road must not send: an encode request
-//! with no request id, no media reference, a modality other than image or
-//! video or a part beyond its parts; a prepared prefill request under
-//! another id than its control names, with a layout, with raw media or with
-//! counted media and no endpoint of the encoder; and a prepared decode
-//! request with no layout or with the layout of another request.
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
 use std::{
@@ -19,8 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::grpc_harness::{
-    grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+use common::{
+    grpc_harness::{
+        grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+    },
+    metrics_capture::sample,
 };
 use llm_tokenizer::{
     chat_template::ChatTemplateContentFormat, traits::Tokenizer, MockTokenizer, TokenizerRegistry,
@@ -32,7 +21,10 @@ use mock_worker::{
 };
 use serde_json::{json, Value};
 use smg::{
-    config::RoutingMode, middleware::TenantRequestMeta, routers::RouterTrait, tenant::TenantKey,
+    config::{PolicyConfig, RoutingMode},
+    middleware::TenantRequestMeta,
+    routers::RouterTrait,
+    tenant::TenantKey,
     workflow::Job,
 };
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
@@ -41,32 +33,20 @@ use tokio::net::TcpListener;
 use crate::common;
 
 const MODEL: &str = "pd-prepared-input-test-model";
-/// The tokens every worker answers a request with.
 const OUTPUT_TOKENS: u32 = 3;
-/// The ids of those tokens, words the test's tokenizer decodes: a turn's
-/// text is "Hello world .".
 const ANSWER: [u32; OUTPUT_TOKENS as usize] = [1, 2, 6];
-/// A one-pixel PNG as a data URL: the reference the gateway hands on.
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-/// A chat template that walks a turn's content parts and writes a marker
-/// for an image, as a vision model's template does.
+const IMAGE_SECOND: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const CHAT_TEMPLATE: &str = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for content in message['content'] %}{% if content['type'] == 'image' or content['type'] == 'image_url' %}<image>{% elif content['type'] == 'text' %}{{ content['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}";
-/// How long the startup job may take to register the three workers.
 const REGISTRATION_BOUND: Duration = Duration::from_secs(30);
 
-/// The three roles: the mock's, the name the capability gives it, and the
-/// worker type the gateway registers it as.
 const ROLES: [(Role, &str, WorkerType); 3] = [
     (Role::Encode, "encoder", WorkerType::Encode),
     (Role::Prefill, "prefill", WorkerType::Prefill),
     (Role::Decode, "decode", WorkerType::Decode),
 ];
 
-/// The capability a worker reports in its server info under the name `role`,
-/// the JSON text its engine writes there: the three share every contract,
-/// the encode worker names where it receives, and the prefill worker names
-/// where its partner meets it.
-fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
+fn capability(role: &str, bootstrap_port: Option<u16>, port: u16) -> String {
     let mut capability = json!({
         "version": 1,
         "role": role,
@@ -81,7 +61,7 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
         "ready": true,
     });
     if role == "encoder" {
-        capability["receive_endpoint"] = json!("http://127.0.0.1:9000");
+        capability["receive_endpoint"] = json!(format!("http://127.0.0.1:{port}"));
     }
     if let Some(port) = bootstrap_port {
         capability["bootstrap_host"] = json!("127.0.0.1");
@@ -90,13 +70,7 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
     capability.to_string()
 }
 
-/// One canned mock engine of `role` on the SGLang wire, reporting in its
-/// server info what its engine reports in that role; returns its port. The
-/// encode worker reports that it processes media references itself and the
-/// URL schemes it fetches; the prefill and the decode worker report the key
-/// they pair by, and the prefill worker answers the `bootstrap` listener
-/// its caller bound and advertises its port.
-async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
+async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>, realistic: bool) -> u16 {
     let bootstrap_port = bootstrap.as_ref().map(|listener| {
         listener
             .local_addr()
@@ -118,7 +92,12 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
             output_prefix: ANSWER.to_vec(),
             ..EngineParams::default()
         },
-        realistic: false,
+        realistic,
+        encode_ms_per_item: if realistic && role == Role::Prefill {
+            150
+        } else {
+            0
+        },
         supports_vision: Some(true),
         ..Config::default()
     };
@@ -129,7 +108,7 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
     let mut info = serde_json::Map::new();
     info.insert(
         "sglang_prepared".to_owned(),
-        Value::String(capability(name, bootstrap_port)),
+        Value::String(capability(name, bootstrap_port, port)),
     );
     if role == Role::Encode {
         info.insert("mm_processor".to_owned(), json!("smg"));
@@ -144,11 +123,8 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
     port
 }
 
-/// The requests and the encode requests the process counted under the mock
-/// worker's `port`, read from its admin status: none where no worker served
-/// on the port yet. The record outlives its worker, so a port the system
-/// hands out again starts from what another test's finished worker left
-/// under it.
+/// The record outlives its worker, so a port the system hands out again starts from what another
+/// test's finished worker left under it.
 fn counted(port: u16) -> [u64; 2] {
     AdminOps::find(&format!("grpc:{port}")).map_or([0, 0], |ops| {
         let status = ops.status();
@@ -156,7 +132,6 @@ fn counted(port: u16) -> [u64; 2] {
     })
 }
 
-/// What the workers on `ports` counted since they counted `before`.
 fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
     let mut counts = ports.map(counted);
     for (count, start) in counts
@@ -169,15 +144,10 @@ fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
     counts
 }
 
-/// One non-streaming chat turn of `content` through `router`: the status
-/// and the body.
 async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Value) {
     chat_naming(router, content, None).await
 }
 
-/// One non-streaming chat turn of `content` through `router`, naming
-/// `adapter` as its LoRA adapter where one is given: the status and the
-/// body.
 async fn chat_naming(
     router: &dyn RouterTrait,
     content: Value,
@@ -204,8 +174,6 @@ async fn chat_naming(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
-/// One streaming chat turn of `content` through `router`, its usage asked
-/// for in a last chunk: the status and the whole body.
 async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, String) {
     let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
     let request = serde_json::from_value(json!({
@@ -229,29 +197,21 @@ async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::Statu
     )
 }
 
-/// The three workers register from the router configuration, the encode
-/// list's as an encode worker, each with the capability its server info
-/// reports. A text turn is then answered with the decode worker's tokens
-/// and the encode worker counts no request. A turn with an image is
-/// answered the same way and the encode worker counts its one encode
-/// request: the prefill worker answered the layout first and the decode
-/// worker took it, or the turn had been refused. A turn with two images is
-/// answered so too: the one encode worker takes both. The gateway runs with its
-/// media processing mode unset: it hands the image's reference on because
-/// the encode worker reports that it processes references itself. A turn
-/// with an image that names a LoRA adapter is refused before any worker is
-/// asked: a prepared request holds no adapter.
-///
-/// A streamed turn with an image, last, is answered as the turn with an image
-/// was: its deltas join to that turn's text, one chunk finishes as it did, the
-/// usage chunk counts its prompt and the decode worker's tokens, the stream
-/// ends on its marker, and the encode worker counts one more encode request.
-#[tokio::test]
-async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
-    // The prefill worker's bootstrap port, bound ahead of every worker and
-    // of the gateway and handed over as it stands: a number read from a
-    // listener that was released could go to another worker's own port
-    // before the prefill worker bound it.
+/// A worker's registered address, also used as its metric label.
+fn url(port: u16) -> String {
+    format!("grpc://127.0.0.1:{port}")
+}
+
+/// Start one prepared-input fleet with an optional second encoder for failover.
+async fn prepared_context(
+    backup: Option<u16>,
+) -> (
+    Arc<smg::app_context::AppContext>,
+    tempfile::TempDir,
+    [u16; 3],
+) {
+    // The bootstrap port is bound ahead of every worker and handed over still bound: a number read
+    // from a released listener could go to another worker's own port.
     let bootstrap_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind the bootstrap port");
@@ -267,23 +227,19 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         } else {
             None
         };
-        *port = worker(role, name, handed).await;
+        *port = worker(role, name, handed, backup.is_some()).await;
     }
     let [encode, prefill, decode] = ports;
-    // A port the system hands out again carries what another test's
-    // finished worker counted under it: one encode stands under the encode
-    // worker's port here as such a count would. The test reads what its
-    // registration and its turns add to the counts its workers start with.
-    AdminOps::register(&format!("grpc:{encode}")).record_encode();
-    let before = ports.map(counted);
-    let url = |port: u16| format!("grpc://127.0.0.1:{port}");
-
-    let config = grpc_router_config()
+    let mut encode_urls = vec![(url(encode), None)];
+    if let Some(port) = backup {
+        encode_urls.push((url(port), None));
+    }
+    let mut config = grpc_router_config()
         .mode(RoutingMode::EncodePrefillDecode {
-            encode_urls: vec![(url(encode), None)],
+            encode_urls,
             prefill_urls: vec![(url(prefill), Some(bootstrap))],
             decode_urls: vec![url(decode)],
-            encode_policy: None,
+            encode_policy: backup.map(|_| PolicyConfig::ConsistentHashing),
             prefill_policy: None,
             decode_policy: None,
         })
@@ -292,8 +248,12 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         .worker_startup_timeout_secs(60)
         .worker_startup_check_interval_secs(1)
         .build_unchecked();
-    // The gateway reads the model's media configuration from the source of
-    // its tokenizer: a directory here, holding the one file that read needs.
+    if backup.is_some() {
+        config.retry.max_retries = 3;
+        config.retry.initial_backoff_ms = 5;
+        config.retry.max_backoff_ms = 10;
+        config.circuit_breaker.failure_threshold = 10;
+    }
     let source = tempfile::tempdir().expect("a directory for the model's configuration");
     std::fs::write(source.path().join("config.json"), "{}")
         .expect("write the model's configuration");
@@ -333,14 +293,26 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         .iter()
         .filter(|worker| worker.is_healthy())
         .count()
-        < ROLES.len()
+        < ROLES.len() + usize::from(backup.is_some())
     {
         assert!(
             started.elapsed() < REGISTRATION_BOUND,
-            "the three workers did not register within {REGISTRATION_BOUND:?}"
+            "the workers did not register within {REGISTRATION_BOUND:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    (app_context, source, ports)
+}
+
+#[tokio::test]
+async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
+    let (app_context, _source, ports) = prepared_context(None).await;
+    let registry = app_context.worker_registry.clone();
+    let [encode, _, _] = ports;
+    // A port the system hands out again may carry counts from another test's finished worker; one
+    // encode is recorded under the encode port to model that.
+    AdminOps::register(&format!("grpc:{encode}")).record_encode();
+    let before = ports.map(counted);
     let registered = registry.get_all();
     for (port, (_, name, worker_type)) in ports.into_iter().zip(ROLES) {
         let worker = registered
@@ -500,4 +472,152 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         "the streamed image is one more encode request of the encode worker, and the turn one \
          more request of the prefill and of the decode worker"
     );
+
+    // An encoder outage leaves the same router serving text on PD. A
+    // media turn must fail until the original encoder comes back.
+    let encoder = registry.get_by_url(&url(encode)).unwrap();
+    use smg::server::health::ProbeState;
+    let probe = ProbeState::new(app_context.inflight_tracker.clone());
+    let image = json!([{"type": "image_url", "image_url": {"url": IMAGE}}]);
+    for healthy in [false, true] {
+        use smg_worker::worker::WorkerStatus;
+        encoder.set_status(if healthy {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::NotReady
+        });
+        probe.recompute(
+            &registry,
+            &app_context.tokenizer_registry,
+            &app_context.router_config,
+        );
+        assert_eq!(probe.readiness_response().status(), http::StatusCode::OK);
+        assert_eq!(probe.readiness().text_only, !healthy);
+        let (status, body) = chat(router.as_ref(), json!("Say hello.")).await;
+        assert_eq!(status, http::StatusCode::OK, "{body}");
+        assert_eq!(body["usage"]["completion_tokens"], OUTPUT_TOKENS);
+        let (status, body) = chat(router.as_ref(), image.clone()).await;
+        let expected = if healthy {
+            http::StatusCode::OK
+        } else {
+            http::StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(status, expected, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn prepared_input_replaces_only_a_refusing_encoder() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test owns the mock admin server"
+    )]
+    let server = tokio::spawn(mock_worker::admin::serve_with_listener(
+        Arc::new(Config::default()),
+        listener,
+    ));
+    let spare = worker(Role::Encode, "encoder", None, true).await;
+    let (ctx, _source, [first, prefill, decode]) = prepared_context(Some(spare)).await;
+    let router = grpc_router(&ctx, Vec::new()).await;
+    let fault = |port| format!("http://{admin}/admin/fault/grpc:{port}");
+    let arm = async |port, query: &str| {
+        let response = ctx
+            .client
+            .post(format!("{}/fail?{query}", fault(port)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+    };
+    let pending = async |port| {
+        let state = ctx
+            .client
+            .get(fault(port))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        state["workers"][0]["fail_pending"].as_u64().unwrap()
+    };
+    let received = |port| {
+        AdminOps::find(&format!("grpc:{port}")).unwrap().status()["encode_references"]["image"]
+            .as_u64()
+            .unwrap()
+    };
+    let failures = |port| {
+        let label = format!("worker=\"{}\"", url(port));
+        sample(
+            &handle.render(),
+            "smg_worker_cb_outcomes",
+            "total",
+            &[&label, "outcome=\"failure\""],
+        )
+        .unwrap_or_default()
+    };
+    let image = json!({"type": "image_url", "image_url": {"url": IMAGE}});
+    let one = json!([image]);
+    let two = json!([image, {"type": "image_url", "image_url": {"url": IMAGE_SECOND}}]);
+    let before = counted(first)[1];
+    let ok = http::StatusCode::OK;
+    assert_eq!(chat(router.as_ref(), one.clone()).await.0, ok);
+    let (primary, backup) = if counted(first)[1] > before {
+        (first, spare)
+    } else {
+        (spare, first)
+    };
+
+    for (code, content, expected) in [
+        (503, &one, ok),
+        (499, &one, ok),
+        (429, &two, ok),
+        (400, &one, http::StatusCode::BAD_REQUEST),
+    ] {
+        arm(primary, &format!("status={code}&count=10")).await;
+        let (calls, images) = (counted(backup)[1], received(backup));
+        let decodes = counted(decode)[0];
+        let (status, body) = chat(router.as_ref(), content.clone()).await;
+        assert_eq!(status, expected, "{code}: {body}");
+        assert_eq!(pending(primary).await, 9, "{code}");
+        let retries = u64::from(expected == ok);
+        assert_eq!(counted(decode)[0], decodes + retries);
+        // A split first attempt can send one image to the backup. The retry sends both.
+        assert_eq!(
+            received(backup) - images,
+            counted(backup)[1] - calls + u64::from(code == 429)
+        );
+        if code == 429 {
+            assert!(received(backup) - images >= 2);
+        } else {
+            assert_eq!(counted(backup)[1] - calls, retries);
+        }
+    }
+    assert_eq!([failures(prefill), failures(decode)], [0.0, 0.0]);
+    arm(primary, "status=0").await;
+    for (port, query) in [
+        (decode, "status=503&after_tokens=1&count=10"),
+        (prefill, "status=503&count=10"),
+    ] {
+        arm(port, query).await;
+        let (status, body) = chat(router.as_ref(), one.clone()).await;
+        assert_ne!(status, ok, "{body}");
+        assert_eq!(pending(port).await, 9);
+        arm(port, "status=0").await;
+    }
+    assert_eq!(failures(prefill), 1.0);
+    for port in [primary, backup] {
+        arm(port, "status=503&count=10").await;
+    }
+    assert_eq!(
+        chat(router.as_ref(), one).await.0,
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!([pending(primary).await, pending(backup).await], [9, 9]);
+    server.abort();
 }

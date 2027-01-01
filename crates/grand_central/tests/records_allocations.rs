@@ -1,6 +1,4 @@
-//! What a list's records allocate, pinned: a list whose workers share no
-//! engine makes them in no allocation per worker. A separate executable, so
-//! it can declare the counting allocator, and its count is the test
+//! A separate executable, so it can declare the counting allocator, and its count is the test
 //! thread's own.
 
 #![cfg(feature = "in-process")]

@@ -1,6 +1,4 @@
-//! Prometheus metrics for the RL control plane. Names carry the `smg_rl_`
-//! prefix; histograms end in `_duration_seconds` so the gateway's bucket
-//! matcher picks them up.
+//! Histograms end in `_duration_seconds` so the gateway's bucket matcher picks them up.
 
 use std::time::Duration;
 
@@ -10,9 +8,9 @@ const CONTROL_CALLS: &str = "smg_rl_control_calls_total";
 const CONTROL_CALL_DURATION: &str = "smg_rl_control_call_duration_seconds";
 const FANOUT: &str = "smg_rl_fanout_total";
 const FANOUT_DURATION: &str = "smg_rl_fanout_duration_seconds";
+const CACHE_CLEANUP_FAILURES: &str = "smg_rl_cache_cleanup_failures_total";
 
-/// Known engine control operations. Anything else is reported as `other`
-/// so a caller cannot mint unbounded label values by inventing paths.
+/// Anything else is reported as `other` so a caller cannot mint unbounded label values.
 const KNOWN_OPS: &[&str] = &[
     "pause_generation",
     "continue_generation",
@@ -36,7 +34,7 @@ const KNOWN_OPS: &[&str] = &[
     "health",
 ];
 
-/// Register HELP/TYPE text. Called once from the gateway's `init_metrics()`.
+/// Register the descriptions of the RL metrics with the metrics recorder.
 pub fn init_rl_metrics() {
     describe_counter!(
         CONTROL_CALLS,
@@ -48,10 +46,11 @@ pub fn init_rl_metrics() {
     );
     describe_counter!(FANOUT, "RL fan-out requests, by result");
     describe_histogram!(FANOUT_DURATION, "Wall time of one RL fan-out request");
+    describe_counter!(CACHE_CLEANUP_FAILURES, "RL prefix-cache cleanup failures");
 }
 
-/// Bounded metric label for an engine path: the whole path when it is a
-/// single known operation, else `other`.
+/// Bounded metric label for an engine path: the whole path when it is a single known operation,
+/// else `other`.
 pub fn op_label(path: &str) -> &'static str {
     KNOWN_OPS
         .iter()
@@ -68,6 +67,10 @@ pub fn record_control_call(op: &'static str, result: &'static str, elapsed: Dura
 pub fn record_fanout(result: &'static str, elapsed: Duration) {
     counter!(FANOUT, "result" => result).increment(1);
     histogram!(FANOUT_DURATION).record(elapsed.as_secs_f64());
+}
+
+pub(crate) fn record_cache_cleanup_failure() {
+    counter!(CACHE_CLEANUP_FAILURES).increment(1);
 }
 
 #[cfg(test)]

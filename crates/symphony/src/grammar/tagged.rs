@@ -1,26 +1,5 @@
-//! The tagged syntax written from the table: `<function=NAME>`, then `<parameter=KEY>` around
-//! each value, `</function>`, between the call markers: Qwen 3.5 and later, Qwen3-Coder,
-//! Seed-OSS. The engines' `qwen_xml_parameter` style writes Qwen's spelling of the parameters and
-//! nothing else, so the tags are written here.
-//!
-//! A call is the call's opener, a newline, `<function=NAME>` and a newline; then one parameter per
-//! property of the tool's schema, in the schema's order, each optional unless the schema requires
-//! it: `<parameter=KEY>`, the value, `</parameter>` and a newline; then `</function>`, a newline
-//! and the call's close. A newline may stand on either side of a pinned value: Qwen 3.5's template
-//! puts the value on a line of its own, Seed-OSS's and MiMo's write it between the tags directly,
-//! and the grammar admits both; a value written as text takes those newlines into the text. Which
-//! newlines are the template's is the table's [`Placement`](crate::tagged::Placement), and the
-//! assembler takes them away by it, not the grammar.
-//!
-//! The value follows the property's type. A string is written as it is, any text up to the
-//! parameter's close, the word that opens another parameter or a terminal the table leaves the
-//! call on: a value cannot go on over the next parameter's tag. A number is JSON. A boolean or null
-//! is JSON or Python's word (`True`, `False`, `None`), both of which the templates write and the
-//! assembler reads. An object or a list is JSON the property's schema accepts where the template
-//! writes JSON (Qwen's `tojson`), and any text where the template writes Python's repr (Seed-OSS's
-//! `str`), which the assembler reads as the JSON it stands for ([`Spelling`]). A property without a
-//! type, or a schema without properties, takes any text. When the calls sit in a block, the block's
-//! ways in frame one or more calls, as Kimi K3's do.
+//! The engines' `qwen_xml_parameter` style writes only Qwen's spelling of the parameters, so the
+//! tags are written here.
 
 use std::sync::Arc;
 
@@ -30,11 +9,11 @@ use serde_json::{json, Value};
 use super::{
     calls,
     schema::{self, shape, Definitions},
-    CallMarkers, Count, Grammar, WayIn,
+    CallMarkers, Count, Grammar, Tag, WayIn,
 };
 use crate::{
     format::Whitespace,
-    tagged::{assembler::TAGS, Spelling},
+    tagged::{assembler::TAGS, Placement, Spelling},
 };
 
 const FUNCTION_OPEN: &str = TAGS[0];
@@ -42,54 +21,81 @@ const PARAMETER_OPEN: &str = TAGS[1];
 const PARAMETER_CLOSE: &str = TAGS[2];
 const FUNCTION_CLOSE: &str = TAGS[3];
 
-/// The calls for `tools`: in a block, the block's ways in around one or more calls; without one,
-/// one tag per tool, triggered by the call's opener.
 pub(super) fn calls(
     markers: &CallMarkers<'_>,
     ways_in: &[WayIn<'_>],
     spelling: Spelling,
+    placement: Placement,
     tools: &[&Tool],
     count: Count<'_>,
 ) -> Grammar {
     let values = Values {
         spelling,
+        placement,
         call_exits: &markers.call_exits,
     };
-    let calls = tools.iter().map(|tool| {
-        call(
-            markers,
-            &values,
-            &tool.function.name,
-            tool.function.parameters_schema(),
-        )
-    });
-    calls::in_block(markers, ways_in, calls.collect(), count, |one_call| {
+    let calls = if values.framing_optional() {
+        let mut functions: Vec<Grammar> = tools
+            .iter()
+            .map(|tool| {
+                Grammar::Tag(Tag::new(
+                    format!("{FUNCTION_OPEN}{}>", tool.function.name),
+                    Grammar::Sequence(vec![
+                        optional_newline(),
+                        arguments(&values, tool.function.parameters_schema()),
+                    ]),
+                    FUNCTION_CLOSE,
+                ))
+            })
+            .collect();
+        let body = match functions.len() {
+            1 => functions.swap_remove(0),
+            _ => Grammar::Or(functions),
+        };
+        vec![(
+            markers.call_open.to_string(),
+            Grammar::Sequence(vec![optional_newline(), body, optional_newline()]),
+            markers.call_close.to_string(),
+        )]
+    } else {
+        tools
+            .iter()
+            .map(|tool| {
+                call(
+                    markers,
+                    &values,
+                    &tool.function.name,
+                    tool.function.parameters_schema(),
+                )
+            })
+            .collect()
+    };
+    calls::in_block(markers, ways_in, calls, count, |one_call| {
         count.calls(one_call)
     })
 }
 
-/// How a table's values are written: the family's spelling of what is not a string, and the
-/// terminals the table has a row for out of the arguments state, which the engine takes wherever
-/// they stand inside a call (the call's close, its opener where a new call ends the one open, a
-/// block's close where it ends a call).
+/// The engine takes the table's out-of-arguments terminals wherever they stand inside a call.
 struct Values<'a> {
     spelling: Spelling,
+    placement: Placement,
     call_exits: &'a [&'a str],
 }
 
-/// A parameter's value, and whether a newline may stand on either side of it: a value written as
-/// text takes any newline into the text, a pinned value (JSON, a word, one of an enum's values)
-/// has the template's newline beside it or not, as the checkpoint writes it.
 struct Slot {
     value: Grammar,
     newlines: bool,
 }
 
 impl Values<'_> {
-    /// A value written as it is: any text up to the parameter's close, the word that opens another
-    /// parameter or a terminal that ends the call. The opener ends the value at its word, before
-    /// its sign: a model that runs on writes the word first, and a stop at the sign would leave the
-    /// word in the value.
+    /// `qwen3_tagged_direct` reads MiMo V2.5, which writes a newline after each framing tag, and
+    /// the V2.6 line, which writes none, so its tag takes either.
+    fn framing_optional(&self) -> bool {
+        self.spelling == Spelling::Json && self.placement == Placement::Direct
+    }
+
+    /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
+    /// the word first, and a stop at the `=` would leave the word in the value.
     fn text(&self) -> Slot {
         let mut excludes = vec![
             PARAMETER_CLOSE.to_string(),
@@ -102,7 +108,6 @@ impl Values<'_> {
         }
     }
 
-    /// The value of a property, by the type its schema pins and the family's spelling.
     fn of(&self, property: &Value, definitions: Definitions<'_>) -> Slot {
         let pinned = |value| Slot {
             value,
@@ -110,6 +115,12 @@ impl Values<'_> {
         };
         match shape(property, definitions, || self.text().value) {
             Some(("string", Grammar::AnyText { .. })) => self.text(),
+            // Direct placement keeps every byte between the tags, so a string enum takes no
+            // framing newlines.
+            Some(("string", value)) => Slot {
+                value,
+                newlines: self.placement == Placement::OwnLine,
+            },
             Some(("boolean", _)) => pinned(words(json!({"type": "boolean"}), ["True", "False"])),
             Some(("null", _)) => pinned(words_only(["null", "None"])),
             Some(("object" | "array", value)) => match self.spelling {
@@ -122,7 +133,6 @@ impl Values<'_> {
     }
 }
 
-/// JSON the schema accepts, or one of Python's words for it.
 fn words<const N: usize>(schema: Value, python: [&str; N]) -> Grammar {
     let mut options = vec![Grammar::JsonSchema {
         schema: Arc::new(schema),
@@ -138,7 +148,6 @@ fn words<const N: usize>(schema: Value, python: [&str; N]) -> Grammar {
     Grammar::Or(options)
 }
 
-/// One of the words.
 fn words_only<const N: usize>(spellings: [&str; N]) -> Grammar {
     Grammar::Or(
         spellings
@@ -148,8 +157,6 @@ fn words_only<const N: usize>(spellings: [&str; N]) -> Grammar {
     )
 }
 
-/// One call as its three parts: the opener, the function tag and its newlines; the parameters;
-/// the function's close with the call's.
 fn call(
     markers: &CallMarkers<'_>,
     values: &Values<'_>,
@@ -163,13 +170,13 @@ fn call(
     )
 }
 
-/// The parameters the tool's schema asks for: one per property, in the schema's order, each
-/// optional unless required; any parameters at all for a schema without properties.
 fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
+    let framing_optional = values.framing_optional();
     let parameter = |key: &str, property: &Value, definitions: Definitions<'_>| {
         argument(
             Grammar::ConstString(key.to_string()),
             values.of(property, definitions),
+            framing_optional,
         )
     };
     schema::arguments(parameters, parameter, || {
@@ -177,30 +184,41 @@ fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
     })
 }
 
-/// One parameter: the opening tag with the key, the value (a newline allowed on either side of a
-/// pinned one), the close and a newline.
-fn argument(key: Grammar, slot: Slot) -> Grammar {
-    let mut elements = vec![
-        Grammar::ConstString(PARAMETER_OPEN.to_string()),
-        key,
-        Grammar::ConstString(">".to_string()),
-    ];
-    let newline = || Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())));
+fn optional_newline() -> Grammar {
+    Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())))
+}
+
+fn argument(key: Grammar, slot: Slot, framing_optional: bool) -> Grammar {
+    let free_text = matches!(slot.value, Grammar::AnyText { .. });
+    let mut body = vec![key, Grammar::ConstString(">".to_string())];
     if slot.newlines {
-        elements.extend([newline(), slot.value, newline()]);
+        body.extend([optional_newline(), slot.value, optional_newline()]);
     } else {
-        elements.push(slot.value);
+        body.push(slot.value);
     }
-    elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
+    if framing_optional && free_text {
+        // Free text stops at the nearest enclosing tag's end, so it gets its own tag ending at
+        // `</parameter>` rather than stopping at `</function>`. A JSON value ignores enclosing
+        // tags and stays flat, which keeps deep schemas within `serde_json`'s nesting limit.
+        let parameter = Tag::new(PARAMETER_OPEN, Grammar::Sequence(body), PARAMETER_CLOSE);
+        return Grammar::Sequence(vec![Grammar::Tag(parameter), optional_newline()]);
+    }
+    let mut elements = vec![Grammar::ConstString(PARAMETER_OPEN.to_string())];
+    elements.extend(body);
+    if framing_optional {
+        elements.push(Grammar::ConstString(PARAMETER_CLOSE.to_string()));
+        elements.push(optional_newline());
+    } else {
+        elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
+    }
     Grammar::Sequence(elements)
 }
 
-/// A parameter with any key and any value.
 fn any_argument(values: &Values<'_>) -> Grammar {
     let key = Grammar::AnyText {
         excludes: vec![">".to_string()],
     };
-    argument(key, values.text())
+    argument(key, values.text(), values.framing_optional())
 }
 
 #[cfg(test)]
@@ -208,7 +226,7 @@ mod tests {
     use serde_json::json as value;
 
     use super::*;
-    use crate::{format::CallSyntax, formats, tagged::Placement, testing::tool};
+    use crate::{format::CallSyntax, formats, testing::tool};
 
     fn weather_tools() -> Vec<Tool> {
         vec![
@@ -230,8 +248,6 @@ mod tests {
         ]
     }
 
-    /// A parameter slot as the tag writes it: the tag with the key, a pinned value with a newline
-    /// allowed on either side, the close.
     fn slot(key: &str, value: Value) -> Value {
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
@@ -248,12 +264,6 @@ mod tests {
 
     #[test]
     fn qwen_3_5_writes_each_parameter_with_a_newline_allowed_on_either_side_of_the_value() {
-        // Qwen 3.5's template: `<tool_call>`, a newline, `<function=` and the name, `>` and a
-        // newline; per argument `<parameter=` and the key, `>`, the value on a line of its own,
-        // `</parameter>` and a newline; then `</function>`, a newline and `</tool_call>`. MiMo,
-        // on the same table with the direct placement, writes the value between the tags
-        // directly, so the newlines are allowed, not required. A string as it is; a boolean as
-        // JSON or Python's word; an object as the JSON Qwen's `tojson` writes.
         let payload = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine))
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
@@ -273,15 +283,13 @@ mod tests {
         let place = value!({"type": "json_schema", "json_schema": {
             "type": "object", "properties": {"lat": {"type": "number"}},
         }});
-        // A string enum is one of its values, pinned, not text: the newlines are allowed.
         let units = value!({"type": "or", "elements": [
             {"type": "const_string", "value": "c"},
             {"type": "const_string", "value": "f"},
         ]});
-        // The calls repeat, the template's newline allowed after each, once or twice.
         assert_eq!(
             payload,
-            value!({"format": {"type": "plus", "content": {"type": "sequence", "elements": [
+            value!({"format": {"type": "sequence", "elements": [{"type": "plus", "content": {"type": "sequence", "elements": [
                 {"type": "or", "elements": [
                     {
                         "type": "tag",
@@ -307,11 +315,10 @@ mod tests {
                 ]},
                 {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
                 {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
-            ]}}})
+            ]}}, {"type": "optional", "content": {"type": "any_text", "excludes": ["<tool_call>"]}}]}})
         );
     }
 
-    /// A parameter slot whose value is text: the text takes any newline into itself.
     fn text_slot(key: Value, text: Value) -> Value {
         value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": "<parameter="},
@@ -324,9 +331,6 @@ mod tests {
 
     #[test]
     fn seed_oss_writes_objects_as_pythons_text_under_its_own_markers() {
-        // Seed-OSS's template writes every value with Python's `str`: a string as it is, an object
-        // as its repr, which no JSON schema spells, so the object takes any text, and a boolean
-        // as `True` or `False` beside JSON's words.
         let payload = formats::seed_oss()
             .grammar(&weather_tools(), false, false)
             .expect("a grammar")
@@ -360,6 +364,161 @@ mod tests {
         assert_eq!(
             slots[3]["content"]["elements"][3], text,
             "an object as Python's text"
+        );
+    }
+
+    #[test]
+    fn direct_placement_leaves_string_enums_without_framing_newlines() {
+        let units = value!({"type": "or", "elements": [
+            {"type": "const_string", "value": "c"},
+            {"type": "const_string", "value": "f"},
+        ]});
+        let days =
+            value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
+        let key = value!({"type": "const_string", "value": "units"});
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+
+        let seed = formats::seed_oss()
+            .grammar(&weather_tools(), false, false)
+            .expect("a grammar")
+            .payload();
+        let seed_slots = seed["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("five slots");
+        assert_eq!(
+            seed_slots[4]["content"],
+            text_slot(key.clone(), units.clone())
+        );
+        assert_eq!(seed_slots[1], slot("days", days.clone()));
+
+        let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct))
+            .grammar(&weather_tools(), false, false)
+            .expect("a grammar")
+            .payload();
+        let slots = direct["format"]["tags"][0]["content"]["elements"][1]["elements"][0]["content"]
+            ["elements"][1]["elements"]
+            .as_array()
+            .expect("five slots");
+        assert_eq!(
+            slots[4]["content"],
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "<parameter="},
+                key,
+                {"type": "const_string", "value": ">"},
+                units,
+                {"type": "const_string", "value": "</parameter>"},
+                newline,
+            ]})
+        );
+        assert_eq!(
+            slots[1],
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "<parameter="},
+                {"type": "const_string", "value": "days"},
+                {"type": "const_string", "value": ">"},
+                newline,
+                days,
+                newline,
+                {"type": "const_string", "value": "</parameter>"},
+                newline,
+            ]})
+        );
+    }
+
+    #[test]
+    fn direct_json_placement_leaves_the_framing_newlines_optional() {
+        fn has_excluded_function_close(node: &Value) -> bool {
+            match node {
+                Value::Object(map) => {
+                    if map.get("type").and_then(Value::as_str) == Some("any_text")
+                        && map
+                            .get("excludes")
+                            .and_then(Value::as_array)
+                            .is_some_and(|list| list.iter().any(|item| item == "</function>"))
+                    {
+                        return true;
+                    }
+                    map.values().any(has_excluded_function_close)
+                }
+                Value::Array(items) => items.iter().any(has_excluded_function_close),
+                _ => false,
+            }
+        }
+
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+        let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
+        let grammar = direct
+            .grammar(&weather_tools(), false, false)
+            .expect("a grammar");
+        let payload = grammar.payload();
+        let tag = &payload["format"]["tags"][0];
+        assert_eq!(tag["begin"], "<tool_call>");
+        assert_eq!(tag["end"], "</tool_call>");
+        assert_eq!(tag["content"]["elements"][0], newline);
+        assert_eq!(tag["content"]["elements"][2], newline);
+        let choice = &tag["content"]["elements"][1];
+        assert_eq!(choice["type"], "or");
+        let fns = choice["elements"].as_array().expect("two tools");
+        assert_eq!(fns[0]["type"], "tag");
+        assert_eq!(fns[0]["begin"], "<function=get_weather>");
+        assert_eq!(fns[0]["end"], "</function>");
+        assert_eq!(fns[0]["content"]["elements"][0], newline);
+        assert_eq!(
+            fns[0]["content"]["elements"][1]["elements"][0]["elements"][0]["type"],
+            "tag"
+        );
+        assert_eq!(
+            fns[0]["content"]["elements"][1]["elements"][0]["elements"][0]["end"],
+            "</parameter>"
+        );
+        assert_eq!(fns[1]["type"], "tag");
+        assert_eq!(fns[1]["begin"], "<function=ping>");
+        assert_eq!(fns[1]["end"], "</function>");
+        assert_eq!(
+            fns[1]["content"]["elements"][1]["content"]["elements"][0]["type"],
+            "tag"
+        );
+        assert_eq!(
+            fns[1]["content"]["elements"][1]["content"]["elements"][0]["end"],
+            "</parameter>"
+        );
+        assert_eq!(
+            fns[1]["content"]["elements"][1]["content"]["elements"][1],
+            newline
+        );
+        // No `any_text` node in either vocabulary excludes `</function>`.
+        let older = grammar.in_older_vocabulary();
+        assert!(older.check().is_ok());
+        assert!(!has_excluded_function_close(&payload));
+        assert!(!has_excluded_function_close(&older.payload()));
+        let one = direct
+            .grammar(&weather_tools()[..1], true, false)
+            .expect("a grammar")
+            .payload();
+        let single = &one["format"]["elements"][0]["tags"][0]["content"]["elements"][1];
+        assert_eq!(single["type"], "tag");
+        assert_eq!(single["begin"], "<function=get_weather>");
+        // Typed slots stay flat so a 110-nested-array schema parses within serde_json's depth cap.
+        let mut deep = value!({"type": "integer", "multipleOf": 2});
+        for _ in 0..110 {
+            deep = value!({"type": "array", "items": deep});
+        }
+        let deep_tool = tool(
+            "forecast",
+            value!({"type": "object", "properties": {"x": deep}, "required": ["x"]}),
+        );
+        let spelled = direct
+            .grammar(&[deep_tool], true, false)
+            .expect("a grammar")
+            .payload()
+            .to_string();
+        let parsed: Value =
+            serde_json::from_str(&spelled).expect("110-nested schema stays below serde_json cap");
+        assert_eq!(
+            parsed["format"]["elements"][0]["tags"][0]["content"]["elements"][1]["begin"],
+            "<function=forecast>"
         );
     }
 
@@ -411,18 +570,17 @@ mod tests {
                 "</think>",
             ])
         );
-        // The call is owed: the thought's close leaves the text and follows it, once or not at
-        // all.
         assert_eq!(
             payload["format"]["elements"][1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        // The table's layout writes its two newlines after the thought's close, between the
-        // close and the calls.
         assert_eq!(
             payload["format"]["elements"][2],
             value!({"type": "const_string", "value": "\n\n"})
         );
-        assert_eq!(payload["format"]["elements"][3]["type"], "plus");
+        assert_eq!(
+            payload["format"]["elements"][3]["elements"][0]["type"],
+            "plus"
+        );
     }
 }

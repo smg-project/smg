@@ -2,7 +2,6 @@ use std::sync::atomic;
 
 use super::*;
 
-/// With refill, admission spends budget and takes slots. Completion frees only the slots.
 #[tokio::test(start_paused = true)]
 async fn test_token_bucket_basic() {
     let bucket = TokenBucket::new(10, 5);
@@ -15,7 +14,6 @@ async fn test_token_bucket_basic() {
     bucket.return_tokens(1.0);
     assert!(bucket.try_acquire(1.0).is_err());
 
-    // 1.5 tokens refilled: the free slot can be taken, once.
     tokio::time::advance(Duration::from_millis(300)).await;
     assert!(bucket.try_acquire(1.0).is_ok());
     assert!(bucket.try_acquire(1.0).is_err());
@@ -54,13 +52,11 @@ async fn completions_do_not_replenish_the_rate_budget() {
         "budget spent; completions hand none back"
     );
 
-    // 1.2 tokens at 2/s: exactly one more admission.
     tokio::time::advance(Duration::from_millis(600)).await;
     assert!(bucket.try_acquire(1.0).is_ok());
     assert!(bucket.try_acquire(1.0).is_err());
 }
 
-/// `try_take` checks the per-second limit for callers that bound concurrency separately.
 #[tokio::test(start_paused = true)]
 async fn try_take_spends_budget_without_a_slot() {
     let bucket = TokenBucket::new(2, 2);
@@ -93,7 +89,6 @@ async fn test_token_bucket_refill() {
 
 #[tokio::test(start_paused = true)]
 async fn test_token_bucket_zero_refill_rate() {
-    // At zero refill, completed requests restore spent tokens on return.
     let bucket = TokenBucket::new(2, 0);
 
     assert!(bucket.try_acquire(1.0).is_ok());
@@ -143,8 +138,6 @@ async fn test_return_tokens_sync() {
     assert!(bucket.try_acquire(1.0).is_ok());
 }
 
-/// Wait for registration before returning the handle. On the paused clock the timeout fires
-/// only when all tasks are idle, so descheduling the test thread cannot trigger it.
 async fn registered_waiter(
     bucket: &Arc<TokenBucket>,
     expected_waiters: usize,
@@ -196,7 +189,6 @@ async fn test_try_acquire_cannot_barge_past_waiters() {
     let waiter = registered_waiter(&bucket, 1).await;
 
     bucket.return_tokens(1.0);
-    // The returned token is already granted to the waiter.
     assert!(bucket.try_acquire(1.0).is_err());
     waiter.await.expect("waiter").expect("grant");
 }
@@ -215,6 +207,65 @@ async fn test_cancelled_waiter_leaves_queue_and_returns_grant() {
 
     bucket.return_tokens(1.0);
     survivor.await.expect("survivor").expect("grant");
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_capacity_shrinks_without_overadmitting_and_widening_wakes_waiters() {
+    let bucket = Arc::new(TokenBucket::new(5, 0));
+    assert!(bucket.try_acquire(4.0).is_ok());
+
+    bucket.set_capacity(2);
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    bucket.set_capacity(3);
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    bucket.return_tokens(1.0);
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    let first = registered_waiter(&bucket, 1).await;
+    let second = registered_waiter(&bucket, 2).await;
+
+    bucket.set_capacity(4);
+    first.await.expect("first task").expect("granted on widen");
+    assert!(!second.is_finished());
+
+    bucket.return_tokens(1.0);
+    second
+        .await
+        .expect("second task")
+        .expect("granted on return");
+    assert_eq!(bucket.available_tokens(), 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_capacity_cancelled_grant_after_shrink_and_refill_widen() {
+    let bucket = Arc::new(TokenBucket::new(3, 0));
+    assert!(bucket.try_acquire(3.0).is_ok());
+    let granted_then_cancelled = registered_waiter(&bucket, 1).await;
+
+    bucket.set_capacity(4);
+    bucket.set_capacity(2);
+    granted_then_cancelled.abort();
+    let _ = granted_then_cancelled.await;
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    let refilling = Arc::new(TokenBucket::new(4, 10));
+    assert!(refilling.try_acquire(4.0).is_ok());
+    let stalled = registered_waiter(&refilling, 1).await;
+
+    refilling.set_capacity(2);
+    assert_eq!(refilling.available_tokens(), 0.0);
+    refilling.set_capacity(5);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    stalled
+        .await
+        .expect("stalled task")
+        .expect("granted after refill timer armed by widen");
 }
 
 #[tokio::test(start_paused = true)]
@@ -285,7 +336,6 @@ async fn a_waiter_that_leaves_a_long_queue_reads_a_bounded_count_of_ids() {
     assert_eq!(front, 1, "the front waiter read {front} ids");
 }
 
-/// Clearing entries in place keeps the number of places scanned during compaction linear.
 #[tokio::test(start_paused = true)]
 async fn waiters_that_leave_from_the_middle_move_a_bounded_count_of_places() {
     use std::{
@@ -307,7 +357,6 @@ async fn waiters_that_leave_from_the_middle_move_a_bounded_count_of_places() {
         }
         assert_eq!(bucket.waiter_count(), queued);
 
-        // Alternate sides so each cancellation stays in the middle of the remaining queue.
         let before = SETTLED_PLACES.get();
         let (mut below, mut above) = (queued / 2, queued / 2);
         while below > 0 || above < queued {
@@ -330,7 +379,6 @@ async fn waiters_that_leave_from_the_middle_move_a_bounded_count_of_places() {
     }
 }
 
-/// Lookup must agree with a full scan for present and missing IDs, even across a buffer wrap.
 #[test]
 fn the_place_of_a_waiter_is_the_one_a_walk_finds() {
     let mut queue = VecDeque::with_capacity(4 * WALKED_PLACES);
@@ -355,7 +403,6 @@ fn the_place_of_a_waiter_is_the_one_a_walk_finds() {
         join(&mut queue);
     }
     assert!(!queue.as_slices().1.is_empty(), "the queue does not wrap");
-    // Waiters leave from past the walked places and from within them.
     for place in [
         3 * WALKED_PLACES,
         2 * WALKED_PLACES + 1,
@@ -389,7 +436,6 @@ async fn test_timed_out_waiter_does_not_leak_tokens() {
     assert_eq!(bucket.available_tokens(), 1.0);
 }
 
-/// With slots free and no other traffic, the front's refill timer must drive FIFO grants.
 #[tokio::test(start_paused = true)]
 async fn test_refill_serves_fifo_waiters_without_other_traffic() {
     let bucket = Arc::new(TokenBucket::new(2, 50));
@@ -402,7 +448,6 @@ async fn test_refill_serves_fifo_waiters_without_other_traffic() {
     second.await.expect("second waiter").expect("second grant");
 }
 
-/// The front has no refill timer while blocked on a slot. Freeing the slot must wake it.
 #[tokio::test(start_paused = true)]
 async fn test_return_wakes_slot_blocked_front_to_arm_refill_timer() {
     let bucket = Arc::new(TokenBucket::new(1, 1));
@@ -431,7 +476,6 @@ async fn test_return_wakes_slot_blocked_front_to_arm_refill_timer() {
         .expect("grant via the refill timer armed on return");
 }
 
-/// Aborting the front waiter exercises the same refill timer handoff as a timeout.
 #[tokio::test(start_paused = true)]
 async fn test_cancelled_front_waiter_hands_refill_timer_to_next() {
     let bucket = Arc::new(TokenBucket::new(1, 20));
@@ -459,13 +503,11 @@ async fn test_no_lost_wakeup_under_tight_release_acquire_loop() {
             .await
             .expect("waiter task")
             .expect("waiter must be granted, not time out");
-        // Release the grant the waiter still holds.
         bucket.return_tokens(1.0);
     }
     assert_eq!(bucket.available_tokens(), 1.0);
 }
 
-/// Admission and release must log after unlocking, using values read under the bucket lock.
 #[tokio::test(start_paused = true)]
 async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -544,7 +586,6 @@ impl LockProbe {
         })
     }
 
-    /// The wakes so far, and how many of them found the bucket locked.
     fn counts(&self) -> (usize, usize) {
         let relaxed = atomic::Ordering::Relaxed;
         (self.wakes.load(relaxed), self.locked.load(relaxed))
@@ -564,7 +605,6 @@ impl std::task::Wake for LockProbe {
     }
 }
 
-/// With refill off, each of these single-token grants must wake its waiter after unlock.
 #[tokio::test(start_paused = true)]
 async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
     use std::{
@@ -583,7 +623,6 @@ async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(second.as_mut().poll(&mut cx).is_pending());
 
-    // Dropping the first waiter passes its uncollected grant to the second.
     bucket.return_tokens_sync(1.0);
     drop(first);
 
@@ -594,7 +633,6 @@ async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
 }
 
 /// With refill, the grant and return both request a wake so the new front can arm its timer.
-/// The new front must wake once, after unlock.
 #[tokio::test(start_paused = true)]
 async fn with_refill_the_front_behind_a_grant_is_woken_once_unlocked() {
     use std::{
@@ -625,7 +663,6 @@ async fn with_refill_the_front_behind_a_grant_is_woken_once_unlocked() {
     let (wakes, locked) = front_probe.counts();
     assert_eq!(wakes, 1);
     assert_eq!(locked, 0, "the front was woken with the bucket locked");
-    // No second wake is left stored for the front to spin on.
     let front_notify = bucket
         .inner
         .lock()

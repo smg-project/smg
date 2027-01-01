@@ -1,48 +1,25 @@
-//! Tenant policy resolver: maps a `TenantKey` to a [`TenantPolicy`].
-//!
-//! Trait-shaped so a future store-backed implementation (with async lookup +
-//! sync cache) can land without touching the admission middleware.
-
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use super::{Class, SchedulerSettings};
-use crate::{
-    config::RouterConfig,
-    middleware::auth::AuthConfig,
-    tenant::{is_canonical_serving_tenant_key, TenantKey, MAX_TENANT_ID_LEN},
-};
+use crate::tenant::TenantKey;
 
-/// Per-tenant policy. The single field today is [`Self::max_class`]; future
-/// non-breaking additions: `weight: u32`, `slot_quota: Option<usize>`,
-/// `rps_cap: Option<u32>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantPolicy {
     pub max_class: Class,
 }
 
-/// Tenant policy lookup. Returns the [`TenantPolicy`] for a tenant,
-/// with a default fallback for unknown keys. Trait-shaped so an async
-/// store-backed implementation can swap in behind a sync cache without
-/// changing call sites.
 pub trait TenantPolicyResolver: Send + Sync {
     fn policy(&self, tenant: &TenantKey) -> TenantPolicy;
 }
 
-/// Static in-memory resolver: a `HashMap` of explicit per-tenant
-/// overrides plus a single default policy applied to every other tenant.
-/// Built once from [`SchedulerSettings`] at gateway startup.
+/// Static in-memory resolver: a `HashMap` of explicit per-tenant overrides plus a single default
+/// policy applied to every other tenant.
 pub struct StaticTenantPolicyResolver {
     policies: HashMap<TenantKey, TenantPolicy>,
     default: TenantPolicy,
 }
 
 impl StaticTenantPolicyResolver {
-    /// Build from the runtime settings. Reads `tenant_policies` and
-    /// `default_max_class`; never returns an error (validation happens
-    /// inside [`SchedulerSettings::from_cli_and_yaml`]).
     pub fn from_settings(settings: &SchedulerSettings) -> Self {
         let policies = settings
             .tenant_policies
@@ -64,8 +41,6 @@ impl StaticTenantPolicyResolver {
         }
     }
 
-    /// Test-only constructor used by call sites that don't want to build
-    /// a full [`SchedulerSettings`] just to exercise the resolver.
     #[cfg(test)]
     pub(crate) fn with_default(default_max_class: Class) -> Self {
         Self {
@@ -80,66 +55,6 @@ impl StaticTenantPolicyResolver {
 impl TenantPolicyResolver for StaticTenantPolicyResolver {
     fn policy(&self, tenant: &TenantKey) -> TenantPolicy {
         self.policies.get(tenant).copied().unwrap_or(self.default)
-    }
-}
-
-/// The serving identities of one set of keys: the configuration's, or the
-/// ones in force after a reload. The request path keeps every scheduler
-/// override.
-#[derive(Default)]
-pub(crate) struct ServingTenants {
-    authenticated: HashSet<TenantKey>,
-    trust_header: bool,
-}
-
-impl ServingTenants {
-    pub(crate) fn from_config(config: &RouterConfig) -> Self {
-        let keys = AuthConfig::with_tenant_keys(config.api_key.clone(), &config.tenant_api_keys);
-        Self {
-            authenticated: keys.tenant_keys(),
-            trust_header: config.tenant_resolution.trust_tenant_header,
-        }
-    }
-
-    /// These tenants with the authenticated ones `keys` hold now.
-    pub(crate) fn served_by(&self, keys: &AuthConfig) -> Self {
-        Self {
-            authenticated: keys.tenant_keys(),
-            trust_header: self.trust_header,
-        }
-    }
-
-    /// With serving auth, the keys exhaust the callers. Otherwise an unlisted
-    /// IP can take the default under the same wildcard as a band-zero probe.
-    pub(crate) fn candidates<'a>(
-        &'a self,
-        classes: Option<&'a StaticTenantPolicyResolver>,
-    ) -> (i32, impl Iterator<Item = &'a str>) {
-        let open = classes.filter(|_| self.authenticated.is_empty());
-        let unlisted = open.map_or(0, |resolver| resolver.default.max_class.band().max(0));
-        let overrides = open
-            .into_iter()
-            .flat_map(|resolver| resolver.policies.keys());
-        let keys = self.authenticated.iter().chain(overrides);
-        (unlisted, keys.map(TenantKey::as_str))
-    }
-
-    pub(crate) fn band_for(
-        &self,
-        classes: Option<&StaticTenantPolicyResolver>,
-        key: &str,
-    ) -> Option<i32> {
-        let tenant = TenantKey::new(key);
-        let resolves = if self.authenticated.is_empty() {
-            is_canonical_serving_tenant_key(key)
-                && !key.starts_with("auth:")
-                && key
-                    .strip_prefix("header:")
-                    .is_none_or(|id| self.trust_header && id.len() <= MAX_TENANT_ID_LEN)
-        } else {
-            self.authenticated.contains(&tenant)
-        };
-        resolves.then(|| classes.map_or(0, |resolver| resolver.policy(&tenant).max_class.band()))
     }
 }
 

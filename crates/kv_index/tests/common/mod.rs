@@ -1,10 +1,7 @@
-//! Helpers shared by the exactness and concurrency suites: a seeded xorshift generator and the
-//! block builders that name a chain's blocks as an engine with chain hashes would.
 #![allow(dead_code)]
 
 use kv_index::{request_prefix_hashes, ContentHash, StoredBlock};
 
-/// xorshift64*, enough for a deterministic corpus without pulling a dependency into the test.
 pub struct Rng(u64);
 
 impl Rng {
@@ -42,9 +39,8 @@ pub fn content(stream: u64, position: usize) -> ContentHash {
     ])
 }
 
-/// Blocks of a content sequence as an engine would hash them: the engine hash is the chain hash
-/// of the contents so far, which is unique per distinct prefix and shared by every worker that
-/// stores the same prefix.
+/// The engine hash is the chain hash of the contents so far, unique per distinct prefix and shared
+/// by every worker storing that prefix.
 pub fn blocks_of(contents: &[ContentHash]) -> Vec<StoredBlock> {
     contents
         .iter()

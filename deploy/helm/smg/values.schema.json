@@ -53,7 +53,7 @@
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "maxConcurrentRequests": {
           "type": "integer",
-          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 derives the bound from the host (1024 per available core, at least 4096); 0 lifts the bound; a positive value is the bound."
+          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 automatically bounds single-model standalone fleets to 90% of healthy servers' reported max_running_requests shared across gateways (estimating servers that state no window from the reporting mean, and falling back to 1024 per available core, at least 4096, when no healthy server reports a window, multiple models are served, a holding policy spec is active, or under a remote controller); 0 lifts the bound; a positive value is the bound."
         },
         "replicas": { "type": "integer", "minimum": 1 },
         "progressDeadlineSeconds": { "type": "integer", "minimum": 1 },
@@ -472,9 +472,8 @@
         },
         "spec": { "type": ["object", "null"] },
         "specStoreClaim": {
-          "type": ["string", "null"],
-          "maxLength": 253,
-          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+          "description": "Removed: accepted as string or null so helm upgrade --reuse-values from charts 1.16.0-1.17.1 validates. Non-empty claims are refused at render: migrate the enforced base policy into grandCentral.spec and, with controller and gateway images of 1.19 or later, write its binding key shadow as compare (if the last write was an audit, also rename reserved audit/ profiles and the references to them).",
+          "type": ["string", "null"]
         },
         "ports": {
           "type": ["object", "null"],

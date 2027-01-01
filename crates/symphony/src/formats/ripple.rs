@@ -1,16 +1,8 @@
-//! Ripple: an optional thought between `<think>` and `</think>` that the model opens itself, each
-//! tool call between `<tool_call>` and `</tool_call>` as a JSON object,
-//! `{"name": …, "arguments": {…}}`, everything else content. The markers are those of
-//! [`qwen3()`](crate::formats::qwen3()) under the JSON syntax; what sets the table apart is how
-//! the family reads a marker out of its place: a call's marker inside an open thought ends the
-//! thought and opens the call, where Qwen3's template reads it as thought text, and a second
-//! `<think>` inside the thought is dropped where it stands.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Ripple: Qwen3's JSON-syntax markers, but a call's marker inside an open thought ends the thought
+//! and opens the call, and a second `<think>` inside the thought is dropped.
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The Ripple table.
 pub fn ripple() -> Format {
     Format::new("ripple")
         .terminal("think_open", "<think>")
@@ -30,6 +22,7 @@ pub fn ripple() -> Format {
         .calls(CallSyntax::Json)
         .opens_turn("<|im_start|>assistant")
         .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
+        .thought_close_joins_after()
 }
 
 #[cfg(test)]
@@ -71,11 +64,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The turn as the template writes it and the markers out of their place, whole and at every
-    /// cut in two: the thought, the content and the call read apart; a call's marker inside an
-    /// open thought ends the thought; a second `<think>` in the thought is dropped and a
-    /// `</think>` in the content stays content; a call with no `arguments` member takes an empty
-    /// object; a turn with no thought is content.
     #[test]
     fn the_turn_and_its_markers_out_of_place_read_as_the_family_reads_them() {
         const CALL: &str = concat!(
@@ -83,7 +71,6 @@ mod tests {
             "\n</tool_call>"
         );
         let paris = Some(r#"{"city": "Paris"}"#);
-        // The output, then its thought, its content and the arguments of its one call.
         let rows = [
             (
                 format!("<think>\nThe user asks about Paris.\n</think>\nLet me check.\n{CALL}"),
@@ -150,12 +137,101 @@ mod tests {
 
     #[test]
     fn the_layout_is_the_one_qwen3_gives_the_checkpoint() {
-        // The table moves how a marker out of its place reads, not how the structural tags write
-        // a turn: a forced call after the thought, and a prompt that closed it, are read with the
-        // layout `qwen3` gives the checkpoint under the JSON syntax.
         assert_eq!(
             ripple().layout(),
             crate::formats::qwen3(CallSyntax::Json).layout()
         );
+    }
+
+    #[test]
+    fn a_call_tag_behind_the_thoughts_close_makes_its_blank_line_optional() {
+        use serde_json::json;
+
+        use crate::{
+            grammar::{GrammarStart, Options},
+            testing::{the_same_at_every_cut, weather_tools},
+        };
+        let (format, tools) = (ripple(), weather_tools());
+        let blank = json!({"type": "const_string", "value": "\n\n"});
+        let opt = json!({"type": "optional", "content": blank});
+        for (at_least_one, one_call, passed) in [
+            (false, false, &tools[..]),
+            (false, true, &tools[..]),
+            (true, false, &tools[..]),
+            (true, true, &tools[..1]),
+        ] {
+            let tag = |reasoning_open, thought_closed, start, opening| {
+                let opts = Options {
+                    at_least_one,
+                    reasoning_open,
+                    thought_closed,
+                    one_call,
+                    start,
+                };
+                let g = if opening {
+                    format.grammar_opening_the_thought(passed, opts)
+                } else {
+                    format.grammar_for(passed, opts)
+                }
+                .expect("a tag");
+                assert_eq!(g.check(), Ok(()));
+                assert_eq!(g.clone().in_older_vocabulary().check(), Ok(()));
+                g.payload()["format"].clone()
+            };
+            let calls = tag(false, false, GrammarStart::Unknown, false);
+            let gated = tag(false, false, GrammarStart::AfterReasoning, false);
+            assert_eq!(gated, json!({"type": "sequence", "elements": [opt, calls]}));
+            assert_eq!(tag(true, false, GrammarStart::AfterReasoning, false), gated);
+            for start in [GrammarStart::Unknown, GrammarStart::Either] {
+                for opening in [false, true] {
+                    let prefix = tag(true, false, start, opening);
+                    if at_least_one {
+                        let elems = prefix["elements"].as_array().expect("sequence");
+                        assert_eq!(&elems[elems.len() - 2..], &[opt.clone(), calls.clone()]);
+                    } else {
+                        assert_eq!(prefix, calls, "{start:?}");
+                    }
+                }
+            }
+            for opening in [false, true] {
+                let first = tag(true, false, GrammarStart::FirstToken, opening);
+                assert_eq!(
+                    &first["elements"].as_array().expect("seq")[1..],
+                    &[blank.clone(), calls.clone()]
+                );
+            }
+            assert_eq!(tag(false, true, GrammarStart::AfterReasoning, false), calls);
+        }
+        assert!(!format
+            .clone()
+            .without_reasoning()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .without_calls()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .without_calls_as_written()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .with_forced_call(crate::ForcedCall::Arguments)
+            .joins_thought_close_with_after());
+        let call = concat!(
+            "<tool_call>\n",
+            r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#,
+            "\n</tool_call>"
+        );
+        for sep in ["", "\n\n", "\n\n\n\n"] {
+            let said =
+                the_same_at_every_cut(run_pieces, &format!("<think>\nplan\n</think>{sep}{call}"));
+            assert_eq!(said.reasoning, "\nplan\n");
+            assert!(said.content.is_empty());
+            assert_eq!(
+                said.calls,
+                [("get_weather".into(), r#"{"city": "Paris"}"#.into())]
+            );
+        }
     }
 }

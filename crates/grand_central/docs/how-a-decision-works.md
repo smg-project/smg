@@ -50,8 +50,8 @@ Each request has a *priority band*, a number for how urgent it is.
 A queue may hold the request if its range includes the [band after the tenant's cap](policy-spec.md#tenants).
 A held request waits for its turn, then goes on to step 4 like any other.
 
-The hold acts only where a binding names the admission and its scheduler's mode is `enforce`; in `count-only` mode it only counts.
-A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
+The hold acts whenever a binding names an admission that writes a `scheduler`.
+A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses a written `scheduler`.
 Under a standalone Grand Central service, which other pages call the *controller*, the service keeps the queue.
 The request waits at its gateway, and the gateway asks the service again at the request's turn.
 [Admissions](policy-spec.md#admissions) names every field, and what a gateway's start refuses.
@@ -106,8 +106,10 @@ The five built-in filters:
 | `has-room` | Soft | Decode workers that cannot run one more request now, by the number they report they run at once, or workers with no room by a spec's rule. |
 | `not-tried` | Soft | Workers an earlier attempt of this request already tried. |
 
-A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
-Those are the defaults; a worker's registration can set others.
+A worker is *overloaded* when it reaches a load limit of its role.
+From flags, pairs default to 8 queued requests and 0.8 KV-cache use; plain workers have neither until an overload flag asks for them.
+A standalone controller keeps both defaults for uncovered workers, and a registration can set others.
+
 While a binding steers, [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) lets a session stay on its overloaded ring owner even beside free workers.
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 
@@ -134,8 +136,7 @@ The gateway's answers:
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
-- A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-  An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+- A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
   A request that asks more than its limit states gets no `Retry-After`: no retry helps it.
 - A request that names a profile its binding cannot take answers 400 `unknown_policy_profile`.

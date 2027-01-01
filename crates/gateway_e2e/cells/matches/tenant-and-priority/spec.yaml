@@ -1,0 +1,19 @@
+# Requests of the tenant gold in band 100 or above use the profile both;
+# every other request uses rest. The stock priority table reads
+# `x-smg-priority`: system 200, default 0, bulk -100.
+apiVersion: smg.policy/v1
+tenants:
+  "header:gold": {}
+  # Every caller may ask up to band 200: the cap is otherwise the default
+  # band, 0, and would cut every system request to it.
+  "*": { max_priority: 200 }
+profiles:
+  both:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", tenant: "header:gold", priority: { min: 100 } }
+    profile: both
+  - match: { model: "*" }
+    profile: rest

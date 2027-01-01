@@ -1,73 +1,8 @@
-//! Process-wide admin API for the simulated fleet: the ground truth a routing
-//! benchmark needs that real engines do not expose, and the fault hooks a
-//! recovery test switches on.
-//!
-//! - `GET /admin/fleet`: every worker of the process: a realistic engine with
-//!   its cache size and load and, in a canned process, each listener with its
-//!   name, its mode and the generation requests it received; with the shared
-//!   KV tier on (`--global-l3-blocks`), the blocks it holds and the tokens
-//!   restored from it.
-//! - `GET /admin/requests?since=<seq>&limit=<n>`: admitted-request records
-//!   (`request_id`, serving worker, prompt/cached/oracle tokens and the
-//!   cached tokens restored from the shared tier, queue wait), oldest first,
-//!   `seq` strictly greater than `since`.
-//! - `GET /admin/received/{worker}?since=<seq>&limit=<n>`: one receipt for
-//!   each generation request that reached the worker (`all`: every worker),
-//!   oldest first, `seq` strictly greater than `since`.
-//! - `GET /admin/cache/{worker}`: the worker's cached block keys.
-//! - `POST /admin/reset/{worker}` and `POST /admin/reset` clear the selected
-//!   caches and publish `AllBlocksCleared` so the index sees an engine restart.
-//!   HTTP peaks reset to `in_flight` and `requests` stays cumulative. A named
-//!   reset returns 200 even for a canned HTTP worker with no cache.
-//! - `POST /admin/fault/{worker}/drop?batches=N`, `.../duplicate?batches=N`,
-//!   `.../swap?pairs=N`, `.../cut-streams`, `.../delay?ms=D`,
-//!   `.../load-lag?ms=D`, `.../load-freeze?on=B`, `.../restart-publisher`,
-//!   `.../pause`, `.../resume`,
-//!   `.../fail?status=S[&count=N|&secs=T][&after_tokens=K][&stall_ms=M]` and
-//!   `GET /admin/fault/{worker}`: the fault hooks (see the README).
-//! - `POST /admin/fault/{worker}/load-fail?status=S`: the worker's load
-//!   polls are answered with S instead of a report (see the README).
-//! - `POST /admin/fault/{worker}/load-mute?on=B`: the worker pushes no
-//!   load report while B is `true` (see the README).
-//! - `GET /admin/ops/{worker}`: what the gateway's admin fan-out reached on
-//!   the worker: its flushes, its profiling runs and the last trace written,
-//!   and the generation requests the worker received or was told to stop
-//!   (`all`: every worker).
-//!   HTTP rows add `in_flight` (admitted requests still open) and `peak_in_flight` (most at once).
-//!   `calls` counts each call for the worker's data by method, refused ones too (see the README).
-//! - `GET` and `POST /admin/serving/{port}` read and set HTTP or gRPC health.
-//!   With `{"serving":false}`, `/health` and `/health_generate` return 503 instead of 200.
-//! - `POST /admin/load/{worker}` with the fields of a load report: what the
-//!   worker states in every load report from then on, in the place of its
-//!   own counts (`all`: every worker); `GET` reads what is stated and
-//!   `DELETE` clears it (see the README).
-//! - `POST /admin/truth/{worker}` with `{"token_ids": [...]}`: what the
-//!   worker would serve from cache for that prompt right now;
-//!   `GET /admin/truth`: per worker, what it served over every admitted
-//!   request; with the shared KV tier on, both give the tier's share as
-//!   `restored_tokens`.
-//! - `POST /admin/script/{worker}` with one scripted answer or an array of
-//!   them: what the worker's next requests get, in order (`all`: whichever
-//!   worker gets the request), or, with a `key` or `input_ids`, what every
-//!   worker answers to that prompt; `GET` reads the queue length and the hit
-//!   and miss counts, `DELETE` drops the queue ([`crate::script`]); a name no
-//!   worker of the process has is a 404 for a request that is otherwise
-//!   valid, as on the fault routes.
-//! - `GET /admin/zmq/{worker}`: a ZMQ rank's `batch_messages` (the output
-//!   messages that carried request outputs) and `outputs` (the outputs in
-//!   them) since it connected, and its side of the wave protocol when it is
-//!   a rank of a lockstep group: `parks` (the waves it drained and parked
-//!   on), `wakes` (the wave starts it accepted) and `wave` (its current
-//!   wave); cumulative, a reset does not clear them; a rank name, not `all`.
-//!
-//! Worker names are `grpc:<port>` / `http:<port>` / `zmq:<index>`; `all`
-//! addresses every worker on the routes that take it.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -78,15 +13,15 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 
 use crate::{
     admin_ops::AdminOps,
     config::Config,
-    engine::{self, Engine, FaultScope, RequestFault},
+    engine::{self, locked, owner, Engine, ErrorCause, FaultScope, RequestFault},
     overrides::for_port,
     script, stated_load,
-    zmq::rank_output_counts,
+    zmq::{rank_output_counts, send_engine_dead},
 };
 
 struct AdminState {
@@ -135,6 +70,7 @@ fn router(state: Arc<AdminState>) -> Router {
         )
         .route("/admin/serving/{port}", get(serving_get).post(serving_set))
         .route("/admin/zmq/{worker}", get(zmq_rank))
+        .route("/admin/zmq/{worker}/engine-dead", post(zmq_engine_dead))
         .route("/admin/info/{port}", get(info_get).post(info_patch))
         .with_state(state)
 }
@@ -157,9 +93,6 @@ async fn info_get(Path(port): Path<u16>) -> Json<Value> {
     Json(Value::Object(for_port(port).info().into_iter().collect()))
 }
 
-/// Body: a JSON object merged into the info the worker reports (its gRPC
-/// `server_args`, and `supports_vision` of its model info); a `null` removes
-/// a key. Answers the info as it is now.
 async fn info_patch(Path(port): Path<u16>, Json(body): Json<Value>) -> Response {
     match body.as_object() {
         Some(patch) => {
@@ -171,11 +104,6 @@ async fn info_patch(Path(port): Path<u16>, Json(body): Json<Value>) -> Response 
     }
 }
 
-/// Body: one scripted answer or an array of them ([`script::Answer::parse`]
-/// names the fields). Each goes to the end of the worker's queue (`all`: the
-/// queue every worker falls back to), under its prompt's key when it has
-/// one, or under the text a prompt must hold (`prompt_contains`). Answers
-/// the worker's script state.
 async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
     let items: Vec<&Value> = match &body {
         Value::Array(items) => items.iter().collect(),
@@ -193,19 +121,14 @@ async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> 
     worker_state(script::enqueue(&worker, answers))
 }
 
-/// The worker's queued answers, the ones filed under a text, its hits and
-/// misses, and the keyed answers of the process.
 async fn script_status(Path(worker): Path<String>) -> Response {
     worker_state(script::status(&worker))
 }
 
-/// Drop the worker's queued answers and the ones filed under a text (`all`:
-/// every worker's); keyed answers stay.
 async fn script_clear(Path(worker): Path<String>) -> Response {
     worker_state(script::clear(&worker))
 }
 
-/// Like the fault routes, return 404 for a name no worker of this process has.
 fn worker_state(state: Option<Value>) -> Response {
     match state {
         Some(state) => Json(state).into_response(),
@@ -213,26 +136,18 @@ fn worker_state(state: Option<Value>) -> Response {
     }
 }
 
-/// What is stated for the worker's load reports: its name with the body
-/// last posted, `null` where none stands (`all`: every worker's).
 async fn load_status(Path(worker): Path<String>) -> Response {
     worker_state(stated_load::status(&worker))
 }
 
-/// Body: the fields of a load report the worker states from now on, in the
-/// place of its own counts ([`stated_load`] names them). It replaces what
-/// was stated before; a body it refuses is a 400 with the reason, and what
-/// was stated stands.
 async fn load_set(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
     replace_load(&worker, Some(body))
 }
 
-/// The worker reports its own counts again (`all`: every worker).
 async fn load_clear(Path(worker): Path<String>) -> Response {
     replace_load(&worker, None)
 }
 
-/// Sets or clears what is stated and answers as [`load_status`] does.
 fn replace_load(worker: &str, body: Option<Value>) -> Response {
     match stated_load::replace(worker, body) {
         Ok(state) => worker_state(state),
@@ -240,15 +155,10 @@ fn replace_load(worker: &str, body: Option<Value>) -> Response {
     }
 }
 
-/// Serve the admin API on `port` until the process exits.
 pub async fn serve(cfg: Arc<Config>, host: String, port: u16) {
     serve_until(cfg, host, port, pending()).await;
 }
 
-/// Serve the admin API on `port` until `shutdown` resolves (the drain of a
-/// termination signal): the requests in flight are answered, no new one is
-/// accepted. A port another listener holds stops the server before it
-/// serves: the bind failure is logged and the future returns.
 pub async fn serve_until(
     cfg: Arc<Config>,
     host: String,
@@ -265,14 +175,10 @@ pub async fn serve_until(
     serve_with_listener_until(cfg, listener, shutdown).await;
 }
 
-/// Serve the admin API on an already-bound listener until the process exits.
-/// A test that needs a free port binds port 0 and reads it back instead of
-/// probing one and binding it later: nothing takes the port in between.
 pub async fn serve_with_listener(cfg: Arc<Config>, listener: TcpListener) {
     serve_with_listener_until(cfg, listener, pending()).await;
 }
 
-/// [`serve_with_listener`] with the shutdown of [`serve_until`].
 pub async fn serve_with_listener_until(
     cfg: Arc<Config>,
     listener: TcpListener,
@@ -292,23 +198,26 @@ async fn health() -> &'static str {
 }
 
 fn find(name: &str) -> Option<Engine> {
-    engine::fleet_engines()
-        .into_iter()
-        .find(|e| e.name() == name)
+    select(name).ok()?.into_iter().find(|e| e.name() == name)
 }
 
-/// Whether the engine named `engine` is `worker`'s: its own engine, or one
-/// of its data-parallel ranks (`<worker>:r<k>`).
 fn is_engine_of(worker: &str, engine: &str) -> bool {
     engine
         .strip_prefix(worker)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(":r"))
 }
 
-/// The engines a `{worker}` path segment addresses: one by name, each rank
-/// of a data-parallel worker by the worker's name, or `all`.
 fn select(worker: &str) -> Result<Vec<Engine>, Response> {
-    let mut engines = engine::fleet_engines();
+    select_from(engine::fleet_engines(), worker, false)
+}
+
+fn select_from(v: Vec<Engine>, worker: &str, drain: bool) -> Result<Vec<Engine>, Response> {
+    let g = |e: &Engine| locked(e.controls()).group;
+    let r: Vec<_> = v.iter().map(|e| (e, e.name(), e.is_live(), g(e))).collect();
+    let t = |w, g| !r.iter().any(|&(_, o, _, h)| h > g && owner(o) == w);
+    let up = |n, g| r.iter().any(|&(_, o, l, h)| l && h == g && o == n);
+    let ok = |&&(_, n, l, g): &&_| (drain && l) || (t(owner(n), g) && (l || !up(n, g)));
+    let mut engines: Vec<_> = r.iter().filter(ok).map(|&(e, ..)| e.clone()).collect();
     if worker != "all" {
         engines.retain(|e| is_engine_of(worker, e.name()));
         if engines.is_empty() {
@@ -321,7 +230,7 @@ fn select(worker: &str) -> Result<Vec<Engine>, Response> {
 fn status_json(e: &Engine) -> Value {
     let s = e.fault_status();
     let fail = s.fail;
-    let (fail_pending, fail_secs_left) = match fail.map(|f| f.scope) {
+    let (fail_pending, fail_secs_left) = match fail.as_ref().map(|f| f.scope) {
         Some(FaultScope::Requests(n)) => (Some(n), None),
         Some(FaultScope::Until(at)) => (
             None,
@@ -329,10 +238,13 @@ fn status_json(e: &Engine) -> Value {
         ),
         Some(FaultScope::Open) | None => (None, None),
     };
+    let fail_error = fail.as_ref().and_then(|f| f.error.as_ref());
     json!({
         "worker": e.name(),
         "drop_pending": s.drop_pending,
+        "drop_unreplayable_pending": s.drop_unreplayable_pending,
         "dropped_total": s.dropped_total,
+        "dropped_unreplayable_total": s.dropped_unreplayable_total,
         "duplicate_pending": s.duplicate_pending,
         "duplicated_total": s.duplicated_total,
         "swap_pending": s.swap_pending,
@@ -348,12 +260,18 @@ fn status_json(e: &Engine) -> Value {
         "paused": s.paused,
         "generation": s.generation,
         "restarts": s.restarts,
-        "fail_status": fail.map_or(0, |f| f.status),
+        "replay_page_cap": s.replay_page_cap,
+        "replay_drop_pending": s.replay_drop_pending,
+        "replay_dropped_total": s.replay_dropped_total,
+        "fail_status": fail.as_ref().map_or(0, |f| f.status),
         "fail_pending": fail_pending,
         "fail_secs_left": fail_secs_left,
-        "fail_after_tokens": fail.and_then(|f| f.after_tokens),
-        "fail_finish_error": fail.is_some_and(|f| f.finish_error),
-        "fail_stall_ms": fail.map_or(0, |f| f.stall.as_millis() as u64),
+        "fail_after_tokens": fail.as_ref().and_then(|f| f.after_tokens),
+        "fail_finish_error": fail.as_ref().is_some_and(|f| f.finish_error),
+        "fail_error_code": fail_error.map(|e| e.code.as_str()),
+        "fail_error_message": fail_error.map(|e| e.message.as_str()),
+        "fail_error_retryable": fail_error.map(|e| e.retryable),
+        "fail_stall_ms": fail.as_ref().map_or(0, |f| f.stall.as_millis() as u64),
         "failed_total": s.failed_total,
         "cut_total": s.cut_total,
         "stalled_total": s.stalled_total,
@@ -372,7 +290,6 @@ fn param<T: std::str::FromStr>(q: &HashMap<String, String>, name: &str) -> Resul
     })
 }
 
-/// A query parameter that may be absent; present, it must parse.
 fn optional<T: std::str::FromStr>(
     q: &HashMap<String, String>,
     name: &str,
@@ -386,7 +303,6 @@ fn optional<T: std::str::FromStr>(
     }
 }
 
-/// The `status` a hook answers with: 0 (none) or an error status.
 fn check_status(status: u16) -> Result<(), String> {
     if status == 0 || (400..=599).contains(&status) {
         return Ok(());
@@ -396,15 +312,6 @@ fn check_status(status: u16) -> Result<(), String> {
     ))
 }
 
-/// The request fault a `fail` query arms, or `None` to clear it:
-/// `status=S` (0, or 400 to 599) answered instead of serving, for the next
-/// `count=N` requests or every request for `secs=T` (neither: until cleared),
-/// after a `stall_ms=M` hold; `after_tokens=K` serves K tokens first and cuts
-/// the stream with S (on the gRPC wire, `status=422` is the engine's report
-/// that it could not continue the request under its constraint). `finish=error`
-/// ends the stream as an engine that failed the request does, a `Complete`
-/// with finish reason `error` after K tokens (0 when unset), with no status
-/// needed. `status=0` alone clears; with `stall_ms` it stalls and then serves.
 fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, String> {
     let status: u16 = optional(q, "status")?.unwrap_or(0);
     let count: Option<u32> = optional(q, "count")?;
@@ -416,12 +323,37 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         Some("error") => true,
         Some(other) => return Err(format!("finish must be \"error\", got {other}")),
     };
+    let error_code = q.get("error_code").map(String::as_str);
+    let error_message = q.get("error_message").map(String::as_str);
+    let error_retryable: Option<bool> = optional(q, "error_retryable")?;
     check_status(status)?;
     if finish_error {
         after_tokens = Some(after_tokens.unwrap_or(0));
     } else if status == 0 && after_tokens.is_some() {
         return Err("after_tokens needs a status to cut the stream with".to_string());
     }
+    let error = match error_code {
+        None => {
+            if error_message.is_some() {
+                return Err("error_message requires error_code".to_string());
+            }
+            if error_retryable.is_some() {
+                return Err("error_retryable requires error_code".to_string());
+            }
+            None
+        }
+        Some("") => return Err("error_code must not be empty".to_string()),
+        Some(code) => {
+            if status == 0 && !finish_error {
+                return Err("error_code needs a status or finish=error".to_string());
+            }
+            Some(ErrorCause {
+                code: code.to_string(),
+                message: error_message.unwrap_or("injected").to_string(),
+                retryable: error_retryable.unwrap_or(false),
+            })
+        }
+    };
     if status == 0 && stall_ms == 0 && !finish_error {
         return Ok(None);
     }
@@ -442,6 +374,7 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         stall: Duration::from_millis(stall_ms),
         after_tokens,
         finish_error,
+        error,
         scope,
     }))
 }
@@ -455,21 +388,12 @@ async fn fleet(State(state): State<Arc<AdminState>>) -> Json<Value> {
     Json(fleet)
 }
 
-/// One row per worker of the process, in name order: a realistic engine with
-/// its load (a data-parallel rank is a row of its own, named `<worker>:r<k>`)
-/// and, in a canned process, each listener with its name, its mode and the
-/// generation requests it received (an HTTP or gRPC worker's own count, since
-/// no engine stands behind it). A listener registers its name when it starts,
-/// before a realistic engine spawns (a ZMQ rank's after its handshake), so a
-/// realistic process lists its engines alone and a canned fleet counts here as
-/// it serves; an engine no listener claims is listed after them.
 fn fleet_rows(cfg: &Config) -> Vec<Value> {
     let engines = engine::fleet_engines();
     let mut listed = vec![false; engines.len()];
     let mut rows = Vec::with_capacity(engines.len());
-    // The names first, then every worker's count in one read of the registry
-    // (not one a row): a worker registers its count before its name, so each
-    // name read here has its count there.
+    // HTTP and gRPC register counts before names. Read names first so one registry
+    // read finds the counts for all those canned listeners.
     let workers = script::registered();
     let received: HashMap<String, u64> = if cfg.realistic {
         HashMap::new()
@@ -490,7 +414,6 @@ fn fleet_rows(cfg: &Config) -> Vec<Value> {
         }
         if !found && !cfg.realistic {
             let mut row = json!({ "worker": worker, "engine": "canned" });
-            // A ZMQ rank keeps no such count: its row stays without the key.
             if let Some(requests) = received.get(&worker) {
                 row["requests"] = json!(requests);
             }
@@ -523,7 +446,6 @@ fn engine_row(e: &Engine, cfg: &Config) -> Value {
     })
 }
 
-/// `since` and `limit` of a paged list: 0 and 100,000 where unset.
 fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     let since = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0u64);
     let limit = q
@@ -533,9 +455,6 @@ fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     (since, limit)
 }
 
-/// The receipts of the generation requests that reached the worker (`all`:
-/// every worker), paged as `GET /admin/requests` is. A ZMQ rank, which
-/// counts no `requests`, is a known name with no receipts.
 async fn received(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -578,8 +497,6 @@ async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     }))
 }
 
-/// Per worker, the requests its fault hook answered with a status before
-/// admission (they left no record) and the streams it cut after output.
 fn injected_failures() -> Value {
     let workers: serde_json::Map<String, Value> = engine::fleet_engines()
         .iter()
@@ -594,12 +511,7 @@ fn injected_failures() -> Value {
     Value::Object(workers)
 }
 
-/// What a ZMQ rank has pushed since it connected: the messages that carried
-/// request outputs and the outputs in them, cumulative (a reset does not
-/// clear them), so a test tells an engine's step of many outputs from one
-/// message per token; and the waves a rank of a lockstep group parked on,
-/// the wave starts it accepted and its current wave, so a test tells a park
-/// from a wake.
+/// A rank name is required (`all` is invalid). Counts start at connection and survive resets.
 async fn zmq_rank(Path(worker): Path<String>) -> Response {
     match rank_output_counts(&worker) {
         Some(counts) => {
@@ -616,6 +528,14 @@ async fn zmq_rank(Path(worker): Path<String>) -> Response {
             .into_response()
         }
         None => (StatusCode::NOT_FOUND, "unknown ZMQ rank").into_response(),
+    }
+}
+
+async fn zmq_engine_dead(Path(worker): Path<String>) -> Response {
+    if send_engine_dead(&worker) {
+        Json(json!({ "worker": worker, "dead": true })).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "unknown ZMQ rank").into_response()
     }
 }
 
@@ -645,7 +565,6 @@ async fn reset_one(Path(worker): Path<String>) -> Response {
     }
 }
 
-/// The flush and profile operations the gateway fanned out to the worker.
 async fn ops_status(Path(worker): Path<String>) -> Response {
     if worker == "all" {
         let workers: Vec<Value> = AdminOps::all().iter().map(|ops| ops.status()).collect();
@@ -658,7 +577,9 @@ async fn ops_status(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_all() -> Json<Value> {
-    reset_fleet(&engine::fleet_engines(), &AdminOps::all())
+    let mut engines = engine::fleet_engines();
+    engines.extend(engine::oracle_only_engines());
+    reset_fleet(&engines, &AdminOps::all())
 }
 
 fn reset_fleet(engines: &[Engine], workers: &[Arc<AdminOps>]) -> Json<Value> {
@@ -700,7 +621,6 @@ async fn fault_drop(
     apply(&worker, |e| e.fault_drop(batches))
 }
 
-/// The next `batches` event batches go out twice.
 async fn fault_duplicate(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -712,7 +632,6 @@ async fn fault_duplicate(
     apply(&worker, |e| e.fault_duplicate(batches))
 }
 
-/// The next `pairs` pairs of event batches go out second batch first.
 async fn fault_swap(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -724,7 +643,6 @@ async fn fault_swap(
     apply(&worker, |e| e.fault_swap(pairs))
 }
 
-/// The worker's open event streams end with `UNAVAILABLE`.
 async fn fault_cut_streams(Path(worker): Path<String>) -> Response {
     apply(&worker, Engine::fault_cut_streams)
 }
@@ -762,7 +680,6 @@ async fn fault_cold_shape(
     apply(&worker, |e| e.fault_cold_shape_ms(ms))
 }
 
-/// The worker's load reports state its counts of `ms` milliseconds ago.
 async fn fault_load_lag(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -774,8 +691,6 @@ async fn fault_load_lag(
     apply(&worker, |e| e.fault_load_lag_ms(ms))
 }
 
-/// The worker's load reports stand as they read now (`on=true`), or follow
-/// its engine again (`on=false`).
 async fn fault_load_freeze(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -801,8 +716,16 @@ async fn fault_admit_rate(
 async fn fault_restart_publisher(Path(worker): Path<String>) -> Response {
     match select(&worker) {
         Ok(engines) => {
-            for e in &engines {
-                e.restart_publisher().await;
+            // Asked together, so no rank's 2 s starts only after another rank's wait.
+            let r = futures::future::join_all(engines.iter().map(Engine::restart_publisher)).await;
+            let (mut timeout, mut why) = (false, String::new());
+            for (e, err) in std::iter::zip(&engines, r).filter_map(|(e, a)| Some((e, a.err()?))) {
+                timeout |= err.kind() == std::io::ErrorKind::TimedOut;
+                why.push_str(&format!("{}: restart not confirmed: {err}\n", e.name()));
+            }
+            if !why.is_empty() {
+                let s = timeout.then_some(StatusCode::GATEWAY_TIMEOUT);
+                return (s.unwrap_or(StatusCode::SERVICE_UNAVAILABLE), why).into_response();
             }
             let workers: Vec<Value> = engines.iter().map(status_json).collect();
             Json(json!({ "workers": workers })).into_response()
@@ -823,11 +746,9 @@ async fn fault_fail(
         Ok(fault) => fault,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
-    apply(&worker, |e| e.fault_fail(fault))
+    apply(&worker, |e| _ = e.fault_fail(fault.clone()))
 }
 
-/// The worker's load polls are answered with `status` (400-599) instead of
-/// a report; 0 clears.
 async fn fault_load_fail(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -839,11 +760,9 @@ async fn fault_load_fail(
     if let Err(why) = check_status(status) {
         return (StatusCode::BAD_REQUEST, why).into_response();
     }
-    apply(&worker, |e| e.fault_load_fail(status))
+    apply(&worker, |e| _ = e.fault_load_fail(status))
 }
 
-/// The worker pushes no load report (`on=true`), or pushes it again
-/// (`on=false`).
 async fn fault_load_mute(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -856,12 +775,15 @@ async fn fault_load_mute(
 }
 
 async fn fault_resume(Path(worker): Path<String>) -> Response {
-    apply(&worker, Engine::resume)
+    apply_in(&worker, true, Engine::resume)
 }
 
-/// Run `hook` on the addressed engines and answer with their fault state.
 fn apply(worker: &str, hook: impl Fn(&Engine)) -> Response {
-    match select(worker) {
+    apply_in(worker, false, hook)
+}
+
+fn apply_in(worker: &str, drain: bool, hook: impl Fn(&Engine)) -> Response {
+    match select_from(engine::fleet_engines(), worker, drain) {
         Ok(engines) => {
             for e in &engines {
                 hook(e);
@@ -904,8 +826,6 @@ async fn truth_prompt(Path(worker): Path<String>, Json(body): Json<Value>) -> Re
     }
 }
 
-/// Per worker, what it actually served over every admitted request, and
-/// what its fault hook refused or cut.
 async fn truth_served() -> Json<Value> {
     let mut totals: BTreeMap<String, (u64, u64, u64, u64, u64)> = BTreeMap::new();
     for r in engine::records_since(0, usize::MAX) {
@@ -1013,20 +933,14 @@ mod tests {
             .collect()
     }
 
-    /// A listener whose bootstrap port is taken stops before it serves, and
-    /// the fleet never lists it: a worker joins the registries and spawns its
-    /// engine once that port is bound.
     #[tokio::test]
     async fn a_listener_that_cannot_bind_its_bootstrap_port_never_joins_the_fleet() {
         let taken = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a port to occupy");
         let taken_port = taken.local_addr().expect("address").port();
-        // The worker's port is drawn from the OS and kept while its name is
-        // new to the registries, which are process-wide and never forget a
-        // name: a port an earlier test's worker served would read as
-        // registered here. The listener is held through the check, so no
-        // other test takes the port meanwhile.
+        // Process-wide registries retain names from earlier tests. Pick an unused name and
+        // keep the port bound until handing it to the worker so another test cannot take it.
         let (listener, port) = loop {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -1048,7 +962,6 @@ mod tests {
             bootstrap_base_port: Some(taken_port),
             ..Config::default()
         });
-        // The worker stops at the bind: serving returns instead of running on.
         tokio::time::timeout(
             Duration::from_secs(10),
             serve_with_listener(Arc::clone(&cfg), listener),
@@ -1072,8 +985,6 @@ mod tests {
         drop(taken);
     }
 
-    /// The admin API serves a listener its caller bound: the port the caller
-    /// read back answers, and the shutdown ends the server.
     #[tokio::test]
     async fn the_admin_api_serves_a_listener_the_caller_bound_until_its_shutdown() {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1111,9 +1022,6 @@ mod tests {
             .expect("the server task");
     }
 
-    /// A port another listener holds stops the server before it serves: the
-    /// bind failure is logged and the future returns, which is why a test
-    /// binds the admin listener itself and reads the port back.
     #[tokio::test]
     async fn a_taken_admin_port_stops_the_server_before_it_serves() {
         let taken = TcpListener::bind("127.0.0.1:0")
@@ -1134,11 +1042,8 @@ mod tests {
         drop(taken);
     }
 
-    /// A hook addressed to a data-parallel worker by the worker's own name
-    /// reaches each of its ranks, and a rank's name that rank alone.
     #[tokio::test]
     async fn a_workers_name_addresses_each_of_its_ranks() {
-        // The fleet is process-wide; the names below are this test's own.
         let ranks = ["grpc:hooked-dp:r0", "grpc:hooked-dp:r1"]
             .map(|name| Engine::spawn_named(engine::EngineParams::default(), name.into(), true));
         let paused = || ranks.each_ref().map(|rank| rank.fault_status().paused);
@@ -1152,17 +1057,384 @@ mod tests {
         let answer = fault_resume(Path("grpc:hooked-dp:r1".to_string())).await;
         assert_eq!(answer.status(), StatusCode::OK);
         assert_eq!(paused(), [true, false]);
-        // A name that only begins like the worker's addresses none of them.
         let answer = fault_resume(Path("grpc:hooked".to_string())).await;
         assert_eq!(answer.status(), StatusCode::NOT_FOUND);
         assert_eq!(paused(), [true, false]);
         fault_resume(Path("grpc:hooked-dp".to_string())).await;
         assert_eq!(paused(), [false, false]);
+
+        assert!(find("grpc:hooked-dp:r0").is_some() && find("grpc:hooked-dp:r1").is_some());
+        let (st, body) = response_parts(fault_status(Path("grpc:hooked-dp".into())).await).await;
+        let v: Value = serde_json::from_str(&body).expect("json");
+        let names: Vec<_> = v["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter_map(|w| w["worker"].as_str())
+            .collect();
+        assert_eq!(
+            (st, names),
+            (
+                StatusCode::OK,
+                vec!["grpc:hooked-dp:r0", "grpc:hooked-dp:r1"]
+            )
+        );
+        let (p0, r0_path) = (
+            Path("grpc:hooked-dp:r0".into()),
+            Path("grpc:hooked-dp:r0".into()),
+        );
+        assert_eq!(fault_pause(p0).await.status(), StatusCode::OK);
+        assert_eq!(paused(), [true, false]);
+        assert_eq!(fault_resume(r0_path).await.status(), StatusCode::OK);
+        assert_eq!(paused(), [false, false]);
+        assert_eq!(restart("grpc:hooked-dp:r0").await.0, StatusCode::OK);
+        assert_eq!(ranks.each_ref().map(gen_of), [1, 0]);
+        assert_eq!(restart("grpc:hooked-dp:r1").await.0, StatusCode::OK);
+        assert_eq!(ranks.each_ref().map(gen_of), [1, 1]);
+        let g0 = locked(ranks[0].controls()).group;
+        assert!(g0 > 0 && locked(ranks[1].controls()).group == g0);
+    }
+
+    fn gen_of(e: &Engine) -> u64 {
+        e.fault_status().generation
+    }
+
+    fn spawn_reg(name: &str) -> Engine {
+        Engine::spawn_named(Default::default(), name.into(), true)
+    }
+
+    fn spawn_bound(name: &str) -> Engine {
+        let e = Engine::spawn_named(Default::default(), name.into(), false);
+        Engine::register_group(std::slice::from_ref(&e));
+        e
+    }
+
+    #[tokio::test]
+    async fn a_retired_listener_never_hides_a_standalone_spawn_named_replacement() {
+        for w in ["grpc:retired-standalone", "http:retired-standalone"] {
+            let old = spawn_bound(w);
+            let old_group = locked(old.controls()).group;
+            old.retire_from_oracle();
+            assert_eq!(restart(w).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+            let live = spawn_reg(w);
+            let (st, body) = restart(w).await;
+            assert_eq!(st, StatusCode::OK, "{w}: {body}");
+            assert!(old_group > 0 && locked(live.controls()).group > old_group);
+            assert_eq!((gen_of(&live), gen_of(&old)), (1, 0));
+            live.retire_from_oracle();
+        }
+
+        let dp = "grpc:retired-dp-standalone";
+        let old_dp =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{dp}:r{r}"), false));
+        Engine::register_group(&old_dp);
+        old_dp.iter().for_each(Engine::retire_from_oracle);
+        assert_eq!(restart(dp).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        let r0 = spawn_reg(&format!("{dp}:r0"));
+        let r1 = spawn_reg(&format!("{dp}:r1"));
+        let g = locked(r0.controls()).group;
+        assert!(g > locked(old_dp[0].controls()).group && locked(r1.controls()).group == g);
+        let (st, body) = restart(dp).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            ([gen_of(&r0), gen_of(&r1)], old_dp.each_ref().map(gen_of)),
+            ([1, 1], [0, 0])
+        );
+        r0.retire_from_oracle();
+        r1.retire_from_oracle();
+    }
+
+    async fn restart(worker: &str) -> (StatusCode, String) {
+        response_parts(fault_restart_publisher(Path(worker.to_string())).await).await
+    }
+
+    fn hold_for(rank: &Engine, ms: u64) -> mpsc::UnboundedReceiver<GenEvent> {
+        rank.fault_cold_shape_ms(ms);
+        let (events, answers) = mpsc::unbounded_channel();
+        rank.submit(NewRequest {
+            request_id: "cold".into(),
+            prompt_token_ids: vec![1; 32],
+            max_new: 1,
+            choice: 0,
+            events,
+        });
+        answers
+    }
+
+    fn spawn_stopped_in(name: String, register: bool) -> Engine {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("rt");
+            rt.block_on(async { Engine::spawn_named(Default::default(), name, register) })
+        })
+        .join()
+        .expect("runtime ends")
+    }
+
+    #[tokio::test]
+    async fn select_from_scopes_rebinds_drains_and_replacements() {
+        let sel =
+            |v: &[&Engine], w: &str, d| select_from(v.iter().map(|&e| e.clone()).collect(), w, d);
+        let name = "grpc:stopped-replaced";
+        let old = spawn_stopped_in(name.into(), true);
+        let (st, why) = restart(name).await;
+        assert!(st == StatusCode::SERVICE_UNAVAILABLE && why.contains("the engine has stopped"));
+        assert_eq!(gen_of(&old), 0);
+
+        let live = spawn_reg(name);
+        let (st, body) = restart(name).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            (&v["workers"][0]["worker"], &v["workers"][0]["generation"]),
+            (&json!(name), &json!(1))
+        );
+        assert_eq!((gen_of(&live), gen_of(&old)), (1, 0));
+        assert!(find(name).is_some_and(|e| e.is_live()));
+        assert!(sel(&[&live, &old], name, false).expect("rev")[0].is_live());
+        assert_eq!(sel(&[&old, &live], "all", false).expect("all").len(), 1);
+
+        let unrep = spawn_stopped_in("grpc:stopped-unreplaced".into(), true);
+        let (st, why) = restart("grpc:stopped-unreplaced").await;
+        assert!(
+            st == StatusCode::SERVICE_UNAVAILABLE && why.starts_with("grpc:stopped-unreplaced: ")
+        );
+        let mixed = sel(&[&old, &live, &unrep], "all", false).expect("mixed");
+        assert!(mixed.len() == 2 && mixed[0].is_live() && !mixed[1].is_live());
+        assert!(find("zmq:missing-4691").is_none() && find("all").is_none());
+        let _dp = spawn_reg("grpc:find-dp-4691:r0");
+        assert!(find("grpc:find-dp-4691").is_none() && find("grpc:find-dp-4691:r0").is_some());
+        assert!(sel(&[], "all", false).expect("empty").is_empty());
+        assert_eq!(
+            sel(&[&old], "zmq:9999", false).err().expect("404").status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let w = "grpc:scope-rebind";
+        let old2 =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{w}:r{r}"), false));
+        Engine::register_group(&old2);
+        old2.iter().for_each(Engine::retire_from_oracle);
+        let single = spawn_bound(w);
+        assert_eq!((restart(w).await.0, gen_of(&single)), (StatusCode::OK, 1));
+        assert!(sel(&[&old2[0], &old2[1], &single], "all", false).expect("s")[0].name() == w);
+        assert!(sel(&[&old2[0], &old2[1], &single], &format!("{w}:r0"), false).is_err());
+
+        single.retire_from_oracle();
+        let live2 =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{w}:r{r}"), false));
+        Engine::register_group(&live2);
+        assert_eq!(
+            (restart(w).await.0, live2.each_ref().map(gen_of)),
+            (StatusCode::OK, [1, 1])
+        );
+        let five = [&old2[0], &old2[1], &single, &live2[0], &live2[1]];
+        assert_eq!(sel(&five, "all", false).expect("2").len(), 2);
+        live2[0].retire_from_oracle();
+        let (s3, w3) = restart(w).await;
+        assert!(
+            s3 == StatusCode::SERVICE_UNAVAILABLE
+                && w3.contains(&format!("{w}:r0: "))
+                && !w3.contains(&format!("{w}:r1: "))
+        );
+        let other = Engine::spawn_named(Default::default(), "grpc:other-dead-kqi07".into(), false);
+        other.retire_from_oracle();
+        let six = [&old2[0], &old2[1], &single, &live2[0], &live2[1], &other];
+        let names: Vec<_> = sel(&six, "all", false)
+            .expect("d")
+            .into_iter()
+            .map(|e| e.name().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                format!("{w}:r0"),
+                format!("{w}:r1"),
+                "grpc:other-dead-kqi07".into()
+            ]
+        );
+
+        let wd = "grpc:drain-rebind-unit";
+        let (draining, stopped_rep) = (spawn_bound(wd), spawn_bound(wd));
+        draining.pause();
+        stopped_rep.retire_from_oracle();
+        for target in [wd, "all"] {
+            let s = sel(&[&draining, &stopped_rep], target, false).expect("stopped");
+            assert!(s.len() == 1 && !s[0].is_live(), "target={target}");
+        }
+        assert_eq!(
+            (restart(wd).await.0, gen_of(&draining)),
+            (StatusCode::SERVICE_UNAVAILABLE, 0)
+        );
+        assert_eq!(fault_resume(Path(wd.into())).await.status(), StatusCode::OK);
+        assert!(!draining.fault_status().paused);
+
+        let wl = "grpc:drain-both-live";
+        let (ol, nl) = (spawn_bound(wl), spawn_bound(wl));
+        assert_eq!(sel(&[&ol, &nl], wl, false).expect("new").len(), 1);
+        assert_eq!(
+            (restart(wl).await.0, gen_of(&ol), gen_of(&nl)),
+            (StatusCode::OK, 0, 1)
+        );
+        ol.retire_from_oracle();
+        nl.retire_from_oracle();
+        assert_eq!(sel(&[&ol, &nl], wl, true).expect("dead").len(), 1);
+
+        let dp0 = spawn_bound("grpc:drain-dp-unit:r0");
+        dp0.pause();
+        let s_dead = spawn_bound("grpc:drain-dp-unit");
+        s_dead.retire_from_oracle();
+        assert!(sel(&[&dp0, &s_dead], "grpc:drain-dp-unit:r0", false).is_err());
+        assert_eq!(
+            sel(&[&dp0, &s_dead], "grpc:drain-dp-unit:r0", true)
+                .expect("d")
+                .len(),
+            1
+        );
+        assert_eq!(
+            fault_resume(Path("grpc:drain-dp-unit:r0".into()))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!dp0.fault_status().paused);
+        dp0.retire_from_oracle();
+        draining.retire_from_oracle();
+    }
+
+    async fn response_parts(answer: Response) -> (StatusCode, String) {
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8(body.to_vec()).expect("text"))
+    }
+
+    #[tokio::test]
+    async fn select_from_never_drops_an_unreplaced_rank_retiring_concurrently() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Barrier,
+        };
+
+        let old = Engine::spawn_named(Default::default(), "zmq:race-rep".into(), false);
+        old.retire_from_oracle();
+        let rep = Engine::spawn_named(Default::default(), "zmq:race-rep".into(), false);
+        let ranks: Vec<_> = (0..128)
+            .map(|i| Engine::spawn_named(Default::default(), format!("zmq:race-all-{i}"), false))
+            .collect();
+        let expected = ranks.len() + 1;
+        let batch: Vec<_> = [old, rep]
+            .into_iter()
+            .chain(ranks.iter().cloned())
+            .collect();
+        let (start, calls, done) = (Barrier::new(2), AtomicUsize::new(0), AtomicBool::new(false));
+        let mut dropped = None;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                while calls.load(Ordering::Acquire) == 0 {
+                    std::hint::spin_loop();
+                }
+                for rank in &ranks {
+                    rank.retire_from_oracle();
+                    for _ in 0..256 {
+                        std::hint::spin_loop();
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            start.wait();
+            while !done.load(Ordering::Acquire) {
+                let selected = select_from(batch.clone(), "all", false).expect("all");
+                calls.fetch_add(1, Ordering::Release);
+                if selected.len() != expected && dropped.is_none() {
+                    dropped = Some(selected.len());
+                }
+                assert!(selected
+                    .iter()
+                    .any(|e| e.name() == "zmq:race-rep" && e.is_live()));
+            }
+        });
+        assert!(calls.load(Ordering::Acquire) > 0 && dropped.is_none());
+        assert_eq!(
+            select_from(batch, "all", false).expect("after").len(),
+            expected
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_timeout_outranks_a_stopped_engine_and_shares_two_seconds() {
+        let held_ranks = ["grpc:restart-held:r0", "grpc:restart-held:r1"]
+            .map(|n| Engine::spawn_named(Default::default(), n.into(), false));
+        Engine::register_group(&held_ranks);
+        let _h = hold_for(&held_ranks[0], 4_000);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (st, why) = restart("grpc:restart-held").await;
+        assert!(
+            st == StatusCode::GATEWAY_TIMEOUT
+                && why.starts_with("grpc:restart-held:r0: ")
+                && why.lines().count() == 1
+        );
+        assert_eq!(held_ranks.each_ref().map(gen_of), [0, 1]);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            (
+                restart("grpc:restart-held").await.0,
+                held_ranks.each_ref().map(gen_of)
+            ),
+            (StatusCode::OK, [2, 2])
+        );
+
+        for (worker, held) in [("grpc:restart-mixed-a", 1), ("grpc:restart-mixed-b", 0)] {
+            let ranks = [0, 1].map(|r| {
+                let n = format!("{worker}:r{r}");
+                if r == held {
+                    Engine::spawn_named(Default::default(), n, false)
+                } else {
+                    spawn_stopped_in(n, false)
+                }
+            });
+            Engine::register_group(&ranks);
+            let _a = hold_for(&ranks[held], 4_000);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let (status, why) = restart(worker).await;
+            let stopped: Vec<bool> = why.lines().map(|l| l.contains("has stopped")).collect();
+            assert_eq!(
+                (status, stopped),
+                (StatusCode::GATEWAY_TIMEOUT, vec![held != 0, held != 1])
+            );
+        }
+        for (worker, holds) in [
+            ("grpc:restart-together-a", [1_500, 3_000]),
+            ("grpc:restart-together-b", [3_000, 1_500]),
+        ] {
+            let ranks = [0, 1]
+                .map(|r| Engine::spawn_named(Default::default(), format!("{worker}:r{r}"), false));
+            Engine::register_group(&ranks);
+            let _a = [0, 1].map(|r| hold_for(&ranks[r], holds[r]));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let asked_at = Instant::now();
+            let (status, why) = restart(worker).await;
+            let late: Vec<bool> = [0, 1]
+                .map(|r| why.contains(&format!("{worker}:r{r}: ")))
+                .into();
+            assert_eq!(
+                (status, late),
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    holds.map(|ms| ms > 2_000).into()
+                )
+            );
+            assert!(asked_at.elapsed() < Duration::from_millis(2_100));
+        }
     }
 
     #[tokio::test]
     async fn the_fleet_lists_canned_listeners_beside_the_engines() {
-        // The registries are process-wide; the names below are this test's own.
         script::register("http:fleet-canned");
         script::register("grpc:fleet-real");
         script::register("grpc:fleet-dp");
@@ -1182,7 +1454,6 @@ mod tests {
                 "grpc:fleet-dp:r1".into(),
                 true,
             ),
-            // No listener registered this name: the engine is listed after the claimed ones.
             Engine::spawn_named(
                 engine::EngineParams::default(),
                 "grpc:fleet-orphan".into(),
@@ -1207,15 +1478,12 @@ mod tests {
         assert_eq!(real["engine"], "realistic");
         assert_eq!(real["num_running_reqs"], 0);
         assert_eq!(real["block_size"], json!(cfg.engine.block_size));
-        // A data-parallel worker lists its ranks, each once, and no canned row of its own.
         assert_eq!(row("grpc:fleet-dp:r0")["engine"], "realistic");
         assert_eq!(row("grpc:fleet-dp:r1")["engine"], "realistic");
         let named = |name: &str| rows.iter().filter(|row| row["worker"] == name).count();
         assert_eq!((named("grpc:fleet-dp"), named("grpc:fleet-real")), (0, 1));
         assert_eq!(named("grpc:fleet-orphan"), 1);
         assert_eq!(row("grpc:fleet-orphan")["engine"], "realistic");
-        // A realistic process lists its engines alone: a listener registers before
-        // its engine spawns, so a name without an engine is not a canned worker there.
         let realistic = fleet_rows(&Config {
             realistic: true,
             ..Config::default()
@@ -1229,8 +1497,6 @@ mod tests {
         drop(engines);
     }
 
-    /// The fleet reports the shared KV tier beside the workers while the tier
-    /// is on, and has no such key while it is off.
     #[tokio::test]
     async fn the_fleet_reports_the_shared_tier_while_it_is_on() {
         let with_tier = |global_l3_blocks| {
@@ -1253,6 +1519,116 @@ mod tests {
             tier["blocks"].is_u64() && tier["restored_tokens"].is_u64(),
             "{on}"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_engine_dead_triggers_once_and_rejects_unknown_all_and_exited_ranks() {
+        use engine_zmq_client::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL};
+        use zeromq::prelude::SocketRecv;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_task = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = |worker: &str| {
+            http.post(format!(
+                "http://127.0.0.1:{port}/admin/zmq/{worker}/engine-dead"
+            ))
+            .send()
+        };
+
+        assert_eq!(post("zmq:9999").await.expect("unknown").status(), 404);
+        assert_eq!(post("all").await.expect("all").status(), 404);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let cfg = Arc::new(Config {
+            realistic: true,
+            ..Config::default()
+        });
+
+        let (ex_stop, ex_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let exited = tokio::spawn(crate::zmq::serve_until(
+            Arc::clone(&cfg),
+            ep("hs-ex.sock"),
+            4_607,
+            async move {
+                let _ = ex_stopped.await;
+            },
+        ));
+        let _ex_t = connect_handshake(
+            &ep("hs-ex.sock"),
+            1,
+            &ep("in-ex.sock"),
+            &ep("out-ex.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("exited handshake");
+        let _ = ex_stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), exited)
+            .await
+            .expect("exited rank stops")
+            .expect("join exited");
+        assert_eq!(post("zmq:4607").await.expect("gone").status(), 404);
+
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let live = tokio::spawn(crate::zmq::serve_until(
+            cfg,
+            ep("hs-live.sock"),
+            4_606,
+            pending(),
+        ));
+        let mut transport = connect_handshake(
+            &ep("hs-live.sock"),
+            1,
+            &ep("in-live.sock"),
+            &ep("out-live.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("live handshake");
+
+        let resp = post("zmq:4606").await.expect("first dead");
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.expect("json");
+        assert_eq!(body, json!({ "worker": "zmq:4606", "dead": true }));
+        assert_eq!(post("zmq:4606").await.expect("second dead").status(), 404);
+
+        let frames = tokio::time::timeout(Duration::from_secs(10), transport.output_socket.recv())
+            .await
+            .expect("dead frame arrives")
+            .expect("recv")
+            .into_vec();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].as_ref(), ENGINE_CORE_DEAD_SENTINEL);
+        tokio::time::timeout(Duration::from_secs(10), live)
+            .await
+            .expect("live rank exits")
+            .expect("join live");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), transport.output_socket.recv())
+                .await
+                .is_err(),
+            "no message after ENGINE_CORE_DEAD"
+        );
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), admin_task)
+            .await
+            .expect("admin stops")
+            .expect("join admin");
     }
 
     #[test]
@@ -1291,6 +1667,25 @@ mod tests {
             .unwrap()
             .expect("armed");
         assert!(matches!(timed.scope, FaultScope::Until(at) if at > Instant::now()));
+        let finish_default = fail_query(&query(&[("finish", "error")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!(
+            (
+                finish_default.status,
+                finish_default.after_tokens,
+                finish_default.finish_error,
+                finish_default.scope,
+            ),
+            (0, Some(0), true, FaultScope::Open)
+        );
+        let finish_after = fail_query(&query(&[("finish", "error"), ("after_tokens", "2")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!(
+            (finish_after.after_tokens, finish_after.finish_error),
+            (Some(2), true)
+        );
     }
 
     #[test]
@@ -1306,5 +1701,298 @@ mod tests {
         ] {
             assert!(fail_query(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn fail_query_handles_error_cause_fields_and_status_json() {
+        let default_msg = fail_query(&query(&[
+            ("status", "400"),
+            ("error_code", "validation_error"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            default_msg.error,
+            Some(ErrorCause {
+                code: "validation_error".to_string(),
+                message: "injected".to_string(),
+                retryable: false,
+            })
+        );
+
+        let paused_hint = fail_query(&query(&[
+            ("status", "503"),
+            ("error_code", "engine_paused"),
+            ("error_retryable", "true"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            (paused_hint.status, paused_hint.error),
+            (
+                503,
+                Some(ErrorCause {
+                    code: "engine_paused".to_string(),
+                    message: "injected".to_string(),
+                    retryable: true,
+                }),
+            )
+        );
+
+        let paused = fail_query(&query(&[
+            ("status", "503"),
+            ("error_code", "engine_paused"),
+            ("error_message", "Generation is paused."),
+            ("error_retryable", "true"),
+            ("count", "1"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            (paused.status, paused.scope, paused.error.clone()),
+            (
+                503,
+                FaultScope::Requests(1),
+                Some(ErrorCause {
+                    code: "engine_paused".to_string(),
+                    message: "Generation is paused.".to_string(),
+                    retryable: true,
+                }),
+            )
+        );
+
+        let finish_cause = fail_query(&query(&[
+            ("finish", "error"),
+            ("error_code", "validation_error"),
+            ("error_message", "Invalid structured outputs: bad schema"),
+            ("error_retryable", "false"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            (
+                finish_cause.status,
+                finish_cause.finish_error,
+                finish_cause.after_tokens,
+                finish_cause.error.clone(),
+            ),
+            (
+                0,
+                true,
+                Some(0),
+                Some(ErrorCause {
+                    code: "validation_error".to_string(),
+                    message: "Invalid structured outputs: bad schema".to_string(),
+                    retryable: false,
+                }),
+            )
+        );
+
+        let empty_msg = fail_query(&query(&[
+            ("status", "400"),
+            ("error_code", "custom_code"),
+            ("error_message", ""),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(empty_msg.error.as_ref().unwrap().message, "");
+
+        for bad in [
+            query(&[("status", "400"), ("error_code", "")]),
+            query(&[("status", "400"), ("error_message", "orphan")]),
+            query(&[("status", "400"), ("error_retryable", "true")]),
+            query(&[("status", "400"), ("error_retryable", "false")]),
+            query(&[
+                ("status", "400"),
+                ("error_code", "validation_error"),
+                ("error_retryable", "yes"),
+            ]),
+            query(&[("error_code", "validation_error")]),
+            query(&[
+                ("status", "0"),
+                ("stall_ms", "50"),
+                ("error_code", "validation_error"),
+            ]),
+        ] {
+            assert!(fail_query(&bad).is_err(), "{bad:?}");
+        }
+
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let unarmed = status_json(&engine);
+        assert_eq!(
+            (
+                &unarmed["fail_error_code"],
+                &unarmed["fail_error_message"],
+                &unarmed["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+
+        engine.fault_fail(Some(paused.clone())).expect("armed");
+        let armed = status_json(&engine);
+        assert_eq!(
+            (
+                &armed["fail_error_code"],
+                &armed["fail_error_message"],
+                &armed["fail_error_retryable"],
+            ),
+            (
+                &json!("engine_paused"),
+                &json!("Generation is paused."),
+                &json!(true),
+            )
+        );
+        let injected = engine.inject().expect("count=1 armed");
+        assert_eq!(injected.error, paused.error);
+        assert_eq!(engine.inject(), None);
+        let spent = status_json(&engine);
+        assert_eq!(
+            (
+                &spent["fail_error_code"],
+                &spent["fail_error_message"],
+                &spent["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+
+        engine.fault_fail(Some(default_msg)).expect("armed");
+        let def_status = status_json(&engine);
+        assert_eq!(
+            (
+                &def_status["fail_error_code"],
+                &def_status["fail_error_message"],
+                &def_status["fail_error_retryable"],
+            ),
+            (
+                &json!("validation_error"),
+                &json!("injected"),
+                &json!(false),
+            )
+        );
+        engine
+            .fault_fail(fail_query(&query(&[("status", "0")])).unwrap())
+            .expect("cleared");
+        let cleared = status_json(&engine);
+        assert_eq!(
+            (
+                &cleared["fail_error_code"],
+                &cleared["fail_error_message"],
+                &cleared["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_error_cause_survives_multiple_injects_and_clears_at_expiry() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let fault = fail_query(&query(&[
+            ("status", "503"),
+            ("secs", "10"),
+            ("error_code", "engine_paused"),
+            ("error_message", "timed pause"),
+            ("error_retryable", "true"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        let want = fault.error.clone();
+        engine.fault_fail(Some(fault)).expect("armed");
+
+        for step in 0..3 {
+            let injected = engine.inject().expect("still armed before expiry");
+            assert_eq!(injected.error, want, "inject #{step} must keep error cause");
+            let mid = status_json(&engine);
+            assert_eq!(
+                (
+                    &mid["fail_error_code"],
+                    &mid["fail_error_message"],
+                    &mid["fail_error_retryable"],
+                ),
+                (&json!("engine_paused"), &json!("timed pause"), &json!(true),)
+            );
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let expired = status_json(&engine);
+        assert_eq!(
+            (
+                &expired["fail_error_code"],
+                &expired["fail_error_message"],
+                &expired["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+        assert_eq!(engine.inject(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_advances_admin_fail_until_expiry() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "10")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault)).expect("armed");
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let mid = status_json(&engine);
+        let left = mid["fail_secs_left"].as_f64().expect("remaining seconds");
+        assert!(
+            (5.5..=6.5).contains(&left),
+            "expected ~6s left after 4s advance, got {left}"
+        );
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let expired = status_json(&engine);
+        assert_eq!(expired["fail_status"], 0);
+        assert!(expired["fail_secs_left"].is_null());
+        assert_eq!(engine.inject(), None);
+    }
+
+    #[test]
+    fn admin_and_engine_clocks_do_not_panic_outside_tokio_runtime() {
+        let engine = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                let engine = Engine::spawn(engine::EngineParams::default());
+                engine.pause();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                engine.submit(NewRequest {
+                    request_id: "sync-probe".to_string(),
+                    prompt_token_ids: vec![1; 16],
+                    max_new: 2,
+                    choice: 0,
+                    events: tx,
+                });
+                tokio::task::yield_now().await;
+                engine
+            })
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "5")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault)).expect("armed");
+        let status = status_json(&engine);
+        assert_eq!(status["fail_status"], 503);
+        let left = status["fail_secs_left"]
+            .as_f64()
+            .expect("remaining seconds");
+        assert!((0.0..=5.0).contains(&left), "unexpected left: {left}");
+        assert!(engine.inject().is_some());
+        assert!(engine.fault_status().fail.is_some());
+        assert!(engine.output_silence().is_some());
+        engine.fault_load_lag_ms(100);
+        let _ = engine.load();
+        let _ = engine.load_truth();
+        engine.fault_load_freeze(true);
+        let _ = engine.load();
     }
 }

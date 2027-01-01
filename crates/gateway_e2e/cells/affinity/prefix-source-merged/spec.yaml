@@ -1,0 +1,12 @@
+# Prefix affinity with the default source written out: workers that send no cache events are read from the record of sent prompts.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, source: merged }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

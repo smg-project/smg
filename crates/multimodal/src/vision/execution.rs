@@ -1,28 +1,5 @@
-//! Execution of CPU-bound vision preprocessing: how work splits into tasks
-//! and where those tasks run.
-//!
-//! The crate never touches rayon's global pool. A host chooses once, at
-//! startup, between a dedicated pool of its own size ([`Parallelism::Pool`])
-//! and running every task inline on the calling thread
-//! ([`Parallelism::Inline`]), for a host that already runs requests
-//! concurrently and wants preprocessing to cost exactly one thread each.
-//! Unconfigured, the crate builds a small dedicated pool on first use.
-//!
-//! Why not the global pool: its worker count follows the machine, and every
-//! entry wakes a share of those workers whether or not there is work for
-//! them. Preprocessing a single image is sub-millisecond, so on a large host
-//! the wake-ups cost several times the work itself.
-//!
-//! Under load the pool is shared by every request. A split is bounded by the
-//! pool's free share, counted from the tasks spawned and not yet returned, so
-//! one image on an idle host spreads across the pool while eight concurrent
-//! images each keep their caller's thread instead of queueing behind one
-//! another's bands. The bytes do not depend on the split.
-//!
-//! The pool's size therefore bounds one image's split, not the total: an
-//! operation that finds the pool busy runs on its caller's thread, so
-//! preprocessing under load uses about the pool's threads plus one per
-//! concurrent request.
+//! Preprocessing never uses rayon's global pool: it wakes workers per the machine's size, which
+//! costs more than sub-millisecond work. A split is bounded by the pool's free share.
 
 use std::{
     cell::Cell,
@@ -34,15 +11,13 @@ use std::{
     },
 };
 
-const PARALLEL_MIN_BYTES: usize = 1 << 19;
+/// Measured split crossover across image resizes and wire writers: below 2 MiB a pool wake-up
+/// costs more than serial work on one or two concurrent requests.
+pub(super) const PARALLEL_MIN_BYTES: usize = 2 << 20;
 const MAX_TASKS_PER_OPERATION: usize = 8;
-/// Threads in the dedicated pool when the host names no size: enough to
-/// split one large image, few enough to leave the host its cores.
 const DEFAULT_POOL_THREADS: usize = 8;
-/// Overrides the dedicated pool's size (a positive thread count): how many
-/// threads one image's stages may spread over. An operation that finds the
-/// pool busy runs on its caller's thread rather than waiting for it, so this
-/// is not a cap on the preprocessing CPU under load.
+/// Overrides the dedicated pool's size (a positive thread count): threads one image may use.
+/// Not a CPU cap under load: an operation that finds the pool busy runs on its caller's thread.
 pub const POOL_THREADS_ENV: &str = "SMG_MM_THREADS";
 /// Prefix of the dedicated pool's thread names.
 pub const POOL_THREAD_NAME_PREFIX: &str = "smg-mm-";
@@ -50,17 +25,13 @@ pub const POOL_THREAD_NAME_PREFIX: &str = "smg-mm-";
 /// Where preprocessing tasks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Parallelism {
-    /// A dedicated pool of this many threads, built on first use.
     Pool(NonZeroUsize),
-    /// Every task runs on the calling thread, in order; no threads are
-    /// created. For a host that supplies the concurrency itself.
     Inline,
 }
 
 impl Parallelism {
-    /// The pool the crate uses when the host names none: `SMG_MM_THREADS`
-    /// when set to a positive count, else the smaller of the machine's
-    /// parallelism and eight.
+    /// The pool the crate uses when the host names none: `SMG_MM_THREADS` when set to a positive
+    /// count, else the smaller of the machine's parallelism and eight.
     pub fn default_pool() -> Self {
         let from_env = std::env::var(POOL_THREADS_ENV)
             .ok()
@@ -76,12 +47,8 @@ impl Parallelism {
 
 static PARALLELISM: OnceLock<Parallelism> = OnceLock::new();
 static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-/// Tasks spawned on the pool and not yet returned: the pool's busy share,
-/// which a new operation's split leaves alone.
 static BUSY_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// One task counted in [`BUSY_TASKS`] from its spawn until it returns or
-/// unwinds.
 struct BusyTask;
 
 impl BusyTask {
@@ -97,9 +64,8 @@ impl Drop for BusyTask {
     }
 }
 
-/// Choose where preprocessing runs, once per process, before the first
-/// preprocessing call. Returns the mode already in force when it differs
-/// from the one asked for (a later caller cannot change it).
+/// Choose once per process, before the first preprocessing call; returns the mode already in force
+/// when it differs from the one asked for.
 pub fn configure_parallelism(mode: Parallelism) -> Result<(), Parallelism> {
     match PARALLELISM.set(mode) {
         Ok(()) => Ok(()),
@@ -135,7 +101,6 @@ fn pool(threads: NonZeroUsize) -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Spawns the tasks of one `scope`: onto the pool, or inline in order.
 pub(crate) struct Spawner<'a, 'scope> {
     inner: SpawnerInner<'a, 'scope>,
 }
@@ -146,8 +111,6 @@ enum SpawnerInner<'a, 'scope> {
 }
 
 impl<'scope> Spawner<'_, 'scope> {
-    /// Run `task` within the scope: concurrently on the pool, or right now
-    /// inline. The scope ends when every task has.
     pub(crate) fn spawn<F>(&self, task: F)
     where
         F: FnOnce(&Spawner<'_, 'scope>) + Send + 'scope,
@@ -169,8 +132,6 @@ impl<'scope> Spawner<'_, 'scope> {
     }
 }
 
-/// Run `operation` with a spawner for its tasks; returns once every task has
-/// finished.
 pub(crate) fn scope<'scope, OP, R>(operation: OP) -> R
 where
     OP: FnOnce(&Spawner<'_, 'scope>) -> R + Send,
@@ -201,17 +162,12 @@ where
 }
 
 thread_local! {
-    /// Set on a thread while [`on_caller`] runs an operation there.
     static ON_CALLER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Run `operation` on the calling thread with every split it asks
-/// [`task_count`] for there read as one task, whatever the mode and the
-/// pool's load. The flag that says so is thread-local: a task spawned elsewhere
-/// does not carry it, and `operation` enters no [`scope`] on the pool, where
-/// a worker that waits would run other operations' tasks under it.
-/// For an operation whose bands on the pool would save wall time and cost
-/// more CPU time than its caller spent on it before.
+/// Every [`task_count`] inside `operation` reads one task. The flag is thread-local: a task spawned
+/// elsewhere does not carry it, and `operation` enters no [`scope`] on the pool, where a waiting
+/// worker would run other operations' tasks under it.
 pub(crate) fn on_caller<R>(operation: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
@@ -223,47 +179,131 @@ pub(crate) fn on_caller<R>(operation: impl FnOnce() -> R) -> R {
     operation()
 }
 
-/// How many tasks to split an operation into: one unless the output is
-/// large, the mode runs tasks concurrently and the pool has threads to
-/// spare; an operation that finds the pool busy runs whole on its caller's
-/// thread rather than queueing its bands behind other operations' tasks,
-/// and so does one run by [`on_caller`].
+/// Pure split decision: tasks to spawn for a site's byte gate, output bytes, work items, per-task
+/// grain, and currently free pool workers.
+#[inline]
+pub(super) fn split_task_count(
+    min_bytes: usize,
+    output_bytes: usize,
+    work_items: usize,
+    min_items_per_task: usize,
+    free_workers: usize,
+) -> usize {
+    debug_assert!(min_items_per_task > 0);
+    let floor = min_bytes.max(PARALLEL_MIN_BYTES);
+    if free_workers <= 1
+        || output_bytes < floor
+        || work_items < min_items_per_task.saturating_mul(2)
+    {
+        return 1;
+    }
+    (work_items / min_items_per_task)
+        .min(free_workers)
+        .clamp(1, MAX_TASKS_PER_OPERATION)
+}
+
+#[inline]
+fn task_count_for(
+    mode: Parallelism,
+    min_bytes: usize,
+    output_bytes: usize,
+    work_items: usize,
+    min_items_per_task: usize,
+) -> usize {
+    if ON_CALLER.get() {
+        return 1;
+    }
+    let threads = match mode {
+        Parallelism::Inline => return 1,
+        Parallelism::Pool(threads) => threads.get(),
+    };
+    let free = if threads <= 1 {
+        0
+    } else {
+        threads.saturating_sub(BUSY_TASKS.load(Ordering::Relaxed))
+    };
+    split_task_count(
+        min_bytes,
+        output_bytes,
+        work_items,
+        min_items_per_task,
+        free,
+    )
+}
+
 pub(crate) fn task_count(
     output_bytes: usize,
     work_items: usize,
     min_items_per_task: usize,
 ) -> usize {
-    debug_assert!(min_items_per_task > 0);
-    if ON_CALLER.get() {
-        return 1;
-    }
-    let threads = match parallelism() {
-        Parallelism::Inline => return 1,
-        Parallelism::Pool(threads) => threads.get(),
-    };
-    if output_bytes < PARALLEL_MIN_BYTES || work_items < 2 * min_items_per_task {
-        return 1;
-    }
-    let free = threads.saturating_sub(BUSY_TASKS.load(Ordering::Relaxed));
-    if free <= 1 {
-        return 1;
-    }
-    (work_items / min_items_per_task)
-        .min(free)
-        .clamp(1, MAX_TASKS_PER_OPERATION)
+    task_count_above(
+        PARALLEL_MIN_BYTES,
+        output_bytes,
+        work_items,
+        min_items_per_task,
+    )
 }
 
-/// Whole tasks that operations asked of the pool and that have not ended:
-/// the queue ahead of the next one. [`BUSY_TASKS`] does not see it: a task
-/// is counted there at its spawn, which itself waits for a pool thread.
+/// Like [`task_count`], with a per-site byte gate independent of `min_items_per_task`.
+pub(super) fn task_count_above(
+    min_bytes: usize,
+    output_bytes: usize,
+    work_items: usize,
+    min_items_per_task: usize,
+) -> usize {
+    task_count_for(
+        parallelism(),
+        min_bytes,
+        output_bytes,
+        work_items,
+        min_items_per_task,
+    )
+}
+
+pub(crate) fn for_each_row_band(
+    out: &mut [u8],
+    scratch: &mut [u8],
+    rows: usize,
+    row_bytes: usize,
+    tasks: usize,
+    work: impl Fn(usize, &mut [u8], &mut [u8]) + Sync,
+) {
+    assert_eq!(
+        out.len(),
+        rows.saturating_mul(row_bytes),
+        "for_each_row_band output length must equal rows * row_bytes"
+    );
+    let tasks = tasks.max(1);
+    assert_eq!(scratch.len() % tasks, 0, "scratch not a multiple of tasks");
+    if tasks <= 1 {
+        work(0, out, scratch);
+        return;
+    }
+    let band_rows = rows.div_ceil(tasks);
+    let scratch_stride = scratch.len() / tasks;
+    scope(|spawner| {
+        let work = &work;
+        let (mut out_rest, mut scratch_rest, mut first_row) = (out, scratch, 0usize);
+        while first_row < rows {
+            let n = band_rows.min(rows - first_row);
+            let (band, tail) = out_rest.split_at_mut(n * row_bytes);
+            out_rest = tail;
+            let (buf, buf_tail) = scratch_rest.split_at_mut(scratch_stride);
+            scratch_rest = buf_tail;
+            let start = first_row;
+            first_row += n;
+            spawner.spawn(move |_| work(start, band, buf));
+        }
+    });
+}
+
+/// Whole tasks asked of the pool and not yet ended: the queue ahead of the next one, which
+/// [`BUSY_TASKS`] does not see (it counts at spawn, and a spawn itself waits for a pool thread).
 static WHOLE_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// The whole tasks of one operation, counted in [`WHOLE_TASKS`] until this
-/// drops: when the operation ends, fails or unwinds.
 pub(crate) struct WholeTasks(usize);
 
 impl WholeTasks {
-    /// Count `tasks`; the count before them comes back beside the guard.
     fn begin(tasks: usize) -> (usize, Self) {
         let ahead = WHOLE_TASKS.fetch_add(tasks, Ordering::Relaxed);
         (ahead, WholeTasks(tasks))
@@ -276,12 +316,8 @@ impl Drop for WholeTasks {
     }
 }
 
-/// Whether the pool takes `tasks` whole tasks of one operation, which then
-/// count as asked of it until the guard drops. It does not where the whole
-/// tasks asked ahead number `tasks` for each of its threads: that queue
-/// takes the pool about as long as the caller needs for all of them, one
-/// after another on its own thread. Nor under `Parallelism::Inline` and
-/// inside [`on_caller`], where a task runs on its caller in any case.
+/// Whether the pool takes `tasks` whole tasks of one operation, which then count as asked of it
+/// until the guard drops.
 pub(crate) fn pool_takes(tasks: usize) -> Option<WholeTasks> {
     if ON_CALLER.get() {
         return None;
@@ -294,13 +330,11 @@ pub(crate) fn pool_takes(tasks: usize) -> Option<WholeTasks> {
     (ahead < threads.saturating_mul(tasks)).then_some(asked)
 }
 
-/// Count `tasks` whole tasks as asked of the pool until the guard drops.
 #[cfg(test)]
 pub(crate) fn whole_tasks_ahead(tasks: usize) -> WholeTasks {
     WholeTasks::begin(tasks).1
 }
 
-/// The whole tasks asked of the pool that have not ended.
 #[cfg(test)]
 pub(crate) fn whole_tasks_counted() -> usize {
     WHOLE_TASKS.load(Ordering::Relaxed)
@@ -308,22 +342,28 @@ pub(crate) fn whole_tasks_counted() -> usize {
 
 #[cfg(test)]
 thread_local! {
-    /// Scopes the thread has entered: what a test of a caller of [`scope`]
-    /// counts, untouched by what other tests' threads do.
     static SCOPES_ENTERED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// How many scopes the calling thread has entered so far.
 #[cfg(test)]
 pub(crate) fn scopes_entered() -> usize {
     SCOPES_ENTERED.get()
 }
 
-/// The tests that hold the shared pool take this, so none holds it under
-/// another; tests elsewhere in the binary spawn on the pool too, which is
-/// why their counts are read with slack.
+/// Taken by the tests that hold the shared pool; tests elsewhere spawn on it too, so counts are
+/// read with slack.
 #[cfg(test)]
 pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn free_workers() -> usize {
+    match parallelism() {
+        Parallelism::Inline => 0,
+        Parallelism::Pool(threads) => threads
+            .get()
+            .saturating_sub(BUSY_TASKS.load(Ordering::Relaxed)),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -333,6 +373,84 @@ mod tests {
     fn small_operations_stay_serial() {
         assert_eq!(task_count(PARALLEL_MIN_BYTES - 1, 1_024, 1), 1);
         assert_eq!(task_count(PARALLEL_MIN_BYTES, 63, 32), 1);
+    }
+
+    #[test]
+    fn split_task_count_pins_gates_grain_cap_and_caller_rules() {
+        use crate::vision::{
+            processors::{
+                glm53_flash::{WIRE_PATCHES_GRAIN as GG, WIRE_PATCHES_SPLIT_MIN_BYTES as GB},
+                muse_spark::{WIRE_PATCHES_GRAIN as MG, WIRE_PATCHES_SPLIT_MIN_BYTES as MB},
+                qwen_vl_base::{PATCH_BLOCKS_GRAIN as QG, PATCH_BLOCKS_SPLIT_MIN_BYTES as QB},
+            },
+            transforms::{
+                pil_both_work_bytes, DEINTERLEAVE_GRAIN as DG, DEINTERLEAVE_SPLIT_MIN_BYTES as DB,
+            },
+        };
+
+        const MIB2: usize = 2 << 20;
+        const MIB4: usize = 4 << 20;
+        const MIB5: usize = 5 << 20;
+        const MIB12: usize = 12 << 20;
+        const P: usize = PARALLEL_MIN_BYTES;
+
+        assert_eq!((QG, GG, DG, MG), (32, 32, 32, 32));
+        let cases = [
+            ("global_below", P, MIB2 - 1, usize::MAX, 1, 8, 1),
+            ("global_at", P, MIB2, usize::MAX, 1, 8, 8),
+            ("clamp_below", 1, MIB2 - 1, 1024, 32, 8, 1),
+            ("clamp_at", 1, MIB2, 64, 32, 8, 2),
+            ("grain_below", MIB5, MIB5, 63, 32, 8, 1),
+            ("grain_at", MIB5, MIB5, 64, 32, 8, 2),
+            ("grain_three", MIB5, MIB5, 96, 32, 8, 3),
+            ("cap_max", P, P, usize::MAX, 1, 12, 8),
+            ("cap_free", P, P, 1024, 32, 3, 3),
+            ("free_zero", P, usize::MAX, usize::MAX, 1, 0, 1),
+            ("free_one", P, usize::MAX, usize::MAX, 1, 1, 1),
+            ("free_two", P, usize::MAX, usize::MAX, 1, 2, 2),
+            ("grain_overflow", MIB5, MIB5, 1024, usize::MAX, 8, 1),
+            ("qwen_below", QB, MIB5 - 1, 576, QG, 8, 1),
+            ("qwen_at", QB, MIB5, 576, QG, 8, 8),
+            ("glm_below", GB, MIB4 - 1, 3136, GG, 8, 1),
+            ("glm_at", GB, MIB4, 3136, GG, 8, 8),
+            ("muse_below", MB, MIB4 - 1, 1780, MG, 8, 1),
+            ("muse_at", MB, MIB4, 1784, MG, 8, 8),
+            ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
+            ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
+            ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
+            (
+                "pil_below",
+                P,
+                pil_both_work_bytes(MIB2 - 2, MIB2, 4),
+                756,
+                32,
+                8,
+                1,
+            ),
+            (
+                "pil_at",
+                P,
+                pil_both_work_bytes(MIB2, MIB2, 4),
+                756,
+                32,
+                8,
+                8,
+            ),
+        ];
+        for (name, min_bytes, output_bytes, work_items, grain, free, want) in cases {
+            assert_eq!(
+                split_task_count(min_bytes, output_bytes, work_items, grain, free),
+                want,
+                "{name}"
+            );
+        }
+
+        on_caller(|| assert_eq!(task_count_above(QB, usize::MAX, usize::MAX, 1), 1));
+        assert_eq!(
+            task_count_for(Parallelism::Inline, QB, usize::MAX, usize::MAX, 1),
+            1
+        );
+        assert_eq!(task_count_above(QB, MIB5 - 1, 576, QG), 1);
     }
 
     #[test]
@@ -346,9 +464,6 @@ mod tests {
         }
     }
 
-    /// An operation run by `on_caller` is one task at any size, inside a
-    /// nested call and behind it; the flag is the calling thread's alone and
-    /// is gone when the operation returns.
     #[test]
     fn an_operation_on_its_caller_is_one_task() {
         let largest = || task_count(usize::MAX, usize::MAX, 1);
@@ -368,7 +483,6 @@ mod tests {
         assert!(!ON_CALLER.get(), "the flag outlived its operation");
     }
 
-    /// An operation that panics takes the flag with it.
     #[test]
     fn a_panic_on_its_caller_restores_the_word() {
         let unwound = std::panic::catch_unwind(|| {
@@ -411,7 +525,6 @@ mod tests {
                 scope(|spawner| {
                     for _ in 0..threads {
                         spawner.spawn(|_| {
-                            // Holds a pool thread until released.
                             let _ = held
                                 .lock()
                                 .expect("receiver")
@@ -426,8 +539,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let split = task_count(PARALLEL_MIN_BYTES, usize::MAX, 1);
-            // Released before any assertion, so a failure cannot wait out
-            // the holds.
+            // Released before any assertion, so a failure cannot wait out the holds.
             for _ in 0..threads {
                 let _ = release.send(());
             }
@@ -438,10 +550,6 @@ mod tests {
             split, 1,
             "a pool held by {threads} tasks splits a new operation no further"
         );
-        // The count returns once the held tasks do. Other tests of the binary
-        // spawn on the pool as well, so the count is not exact at an instant:
-        // what holds is that it comes back down to, or below, its reading
-        // before the holds, within the time their tasks take.
         let deadline = Instant::now() + Duration::from_secs(5);
         while BUSY_TASKS.load(Ordering::Relaxed) > before && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -467,5 +575,19 @@ mod tests {
             }
         });
         assert_eq!(count.load(Ordering::SeqCst), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "for_each_row_band output length must equal rows * row_bytes")]
+    fn for_each_row_band_panics_on_mismatched_output_length() {
+        let mut out = [0u8; 5];
+        for_each_row_band(&mut out, &mut [], 2, 2, 2, |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch not a multiple of tasks")]
+    fn for_each_row_band_panics_on_non_multiple_scratch_length() {
+        let (mut out, mut scratch) = ([0u8; 4], [0u8; 3]);
+        for_each_row_band(&mut out, &mut scratch, 2, 2, 2, |_, _, _| {});
     }
 }

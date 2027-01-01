@@ -58,6 +58,7 @@ def nothing_of_the_launchers_in_the_environment():
     write-back after it would survive the test.
     """
     from smg_grpc_servicer import sglang, tokenspeed, vllm
+    from smg_grpc_servicer.sglang import start_defaults as sglang_start_defaults
     from smg_grpc_servicer.sglang import warmup as sglang_warmup
     from smg_grpc_servicer.tokenspeed import warmup as tokenspeed_warmup
     from smg_grpc_servicer.vllm import warmup as vllm_warmup
@@ -65,12 +66,15 @@ def nothing_of_the_launchers_in_the_environment():
     names = (
         vllm.SERVICER_IMPL_ENV,
         sglang.SERVICER_IMPL_ENV,
+        sglang.METRICS_PORT_ENV,
+        sglang_start_defaults.START_DEFAULTS_ENV,
         tokenspeed.SERVICER_IMPL_ENV,
         sglang.HANDSHAKE_ENV,
         sglang.ENGINE_INDEX_ENV,
         vllm.MULTIPROC_METHOD_ENV,
         vllm_warmup.WARMUP_ENV,
         sglang_warmup.WARMUP_ENV,
+        sglang_warmup.PREFILL_STEP_ENV,
         tokenspeed_warmup.WARMUP_ENV,
         tokenspeed_warmup.REMAINDERS_ENV,
     )

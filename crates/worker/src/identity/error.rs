@@ -1,8 +1,3 @@
-//! The worker errors: what a worker operation reports when it fails, the
-//! worker's address redacted where the message names it (its credentials
-//! masked, a query or fragment dropped, an unparsable one replaced by a
-//! marker; a plain address passes through).
-
 use super::endpoint::Endpoint;
 
 /// Worker-related errors. An arm that names a worker writes its address
@@ -23,11 +18,19 @@ pub enum WorkerError {
     #[error("Invalid worker configuration: {message}")]
     InvalidConfiguration { message: String },
 
+    /// An HTTP transport error, or a gRPC dial failure or fronted-back connection loss. The
+    /// gateway charges only the gRPC ones, and starts transport cooldown for a regular worker.
     #[error("Network error for worker {}: {error}", shown(.url))]
     NetworkError { url: String, error: String },
 
+    /// A gRPC health-ask no-answer without connection loss (charged without cooldown), or an
+    /// uncharged ZMQ/HTTP setup error (no connector, unfinished handshake, client build).
     #[error("Connection failed for worker {}: {reason}", shown(.url))]
     ConnectionFailed { url: String, reason: String },
+
+    /// Refused by this process (pre-dial, stale TLS/send policy, or non-gateway); never charged.
+    #[error("Connection failed for worker {}: {reason}", shown(.url))]
+    ConnectRefused { url: String, reason: String },
 
     #[error("{operation} failed for worker {}: {reason}", shown(.url))]
     OperationFailed {
@@ -37,10 +40,6 @@ pub enum WorkerError {
     },
 }
 
-/// The address as an error message writes it: masked when it carries
-/// userinfo, cut at a query or fragment, a marker when the parser refuses
-/// it; an error without one (a network error whose request had no URL)
-/// writes nothing where the address goes.
 fn shown(url: &str) -> String {
     if url.is_empty() {
         String::new()
@@ -49,12 +48,60 @@ fn shown(url: &str) -> String {
     }
 }
 
-/// Result type for worker operations
+fn shown_unranked(url: &str) -> String {
+    if url.is_empty() {
+        String::new()
+    } else {
+        Endpoint::redacted_url_unranked(url)
+    }
+}
+
+impl WorkerError {
+    /// Refused by this process (pre-dial, stale TLS/send policy, or non-gateway); never charged.
+    pub fn refused_connect(url: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::ConnectRefused {
+            url: url.into(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Formats this error with `redacted_url` when `url` matches `raw_url` (avoiding
+    /// `Display`'s rank-reading mask on unranked `user@<digits>` addresses) and masks
+    /// routed HTTP request URLs as unranked.
+    pub(crate) fn display_redacted(&self, raw_url: &str, redacted_url: &str) -> String {
+        let mask = |url: &str| {
+            if url == raw_url {
+                redacted_url.to_string()
+            } else {
+                shown_unranked(url)
+            }
+        };
+        match self {
+            Self::HealthCheckFailed { url, reason } => {
+                format!("Health check failed for worker {}: {reason}", mask(url))
+            }
+            Self::WorkerNotFound { url } => format!("Worker not found: {}", mask(url)),
+            Self::InvalidConfiguration { .. } => self.to_string(),
+            Self::NetworkError { url, error } => {
+                format!("Network error for worker {}: {error}", mask(url))
+            }
+            Self::ConnectionFailed { url, reason } | Self::ConnectRefused { url, reason } => {
+                format!("Connection failed for worker {}: {reason}", mask(url))
+            }
+            Self::OperationFailed {
+                url,
+                operation,
+                reason,
+            } => format!("{operation} failed for worker {}: {reason}", mask(url)),
+        }
+    }
+}
+
+/// Result type for worker operations.
 pub type WorkerResult<T> = Result<T, WorkerError>;
 
-/// A client error as a worker error. The client's text would repeat the
-/// request URL as the client holds it, so the URL moves to `url` (kept
-/// raw; the message writes it redacted) and the text goes without it.
+/// The client's text would repeat the request URL, so the URL moves to `url` and the text goes
+/// without it.
 impl From<reqwest::Error> for WorkerError {
     fn from(err: reqwest::Error) -> Self {
         let url = err.url().map(|u| u.to_string()).unwrap_or_default();
@@ -67,25 +114,15 @@ impl From<reqwest::Error> for WorkerError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        error::Error,
-        net::{Ipv4Addr, SocketAddr},
-    };
-
-    use tokio::net::TcpSocket;
+    use std::error::Error;
 
     use super::*;
-    use crate::connection::http_client::LazyHttpClient;
+    use crate::{connection::http_client::LazyHttpClient, test_support::RefusedAddress};
 
     #[tokio::test]
     async fn a_client_error_converts_without_the_clients_url() {
-        // Bound and never listening: the host's own stack refuses every
-        // connection, and the port stays taken while the socket lives.
-        let refused = TcpSocket::new_v4().expect("a TCP socket");
-        refused
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("a loopback port of the system's choice");
-        let addr = refused.local_addr().expect("the bound address");
+        let refused = RefusedAddress::reserve();
+        let addr = refused.addr();
         let url = format!("http://{addr}/health?token=s3cret");
         let error: WorkerError = LazyHttpClient::deferred()
             .client()
@@ -257,6 +294,10 @@ mod tests {
                 url: url.clone(),
                 reason: "refused".to_string(),
             },
+            WorkerError::ConnectRefused {
+                url: url.clone(),
+                reason: "not dialed".to_string(),
+            },
             WorkerError::OperationFailed {
                 url: url.clone(),
                 operation: "Flush cache".to_string(),
@@ -270,11 +311,9 @@ mod tests {
                 "{line}"
             );
         }
-        // The field keeps the registered address for the code that matches on it.
         assert!(
             matches!(&errors[1], WorkerError::WorkerNotFound { url } if url.contains("secret"))
         );
-        // A query may carry a token: cut, as a log line cuts it.
         let error = WorkerError::ConnectionFailed {
             url: "http://worker:3000/v1?token=secret".to_string(),
             reason: "refused".to_string(),
@@ -282,6 +321,112 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Connection failed for worker http://worker:3000/v1: refused"
+        );
+    }
+
+    #[test]
+    fn display_redacted_matches_display_and_masks_unranked_addresses() {
+        let plain = "http://worker:3000";
+        let plain_errors = [
+            WorkerError::HealthCheckFailed {
+                url: plain.to_string(),
+                reason: "probe failed".to_string(),
+            },
+            WorkerError::WorkerNotFound {
+                url: plain.to_string(),
+            },
+            WorkerError::NetworkError {
+                url: plain.to_string(),
+                error: "timeout".to_string(),
+            },
+            WorkerError::ConnectionFailed {
+                url: plain.to_string(),
+                reason: "refused".to_string(),
+            },
+            WorkerError::ConnectRefused {
+                url: plain.to_string(),
+                reason: "not dialed".to_string(),
+            },
+            WorkerError::OperationFailed {
+                url: plain.to_string(),
+                operation: "start_profile".to_string(),
+                reason: "HTTP 500".to_string(),
+            },
+            WorkerError::InvalidConfiguration {
+                message: "bad config".to_string(),
+            },
+        ];
+        for error in &plain_errors {
+            assert_eq!(error.display_redacted(plain, plain), error.to_string());
+            assert_eq!(
+                error.display_redacted("http://other:1", "http://masked:1"),
+                error.to_string()
+            );
+        }
+
+        let digit = "grpc://pebble@2130706433";
+        let masked_digit = "grpc://***@2130706433";
+        let digit_errors = [
+            WorkerError::HealthCheckFailed {
+                url: digit.to_string(),
+                reason: "probe failed".to_string(),
+            },
+            WorkerError::WorkerNotFound {
+                url: digit.to_string(),
+            },
+            WorkerError::NetworkError {
+                url: digit.to_string(),
+                error: "timeout".to_string(),
+            },
+            WorkerError::ConnectionFailed {
+                url: digit.to_string(),
+                reason: "refused".to_string(),
+            },
+            WorkerError::ConnectRefused {
+                url: digit.to_string(),
+                reason: "not dialed".to_string(),
+            },
+            WorkerError::OperationFailed {
+                url: digit.to_string(),
+                operation: "start_profile".to_string(),
+                reason: "unavailable".to_string(),
+            },
+        ];
+        for error in &digit_errors {
+            let line = error.display_redacted(digit, masked_digit);
+            assert!(
+                !line.contains("pebble") && line.contains(masked_digit),
+                "{line}"
+            );
+        }
+
+        let ranked = "grpc://user@worker:8000@1";
+        let masked_ranked = "grpc://***@worker:8000@1";
+        let ranked_err = WorkerError::ConnectionFailed {
+            url: ranked.to_string(),
+            reason: "refused".to_string(),
+        };
+        assert_eq!(
+            ranked_err.display_redacted(ranked, masked_ranked),
+            "Connection failed for worker grpc://***@worker:8000@1: refused"
+        );
+        assert_eq!(
+            ranked_err.display_redacted("grpc://other:8000@0", "grpc://other:8000@0"),
+            "Connection failed for worker grpc://***@1: refused"
+        );
+
+        let routed = WorkerError::OperationFailed {
+            url: "http://user:secret@worker:3000/start_profile?token=@1234".to_string(),
+            operation: "start_profile".to_string(),
+            reason: "HTTP 500".to_string(),
+        };
+        let line = routed.display_redacted(
+            "http://user:secret@worker:3000?token=@1234#local",
+            "http://***@worker:3000",
+        );
+        assert_eq!(
+            line,
+            "start_profile failed for worker http://***@worker:3000/start_profile: HTTP 500"
         );
     }
 

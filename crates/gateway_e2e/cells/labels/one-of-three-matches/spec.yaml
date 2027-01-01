@@ -1,0 +1,13 @@
+# The view tells three context lengths apart; the one binding keeps the
+# workers whose model list states 32768. Round robin alone would take
+# all three in turn.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768, max_model_len=16384]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: rr

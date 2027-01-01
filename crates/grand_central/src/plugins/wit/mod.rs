@@ -1,8 +1,5 @@
-//! The `smg:policy` package combines the interfaces and worlds in `contracts/smg-policy.wit.in`
-//! with the `types` interface from `types.rs`, in descriptor order. Edit those sources.
-//! `tests/plugin/wit.rs` compares the result byte for byte with `contracts/smg-policy.wit`
-//! and rewrites it with `SMG_POLICY_WIT_WRITE=1`. Exhaustive Rust record probes catch
-//! added, removed or renamed fields at compile time and check field types for drift.
+//! Renders `smg:policy` from `contracts/smg-policy.wit.in` and `types.rs`; edit those sources, then
+//! rewrite `contracts/smg-policy.wit` with `SMG_POLICY_WIT_WRITE=1`.
 
 mod probes;
 mod types;
@@ -14,14 +11,12 @@ pub(crate) const TYPES_MARKER: &str = "{{types}}";
 const GENERATED: &str =
     "  // rendered from src/plugins/wit/types.rs by smg_grand_central::plugins::wit; edit the descriptors, not this file";
 
-/// One field of a WIT record: its name and type, both in WIT spelling.
 pub(crate) struct Field {
     pub(crate) name: &'static str,
     pub(crate) ty: &'static str,
 }
 
-/// Use WIT spelling and omit the `///` prefix from `doc`. Set `blank_before` for a blank
-/// separator and `inline` for a single-line record or variant.
+/// Use WIT spelling and omit the `///` prefix from `doc`.
 pub(crate) enum Item {
     Flags {
         name: &'static str,

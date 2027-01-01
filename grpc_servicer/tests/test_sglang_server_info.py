@@ -290,7 +290,7 @@ def test_server_info_carries_where_the_engine_starts_a_grammar(servicer_mod, mon
 def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeypatch):
     monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
     labels = servicer_mod.grammar_backend_entry.__globals__
-    # An xgrammar before 0.1.33 takes the older structural-tag nodes alone, so
+    # An xgrammar before 0.1.34 takes the older structural-tag spelling, so
     # the Router spells this worker's tags in the older vocabulary.
     monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.32")
     xgrammar = _GrammarServerArgs(grammar_backend="xgrammar")
@@ -303,8 +303,9 @@ def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeyp
     ):
         assert "structural_tag_vocabulary" not in _server_info(servicer_mod, other).server_args
 
-    monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.33")
-    assert "structural_tag_vocabulary" not in _server_info(servicer_mod, xgrammar).server_args
+    monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.2.7")
+    current = _server_info(servicer_mod, xgrammar).server_args
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.2.7"
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float8_e4m3fn"])
@@ -385,3 +386,42 @@ def test_an_older_release_drops_what_a_later_release_declares_secret(servicer_mo
     for server_args in (reported, launched):
         assert not declared & set(server_args.keys())
         assert server_args["model_path"] == "org/model"
+
+
+class _SealedKvServerArgs(msgspec.Struct, dict=True):
+    """Server arguments sealed after resolution with raw kv_events_config left None."""
+
+    model_path: str = "org/model"
+    skip_tokenizer_init: bool = True
+    language_only: bool = False
+    kv_events_config: str | None = None
+
+
+def test_python_servicer_reads_resolved_kv_events_config_on_sealed_args(servicer_mod, monkeypatch):
+    """Python servicer init and GetServerInfo read kv_events_config from the resolved view."""
+    declared = '{"publisher": "zmq", "endpoint": "tcp://*:24557"}'
+    args = _SealedKvServerArgs()
+    monkeypatch.setattr(
+        servicer_mod,
+        "resolved_server_args",
+        lambda sa: SimpleNamespace(kv_events_config=declared) if sa is args else sa,
+    )
+    monkeypatch.setattr(
+        servicer_mod,
+        "KVEventsConfig",
+        SimpleNamespace(from_cli=lambda raw: SimpleNamespace(**json.loads(raw))),
+    )
+    request_manager = SimpleNamespace(
+        auto_create_handle_loop=lambda: None,
+        get_server_info=lambda: {"active_requests": 0, "paused": False, "last_receive_time": 0.0},
+    )
+    servicer = servicer_mod.SGLangSchedulerServicer(
+        request_manager=request_manager,
+        server_args=args,
+        model_config=SimpleNamespace(dtype="torch.bfloat16"),
+        model_info={},
+        scheduler_info={},
+    )
+    assert servicer._kv_events_config is not None
+    assert servicer._kv_events_config.endpoint == "tcp://*:24557"
+    assert _info(servicer).server_args["kv_events_config"] == declared

@@ -1,15 +1,5 @@
-//! By default an open SSE stream carries a keep-alive after fifteen seconds
-//! of engine silence, inside the idle window of common proxies: a chat
-//! stream whose engine has not spoken gets an SSE comment at the fifteenth
-//! second, where before nothing was sent until the first delta.
-//!
-//! The clock pauses once the response headers are in. The request and its
-//! hops to the engine run on the wall clock, where a paused clock's
-//! auto-advance could walk past a socket to a timeout; the silence after
-//! the headers has only the gateway's timers, which the runtime advances to
-//! with no wall time spent. The keep-alive is due fifteen seconds after the
-//! headers on the timer wheel's millisecond, from a timer armed at most the
-//! request's own duration before the pause.
+//! The clock pauses once the response headers are in, because a paused clock's auto-advance during
+//! the request could walk past a socket to a timeout.
 
 use std::time::Duration;
 
@@ -20,8 +10,6 @@ use crate::support;
 
 #[tokio::test]
 async fn the_default_configuration_keeps_a_silent_chat_stream_alive_within_the_proxy_idle_window() {
-    // The engine never speaks within the budget: whatever arrives is the
-    // gateway's own keep-alive.
     let (app, server) = app(Duration::from_secs(120), None).await;
     let body = json!({
         "model": MODEL,

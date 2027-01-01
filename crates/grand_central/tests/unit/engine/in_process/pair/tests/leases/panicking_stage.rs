@@ -1,10 +1,5 @@
-//! A stage panic during issue counts as one unheard notification. The guard keeps the issued
-//! sides for dispatch and completion. The classic gateway picks both sides together, asks
-//! each policy for one pick and sends those policies no issue notifications.
-
 use super::*;
 
-/// The decode profile records events before the prefill picker can panic on the selected issue.
 fn stopping(prefill: bool) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     let stage: OwnPicker = if prefill {
         ("stops-at", || Box::new(StopsAt(Side::Prefill)))
@@ -77,7 +72,6 @@ fn a_stage_that_panics_at_a_pairs_first_issue_costs_the_request_nothing() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 1));
 }
 
-/// One catch covers both issues. A stage may hear decode dispatch and completion without issue.
 #[test]
 fn a_stage_that_panics_at_a_pairs_prefill_issue_leaves_the_decode_side_untold() {
     let host = Host::under(stopping(true), 1, 2);

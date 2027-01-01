@@ -1,6 +1,3 @@
-//! A string-tree match ignores which workers the event index covers. Classic tree routing also
-//! uses its string tree for text without token IDs, regardless of indexed blocks.
-
 use super::*;
 
 #[test]
@@ -24,7 +21,6 @@ fn a_request_of_text_is_named_by_the_string_tree_for_a_worker_the_index_holds() 
     assert_eq!(found.matched_tenants, [TenantId::from(address(2))]);
 }
 
-/// Convert matched chars to UTF-8 bytes before counting windows. Classic text scores use bytes too.
 #[test]
 fn a_text_of_several_bytes_a_char_is_counted_in_its_bytes() {
     let (affinity, _tree) = lending_text(false);
@@ -44,8 +40,6 @@ fn a_text_of_several_bytes_a_char_is_counted_in_its_bytes() {
     assert_eq!(bytes_behind("é語🦀a", 3, 2), 0);
 }
 
-/// The host's marker separates partitions from each other and from plain text. Its chars count
-/// toward no prompt window, regardless of byte width.
 #[test]
 fn a_hosts_marker_keeps_two_partitions_of_text_apart() {
     // Neither marker can begin a plain prompt. An all-ASCII key needs no scan to convert chars.
@@ -70,8 +64,6 @@ fn a_hosts_marker_keeps_two_partitions_of_text_apart() {
     }
 }
 
-/// Check targets best first. Store the full text in the shared tree under the first address
-/// the caller sends to, or for no worker if it skips all targets.
 #[test]
 fn a_string_tree_stores_a_text_for_the_first_target_its_caller_sends_to() {
     let (affinity, tree) = lending_text(false);
@@ -131,13 +123,10 @@ fn a_string_tree_stores_a_text_for_the_first_target_its_caller_sends_to() {
     assert_eq!(tree.get_tenant_char_count().len(), 2);
 }
 
-/// The warm-up stage checks only indexed token blocks. Even when a thin worker is named,
-/// applying that test to text would treat every tree hit as a miss.
 #[test]
 fn a_request_of_text_takes_no_turn_of_the_warm_up_stage_beside_an_index() {
     use crate::engine::view::LoadRow;
 
-    // Take every miss for a warming worker and divert no hit.
     let spec = || {
         let stage = WarmupSliceParams {
             weight: 8.0,
@@ -203,7 +192,6 @@ fn a_request_of_text_takes_no_turn_of_the_warm_up_stage_beside_an_index() {
     let picked = placed(&lent, &request(&ids, 7, NOW), None);
     assert_eq!(picked, 1, "a miss of token ids is sliced");
 
-    // A host that lends no string tree, its index holding the same block.
     let (unlent, _, held) = hosted(true);
     store(&held.expect("the host's index"), 0, &[7]);
     let bare = Bed::new(unlent, spec(), 2);

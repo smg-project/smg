@@ -1,30 +1,15 @@
-//! A worker's report that the media a request names failed, carried on the
-//! status of the `Generate` it refused.
-
 use tonic::{metadata::MetadataValue, Status};
 
-/// Whose fault the request's media failure is, as a worker reports it on the
-/// status of the `Generate` it refused, in the trailer [`Self::METADATA_KEY`].
-/// A router that reads the trailer answers the client for the media (a 400
-/// for the request's own fault, a 502 for its host's, so the client knows
-/// whether to retry, under the code the worker names in
-/// [`MEDIA_CODE_METADATA_KEY`]) and records no circuit-breaker sample
-/// against a worker that is healthy; a status without the trailer is read
-/// as before. The fault tells the client and the logs whether the origin or
-/// the reference failed.
+/// A router reading the [`Self::METADATA_KEY`] trailer answers 400 for the request's fault, 502
+/// for its host's, and records no circuit-breaker sample against the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerMediaFault {
-    /// The request's own: a host that cannot be resolved or refuses the
-    /// connection, a 4xx answer, a payload that is not the media it claims to
-    /// be or is over a size cap, a media parameter out of range.
     Client,
-    /// The media host's, for now: a fetch that ran out of its budget, a 5xx
-    /// answer, a transfer that broke while the body arrived.
     Transient,
 }
 
 impl WorkerMediaFault {
-    /// The gRPC trailer that carries the report.
+    /// The gRPC trailer that names a worker's media fault.
     pub const METADATA_KEY: &'static str = "smg-media-fault";
 
     /// The trailer's value for this fault.
@@ -35,7 +20,7 @@ impl WorkerMediaFault {
         }
     }
 
-    /// `status` with this report on it.
+    /// `status` with this fault in its [`Self::METADATA_KEY`] trailer.
     pub fn stamp(self, mut status: Status) -> Status {
         status.metadata_mut().insert(
             Self::METADATA_KEY,
@@ -44,7 +29,7 @@ impl WorkerMediaFault {
         status
     }
 
-    /// The report `status` carries, if any.
+    /// The fault `status` carries; `None` when it carries none or an unknown value.
     pub fn from_status(status: &Status) -> Option<Self> {
         match status.metadata().get(Self::METADATA_KEY)?.to_str().ok()? {
             "client" => Some(Self::Client),
@@ -54,12 +39,8 @@ impl WorkerMediaFault {
     }
 }
 
-/// The trailer that carries the code the public API answers for the
-/// request's media failure (`media_fetch_failed`, `media_too_large`), next
-/// to the fault's: the worker names the code, the router answers it under
-/// the 400. A router that reads none (a worker that predates the trailer, a
-/// code it does not know) answers `media_fetch_failed`, the code every
-/// failure of the media had before the trailer.
+/// The gRPC trailer that carries the public API error code for the request's media failure, such
+/// as `media_fetch_failed` or `media_too_large`.
 pub const MEDIA_CODE_METADATA_KEY: &str = "smg-media-code";
 
 /// `status` with `code` on it; see [`MEDIA_CODE_METADATA_KEY`].

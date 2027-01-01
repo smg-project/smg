@@ -14,22 +14,16 @@ use tracing::{debug, trace};
 
 use super::fifo::Fifo;
 
-/// FIFO grants go directly to the oldest waiters so arrivals cannot jump the queue.
-/// Each waiter has its own `Notify`. Waking or polling thousands of waiters at once
-/// can starve Tokio through contention on the bucket lock.
-///
-/// `capacity` bounds outstanding permits. Use [`Self::try_take`] for rate limiting alone.
-/// - At zero `refill_rate`, [`Self::return_tokens`] restores spent tokens immediately.
-/// - With refill, completion frees only the slot. Rate budget refills at `refill_rate`
-///   tokens per second up to a burst of `capacity`. See [`Self::acquire`] for cancellation.
+/// Each waiter has its own `Notify`: waking or polling thousands of waiters at once can starve
+/// Tokio through contention on the bucket lock.
 #[derive(Clone)]
 pub struct TokenBucket {
     inner: Arc<Mutex<TokenBucketInner>>,
-    capacity: f64,
     refill_rate: f64, // tokens per second
 }
 
 struct TokenBucketInner {
+    capacity: f64,
     tokens: f64,
     inflight: f64,
     /// Unit tests can advance Tokio's paused clock. Other builds use the system clock
@@ -45,19 +39,14 @@ struct Waiter {
     notify: Arc<Notify>,
 }
 
-/// Call `notify` after unlocking so the last wake neither prolongs the lock hold
-/// nor makes the waiter contend for it. Earlier distinct waiters wake under the lock.
-/// `notify_one` saves a permit even between a waiter's check and its await.
-/// Without refill, the admission queue requests one token per waiter, so returning
-/// one token grants at most one waiter, woken unlocked. With refill and waiters
-/// left after a grant, the new front wakes last to check its timer, so grantees
-/// wake under the lock.
+/// Call `notify` after unlocking so the last wake neither prolongs the lock hold nor makes the
+/// waiter contend for it; earlier distinct waiters wake under the lock. `notify_one` stores a
+/// permit, so a wake between a waiter's check and its await is not lost.
 #[derive(Default)]
 struct Wakes(Option<Arc<Notify>>);
 
 impl Wakes {
     fn push(&mut self, notify: Arc<Notify>) {
-        // A grant pass and its caller both push the front: it is woken once.
         if matches!(&self.0, Some(held) if Arc::ptr_eq(held, &notify)) {
             return;
         }
@@ -75,8 +64,6 @@ impl Wakes {
 
 #[cfg(test)]
 thread_local! {
-    /// Waiter ids `waiter_position` read on this thread, for the tests that
-    /// count them.
     static WAITER_ID_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -86,8 +73,6 @@ fn waiter_id(place: &(u64, Option<Waiter>)) -> u64 {
     place.0
 }
 
-/// A short scan is cheaper and covers the default queue unless empty places
-/// left by departed waiters push it past this limit.
 const WALKED_PLACES: usize = 128;
 
 /// Binary search bounds ID reads on cancellation in long queues. It relies on
@@ -119,15 +104,17 @@ impl Drop for FifoWaiterGuard<'_> {
         let mut wakes = Wakes::default();
         let mut inner = self.bucket.inner.lock();
         if inner.granted.remove(&self.id) {
-            // Cancelling an uncollected grant restores both the slot and the budget.
             inner.inflight = (inner.inflight - self.tokens).max(0.0);
-            inner.tokens = (inner.tokens + self.tokens).min(self.bucket.capacity);
+            let cap = if self.bucket.refill_rate == 0.0 {
+                (inner.capacity - inner.inflight).max(0.0)
+            } else {
+                inner.capacity
+            };
+            inner.tokens = (inner.tokens + self.tokens).min(cap);
             self.bucket.grant_waiters_locked(&mut inner, &mut wakes);
-            // A partial refund may bring the front's refill deadline forward.
             self.bucket.wake_front_locked(&inner, &mut wakes);
         } else if let Some(pos) = waiter_position(inner.waiters.places(), self.id) {
             inner.waiters.leave_at(pos);
-            // The next waiter may fit immediately or, with refill, need its own timer.
             self.bucket.grant_waiters_locked(&mut inner, &mut wakes);
             self.bucket.wake_front_locked(&inner, &mut wakes);
         }
@@ -137,20 +124,20 @@ impl Drop for FifoWaiterGuard<'_> {
 }
 
 impl TokenBucket {
-    /// Starts full. See [`TokenBucket`] for the two refill modes.
+    /// A full bucket of `capacity` tokens, refilled at `refill_rate` tokens per second (0: never).
     pub fn new(capacity: usize, refill_rate: usize) -> Self {
         let capacity = capacity as f64;
         let refill_rate = refill_rate as f64;
 
         Self {
             inner: Arc::new(Mutex::new(TokenBucketInner {
+                capacity,
                 tokens: capacity,
                 inflight: 0.0,
                 last_refill: Instant::now(),
                 waiters: Fifo::with_capacity(0),
                 granted: HashSet::new(),
             })),
-            capacity,
             refill_rate,
         }
     }
@@ -161,20 +148,20 @@ impl TokenBucket {
         }
         let now = Instant::now();
         let elapsed = now.duration_since(inner.last_refill).as_secs_f64();
-        inner.tokens = (inner.tokens + elapsed * self.refill_rate).min(self.capacity);
+        inner.tokens = (inner.tokens + elapsed * self.refill_rate).min(inner.capacity);
         inner.last_refill = now;
     }
 
     /// With refill, budget alone cannot enforce the concurrency bound.
-    fn admits_locked(&self, inner: &TokenBucketInner, tokens: f64) -> bool {
-        inner.tokens >= tokens && inner.inflight + tokens <= self.capacity
+    fn admits_locked(inner: &TokenBucketInner, tokens: f64) -> bool {
+        inner.tokens >= tokens && inner.inflight + tokens <= inner.capacity
     }
 
     fn grant_waiters_locked(&self, inner: &mut TokenBucketInner, wakes: &mut Wakes) {
         let mut granted_any = false;
         loop {
             match inner.waiters.front() {
-                Some((_, front)) if self.admits_locked(inner, front.tokens) => {}
+                Some((_, front)) if Self::admits_locked(inner, front.tokens) => {}
                 _ => break,
             }
             let Some((id, waiter)) = inner.waiters.pop() else {
@@ -191,7 +178,7 @@ impl TokenBucket {
         }
     }
 
-    /// With refill, the front may need to arm or reset its timer even without a grant.
+    /// Even without a grant, a freed slot or refund may let the front arm its refill timer.
     fn wake_front_locked(&self, inner: &TokenBucketInner, wakes: &mut Wakes) {
         if self.refill_rate > 0.0 {
             if let Some((_, front)) = inner.waiters.front() {
@@ -200,7 +187,8 @@ impl TokenBucket {
         }
     }
 
-    /// Fails immediately if waiters remain ahead, the budget is short or too few slots are free.
+    /// Take `tokens` now, or fail at once if waiters remain ahead, the budget is short or too few
+    /// slots are free.
     #[expect(
         clippy::result_unit_err,
         reason = "Try-acquire pattern: callers only need success/failure, a custom error type adds no information"
@@ -224,7 +212,7 @@ impl TokenBucket {
             self.grant_waiters_locked(&mut inner, &mut wakes);
 
             let available = inner.tokens;
-            let remaining = if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
+            let remaining = if inner.waiters.is_empty() && Self::admits_locked(&inner, tokens) {
                 inner.tokens -= tokens;
                 inner.inflight += tokens;
                 Some(inner.tokens)
@@ -252,9 +240,7 @@ impl TokenBucket {
         }
     }
 
-    /// Spend rate budget without a slot when the caller limits concurrency elsewhere.
-    /// Never return these tokens. Only refill replaces them. Fails if the budget is short
-    /// or FIFO waiters remain ahead.
+    /// Never return these tokens; only refill replaces them.
     #[expect(
         clippy::result_unit_err,
         reason = "Try-acquire pattern: callers only need success/failure, a custom error type adds no information"
@@ -281,13 +267,12 @@ impl TokenBucket {
         }
     }
 
-    /// Wait indefinitely for a FIFO grant. Use [`Self::acquire_timeout`] to bound the wait.
-    /// Cancellation or timeout removes the waiter and refunds any uncollected grant.
+    /// Wait indefinitely for a FIFO grant.
     pub async fn acquire(&self, tokens: f64) -> Result<(), Elapsed> {
         let (id, notify) = {
             let mut inner = self.inner.lock();
             self.refill_locked(&mut inner);
-            if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
+            if inner.waiters.is_empty() && Self::admits_locked(&inner, tokens) {
                 inner.tokens -= tokens;
                 inner.inflight += tokens;
                 return Ok(());
@@ -322,14 +307,13 @@ impl TokenBucket {
                     guard.armed = false;
                     return Ok(());
                 }
-                // With refill, only the front sets a timer for its deficit. Its wake can
-                // grant tokens to others. If concurrency blocks it, freeing a slot wakes
-                // it to check again. Others wait for a grant or promotion to the front.
+                // With refill, only the front sets a timer for its deficit; others wait for a grant
+                // or promotion to the front.
                 match inner.waiters.front() {
                     Some((front_id, front))
                         if self.refill_rate > 0.0
                             && front_id == id
-                            && inner.inflight + front.tokens <= self.capacity =>
+                            && inner.inflight + front.tokens <= inner.capacity =>
                     {
                         let deficit = (front.tokens - inner.tokens).max(0.0);
                         Some(Duration::from_secs_f64(deficit / self.refill_rate))
@@ -352,8 +336,30 @@ impl TokenBucket {
         tokio::time::timeout(timeout, self.acquire(tokens)).await?
     }
 
-    /// Release completed permits as described on [`TokenBucket`]. The synchronous
-    /// `parking_lot` lock allows calls from `Drop`.
+    /// Move the standing-concurrency bound without losing in-flight tracking; widening wakes waiters.
+    pub fn set_capacity(&self, new_capacity: usize) {
+        let next = new_capacity as f64;
+        let mut wakes = Wakes::default();
+        {
+            let mut inner = self.inner.lock();
+            self.refill_locked(&mut inner);
+            let prev = inner.capacity;
+            if next == prev {
+                return;
+            }
+            inner.capacity = next;
+            inner.tokens = if self.refill_rate == 0.0 {
+                (inner.tokens + (next - prev)).clamp(0.0, (next - inner.inflight).max(0.0))
+            } else {
+                inner.tokens.min(next)
+            };
+            self.grant_waiters_locked(&mut inner, &mut wakes);
+            self.wake_front_locked(&inner, &mut wakes);
+        }
+        wakes.notify();
+    }
+
+    /// The synchronous `parking_lot` lock allows calls from `Drop`.
     pub fn return_tokens_sync(&self, tokens: f64) {
         debug_assert!(
             tokens.is_finite() && tokens >= 0.0,
@@ -364,10 +370,10 @@ impl TokenBucket {
             let mut inner = self.inner.lock();
             inner.inflight = (inner.inflight - tokens).max(0.0);
             if self.refill_rate == 0.0 {
-                inner.tokens = (inner.tokens + tokens).min(self.capacity);
+                let free = (inner.capacity - inner.inflight).max(0.0);
+                inner.tokens = (inner.tokens + tokens).min(free);
             }
             self.grant_waiters_locked(&mut inner, &mut wakes);
-            // Freeing a slot may let the front arm its refill timer.
             self.wake_front_locked(&inner, &mut wakes);
             inner.tokens
         };
@@ -382,7 +388,6 @@ impl TokenBucket {
         self.return_tokens_sync(tokens);
     }
 
-    /// Get current available tokens (for monitoring).
     pub fn available_tokens(&self) -> f64 {
         let mut inner = self.inner.lock();
         self.refill_locked(&mut inner);

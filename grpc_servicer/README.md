@@ -410,6 +410,26 @@ variable) is refused under it the same way. A planned warm-up's own requests
 go through the request path and are counted like any other, so the first
 scrapes include them.
 
+On vLLM, `smg_servicer_prompt_tokens_cached_by_source_total` (label `source`)
+counts the prompt tokens the engine found cached when it admitted a request, by
+the cache tier that supplied them, as vLLM's own
+`vllm:prompt_tokens_cached_by_source` does. `device` is the engine's own prefix
+cache; a KV connector (`--kv-transfer-config`) names the other tiers. As of
+vLLM 0.35, `OffloadingConnector` reports `host` for its CPU tier, `disk` for a
+file-system tier and `p2p` for a peer tier; `SimpleCPUOffloadConnector` reports
+`host` or `disk`; NIXL, Mooncake and MoRI-IO report `p2p` (another instance,
+under disaggregated prefill). `external_unspecified` takes a connector that
+names no tier, a tier this servicer does not know, and every connector hit of a
+vLLM before 0.32. A cache record or count of a shape it does not expect is
+skipped without a log, rather than failing the step. The first unknown tier
+name, or split that is no map or has a key that is no name, is logged once. The
+family needs the engine's statistics, so it is absent under
+`--disable-log-stats`, unless `--otlp-traces-endpoint` keeps them on. It counts
+at admission and leaves out a preempted request's re-admission, as vLLM does,
+so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
+each request's first output. Each scrape adds what the engine reported since
+the one before.
+
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
 curl -s http://127.0.0.1:29100/metrics | grep smg_servicer_requests_total
@@ -692,7 +712,9 @@ the context less the positions the engine keeps back (none on vLLM, where a
 prompt and an output budget may fill the context; two on TokenSpeed, or its
 speculative draft window when wider; six on SGLang), never the context
 itself. Every request carries its own token ids, so prefix caching never
-hides a prefill, and the engine's prefix cache is flushed at the end. One INFO line per shape
+hides a prefill, and the engine's prefix cache is flushed at the end (over gRPC, SGLang and
+vLLM get up to 5 s to become idle first, for example to finish copies to a host cache). One
+INFO line per shape
 with its time (a chunk remainder's at DEBUG, with an INFO progress line every
 500 remainders and one at their end); readiness (the gRPC health service, so the startup and
 readiness probes) stays NOT_SERVING until the pass ran, and flips SERVING
@@ -716,16 +738,13 @@ it over its in-process engine with its health service holding NOT_SERVING
 meanwhile. Under data parallelism every
 rank is a scheduler of its own: the plan runs the staircase once per rank and
 every prefill shape on every rank at once, each request pinned to its rank
-(`data_parallel_rank`), so the log's step count is per rank. The prefill side
-of a prefill/decode pair plans one small request per rank by default (and the
-media step when the launcher asks for one) and neither the decode staircase nor
-the full ladder (its decode steps run on its peer, and an engine release that
-gave no stand-in's slots back ran the side's pool dry under a ladder of them):
-the first forward and the transfer path are paid before SERVING. On SGLang
-releases known to free stand-in KV slots,
-`SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on` adds one admission-step shape per
-rank so the admission step's own shape (the eager large-chunk path when the
-step is above the prefill graph-capture cap) is paid before SERVING too.
+(`data_parallel_rank`), so the log's step count is per rank. The SGLang prefill side skips the
+decode staircase. With `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=auto` (default),
+it runs the prefill ladder when the stand-in sender accepts an empty final
+chunk. This warms aligned and unaligned batches and input logprobs before
+SERVING. Other senders get one short text request per rank to limit held KV.
+Use `off` for that minimal plan or `on` to force the ladder only on engines that
+release stand-in KV. The optional media step follows either plan.
 
 Worker-side media processing uses the same `--mm-processor` /
 `SMG_VLLM_MM_PROCESSOR` setting as the Python servicer, with one more choice:
@@ -850,7 +869,7 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; bounds that leave no value (a `minimum`
+a constrained tool call's structural tag; bounds that leave no value (a `minimum`
 above its `maximum`, or at it where one of the two is exclusive, an integer
 range with no whole number in it, `minItems` above `maxItems`; read where
 the converter compiles a schema, not inside a `const`, `enum`, `default` or
@@ -878,19 +897,30 @@ backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
 JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
-that leave no value, the pair with its values and where it stands). Behind
-the servicers a router answers the client a 400 under the code
-`unsupported_constraint` with the servicer's message alone (not
-`start_generation_failed`, nor on a disaggregated pair the side's
-`prefill_worker_failed_to_start`), replays nothing and samples no circuit
-breaker against the worker. It replays nothing on the premise that every
-worker of the kind refuses the request alike. That need not hold in a pool
-that mixes backends for one model: the refusal of whichever worker an attempt
-picks is the client's answer, though another worker of the pool could serve
-the request. Pin one backend across a model's workers where that matters. On
+that leave no value, the pair with its values and where it stands).
+`propertyNames` beside an `additionalProperties` schema is refused only for an
+engine release that may run an xgrammar before 0.2.7: vLLM before 0.31, SGLang
+before 0.5.21, TensorRT-LLM before 1.4.0. Behind the servicers a router answers
+the client a 400 under the code `unsupported_constraint` with the servicer's
+message alone (not `start_generation_failed`, nor on a disaggregated pair the
+side's `prefill_worker_failed_to_start`), replays nothing and samples no
+circuit breaker against the worker. It replays nothing on the premise that
+every worker of the kind refuses the request alike. That need not hold in a
+pool that mixes backends or engine releases for one model: the refusal of
+whichever worker an attempt picks is the client's answer, though another worker
+of the pool could serve the request. Run one backend and one engine
+release across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
+A grammar vLLM's engine core fails to compile ends its request with the
+engine's `validation_error` (`Invalid structured outputs: ...`), which both
+vLLM servicers refuse the same way, in the engine's words naming the grammar
+(`Invalid structured outputs: the grammar failed to compile: ...`), cleaned as
+vLLM's own frontend cleans an error's words (no file paths, addresses or
+tracebacks). vLLM words every exception of the compile so, not only a schema
+it cannot compile: a compile that fails for a reason of that worker's own is
+refused as the request's too, and not replayed on another worker.
 
 A constraint the engine admitted and then could not continue the request under
 (a sampled token the grammar rejects, as speculative decoding can produce) is
@@ -942,13 +972,21 @@ token.
 The Rust servicer's launcher also advertises the vocabulary of structural-tag
 nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabulary`,
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
-beside the engine predates the `optional`, `plus`, `star` and `token` nodes
-(0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
-the distribution's metadata at start-up without importing it; absent for a
-current xgrammar or another backend. A router spells such a worker's structural
-tags without `optional`, `plus` and `star`, the same language, instead of a
-compile-time refusal per request; a `token` node stays as derived, so a table
-that writes single-token markers still meets the older compiler's refusal.
+beside the engine predates 0.1.34 (0.1.33 added `optional`, `plus`, `star` and
+`token`, and 0.1.34 is the first release that also accepts an unlimited element
+before the end of a sequence) under `xgrammar` or `auto`, read off
+the distribution's metadata at start-up without importing it;
+`xgrammar-0.2.7` from that release on; absent for one in between, for another
+backend, and for a vLLM engine without a tokenizer or with a diffusion model.
+The deprecated Python servicer does not pin xgrammar under `auto`, so it reports
+`xgrammar-0.2.7` under `xgrammar` alone. Under `constrained_decoding:
+requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
+only to a worker that reports `xgrammar-0.2.7`. It spells an `older` worker's
+structural tags without `optional`, `plus`, `star` or words after an unlimited
+element,
+instead of a compile-time refusal per request; a `token` node stays as
+derived, so a table that writes single-token markers still meets the older
+compiler's refusal.
 
 #### CUDA-graph capture cap
 
@@ -1259,11 +1297,13 @@ under `xgrammar`; with no key
 it judges nothing ahead of the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
-(`older`) when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or a backend not yet resolved; a
-router spells such a worker's structural tags without `optional`, `plus` and
-`star` (a `token` node stays as derived).
+(`older`) when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence),
+under `xgrammar` or a backend not yet resolved, and
+`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus`, `star` or words after an
+unlimited element (a `token` node stays as derived).
 
 Both TokenSpeed servicers also report the engine's constrained-decoding policy,
 when it declares one, as `GetServerInfo.constrained_decoding` (a field of its
@@ -1400,11 +1440,32 @@ under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
-(`older`) when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or an unresolved backend; a router
-spells such a worker's structural tags without `optional`, `plus` and `star` (a
-`token` node stays as derived).
+(`older`) when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence),
+under `xgrammar` or an unresolved backend, and
+`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus`, `star` or words after an
+unlimited element (a `token` node stays as derived).
+
+#### Start settings for SGLang
+
+When the operator leaves them unstated, the SGLang servicer sets these engine start defaults and logs one line per chosen setting:
+
+- `--prefill-decode-interval 2` on aggregated generation launches (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit values, including `0`, and SGLang's own model-specific intervals are kept).
+- `--mamba-radix-cache-strategy extra_buffer_lazy` on aggregated launches of hybrid models where SGLang resolves `extra_buffer` with overlap enabled and `--pp-size 1` (reserves fewer recurrent-state slots per request, raising `max_running_requests`).
+- `--max-running-requests` capped at SGLang's resolved decode CUDA-graph batch ceiling (`cuda_graph_config.decode.max_bs * attn_dp_width`) on aggregated launches and disaggregated decode launches started with `--disaggregation-decode-enable-radix-cache` (when decode CUDA graphs are enabled, radix cache is on and not state-free, and `--pp-size 1`), so a server neither runs nor states more places than its fast path can serve (smaller KV or state-cache bounds still apply, and an explicit `--max-running-requests` or `--cuda-graph-max-bs-decode` is respected; default disaggregated decode without decode radix cache stays uncapped because SGLang disables radix cache there and uses `max_running_requests` to size recurrent-state and sliding-window pools).
+
+Pass an explicit flag to override any of these settings, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off. On a multi-node launch, set it the same way on every pod and run the same servicer build on every pod: follower pods apply these defaults too, and ranks that disagree on them can hang.
+
+Two things remain for the operator to configure:
+
+- **Host-memory cache (`--enable-hierarchical-cache`)**: left opt-in because SGLang's host-memory auto-sizing still fails at startup when pod memory headroom after its 10 GiB reserve is exhausted or cgroup limits cannot be read, and pinning host memory adds about a minute to startup. When the pod reserves host memory, pass `--enable-hierarchical-cache` (leave `--hicache-ratio` unset so SGLang scales down from 2 to fit the pod, or pass `--hicache-ratio 2` when the pod reserves twice each server's GPU KV-cache room, about 70 GB per server in the runs below). Grand Central's prefix index tracks host-tier blocks too.
+- **Gateway admission bound (`--max-concurrent-requests`)**: when unset (`-1`), standalone single-model gateways automatically derive this 90 % bound from healthy servers' reported `max_running_requests` divided across gateways and export it as `smg_admission_inflight_limit` (pass an explicit value for multi-model or controller-following fleets, or to pin a fixed bound). Do not use a Grand Central admission `load_limits` rule with `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: per-server limits let held requests drain onto any server with room while `not-overloaded` excludes a full server that holds the prefix. The gateway's `--queue-size` holds requests globally so cache-aware routing still picks the server holding the prefix.
+
+To verify the setup, check `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway (0 except during bursts). For host-cache hits, pass `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
+
+Measured on real single-GPU servers running Qwen4-35B-A3B FP8 with SGLang 1.0.1 behind the Rust servicer (with all three settings and the 90 % gateway bound): chats beside long documents rose from 76–79 % to 96–97 % of answers in time; mixed chat, coding, and agent traffic rose from 4.3 to 5.1 requests/s per server with 99th-percentile mid-answer pauses falling from 1.3–1.9 s to 0.24–0.27 s. Only all three settings together were measured, on one hybrid model and SGLang 1.0.1; plain transformer models, other traffic mixes, or other SGLang versions may behave differently.
 
 #### Preloaded LoRA adapters
 
@@ -1630,9 +1691,8 @@ and the encoder forward before SERVING under the same knob; under
 data parallelism the Rust path (including managed EPD) pins each shape to every rank
 (dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
 routes a request by load, not by rank, so each prefill shape warms one rank and the log says so;
-on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on` opts into a second shape at the
-admission step after the default 8-token stand-in request on releases known to free stand-in KV
-slots, defaulting to `off`),
+on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP` selects the prefill
+ladder automatically by default, with explicit `on` and `off` overrides),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each
@@ -1828,11 +1888,14 @@ exposes (see the vLLM section above), with `wire="trtllm"`.
 Its launcher also advertises the vocabulary of structural-tag nodes the
 engine's guided-decoding backend takes
 (`GetServerInfo.structural_tag_vocabulary`, the `structural_tag_vocabulary`
-label): `older` when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
-them) under `guided_decoding_backend: xgrammar`, read off the distribution's
-metadata at start-up; absent otherwise. A router spells such a worker's
-structural tags without `optional`, `plus` and `star` (a `token` node stays as
+label): `older` when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence)
+under `guided_decoding_backend: xgrammar`, read off the distribution's
+metadata at start-up; `xgrammar-0.2.7` from that release on; absent otherwise. A router
+spells an `older` worker's
+structural tags without `optional`, `plus`, `star` or words after an unlimited
+element (a `token` node stays as
 derived). The engine's own servicer does not report the field.
 
 The Rust servicer also says where the engine starts a request's grammar on a

@@ -1,14 +1,8 @@
-//! What every servicer shares whatever its wire: the half of its state the
-//! handlers and the lifecycle owner read (the engine link, the admitted
-//! requests, the KV-event relay, the metrics, the serving switch) and the
-//! running server (the gRPC listener on its runtime thread, the `/metrics`
-//! listener beside it, the engine connect it launches once the listener is
-//! bound, the drain-and-stop path). A wire's module adds its model facts and
-//! its proto on top; the drain semantics, the connect's launch, the listener
-//! budget and the stop path are written here once.
+//! What every servicer shares whatever its wire: the state handlers and the lifecycle owner read,
+//! and the running server.
 
 use std::{
-    future::Future,
+    future::{poll_fn, ready, Future, Ready},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, PoisonError, RwLock,
@@ -16,26 +10,68 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use axum::{body::Body as AxumBody, extract::Request as HttpRequest, response::IntoResponse};
+use bytes::{Buf, BufMut};
 use engine_zmq_adapter::{is_leftover_handshake_socket, ZmqEngineClient};
 use engine_zmq_client::protocol::handshake::EngineCoreReadyResponse;
 use futures::FutureExt;
-use tokio::net::TcpListener;
-use tokio_stream::{wrappers::TcpListenerStream, StreamExt};
-use tonic::{service::Routes, transport, Status};
+use prost::{encoding, Message};
+use smg_grpc_client::{codec::FrameDecoder, common_proto as common};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
+use tonic::{
+    body::Body,
+    codec::{Codec, EncodeBuf, Encoder},
+    codegen::Service,
+    server::{Grpc, ServerStreamingService},
+    service::Routes,
+    transport, Request, Status,
+};
 use tonic_health::pb::health_server::HealthServer;
 use tracing::{info, warn};
 
 use crate::{
     engine_link::{ConnectInputs, EngineLink},
     health::HealthReporter,
-    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
+    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads, WireKvEventBatch},
+    kv_history::tail_len,
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
+    realtime::{RealtimeAccounting, RealtimeAccountingSnapshot},
     requests::RequestRegistry,
-    ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
+    BoxStream, ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
 
-/// Close remaining listener connections once the lifecycle owner's drain grace expires.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_LOADS_ENGINE_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// HTTP/2 server builder sized for multi-megabyte inline media payloads (16 MiB stream window,
+/// 64 MiB connection window, 1 MiB max frame) instead of hyper's 1 MiB / 16 KiB defaults.
+pub(crate) fn grpc_server_builder() -> transport::Server {
+    transport::Server::builder()
+        .initial_stream_window_size(Some(16 * 1024 * 1024))
+        .initial_connection_window_size(Some(64 * 1024 * 1024))
+        .max_frame_size(Some(1024 * 1024))
+}
+
+/// Incoming TCP stream setting `TCP_NODELAY` on every accepted connection; tonic only sets it on
+/// listeners it owns, so an external listener would otherwise coalesce lightly loaded frames.
+pub(crate) fn nodelay_incoming(
+    listener: TcpListener,
+) -> impl Stream<Item = std::io::Result<TcpStream>> + Send {
+    TcpListenerStream::new(listener).map(|conn| {
+        if let Ok(stream) = &conn {
+            if let Err(error) = stream.set_nodelay(true) {
+                warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+            }
+        }
+        conn
+    })
+}
+
 pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     serving: impl Future<Output = Result<(), E>>,
     shutdown: Shutdown,
@@ -64,43 +100,34 @@ impl ProtoInt for u32 {
     const MAX: Self = u32::MAX;
 }
 
-/// The proto's `int32` token ids of the launcher's ids, saturating: the
-/// `eos_token_ids` every wire's `GetModelInfo` reports.
 pub(crate) fn proto_token_ids(ids: &[u32]) -> Vec<i32> {
     ids.iter()
         .map(|&id| i32::try_from(id).unwrap_or(i32::MAX))
         .collect()
 }
 
-/// A wire's state as the shared code sees it: where its shared half is.
 pub(crate) trait WireState: Send + Sync + 'static {
     fn shared(&self) -> &Shared;
+
+    /// Optional `(service_name, disabled_message)` override for `SubscribeKvEvents`.
+    fn kv_events_override(&self) -> (Option<&'static str>, Option<&str>) {
+        (None, None)
+    }
 }
 
-/// Whose request a wire's generate path serves, which decides what is
-/// counted: a client's goes into the request metrics and the load tracker;
-/// the servicer's own health probe of the scheduler goes into neither, so a
-/// one-token probe on an idle rank every probe interval never reads as a
-/// client's request in the counters and latencies, nor as a sample of the
-/// rank's prefill capacity, hit rate or generation.
+/// The servicer's own health probe goes into neither the request metrics nor the load tracker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestOrigin {
     Client,
     HealthProbe,
 }
 
-/// Lifecycle state of a servicer's KV-event relay.
 #[derive(Clone)]
 pub(crate) enum KvRelayState {
-    /// Multi-node `tcp://` transport is awaiting the engine handshake before
-    /// per-rank publisher endpoints are known; early `SubscribeKvEvents` calls
-    /// receive `UNAVAILABLE` so the gateway retries instead of giving up
-    /// permanently on `UNIMPLEMENTED`.
+    /// Early `SubscribeKvEvents` calls get `UNAVAILABLE` so the gateway retries instead of giving
+    /// up permanently on `UNIMPLEMENTED`.
     Pending,
-    /// Relay is active and ready to serve `SubscribeKvEvents`.
     Ready(Arc<KvEventRelay>),
-    /// KV events are disabled (or handshake discovery declined to install a
-    /// relay); `SubscribeKvEvents` returns `UNIMPLEMENTED`.
     Disabled,
 }
 
@@ -113,39 +140,23 @@ impl From<Option<Arc<KvEventRelay>>> for KvRelayState {
     }
 }
 
-/// The half of a servicer's state every wire shares.
 pub(crate) struct Shared {
-    /// The KV-event relay state for the engine's ZMQ publishers: `Disabled`
-    /// when events are off, `Pending` while a `tcp://` servicer awaits the
-    /// engine handshake, or `Ready` once installed.
     kv_relay: RwLock<KvRelayState>,
-    /// Load source installed by `Server::start`, re-attached if a wire installs
-    /// a handshake-discovered `KvEventRelay` after boot.
     kv_load_source: OnceLock<Arc<dyn LoadSource>>,
-    /// The local tokenizer directory `GetTokenizer` bundles; `None` when none
-    /// resolved.
     pub(crate) tokenizer_dir: Option<String>,
     pub(crate) engine: EngineLink,
-    /// The request, token and latency metrics; the token totals feed a wire's
-    /// periodic stats line whether or not a listener renders them.
     pub(crate) metrics: Arc<ServicerMetrics>,
     pub(crate) registry: Arc<RequestRegistry>,
-    /// Cleared by the lifecycle owner to drain (`set_serving`, admission
-    /// closed with it) or to hold readiness (`set_ready`, admission open to
-    /// the warm-up's own requests alone): health answers NOT_SERVING either
-    /// way.
+    /// Cleared to drain (admission closed) or to hold readiness (admission open to warm-up requests
+    /// only); health answers NOT_SERVING either way.
     serving: AtomicBool,
     pub(crate) started: Instant,
     pub(crate) started_at: SystemTime,
-    /// Queued token-work, prefill and generation throughput and the hit rate
-    /// from the requests this servicer forwards, per rank, for `GetLoads`
-    /// and the pushed load record of every wire.
     pub(crate) loads: LoadTracker,
+    realtime: OnceLock<RealtimeAccounting>,
 }
 
 impl Shared {
-    /// A servicer about to start: serving, the engine link unset, no request
-    /// admitted yet.
     pub(crate) fn new(
         kv_relay: impl Into<KvRelayState>,
         metrics: Arc<ServicerMetrics>,
@@ -165,7 +176,16 @@ impl Shared {
             started: Instant::now(),
             started_at: SystemTime::now(),
             loads,
+            realtime: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_realtime(&self, accounting: RealtimeAccounting) {
+        let _ = self.realtime.set(accounting);
+    }
+
+    pub(crate) fn realtime_load(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.realtime.get().map(RealtimeAccounting::snapshot)
     }
 
     pub(crate) fn engine(&self) -> Result<&ZmqEngineClient, Status> {
@@ -178,7 +198,38 @@ impl Shared {
         })
     }
 
-    /// The engine's handshake answer, once the link is up.
+    pub(crate) fn live_engine(&self) -> Result<&ZmqEngineClient, Status> {
+        let client = self.engine()?;
+        if !client.is_alive() {
+            return Err(Status::unavailable("engine is not alive"));
+        }
+        Ok(client)
+    }
+
+    /// The live engine link for load reads; stays readable while draining.
+    pub(crate) fn loads_engine(&self) -> Result<&ZmqEngineClient, Status> {
+        let client = self.live_engine()?;
+        if self.registry.is_warming() {
+            return Err(Status::unavailable("servicer is warming up"));
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_LOADS_ENGINE_FOR_TEST.with(std::cell::RefCell::take) {
+            hook();
+        }
+        Ok(client)
+    }
+
+    pub(crate) fn serving_engine(&self) -> Result<&ZmqEngineClient, Status> {
+        let client = self.live_engine()?;
+        if !self.registry.is_accepting() {
+            return Err(Status::unavailable("servicer is draining"));
+        }
+        if self.registry.is_warming() || !self.serving.load(Ordering::Acquire) {
+            return Err(Status::unavailable("servicer is warming up"));
+        }
+        Ok(client)
+    }
+
     pub(crate) fn ready(&self) -> Option<&EngineCoreReadyResponse> {
         self.engine
             .client
@@ -186,8 +237,7 @@ impl Shared {
             .and_then(ZmqEngineClient::ready_response)
     }
 
-    /// The KV capacity in tokens, from the handshake; 0 before the engine is
-    /// up.
+    /// 0 before the engine is up.
     pub(crate) fn kv_capacity_tokens(&self) -> i32 {
         self.ready()
             .and_then(|ready| ready.kv_cache_size_tokens)
@@ -195,9 +245,20 @@ impl Shared {
             .unwrap_or(0)
     }
 
-    /// The scheduler's running window: the launcher's figure when it reported
-    /// one, else the handshake's; 0 before the engine is up on a launcher that
-    /// reported none.
+    /// 0 before the engine is up or when `dp_rank` has no connected engine declaring a capacity.
+    pub(crate) fn kv_capacity_tokens_for_rank(&self, dp_rank: i32) -> i32 {
+        let Ok(rank) = u32::try_from(dp_rank) else {
+            return 0;
+        };
+        self.engine
+            .client
+            .get()
+            .and_then(|client| client.ready_response_for_rank(rank))
+            .and_then(|ready| ready.kv_cache_size_tokens)
+            .map(|tokens| i32::try_from(tokens).unwrap_or(i32::MAX))
+            .unwrap_or(0)
+    }
+
     pub(crate) fn running_window(&self, launcher: i32) -> i32 {
         if launcher > 0 {
             return launcher;
@@ -207,10 +268,7 @@ impl Shared {
             .unwrap_or(0)
     }
 
-    /// The model's context length: the launcher's figure when it reported
-    /// one (zero means none), else the handshake's `max_model_len` in the
-    /// proto's integer, saturating; the launcher's zero before the engine is
-    /// up.
+    /// A launcher figure of zero means none.
     pub(crate) fn context_window<T: ProtoInt>(&self, launcher: T) -> T {
         if launcher != T::default() {
             return launcher;
@@ -220,8 +278,6 @@ impl Shared {
             .unwrap_or(launcher)
     }
 
-    /// The engine version to report: the launcher's, else the handshake's
-    /// with the wire's `prefix` stripped, else `unknown`.
     pub(crate) fn engine_version(&self, launcher: &str, prefix: &str) -> String {
         Some(launcher.to_string())
             .filter(|version| !version.is_empty())
@@ -238,14 +294,8 @@ impl Shared {
             .unwrap_or_else(|| "unknown".to_string())
     }
 
-    /// The data-parallel rank count this servicer serves, the figure
-    /// `GetServerInfo` advertises and a zero-filled load report covers: the
-    /// connected engines (one per rank: a pin is placed on the engine of its
-    /// index and refused past them, the per-rank load names one entry each),
-    /// else the launcher's figure before the engines are up, else one. Not
-    /// the handshake's `data_parallel_size`: ranks launched independently
-    /// each report a size of one, so a four-rank engine read as one rank and
-    /// the gateway registered one worker for it.
+    /// Not the handshake's `data_parallel_size`: ranks launched independently each report a size of
+    /// one.
     pub(crate) fn rank_count(&self, launcher: i32) -> usize {
         self.engine
             .client
@@ -257,24 +307,17 @@ impl Shared {
             .max(1)
     }
 
-    /// Whether the engine handshake completed.
     pub(crate) fn engine_ready(&self) -> bool {
         self.engine.client.get().is_some()
     }
 
-    /// A sign of life from the engine process while the handshake runs: the
-    /// lifecycle owner that launched it reports one each time it polls the
-    /// process and finds it alive. Each report resets the handshake's
-    /// silence bound; the ceiling still holds. A no-op once the engine is
-    /// connected.
+    /// Each report resets the handshake's silence bound; the ceiling still holds.
     pub(crate) fn note_engine_alive(&self) {
         if !self.engine_ready() {
             self.engine.liveness.touch();
         }
     }
 
-    /// Current lifecycle state of the KV-event relay (`Pending`, `Ready`, or
-    /// `Disabled`).
     pub(crate) fn kv_relay_state(&self) -> KvRelayState {
         self.kv_relay
             .read()
@@ -282,8 +325,6 @@ impl Shared {
             .clone()
     }
 
-    /// The active KV-event relay, or `None` when disabled or still pending
-    /// handshake discovery.
     pub(crate) fn kv_relay(&self) -> Option<Arc<KvEventRelay>> {
         match self.kv_relay_state() {
             KvRelayState::Ready(relay) => Some(relay),
@@ -291,53 +332,54 @@ impl Shared {
         }
     }
 
-    /// Record the servicer's load source for the current relay and any relay
-    /// installed later after handshake.
     pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.kv_load_source.set(Arc::clone(&source));
         if let Some(relay) = self.kv_relay() {
-            relay.set_load_source(source);
+            relay.bind_load_source(source);
         }
     }
 
-    /// Install a handshake-discovered KV-event relay, attach the servicer's
-    /// load source, and start subscribing on the current Tokio runtime.
-    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
-        if let Some(source) = self.kv_load_source.get() {
-            relay.set_load_source(Arc::clone(source));
-        }
-        relay.start_at_boot();
+    fn replace_kv_relay(&self, next: KvRelayState) -> Option<Arc<KvEventRelay>> {
         // Drop any replaced relay outside the write guard so its Drop impl
         // never runs while holding the `kv_relay` lock.
-        let _replaced = std::mem::replace(
+        let replaced = std::mem::replace(
             &mut *self
                 .kv_relay
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
-            KvRelayState::Ready(relay),
+            next,
         );
+        match replaced {
+            KvRelayState::Ready(prev) => Some(prev).inspect(|p| p.revoke_load_source()),
+            KvRelayState::Pending | KvRelayState::Disabled => None,
+        }
     }
 
-    /// Mark KV-event relay discovery complete with no relay installed (events
-    /// disabled or declined), transitioning `Pending` to `Disabled` so
-    /// subsequent `SubscribeKvEvents` calls return `UNIMPLEMENTED`.
+    pub(crate) fn store_kv_relay(
+        &self,
+        relay: Arc<KvEventRelay>,
+    ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
+        if let Some(source) = self.kv_load_source.get() {
+            if !relay.bind_load_source(Arc::clone(source)) {
+                let msg = "KV event relay already has a load source".to_string();
+                return Err(ServicerError::InvalidConfig(msg));
+            }
+        }
+        Ok(self.replace_kv_relay(KvRelayState::Ready(relay)))
+    }
+
+    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
+        if self.store_kv_relay(Arc::clone(&relay)).is_ok() {
+            relay.start_at_boot();
+        }
+    }
+
     pub(crate) fn disable_kv_relay(&self) {
-        let _replaced = std::mem::replace(
-            &mut *self
-                .kv_relay
-                .write()
-                .unwrap_or_else(PoisonError::into_inner),
-            KvRelayState::Disabled,
-        );
+        let _replaced = self.replace_kv_relay(KvRelayState::Disabled);
     }
 
-    /// Whether the KV-event relay's subscriptions have reached the engine's
-    /// publishers, or there is none to wait for (events off, a relay told to
-    /// start lazily, one that gave up). Returns `false` while a `tcp://`
-    /// servicer is still `Pending` handshake discovery. The lifecycle owner
-    /// holds its planned warm-up until then, so the warm-up's batches start
-    /// the relay's history and a gateway that subscribes later gets the
-    /// engine's whole life.
+    /// Returns `false` while `Pending`; the lifecycle owner holds its planned warm-up until this is
+    /// `true`.
     pub(crate) fn kv_relay_subscribed(&self) -> bool {
         match self.kv_relay_state() {
             KvRelayState::Pending => false,
@@ -346,8 +388,6 @@ impl Shared {
         }
     }
 
-    /// SERVING only once the engine link is up and alive and the lifecycle
-    /// owner has not started draining.
     pub(crate) fn is_serving(&self) -> bool {
         self.serving.load(Ordering::Acquire)
             && self
@@ -357,33 +397,20 @@ impl Shared {
                 .is_some_and(ZmqEngineClient::is_alive)
     }
 
-    /// Announce SERVING (`true`) or drain (`false`): health flips at once,
-    /// new admission closes while in-flight streams keep running until the
-    /// stop.
     pub(crate) fn set_serving(&self, serving: bool) {
         self.registry.set_accepting(serving);
         self.serving.store(serving, Ordering::Release);
     }
 
-    /// Hold (`false`) or release (`true`) readiness alone: health flips as
-    /// with `set_serving`, admission stays open to the lifecycle owner's own
-    /// requests (its planned warm-up before SERVING, `smg-warmup-<nonce>-<n>`
-    /// with the configured `warmup_nonce`, else `smg-warmup-<n>`) and to
-    /// nothing else, so the warm-up's steps share the engine with no client
-    /// request. `set_serving(false)` is the drain switch and closes admission
-    /// as well.
+    /// Held (`false`), admission stays open to the lifecycle owner's warm-up requests alone;
+    /// `set_serving(false)` is the drain switch and also closes admission.
     pub(crate) fn set_ready(&self, ready: bool) {
         self.registry.set_warming(!ready);
         self.serving.store(ready, Ordering::Release);
     }
 
-    /// What `HealthCheck` says of the servicer: `healthy` is the wire's own
-    /// word for a serving engine (the Python servicers differ on it), the
-    /// rest reads the same on every wire.
     pub(crate) fn health_message(&self, healthy: &'static str) -> &'static str {
         if !self.serving.load(Ordering::Acquire) {
-            // Admission still open: the lifecycle owner holds readiness for
-            // its own requests (the planned warm-up); closed: it drains.
             return if self.registry.is_accepting() {
                 "Warming up"
             } else {
@@ -398,10 +425,6 @@ impl Shared {
         }
     }
 
-    /// The lifecycle state a scrape reports: the drain is read off the
-    /// registry (admission closed); a cleared serving flag without a drain
-    /// is readiness held back (admitting the warm-up's own requests only),
-    /// not a drain.
     fn lifecycle_state(&self) -> ServicerState {
         if !self.registry.is_accepting() {
             return ServicerState::Draining;
@@ -419,11 +442,20 @@ impl Shared {
         }
     }
 
-    /// What a metrics scrape reads off the servicer at that moment.
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             active: self.registry.active(),
             state: Some(self.lifecycle_state()),
+            realtime: self.realtime_load(),
+        }
+    }
+
+    /// Moves the cached prompt tokens by source into their counters; a scrape calls it first.
+    pub(crate) fn take_cache_hits(&self) {
+        if let Some(client) = self.engine.client.get() {
+            for (engine_index, hits) in client.take_cache_hits() {
+                self.metrics.cache_hits(engine_index, &hits);
+            }
         }
     }
 }
@@ -433,64 +465,39 @@ impl Shared {
 /// type delegates to.
 pub(crate) struct Server {
     thread: ServerThread,
-    /// The `/metrics` listener, when the configuration asked for one.
     metrics_listener: Option<MetricsListener>,
 }
 
-/// How long the shutdown waits for an `ipc://` handshake endpoint file to
-/// disappear after the connect task is gone: the socket library unlinks it
-/// from a task of this runtime, a few polls away even on a starved host.
-/// Half the stop margin at most, so a file that stays leaves the thread the
-/// other half to wind down and cannot turn a stop that drained in time into
+/// Half the stop margin at most, so a file that stays cannot turn a stop that drained in time into
 /// a timeout.
 const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
 const _: () = assert!(HANDSHAKE_RELEASE_BOUND.as_millis() * 2 <= STOP_MARGIN.as_millis());
 
-/// The `ipc://` handshake endpoint file this servicer is about to bind, read
-/// before the connect is spawned: `None` when the address names no file, and
-/// when something is already at the path that the bind sequence leaves there.
-/// That file is another process's (the bind fails as in use), and nothing
-/// here would release it. A leftover socket the bind sequence sweeps first
-/// counts as a free path: the file there at stop is this servicer's.
+/// `None` when the address names no file, or when another process's file already sits at the path.
 async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
     let path = handshake_address.strip_prefix("ipc://")?;
     (std::fs::metadata(path).is_err() || is_leftover_handshake_socket(handshake_address).await)
         .then(|| path.to_owned())
 }
 
-/// Wait until the handshake endpoint file at `path` is gone, or `bound` has
-/// passed; a file still there is reported, never an error (the server stops
-/// either way).
-async fn await_handshake_release(path: &str, bound: Duration) {
+async fn await_handshake_release(path: &str, bound: Duration) -> bool {
+    let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
     while std::fs::metadata(path).is_ok() {
         if tokio::time::Instant::now() >= deadline {
-            warn!(
-                path,
-                "the handshake endpoint file outlived the servicer's stop"
-            );
-            return;
+            warn!(path, "the IPC endpoint file outlived the servicer's stop");
+            return false;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if grace.checked_sub(started.elapsed()).is_some() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
+    true
 }
 
 impl Server {
-    /// Bind `config.bind_address` and serve `routes` (the wire's service) with
-    /// the health service beside it, on a dedicated runtime thread named
-    /// `thread_name`; returns once the listener is bound. The `/metrics`
-    /// listener binds first, when `config.metrics_bind_address` asks for one,
-    /// so a scrape during the engine's start answers; the KV-event relay reads
-    /// its load records off `state` and follows the publisher from the start.
-    /// Once the listener is bound, `connect` gets the inputs of the engine
-    /// connect (the endpoints and the engine count off `config`, its two
-    /// start-up bounds, its silence bounds and the server's last-error slot)
-    /// and the future it returns runs on the server runtime in the background:
-    /// the wire's engine connect, which gates health; the shutdown aborts it
-    /// after the drain and waits for an `ipc://` handshake endpoint file of
-    /// its own to go before the thread ends. The listening line names `engine`
-    /// with the bound address as the engines log it (the listener's
-    /// `local_addr`, empty when the read fails).
     pub(crate) fn start<S, C, Fut>(
         thread_name: &str,
         config: ServicerConfig,
@@ -518,7 +525,11 @@ impl Server {
                     Arc::new(move || {
                         probe
                             .upgrade()
-                            .map(|state| state.shared().snapshot())
+                            .map(|state| {
+                                let shared = state.shared();
+                                shared.take_cache_hits();
+                                shared.snapshot()
+                            })
                             .unwrap_or_default()
                     }),
                 )
@@ -529,6 +540,7 @@ impl Server {
             &["", service_name],
             Arc::new(move || health_state.shared().is_serving()),
         );
+        let routes = mount_subscribe_kv_events(routes, service_name, Arc::clone(state), engine);
         let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
         let ServicerConfig {
@@ -544,17 +556,11 @@ impl Server {
             thread_name,
             &bind_address,
             move |listener: TcpListener, shutdown: Shutdown, last_error| async move {
-                // The KV-event relay follows the publisher from the start,
-                // before any gateway asks, so its history and live-block
-                // record cover the engine's whole life. Move `kv_relay` here so
-                // this closure does not pin an extra `Arc` if a wire later
-                // replaces the boot relay with handshake-discovered sources.
+                // Move `kv_relay` here so this closure does not pin an extra `Arc` if a wire later
+                // replaces the boot relay.
                 if let Some(relay) = kv_relay {
                     relay.start_at_boot();
                 }
-                // The address as the engines logged it before the start
-                // moved here: a failed read leaves it empty rather than ending
-                // the server thread (`ServerThread::start` read it once already).
                 let address = listener
                     .local_addr()
                     .map(|address| address.to_string())
@@ -580,30 +586,11 @@ impl Server {
                 // purely graceful shutdown forever, so the drain grace bounds
                 // it and the server future is dropped (connections closed)
                 // after.
-                let graceful = transport::Server::builder()
-                    // Router-preprocessed media arrives as multi-megabyte
-                    // inline tensors; hyper's server defaults (1 MiB stream
-                    // and connection windows, 16 KiB frames) would stall each
-                    // such message on window updates. Size the windows and
-                    // frames for them (grpc-core's BDP probing gets the
-                    // Python servicer there on its own).
-                    .initial_stream_window_size(Some(16 * 1024 * 1024))
-                    .initial_connection_window_size(Some(64 * 1024 * 1024))
-                    .max_frame_size(Some(1024 * 1024))
+                let graceful = grpc_server_builder()
                     .add_routes(routes)
                     .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        // tonic sets TCP_NODELAY only on listeners it owns; on
-                        // this one Nagle would coalesce per-token frames into
-                        // bursts whenever a connection is lightly loaded.
-                        TcpListenerStream::new(listener).map(|conn| {
-                            if let Ok(stream) = &conn {
-                                if let Err(error) = stream.set_nodelay(true) {
-                                    warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-                                }
-                            }
-                            conn
-                        }),
+                        nodelay_incoming(listener),
                         shutdown.clone().map(|_| ()),
                     );
                 let result = serve_with_grace(graceful, shutdown).await;
@@ -626,12 +613,10 @@ impl Server {
         })
     }
 
-    /// The bound `ip:port`.
     pub(crate) fn address(&self) -> String {
         self.thread.address().to_string()
     }
 
-    /// The metrics listener's bound `ip:port`; `None` when none was asked for.
     pub(crate) fn metrics_address(&self) -> Option<String> {
         self.metrics_listener
             .as_ref()
@@ -646,12 +631,8 @@ impl Server {
         self.thread.last_error()
     }
 
-    /// Drain `shared` and stop: admission closes, every registered
-    /// cancellation fires so the streams end (which aborts their engine
-    /// requests) before the listener closes, then the server thread gets up
-    /// to `timeout` to wind down. The metrics listener goes last, inside what
-    /// is left of the budget, so a scrape during the drain still reads the
-    /// servicer draining.
+    /// The metrics listener stops last, within the remaining budget, so a scrape during the drain
+    /// still reads the servicer draining.
     pub(crate) fn stop(&self, shared: &Shared, timeout: Duration) -> Result<(), ServicerError> {
         shared.set_serving(false);
         shared.registry.cancel_all()?;
@@ -662,6 +643,169 @@ impl Server {
         }
         stopped
     }
+}
+
+struct KvEventCodec;
+
+impl Codec for KvEventCodec {
+    type Encode = WireKvEventBatch;
+    type Decode = common::SubscribeKvEventsRequest;
+    type Encoder = KvEventEncoder;
+    type Decoder = FrameDecoder<common::SubscribeKvEventsRequest>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        KvEventEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        Default::default()
+    }
+}
+
+/// Encode `item` into `buf` after a single exact `reserve`.
+pub(crate) fn write_wire_batch<B: BufMut>(
+    item: WireKvEventBatch,
+    buf: &mut B,
+    reserve: impl FnOnce(&mut B, usize),
+) {
+    match item {
+        WireKvEventBatch::PreEncoded {
+            prefix,
+            load,
+            publisher_incarnation: inc,
+            replayed,
+        } => {
+            let (load_len, tail) = tail_len(load.as_ref(), inc, replayed);
+            reserve(buf, prefix.len() + tail);
+            buf.put_slice(&prefix);
+            if let (Some(record), Some(len)) = (load, load_len) {
+                encoding::encode_key(8, encoding::WireType::LengthDelimited, buf);
+                encoding::encode_varint(len as u64, buf);
+                record.encode_raw(buf);
+            }
+            if inc != 0 {
+                encoding::encode_key(9, encoding::WireType::Varint, buf);
+                encoding::encode_varint(inc, buf);
+            }
+            if replayed {
+                encoding::encode_key(10, encoding::WireType::Varint, buf);
+                encoding::encode_varint(1, buf);
+            }
+        }
+        WireKvEventBatch::Batch(batch) => {
+            reserve(buf, batch.encoded_len());
+            batch.encode_raw(buf);
+        }
+    }
+}
+
+pub(crate) struct KvEventEncoder;
+
+impl Encoder for KvEventEncoder {
+    type Item = WireKvEventBatch;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        write_wire_batch(item, buf, EncodeBuf::reserve);
+        Ok(())
+    }
+}
+
+struct SubscribeKvEventsMethod<S>(Arc<S>, &'static str);
+
+impl<S: WireState + RankLoads> ServerStreamingService<common::SubscribeKvEventsRequest>
+    for SubscribeKvEventsMethod<S>
+{
+    type Response = WireKvEventBatch;
+    type ResponseStream = BoxStream<WireKvEventBatch>;
+    type Future = Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, req: Request<common::SubscribeKvEventsRequest>) -> Self::Future {
+        let sh = self.0.shared();
+        ready(sh.serving_engine().and_then(|_| match sh.kv_relay_state() {
+            KvRelayState::Ready(r) => r.subscribe_wire(req.into_inner()).map(tonic::Response::new),
+            KvRelayState::Pending => Err(Status::unavailable(
+                "engine is still connecting; KV-event publishers are not yet known",
+            )),
+            KvRelayState::Disabled => Err(Status::unimplemented(
+                self.0.kv_events_override().1.unwrap_or(match self.1 {
+                    "vLLM" => crate::kv_events::VLLM_DISABLED_MESSAGE,
+                    "SGLang" => crate::kv_events::SGLANG_DISABLED_MESSAGE,
+                    "TensorRT-LLM" => crate::kv_events::TRTLLM_DISABLED_MESSAGE,
+                    _ => crate::kv_events::TOKENSPEED_DISABLED_MESSAGE,
+                }),
+            )),
+        }))
+    }
+}
+
+async fn handle_subscribe_kv_events<S: WireState + RankLoads>(
+    state: Arc<S>,
+    mut fallback: axum::Router,
+    engine: &'static str,
+    req: HttpRequest,
+) -> axum::response::Response {
+    let (parts, body) = req.into_parts();
+    let (mut buf, mut stream) = (bytes::BytesMut::new(), body.into_data_stream());
+    let (mut decoded, mut small) = (None, None);
+    let err = loop {
+        if parts.headers.contains_key("grpc-encoding") || buf.first().is_some_and(|&c| c != 0) {
+            break None;
+        }
+        if let Some((b, _)) = buf.get(1..).and_then(|r| r.split_first_chunk::<4>()) {
+            let Some(n) = 5usize.checked_add(u32::from_be_bytes(*b) as usize) else {
+                break None;
+            };
+            if buf.len() >= n {
+                if let Ok(req) = common::SubscribeKvEventsRequest::decode(&buf[5..n]) {
+                    buf.advance(n);
+                    let mut s = bytes::BytesMut::from(&[0u8; 5][..]);
+                    req.encode_raw(&mut s);
+                    s[1..5].copy_from_slice(&(req.encoded_len() as u32).to_be_bytes());
+                    (decoded, small) = (Some(req), Some(Ok(s.freeze())));
+                }
+                break None;
+            } else {
+                buf.reserve(n.min(buf.len().saturating_mul(8)).saturating_sub(buf.len()));
+            }
+        }
+        match stream.next().await {
+            Some(Ok(c)) => buf.extend_from_slice(&c),
+            other => break other.and_then(Result::err),
+        }
+    };
+    let tail = (!buf.is_empty()).then(|| Ok(buf.freeze()));
+    let replay =
+        futures::stream::iter([small, tail, err.map(Err)].into_iter().flatten()).chain(stream);
+    let req = HttpRequest::from_parts(parts, AxumBody::from_stream(replay));
+    if decoded.is_some_and(|r| !r.loads_only) {
+        return Grpc::new(KvEventCodec)
+            .max_decoding_message_size(usize::MAX)
+            .max_encoding_message_size(usize::MAX)
+            .server_streaming(SubscribeKvEventsMethod(state, engine), req.map(Body::new))
+            .await
+            .into_response();
+    }
+    let Ok(()) = poll_fn(|cx| Service::<HttpRequest>::poll_ready(&mut fallback, cx)).await;
+    fallback.call(req).await.unwrap_or_else(|e| match e {})
+}
+
+/// Mount `/{service_name}/SubscribeKvEvents` with [`KvEventCodec`] to share pre-encoded batches,
+/// forwarding `loads_only`, compressed, and malformed requests straight to `routes`.
+pub(crate) fn mount_subscribe_kv_events<S: WireState + RankLoads>(
+    routes: Routes,
+    service_name: &str,
+    state: Arc<S>,
+    engine: &'static str,
+) -> Routes {
+    let fallback = routes.clone().into_axum_router();
+    let svc = state.kv_events_override().0.unwrap_or(service_name);
+    Routes::from(routes.into_axum_router().route(
+        &format!("/{svc}/SubscribeKvEvents"),
+        axum::routing::any(move |req| {
+            handle_subscribe_kv_events(Arc::clone(&state), fallback.clone(), engine, req)
+        }),
+    ))
 }
 
 #[cfg(test)]

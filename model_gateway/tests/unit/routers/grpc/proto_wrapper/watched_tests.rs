@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smg_grpc_client::vllm_proto as vllm;
@@ -22,9 +22,7 @@ use crate::routers::{
     },
 };
 
-/// A stream whose `first` frames come at once and whose `rest` wait for
-/// the returned gate, read for the client at the receiving end of the
-/// returned receiver.
+/// `first` is ready immediately. Send on the gate to release `rest` or drop the receiver to leave.
 async fn watched(
     first: Vec<vllm::GenerateResponse>,
     rest: Vec<vllm::GenerateResponse>,
@@ -39,13 +37,8 @@ async fn watched(
     )
 }
 
-/// A client that leaves while the stream waits on the engine ends the
-/// wait at once: the reader meets the end, not the engine's next frame,
-/// and nothing after it.
 #[tokio::test]
 async fn a_client_that_leaves_while_the_stream_is_parked_ends_it_at_once() {
-    // A tracked layer under the watch: its worker and its load pile show
-    // the inner stream going with the client.
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
     let (_gate_tx, gate_rx) = oneshot::channel();
     let (stream, _server) =
@@ -86,9 +79,7 @@ async fn a_client_that_leaves_while_the_stream_is_parked_ends_it_at_once() {
     );
 }
 
-/// The client's leaving is seen through a decode-side wrapper too: dual
-/// dispatch wraps the watched stream in one once the prefill side has
-/// drained, and the reader asks the outer layer.
+/// Dual dispatch wraps the watch after draining prefill, so the reader asks the outer layer.
 #[tokio::test]
 async fn a_client_that_leaves_is_seen_through_the_decode_side_wrapper() {
     let (stream, _gate, rx) = watched(vec![chunk(0, "a")], vec![complete(0, "stop")]).await;
@@ -122,9 +113,6 @@ async fn a_client_that_leaves_is_seen_through_the_decode_side_wrapper() {
     );
 }
 
-/// A decode side restamps a watched stream's responses whichever layer
-/// is outside: the wrapper over the watch, as dual dispatch builds it,
-/// and the watch over the wrapper.
 #[tokio::test]
 async fn a_decode_side_restamps_over_a_watch_and_under_one() {
     let prefill = || {
@@ -159,11 +147,6 @@ async fn a_decode_side_restamps_over_a_watch_and_under_one() {
     }
 }
 
-/// The wait for the client's leaving is one for the stream's whole life,
-/// polled once, when the reader first parks on the engine: a response
-/// that is ready costs no poll of it, a parked reader polled again does
-/// not poll it again, and a client that leaves during a later park still
-/// ends the wait at once.
 #[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_parks() {
@@ -179,8 +162,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
     )
     .await;
     let (client, rx) = sse_channel();
-    // The sender's `closed()`, as `until_client_gone` keeps it, with its
-    // polls counted.
+    // Counts polls of the wait `ClientGone::of` builds; keep the two the same.
     let polls = Arc::new(AtomicUsize::new(0));
     let client_gone = {
         let polls = Arc::clone(&polls);
@@ -205,8 +187,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
         0,
         "a ready response costs no poll of the wait"
     );
-    // The reader parks on a task of its own, as a connection's task
-    // does, and a timer beside it polls it a second time in each park.
+    // As on a connection, the reader has its own task. The timer prompts a second poll per park.
     let reader = tokio::spawn({
         let polls = Arc::clone(&polls);
         async move {
@@ -242,8 +223,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
         stream.next().await.is_none(),
         "nothing after the client left"
     );
-    // A stream parked here and read on by another task is registered for
-    // that task's waker: the client's leaving wakes it there.
+    // After a task change, client departure must wake the new reader.
     let (mut handed, _gate, rx) = watched(vec![], vec![complete(0, "stop")]).await;
     assert!(futures::poll!(std::pin::pin!(handed.next())).is_pending());
     let reader = tokio::spawn(async move { handed.next().await });
@@ -256,8 +236,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
     assert!(item.is_none(), "the client's leaving is the end there too");
 }
 
-/// A client that left before the stream was first polled reads nothing:
-/// the response the engine has ready is not read for it.
+/// Check for departure before polling the engine, even when its first response is ready.
 #[tokio::test]
 async fn a_client_that_left_before_the_first_poll_reads_nothing() {
     let (mut stream, _gate, rx) = watched(vec![chunk(0, "a")], vec![]).await;
@@ -266,14 +245,6 @@ async fn a_client_that_left_before_the_first_poll_reads_nothing() {
     assert!(stream.next().await.is_none());
 }
 
-/// A reader's own stop finds the layer that tells a stream's end under
-/// each layer a reader's stream has: the tracked layer, the watch for
-/// its client and a decode side's stamp, in a reader's order and in
-/// another, and an item pulled ahead of its reader. Grand Central
-/// hears the worker's 200 each time, behind the two counts its reader
-/// hands. A stream of each shape that holds no layer asks its reader no
-/// count: a request the classic policies placed pays nothing of the
-/// hand-off.
 #[test]
 fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     use super::{AheadStream, FanoutStream};
@@ -309,6 +280,7 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
             ProtoStream::Ahead(Box::new(AheadStream {
                 inner: layered(end),
                 first: None,
+                read_at: Instant::now(),
             }))
         }),
         ("under the tracked layer", &tracked),
@@ -335,9 +307,6 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     }
 }
 
-/// The layer goes under a stream's tracked layer, so its readers still
-/// meet a tracked stream: it names its worker, and its first item is
-/// read ahead and held back for its reader.
 #[tokio::test]
 async fn the_layer_goes_under_the_tracked_layer() {
     use super::{FanoutStream, FirstItem};
@@ -358,12 +327,6 @@ async fn the_layer_goes_under_the_tracked_layer() {
     );
 }
 
-/// A pair's decode stream comes to the stage stamped where its prefill
-/// reported a prefix-cache hit, and with no stamp where the readers
-/// stamp it behind the stage. The layer lies in one place for both:
-/// under the stamp, and under the tracked layer. The stamp holds a cached
-/// part here, and the stream ends with no prompt stated: its end states no
-/// cached part beside nothing.
 #[tokio::test]
 async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     use super::FanoutStream;
@@ -379,7 +342,7 @@ async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     let (heard, guard, end) = heard_request();
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
     let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
-        .tracked_decode_side(worker)
+        .tracked_decode_side(worker, None)
         .decode_side(prefill);
     stream.report_through(end);
     let ProtoStream::DecodeSide(side) = &stream else {
@@ -401,11 +364,6 @@ async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     );
 }
 
-/// A tracked stream may hold its first item before the layer is put: a
-/// decode sent behind its prefill is waited for within its bound. The layer
-/// meets that item where it is put. A failure is told by its status, and an
-/// end with nothing on the stream as a clean end, each once. The item is
-/// still handed to the stream's reader.
 #[tokio::test]
 async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
     use super::FirstItem;
@@ -418,7 +376,7 @@ async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
         let (heard, guard, end) = heard_request();
         let (stream, _server) = scripted_stream(Vec::new(), status).await;
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
-        let mut stream = stream.tracked_decode_side(worker);
+        let mut stream = stream.tracked_decode_side(worker, None);
         assert_eq!(stream.first_response().await, first, "{status}");
 
         stream.report_through(end);
@@ -433,8 +391,6 @@ async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
     }
 }
 
-/// The stage puts the layer before a reader watches the stream: a debug
-/// build stops at a stream watched already.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the layer is put before the stream is watched")]
@@ -448,8 +404,6 @@ fn the_layer_is_not_put_over_a_watch() {
     stream.put_report_layer(RequestEnd::default(), None);
 }
 
-/// A client that stays reads the stream as it is: every response, a gap
-/// inside it waited out, and the end where the engine ends it.
 #[tokio::test]
 async fn a_client_that_stays_reads_the_stream_as_it_is() {
     let (mut stream, gate, _rx) = watched(
@@ -468,4 +422,367 @@ async fn a_client_that_stays_reads_the_stream_as_it_is() {
     );
     assert!(matches!(stream.next().await, Some(Ok(_))));
     assert!(stream.next().await.is_none(), "the end is the end");
+}
+
+#[tokio::test]
+async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort_cleanup() {
+    use std::{
+        fmt,
+        sync::{atomic::AtomicBool, Mutex},
+    };
+
+    use smg_grpc_client::{
+        common_proto as common,
+        vllm_engine::VllmEngineClient,
+        vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer},
+        RequestDeadline,
+    };
+    use tokio::sync::{mpsc, watch, Notify};
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+    use tonic::{Request as TonicRequest, Response as TonicResponse, Status};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::Context;
+
+    use crate::{
+        observability::logging::test_support::test_subscriber,
+        routers::common::{placement::RequestEnd, sse::SseSender},
+    };
+
+    struct AbortLogged {
+        done: Arc<Notify>,
+    }
+
+    struct MsgMatches(bool);
+    impl Visit for MsgMatches {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message"
+                && format!("{value:?}").contains("Failed to send abort on drop for request ")
+            {
+                self.0 = true;
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AbortLogged {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            let mut visit = MsgMatches(false);
+            event.record(&mut visit);
+            if visit.0 {
+                self.done.notify_one();
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedAbortEngine {
+        entered: Arc<Notify>,
+        abort_release: Arc<Mutex<watch::Receiver<bool>>>,
+        eof_release: Arc<Mutex<watch::Receiver<bool>>>,
+    }
+
+    #[tonic::async_trait]
+    impl VllmEngine for GatedAbortEngine {
+        type GenerateStream = ReceiverStream<Result<vllm::GenerateResponse, Status>>;
+        type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+        type SubscribeKvEventsStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<vllm::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let hold = request.into_inner().request_id.starts_with("req-abort-");
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx.send(Ok(chunk(0, "a"))).await;
+            if hold {
+                let mut wait = self.eof_release.lock().expect("eof rx").clone();
+                #[expect(clippy::disallowed_methods, reason = "test stream ends on release")]
+                tokio::spawn(async move {
+                    let _ = wait.wait_for(|&released| released).await;
+                    drop(tx);
+                });
+            }
+            Ok(TonicResponse::new(ReceiverStream::new(rx)))
+        }
+        async fn embed(
+            &self,
+            _: TonicRequest<vllm::EmbedRequest>,
+        ) -> Result<TonicResponse<vllm::EmbedResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn health_check(
+            &self,
+            _: TonicRequest<vllm::HealthCheckRequest>,
+        ) -> Result<TonicResponse<vllm::HealthCheckResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn abort(
+            &self,
+            _: TonicRequest<vllm::AbortRequest>,
+        ) -> Result<TonicResponse<vllm::AbortResponse>, Status> {
+            let mut wait = self.abort_release.lock().expect("abort rx").clone();
+            self.entered.notify_one();
+            let _ = wait.wait_for(|&released| released).await;
+            // Return an error status so abort_within emits its client-side warn event strictly
+            // after client.abort_for_drop(...).await has completed on the client.
+            Err(Status::cancelled("test abort complete"))
+        }
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<vllm::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<vllm::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<vllm::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<vllm::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_loads(
+            &self,
+            _: TonicRequest<vllm::GetLoadsRequest>,
+        ) -> Result<TonicResponse<vllm::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct DropFlag(Arc<AtomicBool>, Arc<Notify>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_one();
+        }
+    }
+
+    let client_abort_done = Arc::new(Notify::new());
+    let _subscriber = test_subscriber(AbortLogged {
+        done: Arc::clone(&client_abort_done),
+    });
+
+    let entered = Arc::new(Notify::new());
+    let (_init_ab_tx, init_ab_rx) = watch::channel(false);
+    let (_init_eof_tx, init_eof_rx) = watch::channel(false);
+    let abort_slot = Arc::new(Mutex::new(init_ab_rx));
+    let eof_slot = Arc::new(Mutex::new(init_eof_rx));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stub = GatedAbortEngine {
+        entered: Arc::clone(&entered),
+        abort_release: Arc::clone(&abort_slot),
+        eof_release: Arc::clone(&eof_slot),
+    };
+    #[expect(clippy::disallowed_methods, reason = "test server aborted at end")]
+    let server = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(VllmEngineServer::new(stub))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let client = VllmEngineClient::connect(&format!("http://{addr}"))
+        .await
+        .expect("connect");
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
+
+    let wrap = |kind: &str, base: ProtoStream, sse: &SseSender| match kind {
+        "tracked" => {
+            let s = base.tracked(Arc::clone(&worker), 0, true);
+            assert!(matches!(s, ProtoStream::Tracked(_)));
+            s
+        }
+        "decode_side" => {
+            let mut prefill = PrefillCachedTokens::default();
+            prefill.note(&ProtoGenerateComplete::Vllm(Box::new(
+                vllm::GenerateComplete {
+                    cached_tokens: 2,
+                    ..Default::default()
+                },
+            )));
+            let s = base.decode_side(prefill);
+            assert!(matches!(s, ProtoStream::DecodeSide(_)));
+            s
+        }
+        "watched" => {
+            let s = base.until_client_gone(sse, "req-hold");
+            assert!(matches!(s, ProtoStream::Watched(_)));
+            s
+        }
+        "reported" => {
+            let mut s = base;
+            s.put_report_layer(RequestEnd::default(), None);
+            assert!(matches!(s, ProtoStream::Reported(_)));
+            s
+        }
+        "cooled" => {
+            let s = base.cool_on_disconnect(Arc::clone(&worker));
+            assert!(matches!(s, ProtoStream::Cooled(_)));
+            s
+        }
+        other => panic!("unexpected variant {other}"),
+    };
+
+    for kind in [
+        "tracked",
+        "decode_side",
+        "ahead",
+        "watched",
+        "reported",
+        "cooled",
+    ] {
+        // Completed stream keeps held alive until mark_completed() + drop.
+        let (sse, _rx) = sse_channel();
+        let req = vllm::GenerateRequest {
+            request_id: format!("req-ok-{kind}"),
+            ..Default::default()
+        };
+        let mut base = ProtoStream::Vllm(client.generate(req).await.expect("generate ok"));
+        let mut stream = if kind == "ahead" {
+            assert!(base.first_item_ahead().await.is_some());
+            assert!(matches!(base, ProtoStream::Ahead(_)));
+            base
+        } else {
+            wrap(kind, base, &sse)
+        };
+        let (dropped, done) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        stream.hold(Box::new(DropFlag(Arc::clone(&dropped), Arc::clone(&done))));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: hold must not drop guard immediately"
+        );
+        assert!(matches!(stream.next().await, Some(Ok(_))), "{kind}: chunk");
+        assert!(stream.next().await.is_none(), "{kind}: eof");
+        stream.mark_completed();
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: guard must stay alive until stream drops"
+        );
+        drop(stream);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "{kind}: guard must drop once completed stream drops"
+        );
+
+        // Aborted stream keeps held alive through client-side abort completion AND drain.
+        let (ab_tx, ab_rx) = watch::channel(false);
+        let (eof_tx, eof_rx) = watch::channel(false);
+        *abort_slot.lock().expect("abort rx") = ab_rx;
+        *eof_slot.lock().expect("eof rx") = eof_rx;
+        let (sse, _rx) = sse_channel();
+        let req = vllm::GenerateRequest {
+            request_id: format!("req-abort-{kind}"),
+            ..Default::default()
+        };
+        let mut base = ProtoStream::Vllm(client.generate(req).await.expect("generate abort"));
+        let mut stream = if kind == "ahead" {
+            assert!(base.first_item_ahead().await.is_some());
+            assert!(matches!(base, ProtoStream::Ahead(_)));
+            base
+        } else {
+            wrap(kind, base, &sse)
+        };
+        let (dropped, done) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        stream.hold(Box::new(DropFlag(Arc::clone(&dropped), Arc::clone(&done))));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: hold must not drop guard immediately before abort"
+        );
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: abort RPC started"));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: guard must survive while detached abort RPC is running"
+        );
+        let _ = ab_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), client_abort_done.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: client-side abort RPC finished"));
+        tokio::task::yield_now().await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: guard must survive after client-side abort RPC finishes until drain ends"
+        );
+        let _ = eof_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: guard dropped after drain finished"));
+        assert!(dropped.load(Ordering::SeqCst), "{kind}: released");
+    }
+
+    // Deadline expiry in poll_next triggers release() while the stream is still alive,
+    // moving the guard into the cleanup task through client-side abort completion and drain.
+    let (ab_tx, ab_rx) = watch::channel(false);
+    let (eof_tx, eof_rx) = watch::channel(false);
+    *abort_slot.lock().expect("abort rx") = ab_rx;
+    *eof_slot.lock().expect("eof rx") = eof_rx;
+    let req = vllm::GenerateRequest {
+        request_id: "req-abort-deadline".to_owned(),
+        ..Default::default()
+    };
+    let mut stream = ProtoStream::Vllm(client.generate(req).await.expect("generate deadline"));
+    let (dropped, done) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    stream.hold(Box::new(DropFlag(Arc::clone(&dropped), Arc::clone(&done))));
+    stream.apply_deadline(RequestDeadline::after(Duration::from_millis(1)));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let item = stream.next().await;
+    assert!(
+        matches!(item, Some(Err(ref s)) if s.code() == tonic::Code::DeadlineExceeded),
+        "expired deadline in poll_next must yield DeadlineExceeded"
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("deadline-triggered abort RPC started while stream still alive");
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "guard must move into deadline cleanup task while stream is alive"
+    );
+    drop(stream);
+    let _ = ab_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), client_abort_done.notified())
+        .await
+        .expect("deadline client-side abort RPC finished");
+    tokio::task::yield_now().await;
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "guard must survive past stream drop and client-side abort RPC until drain closes"
+    );
+    let _ = eof_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .expect("guard dropped after deadline cleanup drain finished");
+    assert!(dropped.load(Ordering::SeqCst));
+
+    server.abort();
 }

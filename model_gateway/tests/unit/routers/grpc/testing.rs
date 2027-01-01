@@ -1,12 +1,3 @@
-//! Test support of the gRPC router: the `AppContext` a test constructs its
-//! router over, with the components `GrpcRouter::new` needs (the parser
-//! factories always; an initialized MCP orchestrator, which the Responses
-//! contexts of the regular and the disaggregated modes read), and the
-//! labelled worker selection the stages' tests read a decode worker's
-//! labels from, the format a processor's tests assign to a response,
-//! and the model directory a media test registers its tokenizer from, so
-//! that the model's config is not looked up on the model hub.
-
 use std::{
     sync::{Arc, Mutex, OnceLock},
     thread::{self, ThreadId},
@@ -23,14 +14,14 @@ use smg_data_connector::{
     MemoryConversationStorage, MemoryResponseStorage, ResponseStorage,
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::{identity::basic::WorkerType, test_support::RefusedAddress};
 
 use crate::{
     app_context::AppContext,
     config::{PolicyConfig, RouterConfig, RouterConfigBuilder, RoutingMode},
     policies::PolicyRegistry,
     routers::{
-        common::snapshot::WorkerRegistry,
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
         grpc::{
             backend_client::BasicWorkerBuilder,
             context::WorkerSelection,
@@ -40,13 +31,10 @@ use crate::{
     server::http_client,
 };
 
-/// Minimal `AppContext` for constructing a gRPC router in `mode`. Regular and
-/// PD both serve /v1/responses, so the MCP orchestrator must be initialized.
 pub(crate) async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
     grpc_ctx_with_tool_parser(mode, None).await
 }
 
-/// [`grpc_ctx`] with a tool-call format for models without worker overrides.
 pub(crate) async fn grpc_ctx_with_tool_parser(
     mode: RoutingMode,
     tool_parser: Option<&str>,
@@ -59,9 +47,6 @@ pub(crate) async fn grpc_ctx_with_tool_parser(
     grpc_ctx_from(&builder.build_unchecked(), mcp_orchestrator)
 }
 
-/// The gRPC router configuration the tests start from: `mode` over the gRPC
-/// connection mode, the random policy, the HTTP request bound at 60 s and the
-/// gRPC one at its default.
 pub(crate) fn grpc_config(mode: RoutingMode) -> RouterConfigBuilder {
     RouterConfig::builder()
         .mode(mode)
@@ -77,9 +62,7 @@ pub(crate) fn grpc_config(mode: RoutingMode) -> RouterConfigBuilder {
         .queue_timeout_secs(60)
 }
 
-/// The initialized MCP orchestrator every test context carries: PD serves
-/// /v1/responses, which needs it. Awaited before the configuration is built,
-/// so no context future holds a `RouterConfig` across the await.
+/// Await this before building the config so the context future holds no `RouterConfig` across it.
 pub(crate) async fn mcp_orchestrator() -> Arc<OnceLock<Arc<McpOrchestrator>>> {
     let mcp_orchestrator = Arc::new(OnceLock::new());
     mcp_orchestrator
@@ -92,12 +75,21 @@ pub(crate) async fn mcp_orchestrator() -> Arc<OnceLock<Arc<McpOrchestrator>>> {
     mcp_orchestrator
 }
 
-/// Minimal `AppContext` over `config` for constructing a gRPC router.
 pub(crate) fn grpc_ctx_from(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
 ) -> Arc<AppContext> {
+    let policies = |workers: &WorkerRegistry| placing_by(config, workers);
+    grpc_ctx_placed_by(policies, config, mcp_orchestrator)
+}
+
+pub(crate) fn grpc_ctx_placed_by(
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
+    config: &RouterConfig,
+    mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
+) -> Arc<AppContext> {
     grpc_ctx_over_stores(
+        policies,
         config,
         mcp_orchestrator,
         Arc::new(MemoryResponseStorage::new()),
@@ -106,22 +98,23 @@ pub(crate) fn grpc_ctx_from(
     )
 }
 
-/// [`grpc_ctx_from`] over the given stores: a test that reads what reaches
-/// the store hands in its own (hooked) ones.
 pub(crate) fn grpc_ctx_over_stores(
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     response_storage: Arc<dyn ResponseStorage>,
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
 ) -> Arc<AppContext> {
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let policies = policies(&worker_registry);
     Arc::new(
         AppContext::builder()
             .router_config(config.clone())
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+            .worker_registry(worker_registry)
+            .policy_registry(Arc::new(policies))
             .response_storage(response_storage)
             .conversation_storage(conversation_storage)
             .conversation_item_storage(conversation_item_storage)
@@ -133,8 +126,6 @@ pub(crate) fn grpc_ctx_over_stores(
     )
 }
 
-/// One regular gRPC worker carrying `labels`, as the selection a stage or a
-/// parser utility reads the decode worker's labels from.
 pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     let mut builder =
         BasicWorkerBuilder::new("grpc://engine:50051").worker_type(WorkerType::Regular);
@@ -146,8 +137,6 @@ pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     }
 }
 
-/// Assign the format and replayed prompt to a response in tests that call
-/// the response processor directly, bypassing request preparation.
 pub(crate) fn output_assignment(
     asks: Asks<'_>,
     tool: Option<&str>,
@@ -175,8 +164,36 @@ pub(crate) fn output_assignment(
     .expect("known response format")
 }
 
-/// A chat tool declaration named `name`, with an empty object schema: what
-/// the tool-reading tests put in a request's or a message's `tools`.
+/// A Jinja checkpoint that omits developer media only when a tools block is visible.
+pub(crate) fn tools_message_tokenizer() -> Arc<dyn Tokenizer> {
+    use llm_tokenizer::HuggingFaceTokenizer;
+
+    const TOOLS_MESSAGE_TEMPLATE: &str = "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
+
+    let checkpoint = tempfile::tempdir().unwrap();
+    let tokenizer_path = checkpoint.path().join("tokenizer.json");
+    std::fs::write(
+        &tokenizer_path,
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("tokenizer_config.json"),
+        json!({"chat_template": TOOLS_MESSAGE_TEMPLATE}).to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    Arc::new(tokenizer)
+}
+
 pub(crate) fn tool(name: &str) -> Value {
     json!({
         "type": "function",
@@ -184,20 +201,13 @@ pub(crate) fn tool(name: &str) -> Value {
     })
 }
 
-/// The threads a [`ThreadRecordingTokenizer`]'s encodes and decodes ran on,
-/// in order.
 pub(crate) type ThreadRecord = Arc<Mutex<Vec<ThreadId>>>;
 
-/// The mock tokenizer behind a record of the thread each of its encodes and
-/// decodes ran on: the probe of the offload policy, under which an input
-/// below the bound runs on the calling thread and one at or above it on the
-/// blocking pool.
 pub(crate) struct ThreadRecordingTokenizer {
     inner: MockTokenizer,
     ran_on: ThreadRecord,
 }
 
-/// A [`ThreadRecordingTokenizer`] over the plain mock, with its record.
 pub(crate) fn thread_recording_tokenizer() -> (Arc<dyn Tokenizer>, ThreadRecord) {
     let ran_on: ThreadRecord = Arc::new(Mutex::new(Vec::new()));
     let tokenizer = Arc::new(ThreadRecordingTokenizer {
@@ -258,10 +268,7 @@ impl Tokenizer for ThreadRecordingTokenizer {
     }
 }
 
-/// Bytes the current thread allocated while `f` ran: the allocator's own
-/// per-thread counter, read before and after (frees do not subtract). The
-/// lib's test binary runs under that allocator (`lib.rs`) wherever the
-/// executable does.
+/// Frees do not subtract.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -274,14 +281,61 @@ pub(crate) fn bytes_allocated_during(f: impl FnOnce()) -> u64 {
     allocated.get() - before
 }
 
-/// A model directory whose `config.json` is no JSON. A tokenizer registered
-/// from it keeps the media path's lookup of the model's config on this
-/// disk, where it fails as an unreadable checkpoint does; a directory with no
-/// `config.json` in it is a model whose configuration is found nowhere, and
-/// answers as one. The directory is gone once dropped: a test
-/// holds it while its requests run.
+/// Invalid JSON simulates an unreadable checkpoint; a missing file would mean no config was found.
+/// Keep the directory alive until requests finish.
 pub(crate) fn unreadable_model_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("config.json"), "no model configuration").expect("config.json");
     dir
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PeerEnd {
+    Dies,
+    ResetsTheStream,
+    RefusesByGoaway,
+}
+
+/// The address of a worker that ends its first call below gRPC, and takes no other connection.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; the task ends with the test"
+)]
+pub(crate) async fn peer_ending(end: PeerEnd) -> String {
+    use smg_grpc_client::h2;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!("grpc://{}", listener.local_addr().expect("its address"));
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("a connection");
+        let mut peer = h2::server::handshake(socket).await.expect("a handshake");
+        if matches!(end, PeerEnd::RefusesByGoaway) {
+            peer.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
+        } else {
+            let call = peer.accept().await.expect("a call");
+            let (_request, mut answer) = call.expect("a request");
+            if matches!(end, PeerEnd::Dies) {
+                drop((answer, peer));
+                return std::future::pending().await;
+            }
+            answer.send_reset(h2::Reason::CANCEL);
+        }
+        let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+    });
+    url
+}
+
+/// The status of a call whose worker ends it below gRPC.
+pub(crate) async fn call_ended(end: PeerEnd) -> tonic::Status {
+    let client = smg_grpc_client::VllmEngineClient::connect(&peer_ending(end).await).await;
+    let answer = client.expect("a client").health_check().await;
+    answer.expect_err("the peer ended it")
+}
+
+pub(crate) async fn call_refused() -> tonic::Status {
+    let nobody = RefusedAddress::reserve();
+    let dialed = smg_grpc_client::connect_channel(&format!("grpc://{}", nobody.addr())).await;
+    tonic::Status::from_error(dialed.err().expect("nobody listens"))
 }

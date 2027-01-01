@@ -9,9 +9,6 @@ use super::{
     CallMarkers, Count, Grammar, Tag, WayIn,
 };
 
-/// The calls, each its begin text, its content and its end text, as the engine takes them: in a
-/// block, the block's ways in around `inside` of one call (any of them); without one, one tag per
-/// call, triggered by the call's opener.
 pub(super) fn in_block(
     markers: &CallMarkers<'_>,
     ways_in: &[WayIn<'_>],
@@ -45,9 +42,6 @@ pub(super) fn in_block(
     }
 }
 
-/// The arguments the tool's schema asks for: one pair per property, in the schema's order, each
-/// optional unless required, its value by the property's shape or the syntax's `text` where the
-/// shape gives none; `any` pairs at all for a schema without properties.
 pub(super) fn arguments(
     parameters: &Value,
     text: impl Fn() -> Grammar,
@@ -62,4 +56,39 @@ pub(super) fn arguments(
         },
         || Grammar::Star(Box::new(any())),
     )
+}
+
+/// What ends a value or a free argument's key: its closing tag, and the table's terminals out of
+/// the arguments state, which the engine takes wherever they stand inside a call.
+pub(super) struct Ends<'a> {
+    pub(super) close: &'a str,
+    pub(super) call_exits: &'a [&'a str],
+}
+
+impl Ends<'_> {
+    pub(super) fn text(&self) -> Grammar {
+        self.until(&[self.close])
+    }
+
+    pub(super) fn until(&self, tags: &[&str]) -> Grammar {
+        self.excluding(tags, |word| word)
+    }
+
+    /// Text before a fixed `end` character that completes none of `tags` and no call exit.
+    pub(super) fn until_before(&self, end: char, tags: &[&str]) -> Grammar {
+        self.excluding(tags, |word| {
+            word.strip_suffix(end)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(word)
+        })
+    }
+
+    fn excluding<'a>(&'a self, tags: &[&'a str], each: impl Fn(&'a str) -> &'a str) -> Grammar {
+        let excludes = tags
+            .iter()
+            .chain(self.call_exits.iter())
+            .map(|word| each(word).to_string())
+            .collect();
+        Grammar::AnyText { excludes }
+    }
 }

@@ -1,9 +1,7 @@
 #[cfg(test)]
 mod pd_routing_unit_tests {
-    use llm_tokenizer::registry::TokenizerRegistry;
     use serde_json::json;
     use smg::{
-        app_context::AppContext,
         config::{PolicyConfig, RouterConfig, RoutingMode},
         routers::{
             grpc::backend_client::BasicWorkerBuilder, http::pd_types::PDSelectionPolicy,
@@ -83,7 +81,6 @@ mod pd_routing_unit_tests {
 
     #[test]
     fn test_pd_selection_policies() {
-        // Note: These policies are only used when pd_disaggregation=true
         let policies = vec![
             PDSelectionPolicy::Random,
             PDSelectionPolicy::PowerOfTwo,
@@ -124,7 +121,6 @@ mod pd_routing_unit_tests {
 
     #[tokio::test]
     async fn test_pd_router_configuration() {
-        // In the new structure, RoutingMode and PolicyConfig are separate
         let test_cases = vec![
             (
                 RoutingMode::PrefillDecode {
@@ -205,76 +201,7 @@ mod pd_routing_unit_tests {
                 _ => panic!("Expected PrefillDecode mode"),
             };
 
-            let app_context = {
-                use std::sync::{Arc, OnceLock};
-
-                use smg::{
-                    middleware::TokenBucket,
-                    policies::PolicyRegistry,
-                    routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
-                };
-                use smg_data_connector::{
-                    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-                };
-
-                let client = smg::server::http_client();
-
-                // Initialize rate limiter
-                let rate_limiter = Some(Arc::new(TokenBucket::new(64, 64)));
-
-                // Initialize registries
-                let worker_registry = Arc::new(WorkerRegistry::new());
-                let policy_registry = Arc::new(PolicyRegistry::new(config.policy.clone()));
-
-                // Initialize storage backends
-                let response_storage = Arc::new(MemoryResponseStorage::new());
-                let conversation_storage = Arc::new(MemoryConversationStorage::new());
-                let conversation_item_storage = Arc::new(MemoryConversationItemStorage::new());
-
-                // Initialize the worker monitor with the same interval
-                // the production builder uses so tests exercise the
-                // real polling cadence.
-                let worker_monitor = Some(Arc::new(WorkerMonitor::new(
-                    worker_registry.clone(),
-                    policy_registry.clone(),
-                    config.load_monitor_interval_secs,
-                    config.engine_metrics,
-                    config.disable_load_monitoring,
-                )));
-
-                // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
-                let worker_job_queue = Arc::new(OnceLock::new());
-                let workflow_engines = Arc::default();
-                let mcp_orchestrator = Arc::new(OnceLock::new());
-
-                let app_context = Arc::new(
-                    AppContext::builder()
-                        .router_config(config)
-                        .client(client)
-                        .rate_limiter(rate_limiter)
-                        .tokenizer_registry(Arc::new(TokenizerRegistry::new())) // tokenizer
-                        .worker_registry(worker_registry)
-                        .policy_registry(policy_registry)
-                        .response_storage(response_storage)
-                        .conversation_storage(conversation_storage)
-                        .conversation_item_storage(conversation_item_storage)
-                        .worker_monitor(worker_monitor)
-                        .worker_job_queue(worker_job_queue)
-                        .workflow_engines(workflow_engines)
-                        .mcp_orchestrator(mcp_orchestrator)
-                        .build()
-                        .unwrap(),
-                );
-
-                // Mirror production wiring: start the WorkerMonitor
-                // event loop so tests exercise the event-driven group
-                // reconciliation path instead of an inert monitor.
-                if let Some(monitor) = &app_context.worker_monitor {
-                    monitor.start_event_loop();
-                }
-
-                app_context
-            };
+            let app_context = crate::common::create_test_context(config).await;
             let result = RouterFactory::create_router(&app_context).await;
             assert!(
                 result.is_ok(),
@@ -336,9 +263,6 @@ mod pd_routing_unit_tests {
 
     #[test]
     fn test_bootstrap_injection_simulation() {
-        // Since we can't test the actual inject_bootstrap_fields function here
-        // (it's private in the router module), we'll test the expected behavior
-
         let mut single_json = json!({
             "text": "Hello world",
             "stream": false,
@@ -514,8 +438,6 @@ mod pd_routing_unit_tests {
 
     #[test]
     fn test_generate_request_formats() {
-        // Based on bench_one_batch_server.py request patterns
-
         let batch_request = json!({
             "input_ids": [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]],
             "sampling_params": {
@@ -620,7 +542,6 @@ mod pd_routing_unit_tests {
             }
         });
 
-        // TTFT is calculated when completion_tokens == 1
         assert_eq!(first_token_response["meta_info"]["completion_tokens"], 1);
         assert!(first_token_response["meta_info"]["finish_reason"].is_null());
     }
@@ -633,11 +554,9 @@ mod pd_routing_unit_tests {
         let ttft = 0.5; // seconds
         let total_latency = 2.0; // seconds
 
-        // Input throughput = batch_size * input_len / ttft
         let input_throughput = (batch_size as f64) * (input_len as f64) / ttft;
         assert!((input_throughput - 32768.0).abs() < 0.01);
 
-        // Output throughput = batch_size * output_len / (latency - ttft)
         let output_throughput = (batch_size as f64) * (output_len as f64) / (total_latency - ttft);
         assert!((output_throughput - 170.67).abs() < 0.01);
     }
@@ -753,11 +672,8 @@ mod pd_routing_unit_tests {
         assert!(server_info["decode"].is_array());
     }
 
-    // Comprehensive Endpoint Coverage Test
-
     #[test]
     fn test_pd_endpoints_coverage() {
-        // Document all endpoints from Python mini_lb.py and verify implementation status
         let implemented_endpoints = vec![
             ("/health", "GET", true),
             ("/health_generate", "GET", true), // Note: Python uses POST, we use GET
@@ -778,7 +694,6 @@ mod pd_routing_unit_tests {
             .count();
         let total_count = implemented_endpoints.len();
 
-        // We've implemented 10 out of 11 endpoints (register is not needed for Phase 1/2)
         assert_eq!(implemented_count, 10);
         assert_eq!(total_count, 11);
 
@@ -793,7 +708,6 @@ mod pd_routing_unit_tests {
 
     #[test]
     fn test_large_batch_bootstrap_injection() {
-        // This simulates the bench_one_batch_server.py scenario
         let large_batch_sizes = vec![1024, 4096, 8192];
 
         for batch_size in large_batch_sizes {
@@ -858,8 +772,6 @@ mod pd_routing_unit_tests {
         ];
 
         for (batch_size, input_len, _output_len) in test_cases {
-            // Estimate payload size (rough calculation)
-            // Each token is ~4 bytes (i32), plus JSON overhead
             let tokens_size = batch_size * input_len * 4; // 4 bytes per token
             let json_overhead = batch_size * 100; // ~100 bytes overhead per request
             let total_size = tokens_size + json_overhead;
@@ -869,7 +781,6 @@ mod pd_routing_unit_tests {
                 "Batch size: {batch_size}, Input len: {input_len}, Estimated payload: {payload_mb} MB"
             );
 
-            // For the benchmark case (8192, 4096), this should be ~134 MB
             if batch_size == 8192 && input_len == 4096 {
                 assert!(
                     total_size > 100 * 1024 * 1024,

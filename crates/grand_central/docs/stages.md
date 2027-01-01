@@ -23,7 +23,7 @@ A *soft* filter steps aside when it would drop the last ones.
 
 No filter takes a parameter under its bare name.
 `has-room` can be written with a rule.
-`has-capacity` can be written as `{has-capacity: {refuse_when_all_overloaded: true}}`.
+`has-capacity` can be written with `limits`, `refuse_when_all_overloaded`, and `refusal`.
 
 ### When every worker is overloaded
 
@@ -32,13 +32,13 @@ No filter takes a parameter under its bare name.
   Even when every prefill is overloaded, the decode profile keeps its overload check if any eligible partner of the chosen prefill passes.
 - Under a steering policy with `has-capacity`, admission waits if every compatible prefill is overloaded and out of slots.
   The prefill picker takes no turn while the request waits.
-- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 (or `refusal.status`) `worker_overload_protection_shed`, with `Retry-After` and any `refusal.headers` of the refusing profile.
 - The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
   A profile that writes `false` conflicts with that setting.
 - The binding's own profiles, its canary and every profile a request can name share one rule.
   A bare `has-capacity` inherits the rule, so one `true` makes the binding refuse.
   Conflicting explicit values fail validation.
-- A [shadow](policy-spec.md#a-shadow-profile) uses the rule it would have if promoted.
+- A [compare profile](policy-spec.md#a-compare-profile) uses the rule it would have if promoted.
   Its setting never changes the live decision.
   A former profile can still be an override if another binding keeps it.
   An audit uses the overrides in the audited revision.
@@ -100,6 +100,20 @@ profiles:
 
 - `used` adds each named value times its coefficient, in the document's units.
 
+- Before its engine's first snapshot, a gRPC worker can report waiting tokens with no count of requests.
+  A token sent in the 20 ms before such a report arrived can be in both `load.waiting_uncached_tokens` and `sent.tokens`.
+
+- `has-room` counts that token once, at the larger coefficient, if the worker says that it has exactly one rank and both coefficients are above zero.
+  For any other worker it counts twice.
+
+- It also counts twice where the profile sets no `sent_report_delay_ms` and the token was counted ahead of its send.
+  The report can come before the worker has the request.
+
+- That is a pair's decode, from the decision that issues it.
+  Under a controller without load limits it is also a `single` request, from its issue.
+
+- Such a token counts twice until a report sampled after it was counted, even if the worker has the request already.
+
 - The names are the ones `least-cost` reads, and two of the request's own.
 
 - `request.prompt_tokens` is the request's size: its token count, and for a request of text alone its bytes over four.
@@ -110,8 +124,6 @@ profiles:
   The request's own values alone are refused there: every worker would read the same sum.
 
 - A worker that lacks a named value has no room: one with no report under a `load.` name, or one whose report does not count its resident tokens.
-
-- Under `view.max_report_age_ms` an older report reads as none.
 
 - The filter stays soft.
   Where no worker has room, every worker stands, and the filter sheds nothing.
@@ -144,8 +156,8 @@ A fraction's range includes its ends unless its line says otherwise.
 | `least-load` | Load reports, requests in flight, and the sends that no report shows yet. | The shortest estimated wait. |
 | `least-requests` | Requests in flight. | The lowest count. |
 | `fewest-sessions` | Each worker's count of active sessions. | The fewest keys with requests in flight. |
-| `session-affinity` | The request's pin from the host. | The pinned worker: it scores 1 and the others 0. |
-| `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight and an optional gate on active KV usage. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
+| `session-affinity` | The session table's pins for a single-plan request's key, or a host-set session hit. | The preferred pin, or the failover pin when no preferred survivor remains: it scores 1 and the others 0. |
+| `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight, optionally active KV usage or backend backlog. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
 | `kv-pressure` | Nothing of its own: its score is flat. | No worker. It sets the gate that `prefix-affinity` and `warmup-slice` read. |
 | `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
 | `bucket` | The prefill prompt's size and the tokens booked on each worker. | The owner of the prompt's size range, or a usable owner near it. |
@@ -159,10 +171,12 @@ A fraction's range includes its ends unless its line says otherwise.
 ### A request that states a route's rule
 
 A host can state a rule with a request: which workers the request may be sent to.
-Six scorers compare a worker with the others they are handed.
-`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate, and `consistent-hash` for its bound where it sets `bounded_load`.
+Seven scorers compare a worker with the others they are handed.
+`prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest requests in flight.
+
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+`session-affinity` scores the failover pin only when no preferred survivor remains among the workers handed.
 
 Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
 So the mean, and the least cost, count no worker the request cannot be sent to.
@@ -172,7 +186,7 @@ It does so in a host's own process: a served controller is sent no rule, and dec
 
 The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
 Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
-Where the rule takes too few workers for two draws to hold, it is asked of the list as above.
+Where it takes too few workers for two draws to hold, or under load limits, it is asked of the list as above.
 So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
 
 A rule that takes few workers runs its draws out often.
@@ -198,6 +212,20 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 - With no reports the scorer uses the counts of requests in flight.
 
+- A pushed gRPC or direct-ZMQ report can also state the prompt tokens of every request that has no output yet (`prefill_pending_tokens`).
+  An engine's queue leaves out the prompts that it is reading; this figure does not.
+
+- For a `single` worker of one rank stating it, work is the largest of those tokens, the queue's tokens, and sends up to the report's arrival window.
+  Sends dispatched after that window add on top, as do sends counted ahead of dispatch unless the profile sets a report delay.
+
+- Workers are compared by it only if each reporting worker in the pool states it, or if both do when a draw or pass keeps two.
+  Otherwise all of them are priced as if none stated it.
+
+- To that work each running request adds a quarter of `mean_prefill_tokens`, and so does each of this gateway's that neither the report nor those sends hold.
+
+- Those tokens are whole prompts, their cached part too, so no other stage reads them.
+  To score by the queue's tokens alone, use `least-cost` over `load.waiting_uncached_tokens`.
+
 - It reads its sends from the profile's tally of sends.
   `StageBuild::dispatch_credit` hands a registered scorer that tally, and the `sent.` terms of `least-cost` read it.
   So a profile records each send once.
@@ -205,6 +233,11 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 - The profile's `sent_ttl_ms` ends a send for this scorer too.
 
 - A send that states no size counts at `mean_prefill_tokens`.
+
+- A worker with exactly one rank can [estimate its waiting tokens](#has-room-with-a-rule) before its engine's first snapshot.
+  A token that both the estimate and a send hold counts once, by the rule of `has-room`.
+
+- It counts twice while the tally holds a send of no stated size to the worker.
 
 | Parameter | Default | Bound |
 |---|---|---|
@@ -214,16 +247,32 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 `default_throughput` is always used for `single` and `decode` workers, whose reports do not contribute to the peer mean.
 Other roles without a live rate drain at the eligible compared peers' mean rate, falling back to `default_throughput` when none reports one.
+On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
+Queued requests of unknown size, unsized sends and the other roles count all of `mean_prefill_tokens`.
+So do unaccounted in-flight requests where the workers are not compared by their unread prompts.
+
+When active KV pricing is enabled for a decode pool, unaccounted decode requests count at the compared decoders' mean active KV per request, floored at `mean_prefill_tokens`.
+That mean uses only clean samples (`local <= reported`) when any exist, and falls back to `reported.max(local)` across reporting decoders otherwise.
+Under `power_of_two` forms that draw two workers (`LeastRequests` uses `count-first` instead), the mean covers only those two decoders.
+Excess active KV already allocated for pre-enqueue transfers is absorbed before charging them, keeping `mean_prefill_tokens` as the floor.
 
 ### `prefix-affinity`
 
 - A hit the index names counts at any depth.
 
 - A predicted hit must exceed `threshold`.
+  One that the engine's record cuts at `view.max_block_hashes` blocks counts as the whole of a longer prompt, since nothing says where it ends.
+  Under a small setting, long prompts that share only their instructions then follow each other.
 
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
+
+The cache-aware scorer sequence (`prefix-affinity`, `kv-pressure`, `least-load`, with or without `warmup-slice` ahead of it) also lets an eligible idle peer take a hit.
+A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
+The peer must have no local requests and no backend running or queued requests, according to its complete report.
+Missing or partial reports do not trigger this rule.
+Other scorer sequences do not opt into this rule by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
@@ -239,7 +288,7 @@ Under a `decay` above zero a holder's backlog takes from its match:
 
 - The workers a tree's match names stand at 1 each before the decay.
 
-- A backlog is read in 32 bits, from a report no older than the profile reads.
+- A backlog is read in 32 bits, from the row's report.
   The classic policy holds it in 64 and reads its monitor's last snapshot.
 
 - A decay weighs every holder, as the classic policy decays each one.
@@ -259,7 +308,8 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
   Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
 
 - Holders of one match are one group, so nothing is drawn.
-  Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+  Nothing is drawn either where nobody holds the prefix.
+  The KV limits apply after the draw.
 
 - The draw reads the request's seed and the holder's id, so a decision replays.
 
@@ -356,7 +406,16 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 ### `kv-pressure`
 
-- The affinity stages that use the gate read the spread and the peak of reported active KV occupancy.
+- The affinity stages judge each worker by the active KV occupancy it reports.
+  It is past `ceiling` when its own is above that, and past `spread` when it is more than `spread` above the coldest worker's.
+
+- Where a worker that holds the prefix and has the highest score for a request is past a limit, `prefix-affinity` scores every worker alike, so load decides.
+  Any other request is scored as if the limits were off.
+
+- `warmup-slice` passes over a worker past a limit: it neither warms, nor counts as a holder, nor as the least loaded.
+
+- The classic policy stops both for the whole pool where one worker is past a limit.
+  [Decision 20](design-decisions.md#decision-20-the-requests-that-the-kv-limits-leave-to-load) keeps that difference.
 
 - Each limit at 1 or above is off.
 
@@ -389,16 +448,13 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - It can divert shallow hits to refill a thin cache.
 
-- It favors a warming worker on a miss only while that worker is under the profile's spill gate.
-
-- The gate is the `spill.rel` and `spill.abs` of the profile's `prefix-affinity` entries: the defaults for a bare name.
-
-- Beside a `warmup-slice` those entries write the same two limits, or the document is refused.
+- It favors a warming worker on a miss only while no eligible peer has fewer requests in flight.
+  The classic policy holds a warming worker to the spill gate instead.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `secs` | 60 | The age rule. Zero switches it off. |
-| `share` | 0.25 | The share of the misses, 0 to 1. |
+| `share` | 0.25 | The share of eligible misses, 0 to 1. |
 | `blocks` | 1024 | The growth rule. |
 | `thin_ratio` | 0.5 | A share of the median index size, 0 to 1. Zero switches the thin-cache rule off. |
 | `divert_every` | 8 | At most one hit in this many is diverted to a thin worker. Zero switches the diversion off. |
@@ -536,15 +592,11 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 These rules hold for the reports:
 
 - A standalone controller's decision is given its load monitor's newest snapshot, and a send ends at a report there too.
-
-- Such a controller gives none yet to a document that holds a stage that keeps reports.
-  There no report ends a send: the other events of the list above do.
-
-- A report older than `view.max_report_age_ms` still ends sends as a fresh one does.
+  Under a document that holds a stage that keeps reports, a decision reads the snapshot kept after those stages hear its new reports.
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 
-- A profile that sets `sent_ttl_ms` needs a stage that reads sends, and a `least-cost` with a `sent.` term is one.
+- A profile that sets `sent_ttl_ms` needs a stage or bound admission load limit that reads sends, and a `least-cost` with a `sent.` term is one.
 
 **A worker that lacks a value.**
 With `unreported: { over-least: { request_cost: 13 } }`, a row missing a named value costs 13 for each request in flight above the least reported cost.
@@ -692,7 +744,8 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 
 ### `best` with a sample
 
-- The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
+- The sampled path needs stages that can work on a draw.
+  When a stage reads affinity, it also needs a host that names prefix holders and warming rows.
 
 - A scorer works on a draw when it scores each drawn row from that row alone.
   These do: `least-load`, `least-requests`, `fewest-sessions`, `resident-work`, `least-cost` and `kv-pressure`.
@@ -714,7 +767,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   On its sample it is named the sample's rows, and every holder under `proportional`, a `temperature` or a `decay`.
   On the full path it is named every holder, or none where it holds a plugin stage.
 
-- A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.
+- A second binding of one model's requests, a canary and a compare profile ask for the same rows as the profile beside them.
   [What a match on the request changes](policy-spec.md#what-a-match-on-the-request-changes) lists what makes two profiles' rows the same.
 
 - It runs at 16 or more rows and more than twice the sample size.
@@ -723,7 +776,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 
 - The named lists join the draw.
 
-- Small pools, an empty draw, a missing named view, or stages that need the whole pool use the full path.
+- Small pools, an empty draw, a missing named view for an affinity profile, or stages that need the whole pool use the full path.
 
 Two more rules hold for scores:
 

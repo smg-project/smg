@@ -1,15 +1,5 @@
-//! The words a replica is told: a term said to a leader, to a follower and to
-//! a replica alone, the word to leave and a planned hand-over, the wait of a
-//! replica told to leave, the release at a word, and the terms the door
-//! refuses.
-
 use super::*;
 
-/// A term said behind a word's leave of a replica alone is counted ahead of
-/// the take, and the take stands above it. A word to leave and a word of
-/// term 7 stood on the channel before the loop began: the replica leaves its
-/// first lease, counts the term, and takes term 8. No take stands between
-/// the two: one leave was made, and two lines say a lead.
 #[test]
 fn a_term_said_behind_a_words_leave_is_counted_ahead_of_the_take() {
     let name = "a@127.0.0.1:1";
@@ -31,13 +21,6 @@ fn a_term_said_behind_a_words_leave_is_counted_ahead_of_the_take() {
     assert_eq!(text.matches(": leading").count(), 2, "{text}");
 }
 
-/// The same behind the log's leave. The replica alone took term 1 over a
-/// log that followed term 5, and a word of term 7 stood on the channel
-/// before the loop began. The loop leaves that take in its own step and
-/// counts the term said ahead of the take that follows at once: that take
-/// is term 8, and none stands at term 6. One line says a leave, and it
-/// names the followed term: the log's leave, with none at the word. One
-/// line says a lead.
 #[test]
 fn a_term_said_behind_the_logs_leave_is_counted_ahead_of_the_take() {
     let name = "a@127.0.0.1:1";
@@ -81,10 +64,6 @@ fn a_leader_told_a_term_above_its_own_leaves_and_the_standby_leads_above_that_te
         second_stood.borrow().holder == "a@127.0.0.1:1"
     });
 
-    // A term of seven is said to the leader, as a gateway's floor is:
-    // it leaves, and the standby takes the released lease at its next
-    // look, above the term the leader was told. No instant has two open
-    // fences: every wait here asks both.
     first_running
         .door()
         .saw(7)
@@ -98,6 +77,7 @@ fn a_leader_told_a_term_above_its_own_leaves_and_the_standby_leads_above_that_te
                 holder: "b@127.0.0.1:2".to_owned(),
                 term: 8,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     assert_eq!(first_fence.leader_term(Instant::now()), None);
@@ -109,10 +89,8 @@ fn a_leader_told_a_term_above_its_own_leaves_and_the_standby_leads_above_that_te
 
 #[test]
 fn a_replica_alone_over_its_own_lease_that_is_told_to_leave_leads_again_at_the_word() {
-    // No other candidate can take a lease the elector made itself: a
-    // word holds nothing back and the take follows it at once, a renew
-    // period of a minute ahead of the next step by the clock. The line
-    // at the word says that the next step takes the lease again.
+    // No other candidate can take this private lease. The minute-long period rules out
+    // a scheduled step as the cause of the retake.
     let elector = Elector::alone("a@127.0.0.1:1", unhurried()).expect("the settings are in order");
     let fence = elector.fence();
     let (standing, stood) = watch::channel(ElectionObservation::default());
@@ -133,7 +111,6 @@ fn a_replica_alone_over_its_own_lease_that_is_told_to_leave_leads_again_at_the_w
     assert_eq!(stood.borrow().term, 8);
     let (said, text) = looping.stopped_with(RETAKES);
     assert_eq!(said, 1, "{text}");
-    // The fence closed at the word, and the retake says it leads again.
     assert_eq!(text.matches(": leading").count(), 2, "{text}");
     assert!(!text.contains("waits its turn"), "{text}");
     assert!(
@@ -142,10 +119,6 @@ fn a_replica_alone_over_its_own_lease_that_is_told_to_leave_leads_again_at_the_w
     );
 }
 
-/// A replica another candidate can follow takes no step at the word: a
-/// standby's next look takes what it left, and its own next step comes
-/// with the renew period, a minute away here. A step would write the
-/// line of the turn it waits or of the record with no holder.
 #[test]
 fn a_replica_another_can_follow_takes_no_step_at_the_word_to_leave() {
     let elector = Elector::new(Box::new(MemoryLease::new()), "a@127.0.0.1:1", unhurried())
@@ -162,8 +135,7 @@ fn a_replica_another_can_follow_takes_no_step_at_the_word_to_leave() {
     until("the leave", || {
         looping.said("takes nothing for one lease duration")
     });
-    // The loop is past the word: a step that followed it is written
-    // by now, and the stop writes none.
+    // Allow time for an immediate step to log. Stopping produces neither line.
     thread::sleep(Duration::from_millis(200));
     let (_, text) = looping.stopped_with("stepped down");
     assert!(!text.contains("waits its turn"), "{text}");
@@ -172,9 +144,6 @@ fn a_replica_another_can_follow_takes_no_step_at_the_word_to_leave() {
 
 #[test]
 fn a_leader_told_its_own_term_keeps_on_and_logs_no_second_line_of_leading() {
-    // A word that moves no lease leaves the report's flag as it stood:
-    // the leader renews on under its term, and no renewal says again
-    // that it leads.
     let elector = Elector::alone("a@127.0.0.1:1", brisk()).expect("the settings are in order");
     let fence = elector.fence();
     let (standing, mut stood) = watch::channel(ElectionObservation::default());
@@ -193,9 +162,6 @@ fn a_leader_told_its_own_term_keeps_on_and_logs_no_second_line_of_leading() {
     assert_eq!(leading, 1, "{text}");
 }
 
-/// A planned hand-over is of one term's lease. Made under term one and
-/// taken after a gateway's floor moved this replica to term three, it
-/// leaves that take alone; made under the term held, it is taken.
 #[test]
 fn a_hand_over_planned_under_a_term_the_replica_left_releases_nothing() {
     let elector = Elector::alone("a@127.0.0.1:1", brisk()).expect("the settings are in order");
@@ -210,8 +176,6 @@ fn a_hand_over_planned_under_a_term_the_replica_left_releases_nothing() {
     until("the take above the floor", || {
         fence.leader_term(Instant::now()) == Some(3)
     });
-    // The hand-over of term one comes late: three steps on, the lease
-    // of term three is still held.
     door.hand_over(1);
     looks(&mut stood, 3);
     assert_eq!(fence.leader_term(Instant::now()), Some(3));
@@ -236,11 +200,8 @@ fn a_replica_with_no_standby_that_is_told_to_leave_waits_one_lease_duration_and_
     until("the first lead", || {
         fence.leader_term(Instant::now()) == Some(1)
     });
-    // The fence opens between two steps: the next one writes the line.
     until("the line of leading", || looping.said(": leading"));
 
-    // A term of seven is said: the replica leaves, and it names nobody
-    // under that term while it waits its turn.
     let word = Instant::now();
     looping
         .stop
@@ -252,13 +213,10 @@ fn a_replica_with_no_standby_that_is_told_to_leave_waits_one_lease_duration_and_
                 holder: String::new(),
                 term: 7,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     assert_eq!(fence.leader_term(Instant::now()), None);
-    // With no standby over a lease it shares, it takes the lease back
-    // when its hold ends, one lease duration after the word and above
-    // the term it was told: the price of the door where no standby
-    // looks.
     until("the retake", || {
         fence.leader_term(Instant::now()) == Some(8)
     });
@@ -294,10 +252,6 @@ fn a_replica_with_no_standby_that_is_told_to_leave_waits_one_lease_duration_and_
 
 #[test]
 fn a_replica_that_waits_its_turn_names_nobody_over_a_record_that_ran_out() {
-    // A record that names a holder and ran out by this replica's clock
-    // is free to take. A replica inside its hold takes nothing and
-    // follows nobody: its standing names no holder, whatever the record
-    // says.
     let mut lease = MemoryLease::new();
     let elector = Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
@@ -312,9 +266,8 @@ fn a_replica_that_waits_its_turn_names_nobody_over_a_record_that_ran_out() {
         .send(Word::StepDown(Some(7)))
         .expect("the loop runs");
     until("the leave", || stood.borrow().term == 7);
-    // Another holder's record lands over the release, says five renew
-    // periods and is never renewed: the replica follows it while it
-    // lasts, and its own hold outlasts it.
+    // The unrenewed record expires on the replica's clock after five renew periods.
+    // The replica then follows nobody and its longer hold still prevents a take.
     let released = lease.read().expect("a read").expect("the release");
     assert!(released.is_released());
     let ran_out = LeaseRecord {
@@ -335,6 +288,7 @@ fn a_replica_that_waits_its_turn_names_nobody_over_a_record_that_ran_out() {
                 holder: String::new(),
                 term: 8,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     assert_eq!(fence.leader_term(Instant::now()), None);
@@ -348,10 +302,6 @@ fn a_replica_that_waits_its_turn_names_nobody_over_a_record_that_ran_out() {
 
 #[test]
 fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
-    // Inside this replica's hold a standby takes the lease and gives
-    // it up between two looks: the replica reads only the release,
-    // under term eight. The standing counts that term, so a holder
-    // restored under term seven is not named.
     let mut lease = MemoryLease::new();
     let elector = Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
@@ -384,6 +334,7 @@ fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
                 holder: String::new(),
                 term: 8,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     let restored = LeaseRecord {
@@ -407,6 +358,7 @@ fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
             holder: String::new(),
             term: 8,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (fallen, text) = looping.stopped_with("the lease's term is under the highest");
@@ -415,9 +367,6 @@ fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
 
 #[test]
 fn a_term_told_stands_over_a_release_read_under_a_lower_term() {
-    // A release under term three stands for a minute. A follower told
-    // term nine reads it look after look, and the standing keeps the
-    // term told.
     let free = LeaseRecord {
         term: 3,
         duration_ms: 60_000,
@@ -444,7 +393,8 @@ fn a_term_told_stands_over_a_release_read_under_a_lower_term() {
         ElectionObservation {
             holder: String::new(),
             term: 9,
-            looked: true
+            looked: true,
+            takeovers: [0; 2],
         }
     );
     let (gone, text) = looping.stopped_with("the lease's record is gone or names no holder");
@@ -453,8 +403,6 @@ fn a_term_told_stands_over_a_release_read_under_a_lower_term() {
 
 #[test]
 fn a_replica_told_to_leave_inside_its_takes_wait_says_only_that_it_waits() {
-    // The release such a replica reads at its next steps is its own:
-    // it waits its turn, and no line says a record is gone.
     let elector = Elector::new(Box::new(MemoryLease::new()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
     let (standing, _stood) = watch::channel(ElectionObservation::default());
@@ -473,9 +421,6 @@ fn a_replica_told_to_leave_inside_its_takes_wait_says_only_that_it_waits() {
 
 #[test]
 fn a_word_past_the_door_that_leaves_no_term_to_take_counts_nothing() {
-    // The controller's door refuses such a term before a word is said.
-    // One that reaches the loop all the same is refused by the elector:
-    // the holder leads on, and the standing counts nothing.
     let elector = Elector::new(Box::new(MemoryLease::new()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
     let fence = elector.fence();
@@ -498,7 +443,8 @@ fn a_word_past_the_door_that_leaves_no_term_to_take_counts_nothing() {
         ElectionObservation {
             holder: "a@127.0.0.1:1".to_owned(),
             term: 1,
-            looked: true
+            looked: true,
+            takeovers: [0; 2],
         }
     );
     let (refused, text) = looping.stopped_with("the word is refused");
@@ -508,8 +454,6 @@ fn a_word_past_the_door_that_leaves_no_term_to_take_counts_nothing() {
 
 #[test]
 fn a_term_said_to_a_follower_is_counted_and_its_take_is_above_it() {
-    // The holder's duration is a minute: the follower takes only at its
-    // release.
     let held = LeaseRecord {
         holder: "x@127.0.0.1:8".to_owned(),
         term: 5,
@@ -528,8 +472,6 @@ fn a_term_said_to_a_follower_is_counted_and_its_take_is_above_it() {
     let looping = looping(follower, standing);
     until("the first look", || stood.borrow().holder == held.holder);
 
-    // A caller says it saw term nine. No lease moves; the holder under
-    // term five is named no longer, since no write stored it under nine.
     looping
         .stop
         .send(Word::StepDown(Some(9)))
@@ -540,16 +482,13 @@ fn a_term_said_to_a_follower_is_counted_and_its_take_is_above_it() {
                 holder: String::new(),
                 term: 9,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
-    // Looks at the holder's record under the lower term: one line a
-    // streak, nobody named, no write.
     looks(&mut stood, 5);
     assert!(stood.borrow().holder.is_empty());
     assert_eq!(stood.borrow().term, 9);
     assert_eq!(lease.read().expect("a read"), Some(held.clone()));
-    // The holder releases: the follower takes at once, above the term it
-    // was told, and it was never held back.
     let released = LeaseRecord {
         holder: String::new(),
         duration_ms: 0,
@@ -567,10 +506,6 @@ fn a_term_said_to_a_follower_is_counted_and_its_take_is_above_it() {
     assert!(!text.contains("waits its turn"), "{text}");
 }
 
-/// A term said reaches the standing at the word, before the next step
-/// could read it: a follower told term nine names the holder it
-/// followed under term three no longer, a renew period ahead of its
-/// next look.
 #[test]
 fn a_term_said_to_a_follower_stands_before_its_next_step() {
     let held = LeaseRecord {
@@ -600,16 +535,13 @@ fn a_term_said_to_a_follower_stands_before_its_next_step() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (stepped, text) = looping.stopped_with("stepped down");
     assert_eq!(stepped, 0, "{text}");
 }
 
-/// A word's release that comes back moved reads the lease again, and
-/// the standing counts that record's term at the word. A holder told to
-/// leave under no term finds another replica's release under term
-/// nine: nobody is named under term nine, before the next step.
 #[test]
 fn a_release_read_again_at_a_word_is_counted_before_the_next_step() {
     let store = Losable::default();
@@ -633,6 +565,7 @@ fn a_release_read_again_at_a_word_is_counted_before_the_next_step() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (stepped, text) = looping.stopped_with("stepped down; the lease is released");
@@ -657,12 +590,8 @@ fn a_release_that_fails_at_the_word_is_tried_again_at_the_next_step_with_nobody_
     until("the first lead", || {
         fence.leader_term(Instant::now()) == Some(1)
     });
-    // The fence opens between two steps: the next one writes the line.
     until("the line of leading", || looping.said(": leading"));
 
-    // The release fails at the word and at the step after it, and lands
-    // at the third try. The fence is closed from the word, nobody is
-    // named, and no step in between renews the lease.
     looping
         .stop
         .send(Word::StepDown(None))
@@ -693,8 +622,6 @@ fn the_highest_term_a_word_may_say_leaves_the_last_term_to_take() {
     until("the first lead", || {
         fence.leader_term(Instant::now()) == Some(1)
     });
-    // The replica leaves under the term said, and the last term under
-    // the ceiling is its next take.
     running
         .door()
         .saw(TERM_CEILING - 2)
@@ -715,8 +642,6 @@ fn a_term_said_at_the_door_is_the_handles_word() {
     until("the first lead", || {
         fence.leader_term(Instant::now()) == Some(1)
     });
-    // The door says through the handle's words: a term said through it
-    // is a word to leave that the thread takes.
     running
         .door()
         .saw(7)

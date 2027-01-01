@@ -1,31 +1,24 @@
-//! The count of gateways that each frame of a session states, and the frame
-//! with no member that tells a count that moved.
+use std::task::Wake;
 
-use super::*;
+use super::{super::spec_push, block_sizes::sizes_told, *};
+use crate::{
+    service::controller::gateways::SessionPlace, worker_host::tests::block_size_of_record,
+};
 
-/// A grace period that a case waits out.
 const BRIEF: Duration = Duration::from_millis(1);
 
-/// A bed that leads under term 1 and whose table read the take longer ago
-/// than its grace period, which is [`BRIEF`]: its frames state a count.
 async fn counting() -> Bed {
     let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
     bed.leads(1);
-    // The table reads the take at this pass, and the period behind it runs
-    // out.
     pass(&bed);
     tokio::time::sleep(5 * BRIEF).await;
     bed
 }
 
-/// One pass of the sweep, at this instant.
 fn pass(bed: &Bed) -> usize {
     bed.shared.gateways.sweep(Instant::now())
 }
 
-/// Passes of the sweep until they let `gone` gateways go: the table hears
-/// the end of a dropped stream a little behind the drop, and the gateway's
-/// grace period runs from there.
 async fn let_go(bed: &Bed, gone: usize) {
     let passes = async {
         let mut let_go = 0;
@@ -40,10 +33,8 @@ async fn let_go(bed: &Bed, gone: usize) {
         .expect("the sweep lets the gateway go");
 }
 
-/// The `Hello` of a gateway that reads its counts, as a link's says
-/// (`Hello.reads_counts`): its session is told each count that moves. It
-/// states no generation, as a link that took no document states none.
-fn reading(name: &str) -> proto::GatewayFrame {
+/// Model a link that reads counts but has taken no document, so it states no generation.
+pub(super) fn reading(name: &str) -> proto::GatewayFrame {
     let mut said = hello(name);
     if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
         hello.reads_counts = true;
@@ -51,9 +42,6 @@ fn reading(name: &str) -> proto::GatewayFrame {
     said
 }
 
-/// The session of the gateway `name`, welcomed under term 1: its `Welcome`
-/// is the session's first frame, and states `count` gateways. Its `Hello`
-/// says that its gateway reads its counts ([`reading`]).
 async fn counted_in(bed: &Bed, name: &'static str, count: u32) -> Opened {
     let mut session = open_as(bed.addr, name).await;
     session.send(reading(name)).await;
@@ -70,8 +58,6 @@ async fn counted_in(bed: &Bed, name: &'static str, count: u32) -> Opened {
     session
 }
 
-/// The frame with no member that states `gateways`, numbered `seq` under
-/// term 1.
 fn count_alone(seq: u64, gateways: u32) -> proto::ControllerFrame {
     proto::ControllerFrame {
         seq,
@@ -81,15 +67,6 @@ fn count_alone(seq: u64, gateways: u32) -> proto::ControllerFrame {
     }
 }
 
-/// A `Welcome` states how many gateways are present, its own among them. A
-/// gateway that comes moves the count, and the sessions that stand are
-/// told at the sweep's next pass and not before: one frame with no member
-/// a session, of the count that stands then, whatever came between two
-/// passes. A session whose last frame stated that count is told nothing. A
-/// gateway whose stream ended counts until the sweep lets it go, and the
-/// count moves at that pass. A pass that finds the count as it stood tells
-/// nobody. The `NotLeader` of a replica that leads no more states a count
-/// of 0.
 #[tokio::test]
 async fn a_count_of_gateways_that_moved_is_told_once_a_session_at_the_sweeps_pass() {
     let mut bed = counting().await;
@@ -97,30 +74,23 @@ async fn a_count_of_gateways_that_moved_is_told_once_a_session_at_the_sweeps_pas
     let mut second = counted_in(&bed, "gateway-b", 2).await;
     let mut third = counted_in(&bed, "gateway-c", 3).await;
 
-    // Two gateways came behind the first one's Welcome: its session reads
-    // one frame, of the count that stands.
     assert_eq!(pass(&bed), 0);
     assert_eq!(first.frame().await, count_alone(2, 3));
     assert_eq!(second.frame().await, count_alone(2, 3));
 
-    // The third's Welcome stated three, so that pass told it nothing: the
-    // next pass's frame is its second.
+    // The third session already saw three in `Welcome`, so its next sequence number is still 2.
     let fourth = counted_in(&bed, "gateway-d", 4).await;
     assert_eq!(pass(&bed), 0);
     assert_eq!(first.frame().await, count_alone(3, 4));
     assert_eq!(second.frame().await, count_alone(3, 4));
     assert_eq!(third.frame().await, count_alone(2, 4));
 
-    // The fourth's stream ends: it counts until the sweep lets it go, one
-    // grace period later.
     drop(fourth);
     let_go(&bed, 1).await;
     assert_eq!(first.frame().await, count_alone(4, 3));
     assert_eq!(second.frame().await, count_alone(4, 3));
     assert_eq!(third.frame().await, count_alone(3, 3));
 
-    // A pass that finds the count as it stood tells nobody: the frame of
-    // the next count that moves is numbered next.
     assert_eq!(pass(&bed), 0);
     let _fifth = counted_in(&bed, "gateway-e", 4).await;
     assert_eq!(pass(&bed), 0);
@@ -132,9 +102,6 @@ async fn a_count_of_gateways_that_moved_is_told_once_a_session_at_the_sweeps_pas
     assert_eq!(first.status().await, (Code::Aborted, ENDED.to_owned()));
 }
 
-/// A frame with a member states the count as it stands where the frame is
-/// made, ahead of the sweep's pass. So that pass tells its session
-/// nothing: the frame of the next count that moves is numbered next.
 #[tokio::test]
 async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_nothing() {
     let bed = counting().await;
@@ -147,8 +114,6 @@ async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_not
     );
     assert_eq!((push.seq, push.gateways), (2, Some(1)));
 
-    // A second gateway comes, and a generation enters ahead of the pass:
-    // its push states two.
     let _second = counted_in(&bed, "gateway-b", 2).await;
     applied(&bed, &spec(true));
     let push = first.frame().await;
@@ -164,11 +129,458 @@ async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_not
     assert_eq!(first.frame().await, count_alone(4, 3));
 }
 
-/// A session of the older protocol version is stated the count as any
-/// session is: by its `Welcome`, and by a frame with no member at the pass
-/// that finds the count moved, where its `Hello` says that its gateway
-/// reads its counts. A build of that age reads past the count, and reads
-/// the term alone of a frame with no member.
+fn seated(bed: &Bed, count: u32) -> SessionPlace {
+    let name = format!("gateway-{count}");
+    let gateways = &bed.shared.gateways;
+    let seat = gateways.welcome(told(&name).gateway(), &name, 1, Instant::now());
+    let seat = seat.expect("the table takes the Hello");
+    assert_eq!(gateways.stated(), count);
+    seat
+}
+
+fn size_told(seq: u64, gateways: u32, size: u32) -> proto::ControllerFrame {
+    proto::ControllerFrame {
+        gateways: Some(gateways),
+        ..sizes_told(seq, &[("model-a", size)])
+    }
+}
+
+#[tokio::test]
+async fn sizes_told_ahead_of_a_moved_count_state_it_and_it_is_told_no_more() {
+    let mut bed = counting().await;
+    let tables = bed.shared.objects.kv_tables().expect("KV tables");
+    let mut first = counted_in(&bed, GATEWAY, 1).await;
+
+    // This pass also spends the wake that the first Hello left for the count, so the next one wakes
+    // the session for a size alone. With no await behind it, the count moves ahead of the session.
+    block_size_of_record(&tables, "model-a", Some(64));
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(first.frame().await, size_told(2, 1, 64));
+    block_size_of_record(&tables, "model-a", Some(128));
+    assert_eq!(pass(&bed), 0);
+    let _second = seated(&bed, 2);
+    assert_eq!(first.frame().await, size_told(3, 2, 128));
+
+    // The count's own pass finds it told; the third Hello gives the session time to run.
+    assert_eq!(pass(&bed), 0);
+    let _third = counted_in(&bed, "gateway-c", 3).await;
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(first.frame().await, not_leader(4, 1, ""));
+}
+
+/// A session polled by hand, behind its Welcome.
+fn driven(bed: &Bed, protocol: u32) -> Driven {
+    let mut session = Driven::over(&bed.shared);
+    let mut said = reading(GATEWAY);
+    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
+        (hello.protocol_min, hello.protocol_max) = (protocol, protocol);
+    }
+    session.hand(&said);
+    match session.poll() {
+        Poll::Ready(Some(Ok(welcome))) => assert_eq!(welcome.seq, 1, "{welcome:?}"),
+        other => panic!("a Welcome: {other:?}"),
+    }
+    assert!(session.poll().is_pending());
+    session
+}
+
+/// A session takes its wakes in a random order. A spec's comes behind the count's in one round of
+/// seven, each other kind's more often.
+#[tokio::test]
+async fn a_moved_count_is_told_by_the_frame_that_is_due_and_not_alone() {
+    use controller_frame::Frame::{Preempt, Spec, Turns};
+
+    for kind in ["sizes", "spec", "turn", "named"] {
+        let bed = counting().await;
+        let tables = bed.shared.objects.kv_tables().expect("KV tables");
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let mut seats = Vec::new();
+        for count in 2..=100 {
+            seats.push(seated(&bed, count));
+            let id = u64::from(count);
+            let mut due = count_alone(id, count);
+            due.frame = match kind {
+                "sizes" => {
+                    block_size_of_record(&tables, "model-a", Some(count));
+                    size_told(id, count, count).frame
+                }
+                "spec" => {
+                    applied(&bed, &spec(count % 2 == 0));
+                    let document = bed.shared.generations.document(0);
+                    Some(Spec(spec_push(document.expect("a document stands"))))
+                }
+                "turn" => {
+                    turns.tell(id);
+                    Some(Turns(proto::Turns { tickets: vec![id] }))
+                }
+                _ => {
+                    assert!(turns.tell_named(id));
+                    let (lease_id, reason) = (id, String::new());
+                    Some(Preempt(proto::Preempt { lease_id, reason }))
+                }
+            };
+            assert_eq!(pass(&bed), 0);
+            match session.poll() {
+                Poll::Ready(Some(Ok(told))) => assert_eq!(told, due, "{kind}"),
+                other => panic!("{kind}, count {count}: {other:?}"),
+            }
+            assert!(session.poll().is_pending(), "{kind}, count {count}: once");
+            // The runtime bounds what a test polls between two awaits.
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// The pass wakes a session for sizes that its Welcome stated, too: no frame of them is due.
+#[tokio::test]
+async fn a_count_goes_alone_where_the_welcome_told_the_sizes() {
+    for round in 0..8 {
+        let bed = counting().await;
+        let tables = bed.shared.objects.kv_tables().expect("KV tables");
+        block_size_of_record(&tables, "model-a", Some(64));
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert_eq!(pass(&bed), 0);
+        match session.poll() {
+            Poll::Ready(Some(Ok(told))) => assert_eq!(told, count_alone(2, 2)),
+            other => panic!("round {round}: {other:?}"),
+        }
+        assert!(session.poll().is_pending());
+    }
+}
+
+/// Runs its session inside each wake, as another thread would.
+struct AtWake {
+    session: Mutex<Option<Driven>>,
+    told: Mutex<Vec<proto::ControllerFrame>>,
+}
+
+impl Wake for AtWake {
+    fn wake(self: Arc<Self>) {
+        let waker = Waker::from(Arc::clone(&self));
+        // A send inside the poll wakes this too: the poll that runs takes what it sent.
+        let Some(mut held) = self.session.try_lock() else {
+            return;
+        };
+        let Some(session) = held.as_mut() else {
+            return;
+        };
+        let mut frames = Pin::new(&mut session.answers);
+        while let Poll::Ready(Some(told)) =
+            frames.as_mut().poll_next(&mut Context::from_waker(&waker))
+        {
+            self.told.lock().push(told.expect("a frame, not a status"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_runs_inside_the_pass_is_told_the_count_with_the_sizes() {
+    let bed = counting().await;
+    let tables = bed.shared.objects.kv_tables().expect("KV tables");
+    let session = Arc::new(AtWake {
+        session: Mutex::new(Some(driven(&bed, PROTOCOL_VERSION))),
+        told: Mutex::default(),
+    });
+    Arc::clone(&session).wake();
+    assert!(session.told.lock().is_empty());
+
+    let moves = bed.shared.gateways.counts();
+    let before = *moves.borrow();
+    let _second = seated(&bed, 2);
+    block_size_of_record(&tables, "model-a", Some(64));
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(*session.told.lock(), [size_told(2, 2, 64)]);
+    assert_eq!(*moves.borrow(), before + 1, "passes that found it moved");
+    // The session keeps its waker, which keeps the session.
+    let ended = session.session.lock().take();
+    drop(ended);
+    assert_eq!(Arc::strong_count(&session), 1, "its waker went with it");
+}
+
+fn replace(bed: &Bed) -> SessionPlace {
+    let gateway = told(GATEWAY).gateway();
+    let newer = bed
+        .shared
+        .gateways
+        .welcome(gateway, GATEWAY, 1, Instant::now());
+    newer.expect("a seat")
+}
+
+/// The count's wake comes first in four rounds of seven. The older protocol's session has no list.
+#[tokio::test]
+async fn a_replaced_session_that_a_count_wakes_tells_nothing_and_leaves_what_is_listed() {
+    for protocol in [PROTOCOL_FLOOR, PROTOCOL_VERSION] {
+        let bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut seats = Vec::new();
+        for count in 2..=40 {
+            let mut session = driven(&bed, protocol);
+            seats.extend([replace(&bed), seated(&bed, count)]);
+            turns.tell(7);
+            assert!(turns.tell_named(41));
+            assert_eq!(pass(&bed), 0);
+            match session.poll() {
+                Poll::Ready(Some(Err(ended))) => assert_eq!(ended.code(), Code::Aborted),
+                other => panic!("protocol {protocol}, count {count}: {other:?}"),
+            }
+            assert_eq!((turns.take(), turns.take_named()), (vec![7], vec![41]));
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Of 4,097 turns, or of twenty leases, the fifth frame waits: the stream has room for four.
+#[tokio::test]
+async fn a_session_replaced_as_a_frame_waits_for_room_leaves_the_leases_behind_it() {
+    for (listed, left) in [(4_097, 1..=20), (0, 6..=20)] {
+        for moves in [false, true] {
+            let bed = counting().await;
+            let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+            let mut session = driven(&bed, PROTOCOL_VERSION);
+            let _second = moves.then(|| seated(&bed, 2));
+            (0..listed).for_each(|id| turns.tell(id));
+            assert!((1..=20).all(|lease| turns.tell_named(lease)));
+            let spare_wake = turns.told();
+            spare_wake.await;
+            assert_eq!(pass(&bed), 0);
+            let mut frames = 0;
+            let mut newer = None;
+            let ended = loop {
+                match session.poll() {
+                    Poll::Ready(Some(Ok(_))) => frames += 1,
+                    Poll::Ready(Some(Err(ended))) => break ended,
+                    other => panic!("the replaced stream ends: {other:?}"),
+                }
+                newer.get_or_insert_with(|| replace(&bed));
+            };
+            assert_eq!((frames, ended.code()), (5, Code::Aborted));
+            let left: Vec<_> = left.clone().collect();
+            assert_eq!(turns.take_named(), left, "a count moved: {moves}");
+            let woken = timeout(Duration::from_secs(5), turns.told()).await;
+            woken.expect("the newer session is woken for them");
+        }
+    }
+}
+
+/// Five named leases are one frame more than the stream has room for: a count that moves behind
+/// the last has a pass to come.
+#[tokio::test]
+async fn a_count_that_moves_as_the_stream_waits_goes_with_the_frame_that_came_due() {
+    for round in 0..16 {
+        let bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert_eq!(pass(&bed), 0);
+
+        let mut third = None;
+        let mut told = Vec::new();
+        while let Poll::Ready(Some(Ok(frame))) = session.poll() {
+            told.push((frame.gateways, frame.frame.is_some()));
+            third.get_or_insert_with(|| {
+                turns.tell(9);
+                seated(&bed, 3)
+            });
+        }
+        let named = [(Some(2), true); 5];
+        assert_eq!(told[..5], named, "round {round}");
+        assert_eq!(told[5..], [(Some(3), true)], "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn leases_named_as_fast_as_they_are_read_keep_no_session_past_its_lead() {
+    let mut bed = counting().await;
+    let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+    let mut session = driven(&bed, PROTOCOL_VERSION);
+    assert!((1..=5).all(|lease| turns.tell_named(lease)));
+    let mut told = Vec::new();
+    let ended = loop {
+        match session.poll() {
+            Poll::Ready(Some(Ok(frame))) => told.push(frame.frame),
+            Poll::Ready(Some(Err(ended))) => break ended,
+            other => panic!("{} frames, no end: {other:?}", told.len()),
+        }
+        if told.len() == 1 {
+            assert!(bed.elector.release().expect("the release"));
+        }
+        assert!(turns.tell_named(100));
+        assert!(told.len() < 50, "the session does not look at its lead");
+    };
+    assert_eq!(ended.code(), Code::Aborted);
+    let leases = told.iter().filter(|frame| {
+        matches!(frame, Some(controller_frame::Frame::Preempt(named)) if named.lease_id <= 5)
+    });
+    assert_eq!((leases.count(), told.len()), (5, 6), "then a NotLeader");
+}
+
+#[tokio::test]
+async fn a_named_lease_batch_returns_to_other_wakes_after_its_initial_count() {
+    for round in 0..40 {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert!(matches!(
+            session.poll(),
+            Poll::Ready(Some(Ok(told)))
+                if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 1)
+        ));
+        applied(&bed, &spec(false));
+        assert!(turns.tell_named(100));
+        // Frames 2..=5 finish the initial batch of 5; frame 6 is `Spec` when `entries` wins
+        // `select!` ahead of `told` (4 of 7 rounds), never if batch 1 took lease 100 too.
+        for id in 2..=5 {
+            assert!(matches!(
+                session.poll(),
+                Poll::Ready(Some(Ok(told)))
+                    if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == id)
+            ));
+            assert!(turns.tell_named(100 + id));
+        }
+        match session.poll() {
+            Poll::Ready(Some(Ok(told)))
+                if matches!(told.frame, Some(controller_frame::Frame::Spec(_))) =>
+            {
+                return;
+            }
+            Poll::Ready(Some(Ok(told))) if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 100) =>
+                {}
+            other => panic!("round {round}: {other:?}"),
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("no round of 40 let the due spec ahead of a lease named behind the initial batch");
+}
+
+#[tokio::test]
+async fn a_spec_of_a_later_term_is_not_told_by_a_session_that_waited_past_its_own() {
+    for round in 0..16 {
+        let mut bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert_eq!(pass(&bed), 0);
+        let mut later = None;
+        let mut specs = 0;
+        let ended = loop {
+            match session.poll() {
+                Poll::Ready(Some(Ok(told))) => {
+                    specs +=
+                        u32::from(matches!(told.frame, Some(controller_frame::Frame::Spec(_))));
+                }
+                Poll::Ready(Some(Err(ended))) => break ended,
+                other => panic!("the session of term 1 ends: {other:?}"),
+            }
+            later.get_or_insert_with(|| {
+                assert!(bed.elector.release().expect("the release"));
+                let taken = bed.elector.tick(Instant::now()).expect("the take");
+                assert_eq!(taken, TickOutcome::Acquired { term: 2 });
+                applied(&bed, &spec(false));
+            });
+        };
+        assert_eq!((specs, ended.code()), (0, Code::Aborted), "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_backpressured_stream_leaves_its_named_leases_for_the_replacement() {
+    for drop_first in [true, false] {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut first = driven(&bed, PROTOCOL_VERSION);
+        assert!((1..=20).all(|lease| turns.tell_named(lease)));
+        let spare_wake = turns.told();
+        spare_wake.await;
+        assert!(matches!(
+            first.poll(),
+            Poll::Ready(Some(Ok(told)))
+                if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 1)
+        ));
+        let mut first = Some(first);
+        if drop_first {
+            first.take();
+        }
+        let mut next = Driven::over(&bed.shared);
+        next.hand(&reading(GATEWAY));
+        assert!(matches!(next.poll(), Poll::Ready(Some(Ok(w))) if w.seq == 1));
+        first.take();
+        let mut got = Vec::new();
+        while let Poll::Ready(Some(Ok(told))) = next.poll() {
+            if let Some(controller_frame::Frame::Preempt(named)) = told.frame {
+                got.push(named.lease_id);
+            }
+        }
+        assert!(next.poll().is_pending());
+        assert_eq!(got, (6..=20).collect::<Vec<_>>(), "drop_first={drop_first}");
+    }
+}
+
+#[tokio::test]
+async fn no_preempt_leaves_under_an_expired_term_after_waiting_for_room() {
+    for (listed, moves) in [(4_097, false), (4_097, true), (0, false), (0, true)] {
+        let rounds = if moves { 12 } else { 1 };
+        for round in 0..rounds {
+            let mut bed = counting().await;
+            let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+            let mut session = driven(&bed, PROTOCOL_VERSION);
+            let _second = moves.then(|| seated(&bed, 2));
+            if listed > 0 {
+                (0..listed).for_each(|id| turns.tell(id));
+            } else {
+                assert!((1..=20).all(|lease| turns.tell_named(lease)));
+            }
+            if moves {
+                assert_eq!(pass(&bed), 0);
+            }
+            let mut later = None;
+            let mut preempts = Vec::new();
+            let ended = loop {
+                match session.poll() {
+                    Poll::Ready(Some(Ok(told))) => {
+                        if let Some(controller_frame::Frame::Preempt(named)) = told.frame {
+                            preempts.push(named.lease_id);
+                        }
+                    }
+                    Poll::Ready(Some(Err(ended))) => break ended,
+                    other => panic!("listed={listed} moves={moves} round={round}: {other:?}"),
+                }
+                later.get_or_insert_with(|| {
+                    assert!(bed.elector.release().expect("the release"));
+                    let taken = bed.elector.tick(Instant::now()).expect("the take");
+                    assert_eq!(taken, TickOutcome::Acquired { term: 2 });
+                    if listed > 0 {
+                        assert!(turns.tell_named(5_000));
+                    }
+                });
+            };
+            let expected: Vec<_> = if listed > 0 {
+                Vec::new()
+            } else {
+                (1..=5).collect()
+            };
+            assert_eq!(
+                (preempts, ended.code()),
+                (expected, Code::Aborted),
+                "listed={listed} moves={moves} round={round}"
+            );
+            let left: Vec<_> = if listed > 0 {
+                vec![5_000]
+            } else {
+                (6..=20).collect()
+            };
+            assert_eq!(turns.take_named(), left, "listed={listed} moves={moves}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_session_of_the_older_version_is_stated_the_count_too() {
     let bed = counting().await;
@@ -192,14 +604,7 @@ async fn a_session_of_the_older_version_is_stated_the_count_too() {
     assert_eq!(session.frame().await, count_alone(2, 2));
 }
 
-/// A leader states no count for one grace period behind its take: its
-/// table fills one `Hello` at a time, and the count that the leader before
-/// it told stands with each gateway meanwhile. A session welcomed inside
-/// the period is stated a count of 0, by its `Welcome` and by a pass
-/// inside the period. The `Welcome` writes that 0 on its frame: a gateway
-/// reads there that its controller states a count, and awaits it. The
-/// first pass behind the period tells the count, in a frame with no
-/// member.
+/// Zero in `Welcome` signals count support. Gateways keep any prior count while the table fills.
 #[tokio::test]
 async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
     let mut bed = bed(PATIENT).await;
@@ -210,8 +615,7 @@ async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
     let welcome = session.frame().await;
     assert_eq!((welcome.seq, welcome.gateways), (1, Some(0)), "{welcome:?}");
 
-    // The table read the take at the Hello, behind `before`: this pass is
-    // inside the period, and the next one is past it.
+    // The table observes the take at `Hello`, after `before`, so `inside` is within grace.
     let inside = before + GRACE_PERIOD - Duration::from_millis(1);
     assert_eq!(bed.shared.gateways.sweep(inside), 0);
     assert_eq!(bed.shared.gateways.stated(), 0);
@@ -219,17 +623,12 @@ async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
     assert_eq!(session.frame().await, count_alone(2, 1));
 }
 
-/// A pass of the sweep that finds the count moved wakes each session whose
-/// gateway reads its counts, and the session asks the fence first. Under a
-/// later term it ends as at an election's step, and is told no count: the
-/// term's own first period states none.
 #[tokio::test]
 async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     let mut bed = counting().await;
     let mut session = counted_in(&bed, GATEWAY, 1).await;
 
-    // The lease is given up and taken again, and no step is published:
-    // the pass's wake is the session's first word of the take.
+    // Without a published step, the sweep wake is the session's first notice of the new term.
     assert!(bed.elector.release().expect("the release"));
     let taken = bed.elector.tick(Instant::now()).expect("the take");
     assert_eq!(taken, TickOutcome::Acquired { term: 2 });
@@ -244,13 +643,6 @@ async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     );
 }
 
-/// A session whose `Hello` says no word of reading counts is told no count
-/// that moved, whatever else it says. The reference client of any build
-/// says none, and reads no frame behind its `Welcome`. A link of a build
-/// before the word says none either, though it states a generation and
-/// answers each push: neither stands for the word. So no frame of a count
-/// fills such a client's window, and its reports are applied on. A frame
-/// with a member states the count to it, as to any session.
 #[tokio::test]
 async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     let bed = counting().await;
@@ -260,8 +652,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     let issued = lease(gateway, 1, Instant::now());
     store.issue(issued).expect("a lease");
 
-    // The Hello of a build before the word: it states the generation that
-    // its holder took, and no word of reading counts.
     let mut silent = open_as(bed.addr, GATEWAY).await;
     let mut older = hello(GATEWAY);
     if let Some(Frame::Hello(hello)) = older.frame.as_mut() {
@@ -271,26 +661,19 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     let welcome = silent.frame().await;
     assert_eq!((welcome.seq, welcome.gateways), (1, Some(1)), "{welcome:?}");
 
-    // Two gateways come, a pass behind each: the count moved twice, and a
-    // session whose gateway reads its counts is told so.
     let mut second = counted_in(&bed, "gateway-b", 2).await;
     assert_eq!(pass(&bed), 0);
     let _third = counted_in(&bed, "gateway-c", 3).await;
     assert_eq!(pass(&bed), 0);
     assert_eq!(second.frame().await, count_alone(2, 3));
 
-    // The silent session's second frame is the push of a document that
-    // enters: no frame of a count came ahead of it, and it states the
-    // count.
     applied(&bed, &spec(false));
     let push = silent.frame().await;
     let Some(controller_frame::Frame::Spec(pushed)) = &push.frame else {
         panic!("a push: {push:?}");
     };
     assert_eq!((push.seq, push.gateways), (2, Some(3)));
-    // The reading session's push is read here, ahead of the next gateway:
-    // it states the count that stands now, and the session owes a frame
-    // for the next one that moves.
+    // Read the push before admitting another gateway so the next change needs its own frame.
     let told_push = second.frame().await;
     assert!(
         matches!(told_push.frame, Some(controller_frame::Frame::Spec(_))),
@@ -298,8 +681,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     );
     assert_eq!((told_push.seq, told_push.gateways), (3, Some(3)));
 
-    // Its answer to the push stands for no word: a gateway comes behind
-    // it, and the pass tells the reading session alone.
     let ack = proto::SpecAck {
         generation: pushed.generation,
         accepted: true,
@@ -317,8 +698,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     );
     assert_eq!((next.seq, next.gateways), (3, Some(4)));
 
-    // Its report is applied behind all of that. A second Hello is refused
-    // by name: the report ahead of it was read, and ended no session.
     let report = frame(1, Some(Frame::Dispatched(a_dispatched(1))));
     silent.send(report).await;
     silent.send(hello(GATEWAY)).await;
@@ -330,14 +709,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     );
 }
 
-/// A link that starts fresh under a controller that holds no document is
-/// told the first count behind the leader's first grace period. Its
-/// `Hello` states no generation, no document is pushed to it and it sends
-/// no answer: its `Hello` says that it reads its counts, and that word
-/// alone has its session told. The `Welcome` inside the period states no
-/// count, and the link holds none until the pass behind the period. A
-/// second gateway stands beside it: the count told is two, which no link
-/// holds by itself, since one that hears no controller holds one host.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_document() {
@@ -345,7 +716,7 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
 
     use crate::service::client::Link;
 
-    let mut bed = bed(PATIENT).await;
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
     bed.leads(1);
     let endpoint = Endpoint::from_shared(format!("http://{}", bed.addr)).expect("a URI");
     let link = Box::pin(Link::connect(endpoint, GATEWAY))
@@ -359,16 +730,12 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
         "the Welcome states no count"
     );
 
-    // A second gateway comes inside the period, and is stated no count
-    // either.
     let mut second = open_as(bed.addr, "gateway-b").await;
     second.send(reading("gateway-b")).await;
     let welcome = second.frame().await;
     assert_eq!((welcome.seq, welcome.gateways), (1, Some(0)), "{welcome:?}");
 
-    // The pass behind the period finds the count moved from none to two,
-    // and tells each session by a frame with no member.
-    assert_eq!(bed.shared.gateways.sweep(Instant::now() + GRACE_PERIOD), 0);
+    assert_eq!(bed.shared.gateways.sweep(Instant::now() + LONG_GRACE), 0);
     assert_eq!(second.frame().await, count_alone(2, 2));
     let told = timeout(Duration::from_secs(20), counts.wait_for(|held| *held == 2));
     let held = told.await.expect("a count within 20 s").map(|held| *held);

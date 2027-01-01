@@ -1,10 +1,9 @@
-//! Gateway-side glue for the v2 mesh: adapters that bridge the
-//! typed `MeshKV` namespaces to local registries, plus bootstrap
-//! and shutdown wiring added in later steps. [`discovery`] finds the
-//! mesh's router peers.
+//! Gateway-side glue for the mesh: adapters that bridge the typed `MeshKV` namespaces to local
+//! registries, their wiring, and router-peer discovery.
 
 pub mod adapters;
 pub mod discovery;
+mod lent_trees;
 pub mod wiring;
 
 pub use adapters::{TreeDelta, TreeSyncAdapter, WorkerSyncAdapter};

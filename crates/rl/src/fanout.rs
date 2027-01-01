@@ -1,5 +1,3 @@
-//! Fan a proxied engine call out to every worker matching a selector.
-
 use std::{sync::Arc, time::Instant};
 
 use axum::{
@@ -10,17 +8,18 @@ use axum::{
     Json,
 };
 use futures::{stream, StreamExt};
-use openai_protocol::rl::{RlCallOutcome, RlFailedCall, RlFanoutResponse};
+use openai_protocol::rl::{RlFailedCall, RlFanoutResponse};
 use serde::Deserialize;
+use tokio::runtime::Handle;
 use tracing::info;
 
 use crate::{
     discovery::{collapse, merged_labels},
     error::RlError,
     metrics::record_fanout,
-    proxy::{call_worker_matching, ProxyRequest},
+    proxy::{call_worker_matching, flushes_cache, ProxyRequest},
     selector::Selector,
-    state::RlState,
+    state::{FlushKey, RlState},
     view::{RlWorkerInfo, RlWorkerView},
 };
 
@@ -38,8 +37,7 @@ pub fn resolve_targets(view: &dyn RlWorkerView, selector: &Selector) -> Vec<RlWo
         .collect()
 }
 
-/// HTTP status of a fan-out envelope. Partial success is never reported
-/// as success.
+/// 200 when no target of the fan-out failed, else 207 Multi-Status.
 pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     if report.failed.is_empty() {
         StatusCode::OK
@@ -48,8 +46,7 @@ pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     }
 }
 
-/// Run `req` against every target with bounded concurrency on the current
-/// task (no spawn: a client disconnect cancels outstanding engine calls).
+/// Runs on the current task, not spawned, so a client disconnect cancels outstanding engine calls.
 pub async fn run_fanout(
     state: &RlState,
     targets: Vec<RlWorkerInfo>,
@@ -58,8 +55,15 @@ pub async fn run_fanout(
     run_fanout_with_selector(state, targets, req, None).await
 }
 
-/// [`run_fanout`] with an optional [`Selector`] re-evaluated against each live
-/// worker at concurrency-slot admission.
+struct FlushOnDrop<'a>(&'a RlState, Vec<FlushKey>, Option<Handle>);
+impl Drop for FlushOnDrop<'_> {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut self.1);
+        let _ = self.0.spawn_flush(keys, self.2.as_ref());
+    }
+}
+
+/// The selector is re-evaluated against each live worker at concurrency-slot admission.
 pub async fn run_fanout_with_selector(
     state: &RlState,
     targets: Vec<RlWorkerInfo>,
@@ -67,24 +71,29 @@ pub async fn run_fanout_with_selector(
     selector: Option<&Selector>,
 ) -> RlFanoutResponse {
     let total = targets.len();
-    let outcomes: Vec<(RlWorkerInfo, Result<RlCallOutcome, RlError>)> = stream::iter(targets)
+    let should_flush = flushes_cache(req);
+    let mut pending = FlushOnDrop(state, Vec::new(), Handle::try_current().ok());
+    let mut outcomes = stream::iter(targets)
         .map(|w| async move {
             let r = call_worker_matching(state, &w, req, selector).await;
             (w, r)
         })
-        .buffer_unordered(state.config.fanout_concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(state.config.fanout_concurrency.max(1));
 
     let mut report = RlFanoutResponse {
         total,
         ..RlFanoutResponse::default()
     };
-    for (w, r) in outcomes {
+    while let Some((w, r)) = outcomes.next().await {
         match r {
             Ok(o) if o.is_success() => {
+                if should_flush && o.body["success"] != false {
+                    pending
+                        .1
+                        .push((w.id.clone(), w.url, w.is_dp_aware.then_some(w.base_url)));
+                }
                 report.succeeded += 1;
-                report.results.insert(w.id.clone(), o);
+                report.results.insert(w.id, o);
             }
             Ok(o) => {
                 report.failed.push(RlFailedCall {
@@ -115,6 +124,7 @@ pub async fn run_fanout_with_selector(
             }
         }
     }
+    state.finish_flush(std::mem::take(&mut pending.1)).await;
     report.failed.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     report
 }

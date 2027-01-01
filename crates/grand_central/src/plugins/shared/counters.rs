@@ -1,7 +1,3 @@
-//! The counters a plugin adds to through `host.counter`: one per id the spec
-//! declared for it, shared by every instance of the plugin, read by the
-//! host's metrics. An undeclared id adds to nothing and is counted as such.
-
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -32,7 +28,8 @@ impl Counters {
         }
     }
 
-    /// Adds `by` to counter `id`; an undeclared id is counted apart.
+    /// Adds `by` to counter `id`, saturating; a call with an undeclared id adds one to
+    /// [`Self::undeclared`] instead.
     pub fn add(&self, id: u32, by: u64) {
         match usize::try_from(id)
             .ok()
@@ -62,7 +59,7 @@ impl Counters {
             .map(|(n, v)| (n.as_str(), v.load(Ordering::Relaxed)))
     }
 
-    /// Calls with an id outside the declared list.
+    /// How many [`Self::add`] calls named an id outside the declared list.
     pub fn undeclared(&self) -> u64 {
         self.inner.undeclared.load(Ordering::Relaxed)
     }

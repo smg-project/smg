@@ -1,5 +1,3 @@
-//! Worker connections through the context built at startup.
-
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -10,7 +8,9 @@ use async_trait::async_trait;
 use mock_worker::config::SchedulerWire;
 use smg_worker::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     identity::{
         basic::{ConnectionMode, Worker},
         error::WorkerError,
@@ -56,7 +56,6 @@ use crate::{
 const HOST_URL: &str = "grpc://worker.invalid:53177";
 const MODEL_ID: &str = "sample-model";
 
-/// A host's connection to one engine.
 #[derive(Debug)]
 struct HostConnection;
 
@@ -120,14 +119,11 @@ impl EngineConnection for HostConnection {
         NoEngine.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         NoEngine.subscribe_load_records().await
     }
 }
 
-/// The host owns one address with no listener and delegates other addresses.
 #[derive(Debug)]
 struct HostConnector;
 
@@ -137,7 +133,7 @@ impl EngineConnector for HostConnector {
         &self,
         url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, smg_worker::worker::EngineConnectError> {
         if url == HOST_URL {
             return Ok(Arc::new(HostConnection));
         }
@@ -173,8 +169,6 @@ fn registration(app: &Arc<AppContext>, url: &str) -> WorkflowContext<WorkerWorkf
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// Registers `url` as a local gRPC worker. The registration's probes dial
-/// the engine: they get time enough on a loaded host.
 async fn register_grpc(app: &Arc<AppContext>, url: &str) -> Arc<dyn Worker> {
     let mut context = registration(app, url);
     context.data.config.health.timeout_secs = Some(30);
@@ -242,8 +236,6 @@ fn update_context(app: &Arc<AppContext>) -> WorkflowContext<WorkerUpdateWorkflow
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// The worker's connection is the gateway's front, and the host's own
-/// stands in it.
 async fn assert_host_connection(worker: &dyn Worker) {
     let connection = worker.engine_connection().await.unwrap().unwrap();
     let fronted = connection.downcast_arc::<Fronted>().unwrap();
@@ -254,7 +246,6 @@ async fn assert_host_connection(worker: &dyn Worker) {
 #[tokio::test]
 async fn registration_probes_and_connects_through_the_host() {
     let app = gateway(Extensions::new().connector(Arc::new(HostConnector))).await;
-    // The context's connector is the gateway's wrap of the host's.
     let wrap = format!("{:?}", app.engine_connector());
     assert_eq!(wrap, "Fronting(HostConnector)");
     let worker = register_grpc(&app, HOST_URL).await;
@@ -299,7 +290,7 @@ async fn workers_built_or_rebuilt_by_the_gateway_carry_the_host_connector() {
     // request path refuses it by name, and dials nothing.
     assert!(matches!(
         get_backend_client(rebuilt.as_ref()).await,
-        Err(WorkerError::ConnectionFailed { reason, .. })
+        Err(WorkerError::ConnectRefused { reason, .. })
             if reason == "its engine connection is not the gateway's backend client"
     ));
 }
@@ -350,7 +341,6 @@ async fn the_host_can_delegate_a_stock_engine_to_the_stock_connector() {
     let worker = register_grpc(&app, &url).await;
     let connector = app.engine_connector();
     assert!(Arc::ptr_eq(&worker.engine_connector().unwrap(), &connector));
-    // The gateway's client the host delegated to passes the wrap as it is.
     let connection = worker.engine_connection().await.unwrap().unwrap();
     assert!(connection.downcast_arc::<Fronted>().is_none());
     let client = get_backend_client(worker.as_ref()).await.unwrap().unwrap();
@@ -359,8 +349,6 @@ async fn the_host_can_delegate_a_stock_engine_to_the_stock_connector() {
         .unwrap());
 }
 
-/// A host's own connection that holds the gateway's client: it answers the
-/// load call itself and hands every other call to that client.
 struct HostLoads(Arc<dyn EngineConnection>);
 
 #[async_trait]
@@ -408,15 +396,11 @@ impl EngineConnection for HostLoads {
         self.0.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.0.subscribe_load_records().await
     }
 }
 
-/// A host whose connector returns its own connection for each gRPC engine
-/// and knows nothing of a front.
 #[derive(Debug)]
 struct HostLoadsConnector;
 
@@ -426,7 +410,7 @@ impl EngineConnector for HostLoadsConnector {
         &self,
         url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, smg_worker::worker::EngineConnectError> {
         let stock = BackendConnector::shared()
             .connect_grpc(url, runtime)
             .await?;
@@ -571,14 +555,11 @@ async fn the_load_feed_holds_the_value_a_stock_grpc_polls_answer_states_by_name(
     }
 }
 
-/// A worker learned from a peer registers through no workflow. The policy
-/// registry builds a model's own policy at a local registration and keeps
-/// it while a local worker serves the model, so a model that only peers'
-/// workers serve has none: the placement reads the default policy for it.
-#[tokio::test]
-async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
+/// A gateway that knows one worker, which a peer registered.
+async fn with_a_peers_worker(grand_central: bool) -> (Arc<AppContext>, Arc<dyn Worker>) {
     let router = RouterConfig {
         policy: PolicyConfig::RoundRobin,
+        grand_central,
         ..RouterConfig::default()
     };
     let host = Extensions::new().connector(Arc::new(HostConnector));
@@ -586,18 +567,11 @@ async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
         .await
         .unwrap();
     let worker = import_worker(&app);
-    // The model the peer's worker serves, as its specification names it.
-    let model = worker.model_id().to_owned();
-    assert!(!app.worker_registry.serves_model_locally(&model));
-
-    let policies = &app.policy_registry;
-    assert!(policies.get_policy(&model).is_none());
-    let read = policies.get_policy_or_default(&model);
-    assert!(Arc::ptr_eq(&read, &policies.get_default_policy()));
+    assert!(!app.worker_registry.serves_model_locally(worker.model_id()));
     let placed = select_single(
         &app.worker_registry,
-        policies,
-        &model,
+        &app.policy_registry,
+        worker.model_id(),
         RoutingPool::GrpcPipelineRegular,
         None,
         PlacementInputs::default(),
@@ -605,4 +579,20 @@ async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
     )
     .unwrap();
     assert!(Arc::ptr_eq(placed.worker(), &worker));
+    (app, worker)
+}
+
+#[tokio::test]
+async fn a_model_only_a_peers_worker_serves_is_placed_by_the_engine() {
+    let (app, _worker) = with_a_peers_worker(true).await;
+    assert_eq!(app.policy_registry.classic_made_or_asked(), 0);
+}
+
+#[tokio::test]
+async fn classic_a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
+    let (app, worker) = with_a_peers_worker(false).await;
+    let policies = &app.policy_registry;
+    assert!(policies.get_policy(worker.model_id()).is_none());
+    let read = policies.get_policy_or_default(worker.model_id());
+    assert!(Arc::ptr_eq(&read, &policies.get_default_policy()));
 }

@@ -4,8 +4,6 @@ use crate::routers::grpc::utils::convert_generate_input_logprobs;
 const LOGPROBS: [Option<f32>; 3] = [None, Some(-0.5), Some(-1.25)];
 const IDS: [u32; 3] = [7, 8, 9];
 
-/// The generate answer of the three prompt positions above: a null logprob
-/// for the first, then each position's logprob, and every position's id.
 fn generate_lists() -> Vec<Vec<Option<f64>>> {
     vec![
         vec![None, Some(7.0)],
@@ -14,8 +12,6 @@ fn generate_lists() -> Vec<Vec<Option<f64>>> {
     ]
 }
 
-/// A complete answer of each wire that sends prompt logprobs, the ranked
-/// candidates of every position beside them (`k` a position).
 fn completes(k: usize) -> [ProtoGenerateComplete; 3] {
     let vllm = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
         input_logprobs: Some(vllm::InputLogProbs {
@@ -95,10 +91,6 @@ fn prompt_logprobs_moved_out_read_alike_and_leave_none_behind() {
     }
 }
 
-/// Reading a complete answer's prompt logprobs into the generate answer
-/// allocates what building those lists alone allocates: the wire's lists,
-/// ranked candidates and all, are read where they stand, and moving them out
-/// of an owned answer allocates nothing.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),

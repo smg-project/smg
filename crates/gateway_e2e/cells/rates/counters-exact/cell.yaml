@@ -1,0 +1,38 @@
+shows: After a mixed run of three tenants, the limit's series read exactly the requests passed, the requests refused and the tenants counted.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: red, count: 5, headers: { x-smg-tenant-id: red } }
+  - send: { as: green, count: 2, headers: { x-smg-tenant-id: green } }
+  - send: { as: blue, count: 4, headers: { x-smg-tenant-id: blue } }
+
+expect:
+  - answers:
+      of: red
+      status: { 200: 3, 429: 2 }
+  - answers:
+      of: green
+      status: 200
+  - answers:
+      of: blue
+      status: { 200: 3, 429: 1 }
+  - received: { a: 8 }
+  # Three, two and three passed; two and one refused.
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 8
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm }
+      is: 3

@@ -1,19 +1,22 @@
-//! The counts a host reads of a monitor's polls
-//! ([`WorkerMonitor::poll_totals`]): each moves where a tick says its fact,
-//! and nowhere else.
+//! The counts a host reads of a monitor's polls ([`WorkerMonitor::poll_totals`]): each moves where
+//! a tick says its fact, and nowhere else.
 
 use std::collections::VecDeque;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::OnceCell,
+};
 
 use super::*;
 use crate::{
     common_proto::KvEventBatch,
     connection::{
-        engine::{AdminAnswer, HealthAnswer},
+        engine::{AdminAnswer, EngineConnectionCache, HealthAnswer, LoadRecordStream},
         http_client::LazyHttpClient,
     },
     load::counts::{FailureTotals, PollTotals},
+    test_support::RefusedAddress,
     worker::ProfileOptions,
 };
 
@@ -81,14 +84,11 @@ impl EngineConnection for Scripted {
         unscripted()
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         unscripted()
     }
 }
 
-/// A host's load source that never answers.
 #[derive(Debug)]
 struct NeverLoads;
 
@@ -99,8 +99,6 @@ impl LoadSource for NeverLoads {
     }
 }
 
-/// A host's connector that hands the one connection it was made with, and
-/// keeps a load source that never answers for an HTTP worker.
 #[derive(Debug)]
 struct Hands(Arc<Scripted>);
 
@@ -110,7 +108,7 @@ impl EngineConnector for Hands {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
     }
 
@@ -131,15 +129,12 @@ impl EngineConnector for Hands {
     }
 }
 
-/// A connector over a load read that follows `script`.
 fn scripted(script: impl IntoIterator<Item = Step>) -> Arc<dyn EngineConnector> {
     Arc::new(Hands(Arc::new(Scripted(Mutex::new(
         script.into_iter().collect(),
     )))))
 }
 
-/// A worker of model `a` at `url` on `mode`, of the runtime `runtime`,
-/// built with `connector`.
 fn worker_on(
     url: &str,
     mode: ConnectionMode,
@@ -161,13 +156,10 @@ fn worker_on(
     )
 }
 
-/// A worker on a connection at `url`.
 fn connected(url: &str, connector: Arc<dyn EngineConnector>) -> Arc<dyn Worker> {
     worker_on(url, ConnectionMode::Grpc, RuntimeType::Vllm, connector)
 }
 
-/// A loopback page: `/metrics` answers `status` with `body`, and every
-/// other route is absent.
 async fn spawn_page(status: StatusCode, body: &'static str) -> String {
     let app = axum::Router::new().route(
         "/metrics",
@@ -187,16 +179,6 @@ async fn spawn_page(status: StatusCode, body: &'static str) -> String {
     format!("http://{addr}")
 }
 
-/// A loopback address nothing listens at: a connect there is refused.
-async fn closed_address() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    format!("http://{}", listener.local_addr().expect("an address"))
-}
-
-/// A worker over HTTP at `url` of a runtime with no gauge table, whose host
-/// keeps no load source.
 fn no_table_worker(url: &str) -> Arc<dyn Worker> {
     worker_on(
         url,
@@ -206,9 +188,6 @@ fn no_table_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker over HTTP at `url` of `runtime`, one rank of an engine where
-/// `rank` says so, that its host built no client for and keeps no load
-/// source for: the one build of its slot fails.
 fn clientless(url: &str, runtime: RuntimeType, rank: Option<(usize, usize)>) -> Arc<dyn Worker> {
     let mut builder = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
@@ -227,15 +206,12 @@ fn clientless(url: &str, runtime: RuntimeType, rank: Option<(usize, usize)>) -> 
     Arc::new(worker)
 }
 
-/// What a cutting engine does behind the headers and half the body of a
-/// native answer: it sends no more and keeps the connection, or closes it.
 #[derive(Clone, Copy)]
 enum Cut {
     Stalls,
     Closes,
 }
 
-/// One request's head off `socket`, or nothing where the peer is gone.
 async fn request_head(socket: &mut tokio::net::TcpStream) -> Option<String> {
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -248,10 +224,6 @@ async fn request_head(socket: &mut tokio::net::TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&head).into_owned())
 }
 
-/// A loopback engine that speaks HTTP by hand. Its gateway route is absent.
-/// Its native route answers the two ranks' body whole once, and from then
-/// on sends an answer's headers and half its body, and cuts it as `cut`
-/// says. The second value is told once a half is sent.
 async fn spawn_cutting(cut: Cut) -> (String, Arc<Notify>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -297,8 +269,6 @@ async fn spawn_cutting(cut: Cut) -> (String, Arc<Notify>) {
     (format!("http://{addr}"), sent_half)
 }
 
-/// Two fetches of the same two ranks at `url` over one memo: the first
-/// finds the native route, the second reads it again.
 async fn fetch_twice(counts: &PollCounts, url: &str) {
     let memo = DashMap::new();
     let ranks = two_ranks(url);
@@ -307,31 +277,20 @@ async fn fetch_twice(counts: &PollCounts, url: &str) {
     }
 }
 
-/// One fetch of the engine that `worker` is, on its own wire.
 async fn fetch(counts: &PollCounts, worker: &Arc<dyn Worker>) {
     fetch_engine(counts, vec![Arc::clone(worker)]).await;
 }
 
-/// One fetch of the engine whose polled workers are `members`, on their
-/// wire.
 async fn fetch_engine(counts: &PollCounts, members: Vec<Arc<dyn Worker>>) {
     let memo = DashMap::new();
     let mode = *members[0].connection_mode();
     WorkerMonitor::fetch_engine_loads(members, mode, &memo, counts).await;
 }
 
-/// The two rank workers of one engine over HTTP at `url`.
 fn two_ranks(url: &str) -> Vec<Arc<dyn Worker>> {
     vec![gauge_dp_worker(url, 0, 2), gauge_dp_worker(url, 1, 2)]
 }
 
-/// A fetch over a connection that brings no report is counted by its
-/// reason, and one that brings a report counts nothing: the engine that
-/// does not implement the call, the status of a connection, any other
-/// status, the call the deadline ends, the connect that fails and the
-/// connect the deadline ends. The host's own failure is no member to ask
-/// and a worker with no client. No read over HTTP is counted, and the one
-/// answer's nameless value is the one value dropped.
 #[tokio::test(start_paused = true)]
 async fn a_fetch_over_a_connection_counts_its_failure_by_its_reason() {
     let counts = PollCounts::default();
@@ -380,14 +339,140 @@ async fn a_fetch_over_a_connection_counts_its_failure_by_its_reason() {
     assert_eq!(no_client.err(), Some(FetchFailure::Client));
 }
 
-/// A read over HTTP that brings a report counts one, off the native route,
-/// off the gauges and off a host's source alike, and the rank workers of
-/// one engine count the one read they share. One that brings none is
-/// counted by its reason: a status that is no success, a page of either
-/// family with no load gauge, an address nothing answers at, a runtime with
-/// no gauge table and no native route, a rank worker whose engine has no
-/// native route, two ranks of such an engine once, and a host's source that
-/// fails. No fetch over a connection is counted.
+fn rank_on(
+    rank: usize,
+    mode: ConnectionMode,
+    link: impl FnOnce(BasicWorkerBuilder) -> BasicWorkerBuilder,
+) -> Arc<dyn Worker> {
+    let builder = BasicWorkerBuilder::new("grpc://engine-ranks.invalid:50051")
+        .connection_mode(mode)
+        .model(ModelCard::new("a"))
+        .dp_config(rank, 2)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    Arc::new(link(builder).build())
+}
+
+fn monitor_of(
+    ranks: &[Arc<dyn Worker>],
+    mode: ConnectionMode,
+) -> (Arc<WorkerMonitor>, WorkerGroupKey) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    for rank in ranks {
+        rank.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(rank)).expect("registered");
+        liveness::on_contact_failed(rank, "before the poll");
+    }
+    let group = WorkerGroupKey {
+        model_id: "a".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: mode,
+    };
+    (monitor, group)
+}
+
+async fn poll_once(ranks: &[Arc<dyn Worker>], mode: ConnectionMode) -> Arc<WorkerMonitor> {
+    let (monitor, group) = monitor_of(ranks, mode);
+    let now = tokio::time::Instant::now().into_std();
+    poll_group_once(&monitor, &group, monitor.interval(), now).await;
+    monitor
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_asks_each_grpc_rank_over_its_own_connection() {
+    for broken in 0..2 {
+        let ranks = [0, 1].map(|rank| {
+            let answer = if rank == broken {
+                Err(tonic::Code::Unavailable)
+            } else {
+                Ok(host_answer(2))
+            };
+            rank_on(rank, ConnectionMode::Grpc, |builder| {
+                builder.engine_connector(scripted([Some(answer)]))
+            })
+        });
+        let monitor = poll_once(&ranks, ConnectionMode::Grpc).await;
+        let snapshot = monitor.load_snapshot();
+        for (rank, worker) in ranks.iter().enumerate() {
+            let runtime = worker.runtime_state().expect("runtime");
+            assert_eq!(
+                runtime.transport_failure_pending(),
+                rank == broken,
+                "rank {rank}, with the connection of rank {broken} broken"
+            );
+            let read = snapshot.get(worker.url()).map(|report| {
+                let running = |load: &SchedulerLoadSnapshot| (load.dp_rank, load.num_running_reqs);
+                report.loads.iter().map(running).collect::<Vec<_>>()
+            });
+            let own = vec![(rank as i32, 41 + 2 * rank as i32)];
+            assert_eq!(read, (rank != broken).then_some(own), "rank {rank}");
+        }
+        assert_eq!(monitor.poll_counts.totals().poll_failures.transport, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grpc_rank_that_hangs_delays_no_other_rank() {
+    let answers = || Some(Ok(host_answer(2)));
+    let scripts = [vec![], vec![answers(), answers()]];
+    let mut rank = 0..;
+    let ranks = scripts.map(|script| {
+        let rank = rank.next().expect("a rank");
+        rank_on(rank, ConnectionMode::Grpc, |builder| {
+            builder.engine_connector(scripted(script))
+        })
+    });
+    let (monitor, group) = monitor_of(&ranks, ConnectionMode::Grpc);
+    let mut open = OpenFetches::new(&monitor);
+    let tick = Duration::from_millis(100);
+    for asked in [2, 3] {
+        let now = tokio::time::Instant::now();
+        let ends = Some(now + tick);
+        poll_group(
+            &monitor,
+            &group,
+            tick,
+            now.into_std(),
+            &mut open,
+            ends,
+            None,
+        )
+        .await;
+        let snapshot = monitor.load_snapshot();
+        let sampled = snapshot.report(ranks[1].url()).map(|(_, at)| at);
+        assert_eq!(sampled, Some(now.into_std()), "rank 1 is read on this tick");
+        assert!(snapshot.get(ranks[0].url()).is_none());
+        assert_eq!(monitor.poll_totals().polls, asked, "rank 0 is asked once");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_asks_a_zmq_group_once_for_every_rank() {
+    let once = Mutex::new(VecDeque::from([Some(Ok(host_answer(2)))]));
+    let engine: Arc<dyn EngineConnection> = Arc::new(Scripted(once));
+    let shared = Arc::new(EngineConnectionCache::new(OnceCell::from(engine)));
+    let ranks = [0, 1].map(|rank| {
+        rank_on(rank, ConnectionMode::Zmq, |builder| {
+            builder.shared_engine_connection(Arc::clone(&shared))
+        })
+    });
+    let monitor = poll_once(&ranks, ConnectionMode::Zmq).await;
+    for worker in &ranks {
+        let runtime = worker.runtime_state().expect("runtime");
+        assert!(!runtime.transport_failure_pending(), "one connection");
+        assert!(monitor.load_snapshot().get(worker.url()).is_some());
+    }
+}
+
 #[tokio::test]
 async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
     let counts = PollCounts::default();
@@ -417,8 +502,8 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
     fetch(&counts, &gauge_worker(&refusing)).await;
     let bare = spawn_page(StatusCode::OK, "up 1\n").await;
     fetch(&counts, &gauge_worker(&bare)).await;
-    fetch(&counts, &gauge_worker(&closed_address().await)).await;
-    // The second family at the page with no gauge: its host keeps no source.
+    let held = RefusedAddress::reserve();
+    fetch(&counts, &gauge_worker(&held.http_url())).await;
     let second = worker_on(
         &bare,
         ConnectionMode::Http,
@@ -426,8 +511,6 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
         Arc::new(SourceConnector::default()),
     );
     fetch(&counts, &second).await;
-    // No native route and no gauges to read: no load read, and the two
-    // ranks of one engine count the one read they share.
     fetch(&counts, &no_table_worker(&gauges.url)).await;
     fetch(&counts, &gauge_dp_worker(&gauges.url, 1, 2)).await;
     fetch_engine(&counts, two_ranks(&gauges.url)).await;
@@ -450,19 +533,11 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
     assert_eq!(counts.totals().poll_failures, FailureTotals::default());
 }
 
-/// A worker with no gauges to read fails as its native read did, and has
-/// no load read only where no native route is there: a rank worker and a
-/// worker of a runtime with no gauge table, at an address nothing answers
-/// at and at an engine whose native route refuses. The rank workers of one
-/// engine count the one read they share, once. A native route that
-/// answered, and then answers a body that is no load report, is the
-/// engine's answer, and one that then closes on half a body is the
-/// transport's. A body that is no load report on a route that never
-/// answered is the engine's answer once: the route is absent from then on.
 #[tokio::test]
 async fn a_native_read_that_fails_counts_its_reason_once_an_engine() {
     let counts = PollCounts::default();
-    let closed = closed_address().await;
+    let held = RefusedAddress::reserve();
+    let closed = held.http_url();
     fetch(&counts, &gauge_dp_worker(&closed, 1, 2)).await;
     fetch(&counts, &no_table_worker(&closed)).await;
     let ranks = two_ranks(&closed);
@@ -530,11 +605,6 @@ async fn a_native_read_that_fails_counts_its_reason_once_an_engine() {
     );
 }
 
-/// A native read that fails behind its headers says nothing about its
-/// route, whether the route ever answered or not: the next fetch asks it
-/// again. The engine answers whole once, to a fetch over a memo of its own.
-/// Two fetches over a new memo then each meet half a body and a closed
-/// connection, and each is the transport's.
 #[tokio::test]
 async fn a_native_read_that_fails_leaves_a_route_that_never_answered() {
     let counts = PollCounts::default();
@@ -555,10 +625,6 @@ async fn a_native_read_that_fails_leaves_a_route_that_never_answered() {
     );
 }
 
-/// A native body that stalls behind its headers is a deadline: the
-/// request's timeout ends the body's read. The engine answers whole once,
-/// then sends half a body and no more. The clock stops once the half is
-/// sent and is moved past the timeout.
 #[tokio::test]
 async fn a_native_body_that_stalls_behind_its_headers_counts_a_deadline() {
     let counts = PollCounts::default();
@@ -585,15 +651,10 @@ async fn a_native_body_that_stalls_behind_its_headers_counts_a_deadline() {
     );
 }
 
-/// A read over HTTP the request's timeout ends is a deadline, the gauges'
-/// read and the native read of a rank worker alike, as a host's source
-/// that never answers is under the poll's own. A connector that is late to
-/// say whether it keeps a source is the host's failure.
 #[tokio::test(start_paused = true)]
 async fn a_read_over_http_that_a_timeout_ends_counts_a_deadline() {
     let counts = PollCounts::default();
-    // A listener that takes no connection: the request is sent and nothing
-    // answers it.
+    // A listener that takes no connection: the request is sent and nothing answers it.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -628,13 +689,6 @@ async fn a_read_over_http_that_a_timeout_ends_counts_a_deadline() {
     drop(listener);
 }
 
-/// A read over HTTP of a worker its host built no client for is the host's
-/// failure, whatever the worker is read by: the gauges of either family, a
-/// runtime with no gauge table, one rank of an engine, and the two ranks of
-/// one engine once. Nothing is sent, and the read is no panic. It says
-/// nothing of a route either: the second read of a worker with no gauge
-/// table, over the memo of its first, is the host's failure again, and the
-/// memo holds neither route as absent.
 #[tokio::test]
 async fn a_read_of_a_worker_with_no_client_counts_the_hosts_failure() {
     let counts = PollCounts::default();
@@ -676,9 +730,6 @@ async fn a_read_of_a_worker_with_no_client_counts_the_hosts_failure() {
     );
 }
 
-/// A group's tick reads the next worker behind one its host built no client
-/// for: the first is counted as the host's failure, and the second's engine
-/// is read once and its one row handed to the publish.
 #[tokio::test]
 async fn a_tick_reads_the_next_worker_behind_one_with_no_client() {
     let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
@@ -746,7 +797,6 @@ async fn a_poll_retracts_a_quiet_ranks_receipt_only_when_it_retracts_the_row() {
                     Some(version),
                 );
             };
-            // Another model's short poll refreshes rank 1 and says nothing about rank 2.
             poll(2, 3, start + 2 * interval, (2, 2));
             let asked = if keep { interval } else { 3 * interval };
             poll(listed, listed, start + asked, version);

@@ -88,9 +88,6 @@ fn the_table_starts_over_when_the_kept_sets_would_exceed_their_weight() {
     let _serial = SERIAL.lock().unwrap();
     let first_tools = [tool("weight_first", "kept until the budget")];
     let first = prepare_tools(&first_tools).unwrap();
-    // A set of many small values: light on the wire, heavy kept. Under the
-    // per-set cap, so a run of them fills the table's weight long before
-    // its count.
     let enum_tool = |name: &str| -> Tool {
         serde_json::from_value(json!({"type": "function", "function": {"name": name,
             "parameters": {"type": "object", "properties": {"code": {"type": "integer", "enum": (0..4000).collect::<Vec<_>>()}}}}}))
@@ -119,9 +116,6 @@ fn the_table_starts_over_when_the_kept_sets_would_exceed_their_weight() {
         !Arc::ptr_eq(&first, &prepare_tools(&first_tools).unwrap()),
         "a set the weight's restart dropped is prepared again"
     );
-    // Heavy kept, light on the wire: 12,000 one-digit numbers serialize to
-    // about 24 KiB and their key is no longer, under the key cap, and they
-    // weigh past the per-set cap.
     let heavy = [serde_json::from_value::<Tool>(json!({"type": "function", "function": {"name": "heavy",
         "parameters": {"type": "object", "properties": {"code": {"type": "integer", "enum": (0..12000).map(|i| i % 10).collect::<Vec<_>>()}}}}})).unwrap()];
     let heavy_key = key_of(&heavy).len();
@@ -143,11 +137,8 @@ fn declared(function: Value) -> Tool {
     serde_json::from_value(json!({"type": "function", "function": function})).unwrap()
 }
 
-/// A tool declared without a schema (the field absent or `null`) reaches
-/// the template with `"parameters": null` in the schema's place, as the
-/// engine's own template reads the declaration; a client's own `{}`
-/// stays `{}`. The kept sets tell the two apart: the key of a schema-less
-/// tool marks the schema absent, the key of a `{}` tool carries it.
+/// A tool declared without a schema reaches the template with `"parameters": null`, as the engine's
+/// own template reads it; a client's own `{}` stays `{}`.
 #[test]
 fn a_tool_without_a_schema_reaches_the_template_with_a_null_schema_in_its_place() {
     let _serial = SERIAL.lock().unwrap();
@@ -213,10 +204,6 @@ fn key_of(tools: &[Tool]) -> Vec<u8> {
     key
 }
 
-/// The table charges the `tojson` texts a kept set comes to hold by the
-/// length of its values' compact JSON text, which is longer than its key, not
-/// by the key's. The charge is an estimate: a text of the filter's default
-/// form carries a space behind each separator and runs a little longer.
 #[test]
 fn a_kept_set_is_charged_its_tojson_texts_by_their_compact_length() {
     let tools = [tool("charged_probe", "")];
@@ -233,10 +220,6 @@ fn a_kept_set_is_charged_its_tojson_texts_by_their_compact_length() {
     );
 }
 
-/// A tool with no schema keeps its `tojson` texts with the `null` schema in
-/// them, 18 bytes a text that the tool serialized does not hold. The table
-/// charges those bytes, so such a tool can weigh a little more than it did
-/// when its serialized bytes were the key and the charge.
 #[test]
 fn a_tool_without_a_schema_is_charged_the_null_schema_its_texts_hold() {
     let tools = [declared(json!({"name": "charged_bare"}))];
@@ -353,8 +336,6 @@ fn two_tool_sets_share_a_key_exactly_when_they_serialize_alike() {
         }
     }
 
-    // Read from another text of the same tools, the key is the same: a
-    // schema given as `null` is a schema not given.
     let absent = [declared(json!({"name": "a"}))];
     let null = [declared(json!({"name": "a", "parameters": null}))];
     assert_eq!(
@@ -365,12 +346,6 @@ fn two_tool_sets_share_a_key_exactly_when_they_serialize_alike() {
     assert_eq!(key_of(&absent), keys[1], "and it is the key of the list's");
 }
 
-/// The table's bounds were set by the serialized bytes and read the key: a
-/// key is no longer than its set serialized, whatever the set is made of
-/// (many numbers, arrays in arrays, many fields, texts at the lengths where
-/// a length takes one more byte), so a set the key bound admitted it still
-/// admits. (The weight is another matter for a tool with no schema, which is
-/// charged the `null` schema its texts hold: the test of that name above.)
 #[test]
 fn a_key_is_no_longer_than_its_tools_serialized() {
     let many_fields: Map<String, Value> = (0..300).map(|i| (format!("k{i}"), json!(i))).collect();
@@ -396,11 +371,6 @@ fn a_key_is_no_longer_than_its_tools_serialized() {
     }
 }
 
-/// A forced call's constraint is charged to the two weight bounds the table has for its sets,
-/// with its key: one byte over the set's bound or over the table's and nothing is kept or
-/// charged, a text that reaches a bound exactly is kept; the oldest of
-/// [`FORCED_CALLS_KEPT`] goes for the next and gives its weight back; one key keeps one
-/// constraint; and a set of a table that started over since keeps nothing more.
 #[test]
 fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
     let key = |parts: u8| ForcedCallKey {
@@ -408,6 +378,7 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
         compiled: false,
         one_call: parts & 1 != 0,
         reasoning_open: parts & 2 != 0,
+        model_opens_thought: false,
         thought_closed: parts & 4 != 0,
         start: GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
@@ -436,7 +407,6 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
         ..Kept::default()
     };
 
-    // The set's bound, in a table with room.
     let mut table = table_of(1_000);
     let calls = set(0);
     let room = PREPARED_TOOLS_MAX_SET_WEIGHT - 1_000 - FORCED_CALL_WEIGHT;
@@ -450,7 +420,6 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
     assert_eq!(lens(&calls), [room], "the set is at its bound");
     assert_eq!(table.weight, PREPARED_TOOLS_MAX_SET_WEIGHT);
 
-    // The table's bound, for a set with room.
     let full = PREPARED_TOOLS_KEPT_WEIGHT - FORCED_CALL_WEIGHT - 10;
     let mut table = table_of(full);
     let calls = set(0);
@@ -464,7 +433,6 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
     assert_eq!(lens(&calls), [10], "a text that reaches the table's bound");
     assert_eq!(table.weight, PREPARED_TOOLS_KEPT_WEIGHT);
 
-    // The oldest goes for the fifth and gives its weight back; a key keeps one constraint.
     let mut table = table_of(1_000);
     let calls = set(0);
     for parts in 0..5 {
@@ -481,7 +449,6 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
     );
     assert_eq!(table.weight, charged);
 
-    // A table that started over since the set was kept no longer charges the set.
     let mut later = Kept {
         generation: 1,
         ..Kept::default()
@@ -495,13 +462,13 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
     assert_eq!(later.weight, 0);
 }
 
-/// The key of a kept constraint, by whether it forces one call.
 fn forced(one_call: bool) -> ForcedCallKey {
     ForcedCallKey {
         table: Weak::new(),
         compiled: false,
         one_call,
         reasoning_open: false,
+        model_opens_thought: false,
         thought_closed: false,
         start: GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
@@ -510,7 +477,6 @@ fn forced(one_call: bool) -> ForcedCallKey {
     }
 }
 
-/// A constraint whose text is `len` bytes.
 fn constraint(len: usize) -> KeptCall {
     KeptCall {
         text: Arc::from("x".repeat(len)),
@@ -518,13 +484,10 @@ fn constraint(len: usize) -> KeptCall {
     }
 }
 
-/// What `tools` weigh kept, without a constraint.
 fn weight_of(tools: &[Tool]) -> usize {
     set_weight(key_of(tools).len(), &tool_values(tools).unwrap())
 }
 
-/// Starts the table over through its count bound, as requests do: new sets
-/// until one stands alone.
 fn start_over(tag: &str) {
     let before = PREPARED_TOOLS.read().generation;
     for i in 0..=PREPARED_TOOLS_KEPT {
@@ -537,17 +500,12 @@ fn start_over(tag: &str) {
     panic!("the table did not start over within its count bound");
 }
 
-/// A keep that keeps nothing takes no write lock, since a form that is never
-/// kept asks it on every request: beside a reader of the table, a text the
-/// set's bound refuses, a set of the table before and a key kept already all
-/// come back, where a write lock would wait for the reader to go.
 #[test]
 fn a_keep_that_keeps_nothing_waits_for_no_reader_of_the_table() {
     let _serial = SERIAL.lock().unwrap();
     let returns_beside_a_reader = |calls: &Arc<ForcedCalls>, len: usize| {
-        // A writer of a test outside this lock may queue behind the reader
-        // and hold the keep back with it: three tries tell that apart from a
-        // keep that waits for the reader itself, which fails them all.
+        // A writer of a test outside this lock may queue behind the reader and hold the keep back;
+        // three tries tell that apart from a keep that waits for the reader, which fails all three.
         (0..3).any(|_| {
             let reader = PREPARED_TOOLS.read();
             let (done, waits) = mpsc::channel();
@@ -588,10 +546,6 @@ fn a_keep_that_keeps_nothing_waits_for_no_reader_of_the_table() {
     assert_eq!(calls.kept().len(), 1);
 }
 
-/// The kept constraints give way before the table starts over: a new set
-/// that fits only without them takes their room, and the table keeps every
-/// set it held, as a table with no constraint kept does; it starts over only
-/// where the sets alone leave no room.
 #[test]
 fn the_kept_constraints_give_way_before_the_table_starts_over() {
     let _serial = SERIAL.lock().unwrap();
@@ -603,8 +557,6 @@ fn the_kept_constraints_give_way_before_the_table_starts_over() {
     assert_eq!(calls.kept().len(), 1);
     let generation = PREPARED_TOOLS.read().generation;
 
-    // The table one byte short of room for the next set, the constraint in
-    // the sum: without the constraint the set fits.
     let next_tools = [tool("edge_next", "fits where the constraint stood")];
     let next = weight_of(&next_tools);
     let full = PREPARED_TOOLS_KEPT_WEIGHT - next + 1;
@@ -625,7 +577,6 @@ fn the_kept_constraints_give_way_before_the_table_starts_over() {
         "a set the table held is the one its next request reads"
     );
 
-    // No constraint is left to give way: the sets alone leave no room.
     PREPARED_TOOLS.write().weight = PREPARED_TOOLS_KEPT_WEIGHT;
     prepare_tools(&[tool("edge_last", "starts the table over")]).unwrap();
     assert_ne!(PREPARED_TOOLS.read().generation, generation);
@@ -635,12 +586,6 @@ fn the_kept_constraints_give_way_before_the_table_starts_over() {
     );
 }
 
-/// What the preparation hands the constraints of a set it keeps: the set's
-/// own weight, so a text one byte over the set's bound is refused and one
-/// that reaches it is kept; and the table's generation, stepped where the
-/// table starts over, so a set of the table before keeps nothing more and
-/// charges the table that stands nothing. The next request of the same tools
-/// is handed those very constraints, so it reads what the first kept.
 #[test]
 fn a_kept_sets_constraints_are_handed_its_weight_and_the_tables_generation() {
     let _serial = SERIAL.lock().unwrap();
@@ -679,10 +624,6 @@ fn a_kept_sets_constraints_are_handed_its_weight_and_the_tables_generation() {
     );
 }
 
-/// The table has room for its bound from the first set it keeps to the start
-/// over, and behind it: a map that grows as it fills hashes every kept key
-/// again under the write lock, while every request with tools waits at its
-/// read.
 #[test]
 fn the_table_has_room_for_its_bound_and_never_grows() {
     let _serial = SERIAL.lock().unwrap();

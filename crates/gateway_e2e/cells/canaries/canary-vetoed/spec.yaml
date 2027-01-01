@@ -1,0 +1,23 @@
+# Only the canary profile filters out an overloaded worker. Both profiles
+# take the workers in turn among those left to them.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    filter: [not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    admission: worker_load
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }

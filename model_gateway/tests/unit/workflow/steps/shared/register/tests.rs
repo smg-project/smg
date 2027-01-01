@@ -1,5 +1,5 @@
 use openai_protocol::model_card::ModelCard;
-use smg_worker::jobs::WorkerJobAsker;
+use smg_worker::{jobs::WorkerJobAsker, labels::SHADOW_LABEL};
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -16,9 +16,6 @@ fn worker(model_id: &str) -> Arc<dyn Worker> {
     worker_at("http://worker:8080", model_id)
 }
 
-/// The registry names what a registration left in it: its own workers
-/// while they are the entries under their URLs, by id and revision, and
-/// nothing once a worker under the URL is another one.
 #[test]
 fn the_registry_names_what_a_registration_left_in_it() {
     use openai_protocol::worker::WorkerSpec;
@@ -48,7 +45,7 @@ fn the_registry_names_what_a_registration_left_in_it() {
     );
     assert_eq!(
         registered_entries(&registry, &state),
-        HashMap::from([(id.as_str().to_string(), worker.revision())]),
+        HashMap::from([(id.as_str().to_string(), Some(worker.revision()))]),
         "the registration's worker is the entry under its URL"
     );
     registry.remove(&id);
@@ -60,10 +57,60 @@ fn the_registry_names_what_a_registration_left_in_it() {
     );
 }
 
-/// A terminal state says whether its registry step landed: the step's
-/// record reads `Succeeded` once the workers are in the registry, whatever
-/// the workflow's own status became after it; no record, or a step that
-/// did not run through, means nothing landed.
+#[tokio::test]
+async fn registered_entries_keeps_same_id_rebuilds_and_excludes_fresh_ids() {
+    use openai_protocol::worker::WorkerSpec;
+    use wfaas::{WorkflowContext, WorkflowId, WorkflowInstanceId};
+
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry, workflow::steps::create_worker_workflow_data,
+    };
+    let base = "http://worker:8080";
+    let make_rank = |rank| -> Arc<dyn Worker> {
+        Arc::new(BasicWorkerBuilder::new(base).dp_config(rank, 2).build())
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(base),
+        WorkerRegistrationMode::CreateOnly,
+        app_context,
+        WorkerJobAsker::Api,
+    );
+    data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    RegisterWorkersStep
+        .execute(&mut ctx)
+        .await
+        .expect("both ranks register");
+    let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
+    let r1 = registry.get_id_by_url(&format!("{base}@1")).unwrap();
+    let state = WorkflowState::new(
+        WorkflowInstanceId::new(),
+        WorkflowId::new("worker_registration"),
+        ctx.data,
+    );
+    // Both ranks rebuilt under their acquired ids still match with no revision guard.
+    assert!(registry.replace_claiming_local(&r0, make_rank(0), 0));
+    assert!(registry.replace_claiming_local(&r1, make_rank(1), 0));
+    assert_eq!(
+        registered_entries(&registry, &state),
+        HashMap::from([
+            (r0.as_str().to_string(), None),
+            (r1.as_str().to_string(), None),
+        ])
+    );
+    // Rank 1 removed and claimed under a fresh id is excluded while rebuilt rank 0 stays.
+    registry.remove(&r1);
+    let r1_fresh = registry.register(make_rank(1)).expect("fresh owner claims");
+    assert_ne!(r1_fresh, r1);
+    assert_eq!(
+        registered_entries(&registry, &state),
+        HashMap::from([(r0.as_str().to_string(), None)])
+    );
+}
+
 #[test]
 fn a_terminal_state_says_whether_its_registry_step_landed() {
     use openai_protocol::worker::WorkerSpec;
@@ -160,12 +207,83 @@ fn upsert_replaces_the_worker_at_the_same_url() {
     )
     .unwrap();
 
-    // Replacing at the same URL keeps the worker ID stable, so callers
-    // holding the ID from the original registration stay valid.
     assert_eq!(new_id, original_id);
     assert_eq!(registry.get_id_by_url("http://worker:8080"), Some(new_id));
     assert_eq!(registry.get_by_model("replacement-model").len(), 1);
     assert!(registry.get_by_model("original-model").is_empty());
+}
+
+#[test]
+fn upsert_puts_no_live_worker_at_a_shadow_workers_address() {
+    let registry = WorkerRegistry::new();
+    let built = |url: &str| BasicWorkerBuilder::new(url).model(ModelCard::new("m"));
+    let shadow = |url: &str| built(url).label(SHADOW_LABEL, "new");
+    registry.register(Arc::new(shadow("http://alone:8000").build()));
+    let rank = shadow("http://ranks:8000").dp_config(1, 2).build();
+    registry.register(Arc::new(rank));
+
+    let upsert = |worker: BasicWorkerBuilder| {
+        let batch: [Arc<dyn Worker>; 1] = [Arc::new(worker.build())];
+        check_batch(&registry, &batch, &WorkerRegistrationMode::Upsert, None)
+    };
+    for url in ["http://alone:8000", "http://ranks:8000"] {
+        let refused = upsert(built(url));
+        assert!(
+            matches!(refused, Err(WorkflowError::StepFailed { .. })),
+            "{url}"
+        );
+        assert!(upsert(shadow(url)).is_ok(), "{url} stays in a set");
+    }
+    assert!(upsert(built("http://other:8000")).is_ok());
+}
+
+#[test]
+fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
+    let base = "http://race:8000";
+    let ranks = |shadow: bool| -> [Arc<dyn Worker>; 2] {
+        [0, 1].map(|rank| {
+            let mut built = BasicWorkerBuilder::new(base).dp_config(rank, 2);
+            if shadow {
+                built = built.label(SHADOW_LABEL, "new");
+            }
+            Arc::new(built.build()) as Arc<dyn Worker>
+        })
+    };
+    let upsert = |context: &AppContext, batch: &[Arc<dyn Worker>]| {
+        let mode = WorkerRegistrationMode::Upsert;
+        write_batch(context, batch, &mode, None, None, None).is_ok()
+    };
+    for shadow_first in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+        let (sender, receiver) = mpsc::channel();
+        let (second, other) = (ranks(!shadow_first), Arc::clone(&context));
+        registration_hold::on_after_register(&format!("{base}@0"), move || {
+            let ((begun, began), (done, end)) = (mpsc::channel(), mpsc::channel());
+            let thread = thread::spawn(move || {
+                assert!(WRITES.try_lock().is_none(), "the first batch holds it");
+                let _ = begun.send(());
+                let written = upsert(&other, &second);
+                let _ = done.send(());
+                written
+            });
+            began.recv().expect("the thread runs");
+            let waits = end.recv_timeout(Duration::from_millis(300)).is_err();
+            sender.send((thread, waits)).expect("the test listens");
+        });
+        assert!(upsert(&context, &ranks(shadow_first)));
+        let (thread, waits) = receiver.try_recv().expect("the hook ran");
+        let written = thread.join().expect("the second batch ends");
+        assert!(waits, "a batch wrote between two writes of another");
+        assert_eq!(written, !shadow_first, "no live worker replaces a shadow");
+        for worker in ranks(true) {
+            let left = registry.get_by_url(worker.url()).expect("a rank");
+            assert!(left.metadata().spec.labels.contains_key(SHADOW_LABEL));
+        }
+    }
 }
 
 #[test]
@@ -263,7 +381,6 @@ fn create_only_rejects_a_batch_that_repeats_a_url() {
 fn replace_by_id_does_not_resurrect_a_removed_worker() {
     let registry = WorkerRegistry::new();
     let original_id = registry.register(worker("original-model")).unwrap();
-    // Stands in for a DELETE that lands while the replacement workflow runs.
     assert!(registry.remove(&original_id).is_some());
 
     let result = register_worker(
@@ -280,8 +397,6 @@ fn replace_by_id_does_not_resurrect_a_removed_worker() {
 fn replace_by_id_does_not_overwrite_a_recreated_worker() {
     let registry = WorkerRegistry::new();
     let original_id = registry.register(worker("original-model")).unwrap();
-    // Stands in for DELETE + POST on the same URL while the replacement
-    // workflow runs: same URL, different worker, new ID.
     assert!(registry.remove(&original_id).is_some());
     let recreated_id = registry.register(worker("recreated-model")).unwrap();
     assert_ne!(recreated_id, original_id);
@@ -301,9 +416,6 @@ fn replace_by_id_does_not_overwrite_a_recreated_worker() {
     assert!(registry.get_by_model("replacement-model").is_empty());
 }
 
-/// A worker of `model_id` at `url` whose spec overrides the retry count,
-/// resolved against the gateway's retry settings as a registration
-/// resolves it.
 fn worker_overriding_retries(
     url: &str,
     model_id: &str,
@@ -336,18 +448,14 @@ fn worker_overriding_retries(
     )
 }
 
-/// A model reads the gateway's own retry settings again once the worker
-/// that carried a retry override is replaced by a spec without one and
-/// no other worker of the model carries one.
 #[tokio::test]
 async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
 
     let url = "http://worker:8080";
     let registry = Arc::new(WorkerRegistry::new());
-    // A gateway whose retry settings are not the default ones: the model
-    // goes back to these, not to a default.
     let mut router_config = RouterConfig::default();
+    // Off the default, so a model left with the default's retries fails the last check.
     router_config.retry.max_retries += 2;
     let app_context = app_context_for_tests(router_config, Arc::clone(&registry));
     let gateway = app_context.router_config.effective_retry_config();
@@ -357,6 +465,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &app_context,
         &[Arc::clone(&first)],
         &WorkerRegistrationMode::CreateOnly,
+        None,
         None,
         None,
     )
@@ -376,6 +485,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &replace_by_id(&id, first.revision()),
         None,
         None,
+        None,
     )
     .expect("a spec without an override replaces it");
     assert_eq!(
@@ -387,8 +497,6 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     );
 }
 
-/// The override stays while another worker of the model still carries
-/// one.
 #[tokio::test]
 async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
     use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
@@ -407,6 +515,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
             &WorkerRegistrationMode::CreateOnly,
             None,
             None,
+            None,
         )
         .expect("a worker with the override registers");
     }
@@ -416,6 +525,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
         &app_context,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
         None,
     )
@@ -429,9 +539,6 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
     );
 }
 
-/// A model whose overriding worker was removed while another of its
-/// workers stayed reads the gateway's own retry settings again at the
-/// removal.
 #[tokio::test]
 async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
     use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
@@ -450,6 +557,7 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
             &app_context,
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
+            None,
             None,
             None,
         )
@@ -504,7 +612,6 @@ fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
             .build(),
     );
 
-    // Matching live guard passes commit validation.
     check_batch(
         &registry,
         std::slice::from_ref(&guarded),
@@ -513,7 +620,6 @@ fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
     )
     .expect("live matching pool TLS guard must be accepted");
 
-    // Wrong expected digest fails closed.
     let err = check_batch(
         &registry,
         std::slice::from_ref(&guarded),
@@ -523,7 +629,6 @@ fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
     .expect_err("mismatched expected digest must fail closed");
     assert!(matches!(err, WorkflowError::StepFailed { .. }));
 
-    // Rotating the policy right before commit fails closed even for policy_v1's digest.
     tls_registry.replace(HashMap::from([(pool, Arc::clone(&policy_v2))]));
     let err = check_batch(
         &registry,

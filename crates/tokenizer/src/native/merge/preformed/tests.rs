@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap;
 
-use super::{bigram_bit, char_len, one_char, whole_char, Preformed, Raws, BIGRAM_BITS_PER_PAIR};
+use super::{
+    bigram_bit, char_len, fragment_eq, one_char, whole_char, Preformed, Raws, BIGRAM_BITS_PER_PAIR,
+};
 use crate::native::merge::MergeTable;
 
-/// What `whole_char` answers, read through `str::from_utf8`: the character
-/// its lead byte names, where those bytes are valid UTF-8.
 fn whole_char_by_from_utf8(bytes: &[u8]) -> Option<(u32, usize)> {
     let lead = *bytes.first()?;
     let len = char_len(lead);
@@ -17,14 +17,6 @@ fn whole_char_by_from_utf8(bytes: &[u8]) -> Option<(u32, usize)> {
     Some((u32::from(c), len))
 }
 
-/// Every sequence of one and two bytes and every three-byte sequence after
-/// a lead of three; after each byte from F0 to FF (the leads of four and
-/// the bytes past them), every three continuation bytes, and every second
-/// byte with the last two at ten edge values in and around the
-/// continuation range. Each decodes as `str::from_utf8` reads it, so an
-/// overlong form, a surrogate, a code point past U+10FFFF, a lead the bytes
-/// after it do not continue and a cut character are refused, and every
-/// character is taken with its length.
 #[test]
 fn a_whole_character_is_what_from_utf8_reads() {
     let edges = [0x00u8, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF];
@@ -71,7 +63,6 @@ fn a_whole_character_is_what_from_utf8_reads() {
         1 + 16 * (1 << 18) + 256 + (1 << 16) + 16 * (1 << 16) + 16 * 256 * 200,
         "{checked}"
     );
-    // The highest code point, the replacement character, planes 1 to 16.
     for c in [
         '\u{10FFFF}',
         '\u{FFFD}',
@@ -92,8 +83,6 @@ fn a_whole_character_is_what_from_utf8_reads() {
     }
 }
 
-/// `one_char` takes exactly one character: not two, not a cut one, not one
-/// with a byte after it.
 #[test]
 fn one_character_is_the_whole_of_the_bytes() {
     for (bytes, expected) in [
@@ -111,8 +100,6 @@ fn one_character_is_the_whole_of_the_bytes() {
     }
 }
 
-/// A table where `中` pre-forms (its bytes merge to its token), so that the
-/// analysis builds its tables; `中`'s id is 257.
 fn table_with_a_preformed_character() -> MergeTable {
     let mut ranks: FxHashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], u32::from(b))).collect();
     ranks.insert(vec![0xE4, 0xB8], 256);
@@ -120,7 +107,6 @@ fn table_with_a_preformed_character() -> MergeTable {
     MergeTable::from_ranks(&ranks).expect("a complete table")
 }
 
-/// The analysis of `tokens` (ids from 1,000 on) beside `中`'s own token.
 fn analysed(table: &MergeTable, tokens: &[Vec<u8>]) -> Preformed {
     let mut raws = Raws::for_tokens(tokens.len() + 1, 0);
     raws.push(257, "中".bytes().map(Some), |_| true);
@@ -132,9 +118,6 @@ fn analysed(table: &MergeTable, tokens: &[Vec<u8>]) -> Preformed {
     analysis
 }
 
-/// The bigram filter of `tokens` as `str::from_utf8` reads their characters:
-/// each distinct pair of adjacent whole characters inside one token, the
-/// filter sized by how many there are.
 fn expected_bigrams(tokens: &[Vec<u8>]) -> (usize, Vec<u64>) {
     let mut pairs = BTreeSet::new();
     for raw in std::iter::once(&"中".as_bytes().to_vec()).chain(tokens) {
@@ -174,12 +157,6 @@ fn pseudo_random(state: &mut u64) -> u64 {
     *state
 }
 
-/// Exactly `n` distinct pairs: two-character tokens over a set of ASCII
-/// and CJK characters, each pair in three tokens (alone, twice around a
-/// byte that is no character, after a cut character, where it ends the
-/// token), and every token a second time after all of them. Around a power
-/// of two the count decides the filter's size, so one pair more or fewer
-/// shows.
 #[test]
 fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
     let table = table_with_a_preformed_character();
@@ -198,17 +175,14 @@ fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
                     break 'all;
                 }
                 let pair: String = [a, b].iter().collect();
-                // Again after a byte that is no character, and after a cut
-                // one: no pair crosses either.
                 tokens.push(pair.clone().into_bytes());
                 tokens.push([pair.as_bytes(), b"\xff", pair.as_bytes()].concat());
                 tokens.push([&"中".as_bytes()[..2], pair.as_bytes()].concat());
                 made += 1;
             }
         }
-        // Every pair again after all of them: by then a pair whose
-        // repeat-table slot a later pair took is no longer there, and only
-        // the set keeps it from being counted twice.
+        // Every pair again after all of them: a pair whose repeat-table slot a later pair took
+        // is gone from the table, and only the set keeps it from being counted twice.
         tokens.extend_from_within(..);
         let analysis = analysed(&table, &tokens);
         let (count, filter) = expected_bigrams(&tokens);
@@ -222,13 +196,6 @@ fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
     }
 }
 
-/// Random tokens of characters of every UTF-8 length, of planes 1 to 16,
-/// the highest code point and the replacement character, beside sequences
-/// that are no character (overlong, surrogate, past U+10FFFF, a stray
-/// continuation, a lead that names more bytes than follow, a cut character
-/// at a token's end): the filter is the one `str::from_utf8`'s reading
-/// gives, bit for bit, at sizes past the repeat table's 4,096 slots, so
-/// pairs that share a slot and pairs found again are both on the way.
 #[test]
 fn the_filter_holds_each_pair_of_whole_characters_inside_a_token() {
     let units: Vec<Vec<u8>> = [
@@ -291,7 +258,6 @@ fn the_filter_holds_each_pair_of_whole_characters_inside_a_token() {
             let mut token = Vec::new();
             for _ in 0..len {
                 token.extend_from_slice(&units[pseudo_random(&mut state) as usize % units.len()]);
-                // A code point of the BMP or beyond, as one more unit.
                 if pseudo_random(&mut state).is_multiple_of(4) {
                     let cp = 0x80 + pseudo_random(&mut state) as u32 % 0x10_FF80;
                     if let Some(c) = char::from_u32(cp) {
@@ -311,8 +277,6 @@ fn the_filter_holds_each_pair_of_whole_characters_inside_a_token() {
     }
 }
 
-/// A pair of characters that stand in two tokens only across the border
-/// between them is no pair; one at a token's end and at its start is.
 #[test]
 fn a_pair_is_inside_one_token() {
     let table = table_with_a_preformed_character();
@@ -323,4 +287,110 @@ fn a_pair_is_inside_one_token() {
     assert_eq!(*analysis.bigrams, *filter);
     assert!(analysis.joinable(u32::from('a'), u32::from('b')));
     assert!(analysis.joinable(u32::from('d'), u32::from('文')));
+}
+
+#[test]
+fn analyse_handles_unsorted_spans_multibyte_chars_and_per_bucket_head_tail_dedup() {
+    let mut ranks: FxHashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], u32::from(b))).collect();
+    // 2-byte 'é' (C3 A9), left-first 3-byte '中' (E4 B8 + AD), right-first 3-byte '文' (E6 + 96 87),
+    // and 'ü' (C3 BC -> id 261, paired below with wrong id 262); 'ß' (C3 9F) has no merge.
+    ranks.insert("é".as_bytes().to_vec(), 256);
+    ranks.insert(vec![0xE4, 0xB8], 257);
+    ranks.insert("中".as_bytes().to_vec(), 258);
+    ranks.insert(vec![0x96, 0x87], 259);
+    ranks.insert("文".as_bytes().to_vec(), 260);
+    ranks.insert("ü".as_bytes().to_vec(), 261);
+    let table = MergeTable::from_ranks(&ranks).expect("complete multibyte table");
+
+    // Duplicate heads/tails within a bucket, shared head `b"x"` and tail `b"q"` across distinct
+    // buckets, unordered cross-split tails (`b"r"` vs `b"q"`) on '中', 'ß' (no merge) under its
+    // first byte's id, and 'ü' / alias 'é' under ids their bytes do not merge to.
+    let entries: Vec<(u32, Vec<u8>)> = vec![
+        (u32::from(0xC3u8), "ß".as_bytes().to_vec()),
+        (256, "é".as_bytes().to_vec()),
+        (258, "中".as_bytes().to_vec()),
+        (260, "文".as_bytes().to_vec()),
+        (262, "ü".as_bytes().to_vec()),
+        (263, "é".as_bytes().to_vec()),
+        (1000, vec![b'x', 0xC3]),
+        (1001, vec![b'x', 0xC3]),
+        (1002, vec![b'x', 0xE4]),
+        (1003, vec![b'x', 0xE4, 0xB8]),
+        (1004, vec![b'y', 0xE4]),
+        (1005, vec![0xA9, b'z']),
+        (1006, vec![0xA9, b'q']),
+        (1007, vec![0xA9, b'z']),
+        (1008, vec![0xB8, 0xAD, b'r']),
+        (1009, vec![0xAD, b'q']),
+        (1010, vec![0xAD, b'r']),
+    ];
+    // Distinct rules on ids 256 and 258 assign rule indices in sorted id order.
+    let build = |order: &[(u32, Vec<u8>)]| {
+        let mut raws = Raws::for_tokens(order.len(), 0);
+        for (id, bytes) in order {
+            raws.push(*id, bytes.iter().copied().map(Some), |_| true);
+        }
+        Preformed::analyse(&table, raws, &[u32::MAX; 1011])
+    };
+    let mut rev = entries.clone();
+    rev.reverse();
+    let sorted = build(&entries);
+    let unsorted = build(&rev);
+
+    assert_eq!(sorted.bmp, unsorted.bmp);
+    assert!(
+        sorted.rules == unsorted.rules,
+        "rules differ on unsorted spans"
+    );
+    assert_eq!(sorted.bigrams, unsorted.bigrams);
+
+    let e_entry = sorted.bmp[usize::from('é' as u16)];
+    let z_entry = sorted.bmp[usize::from('中' as u16)];
+    let w_entry = sorted.bmp[usize::from('文' as u16)];
+    assert_eq!(sorted.bmp[usize::from('ß' as u16)], super::NO_ENTRY);
+    assert_eq!(sorted.bmp[usize::from('ü' as u16)], super::NO_ENTRY);
+    assert_eq!(e_entry & super::ID_MASK, 256);
+    assert_eq!(z_entry & super::ID_MASK, 258);
+    assert_eq!(w_entry & super::ID_MASK, 260);
+
+    let e_rule = &sorted.rules[(e_entry >> super::ID_BITS) as usize];
+    let z_rule = &sorted.rules[(z_entry >> super::ID_BITS) as usize];
+    assert_eq!(e_rule.heads, vec![Box::<[u8]>::from(b"x".as_slice())]);
+    assert_eq!(
+        e_rule.tails,
+        vec![
+            Box::<[u8]>::from(b"q".as_slice()),
+            Box::<[u8]>::from(b"z".as_slice()),
+        ]
+    );
+    assert_eq!(
+        z_rule.heads,
+        vec![
+            Box::<[u8]>::from(b"x".as_slice()),
+            Box::<[u8]>::from(b"y".as_slice()),
+        ]
+    );
+    assert_eq!(
+        z_rule.tails,
+        vec![
+            Box::<[u8]>::from(b"q".as_slice()),
+            Box::<[u8]>::from(b"r".as_slice()),
+        ]
+    );
+}
+
+#[test]
+fn fragment_eq_checks_length_and_every_byte() {
+    for len in 0..=20usize {
+        let a: Vec<u8> = (0..len).map(|i| b'a' + (i as u8)).collect();
+        assert!(fragment_eq(&a, &a), "len {len}");
+        if len > 0 {
+            assert!(!fragment_eq(&a, &a[..len - 1]), "len {len}");
+        }
+        for pos in 0..len {
+            let mut b = a.clone();
+            b[pos] ^= 1;
+            assert!(!fragment_eq(&a, &b), "len {len} pos {pos}");
+        }
+    }
 }

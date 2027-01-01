@@ -13,6 +13,7 @@ from textwrap import dedent
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from smg.launch_router import RouterArgs, launch_router, parse_router_args
 from smg.router import Router, build_control_plane_auth_config, policy_from_str
 from smg.router_args import DOCUMENT_REPLACES
@@ -723,7 +724,10 @@ class TestPolicyDocument:
             return default + "-moved"
         if isinstance(default, (list, tuple)):
             return [*default, 1]
-        return "moved" if "str" in str(RouterArgs.__annotations__[name]) else 1
+        ann = str(RouterArgs.__annotations__[name])
+        if "bool" in ann:
+            return True
+        return "moved" if "str" in ann else 1
 
     @pytest.mark.parametrize("name", DOCUMENT_REPLACES)
     def test_the_constructor_refuses_each_setting_a_document_replaces(self, tmp_path, name):
@@ -738,22 +742,30 @@ class TestPolicyDocument:
         with pytest.raises(ValueError, match=f"these are set beside it: {name}$"):
             router.start()
 
-    def test_the_overload_thresholds_stand_beside_a_document(self, policy_document):
-        # No document names an overload threshold: the gateway builds its
-        # worker objects with the two unless the document switches its overload
-        # block off, so both stand beside a document.
+    def test_numeric_overload_flags_conflict_with_a_supplied_spec(self, policy_document):
+        # A document states its own load limits: the two thresholds off their
+        # defaults are refused beside one, by name and in the launcher's order.
         flags = ["--worker-overload-waiting-requests", "32", "--worker-overload-token-usage", "0.9"]
         path = policy_document("round_robin")
         args = parse_router_args(["--grand-central", "on", "--policy-spec", str(path), *flags])
-        assert args.options_a_document_replaces() == []
-        assert args.worker_overload_waiting_requests == 32
-        assert args.worker_overload_token_usage == pytest.approx(0.9)
-        Router.from_args(args)
-        # The native start refuses by its own copy of the list. With the two
-        # beside it the start reads the document: it ends in the document's
-        # own refusal.
-        refused = policy_document("round_robin", kind="PolicySpec")
-        self.assert_start_refusal(refused, '"PolicySpec"', *flags)
+        named = ["worker_overload_waiting_requests", "worker_overload_token_usage"]
+        assert args.options_a_document_replaces() == named
+        with pytest.raises(ValueError) as refusal:
+            Router.from_args(args)
+        assert str(refusal.value) == (
+            "A policy document replaces the routing settings, and these are set beside it: "
+            "worker_overload_waiting_requests=32, worker_overload_token_usage=0.9"
+        )
+        for name in ("worker_overload_waiting_requests", "worker_overload_token_usage"):
+            explicit_none = RouterArgs(grand_central="on", policy_spec=str(path), **{name: None})
+            assert explicit_none.options_a_document_replaces() == [name]
+            with pytest.raises(ValueError, match=f"these are set beside it: {name}$"):
+                _Router(
+                    worker_urls=[],
+                    grand_central="on",
+                    policy_spec=str(path),
+                    **{name: None},
+                ).start()
 
     def test_the_routing_options_at_their_defaults_stand_beside_a_document(self, policy_document):
         # The chart's line carries these six at their defaults on every render.
@@ -974,3 +986,155 @@ class TestTheRouterRefusesWhatTheCliRefuses:
         )
         with pytest.raises(ValueError, match=re.escape(refusal)):
             self.router(encode_policy=PolicyType.CacheAware, port=0).start()
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
+class TestGrandCentralAddressZmqRefusal:
+    """Explicit ZMQ flags (including the default 3600 timeout) and worker URLs
+    supplied beside a controller address are refused before routing-mode filtering."""
+
+    def test_explicit_default_zmq_startup_timeout_is_refused_while_omission_passes(self):
+        from smg.router import Router
+
+        with pytest.raises(ValueError, match="--zmq-startup-timeout-secs"):
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    zmq_startup_timeout_secs=3600,
+                    port=0,
+                )
+            ).start()
+
+        with pytest.raises(ValueError, match=re.escape("Invalid value for field 'port'")) as info:
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    port=0,
+                )
+            ).start()
+        assert "grand_central_address" not in str(info.value)
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"pd_disaggregation": True, "worker_urls": ["ipc:///tmp/engine.ipc"]},
+            {"epd_disaggregation": True, "worker_urls": ["ipc:///tmp/engine.ipc"]},
+            {"prefill_urls": [("ipc:///tmp/prefill.ipc", None)]},
+            {"encode_urls": [("tcp://127.0.0.1:5555", None)]},
+            {"decode_urls": ["ipc:///tmp/decode.ipc"]},
+        ],
+    )
+    def test_discarded_zmq_worker_urls_are_refused_under_controller_address(self, extra):
+        from smg.router import Router
+
+        with pytest.raises(ValueError, match=re.escape("ipc:// or tcp:// worker URL")):
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    port=0,
+                    **extra,
+                )
+            ).start()
+
+    def test_discarded_http_worker_url_is_refused_under_controller_address(self):
+        from smg.router import Router
+
+        with pytest.raises(ValueError, match="--worker-urls") as info:
+            Router.from_args(
+                RouterArgs(
+                    grand_central="on",
+                    grand_central_address="ctl:30100",
+                    pd_disaggregation=True,
+                    worker_urls=["http://worker:8000"],
+                    port=0,
+                )
+            ).start()
+        assert "ZMQ" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "inactive_urls",
+    [
+        {"encode_urls": [("tcp://127.0.0.1:5555", None)]},
+        {"worker_urls": ["ipc:///tmp/engine.ipc"]},
+    ],
+)
+def test_print_policy_spec_pd_ignores_inactive_zmq_urls_for_transport(capfd, inactive_urls):
+    """Transport selection reads only the active routing mode's URLs, so inactive
+    ZMQ URLs forwarded for controller validation do not drop HTTP PD's single-request
+    binding from --print-policy-spec."""
+    Router.from_args(
+        RouterArgs(
+            print_policy_spec=True,
+            pd_disaggregation=True,
+            enable_igw=False,
+        )
+    ).start()
+    baseline = yaml.safe_load(capfd.readouterr().out)
+
+    Router.from_args(
+        RouterArgs(
+            print_policy_spec=True,
+            pd_disaggregation=True,
+            enable_igw=False,
+            grand_central="on",
+            grand_central_address="ctl:30100",
+            **inactive_urls,
+        )
+    ).start()
+    printed = yaml.safe_load(capfd.readouterr().out)
+
+    single_bindings = [b for b in printed["bindings"] if b.get("plan") is None]
+    assert single_bindings, f"HTTP PD single-request binding dropped: {printed['bindings']}"
+    assert printed == baseline
+
+
+@pytest.mark.parametrize("backend", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize(
+    "disagg",
+    [
+        {"pd_disaggregation": True, "prefill_urls": [("ipc:///tmp/p", None)]},
+        {"epd_disaggregation": True, "encode_urls": [("ipc:///tmp/e", None)]},
+    ],
+)
+def test_provider_from_args_preserves_worker_urls_beside_disaggregation(
+    monkeypatch, backend, disagg
+):
+    """Provider mode wins over PD/EPD flags, so Router.from_args keeps its worker_urls."""
+    import smg.router as router_mod
+
+    captured = {}
+
+    def record_router(**kwargs):
+        captured.update(kwargs)
+        return _Router(**kwargs)
+
+    monkeypatch.setattr(router_mod, "_Router", record_router)
+    Router.from_args(
+        RouterArgs(
+            backend=backend,
+            worker_urls=["https://provider.example"],
+            **disagg,
+        )
+    )
+    assert captured["worker_urls"] == ["https://provider.example"]
+
+
+def test_provider_from_args_validates_worker_urls_beside_disaggregation():
+    """End-to-end Rust validation receives provider worker_urls even with --pd-disaggregation."""
+    with pytest.raises(ValueError, match="not-a-url"):
+        Router.from_args(
+            RouterArgs(
+                backend="openai",
+                worker_urls=["not-a-url"],
+                pd_disaggregation=True,
+                prefill_urls=[("ipc:///tmp/p", None)],
+                port=0,
+            )
+        ).start()

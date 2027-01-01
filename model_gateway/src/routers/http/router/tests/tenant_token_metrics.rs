@@ -1,5 +1,3 @@
-//! End-to-end HTTP router tests for opt-in per-tenant token usage metrics.
-
 use std::{
     future::Future,
     sync::{
@@ -35,6 +33,7 @@ use crate::{
     config::{PolicyConfig, RetryConfig},
     middleware::{AuthenticatedTenantId, TenantRequestMeta},
     observability::metrics::test_support::render_with_recorder,
+    routers::common::placement::tests::placing,
     tenant::TenantKey,
 };
 
@@ -43,6 +42,20 @@ fn metrics_router(workers: Vec<BasicWorker>, enabled: bool, retry_config: RetryC
     router.tenant_token_metrics_enabled = enabled;
     router.retry_config = retry_config;
     router
+}
+
+/// A router that asks the least busy of `workers` first.
+fn least_busy_router(workers: Vec<BasicWorker>, retry_config: RetryConfig) -> Router {
+    Router {
+        policy_registry: Arc::new(placing("power_of_two")),
+        ..metrics_router(workers, true, retry_config)
+    }
+}
+
+fn busy_worker(url: &str, model: &str) -> BasicWorker {
+    let worker = worker_with_model(url, model);
+    worker.increment_load();
+    worker
 }
 
 fn worker_with_model(url: &str, model: &str) -> BasicWorker {
@@ -440,7 +453,6 @@ fn client_disconnect_mid_stream_records_interrupted() {
                 sock.write_all(chunk).await.unwrap();
                 sock.write_all(b"\r\n").await.unwrap();
                 sock.flush().await.unwrap();
-                // Wait until SMG drops its upstream body stream on client disconnect.
                 let mut buf = [0u8; 16];
                 let _ = sock.read(&mut buf).await;
                 let _ = closed_tx.send(());
@@ -524,12 +536,8 @@ fn retry_after_503_counts_selected_response_once() {
             );
             let url1 = spawn_http_app(app1).await;
             let url2 = spawn_http_app(app2).await;
-            let router = metrics_router(
-                vec![
-                    worker_with_model(&url1, "m1"),
-                    worker_with_model(&url2, "m1"),
-                ],
-                true,
+            let router = least_busy_router(
+                vec![worker_with_model(&url1, "m1"), busy_worker(&url2, "m1")],
                 fast_retry_config(2),
             );
             let tenant = named_tenant("team-retry");
@@ -723,7 +731,6 @@ fn non_sse_stream_response_distinguishes_clean_unreported_from_interrupted_cut()
     );
 }
 
-/// A buffered JSON body the worker cuts after its 200 head, counting hits.
 fn cut_json_app(hits: Arc<AtomicUsize>) -> axum::Router {
     axum::Router::new().route(
         "/v1/chat/completions",
@@ -786,14 +793,14 @@ fn buffered_body_cut_after_success_head_records_interrupted_only_when_it_stands(
                     "tenant-cut-retried",
                     vec![
                         worker_with_model(&retried_cut_url, "m1"),
-                        worker_with_model(&ok_url, "m1"),
+                        busy_worker(&ok_url, "m1"),
                     ],
                     fast_retry_config(2),
                     StatusCode::OK,
                 ),
             ];
             for (tenant_name, workers, retry_config, expected_status) in cases {
-                let router = metrics_router(workers, true, retry_config);
+                let router = least_busy_router(workers, retry_config);
                 let tenant = named_tenant(tenant_name);
                 let req: ChatCompletionRequest = serde_json::from_value(json!({
                     "model": "m1",

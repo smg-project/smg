@@ -1,11 +1,3 @@
-//! The count of a request the router placed in its controller's stead
-//! (`smg_policy_placed_without_controller_total`): one where the request
-//! is handed to its worker's transport, and none where it returns ahead of
-//! that, on the typed, the streamed, the transcription and the realtime
-//! paths. Each
-//! case's gateway asks a controller whose address nothing listens at, so
-//! each ask comes back with no session.
-
 use axum::http::header::AUTHORIZATION;
 use bytes::Bytes;
 use openai_protocol::{
@@ -23,29 +15,29 @@ use smg_grand_central::{
 use smg_worker::test_support::{no_health_check, RefusedAddress};
 
 use super::{
-    tests::{plain_worker, streamed_request, streaming_router},
+    tests::{plain_worker, streamed_request, streaming_router_with_registry},
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
-    routers::{common::placement::tests::engine_on, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::placement::tests::{engine_on, engine_registry},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
-/// The way a case's request goes out.
 #[derive(Clone, Copy, Debug)]
-enum Path {
+pub(super) enum Path {
     Typed,
     Streamed,
     Transcription,
 }
 
-/// A worker that answers every route with an empty JSON object.
 #[expect(
     clippy::disallowed_methods,
     reason = "the worker serves for the length of the test"
 )]
-async fn answering_worker() -> String {
+pub(super) async fn answering_worker() -> String {
     let app =
         axum::Router::new().fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -58,10 +50,9 @@ async fn answering_worker() -> String {
     format!("http://{address}")
 }
 
-/// A router of `worker` whose engine places for a controller that gives
-/// no answer.
 fn under_no_session(worker: BasicWorker) -> (Router, LinkKeeper, RefusedAddress) {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let policies = &router.policy_registry;
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     engine_on(policies, AppliedSpec::validate(&document).expect("valid"));
@@ -74,8 +65,6 @@ fn under_no_session(worker: BasicWorker) -> (Router, LinkKeeper, RefusedAddress)
     (router, keeper, unserved)
 }
 
-/// The count the router's page reads under `no-session`: 0 where it
-/// writes none.
 fn counted(router: &Router) -> u64 {
     let mut page = String::new();
     let engine = router.policy_registry.engine().expect("an engine");
@@ -85,9 +74,7 @@ fn counted(router: &Router) -> u64 {
     count.map_or(0, |count| count.parse().expect("a count"))
 }
 
-/// One request of `path` through `router`, its audio of `content_type` on
-/// the transcription path.
-async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
+pub(super) async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
     match path {
         Path::Typed => {
             let tenant = TenantRequestMeta::new(TenantKey::new("tenant"));
@@ -128,8 +115,6 @@ async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
     }
 }
 
-/// Each path counts its request where it is sent to a worker that
-/// answers, and a transcription whose form cannot be built counts nothing.
 #[tokio::test]
 async fn a_request_counts_where_it_is_sent_and_not_where_its_form_fails() {
     for (path, content_type, expected) in [
@@ -150,8 +135,6 @@ async fn a_request_counts_where_it_is_sent_and_not_where_its_form_fails() {
     }
 }
 
-/// A worker whose pool's TLS policy turned after its client was built:
-/// the router refuses to send it anything.
 #[cfg(feature = "gateway-api")]
 fn under_a_stale_tls_policy(url: &str) -> BasicWorker {
     use std::collections::HashMap;
@@ -187,8 +170,6 @@ fn under_a_stale_tls_policy(url: &str) -> BasicWorker {
     worker
 }
 
-/// A request whose worker's transport the router refuses past its
-/// placement counts nothing, on each path.
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn a_request_its_transport_refuses_counts_nothing() {
@@ -206,8 +187,6 @@ async fn a_request_its_transport_refuses_counts_nothing() {
     }
 }
 
-/// A realtime session counts where its call goes to its worker, and not
-/// where the router refuses it for want of a credential ahead of that call.
 #[tokio::test]
 async fn a_realtime_session_counts_at_its_upstream_call_and_not_at_its_selection() {
     for (credential, expected) in [(Some("Bearer k"), 1), (None, 0)] {

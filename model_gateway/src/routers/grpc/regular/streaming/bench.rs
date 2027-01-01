@@ -1,12 +1,5 @@
-//! The stream state machines under a benchmark. A chat, completion, generate
-//! or Messages stream is driven the way the streaming tests drive theirs:
-//! over an engine stream of pre-encoded gRPC frames decoded by the client's
-//! own codec (no socket under it), writing to the bounded SSE channel a
-//! client reads from, with the bytes written as the result. The gRPC router
-//! module re-exports `EngineScript`, `StreamBench` and `ForcedChat`, the face
-//! `benches/stream_state_machines.rs`, `benches/forced_call_stream.rs` and
-//! `benches/symphony_messages_stream.rs` see; the module is compiled for the
-//! crate's test targets only.
+//! The stream state machines under a benchmark: engine streams of pre-encoded gRPC frames, decoded
+//! by the client's codec with no socket, written to the bounded SSE channel.
 
 #![expect(
     clippy::expect_used,
@@ -22,7 +15,8 @@ use http_body::Frame;
 use http_body_util::StreamBody;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
-    chat::ChatCompletionRequest, completion::CompletionRequest, profile::ProviderProfile,
+    chat::ChatCompletionRequest, common::StringOrArray, completion::CompletionRequest,
+    profile::ProviderProfile,
 };
 use prost::Message as ProstMessage;
 use serde_json::json;
@@ -45,33 +39,36 @@ use tonic::{
     transport::{server::TcpIncoming, Server},
 };
 
-use super::{character_tokenizer::CharacterTokenizer, GenerateStreamContext, StreamingProcessor};
+use super::{
+    character_tokenizer::{CharacterTokenizer, MarkerTokens},
+    GenerateStreamContext, StreamingProcessor,
+};
 use crate::routers::{
     common::sse::{sse_channel, SseReceiver},
     grpc::{
         context::DispatchMetadata,
         proto_wrapper::ProtoStream,
-        regular::symphony::{assign_for, Asks, Assignment, Forbids, Reading},
+        regular::symphony::{
+            assign_for, reasoning_open_for, Asks, Assignment, Forbids, Reading, StopRest,
+        },
         spec::{ChatResponseSpec, CompletionResponseSpec, MessagesResponseSpec},
+        utils::create_stop_decoder,
     },
 };
 
-/// The model the requests name.
 const MODEL: &str = "bench-model";
-/// The completion request's prompt (echoed by no scenario here).
 const COMPLETION_PROMPT: &str = "Say hello";
 
-/// The engine's side of one request, pre-encoded: one gRPC data frame per
-/// message, a chunk of one token per character of the text and the `stop`
-/// completion after them, read again for every iteration.
+/// The engine's side of one request, pre-encoded as one gRPC data frame per message: a one-token
+/// chunk per character, then the `stop` completion.
 pub struct EngineScript {
     frames: Vec<Bytes>,
     tokens: usize,
 }
 
 impl EngineScript {
-    /// One chunk per character of `text` (a character is a token under the
-    /// character tokenizer), then the completion of choice 0.
+    /// One chunk per character of `text` (a token under the character tokenizer), then the
+    /// completion of choice 0.
     pub fn single_tokens(text: &str) -> Self {
         let tokens = text.chars().count();
         let mut frames: Vec<Bytes> = text
@@ -82,9 +79,8 @@ impl EngineScript {
         Self { frames, tokens }
     }
 
-    /// [`Self::single_tokens`] with each chunk carrying its token's logprobs:
-    /// the sampled logprob and `candidates` ranked alternatives, the shape of
-    /// a logprobs stream's chunk on the wire.
+    /// [`Self::single_tokens`] with each chunk carrying its token's logprobs: the sampled logprob
+    /// and `candidates` ranked alternatives.
     pub fn single_tokens_with_logprobs(text: &str, candidates: u32) -> Self {
         let tokens = text.chars().count();
         let mut frames: Vec<Bytes> = text
@@ -95,13 +91,21 @@ impl EngineScript {
         Self { frames, tokens }
     }
 
-    /// The tokens of the script: its chunks, one each.
+    /// One chunk per token id of `ids`, then the completion of choice 0.
+    pub fn of_ids(ids: &[u32]) -> Self {
+        let mut frames: Vec<Bytes> = ids.iter().map(|&id| data_frame(&chunk(id))).collect();
+        frames.push(data_frame(&complete(ids.len())));
+        Self {
+            frames,
+            tokens: ids.len(),
+        }
+    }
+
+    /// The number of tokens in the script, one per chunk.
     pub fn tokens(&self) -> usize {
         self.tokens
     }
 
-    /// One reading of the script: its data frames, then the trailers that
-    /// end the stream as the engine ends a finished request.
     fn reading(&self) -> impl Stream<Item = Result<Frame<Bytes>, tonic::Status>> + Send + 'static {
         stream::iter(self.frames.clone())
             .map(|frame| Ok(Frame::data(frame)))
@@ -109,7 +113,6 @@ impl EngineScript {
     }
 }
 
-/// A chunk carrying the one token `id` of choice 0.
 fn chunk(id: u32) -> proto::GenerateResponse {
     proto::GenerateResponse {
         response: Some(GenerationEvent::Chunk(proto::GenerateStreamChunk {
@@ -121,8 +124,6 @@ fn chunk(id: u32) -> proto::GenerateResponse {
     }
 }
 
-/// [`chunk`] with the token's logprobs: the sampled logprob and `candidates`
-/// ranked alternatives (the ids after the token's, one value each).
 fn chunk_with_logprobs(id: u32, candidates: u32) -> proto::GenerateResponse {
     let value = |k: u32| -0.5 - f32::from(u8::try_from(k).unwrap_or(u8::MAX));
     proto::GenerateResponse {
@@ -143,7 +144,6 @@ fn chunk_with_logprobs(id: u32, candidates: u32) -> proto::GenerateResponse {
     }
 }
 
-/// The `stop` completion of choice 0 after `tokens` tokens.
 fn complete(tokens: usize) -> proto::GenerateResponse {
     proto::GenerateResponse {
         response: Some(GenerationEvent::Complete(proto::GenerateComplete {
@@ -156,7 +156,6 @@ fn complete(tokens: usize) -> proto::GenerateResponse {
     }
 }
 
-/// One length-prefixed gRPC data frame carrying `message`.
 fn data_frame<M: ProstMessage>(message: &M) -> Bytes {
     let encoded = message.encode_to_vec();
     let mut frame = Vec::with_capacity(encoded.len() + 5);
@@ -166,17 +165,14 @@ fn data_frame<M: ProstMessage>(message: &M) -> Bytes {
     Bytes::from(frame)
 }
 
-/// The trailers that end a gRPC response with the status OK.
 fn trailers_frame() -> Frame<Bytes> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static("0"));
     Frame::trailers(trailers)
 }
 
-/// A chat request whose `tool_choice` forces a call, read as the gateway reads
-/// it under the JSON schema of a forced call: the
-/// request, its model's table and the prompt's tail, and the response's spec
-/// with the reader the gateway assigns (`assign_for`, the regular router's).
+/// A chat request whose `tool_choice` forces a call, with its model's table and the response spec
+/// carrying the reader the gateway assigns.
 pub struct ForcedChat {
     request: ChatCompletionRequest,
     table: Table,
@@ -186,15 +182,13 @@ pub struct ForcedChat {
 }
 
 impl ForcedChat {
-    /// The request on a model whose table reads a thought (Qwen3), the
-    /// reasoning separated: `tool_choice` names the declared function when
-    /// `named` and requires a call otherwise.
+    /// The forced-call request on a model whose table reads a thought (Qwen3), reasoning separated.
     pub fn on_a_thought_table(named: bool) -> Self {
         Self::new(Table::Qwen3, "<|im_start|>assistant\n", named, true)
     }
 
-    /// The same request on a model whose table reads no thought (Llama 4),
-    /// which separates none.
+    /// The forced-call request on a model whose table reads no thought (Llama 4); no reasoning is
+    /// separated.
     pub fn on_a_plain_table(named: bool) -> Self {
         Self::new(
             Table::Llama4,
@@ -222,8 +216,6 @@ impl ForcedChat {
             }}]
         }))
         .expect("a chat request");
-        // The named function's parameter schema,
-        // or the root of a required call's list.
         let schema = if named {
             r#"{"type":"object","properties":{"q":{"type":"string"}}}"#
         } else {
@@ -240,8 +232,7 @@ impl ForcedChat {
         forced
     }
 
-    /// The gateway's assignment of the response's reader, which request
-    /// building asks once per request: whether a table reads the response.
+    /// Whether the gateway assigns this model's table as the response's reader.
     pub fn assign(&self) -> bool {
         self.assignment().table() == self.table.name()
     }
@@ -255,6 +246,82 @@ impl ForcedChat {
             ProviderProfile::for_model(MODEL),
             || GrammarStart::Unknown,
         )
+    }
+}
+
+/// A streamed chat request on a model that thinks (Qwen3) with its `stop` strings, as the gateway
+/// prepares it.
+pub struct StoppedChat {
+    spec: ChatResponseSpec,
+    stop: Option<StringOrArray>,
+    tokenizer: Arc<dyn Tokenizer>,
+}
+
+impl StoppedChat {
+    /// With no `stops` the request carries no `stop` at all.
+    pub fn new(stops: &[&str]) -> Self {
+        Self::prepared(stops, true)
+    }
+
+    /// [`Self::new`] with thinking switched off, which leaves its stops unrested.
+    pub fn without_thinking(stops: &[&str]) -> Self {
+        Self::prepared(stops, false)
+    }
+
+    fn prepared(stops: &[&str], thinking: bool) -> Self {
+        const PROMPT: &str = "<|im_start|>assistant\n";
+        let mut request = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": true,
+            "separate_reasoning": true
+        });
+        if !stops.is_empty() {
+            request["stop"] = json!(stops);
+        }
+        let request: ChatCompletionRequest =
+            serde_json::from_value(request).expect("a chat request");
+        let stop = request.stop.clone();
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MarkerTokens::new(["<think>", "</think>"]));
+        let format = Arc::new(qwen3(CallSyntax::Json));
+        let read = Reading(Arc::clone(&format), false);
+        let mut spec = ChatResponseSpec::from(&request);
+        spec.symphony = Assignment {
+            format,
+            prompt: PROMPT.to_string(),
+            forbids_calls: Forbids::Nothing,
+            past_the_end: false,
+            forcing: None,
+            opener: None,
+            forced_ids: None,
+            json_answer: false,
+            fold_reasoning: false,
+            span: tracing::Span::none(),
+            marked: None,
+        };
+        spec.stop_rest = StopRest::prepare(
+            Some(&read),
+            Some(reasoning_open_for(&read, PROMPT, false)),
+            || !thinking,
+            true,
+            PROMPT,
+            false,
+            &create_stop_decoder(&tokenizer, stop.as_ref(), None, false, false, false),
+        );
+        Self {
+            spec,
+            stop,
+            tokenizer,
+        }
+    }
+
+    pub fn rests(&self) -> bool {
+        self.spec.stop_rest.is_some()
+    }
+
+    pub fn script(&self, text: &str) -> EngineScript {
+        let encoding = self.tokenizer.encode(text, false).expect("token ids");
+        EngineScript::of_ids(encoding.token_ids())
     }
 }
 
@@ -273,7 +340,6 @@ pub struct StreamBench {
 }
 
 impl StreamBench {
-    /// Start the peer and build the drivers.
     pub async fn start() -> Self {
         let (url, peer) = loopback_peer().await;
         let client = VllmEngineClient::connect(&url)
@@ -299,14 +365,12 @@ impl StreamBench {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: tracing::Span::none(),
             marked: None,
         };
         let mut chat_symphony = chat;
         chat_symphony.symphony = qwen3_assignment();
-        // The plain chat stream asking for the tokens' logprobs with five
-        // candidates each: no tools and no reasoning split, so every token
-        // goes out as a bare text delta carrying them.
         let logprobs_request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": MODEL,
             "messages": [{"role": "user", "content": "Hello"}],
@@ -316,8 +380,6 @@ impl StreamBench {
         }))
         .expect("a chat request with logprobs");
         let chat_logprobs = ChatResponseSpec::from(&logprobs_request);
-        // The same stream under Symphony's Qwen3 table: every token goes out
-        // as a text event of the step, which carries its logprobs.
         let mut chat_symphony_logprobs = chat_logprobs.clone();
         chat_symphony_logprobs.symphony = qwen3_assignment();
         let completion_request: CompletionRequest = serde_json::from_value(json!({
@@ -360,23 +422,46 @@ impl StreamBench {
         self.chat_under(&self.chat_symphony, script).await
     }
 
-    /// The response stream of a chat request that forces a call, under the
-    /// reader the gateway assigns it: the bytes written.
+    /// A chat stream of a request that forces a call, under the reader the gateway assigns: the
+    /// bytes written.
     pub async fn chat_forced(&self, forced: &ForcedChat, script: &EngineScript) -> usize {
         self.chat_under(&forced.spec, script).await
     }
 
-    /// A plain chat stream asking for the tokens' logprobs with five
-    /// candidates each (a script of [`EngineScript::single_tokens_with_logprobs`]):
-    /// the bytes written.
+    /// A plain chat stream asking for logprobs with five candidates each (script from
+    /// [`EngineScript::single_tokens_with_logprobs`]): the bytes written.
     pub async fn chat_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_logprobs, script).await
     }
 
-    /// [`Self::chat_logprobs`] under Symphony's Qwen3 table (the step writer's
-    /// path): the bytes written.
+    /// [`Self::chat_logprobs`] under Symphony's Qwen3 table: the bytes written.
     pub async fn chat_symphony_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_symphony_logprobs, script).await
+    }
+
+    /// A chat stream of a request with stop strings, decoded with its vocabulary: the bytes written.
+    pub async fn chat_stopped(&self, chat: &StoppedChat, script: &EngineScript) -> usize {
+        let stream = self.engine_stream(script);
+        let (tx, rx) = sse_channel();
+        let driven = async {
+            let result = self
+                .processor
+                .process_streaming_chunks(
+                    stream,
+                    dispatch("chatcmpl-bench"),
+                    Arc::clone(&chat.tokenizer),
+                    (chat.stop.clone(), None, false, false, false),
+                    chat.spec.clone(),
+                    &tx,
+                    None,
+                )
+                .await;
+            drop(tx);
+            result
+        };
+        let (result, bytes) = tokio::join!(driven, drain(rx));
+        assert!(result.is_ok(), "the chat stream failed: {result:?}");
+        bytes
     }
 
     /// The tokenizer the streams decode with (a character is a token).
@@ -446,6 +531,7 @@ impl StreamBench {
             model: MODEL.to_string(),
             expected_choices: 1,
             dispatch_wait: None,
+            selection: None,
         };
         let (tx, rx) = sse_channel();
         let driven = async {
@@ -465,14 +551,12 @@ impl StreamBench {
         bytes
     }
 
-    /// A plain Messages stream with thinking requested:
-    /// the bytes written.
+    /// A plain Messages stream with thinking requested: the bytes written.
     pub async fn messages(&self, script: &EngineScript) -> usize {
         self.messages_under(&self.messages, script).await
     }
 
-    /// A Messages stream with thinking requested, under Symphony's Qwen3
-    /// table: the bytes written.
+    /// [`Self::messages`] under Symphony's Qwen3 table: the bytes written.
     pub async fn messages_symphony(&self, script: &EngineScript) -> usize {
         self.messages_under(&self.messages_symphony, script).await
     }
@@ -501,9 +585,7 @@ impl StreamBench {
         bytes
     }
 
-    /// The engine stream of one reading of `script`: decoded by the client's
-    /// codec from the pre-encoded frames, owned against the peer and never
-    /// dispatched to it, so dropping it aborts nothing.
+    /// Never dispatched to the peer, so dropping it aborts nothing.
     fn engine_stream(&self, script: &EngineScript) -> ProtoStream {
         let mut codec =
             SizedProstCodec::<proto::GenerateResponse, Box<proto::GenerateResponse>>::default();
@@ -526,17 +608,16 @@ impl Drop for StreamBench {
     }
 }
 
-/// The dispatch of a benchmark request.
 fn dispatch(request_id: &str) -> DispatchMetadata {
     DispatchMetadata {
         request_id: request_id.to_string(),
         model: MODEL.to_string(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     }
 }
 
-/// The bytes the client's side reads until the sender is dropped.
 async fn drain(mut rx: SseReceiver) -> usize {
     let mut bytes = 0;
     while let Some(frame) = rx.recv().await {
@@ -545,9 +626,8 @@ async fn drain(mut rx: SseReceiver) -> usize {
     bytes
 }
 
-/// A loopback peer speaking HTTP/2 with no service behind it: what the
-/// client connects to, so the engine streams have an owner. It serves until
-/// the bench drops it.
+/// A loopback HTTP/2 peer with no service behind it, for the client to connect to so the
+/// engine streams have an owner. It serves until the bench drops it.
 #[expect(
     clippy::disallowed_methods,
     reason = "the peer's task is aborted with the bench that owns it; nothing waits for it"

@@ -1,16 +1,5 @@
-//! The case of an encode request that names its profile
-//! ([`InProcess::place_overriding`]): the name speaks for its pair's two
-//! sides, and the encode side stays the binding's.
-
 use super::*;
 
-/// An encode request that names its profile is decided by that profile on
-/// its pair's two sides. Its encoders are picked by the binding's own
-/// encode side: one name says nothing of a request's items. Here each of
-/// the binding's three sides takes the first worker of its list, and the
-/// named profile takes turns. The named request's pair moves with the
-/// turns, and each of its items stays on the first encoder. So does a
-/// request of the same lists that carries no item.
 #[test]
 fn an_encode_request_that_names_its_profile_keeps_the_bindings_encode_side() {
     let text = r#"{
@@ -37,9 +26,6 @@ fn an_encode_request_that_names_its_profile_keeps_the_bindings_encode_side() {
         ..EncodeItems::default()
     };
     let said: Said<'_> = (&[PLAIN; 3], &[1; 3]);
-    // A named request that is the first to ask three lists reads each
-    // under the spec in force first, the encoders' too: that spec's value
-    // is the first a list's cell took.
     let fresh = Three::of([3, 3, 3], |_, _| false);
     let first = engine.place_overriding(&asking(fresh.lists(said), items), b"turns");
     assert!(first.is_ok(), "a placement under the name");

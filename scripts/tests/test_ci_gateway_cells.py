@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "pr-test-rust.yml"
 
 JOB_IF = (
-    "always() && !cancelled() && needs.detect-changes.result == 'success' && ("
+    "always() && !cancelled()"
+    " && (github.event_name != 'push' || github.ref_name != 'main')"
+    " && needs.detect-changes.result == 'success' && ("
     " github.event_name != 'pull_request'"
     " || needs.detect-changes.outputs.gateway-cells == 'true'"
     " || contains(github.event.pull_request.labels.*.name, 'ci:full') )"
@@ -69,6 +71,14 @@ EXPECTED = {
     "harness exit 0": ("success", "success", (), False, False, True),
     "harness exit 1": ("failure", "success", (CELLS,), True, True, True),
     "harness exit 2": ("failure", "failure", ("the harness exited 2", TAIL), False, True, True),
+    "harness exit 3": (
+        "failure",
+        "failure",
+        ("Bed cleanup failed after the run: the harness exited 3", TAIL),
+        False,
+        True,
+        True,
+    ),
     "harness exit 101": ("failure", "failure", ("the harness exited 101", TAIL), False, True, True),
     "log file unwritable, harness 0": ("failure", "failure", (NO_LOG,), False, True, True),
     "log file unwritable, harness 1": ("failure", "failure", (NO_LOG,), False, True, True),
@@ -84,6 +94,7 @@ EXPECTED = {
 CODES = {
     "harness exit 0": 0,
     "harness exit 2": 2,
+    "harness exit 3": 3,
     "harness exit 101": 101,
     "log file unwritable, harness 0": 0,
 }
@@ -111,8 +122,23 @@ def step(name):
     return next(s for s in job()["steps"] if s.get("name") == name)
 
 
-def job_runs(event, matched, labelled, detect_changes="success"):
-    return detect_changes == "success" and (event != "pull_request" or matched or labelled)
+def job_runs(event, matched, labelled, detect_changes="success", ref_name="release/1.2"):
+    expr = " ".join(job()["if"].split())
+    py = (
+        expr.replace("always()", "True")
+        .replace("!cancelled()", "True")
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("needs.detect-changes.result", repr(detect_changes))
+        .replace("needs.detect-changes.outputs.gateway-cells", repr("true" if matched else "false"))
+        .replace(
+            "github.event.pull_request.labels.*.name",
+            repr(["ci:full"] if labelled else []),
+        )
+        .replace("github.event_name", repr(event))
+        .replace("github.ref_name", repr(ref_name))
+    )
+    return bool(eval(py, {"__builtins__": {}}, {"contains": lambda h, n: n in h}))
 
 
 def workspace(tmp_path, code, with_scripts=True):
@@ -221,10 +247,11 @@ def test_the_filter_starts_the_job_on_the_crates_and_the_script_alone():
         assert not filters.filter_matches(patterns, path), path
 
 
-def test_the_job_runs_on_every_event_but_an_unmatched_unlabelled_pull_request():
+def test_the_job_runs_on_every_event_except_main_push_and_unmatched_pr():
     for event, matched, labelled in EVENTS.values():
         assert job_runs(event, matched, labelled)
     assert not job_runs("pull_request", False, False)
+    assert not job_runs("push", False, False, ref_name="main")
     assert not job_runs("schedule", False, False, detect_changes="failure")
 
 
@@ -254,6 +281,8 @@ BOTH = {
     (2, 0): (2, False),
     (101, 0): (101, False),
     (1, 2): (2, True),
+    (0, 3): (3, True),
+    (1, 3): (3, True),
     (0, 101): (101, True),
 }
 
@@ -280,3 +309,29 @@ def test_the_run_step_runs_the_documents_and_the_cells_and_reports_the_worse(tmp
         calls = harness.with_name("gateway-e2e.calls").read_text()
         ran = f"documents --out {out}/documents\n" + (f"run --out {out}\n" if cells_ran else "")
         assert calls == ran, label
+
+
+def test_exit_3_summary_keeps_earlier_cell_failures_past_the_tail(tmp_path):
+    (tmp_path / "scripts").symlink_to(REPO / "scripts")
+    out = tmp_path / "gateway-e2e-run"
+    passing = "".join(f"ok   plans/p{i:02d} (0.1 s)\n" for i in range(25))
+    cleanup = (
+        "26 cells: 25 passed, 1 failed\n"
+        "gateway-e2e: failed to clean up every bed program:\n"
+        "gateway (pid 123): timed out waiting for child to exit\n"
+        f"the run folder is kept: {out}\n"
+    )
+    (tmp_path / "gateway-e2e-run.txt").write_text(
+        "FAIL plans/a (1.0 s)\n     - `burst`: a read that did not hold\n" + passing + cleanup
+    )
+    (tmp_path / "gateway-e2e-run.status").write_text("harness=3\nlog=0\noutput=written\n")
+    summary = tmp_path / "summary"
+    result = step_run(tmp_path, SUMMARY, {"CELLS_OUTCOME": "failure"}, tmp_path / "output", summary)
+    assert result.returncode == 0, result.stderr
+    text = summary.read_text()
+    assert "Bed cleanup failed after the run: the harness exited 3." in text
+    assert "FAIL plans/a (1.0 s)" in text
+    assert "     - `burst`: a read that did not hold" in text
+    assert "26 cells: 25 passed, 1 failed" in text
+    assert "gateway (pid 123): timed out waiting for child to exit" in text
+    assert f"the run folder is kept: {out}" in text

@@ -1,5 +1,8 @@
 """The committed runner values keep API keys in the key-proxy sidecar only, and privilege in dind only."""
 
+import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -250,7 +253,59 @@ def test_the_review_set_runs_the_cpu_sets_key_proxy_without_the_xai_key():
     assert volume == next(v for v in cpu["volumes"] if v["name"] == "codex-github-app")
 
 
-def test_the_gpu_render_check_leaves_the_review_set_alone():
-    # check-runner-values.sh renders every other values file over the GPU base
-    script = (RESOURCES / "check-runner-values.sh").read_text()
-    assert "*-review.yaml" in script
+def test_the_gpu_render_check_renders_only_the_repository_gpu_overlays(tmp_path, monkeypatch):
+    helm = tmp_path / "helm"
+    helm.write_text("#!/bin/sh\n")
+    helm.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("CHART", str(tmp_path))
+    output = subprocess.check_output([RESOURCES / "check-runner-values.sh"], text=True)
+    assert [line.split(":")[0] for line in output.splitlines()] == [
+        "1-gpu-h100",
+        "2-gpu-h100",
+        "4-gpu-h100",
+    ]
+    refused = subprocess.run(
+        [RESOURCES / "check-runner-values.sh", "smg-org-2-gpu-h100"], capture_output=True, text=True
+    )
+    assert refused.returncode == 2 and refused.stdout == ""
+
+
+# Organization sets: the matching repository set's values plus an overlay with both bounds.
+ORGANIZATION_OVERLAYS = {
+    "smg-org-ci-cpu": {"minRunners": 4, "maxRunners": 80},
+    "smg-org-review": {"minRunners": 4, "maxRunners": 32},
+    "smg-org-1-gpu-h100": {"minRunners": 0, "maxRunners": 20},
+    "smg-org-2-gpu-h100": {"minRunners": 0, "maxRunners": 8},
+    "smg-org-4-gpu-h100": {"minRunners": 0, "maxRunners": 5},
+}
+
+
+@pytest.mark.parametrize("name", ORGANIZATION_OVERLAYS)
+def test_organization_overlays_change_only_registration_and_bounds(name):
+    overlay = yaml.safe_load((RESOURCES / f"runner-values-{name}.yaml").read_text())
+    assert overlay == {
+        "githubConfigUrl": "https://github.com/smg-project",
+        "runnerGroup": "smg-cpu",
+        "runnerScaleSetName": name,
+        **ORGANIZATION_OVERLAYS[name],
+    }
+
+
+def test_every_organization_overlay_is_checked():
+    names = {p.name for p in RESOURCES.glob("runner-values-smg-org-*.yaml")}
+    assert names == {f"runner-values-{name}.yaml" for name in ORGANIZATION_OVERLAYS}
+
+
+def test_the_health_monitor_watches_every_organization_set():
+    # A set the monitor does not list gets no Failed-runner count and no queue alert.
+    spec = importlib.util.spec_from_file_location(
+        "ci_node_health_for_policy", RESOURCES.parent / "ci_node_health.py"
+    )
+    monitor = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(monitor)
+    assert set(ORGANIZATION_OVERLAYS) == set(monitor.ORGANIZATION_RUNNER_POOLS)
+    gpu_sets = {name for name in ORGANIZATION_OVERLAYS if name.endswith("-h100")}
+    assert gpu_sets == set(monitor.ORGANIZATION_H100_LABELS)
+    # The queue alerts filter jobs by H100_LABELS, not by the organization tuple.
+    assert gpu_sets == set(monitor.H100_LABELS).intersection(ORGANIZATION_OVERLAYS)

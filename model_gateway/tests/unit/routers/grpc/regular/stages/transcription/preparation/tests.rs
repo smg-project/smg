@@ -84,7 +84,6 @@ fn transcription_chat_defaults_to_greedy_whole_file_decoding() {
     assert!(!chat.continue_final_message);
     assert!(!chat.stream);
     assert_eq!(chat.n, Some(1));
-    // No prompt and no language: just the audio user turn.
     assert_eq!(chat.messages.len(), 1);
 }
 
@@ -109,8 +108,6 @@ fn maps_family_validation_errors_to_gateway_codes() {
     );
 }
 
-/// A language the family does not transcribe is the client's to fix: the stage writes one
-/// WARN and marks the answer, and no ERROR.
 #[test]
 fn an_unsupported_language_is_one_warn_and_marked() {
     let mut body = transcription_request();
@@ -130,8 +127,6 @@ fn an_unsupported_language_is_one_warn_and_marked() {
     );
 }
 
-/// A family with an instruction sends it ahead of the audio in the user turn, with its
-/// template flags; a family without one sends the audio alone and no flags.
 #[test]
 fn the_audio_goes_ahead_of_the_instruction_with_the_template_flags() {
     let mut body = TranscriptionRequest {
@@ -194,9 +189,6 @@ fn the_audio_goes_ahead_of_the_instruction_in_the_string_of_the_family() {
     let mut tokens = PlaceholderTokens::default();
     tokens.insert(Modality::Audio, "<|audio|>".to_string());
 
-    // The family's template takes one string a message, in the order its
-    // processor spec keeps (as authored), and moves a leading anchor behind
-    // the text with one space; an anchor behind the text keeps the newline.
     let messages = process_content_format_with_order(
         &chat.messages,
         ChatTemplateContentFormat::String,
@@ -207,4 +199,112 @@ fn the_audio_goes_ahead_of_the_instruction_in_the_string_of_the_family() {
 
     let instruction = claimed.instruction().unwrap();
     assert_eq!(messages[0]["content"], format!("<|audio|>\n{instruction}"));
+}
+
+use std::cell::RefCell;
+
+use tokio::sync::oneshot;
+
+type PresenceGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+tokio::task_local! {
+    static AFTER_PRESENCE: RefCell<Option<PresenceGate>>;
+}
+
+pub(super) async fn after_presence_check() {
+    let pair = AFTER_PRESENCE
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some((entered, release)) = pair {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+}
+
+#[tokio::test]
+async fn removing_last_worker_between_presence_check_and_family_lookup_returns_not_found() {
+    use std::sync::Arc;
+
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer, TokenizerRegistry};
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, RuntimeType, WorkerType},
+    };
+    use smg_worker::identity::basic::ConnectionMode;
+
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            context::{RequestType, SharedComponents},
+            regular::symphony::template::Templates,
+        },
+    };
+
+    const MODEL: &str = "asr-prod";
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9901")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(MODEL))
+        .label("model_path", "/models/qwen3_asr_1.7b")
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    let worker_id = worker_registry.register(Arc::new(worker)).unwrap();
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+    tokenizer_registry
+        .load(MODEL, MODEL, "test", || async move { Ok(tok) })
+        .await
+        .unwrap();
+
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+        tokenizer_registry,
+        worker_registry: Arc::clone(&worker_registry),
+        parser_resolver: utils::ParserResolver::disabled(),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+    let body = TranscriptionRequest {
+        model: MODEL.to_string(),
+        ..Default::default()
+    };
+    let mut ctx = RequestType::Transcription {
+        request: Arc::new(body),
+        audio: Arc::new(wav_file()),
+    }
+    .resolved(None, MODEL.to_string(), components);
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (stage_res, ()) = tokio::join!(
+        AFTER_PRESENCE.scope(
+            RefCell::new(Some((entered_tx, release_rx))),
+            TranscriptionPreparationStage.execute(&mut ctx),
+        ),
+        async {
+            entered_rx
+                .await
+                .expect("stage reached gate after canonical lookup");
+            worker_registry
+                .remove(&worker_id)
+                .expect("remove last worker");
+            release_tx.send(()).expect("release stage");
+        }
+    );
+
+    let err = stage_res.expect_err("removed model must not succeed");
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        error::extract_error_code_from_response(&err),
+        "model_not_found"
+    );
 }

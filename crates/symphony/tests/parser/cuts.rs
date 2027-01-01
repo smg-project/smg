@@ -1,8 +1,3 @@
-//! A call the stream cuts short says so on every call syntax. The shaped syntax (tagged
-//! parameters under an invoke tag) marks the cut as the tagged and JSON syntaxes mark theirs:
-//! `Malformed` with `UnterminatedRegion` before the call's end, its text the bytes of a parameter
-//! the cut left open, never dropped as wrapping.
-
 use openai_protocol::common::{Function, Tool};
 use serde_json::json;
 use symphony::{
@@ -12,7 +7,6 @@ use symphony::{
 
 use crate::common::{delta, prompt};
 
-/// The one declared tool of the reproduction: two string parameters.
 fn save_note() -> Vec<Tool> {
     vec![Tool {
         tool_type: "function".to_string(),
@@ -31,7 +25,6 @@ fn save_note() -> Vec<Tool> {
 
 #[test]
 fn a_shaped_call_the_stream_cuts_short_is_marked_cut_before_its_end() {
-    // The events of `text` read whole after an empty prompt, the stream ended by a length stop.
     let events_of = |text: &str| -> Vec<Event<'static>> {
         let mut engine = Engine::new(Table::MuseSpark.format(), Declared::of(&save_note()));
         let mut out = Events::new();

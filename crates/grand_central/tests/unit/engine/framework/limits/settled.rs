@@ -1,32 +1,22 @@
-//! A limit by kind at the ends of a retry that states no size, and the
-//! spending of each kind that a successor keeps.
-
 use super::*;
 
-/// A limit by admission in `enforce` that fills one of each amount again
-/// in each microsecond, so the cases' refills are whole numbers.
 fn every_kind() -> [Limit; 1] {
     let a_micro = Some(60_000_000);
     let limit = Limit::new(RateLimitBy::Admission, a_micro, a_micro, 1.0);
     [limit.with_kinds([a_micro; 4], 1.0).enforcing(true)]
 }
 
-/// What the one counter of a limit by admission has spent of each amount,
-/// in the order of [`AMOUNTS`].
 fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
 
-/// The first decision, at `now`, of a body of `tokens` tokens with
-/// `cached` of them estimated as held in a cache.
 fn estimated(limits: &[Limit], tokens: u32, cached: u32, now: u64) -> Charged {
     let held = Held::of(tokens, cached);
     let passed = judge_estimated(limits, NOBODY, held, now, |_| ()).expect("the limits have room");
     Charged::first(limits, 0, passed, NOBODY, tokens).holding(held.cached())
 }
 
-/// The good end at `now` of `word`, stating its prompt, the cached part
-/// of it and its output.
+/// The good end at `now` of `word`, stating its prompt, the cached part of it and its output.
 fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     let (tokens_in, tokens_cached, tokens_out) = counts;
     let counts = EndCounts {
@@ -34,7 +24,7 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
         tokens_out,
         tokens_cached,
     };
-    true_up(limits, true, word, counts, || now);
+    true_up(limits, true, word, counts, false, || now);
 }
 
 #[test]
@@ -53,7 +43,6 @@ fn a_retry_that_states_no_size_moves_only_the_output_in_each_kind() {
 }
 
 #[test]
-#[ignore = "finding: a retry that states no size tells no prompt token to the tokens series"]
 fn a_retry_that_states_no_size_tells_its_prompts_tokens_at_its_good_end() {
     let limits = every_kind();
     let _first = estimated(&limits, 60, 40, MINUTE);
@@ -69,6 +58,20 @@ fn a_retry_that_states_no_size_tells_its_prompts_tokens_at_its_good_end() {
         limits[0].read().told,
         Some([60, 100, 20]),
         "an end with no output tells its prompt too"
+    );
+}
+
+#[test]
+fn a_retry_that_states_no_size_and_ends_with_no_output_moves_no_budget() {
+    let limits = every_kind();
+    let _first = estimated(&limits, 60, 40, MINUTE);
+    let charged = spent(&limits[0]);
+    let retry = Charged::again(&limits, 0, NOBODY, 0, false);
+    ended(&limits, retry, (80, 50, 0), MINUTE);
+    assert_eq!(
+        spent(&limits[0]),
+        charged,
+        "the first charge stands in every budget"
     );
 }
 

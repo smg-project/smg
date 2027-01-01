@@ -1,22 +1,4 @@
-//! T6 measures one cache-aware `select_worker` decision, including hashing, lookup and selection.
-//! Criterion samples single decisions. The sustained run reports latency percentiles in µs for
-//! decisions, hashing and (for the chain index) lookup including hashing. Pin one core per loop
-//! outside the measurement set.
-//!
-//! `taskset -c 100 cargo bench -p smg --features test-util --bench kv_index_decision`
-//!
-//! Each run produces one row. `T6_HYBRID` and `T6_FEED` default to off.
-//! - `T6_WORKERS=128`, `T6_BLOCKS_PER_WORKER=8192`. The KV event monitor's apply path loads
-//!   each worker with the mock vLLM stream, then synthetic Mooncake-style conversations.
-//!   Session bodies span 8–512 blocks, usually after a shared chat template.
-//! - `T6_INDEX=chain`. Use `tree` for approximate token matching without KV events.
-//! - Enable `T6_HYBRID=1` to add sliding-window and state blocks to each synthetic chain on
-//!   every holder so the chain index checks overlap across cache groups.
-//! - `T6_SELECTION=cache-aware-default`. `T6_TEMPERATURE`, `T6_DECAY` and `T6_ACCOUNTING_MS`
-//!   set `--selection-temperature`, `--overlap-decay` and `--selection-accounting-ttl-ms`
-//!   respectively, all zero by default.
-//! - Enable `T6_FEED=1` to supply load reports and simulate in-flight requests for expected wait.
-//! - `T6_THREADS=1`. Each loop targets `T6_RATE=10000` decisions/s for `T6_SECS=12` seconds.
+//! Run: `taskset -c 100 cargo bench -p smg-gateway-benches --features kv-index-bench --bench kv_index_decision`.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -38,16 +20,14 @@ use criterion::Criterion;
 use kv_index::{compute_content_hash, compute_request_content_hashes, request_prefix_hashes};
 use openai_protocol::worker::{HealthCheckConfig, WorkerLoadResponse};
 use smg::{
-    policies::{
-        cost,
-        kv_index::{
-            event_monitor::{bench_support::IndexFeed, KvEventMonitor},
-            index_backend::KvIndex,
-        },
-        CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo,
+    kv_events::{
+        event_monitor::{bench_support::IndexFeed, KvEventMonitor},
+        index_backend::KvIndex,
     },
+    policies::{cost, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
+use smg_grand_central::engine::CacheIndex;
 use smg_grpc_client::common_proto::{
     kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
@@ -56,8 +36,7 @@ use smg_worker::{
     load::state::{one_rank_load, TestFeed},
 };
 
-/// The exactness tests use the same relay decoder and normalizer.
-#[path = "../tests/unit/policies/kv_index/index_backend/mock_streams.rs"]
+#[path = "../tests/unit/kv_events/index_backend/mock_streams.rs"]
 #[expect(
     dead_code,
     reason = "the bench takes the payloads; the exactness tests the checkpoints and prompts too"
@@ -118,7 +97,6 @@ impl Variant {
         }
     }
 
-    /// Distinguish policy settings so Criterion compares like runs.
     fn criterion_id(&self) -> String {
         let mut id = format!("decision/{}", self.index());
         if self.selection != cost::DEFAULT_POLICY {
@@ -143,7 +121,6 @@ impl Variant {
     }
 }
 
-/// SplitMix64: a deterministic fleet and request stream.
 struct Rng(u64);
 
 impl Rng {
@@ -159,7 +136,6 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 
-    /// Log-uniform in `[lo, hi]`.
     fn log_uniform(&mut self, lo: usize, hi: usize) -> usize {
         let (lo_f, hi_f) = ((lo as f64).ln(), (hi as f64).ln());
         let unit = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
@@ -167,7 +143,6 @@ impl Rng {
     }
 }
 
-/// Stream and position vary the block contents but do not guarantee unique token sequences.
 fn tokens(stream: u64, position: usize) -> Vec<u32> {
     (0..BLOCK as u32)
         .map(|i| {
@@ -180,7 +155,6 @@ fn tokens(stream: u64, position: usize) -> Vec<u32> {
         .collect()
 }
 
-/// All holders share the engine's prefix hash for each block.
 struct Chain {
     token_blocks: Vec<Vec<u32>>,
     hashes: Vec<i64>,
@@ -214,8 +188,6 @@ impl Chain {
         events
     }
 
-    /// Model default hybrid retention after the main stores. Publish only hashes for the last
-    /// four sliding-window blocks and the final state block.
     fn group_stores(&self) -> Vec<KvCacheEvent> {
         let len = self.token_blocks.len();
         let store = |group: u32, kind: &str, window: Option<u32>, from: usize| KvCacheEvent {
@@ -246,7 +218,6 @@ impl Chain {
         ]
     }
 
-    /// Stores of at most 16 blocks each, chained by parent, as vLLM publishes.
     fn stores(&self) -> Vec<KvCacheEvent> {
         (0..self.token_blocks.len())
             .step_by(16)
@@ -326,12 +297,9 @@ struct Setup {
     memberships: usize,
     index_mb: f64,
     fill_secs: f64,
-    /// The published load reports, while the run lasts (`T6_FEED`).
     _feed: Option<TestFeed>,
 }
 
-/// Match the reports and local requests in `policy_selection`'s `fed_pool`.
-/// Here each worker has a 75% chance of reporting a live rate.
 fn feed_loads(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>], rng: &mut Rng) -> TestFeed {
     let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
     let reports: HashMap<String, WorkerLoadResponse> = workers
@@ -379,12 +347,9 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
             ) as Arc<dyn Worker>
         })
         .collect();
-    // Publish the state routing would read from a registered worker.
     for worker in &workers {
         worker.republish_state();
     }
-    // Assign each session to one to four workers. Apply the engine stream before spending each
-    // worker's block budget on assigned sessions.
     let mut assigned: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
     for (s, _) in sessions.chains.iter().enumerate() {
         let holders = 1 + rng.below(4);
@@ -405,7 +370,6 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
             let chain = match sessions_here.pop() {
                 Some(s) => &sessions.chains[s],
                 None => {
-                    // A chain only this worker holds.
                     next_unique += 1;
                     let len = rng.log_uniform(8, 256).min(budget.max(8));
                     let stream = 1_000_000 + (w as u64) * 1_000_000 + next_unique;
@@ -447,7 +411,6 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
     policy.init_workers(&workers);
     if variant.tree {
         // Fill the chain index to keep the request draws identical, but leave it disconnected.
-        // Route each session once so the tree learns its placement without KV events.
         let rss_before_tree = rss_mb();
         memberships = 0;
         for chain in &sessions.chains {
@@ -470,7 +433,6 @@ fn setup(worker_count: usize, blocks_per_worker: usize, variant: &Variant) -> Se
         .feed
         .then(|| feed_loads(&policy, &workers, &mut Rng(2)));
 
-    // Mix new turns (1–16 extra blocks), session prefixes and novel prompts on shared templates.
     let requests: Vec<Vec<u32>> = (0..8192)
         .map(|r| {
             let draw = rng.below(10);
@@ -521,21 +483,18 @@ struct Dist {
     p99: f64,
     p999: f64,
     max: f64,
-    mean: f64,
     count: usize,
 }
 
 fn dist(mut samples: Vec<u64>) -> Dist {
     samples.sort_unstable();
     let count = samples.len();
-    let mean = samples.iter().sum::<u64>() as f64 / count.max(1) as f64 / 1000.0;
     Dist {
         p50: percentile(&samples, 0.5),
         p90: percentile(&samples, 0.9),
         p99: percentile(&samples, 0.99),
         p999: percentile(&samples, 0.999),
         max: percentile(&samples, 1.0),
-        mean,
         count,
     }
 }
@@ -581,7 +540,6 @@ fn sustained(
     (samples, decisions as f64 / start.elapsed().as_secs_f64())
 }
 
-/// Pool samples and sum rates across loops sharing one policy at different request offsets.
 fn sustained_decisions(setup: &Setup, threads: usize, rate: u64, secs: u64) -> (Vec<u64>, f64) {
     if threads == 1 {
         return sustained(setup, rate, secs, 0, decide);
@@ -609,9 +567,24 @@ fn decide(setup: &Setup, tokens: &[u32]) {
     black_box(setup.policy.select_worker(&setup.workers, &info));
 }
 
-fn lookup(setup: &Setup, tokens: &[u32]) {
-    let hashes = compute_request_content_hashes(tokens, BLOCK);
-    black_box(setup.index.find_matches(&hashes, false));
+/// The policy engine's lookup in this index, not the one inside `decide`: that one is crate-private.
+fn lookup(worker_count: usize) -> impl FnMut(&Setup, &[u32]) {
+    let every = vec![u64::MAX; worker_count.div_ceil(64)];
+    let (mut words, mut holders) = (Vec::new(), Vec::new());
+    move |setup, tokens| {
+        let hashes = compute_request_content_hashes(tokens, BLOCK);
+        words.clear();
+        words.extend(hashes.iter().map(|hash| hash.0));
+        setup.index.deepest_into(
+            &words,
+            BLOCK as u32,
+            &every,
+            worker_count,
+            &mut |_| 0,
+            &mut holders,
+        );
+        black_box(&holders);
+    }
 }
 
 fn hashing(_: &Setup, tokens: &[u32]) {
@@ -621,17 +594,12 @@ fn hashing(_: &Setup, tokens: &[u32]) {
 fn report(setup: &Setup, variant: &Variant, rate: u64, secs: u64) {
     let (decision, achieved) = sustained_decisions(setup, variant.threads, rate, secs);
     let decision = dist(decision);
-    // Tree lookup is timed only inside the decision.
     let lookup = if variant.tree {
-        "- | - | -".to_string()
+        "- | -".to_string()
     } else {
+        let lookup = lookup(setup.workers.len());
         let lookup = dist(sustained(setup, rate, secs.min(4), 0, lookup).0);
-        format!(
-            "{:.2} | {:.2} | {:.0}%",
-            lookup.p50,
-            lookup.p99,
-            100.0 * lookup.mean / decision.mean
-        )
+        format!("{:.2} | {:.2}", lookup.p50, lookup.p99)
     };
     let hash = dist(sustained(setup, rate, secs.min(4), 0, hashing).0);
     let mut lens: Vec<usize> = setup.requests.iter().map(Vec::len).collect();
@@ -679,10 +647,10 @@ fn main() {
     eprintln!(
         "| index | selection | temperature | decay | accounting ms | loads | threads | workers | memberships | \
          index MB | fill s | achieved/s | decisions | dec p50 us | p90 | p99 | p999 | max | \
-         lookup p50 | lookup p99 | lookup share | hash p50 | hash p99 | req tokens p50 | p99 |"
+         engine lookup p50 | p99 | hash p50 | hash p99 | req tokens p50 | p99 |"
     );
     eprintln!(
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     let setup = setup(workers, blocks_per_worker, &variant);
     let mut r = 0usize;

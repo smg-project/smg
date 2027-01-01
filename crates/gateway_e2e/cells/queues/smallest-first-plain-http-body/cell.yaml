@@ -1,0 +1,98 @@
+shows: Under a smallest-first queue with a request-only load limit and no x-smg-routing-tokens header, the gateway buffers plain HTTP bodies and dispatches a smaller held prompt ahead of an earlier larger prompt.
+
+workers:
+  # One decode pass every 250 ms: a request of 20 output tokens runs 5 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Hold a long plain-text prompt first, then a short plain-text prompt, with no x-smg-routing-tokens header.
+  - send:
+      as: large
+      open: true
+      held: true
+      headers: { x-cell-request: large }
+      body:
+        model: mock-model
+        max_tokens: 20
+        messages:
+          - role: user
+            content: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: small
+      open: true
+      held: true
+      headers: { x-cell-request: small }
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hi }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  # `ahead` ends: turn 1 goes to `small`, though `large` arrived first.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: small }
+        is: 1
+      within_ms: 2000
+  # `small` ends: turn 2 goes to `large`.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: large }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+  - until:
+      metric:
+        name: smg_router_request_body_path_total
+        labels: { path: buffered, reason: policy_needs_text }
+        is: 4
+
+expect:
+  - answers:
+      of: prime
+      status: 200

@@ -1,7 +1,3 @@
-//! Compare lifecycle frames on a stored pair with a guard's view of the same words.
-//! Both use `lease_events::pair`. `Sides::with_held_pair` adapts words only the file receives.
-//! `Bed::told` captures the file's events and `Bed::held_tells_of` captures the guard's.
-
 use std::{collections::BTreeMap, time::Duration};
 
 use parking_lot::Mutex;
@@ -46,7 +42,6 @@ const REASONS: [ReleaseReason; 7] = [
     ReleaseReason::Preempted,
 ];
 
-/// The pick carries the prefill verdict. Its first pair carries the decode claim.
 fn picked() -> Pick {
     let mut targets = Targets::new();
     let decodes = [
@@ -78,8 +73,6 @@ fn picked() -> Pick {
     }
 }
 
-/// A stored pick keeps worker IDs, ranks and the first pair's verdict, at no host position, and
-/// generation as its sole trace.
 fn picked_on_file() -> Pick {
     let own = picked();
     let mut targets = Targets::new();
@@ -104,7 +97,6 @@ fn picked_on_file() -> Pick {
     }
 }
 
-/// The untold flags are in prefill, decode order, as stored.
 fn picked_on_file_under(untold: [bool; 2]) -> Pick {
     let own = picked_on_file();
     let mut targets = if untold[0] {
@@ -126,9 +118,6 @@ fn picked_on_file_under(untold: [bool; 2]) -> Pick {
     Pick { targets, ..own }
 }
 
-/// The pick holds the prefill flag and the pairs hold the decode flag. A set
-/// flag means the binding's sessions rule placed that side alone and keeps
-/// it from the profile.
 fn picked_under(untold: [bool; 2]) -> Pick {
     let own = picked();
     let mut targets = if untold[0] {
@@ -178,7 +167,6 @@ fn decode(id: u64) -> Lease {
     }
 }
 
-/// The decode lease at the second target, still naming the worker booked at issue.
 fn decode_sent(id: u64) -> Lease {
     Lease {
         target_index: 1,
@@ -203,7 +191,6 @@ fn framed(side: Option<Side>) -> proto::Side {
     }
 }
 
-/// Use the frame's own parser to build the completion outcome.
 fn ended(id: u64, side: Side, served: WorkerId) -> Outcome {
     let frame = proto::Completed {
         side: framed(Some(side)).into(),
@@ -222,7 +209,6 @@ impl Bed {
         self.file_pair_over(id, state, untold, &picked().targets);
     }
 
-    /// A later decode decision can keep fewer targets than the pair's record.
     fn file_pair_over(&self, id: u64, state: LeaseState, untold: [bool; 2], decodes: &Targets) {
         let pick = picked();
         let record = LeaseRecord {
@@ -251,7 +237,6 @@ impl Bed {
         MemoryStore::issue_pair(&self.store, record, side).expect("the key is free");
     }
 
-    /// A dispatch uses the instant carried in its word.
     fn frame(&self, id: u64, said: Said) {
         let hand = open(&self.store, GATEWAY);
         match said {
@@ -280,7 +265,6 @@ impl Bed {
         }
     }
 
-    /// The guard dates a chosen side's issue by the store clock, as the file does.
     fn held_tells_of(
         &self,
         pick: Pick,
@@ -312,7 +296,6 @@ impl Bed {
         self.told()
     }
 
-    /// Compare what the file and a guard tell for the same pair and words.
     fn both(&self, id: u64, index: u8, chosen: bool, said: &[Said]) -> [Vec<Event>; 2] {
         self.both_of(picked(), id, index, chosen, said)
     }
@@ -331,8 +314,6 @@ impl Bed {
         let on_file = self.told();
         let mut held = Vec::new();
         for (at, &word) in said.iter().enumerate() {
-            // A side that stood chosen is issued by its dispatch, the
-            // first word of it.
             held.extend(self.held_tells_of(pick, id, index, chosen && at == 0, word));
         }
         [on_file, held]
@@ -343,12 +324,8 @@ impl Bed {
     }
 }
 
-/// One call of a pair's lender: its word, its index, its target, and the
-/// first target of its pick as the rule reads it, the decode and the
-/// verdict.
 type Lent = (Said, u8, Target, Option<(WorkerId, SessionVerdict)>);
 
-/// Tracks each worker's net bookings across issue, dispatch and end.
 #[derive(Debug, Default)]
 struct Books(Mutex<BTreeMap<WorkerId, i32>>);
 
@@ -397,8 +374,6 @@ impl Lifecycle for Books {
     }
 }
 
-/// Dispatch names both the originally booked worker and the target; the end names the worker the
-/// side went to. A claim stays with its original decode.
 #[test]
 fn each_side_of_a_pair_on_file_is_told_under_its_own_lease() {
     let bed = Bed::new();
@@ -424,7 +399,6 @@ fn each_side_of_a_pair_on_file_is_told_under_its_own_lease() {
         [
             Event::Dispatched(sent, target(P, 1), Side::Prefill, SINCE),
             Event::Dispatched(decode_sent(1), target(D1, 2), Side::Decode, SINCE),
-            // No dispatch moves a pair's prefill.
             Event::Completed(prefill(1), ended(1, Side::Prefill, P)),
             Event::Completed(moved, ended(1, Side::Decode, D1)),
         ]
@@ -432,7 +406,6 @@ fn each_side_of_a_pair_on_file_is_told_under_its_own_lease() {
     assert_eq!(on_file, held);
 }
 
-/// A dispatched decode can be released by a frame. A guard sends completion for the side it sent.
 #[test]
 fn a_decodes_release_behind_its_dispatch_names_the_worker_it_went_to() {
     let bed = Bed::new();
@@ -451,13 +424,10 @@ fn a_decodes_release_behind_its_dispatch_names_the_worker_it_went_to() {
     let sent = Event::Dispatched(decode_sent(1), target(D1, 2), Side::Decode, SINCE);
     assert_eq!(on_file, [sent.clone(), Event::Released(went_to, GONE)]);
     assert_eq!(held, [sent, Event::Released(decode(1), GONE)]);
-    // A release through the file uses index 0 and drops the stale claim.
-    // The guard rule would release the first decode and leave the moved booking outstanding.
     let heard = |words: &[Event]| [&[issue.clone()][..], words].concat();
     assert!(Books::left_by(&heard(&on_file)).is_empty());
     assert_eq!(Books::left_by(&heard(&held)), [(D0, -1), (D1, 1)]);
 
-    // On the first target the booking never moved, so both release words retain the claim.
     bed.file_pair(2, LeaseState::ISSUED);
     let words = [
         Said::Dispatched(dispatch(Side::Decode, 0), bed.now),
@@ -468,8 +438,6 @@ fn a_decodes_release_behind_its_dispatch_names_the_worker_it_went_to() {
     assert_eq!(on_file, held);
 }
 
-/// A failed-commit release after dispatch can arrive as a frame, which no guard sends. Behind a
-/// move the side's own claim is gone, so a claim on the key is a later decision's and stays.
 #[test]
 fn a_decodes_release_behind_a_dispatch_elsewhere_takes_back_no_claim() {
     let bed = Bed::new();
@@ -503,7 +471,6 @@ fn a_decodes_release_behind_a_dispatch_elsewhere_takes_back_no_claim() {
     };
     let sent = Said::Dispatched(dispatch(Side::Decode, 1), bed.now);
 
-    // Dispatch moves the pin to the second decode, leaving room for a later claim on the first.
     claims(D0);
     bed.file_pair(1, LeaseState::ISSUED);
     bed.frame(1, sent);
@@ -512,7 +479,6 @@ fn a_decodes_release_behind_a_dispatch_elsewhere_takes_back_no_claim() {
     fails(1);
     assert_eq!(pins(), [D1, D0], "a later claim on the first decode");
 
-    // Forget the destination pin to put a later claim on the same worker the request reached.
     forgets(&[D0, D1]);
     claims(D0);
     bed.file_pair(2, LeaseState::ISSUED);
@@ -522,7 +488,6 @@ fn a_decodes_release_behind_a_dispatch_elsewhere_takes_back_no_claim() {
     fails(2);
     assert_eq!(pins(), [D1, none], "a later claim on the worker it went to");
 
-    // A side that waits where it was issued states its claim.
     forgets(&[D1]);
     claims(D0);
     bed.file_pair(3, LeaseState::ISSUED);
@@ -530,7 +495,6 @@ fn a_decodes_release_behind_a_dispatch_elsewhere_takes_back_no_claim() {
     assert_eq!(pins(), [none, none], "the side's own claim");
 }
 
-/// A whole release notifies prefill before decode. A guard sends it while it holds both sides.
 #[test]
 fn a_release_of_every_side_is_told_of_each_side_that_still_stands() {
     let bed = Bed::new();
@@ -546,7 +510,6 @@ fn a_release_of_every_side_is_told_of_each_side_that_still_stands() {
     assert_eq!(on_file, both_sides(1));
     assert_eq!(on_file, held);
 
-    // A file sees ends of individual sides, so it can exclude the already ended prefill.
     bed.file_pair(2, LeaseState::ISSUED);
     let done = Said::Completed(ended(2, Side::Prefill, P));
     let [on_file, held] = bed.both(2, 0, false, &[done, done, whole[0]]);
@@ -561,15 +524,12 @@ fn a_release_of_every_side_is_told_of_each_side_that_still_stands() {
         [ended_once.clone(), ended_once, prefill_again, decode_too]
     );
 
-    // Only issued or dispatched sides have a stage booking to end.
     bed.file_pair(3, LeaseState::Chosen);
     let [on_file, held] = bed.both(3, 0, true, &whole);
     assert_eq!(on_file, [Event::Released(prefill(3), GONE)]);
     assert_eq!(on_file, held);
 }
 
-/// A chosen decode's issue uses the dispatch frame time. Its dispatch word uses the
-/// lease's own instant.
 #[test]
 fn a_chosen_decodes_dispatch_is_its_issue_under_the_pick_on_file() {
     let bed = Bed::new();
@@ -596,17 +556,14 @@ fn a_chosen_decodes_dispatch_is_its_issue_under_the_pick_on_file() {
     assert_eq!(held[0], under(picked()));
     assert_eq!(on_file[1..], behind);
     assert_eq!(held[1..], behind);
-    // A stage that books at the issue books the worker that serves, once.
     assert!(Books::left_by(&on_file).is_empty());
 
-    // These are frame-only cases. Neither an unlisted target nor an absent side tells a stage.
     bed.file_pair(2, LeaseState::Chosen);
     bed.frame(2, Said::Dispatched(dispatch(Side::Decode, 3), bed.now));
     bed.frame(2, Said::Dispatched(dispatch(Side::Single, 0), bed.now));
     assert!(bed.told().is_empty());
 }
 
-/// A prefill word is lent a pick of no target, unless a release takes a chosen decode with it.
 #[test]
 fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
     let bed = Bed::new();
@@ -647,7 +604,6 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
     let of = |side| Said::Released(Some(side), GONE);
     let done = |side| Said::Completed(ended(1, side, D1));
 
-    // The frame's index selects the dispatch target on either side.
     let issued = sides(1);
     let sent = Said::Dispatched(dispatch(Side::Prefill, 1), bed.now);
     assert_eq!(lent(issued, sent), [(sent, 1, paired(D1, 2), None)]);
@@ -657,7 +613,6 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         let past = Said::Dispatched(dispatch(side, 3), bed.now);
         assert!(lent(issued, past).is_empty());
     }
-    // A whole release with both sides live is lent once under the prefill index.
     let whole = Said::Released(None, GONE);
     assert_eq!(
         lent(issued, whole),
@@ -679,8 +634,6 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         assert_eq!(calls, [(whole, index)]);
     }
 
-    // After a move, completion retains the original claimed worker in the pick.
-    // Release lends the actual destination without that claim.
     bed.frame(1, sent);
     let moved = sides(1);
     assert_eq!(
@@ -693,7 +646,6 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         [(of(Side::Decode), 1, paired(D1, 2), unclaimed)]
     );
     assert_eq!(lent(moved, whole), [(whole, 0, paired(D1, 2), unclaimed)]);
-    // A non-claim verdict follows the worker the decode stands on.
     for verdict in [
         SessionVerdict::None,
         SessionVerdict::Pinned,
@@ -733,8 +685,6 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         lent(half, whole),
         [(of(Side::Prefill), 0, paired(D1, 2), None)]
     );
-    // A chosen decode leaves with the prefill and yields only a prefill release,
-    // with the first target.
     bed.file_pair(2, LeaseState::Chosen);
     assert_eq!(
         lent(sides(2), whole),
@@ -752,8 +702,7 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         [(whole, 0, paired(D0, 0), claimed(D0))]
     );
 
-    // Frames omit text sizes, so the controller leaves chars and bytes unset. A stored record
-    // lends its one set of sizes to both sides.
+    // Frames omit text sizes, so the controller leaves chars and bytes unset.
     let mut of_text = issued;
     (of_text.record.lease.chars, of_text.record.lease.bytes) = (400, 800);
     let mut sizes = Vec::new();
@@ -771,7 +720,6 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
     assert_eq!(calls, 0);
 }
 
-/// The record owns the prefill flag and the decode side owns its own flag, as in the guard's pick.
 #[test]
 fn each_side_of_a_pair_on_file_is_told_by_its_own_word() {
     for untold in [[false, false], [true, false], [false, true], [true, true]] {
@@ -804,7 +752,6 @@ fn each_side_of_a_pair_on_file_is_told_by_its_own_word() {
     }
 }
 
-/// For issue, the lent pick carries the decode's flag independently of the prefill's.
 #[test]
 fn a_chosen_decode_the_rule_keeps_is_issued_to_no_stage_by_its_dispatch() {
     for untold in [[false, true], [true, true], [true, false]] {
@@ -831,8 +778,6 @@ fn a_chosen_decode_the_rule_keeps_is_issued_to_no_stage_by_its_dispatch() {
     }
 }
 
-/// Keeping a side from the profile suppresses issue and dispatch. A live side
-/// still gets its release.
 #[test]
 fn a_release_is_told_of_a_side_the_rule_keeps() {
     let whole = [Said::Released(None, GONE)];
@@ -864,7 +809,6 @@ fn again(lease: Lease, micros: u64, on_file: Pick) -> Event {
     Event::Issued(issued, Box::new(Decision::Pick(on_file)))
 }
 
-/// A late prefill dispatch uses its frame time and the stored pick to reissue both expired sides.
 #[test]
 fn a_pair_filed_again_is_told_each_sides_issue_again_ahead_of_its_prefills_dispatch() {
     let bed = Bed::new();
@@ -899,7 +843,6 @@ fn a_pair_filed_again_is_told_each_sides_issue_again_ahead_of_its_prefills_dispa
     assert!(Books::left_by(&told).is_empty(), "the books balance");
 }
 
-/// A chosen decode remains unheard when its prefill is reissued. Its own dispatch issues it.
 #[test]
 fn a_pair_filed_again_keeps_its_decode_chosen_and_that_sides_dispatch_is_its_issue() {
     let bed = Bed::new();
@@ -928,7 +871,6 @@ fn a_pair_filed_again_keeps_its_decode_chosen_and_that_sides_dispatch_is_its_iss
     );
 }
 
-/// The decode's late frame dates its reissue. The already completed prefill stays ended.
 #[test]
 fn a_decode_filed_again_behind_its_prefills_end_is_told_its_issue_again_ahead_of_its_dispatch() {
     let bed = Bed::new();
@@ -938,7 +880,6 @@ fn a_decode_filed_again_behind_its_prefills_end_is_told_its_issue_again_ahead_of
     bed.issue_told(&decode(1), &decided);
     bed.frame(1, Said::Dispatched(dispatch(Side::Prefill, 0), bed.now));
     bed.frame(1, Said::Completed(ended(1, Side::Prefill, P)));
-    // The first sweep starts the decode's own deadline. The second expires it.
     let first = bed.deadline_passes();
     let second = first + DISPATCH_TTL;
     MemoryStore::expire(&bed.store, second);
@@ -964,8 +905,6 @@ fn a_decode_filed_again_behind_its_prefills_end_is_told_its_issue_again_ahead_of
     assert!(Books::left_by(&told).is_empty(), "the books balance");
 }
 
-/// A move clears the first target's pair, preserves its prefill and leaves the second decode
-/// without the old verdict.
 fn picked_on_file_moved() -> Pick {
     let own = picked_on_file();
     let mut targets = Targets::new();
@@ -976,8 +915,6 @@ fn picked_on_file_moved() -> Pick {
     Pick { targets, ..own }
 }
 
-/// The reissue pick keeps the prefill at its own index, so a stage that books by lease index
-/// still books that worker.
 #[test]
 fn a_prefill_filed_again_beside_a_decode_that_moved_is_told_under_its_own_target() {
     let bed = Bed::new();
@@ -1015,8 +952,6 @@ fn a_prefill_filed_again_beside_a_decode_that_moved_is_told_under_its_own_target
     assert!(Books::left_by(&told).is_empty(), "the books balance");
 }
 
-/// A decode side that keeps fewer targets is told again under its own targets alone: the lent pick
-/// names no further target of the record. A bound plugin is handed that pick whole.
 #[test]
 fn a_decode_that_keeps_fewer_targets_is_told_again_under_its_own_alone() {
     let bed = Bed::new();
@@ -1048,7 +983,6 @@ fn a_decode_that_keeps_fewer_targets_is_told_again_under_its_own_alone() {
     );
 }
 
-/// Only prefill is reissued while decode is in flight, even when decode moved to another target.
 #[test]
 fn a_prefill_taken_up_again_beside_its_decode_in_flight_is_told_its_issue_again_alone() {
     let moved = Lease {
@@ -1092,7 +1026,6 @@ fn a_prefill_taken_up_again_beside_its_decode_in_flight_is_told_its_issue_again_
     }
 }
 
-/// The reissue pick keeps both side flags, so a kept side remains silent at issue and dispatch.
 #[test]
 fn a_pair_filed_again_tells_no_issue_of_a_side_the_rule_keeps() {
     for untold in [[true, false], [false, true], [true, true]] {

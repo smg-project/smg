@@ -1,17 +1,5 @@
-//! This host builds one ring per model generation and lends it with that generation's lists.
-//! [`LentRing`] leaves point placement to the host. Here each address hashes to one point.
-//! The gateway gives each worker many points and checks `InProcess::needs_ring` for the
-//! request's phases before reading the ring.
-//! Hosts with costly rings can check the spec's `Needs::ring` before building one.
-//!
-//! A ring stage routing by key text follows the host's walk. This host leaves
-//! [`LentRing::head_position`] at `None`, so a side routing by prefix uses its stage's ring.
-//! For an item whose key carries text, the encode profile alone determines whether to
-//! consult the ring for that text, even when the request profile ignores the ring.
-
 use smg_grand_central::{engine::WorkerId, policies::consistent_hashing::LentRing};
 
-/// Cache the worker list's ID for this address so `walk_ids` need not hash it on each visit.
 #[derive(Debug)]
 struct Node {
     at: u64,
@@ -50,14 +38,13 @@ impl Ring {
         Self(nodes.into())
     }
 
-    /// Walk once from the first point at or past `position`, wrapping at the end.
     fn from(&self, position: u64) -> impl Iterator<Item = &Node> {
         let start = self.0.partition_point(|node| node.at < position);
         let (before, behind) = self.0.split_at(start);
         behind.iter().chain(before)
     }
 
-    /// The first address in the walk, if any, owns `value` on this ring.
+    /// The ring's addresses in walk order from `value`'s position; the first, if any, owns `value`.
     pub fn walked(&self, value: &str) -> impl Iterator<Item = &str> {
         self.from(place(value)).map(|node| &*node.address)
     }

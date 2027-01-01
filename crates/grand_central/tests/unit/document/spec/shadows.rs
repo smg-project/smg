@@ -1,7 +1,3 @@
-//! Cases of a binding's shadow in a spec: left out, named for one profile
-//! or by a pair's side, refused by its field, and a shadow that holds a
-//! stage of a plugin's scope.
-
 use super::*;
 
 #[test]
@@ -9,43 +5,43 @@ fn shadow_absent_keeps_every_preset_digest() {
     let expected = [
         (
             "random",
-            "sha256:d34bd2d5763c072033a5e66548bdfa2508c0c985b9e518c43dbdde35d785c10e",
+            "sha256:20fb2525c84623a9e5a7e37d8da9f980bc68aea09cb486e76b4de0230600f15f",
         ),
         (
             "round_robin",
-            "sha256:71361bde790455954fa7fc12896f5ea244da0c7687b026b219aabe96606d5c6d",
+            "sha256:45cc69a4ce71e21ec505d706e447bc7784dd4ddea6c59ff3c46131d23c2bdf46",
         ),
         (
             "passthrough",
-            "sha256:159dac78c3ed8aeafedee07de3cdf2d9793dd04495e96c0b9a8feb00925d5046",
+            "sha256:3ebd13481a9a3f6e7422201888a4fc860c7206628ad93ec1cc868911f792ec6e",
         ),
         (
             "power_of_two",
-            "sha256:5e3151ad534d67c11e84b870c5519326aa55b35666bbe3fb6ebb9bd6a1ef46ec",
+            "sha256:8a5b17b4cec501ab7ddf1a23436e2689a6e944d357f619d632af3eb0d4fe05da",
         ),
         (
             "least_load",
-            "sha256:8d460384b073bf4d2a6a0300daf7c380171be8e88e81216169f197f1c83602ce",
+            "sha256:2accaecdce83b5077878c59ab6f0e0256214852ff8c97b0687fee6249ff292e3",
         ),
         (
             "consistent_hashing",
-            "sha256:6a4c50717e27256d0cd9572e6c2ba4b998738af83f4fc4ca2f5326e5ef56e555",
+            "sha256:9e517f43ffbab80e629dad9c16fdd848a2f064f312a63115375b501a3727fc1d",
         ),
         (
             "prefix_hash",
-            "sha256:bfd1f9e9822b7dff3be0eef4a1016f527fd276f0235e219b15b79c0cfea2a531",
+            "sha256:cad11405d482560d68143a889b0a1cf87773c3caa30995e260ef0fe9ac61156b",
         ),
         (
             "manual",
-            "sha256:efbc893628e797a01952ca950c978c6b94d0bc75dfeb8caca369b19fd32d536e",
+            "sha256:1d40b47e6bf2e9bbdd014022fb45c2983921dfd40a8c92dfd494b1adc0b0c4ed",
         ),
         (
             "cache_aware",
-            "sha256:ef2055259ce292376a2a6401b7dbef722c9d490da6632916732d82f3ce43e29e",
+            "sha256:3fa8e837286ef1d7266ee1fbb52ab03721bf026802fb0d9408e242a103a3716a",
         ),
         (
             "bucket",
-            "sha256:5585058c810caf68ded15d32664c9bcaa753effbbfd48b0062036052fd88de8a",
+            "sha256:908c6dcd262817a8eecdb34db4260da38f46d697c114417407f67812420c6017",
         ),
     ];
     assert_eq!(expected.map(|(name, _)| name), PRESETS);
@@ -61,9 +57,9 @@ fn shadow_absent_keeps_every_preset_digest() {
 
 #[test]
 fn shadow_round_trips_as_a_profile_name() {
-    let spec = spec_with_binding(r#"{"profile":"p","shadow":"q"}"#);
+    let spec = spec_with_binding(r#"{"profile":"p","compare":"q"}"#);
     let json = serde_json::to_value(&spec).expect("writes JSON");
-    assert_eq!(json["bindings"][0]["shadow"], "q");
+    assert_eq!(json["bindings"][0]["compare"], "q");
     assert_eq!(
         serde_json::from_value::<PolicySpec>(json).expect("reads JSON"),
         spec
@@ -82,11 +78,11 @@ fn shadow_round_trips_as_a_profile_name() {
 
 #[test]
 fn shadow_refuses_an_unknown_profile_at_the_field() {
-    let spec = spec_with_binding(r#"{"profile":"p","shadow":"absent"}"#);
+    let spec = spec_with_binding(r#"{"profile":"p","compare":"absent"}"#);
     assert_eq!(
         spec.validate().expect_err("the profile is absent"),
         SpecError::UnknownProfileAt {
-            path: "bindings[0].shadow".into(),
+            path: "bindings[0].compare".into(),
             name: "absent".into(),
         }
     );
@@ -95,15 +91,15 @@ fn shadow_refuses_an_unknown_profile_at_the_field() {
 #[test]
 fn shadow_refuses_a_profile_named_live_anywhere() {
     for (bindings, name) in [
-        (r#"{"profile":"p","shadow":"p"}"#, "p"),
-        (r#"{"profile":"p","shadow":"q"},{"profile":"q"}"#, "q"),
+        (r#"{"profile":"p","compare":"p"}"#, "p"),
+        (r#"{"profile":"p","compare":"q"},{"profile":"q"}"#, "q"),
         (
-            r#"{"profile":"p","shadow":"q"},
+            r#"{"profile":"p","compare":"q"},
                {"plan":"pd-pair","profile":{"prefill":"p","decode":"q"}}"#,
             "q",
         ),
         (
-            r#"{"profile":"p","shadow":"q"},{"profile":"p","canary":{"profile":"q","percent":19}}"#,
+            r#"{"profile":"p","compare":"q"},{"profile":"p","canary":{"profile":"q","percent":19}}"#,
             "q",
         ),
     ] {
@@ -114,7 +110,7 @@ fn shadow_refuses_a_profile_named_live_anywhere() {
             matches!(
                 error,
                 SpecError::BadField { ref path, ref value, .. }
-                    if path == "bindings[0].shadow" && value == name
+                    if path == "bindings[0].compare" && value == name
             ),
             "{error} for {bindings}"
         );
@@ -124,27 +120,23 @@ fn shadow_refuses_a_profile_named_live_anywhere() {
 #[test]
 fn shadow_on_a_pair_refuses_a_single_name_at_the_field() {
     let spec = spec_with_binding(
-        r#"{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"shadow":"q"}"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"compare":"q"}"#,
     );
     let error = spec.validate().expect_err("a pair names its sides");
     assert!(
         matches!(
             error,
-            SpecError::BadField { ref path, .. } if path == "bindings[0].shadow"
+            SpecError::BadField { ref path, .. } if path == "bindings[0].compare"
         ),
         "{error}"
     );
 }
 
-/// A pair names its shadows by side: the map's keys are `prefill` and
-/// `decode`, and a side it leaves out is not shadowed. Each value is a
-/// profile no binding decides by live. Any other key, and a map on a
-/// binding of one profile, are refused by path.
 #[test]
 fn a_pairs_shadow_map_names_a_profile_a_side() {
     let pair = |shadow: &str| {
         spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"shadow":{shadow}}}"#,
+            r#"{{"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"compare":{shadow}}}"#,
         ))
     };
     let sides = |shadow: &str| {
@@ -153,44 +145,38 @@ fn a_pairs_shadow_map_names_a_profile_a_side() {
         let binding = binding.expect("the pair's binding");
         (binding.shadow, binding.decode_shadow)
     };
-    // `q` is the document's second profile.
     assert_eq!(sides(r#"{"decode":"q"}"#), (None, Some(1)));
     assert_eq!(sides(r#"{"prefill":"q"}"#), (Some(1), None));
     assert_eq!(sides(r#"{"prefill":"q","decode":"q"}"#), (Some(1), Some(1)));
     assert_eq!(
         bad_field(&pair(r#"{"encode":"q"}"#)),
-        "bindings[0].shadow.encode"
+        "bindings[0].compare.encode"
     );
-    // A binding of one profile takes no map, and no plan an empty
-    // one: either would load as a document that shadows nothing.
-    let single = spec_with_binding(r#"{"profile":"p","shadow":{"decode":"q"}}"#);
-    assert_eq!(bad_field(&single), "bindings[0].shadow");
-    let empty = spec_with_binding(r#"{"profile":"p","shadow":{}}"#);
-    assert_eq!(bad_field(&empty), "bindings[0].shadow");
-    assert_eq!(bad_field(&pair("{}")), "bindings[0].shadow");
+    let single = spec_with_binding(r#"{"profile":"p","compare":{"decode":"q"}}"#);
+    assert_eq!(bad_field(&single), "bindings[0].compare");
+    let empty = spec_with_binding(r#"{"profile":"p","compare":{}}"#);
+    assert_eq!(bad_field(&empty), "bindings[0].compare");
+    assert_eq!(bad_field(&pair("{}")), "bindings[0].compare");
     assert_eq!(
         pair(r#"{"decode":"absent"}"#)
             .validate()
             .expect_err("unknown profile"),
         SpecError::UnknownProfileAt {
-            path: "bindings[0].shadow.decode".into(),
+            path: "bindings[0].compare.decode".into(),
             name: "absent".into(),
         }
     );
     assert_eq!(
         bad_field(&pair(r#"{"decode":"p"}"#)),
-        "bindings[0].shadow.decode"
+        "bindings[0].compare.decode"
     );
-    let doubled = r#"{"profile":"p","shadow":{"single":"q","single":"q"}}"#;
+    let doubled = r#"{"profile":"p","compare":{"single":"q","single":"q"}}"#;
     assert!(serde_json::from_str::<BindingSpec>(doubled).is_err());
 }
 
-/// A bad `shadow` value is refused by what is wrong with it: a side
-/// written twice by its key, and a value of neither form by the forms
-/// the field takes.
 #[test]
 fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
-    let doubled = r#"{"profile":"p","shadow":{"single":"q","single":"q"}}"#;
+    let doubled = r#"{"profile":"p","compare":{"single":"q","single":"q"}}"#;
     let refusal = serde_json::from_str::<BindingSpec>(doubled)
         .expect_err("a side written twice")
         .to_string();
@@ -198,7 +184,7 @@ fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
         refusal.contains("the key `single` is written twice"),
         "{refusal}"
     );
-    let number = r#"{"profile":"p","shadow":5}"#;
+    let number = r#"{"profile":"p","compare":5}"#;
     let refusal = serde_json::from_str::<BindingSpec>(number)
         .expect_err("a number in the field")
         .to_string();
@@ -208,9 +194,6 @@ fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
     );
 }
 
-/// A shadow profile may hold a stage that opens a plugin's scope, at any
-/// of its three places: under a binding of one profile, and on either
-/// side of a pair.
 #[test]
 fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pairs_side() {
     #[derive(Debug)]
@@ -278,7 +261,7 @@ fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pair
         .and_then(|catalog| catalog.scorer("scoped-scorer", || Box::new(Scoped)))
         .and_then(|catalog| catalog.picker("scoped-picker", || Box::new(Scoped)))
         .expect("the stage names are available");
-    let pair = r#"{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"shadow":"#;
+    let pair = r#"{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"compare":"#;
     for profile in [
         r#"{"filter":["scoped-filter"],"pick":"best"}"#,
         r#"{"score":["scoped-scorer"],"pick":"best"}"#,
@@ -290,14 +273,10 @@ fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pair
             spec.profiles.insert("q".into(), scoped);
             spec.validate_in(&catalog, &[])
         };
-        // Under a binding of one profile the engine opens the scope for
-        // the shadow's run.
-        let single = with(r#"{"profile":"p","shadow":"q"}"#);
+        let single = with(r#"{"profile":"p","compare":"q"}"#);
         let single = single.expect("a single's shadow may hold such a stage");
         let binding = single.binding("m", Phase::Single);
         assert_eq!(binding.expect("the binding").shadow, Some(1));
-        // A side of a pair takes one too: the engine opens the scope for
-        // that side's run.
         for (side, shadows) in [("prefill", [Some(1), None]), ("decode", [None, Some(1)])] {
             let pair = with(&format!(r#"{pair}{{"{side}":"q"}}}}"#));
             let pair = pair.expect("a side's shadow may hold such a stage");

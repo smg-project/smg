@@ -1,8 +1,3 @@
-//! The gateway's stage table uses `asking_by_placing_calls` to declare holder lookup by
-//! profile. Each request uses its deciding profile's rows, even for the same model.
-//! Keep requests in flight to distinguish a return to a known holder from a choice by
-//! lower load. See [`charged_by_estimate`] for rate limits that use the held share.
-
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
 use smg_grand_central::document::PolicySpec;
@@ -17,9 +12,6 @@ mod charged_by_estimate;
 
 const LONG_FROM: u32 = 200;
 
-/// For every model, `long` starts at `LONG_FROM` tokens and `short` covers the rest.
-/// Omitting warm-up matches the gateway's hash index settings. For holder lookup,
-/// `indexed` uses only worker cache events and `cache_aware` can use sent prompts.
 fn supplied(long: &str, short: &str) -> RouterConfig {
     let preset = PolicySpec::preset("cache_aware").expect("a stock preset");
     let mut spec = serde_json::to_value(preset).expect("the preset's text");
@@ -46,8 +38,6 @@ fn supplied(long: &str, short: &str) -> RouterConfig {
     }
 }
 
-/// The prompts share the 64-token prefix. Without cache events, `indexed` sees no holder
-/// even when the sent record names one, whichever profile handles long prompts.
 #[test]
 fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
     let long: Vec<u32> = (0..300).collect();
@@ -106,9 +96,6 @@ fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
     }
 }
 
-/// The long binding walks the stock ring by header key. It neither reads holders nor
-/// records the prompt for the short binding's `cache_aware` profile. The view omits
-/// the ring preset's target source.
 fn keyed_beside_a_reader() -> RouterConfig {
     let reader = supplied("cache_aware", "cache_aware").policy_spec;
     let spec = serde_json::to_value(reader.expect("the supplied spec"));
@@ -133,7 +120,6 @@ fn keyed_beside_a_reader() -> RouterConfig {
     }
 }
 
-/// Validate the supplied spec with the same stage table the gateway uses at startup.
 fn gateway_of(config: &RouterConfig, taken: &str) -> (WorkerRegistry, PolicyRegistry) {
     let in_force = config.policy_document_in_force();
     let in_force = in_force.expect("a document in force");
@@ -161,8 +147,6 @@ fn gateway_of(config: &RouterConfig, taken: &str) -> (WorkerRegistry, PolicyRegi
     (registry, policies)
 }
 
-/// One token below the cutoff, the reader would return to the ring worker if the walk
-/// recorded the prompt. Its own repeat follows its holder despite two idle workers.
 #[test]
 fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
     let config = keyed_beside_a_reader();

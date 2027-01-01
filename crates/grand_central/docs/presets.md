@@ -31,7 +31,7 @@ A name the crate does not hold is refused.
 | [`consistent_hashing`](#consistent_hashing) | `consistent-hash` | `best` |
 | [`prefix_hash`](#prefix_hash) | `consistent-hash`, `least-requests` | `best` |
 | [`manual`](#manual) | None | `manual` |
-| [`cache_aware`](#cache_aware) | `warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load` | `best` |
+| [`cache_aware`](#cache_aware) | `prefix-affinity`, `kv-pressure`, `least-load` | `best` |
 | [`bucket`](#bucket) | `bucket` | `best` |
 
 The [preset constructors](../src/document/spec/presets.rs) build them.
@@ -76,9 +76,9 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 
 ## Each preset's spec
 
-The ring presets list their sources under `view.routing_key`, and `manual` names its header in its sessions rule.
+The ring presets and `manual` list their sources under `view.routing_key`.
 The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key.
-[Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
+[Keys and compare profiles](embedding.md#keys-and-compare-profiles-a-hosts-calls) has the calls.
 
 ### `random`
 
@@ -295,13 +295,15 @@ The profile names no scorer.
 apiVersion: smg.policy/v1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
     pick: manual
 sessions:
   manual:
-    sticky_header: x-smg-routing-key
     assignment: random
     ttl_s: 14400
     sweep_s: 60
@@ -314,7 +316,7 @@ bindings:
 
 ### `cache_aware`
 
-Four scorers blend cache warm-up, prefix reuse and least load.
+Three scorers blend prefix reuse, KV pressure and least load.
 The picker is `best` with a sample of 16.
 
 - The bare `kv-pressure` leaves its gate off: [`kv-pressure`](stages.md#kv-pressure) has the two limits.
@@ -322,7 +324,7 @@ The picker is `best` with a sample of 16.
 - The prefix stage names no `source`, so it reads `merged`.
   [`prefix-affinity`](stages.md#prefix-affinity) has the three values.
 
-- [`warmup-slice`](stages.md#warmup-slice) says which workers a request warms, and when it warms none.
+- Add [`warmup-slice`](stages.md#warmup-slice) (for example `- warmup-slice: { weight: 8 }`) before `prefix-affinity` to warm young or thin workers.
 
 - [`best` with a sample](stages.md#best-with-a-sample) says when the picker draws its sample.
 
@@ -337,7 +339,6 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load

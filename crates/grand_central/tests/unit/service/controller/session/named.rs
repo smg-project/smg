@@ -1,10 +1,5 @@
-//! The leases named for a session's gateway, which an arrival put out:
-//! who tells them, and who tells none.
-
 use super::*;
 
-/// The lease a `Preempt` frame of `frame` names, with the frame's term and
-/// the reason it states.
 fn named_of(frame: proto::ControllerFrame) -> (u64, u64, String) {
     match frame.frame {
         Some(controller_frame::Frame::Preempt(named)) => (frame.term, named.lease_id, named.reason),
@@ -12,11 +7,6 @@ fn named_of(frame: proto::ControllerFrame) -> (u64, u64, String) {
     }
 }
 
-/// The leases the engine names for a session's gateway are told on the
-/// session as `Preempt`: one frame a lease, in the order they were named,
-/// under the session's term and with no reason. A lease named while no
-/// session stood is told where one starts. Turns listed with them are told
-/// first. Each frame written counts as a try sent, in the engine's counts.
 #[tokio::test]
 async fn a_session_tells_the_leases_named_for_its_gateway() {
     let mut bed = bed(PATIENT).await;
@@ -44,9 +34,6 @@ async fn a_session_tells_the_leases_named_for_its_gateway() {
     assert_eq!(tries, [3, 0, 0], "three frames left");
 }
 
-/// A session that speaks a version older than the first that takes
-/// tickets is told no lease: a build of that age reads no such frame. What
-/// the engine named for its gateway stays listed.
 #[tokio::test]
 async fn a_session_of_an_older_version_is_told_no_named_lease() {
     let mut bed = bed(PATIENT).await;
@@ -59,17 +46,10 @@ async fn a_session_of_an_older_version_is_told_no_named_lease() {
         (hello.protocol_min, hello.protocol_max) = (2, 2);
     }
     session.send(offered).await;
-    let welcome = session.frame().await;
-    let welcomed = matches!(welcome.frame, Some(controller_frame::Frame::Welcome(_)));
-    assert!(welcomed, "{welcome:?}");
-    let silent = timeout(Duration::from_millis(100), session.answers.message()).await;
-    assert!(silent.is_err(), "no frame behind the Welcome: {silent:?}");
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
     assert_eq!(turns.take_named(), [41], "it stays listed");
 }
 
-/// A replica that leads no more tells no lease. A lease named behind a
-/// fence that closed ends the session as a frame would: the `NotLeader`
-/// goes first, and the lease stays listed.
 #[tokio::test]
 async fn a_lease_named_under_a_closed_fence_is_not_told() {
     let mut bed = bed(PATIENT).await;
@@ -87,10 +67,6 @@ async fn a_lease_named_under_a_closed_fence_is_not_told() {
     assert_eq!(turns.take_named(), [41], "it stays listed");
 }
 
-/// A gateway's list takes 1,024 named leases at the most while no session
-/// takes them. A lease named past them is told to nobody, and the list
-/// says so: its engine counts such a name as one that no frame carried.
-/// The list takes leases again behind a session's take.
 #[test]
 fn a_gateways_list_takes_a_bound_of_named_leases() {
     let turns = Turned::default();
@@ -100,4 +76,117 @@ fn a_gateways_list_takes_a_bound_of_named_leases() {
     assert_eq!((named.len(), named[0], named[1_023]), (1_024, 0, 1_023));
     assert!(turns.tell_named(2_000), "room again behind a take");
     assert_eq!(turns.take_named(), [2_000]);
+}
+
+fn driven_welcomed(bed: &Bed) -> Driven {
+    let mut session = Driven::over(&bed.shared);
+    session.hand(&hello(GATEWAY));
+    match session.poll() {
+        Poll::Ready(Some(Ok(told)))
+            if matches!(told.frame, Some(controller_frame::Frame::Welcome(_))) => {}
+        other => panic!("a Welcome answers a Hello: {other:?}"),
+    }
+    session
+}
+
+#[tokio::test]
+async fn a_lease_named_after_a_replacements_welcome_wakes_the_successor_without_polling_the_old_stream(
+) {
+    for (park_successor, ahead) in [(false, false), (true, false), (false, true)] {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+
+        let mut old = driven_welcomed(&bed);
+        assert!(old.poll().is_pending(), "old session parked in select!");
+        if ahead {
+            assert!(turns.tell_named(40));
+        }
+
+        let mut successor = driven_welcomed(&bed);
+        if park_successor {
+            assert!(successor.poll().is_pending(), "successor parked in select!");
+        }
+        if !ahead {
+            assert!(turns.tell_named(41));
+        }
+
+        let expected = if ahead { 40 } else { 41 };
+        match successor.poll() {
+            Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(
+                    named_of(frame),
+                    (1, expected, String::new()),
+                    "park_successor={park_successor} ahead={ahead}"
+                );
+            }
+            other => panic!(
+                "successor missed named lease {expected} (park_successor={park_successor} ahead={ahead}): {other:?}"
+            ),
+        }
+        drop(old);
+    }
+
+    // A stale attach arriving behind a newer session's attach ends immediately without replacing it.
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+    bed.leads(1);
+    let gateway = told(GATEWAY).gateway();
+    let (_, newer_wake) = bed.shared.turned_for_session(gateway, 99);
+    assert!(newer_wake.is_some());
+    let mut stale = driven_welcomed(&bed);
+    match stale.poll() {
+        Poll::Ready(Some(Err(ended))) => assert_eq!(ended.code(), Code::Aborted),
+        other => panic!("a stale attach ends replaced: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn polling_a_superseded_session_behind_its_successors_attach_does_not_wake_the_successor() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Wake,
+    };
+
+    struct CountWakes(AtomicUsize);
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    for round in 0..16 {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+
+        let mut old = driven_welcomed(&bed);
+        assert!(old.poll().is_pending());
+        // Wake `old`'s notifier before `successor` attaches so `old`'s `told` arm is ready too.
+        assert!(turns.tell_named(40));
+
+        let mut successor = driven_welcomed(&bed);
+        match successor.poll() {
+            Poll::Ready(Some(Ok(frame))) => assert_eq!(named_of(frame), (1, 40, String::new())),
+            other => panic!("round {round}: successor receives standing lease: {other:?}"),
+        }
+        let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let parked = Pin::new(&mut successor.answers).poll_next(&mut Context::from_waker(&waker));
+        assert!(parked.is_pending(), "round {round}: successor parked");
+        wakes.0.store(0, Ordering::SeqCst);
+
+        match old.poll() {
+            Poll::Ready(Some(Err(ended))) => assert_eq!(ended.code(), Code::Aborted),
+            other => panic!("round {round}: old session ends replaced: {other:?}"),
+        }
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "round {round}: superseded session must not double-wake its successor"
+        );
+        tokio::task::yield_now().await;
+    }
 }

@@ -24,7 +24,6 @@ pub(super) type Answer<G> = Result<
     (Option<DecisionUnavailable>, Option<Box<KeptAsk>>),
 >;
 
-// An encode answer is checked against the items stated again at placement.
 pub(super) fn remember(
     beside: &mut Option<proto::EncodePlaced>,
 ) -> impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread> + '_ {
@@ -115,7 +114,7 @@ impl Wait {
         wait: Duration,
     ) -> (DecodeAnswer, Option<bool>) {
         let answer = DecodeAnswer::of(link, request, lease, made, wait, &mut self.queued).await;
-        let heard = matches!(&answer, DecodeAnswer::Kept(_) | DecodeAnswer::Picked(_));
+        let heard = matches!(&answer, DecodeAnswer::Kept(_) | DecodeAnswer::Picked(..));
         (answer, self.finish(heard))
     }
 }

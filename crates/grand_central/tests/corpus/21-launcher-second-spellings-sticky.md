@@ -17,13 +17,15 @@ apiVersion: smg.policy/v1
 generation: 1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 index:
   "*": { sweep_s: 90 }
 profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8, miss_share: 0.4 }
       - prefix-affinity:
           weight: 4
           threshold: 0.4
@@ -34,8 +36,6 @@ profiles:
       best: { sample: 16 }
 sessions:
   sticky:
-    sticky_header: x-smg-routing-key
-    headers: [x-smg-routing-key]
     ttl_s: 600
     sweep_s: 90
     assignment: delegate

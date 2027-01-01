@@ -1,8 +1,3 @@
-//! MCP error types.
-//!
-//! Defines error variants for MCP operations including connection, tool execution,
-//! configuration errors, and approval errors.
-
 use thiserror::Error;
 
 pub type McpResult<T> = Result<T, McpError>;
@@ -83,26 +78,48 @@ pub enum McpError {
     Http(#[from] reqwest::Error),
 }
 
-/// Approval-specific errors.
+impl McpError {
+    pub(crate) const TOOL_NOT_FOUND: &'static str = "tool_not_found";
+    pub(crate) const APPROVAL: &'static str = "approval";
+
+    /// The failure's class in one fixed word. The error's text may quote the server, so a log line
+    /// above DEBUG shows this instead.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ServerNotFound(_) => "server_not_found",
+            Self::ServerDisconnected(_) | Self::OutcomeUnknown { .. } => "server_disconnected",
+            Self::ToolNotFound(_) => Self::TOOL_NOT_FOUND,
+            Self::ToolCollision { .. } => "tool_collision",
+            Self::Transport(_) | Self::Http(_) | Self::Io(_) => "transport",
+            Self::ToolExecution(_) | Self::Sdk(_) => "call_failed",
+            Self::ConnectionFailed(_) => "connection_failed",
+            Self::Config(_) => "config",
+            Self::Auth(_) => "auth",
+            Self::ResourceNotFound(_) => "resource_not_found",
+            Self::PromptNotFound(_) => "prompt_not_found",
+            Self::InvalidArguments(_) => "invalid_arguments",
+            Self::Approval(_) => Self::APPROVAL,
+            Self::ServerAccessDenied(_) | Self::ToolDenied(_) => "denied",
+            Self::CallTimeout { .. } => "timeout",
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ApprovalError {
     /// Approval request not found (already resolved or expired).
     #[error("Approval not found: {0}")]
     NotFound(String),
 
-    /// Approval request already pending.
     #[error("Approval already pending: {0}")]
     AlreadyPending(String),
 
-    /// Response channel was closed.
     #[error("Approval channel closed")]
     ChannelClosed,
 
-    /// Approval request timed out.
     #[error("Approval timed out: {0}")]
     Timeout(String),
 
-    /// Policy evaluation failed.
     #[error("Policy evaluation failed: {0}")]
     PolicyError(String),
 }

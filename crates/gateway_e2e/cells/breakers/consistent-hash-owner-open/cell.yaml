@@ -1,0 +1,26 @@
+shows: Once a key's ring owner opens its breaker, the key passes whole to one other worker and never reaches its owner again.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: a
+  - name: b
+
+script:
+  # The ring sets slow's first point at the hash of `${slow}#0`, so slow
+  # owns that key. Its first request times out and opens the breaker.
+  - send: { as: first, headers: { x-key: "${slow}#0" } }
+  - send: { as: again, count: 6, headers: { x-key: "${slow}#0" } }
+
+expect:
+  - answers: { of: first, status: 504, code: call_upstream_timeout }
+  # Round-robin would split these between a and b.
+  - answers: { of: again, status: 200, one_worker: true }
+  - received: { slow: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: ring }
+      is: 7

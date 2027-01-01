@@ -1,7 +1,3 @@
-//! `GuardedStream` keeps each `WorkerLoadGuard` alive even after the response head drops.
-//! When the body drops after consumption or on disconnect, each guard decrements its worker's
-//! load. A prefill/decode pair shares one body.
-
 use std::{convert::Infallible, sync::Arc};
 
 use axum::{body::Body, response::Response};
@@ -68,8 +64,6 @@ async fn test_guard_dropped_when_response_dropped_without_consumption() {
         let _guarded_response = guarded_response(vec![Bytes::from("Hello, World!")], guard);
 
         assert_eq!(worker.load(), 1);
-
-        // Leave the body unread to isolate release on response drop.
     }
 
     assert_eq!(worker.load(), 0);
@@ -97,7 +91,6 @@ async fn test_streaming_guard_dropped_when_stream_ends() {
                     break;
                 }
             }
-            // Reaching the end of the stream still leaves the guard in the body.
         }
         assert_eq!(worker_clone.load(), 0);
     });
@@ -134,8 +127,6 @@ async fn test_streaming_guard_dropped_on_client_disconnect() {
         let _ = body.frame().await;
 
         assert_eq!(worker.load(), 1);
-
-        // Drop the body while the sender is still open to isolate the disconnect.
     }
 
     assert_eq!(worker.load(), 0);

@@ -1,24 +1,14 @@
-//! The pick of a request held ahead to the workers its rule takes: over a
-//! list at rest its turn is the whole decision's at every size and no pass
-//! reads a worker, a rule that takes few workers of a long list asks the
-//! list nothing, a host's own picker turns its ruled requests itself, and
-//! a held pick its rule refuses is decided again among the workers held.
-
 use super::*;
 use crate::engine::framework::HeldAhead;
 
-/// Whether a rule of the cases below takes the worker at a place of a
-/// list of some size.
 type Takes = fn(usize, usize) -> bool;
 
-/// The places a run of ruled requests is placed on, one a request: a fresh
-/// engine of one of round robin's roads over a fresh list of `size`
-/// workers, under the rule `takes`. The last worker the rule takes is
-/// overloaded for a stretch of the run, so the list rests, moves and rests
-/// again.
 fn held_run(fresh: Fresh, size: usize, takes: Takes) -> Vec<usize> {
     let list = pool(size);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let engine = fresh();
     let ids: Vec<WorkerId> = list
         .iter()
@@ -40,18 +30,6 @@ fn held_run(fresh: Fresh, size: usize, takes: Takes) -> Vec<usize> {
         .collect()
 }
 
-/// A ruled request held to the workers its rule takes is placed on the
-/// same worker on each of round robin's roads, request for request. Over a
-/// list at rest the preset's pick is the turn of the set of the rule's
-/// workers, named by the list's rows with no pass over the places, and a
-/// whole decision held to the same places turns that set's rotation too.
-/// While a worker of the rule's is overloaded the preset's pass picks, as
-/// before, and the roads still read the same.
-///
-/// Fresh engines, one of each road, are asked the same run of requests
-/// over lists of 3, 17, 64 and 200 workers, under four rules: one that
-/// refuses the first worker, one that refuses every third, one that takes
-/// the last two alone, and one that refuses the last.
 #[test]
 fn a_held_requests_turn_at_rest_is_the_whole_decisions_at_every_size() {
     let rules: [(&str, Takes); 4] = [
@@ -62,8 +40,6 @@ fn a_held_requests_turn_at_rest_is_the_whole_decisions_at_every_size() {
     ];
     for size in [3, 17, 64, 200] {
         for (rule, takes) in rules {
-            // The preset first: its plain request is a place, and so is
-            // its held one.
             let [(_, short), others @ ..] = turning();
             let placed = held_run(short, size, takes);
             assert!(
@@ -78,23 +54,16 @@ fn a_held_requests_turn_at_rest_is_the_whole_decisions_at_every_size() {
     }
 }
 
-/// Over a list at rest no pass runs for a held request's pick
-/// ([`passed_by`]), from the list's first request on: the key of the
-/// rule's workers is folded from the list's rows, and the pick is that
-/// set's turn. The rule's workers still take turns: a whole number of
-/// rounds gives each the same count.
-///
-/// A request over a list one worker of which is overloaded is picked by
-/// the pass, which keeps each other place the rule takes once, in the
-/// list's order, and the list rests again when that worker does. At 3, 16
-/// and 64 workers, under a rule that refuses the first.
 #[test]
 fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
     const ROUNDS: usize = 3;
     for size in [3, 16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let read = || passed_by(|| placed_under(engine, &list, &members, Some(0)));
         let mut turns = vec![0; size];
         for turn in 0..ROUNDS * (size - 1) {
@@ -115,55 +84,43 @@ fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
     }
 }
 
-/// A rule that takes few workers of a long list asks the list nothing.
-/// Behind a published state that moved the question asks every worker of
-/// the list, which costs more than the reads of the rule's own workers,
-/// so its pass reads those workers, as before.
-///
-/// Over 16 and 64 workers, under a rule that takes the last worker alone:
-/// a pass runs for each request and keeps that worker. So it does behind
-/// a request whose rule refuses the first worker alone, which asks the
-/// list and runs no pass: the narrow rule takes no answer of the list.
 #[test]
-fn a_rule_that_takes_few_workers_of_a_long_list_asks_the_list_nothing() {
+fn a_narrow_rule_takes_no_pass_at_rest_and_falls_back_on_veto() {
     for size in [16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let last = worker_id(list[size - 1].as_ref());
         let alone = |worker: &dyn Worker| worker_id(worker) == last;
-        // What a pass kept for one request: under the rule that refuses
-        // the first worker, or under the one that takes the last.
-        let passed = |wide: bool| {
-            let (passed, at) = passed_by(|| {
-                if wide {
-                    placed_under(engine, &list, &members, Some(0))
-                } else {
-                    placed_by(engine, &list, &members, Some(&alone))
-                }
-            });
-            assert!(wide || at == size - 1, "{size} workers: the last alone");
+        let passed = || {
+            let (passed, at) = passed_by(|| placed_by(engine, &list, &members, Some(&alone)));
+            assert_eq!(at, size - 1, "{size} workers: the last alone");
             passed
         };
         let own = Some(vec![size as u32 - 1]);
-        let unasked = [passed(false), passed(false)];
         assert_eq!(
-            unasked,
-            [own.clone(), own.clone()],
-            "{size} workers: its own"
+            [passed(), passed()],
+            [None, None],
+            "{size} workers: at rest"
         );
-        let behind = [passed(true), passed(false), passed(false)];
+        assert!(list[0].set_overloaded(true));
         assert_eq!(
-            behind,
-            [None, own.clone(), own],
-            "{size} workers: no answer taken"
+            [passed(), passed()],
+            [own.clone(), own],
+            "{size} workers: veto falls back to narrow pass"
+        );
+        assert!(list[0].set_overloaded(false));
+        assert_eq!(
+            passed(),
+            None,
+            "{size} workers: returns to rest immediately after recovery"
         );
     }
 }
 
-/// A host's own picker that takes turns and places by itself: the
-/// crate's rotation under another name, with the trait's default pick
-/// among a set ([`Picker::pick_among`]), which takes the first.
 #[derive(Debug, Default)]
 struct HostTurns(RoundRobin);
 
@@ -207,12 +164,6 @@ impl Picker for HostTurns {
     }
 }
 
-/// The pick among a rule's workers is the crate's own rotation's alone.
-/// A host's own picker that takes turns and keeps the default pick among
-/// a set has its ruled requests decided whole, as before, and its own
-/// `pick` turns them: over three workers with the first refused, six
-/// such requests go to the second and the third turn about. By the
-/// default every one of them would go to the second.
 #[test]
 fn a_hosts_own_picker_that_takes_turns_still_turns_its_ruled_requests() {
     let mut stages = StageRegistry::builtin();
@@ -239,14 +190,6 @@ fn a_hosts_own_picker_that_takes_turns_still_turns_its_ruled_requests() {
     assert_eq!(six[..2], six[4..], "turn about: {six:?}");
 }
 
-/// A rule that takes a worker when it is asked of the list and refuses
-/// it as the pick of a request held ahead places no request on it: the
-/// pick's answer stands. Under the preset, over three workers with the
-/// first refused, the pick among the two others is the third. The rule
-/// refuses it there, the call's next ask is decided whole among the
-/// workers the hold kept, past the third, and the request goes to the
-/// second. The rule pays five calls: the list's three, the pick, and the
-/// second decision's target.
 #[test]
 fn a_held_pick_its_rule_refuses_is_decided_again_among_the_workers_held() {
     let engine = hosted(preset("round_robin"));

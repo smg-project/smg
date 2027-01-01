@@ -1,17 +1,65 @@
 //! Compact serializable snapshot of a radix tree.
 //!
-//! Used by the mesh sync protocol as an alternative to the flat `TreeState`
-//! operation list. The structure-preserving format shares common prefixes,
-//! reducing wire size from ~40 MB to ~2-4 MB for a tree with 2048 entries
-//! sharing 80% prefixes. Receivers in `controller.rs` and `ping_server.rs`
-//! accept both `TreeState` and `TreeSnapshot` payloads under the
-//! `tree_state_lz4` policy type.
+//! `StringTree::snapshot` writes it; `StringTree::from_snapshot` and `StringTree::merge_snapshot`
+//! read it.
 //!
 //! Wire format: flattened pre-order node list.  Each node stores its
 //! edge label and tenant list.  Children are implicitly ordered by
 //! `child_count` (parent before children in the list).
 
 use serde::{Deserialize, Serialize};
+
+// Fewest fixint bytes per element: node = edge len (8) + tenants len (8) + child_count (4),
+// tenant = name len (8) + epoch (8). `validate_wire_bounds` mirrors `SnapshotNode`'s field order
+// and types by hand: change one, change the other.
+const MIN_NODE_WIRE_BYTES: usize = 20;
+const MIN_TENANT_WIRE_BYTES: usize = 16;
+
+fn wire_eof() -> Box<bincode::ErrorKind> {
+    std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()
+}
+
+fn read_wire_len(cursor: &mut &[u8]) -> Result<usize, Box<bincode::ErrorKind>> {
+    let Some((head, rest)) = cursor.split_first_chunk::<8>() else {
+        return Err(wire_eof());
+    };
+    *cursor = rest;
+    let raw = u64::from_le_bytes(*head);
+    usize::try_from(raw).map_err(|_| Box::new(bincode::ErrorKind::SizeLimit))
+}
+
+fn validate_wire_bounds(mut cursor: &[u8]) -> Result<(), Box<bincode::ErrorKind>> {
+    let node_count = read_wire_len(&mut cursor)?;
+    if node_count > cursor.len() / MIN_NODE_WIRE_BYTES {
+        return Err(Box::new(bincode::ErrorKind::SizeLimit));
+    }
+    for _ in 0..node_count {
+        let edge_len = read_wire_len(&mut cursor)?;
+        let Some((_, rest)) = cursor.split_at_checked(edge_len) else {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        };
+        cursor = rest;
+        let tenant_count = read_wire_len(&mut cursor)?;
+        if tenant_count > cursor.len() / MIN_TENANT_WIRE_BYTES {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        }
+        for _ in 0..tenant_count {
+            let name_len = read_wire_len(&mut cursor)?;
+            let Some((_, rest)) = cursor.split_at_checked(name_len) else {
+                return Err(Box::new(bincode::ErrorKind::SizeLimit));
+            };
+            let Some((_, rest)) = rest.split_at_checked(8) else {
+                return Err(wire_eof());
+            };
+            cursor = rest;
+        }
+        let Some((_, rest)) = cursor.split_at_checked(4) else {
+            return Err(wire_eof());
+        };
+        cursor = rest;
+    }
+    Ok(())
+}
 
 /// Compact serializable snapshot of a radix tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -23,9 +71,6 @@ pub struct TreeSnapshot {
 /// A single node in the serialized tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SnapshotNode {
-    /// Edge label — the text on this edge from parent.
-    /// For string trees: UTF-8 string of the shared prefix segment.
-    /// For token trees: will use a separate type.
     pub edge: String,
     /// Tenants (workers) that have this prefix cached,
     /// with their last-access epoch.
@@ -35,7 +80,6 @@ pub struct SnapshotNode {
 }
 
 impl TreeSnapshot {
-    /// Create an empty snapshot.
     pub fn empty() -> Self {
         Self { nodes: Vec::new() }
     }
@@ -45,8 +89,9 @@ impl TreeSnapshot {
         bincode::serialize(self)
     }
 
-    /// Deserialize from bincode bytes.
+    /// Deserialize from bincode bytes, bounding every declared length by `bytes.len()`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<bincode::ErrorKind>> {
+        validate_wire_bounds(bytes)?;
         bincode::deserialize(bytes)
     }
 

@@ -1,10 +1,5 @@
-//! Optimistic accounting covers the gap between dispatch and the engine's first KV event or
-//! load report, when a burst of sibling requests could all choose the same worker.
-//!
-//! Book predicted uncached prefill until release or expiry and predict prefix placement.
-//! Choose a `ttl` just above the engine's event lag for both. Key prefixes by chain hash
-//! at block counts 1, 2, 4, … and full length. This probes the deepest shared power of two
-//! with logarithmically many lookups and no per-block index.
+//! Optimistic accounting covers the gap between dispatch and the engine's first KV event or load
+//! report; choose a `ttl` just above the engine's event lag.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,7 +24,6 @@ struct Placement {
 #[derive(Debug, Default)]
 struct State {
     booked: HashMap<Arc<str>, VecDeque<Booking>>,
-    /// Prefix chain hash → workers predicted to hold that prefix, newest last.
     predicted: HashMap<u64, Vec<Placement>>,
     predicted_order: VecDeque<(u64, Instant)>,
 }
@@ -42,6 +36,8 @@ pub struct OptimisticAccounting {
     ttl: Duration,
     state: Mutex<State>,
 }
+
+const MAX_KEY_POSITIONS: usize = usize::BITS as usize;
 
 fn key_positions(blocks: usize) -> impl Iterator<Item = usize> {
     let mut count = 1usize;
@@ -57,6 +53,16 @@ fn key_positions(blocks: usize) -> impl Iterator<Item = usize> {
             blocks.checked_sub(1)
         }
     })
+}
+
+fn key_positions_stack(blocks: usize) -> ([usize; MAX_KEY_POSITIONS], usize) {
+    let mut positions = [0usize; MAX_KEY_POSITIONS];
+    let mut len = 0usize;
+    for position in key_positions(blocks) {
+        positions[len] = position;
+        len += 1;
+    }
+    (positions, len)
 }
 
 impl OptimisticAccounting {
@@ -121,9 +127,8 @@ impl OptimisticAccounting {
                 }
             }
         }
-        // Over the bound, evict oldest keys even if live. Otherwise an expired head with
-        // refreshed placements goes to the tail at its latest expiry, beyond `now`, so
-        // this pass cannot revisit it.
+        // Over the bound, evict oldest keys even if live; otherwise an expired head with refreshed
+        // placements goes to the tail at its latest expiry, so this pass cannot revisit it.
         while let Some(&(hash, expiry)) = predicted_order.front() {
             let over_bound = predicted_order.len() > MAX_PREDICTED_KEYS;
             if !over_bound && expiry > now {
@@ -147,7 +152,8 @@ impl OptimisticAccounting {
         }
     }
 
-    /// A request on `url` finished (or produced its first token): release its oldest booking.
+    /// Release the oldest booking on `url`; call it when a request there finishes or produces its
+    /// first token.
     pub fn release(&self, url: &str) {
         let mut state = self.state.lock();
         if let Some(queue) = state.booked.get_mut(url) {
@@ -158,9 +164,8 @@ impl OptimisticAccounting {
         }
     }
 
-    /// Each dispatch books once and each completion releases once. To cover missed completions,
-    /// release the oldest live bookings beyond the router's in-flight count. Return the number
-    /// released, excluding expired bookings already omitted from sums.
+    /// Release the oldest live bookings beyond the router's in-flight count to cover missed
+    /// completions; returns the number released, excluding expired bookings.
     pub fn reconcile(&self, url: &str, in_flight: usize) -> usize {
         let now = Instant::now();
         let mut state = self.state.lock();
@@ -195,10 +200,10 @@ impl OptimisticAccounting {
             return Vec::new();
         }
         let now = Instant::now();
-        let positions: Vec<usize> = key_positions(prefix_hashes.len()).collect();
+        let (positions, len) = key_positions_stack(prefix_hashes.len());
         let state = self.state.lock();
         let mut found: Vec<(Arc<str>, f64)> = Vec::new();
-        for &position in positions.iter().rev() {
+        for &position in positions[..len].iter().rev() {
             let Some(placements) = state.predicted.get(&prefix_hashes[position]) else {
                 continue;
             };
@@ -211,16 +216,29 @@ impl OptimisticAccounting {
         found
     }
 
+    pub(crate) fn clear_predictions(&self, url: &str) {
+        Self::drop_predictions(&mut self.state.lock(), url);
+    }
+
     /// Drop every booking and prediction for a worker that left the fleet.
     pub fn forget_worker(&self, url: &str) {
         let mut state = self.state.lock();
         state.booked.remove(url);
+        Self::drop_predictions(&mut state, url);
+    }
+
+    fn drop_predictions(state: &mut State, url: &str) {
+        let before = state.predicted.len();
         for placements in state.predicted.values_mut() {
             placements.retain(|p| &*p.url != url);
         }
         state
             .predicted
             .retain(|_, placements| !placements.is_empty());
+        if state.predicted.len() < before {
+            let kept = &state.predicted;
+            state.predicted_order.retain(|(h, _)| kept.contains_key(h));
+        }
     }
 }
 

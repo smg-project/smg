@@ -1,19 +1,8 @@
-//! Cases of a policy's own settings. A gateway that sets none means the
-//! `random` preset, and each policy at its flags' defaults is its preset.
-//! A setting off its default lands in the document or is refused. One
-//! case reads no setting: it holds the presets to the form the converter
-//! writes over.
-
 use super::*;
 
-/// The settings a configuration leaves out are those of a gateway that
-/// sets none: the `random` preset, with nothing written over it.
 #[test]
-fn the_settings_of_a_gateway_that_sets_none_mean_the_random_preset() {
-    assert_eq!(
-        RoutingSettings::default().policy_document(),
-        Ok(preset("random"))
-    );
+fn the_default_policy_without_thresholds_means_random_with_protection_off() {
+    assert_eq!(defaults().policy_document(), Ok(preset("random")));
 }
 
 #[test]
@@ -28,17 +17,14 @@ fn each_policy_name_at_its_flags_defaults_is_its_preset() {
         assert_eq!(
             config(policy).policy_document(),
             Ok(preset(name)),
-            "{name} at its flags' defaults is the preset, with nothing written over it"
+            "{name} without thresholds"
         );
     }
 }
 
-/// The converter puts a written stage in the place of a preset's stage
-/// at the preset's weight, and carries no other parameter of it. So a
-/// preset's scorer that has parameters has a weight alone. A preset that
-/// gains another parameter fails here first, and the converter carries
-/// that parameter from then on. `consistent-hash` is the one stage the
-/// converter writes whole from the configuration.
+/// The converter replaces a preset's stage at the preset's weight and carries no other parameter,
+/// so a preset scorer with parameters must have a weight alone, save `consistent-hash`, which the
+/// converter writes whole.
 #[test]
 fn every_presets_scorer_with_parameters_has_a_weight_alone() {
     for name in PRESETS {
@@ -89,7 +75,9 @@ fn power_of_two_lands_on_the_form_of_its_metric() {
     ] {
         assert_eq!(
             config(PolicySettings::PowerOfTwo { load_metric }).policy_document(),
-            Ok(PolicySpec::power_of_two(form).expect("a form of the preset")),
+            Ok(without_thresholds(
+                PolicySpec::power_of_two(form).expect("a form of the preset")
+            )),
             "{load_metric:?} is the preset in that metric's form"
         );
     }
@@ -112,7 +100,7 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
             overlap_decay: 0.5,
             selection_temperature: 0.05,
             cache_index: IndexKind::Hash,
-            cache_ttl_secs: 300,
+            cache_ttl_secs: Some(300),
             cache_boundaries: vec![512, 2048],
             selection_policy: None,
             selection_accounting_ttl_ms: 200,
@@ -127,19 +115,7 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
             "*": { "kind": "hash", "ttl_s": 300, "max_size": 16_777_216, "sweep_s": 60 }
         });
         let profile = &mut document["profiles"]["cache_aware"];
-        // The hash index calls no warm-up slice: its stage keeps nobody
-        // young and nobody thin.
-        profile["score"][0] = json!({
-            "warmup-slice": {
-                "weight": 8.0, "secs": 0, "blocks": 2048, "thin_ratio": 0.0, "miss_share": 0.5
-            }
-        });
-        // The hash index reads no match threshold: its stage counts a
-        // holder at every share, and the slice alone keeps the setting.
-        // It reads no overlap decay either: the stage is written none.
-        // The selection temperature is the stage's own: it draws among
-        // the workers that hold the prefix, and the preset's picker stays.
-        profile["score"][1] = json!({ "prefix-affinity": {
+        profile["score"][0] = json!({ "prefix-affinity": {
             "weight": 4.0,
             "threshold": 0.0,
             "temperature": 0.05,
@@ -148,16 +124,296 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
                 "abs": 32, "rel": 1.1, "prefix_margin_tokens": 1024, "uncached_credit": true
             },
         }});
-        profile["score"][2] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
+        profile["score"][1] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
     });
     assert_eq!(tuned.policy_document(), Ok(expected));
 }
 
-/// The classic hash index reads no overlap decay: among the holders of a
-/// request's deepest boundary it picks by the least expected wait. So
-/// beside a hash index the settings write no decay, whatever the setting
-/// says, and the document is the one of a gateway that sets none. Under
-/// the tree index the decay lands in the stage as it did.
+#[test]
+fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
+    fn names(spec: &PolicySpec) -> Vec<&str> {
+        use crate::document::spec::ScoreSpec;
+        spec.profiles["cache_aware"]
+            .score
+            .iter()
+            .map(ScoreSpec::name)
+            .collect()
+    }
+    let stock = preset("cache_aware");
+    assert_eq!(
+        names(&stock),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let plain = config(at_flag_defaults("cache_aware"))
+        .policy_document()
+        .expect("default cache_aware");
+    assert_eq!(
+        names(&plain),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let disabled = RoutingSettings {
+        worker_warmup_secs: 0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("zero warmup secs");
+    assert_eq!(
+        names(&disabled),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let thin_zero = RoutingSettings {
+        worker_warmup_thin_ratio: 0.0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("zero thin ratio alone");
+    assert_eq!(
+        names(&thin_zero),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    use crate::document::spec::{ScoreStage, WarmupSliceParams};
+    let tuned = RoutingSettings {
+        worker_warmup_secs: 45,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs");
+    assert_eq!(
+        tuned.profiles["cache_aware"].score[0],
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(45),
+            ..WarmupSliceParams::default()
+        })
+        .into()
+    );
+    assert_eq!(validated(&tuned).err(), None);
+
+    let age_only = RoutingSettings {
+        worker_warmup_secs: 45,
+        worker_warmup_thin_ratio: 0.0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs with zero thin ratio");
+    assert_eq!(
+        names(&age_only),
+        [
+            "warmup-slice",
+            "prefix-affinity",
+            "kv-pressure",
+            "least-load"
+        ]
+    );
+    assert_eq!(
+        age_only.profiles["cache_aware"].score[0],
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(45),
+            thin_ratio: Some(0.0),
+            ..WarmupSliceParams::default()
+        })
+        .into()
+    );
+    assert_eq!(validated(&plain).err(), None);
+    assert_eq!(validated(&age_only).err(), None);
+}
+
+#[test]
+fn invalid_warmup_fractions_fail_spec_validation() {
+    let set_threshold = |s: &mut RoutingSettings, v| {
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut s.policy
+        {
+            *cache_threshold = v;
+        }
+    };
+    type Set = fn(&mut RoutingSettings, f32);
+    let setters: [(&str, Set); 3] = [
+        ("share", |s, v| s.worker_warmup_share = v),
+        ("thin_ratio", |s, v| s.worker_warmup_thin_ratio = v),
+        ("miss_share", set_threshold),
+    ];
+    for bad in [-0.1_f32, 1.5] {
+        for (field, set) in setters {
+            for hash in [false, true] {
+                let mut policy = at_flag_defaults("cache_aware");
+                if hash {
+                    if let PolicySettings::CacheAware {
+                        cache_index,
+                        cache_boundaries,
+                        ..
+                    } = &mut policy
+                    {
+                        *cache_index = IndexKind::Hash;
+                        *cache_boundaries = vec![512];
+                    }
+                }
+                let mut settings = config(policy);
+                set(&mut settings, bad);
+                let document = settings
+                    .policy_document()
+                    .expect("emits invalid slice for spec validation");
+                let json = serde_json::to_string(&document).expect("serializes");
+                let roundtripped: PolicySpec = serde_json::from_str(&json).expect("deserializes");
+                let err = validated(&roundtripped)
+                    .expect_err("spec validation must reject out-of-range warmup fraction");
+                assert_eq!(
+                    err.field_path(),
+                    format!("profiles.cache_aware.score[0].warmup-slice.{field}"),
+                    "{field} = {bad} (hash={hash}): {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_finite_warmup_and_cache_fractions_are_refused_before_planning() {
+    let set_threshold = |s: &mut RoutingSettings, v| {
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut s.policy
+        {
+            *cache_threshold = v;
+        }
+    };
+    type Set = fn(&mut RoutingSettings, f32);
+    let setters: [(&str, Set); 3] = [
+        ("worker_warmup_share", |s, v| s.worker_warmup_share = v),
+        ("worker_warmup_thin_ratio", |s, v| {
+            s.worker_warmup_thin_ratio = v;
+        }),
+        ("cache_threshold", set_threshold),
+    ];
+    let hash_cache = || {
+        let mut policy = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![512];
+        }
+        policy
+    };
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (setting, set) in setters {
+            let bases = [
+                ("tree", config(at_flag_defaults("cache_aware"))),
+                ("hash", config(hash_cache())),
+                (
+                    "http_pd",
+                    RoutingSettings {
+                        mode: pair_mode(
+                            Some(at_flag_defaults("round_robin")),
+                            Some(at_flag_defaults("round_robin")),
+                        ),
+                        connection_mode: ConnectionModeSetting::Http,
+                        policy: at_flag_defaults("cache_aware"),
+                        ..defaults()
+                    },
+                ),
+            ];
+            for (kind, mut settings) in bases {
+                set(&mut settings, bad);
+                let result = settings.policy_document();
+                assert!(
+                    matches!(
+                        &result,
+                        Err(RoutingSettingsError::UnsupportedSetting {
+                            setting: named,
+                            reason: "must be a finite number",
+                            ..
+                        }) if *named == setting
+                    ),
+                    "{kind} {setting} = {bad}: got {result:?}"
+                );
+            }
+        }
+        let mut bad_cache = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut bad_cache
+        {
+            *cache_threshold = bad;
+        }
+        let rr = at_flag_defaults("round_robin");
+        let overrides = [
+            (
+                "prefill_policy",
+                pair_mode(Some(bad_cache.clone()), Some(rr.clone())),
+            ),
+            (
+                "decode_policy",
+                pair_mode(Some(rr.clone()), Some(bad_cache.clone())),
+            ),
+            (
+                "encode_policy",
+                ModeSettings::EncodePrefillDecode {
+                    encode_policy: Some(bad_cache),
+                    prefill_policy: Some(rr.clone()),
+                    decode_policy: Some(rr.clone()),
+                },
+            ),
+        ];
+        for (side, mode) in overrides {
+            let settings = RoutingSettings {
+                mode,
+                policy: rr.clone(),
+                ..defaults()
+            };
+            let result = settings.policy_document();
+            assert!(
+                matches!(
+                    &result,
+                    Err(RoutingSettingsError::UnsupportedSetting {
+                        setting: "cache_threshold",
+                        reason: "must be a finite number",
+                        ..
+                    })
+                ),
+                "{side} cache_threshold = {bad}: got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_warmup_fraction_in_http_pd_fails_validation_instead_of_dropping_single() {
+    let settings = RoutingSettings {
+        mode: pair_mode(
+            Some(at_flag_defaults("round_robin")),
+            Some(at_flag_defaults("round_robin")),
+        ),
+        connection_mode: ConnectionModeSetting::Http,
+        policy: at_flag_defaults("cache_aware"),
+        worker_warmup_share: 1.5,
+        ..defaults()
+    };
+    let document = settings
+        .policy_document()
+        .expect("translation preserves both bindings so spec validation rejects the share");
+    assert_eq!(
+        document.bindings.len(),
+        2,
+        "single-request binding must not be dropped"
+    );
+    let err =
+        validated(&document).expect_err("spec validation must reject worker_warmup_share = 1.5");
+    assert_eq!(
+        err.field_path(),
+        "profiles.cache_aware.score[0].warmup-slice.share"
+    );
+}
+
 #[test]
 fn the_settings_write_an_overlap_decay_under_the_tree_index_alone() {
     let decayed = |index: IndexKind, decay: f32| {
@@ -272,9 +528,6 @@ fn a_number_past_the_documents_range_is_refused() {
 
 #[test]
 fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
-    // A threshold no load reaches: the way a gateway's own policy
-    // switches a spill off. The document's largest number is one too,
-    // and the controller takes it.
     let never = usize::MAX;
     let bucket = config(PolicySettings::Bucket {
         balance_abs_threshold: never,
@@ -296,7 +549,7 @@ fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
         ),
         (
             cache_aware,
-            "/profiles/cache_aware/score/1/prefix-affinity/spill/abs",
+            "/profiles/cache_aware/score/0/prefix-affinity/spill/abs",
         ),
     ] {
         let document = config.policy_document().expect("a document");
@@ -308,9 +561,6 @@ fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
 
 #[test]
 fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
-    // Under a hash index the controller keeps a record of sent prefixes
-    // and trims it at its own write, so the document keeps the configured
-    // size at an interval of zero and names its longest cadence alone.
     let mut policy = cache_aware(0.3, 64, 1.5, 0, 67_108_864);
     if let PolicySettings::CacheAware {
         cache_index,
@@ -326,9 +576,10 @@ fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
         document.index.get("*"),
         Some(&IndexSpec {
             kind: IndexKind::Hash,
-            ttl_s: 180,
+            ttl_s: None,
             max_size: 67_108_864,
             sweep_s: u32::MAX,
+            peer_reads: None,
         })
     );
     assert_eq!(validated(&document).err(), None);
@@ -336,10 +587,6 @@ fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
 
 #[test]
 fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
-    // The gateway's own policy trims its index at its sweep alone, and
-    // sweeps nothing at an interval of zero: the configured size bounds
-    // nothing. The document says so with its longest cadence and its
-    // largest size, which no write of the controller's record meets.
     let swept_every = |secs| cache_aware(0.3, 64, 1.5, secs, 67_108_864);
     let unswept = config(swept_every(0));
     let document = unswept.policy_document().expect("a document");
@@ -352,7 +599,6 @@ fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
         })
     );
     assert_eq!(validated(&document).err(), None);
-    // A swept index keeps the size it is trimmed to.
     let swept = config(cache_aware(0.3, 64, 1.5, 60, 1024))
         .policy_document()
         .expect("a document");
@@ -365,13 +611,12 @@ fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
         })
     );
 
-    // Two sides are still compared as the configuration spells them.
     let sides = RoutingSettings {
         mode: pair_mode(Some(swept_every(0)), Some(swept_every(60))),
         ..config(PolicySettings::RoundRobin)
     };
     assert_eq!(
         refusal(&sides).1,
-        r#"["tree",180,67108864,0] and ["tree",180,67108864,60]"#
+        r#"["tree",null,67108864,0] and ["tree",null,67108864,60]"#
     );
 }

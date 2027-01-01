@@ -1,0 +1,24 @@
+# Mock workers send no cache events, so the index is the gateway's own
+# record of where it sent each prefix. Each request names its token ids
+# in the x-smg-routing-tokens header, so the gateway hashes those ids.
+# Two keys match the model mock-model.
+apiVersion: smg.policy/v1
+view:
+  boundaries: [16]
+index:
+  # The exact id wins over the glob: a placement lives sixty seconds.
+  mock-*: { kind: hash, ttl_s: 1, sweep_s: 1 }
+  mock-model: { kind: hash, ttl_s: 60, sweep_s: 1 }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      # No source: the default, merged, reads the record of the prefixes
+      # sent to a worker whose cache events hold no block, as here.
+      # Weighed four times least-load, as the cache_aware preset weighs it.
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

@@ -1,15 +1,3 @@
-//! Muse Spark audio preprocessing against the reference feature extractor.
-//!
-//! The fixture is produced by
-//! `crates/multimodal/scripts/generate_muse_spark_audio_fingerprints.py`, which
-//! runs `MuseSparkFeatureExtractor` on deterministic integer-formula
-//! waveforms (resampled, when not at 24 kHz, by `exact_resample`: the numpy
-//! port of `bandlimited_resample_exact`, cross-checked against torchaudio's
-//! float64 resample in the fixture's `torchaudio_f64_*` fields) and
-//! fingerprints its `input_values` rows as float32 and as the bfloat16 the
-//! gateway writes on the wire. The processor must reproduce the token counts,
-//! the padded lengths and both fingerprints bit for bit.
-
 #![allow(clippy::expect_used, clippy::panic)]
 
 use llm_multimodal::{
@@ -53,7 +41,6 @@ struct BatchCase {
     fnv1a_bf16: String,
 }
 
-/// The generator's integer formula: exact in float32 on both sides.
 fn make_waveform(count: usize, seed: u32, amplitude: f32) -> Vec<f32> {
     if seed == 0 {
         return vec![0.0; count];

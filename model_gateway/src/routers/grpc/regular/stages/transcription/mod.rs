@@ -1,17 +1,8 @@
-//! Transcription endpoint pipeline stages.
-//!
-//! `/v1/audio/transcriptions` served as a first-class pipeline endpoint: the
-//! preparation stage turns `(TranscriptionRequest, AudioFile)` into a
-//! chat-shaped backend request *inside* the pipeline (using the resolved
-//! model family's prompt convention), request building reuses the chat build
-//! path, and response processing extracts plain text — no tool/reasoning
-//! parsing. All model-specific knowledge lives in the family
-//! (`llm_multimodal::registry::transcription`); these stages are
-//! model-agnostic.
-
 mod preparation;
 mod request_building;
 mod response_processing;
+
+use std::sync::Arc;
 
 use axum::{
     http::header,
@@ -23,17 +14,16 @@ pub(crate) use preparation::TranscriptionPreparationStage;
 pub(crate) use request_building::TranscriptionRequestBuildingStage;
 pub(crate) use response_processing::TranscriptionResponseProcessingStage;
 use serde_json::json;
+use smg_worker::identity::basic::Worker;
 
 use crate::routers::{
-    common::{json_response, snapshot::WorkerRegistry},
+    common::{json_response, snapshot::ModelWorkerSnapshot},
     error,
     grpc::spec::TranscriptionResponseFormat,
 };
 
-/// Label keys that carry model identity. Family detection through worker
-/// labels consults only these, so a family name mentioned in a free-text
-/// label (a description, lineage note, …) cannot flip a deployment into a
-/// transcription family.
+/// Family detection through worker labels consults only these, so a family name in a free-text
+/// label cannot flip a deployment into a transcription family.
 const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
     "model",
     "model_path",
@@ -43,30 +33,49 @@ const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
     "tokenizer_path",
 ];
 
-/// Resolve the transcription family serving `model_id`, or `None` when no
-/// family matches (the endpoint then rejects the request). Detection is the
-/// family's own identifier check against the model id and — for deployments
-/// serving under a neutral alias — the workers' model ids and model-identity
-/// label values.
-pub(crate) fn resolve_family(
-    worker_registry: &WorkerRegistry,
-    model_id: &str,
-) -> Option<&'static dyn TranscriptionFamily> {
-    FAMILIES.iter().copied().find(|family| {
-        if family.is_identifier(model_id) {
-            return true;
-        }
-        worker_registry.get_by_model(model_id).iter().any(|worker| {
-            let metadata = worker.metadata();
-            family.is_identifier(metadata.model_id())
-                || metadata.spec.labels.iter().any(|(key, value)| {
-                    MODEL_IDENTITY_LABEL_KEYS.contains(&key.as_str()) && family.is_identifier(value)
-                })
-        })
-    })
+fn family_of(value: &str, limit: usize) -> Option<usize> {
+    FAMILIES[..limit]
+        .iter()
+        .position(|f| f.is_identifier(value))
 }
 
-/// The supported family names, for the model-not-supported rejection.
+/// Minimum matching [`FAMILIES`] index across `workers`, computed once at snapshot publication.
+pub(crate) fn family_for_members(workers: &[Arc<dyn Worker>]) -> Option<u8> {
+    let mut best = FAMILIES.len();
+    for worker in workers {
+        let meta = worker.metadata();
+        let labels = &meta.spec.labels;
+        best = family_of(meta.model_id(), best).unwrap_or(best);
+        for key in MODEL_IDENTITY_LABEL_KEYS {
+            if best == 0 || labels.is_empty() {
+                break;
+            }
+            if let Some(v) = labels.get(*key) {
+                best = family_of(v, best).unwrap_or(best);
+            }
+        }
+        if best == 0 {
+            return Some(0);
+        }
+    }
+    (best < FAMILIES.len()).then(|| u8::try_from(best).ok())?
+}
+
+pub(crate) fn resolve_family(
+    canonical: Option<&ModelWorkerSnapshot>,
+    model_id: &str,
+) -> Option<&'static dyn TranscriptionFamily> {
+    let by_id = family_of(model_id, FAMILIES.len());
+    if by_id == Some(0) {
+        return Some(FAMILIES[0]);
+    }
+    let by_workers = canonical
+        .and_then(ModelWorkerSnapshot::transcription_family)
+        .map(usize::from);
+    let idx = [by_id, by_workers].into_iter().flatten().min()?;
+    Some(FAMILIES[idx])
+}
+
 pub(crate) fn supported_families() -> String {
     FAMILIES
         .iter()
@@ -75,8 +84,6 @@ pub(crate) fn supported_families() -> String {
         .join(", ")
 }
 
-/// Parse the requested response format, rejecting the timestamp-bearing
-/// formats no chat-based transcription family produces.
 pub(crate) fn parse_response_format(
     format: Option<&str>,
 ) -> Result<TranscriptionResponseFormat, Box<Response>> {
@@ -90,7 +97,6 @@ pub(crate) fn parse_response_format(
     }
 }
 
-/// Render the final transcript in the chosen wire format.
 pub(crate) fn render(format: TranscriptionResponseFormat, text: String) -> Response {
     match format {
         TranscriptionResponseFormat::Json => json_response(&json!({ "text": text })),
@@ -100,8 +106,6 @@ pub(crate) fn render(format: TranscriptionResponseFormat, text: String) -> Respo
     }
 }
 
-/// Uploaded-audio wire format: the content type when it names one, else the
-/// file extension, else wav.
 pub(crate) fn audio_format(audio: &AudioFile) -> String {
     let content_type = audio.content_type.as_deref().unwrap_or_default();
     if content_type.eq_ignore_ascii_case("audio/mpeg")

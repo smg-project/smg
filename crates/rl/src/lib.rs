@@ -1,6 +1,5 @@
-//! RL control plane for SMG: worker discovery, verbatim passthrough of
-//! engine-native RL routes, and label-selected fan-out. Compiled into the
-//! gateway but inert unless `--enable-rl`.
+//! RL control plane for SMG: worker discovery, verbatim passthrough of engine-native RL routes, and
+//! label-selected fan-out. Inert unless `--enable-rl`.
 
 pub mod calls;
 pub mod capability;
@@ -27,7 +26,7 @@ pub use config::RlConfig;
 pub use control::resolve_control_url;
 pub use error::RlError;
 pub use metrics::init_rl_metrics;
-pub use state::RlState;
+pub use state::{CacheFlushHook, RlState};
 pub use view::{RlWorkerInfo, RlWorkerView};
 
 /// Build the `/v1/rl` router. `with_state` returns `Router<S>` for any `S`,

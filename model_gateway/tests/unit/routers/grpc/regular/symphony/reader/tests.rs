@@ -65,7 +65,6 @@ use symphony::{formats::Table, CallEnd};
 
 use crate::routers::grpc::regular::symphony::testing::{assign, constraint, *};
 
-/// A reader over `format` after `prompt`, fed `pieces` one by one, ended with `finish`.
 fn read_pieces(
     format: Format,
     prompt: &str,
@@ -81,11 +80,10 @@ fn read_pieces(
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
-    // A step's events borrow its delta, as a stream's do: each piece is a step of its own,
-    // its events taken owned before the next.
     let mut all: Vec<Event<'static>> = Vec::new();
     let mut events = Events::new();
     let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
@@ -108,7 +106,6 @@ fn newlines(count: usize) -> Vec<&'static str> {
     vec!["\n"; count]
 }
 
-/// The content events and whether the last event is the `Finish`.
 fn content_events(events: &[Event<'_>]) -> (Vec<String>, bool) {
     let contents = events
         .iter()
@@ -128,9 +125,6 @@ fn an_output_of_whitespace_alone_goes_out_as_one_content_event_before_the_finish
         tagged::{Placement, Spelling},
         CallSyntax,
     };
-    // The recorded case: the thought closed at once, then nothing but newlines to the
-    // forced length. The marker is the template's and stays dropped; the newlines are the
-    // answer and go out as one content event, with the `Finish` still last.
     let pieces: Vec<&str> = std::iter::once("</mm:think>")
         .chain(newlines(300))
         .collect();
@@ -141,8 +135,6 @@ fn an_output_of_whitespace_alone_goes_out_as_one_content_event_before_the_finish
     assert!(events
         .iter()
         .all(|event| !matches!(event, Event::Reasoning(_))));
-    // The same over a table with tagged calls, whose template opens the thought in the
-    // prompt: the output closes it at once, then nothing but newlines.
     let tagged = qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine));
     let pieces: Vec<&str> = std::iter::once("</think>").chain(newlines(300)).collect();
     let events = read_pieces(
@@ -154,14 +146,10 @@ fn an_output_of_whitespace_alone_goes_out_as_one_content_event_before_the_finish
     let (contents, finish_last) = content_events(&events);
     assert_eq!(contents, vec!["\n".repeat(300)], "{events:?}");
     assert!(finish_last, "{events:?}");
-    // Whitespace alone from the first byte, under a stop.
     let events = read_pieces(minimax_m3(), "]~b]ai\n", &newlines(3), EngineFinish::Stop);
     assert_eq!(content_events(&events).0, vec!["\n\n\n"]);
 }
 
-/// The same output as a whole chat message: the released whitespace folds into the message,
-/// whose adapter leaves whitespace-only content out, as the Messages and Responses adapters
-/// do; the output is still counted as `empty`, once.
 #[test]
 fn a_whole_chat_message_of_whitespace_alone_has_no_content_and_counts_as_empty() {
     use symphony::{adapt::chat::message, formats::minimax_m3};
@@ -183,12 +171,6 @@ fn a_whole_chat_message_of_whitespace_alone_has_no_content_and_counts_as_empty()
     assert!(outputs.ends_with(" 1"), "{outputs}");
 }
 
-/// The reader's half of a JSON answer on a prompt that closed the thought, for the table that
-/// leaves the thought to the model: the prompt's replay leaves the reader past the thought, so
-/// an answer that starts with the JSON is content that parses, and a thought written ahead of
-/// it is content too, which no longer parses as the JSON the request asked for, whether or
-/// not the reader knows the request is held to a JSON answer. So the answer's tag admits no
-/// thought on such a prompt (`constraint::AnswerTag`).
 #[test]
 fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thought() {
     use symphony::formats::minimax_m3;
@@ -205,6 +187,7 @@ fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thoug
                 opener: None,
                 forced_ids: None,
                 json_answer,
+                fold_reasoning: false,
                 span: Span::none(),
                 marked: Some(Arc::default()),
             };
@@ -242,13 +225,10 @@ fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thoug
 #[test]
 fn whitespace_before_text_or_a_call_is_the_templates_and_goes_out_once_at_most() {
     use symphony::formats::minimax_m3;
-    // Text after the lead: the table releases the lead as content before it; the reader
-    // delivers nothing of its own.
     let pieces = ["</mm:think>", "\n", "\n", "Hello"];
     let events = read_pieces(minimax_m3(), "]~b]ai\n", &pieces, EngineFinish::Stop);
     assert_eq!(content_of(&events), "\n\nHello");
     assert_eq!(content_events(&events).0.len(), 1, "{events:?}");
-    // A call after the lead: the lead is the template's spacing and no content goes out.
     let pieces = [
         "</mm:think>\n]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"lookup\">",
         "]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
@@ -258,8 +238,6 @@ fn whitespace_before_text_or_a_call_is_the_templates_and_goes_out_once_at_most()
     assert!(events
         .iter()
         .any(|event| matches!(event, Event::ToolCallStart { .. })));
-    // The template's separator alone is the template's: nothing goes out, and the output
-    // is still empty.
     let events = read_pieces(
         minimax_m3(),
         "]~b]ai\n",
@@ -267,7 +245,6 @@ fn whitespace_before_text_or_a_call_is_the_templates_and_goes_out_once_at_most()
         EngineFinish::Length,
     );
     assert_eq!(content_of(&events), "");
-    // Whitespace inside a thought is reasoning as it arrives, so nothing is held for the end.
     let pieces: Vec<&str> = std::iter::once("<mm:think>").chain(newlines(4)).collect();
     let events = read_pieces(minimax_m3(), "]~b]ai\n", &pieces, EngineFinish::Length);
     assert_eq!(content_of(&events), "");
@@ -281,17 +258,8 @@ fn whitespace_before_text_or_a_call_is_the_templates_and_goes_out_once_at_most()
     assert_eq!(reasoning, "\n\n\n\n");
 }
 
-/// The generation prompt's tail of a table whose template opens the thought: the turn
-/// opened, and its thought.
 const GLM_PROMPT: &str = "<|assistant|><think>";
 
-/// An output that answers with nothing but a call written as Python inside the block's
-/// markers, after its thought (the recorded shape): the table refuses the block, never
-/// content, so the client would read an empty answer under a finish. The reader releases the
-/// block as one content event before the `Finish`, as the model wrote it: the marker that led
-/// into it, its text and the marker that ended it; the thought stays reasoning; the whole
-/// chat message carries the same content. The same when the stream's end cuts the block. The
-/// output counts as malformed under its reasons, with the bytes released on its line.
 #[test]
 fn an_answer_of_a_refused_call_block_alone_goes_out_as_its_bytes_before_the_finish() {
     use symphony::{adapt::chat::message, formats::glm};
@@ -322,8 +290,6 @@ fn an_answer_of_a_refused_call_block_alone_goes_out_as_its_bytes_before_the_fini
         assert!(choice.message.tool_calls.is_none());
         assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
         assert_eq!(choice.finish_reason.as_deref(), Some("stop"));
-        // The stream's end cuts the second of two such blocks: everything from the first
-        // opener goes out, the `Finish` still last.
         let pieces = [
             "</think><tool_call>searchHotels(location=\"San Diego\")",
             "<tool_call>searchHotels(location=\"San",
@@ -363,13 +329,6 @@ fn an_answer_of_a_refused_call_block_alone_goes_out_as_its_bytes_before_the_fini
     );
 }
 
-/// A call whose elements nest past the bound the JSON reader applies to every syntax
-/// (`PartialJson::DEFAULT_MAX_DEPTH` containers, the arguments object counted) still reaches
-/// the client as a call, and as no whole one: the member that crossed the bound is refused,
-/// something the model put in the call that the client will not get, so no close is made up
-/// for the call (the rule of every tagged syntax): its arguments are the containers the
-/// reader took, open, which a strict reader refuses, and the output counts as malformed
-/// under `invalid_arguments`, once.
 #[test]
 fn a_call_nested_past_the_bound_reaches_the_client_as_no_whole_call_and_counts_as_malformed() {
     use symphony::{adapt::chat::message, formats::minimax_m3, json::PartialJson};
@@ -387,9 +346,6 @@ fn a_call_nested_past_the_bound_reaches_the_client_as_no_whole_call_and_counts_a
         assert_eq!(calls.len(), 1, "{events:?}");
         assert_eq!(calls[0].function.name, "lookup");
         let arguments = calls[0].function.arguments.as_deref().expect("arguments");
-        // The arguments object and the containers below it, as many as the reader takes,
-        // all open: no close is made up for a call the syntax refused bytes in, and the
-        // member that would have crossed the bound is unwritten.
         assert_eq!(
             arguments,
             format!(
@@ -419,12 +375,6 @@ fn a_call_nested_past_the_bound_reaches_the_client_as_no_whole_call_and_counts_a
     assert!(reason.ends_with(" 1"), "{reason}");
 }
 
-/// Two closed blocks after the thought, with the template's newline between them: what goes
-/// out is the output's own slice from the first opener to the last refused byte, the newline
-/// and the second opener in their places, as one content event over one range, however the
-/// stream cut it; the whole chat message carries the same text. A newline after the last
-/// block stays the template's. A thought between two blocks stays reasoning: the blocks go
-/// out around it, each from its opener.
 #[test]
 fn two_refused_blocks_go_out_as_the_outputs_own_slice() {
     use symphony::{adapt::chat::message, formats::glm};
@@ -480,10 +430,6 @@ fn two_refused_blocks_go_out_as_the_outputs_own_slice() {
     assert_eq!(reasoning, "more");
 }
 
-/// A block that names no call, with the template's newline after its opener and between its
-/// tags: the call syntax drops the whitespace it carried as wrapping, bytes of no marker, so
-/// the opener stays the last marker before the block and the slice released begins at it,
-/// the newlines in their places, at every cut; the range is the one slice.
 #[test]
 fn a_nameless_block_goes_out_from_its_opener_with_its_newlines() {
     use symphony::formats::glm;
@@ -518,16 +464,8 @@ fn a_nameless_block_goes_out_from_its_opener_with_its_newlines() {
     }
 }
 
-/// The generation prompt's tail of a table whose template leaves the thought to the model:
-/// the turn opened, nothing more.
 const GLM4_PROMPT: &str = "<|assistant|>";
 
-/// A table whose template writes a newline between the thought's close and the first call
-/// (`</think>\n<tool_call>`) holds the newline as the template's spacing and drops it when
-/// the block opens: the slice released begins at the opener, so the newline before it stays
-/// the template's, as a newline after the block, before the stop, does, and the one before
-/// the thought the model opens; the released range begins at the opener too. The whole chat
-/// message carries the same content. Each output counts as malformed, once, never as empty.
 #[test]
 fn the_templates_newlines_around_a_refused_block_stay_the_templates() {
     use symphony::{
@@ -553,8 +491,6 @@ fn the_templates_newlines_around_a_refused_block_stay_the_templates() {
         assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
         assert!(choice.message.tool_calls.is_none());
         assert_eq!(choice.finish_reason.as_deref(), Some("stop"));
-        // The same syntax under a prompt that opens the thought, with a newline after the
-        // block, before the stop.
         let pieces = [
             "plan</think>\n",
             "<tool_call>get_weather(city=\"Paris\")</tool_call>",
@@ -588,16 +524,6 @@ fn the_templates_newlines_around_a_refused_block_stay_the_templates() {
     }
 }
 
-/// A call written as Python inside the block's markers after the answer's text (the recorded
-/// shape: a sentence, then the block): the table keeps the text as content and refuses the
-/// block, and nothing comes after it, so the block is the tail of the answer. The reader
-/// releases it, from its opener, as one content event after the text, right before the
-/// `Finish`, as the model wrote it; the whole chat message carries the text and the block, one
-/// after the other; the thought stays reasoning. The same at every cut, when the stream's end
-/// cuts the block, with two blocks and the template's newline between them after the text,
-/// and on other keyed tables, whose templates write a newline between the thought's close and
-/// the text. Each output counts as malformed under its reason, never as empty, with the bytes
-/// released on its line.
 #[test]
 fn a_refused_block_after_the_text_goes_out_after_it_before_the_finish() {
     use symphony::{
@@ -643,7 +569,6 @@ fn a_refused_block_after_the_text_goes_out_after_it_before_the_finish() {
             assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
             assert_eq!(choice.finish_reason.as_deref(), Some("stop"));
         }
-        // The stream's end cuts the block: what came of it goes out after the text.
         let events = read_pieces(
             glm(),
             GLM_PROMPT,
@@ -658,8 +583,6 @@ fn a_refused_block_after_the_text_goes_out_after_it_before_the_finish() {
             vec!["Let me look:", "<tool_call>Read(file_path=\"xyz"],
             "{events:?}"
         );
-        // Two blocks after the text, the template's newline between them: the slice from the
-        // first opener to the last refused byte.
         let events = read_pieces(
             glm(),
             GLM_PROMPT,
@@ -677,9 +600,6 @@ fn a_refused_block_after_the_text_goes_out_after_it_before_the_finish() {
             ],
             "{events:?}"
         );
-        // A block held before the text, then the text, then a block: the first is debris
-        // beside the text (the table's rule), the hold starts over behind the text, and the
-        // second goes out alone, from its opener.
         let events = read_pieces(
             glm(),
             GLM_PROMPT,
@@ -695,7 +615,6 @@ fn a_refused_block_after_the_text_goes_out_after_it_before_the_finish() {
             vec!["Sorry.", "<tool_call>b(y=2)</tool_call>"],
             "{events:?}"
         );
-        // Other keyed tables, whose templates write a newline after the thought's close.
         let block = "<tool_call>get_weather(city=\"Paris\")</tool_call>";
         let pieces = ["\n<think>plan</think>\nI'll check.", block];
         let events = read_pieces(glm4(), GLM4_PROMPT, &pieces, EngineFinish::Stop);
@@ -745,15 +664,9 @@ fn a_refused_block_after_the_text_goes_out_after_it_before_the_finish() {
     }
 }
 
-/// A refused block that text or a call follows is debris, as the table says: nothing of it
-/// goes out when text comes after the block, whether or not text came before it, when a
-/// well-formed call follows it, before or after text, or when the block follows a call; a
-/// thought alone does not make the block the answer. Two blocks and what stands between them
-/// the same.
 #[test]
 fn a_refused_block_that_text_or_a_call_follows_stays_dropped() {
     use symphony::formats::glm;
-    // What was held is let go when the answer comes after the block.
     let events = read_pieces(
         glm(),
         GLM_PROMPT,
@@ -782,7 +695,6 @@ fn a_refused_block_that_text_or_a_call_follows_stays_dropped() {
         vec!["Sorry, no tool for that."],
         "{events:?}"
     );
-    // Text on both sides of the block: the text goes out, the block stays dropped.
     let events = read_pieces(
         glm(),
         GLM_PROMPT,
@@ -797,7 +709,6 @@ fn a_refused_block_that_text_or_a_call_follows_stays_dropped() {
         vec!["Let me look:", "Sorry, no tool for that."],
         "{events:?}"
     );
-    // A well-formed call after a block of prose: the call, and no content at all.
     let events = read_pieces(
         glm(),
         GLM_PROMPT,
@@ -812,8 +723,6 @@ fn a_refused_block_that_text_or_a_call_follows_stays_dropped() {
         events.last(),
         Some(Event::Finish { tool_calls: 1, .. })
     ));
-    // A well-formed call after the text and the block: the text and the call, nothing of
-    // the block.
     let events = read_pieces(
         glm(),
         GLM_PROMPT,
@@ -825,7 +734,6 @@ fn a_refused_block_that_text_or_a_call_follows_stays_dropped() {
         events.last(),
         Some(Event::Finish { tool_calls: 1, .. })
     ));
-    // A block after a call: debris beside the call.
     let events = read_pieces(
         glm(),
         GLM_PROMPT,
@@ -844,10 +752,6 @@ fn a_refused_block_that_text_or_a_call_follows_stays_dropped() {
 
 #[test]
 fn a_request_without_tools_is_read_by_every_table_and_its_calls_are_content() {
-    // `json` and `xlam` read a bare JSON answer as a call: without tools the request asked
-    // for none, so the table goes without its calls and the answer is the text it was, as
-    // the legacy parsers leave it when they run no tool parser; a table with call markers
-    // goes the same way.
     let json = names(Some("json"), None);
     let without = request(json!({}));
     let assigned = assign(&json, &without, None, PROMPT);
@@ -870,7 +774,6 @@ fn a_request_without_tools_is_read_by_every_table_and_its_calls_are_content() {
 
 #[test]
 fn explicit_names_win_over_the_registry() {
-    // An explicit tool format applies to registered and unregistered models alike.
     let unknown = request(json!({"model": "unknown"}));
     let ling = names(Some("ling"), Some("ling"));
     let assigned = assign(&ling, &unknown, None, PROMPT);
@@ -903,7 +806,6 @@ fn explicit_names_win_over_the_registry() {
         assigned.prompt, PROMPT,
         "no Kimi opener in a Qwen prompt: the whole replays"
     );
-    // The registry's own table named for its model keeps the model's turn opener.
     let exaone = request(json!({"model": "LGAI-EXAONE/K-EXAONE-236B-A23B"}));
     let prompt = "<|user|>hi<|endofturn|><|assistant|>\n<think>\n";
     let qwen3 = names(Some("qwen3"), Some("qwen3"));
@@ -913,22 +815,18 @@ fn explicit_names_win_over_the_registry() {
     assert_eq!(by_registry.prompt, "<|assistant|>\n<think>\n");
 }
 
-/// The table Symphony reads `request`'s model with, under the default names and no templates.
 fn table_of(request: &ChatCompletionRequest) -> Arc<Format> {
     reads(&ModelNames::default(), &request.model, &templates())
         .expect("read")
         .expect("a table")
 }
 
-/// The table assigned to `request`'s response, under the default names and no templates.
 fn assigned_format(request: &ChatCompletionRequest) -> Arc<Format> {
     assign(&ModelNames::default(), request, None, PROMPT).format
 }
 
 #[test]
 fn the_requests_asks_take_a_variant_of_the_table_and_do_not_switch_the_reader() {
-    // A request that keeps the thought in the content, or asks for no calls, is read by the
-    // same table without its thought or its calls; the constraint is the full table's.
     let declared = serde_json::to_value(tools()).expect("tools");
     let kept =
         request(json!({"tools": declared, "tool_choice": "required", "separate_reasoning": false}));
@@ -956,11 +854,6 @@ fn the_requests_asks_take_a_variant_of_the_table_and_do_not_switch_the_reader() 
 
 #[test]
 fn the_calls_stay_where_the_table_reads_them_without_tools() {
-    // The third sayer of the rule: a table whose model writes a call whatever the request
-    // declares (`Format::reads_calls_without_tools`). No tool is declared and the profile
-    // reads calls only with them, yet the table keeps its calls, and a `tool_choice` of
-    // `none` forbids every one for the reader to drop; a table without the word goes without
-    // its calls for the same request.
     let undeclared = request(json!({"messages": retry_messages()}));
     let refused = request(json!({"messages": retry_messages(), "tool_choice": "none"}));
     let provider = ProviderProfile::for_model(&undeclared.model);
@@ -976,7 +869,6 @@ fn the_calls_stay_where_the_table_reads_them_without_tools() {
             || GrammarStart::Unknown,
         )
     };
-    // The table as the request's reasoning leaves it, its calls kept or not.
     let read = |table: &Format, calls: bool, asks: Asks<'_>| {
         let table = if calls {
             table.clone()
@@ -1012,10 +904,6 @@ fn the_calls_stay_where_the_table_reads_them_without_tools() {
 
 #[test]
 fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
-    // The legacy path scans a response for calls when the request declares tools, an empty
-    // list included, or when the model's provider reads calls without any; the table keeps
-    // its calls exactly then, so a call the conversation established comes back as a call
-    // under either parser, and a `tool_choice` of `none` keeps them for the reader to drop.
     let retry = request(json!({"model": "MiniMax-M3", "messages": retry_messages()}));
     assert!(scans_for_tool_calls_for(
         &retry,
@@ -1059,8 +947,6 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
         Arc::unwrap_or_clone(table_of(&undeclared)).without_calls(),
         "a provider that reads calls only with tools"
     );
-    // A Messages request: declared tools, an empty list included, keep the calls; none
-    // declared drops them, as the legacy path runs its tool parser on `tools` alone.
     let messages = |extra: Value| {
         super::assign(
             &ModelNames::default(),
@@ -1076,9 +962,6 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     assert_eq!(messages(json!({})).call_syntax(), None);
 }
 
-/// A chat request's `json_object` or `json_schema` response format, and a Messages request's
-/// output format, reach the assignment as `json_answer`; a text format and a request that
-/// asks for none read as before.
 #[test]
 fn a_request_held_to_a_json_answer_assigns_a_reader_that_knows_it() {
     let chat =
@@ -1107,9 +990,6 @@ fn a_request_held_to_a_json_answer_assigns_a_reader_that_knows_it() {
     assert!(!messages(json!({})));
 }
 
-/// A chat request's `ignore_eos` reaches the assignment as `past_the_end`, so the reader's
-/// tally knows the output carries an unconstrained tail; a request without it, and a
-/// Messages request, which cannot ask it, read as before.
 #[test]
 fn a_request_that_ignores_the_end_assigns_a_reader_that_knows_it() {
     let forced = assign(
@@ -1134,6 +1014,52 @@ fn a_request_that_ignores_the_end_assigns_a_reader_that_knows_it() {
 }
 
 #[test]
+fn a_framing_table_streams_post_eot_text_when_past_the_end() {
+    let prompt = "<|start|>assistant";
+    let pieces = [
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Sunny.<|eot|>",
+        "<|start|>user<|message|>Continued under ignore_eos",
+    ];
+    let run = |past_the_end: bool| -> String {
+        let assignment = Assignment {
+            format: Table::MuseSpark.shared(),
+            prompt: prompt.to_string(),
+            past_the_end,
+            ..Assignment::plain()
+        };
+        let mut all: Vec<Event<'static>> = Vec::new();
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        for piece in pieces {
+            let mut delta = Delta::default();
+            let mut events = Events::new();
+            reader
+                .tail(piece.to_string(), &mut delta, &mut events)
+                .expect("read");
+            all.extend(events.into_owned().drain());
+        }
+        let mut events = Events::new();
+        reader
+            .end(EngineFinish::Length, who(), &mut events)
+            .expect("end");
+        all.extend(events.into_owned().drain());
+        all.iter()
+            .filter_map(|event| match event {
+                Event::Content(text) => Some(text.text.as_ref()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(run(false), "Sunny.");
+    assert_eq!(
+        run(true),
+        "Sunny.<|start|>user<|message|>Continued under ignore_eos"
+    );
+}
+
+#[test]
 fn a_known_model_is_assigned_its_table_and_the_prompts_replay() {
     let assignment = assign(&ModelNames::default(), &request(json!({})), None, PROMPT);
     assert_eq!(assignment.format.name(), "qwen3");
@@ -1149,7 +1075,6 @@ fn an_unknown_model_reads_plain_and_a_json_schema_constrains_its_answer() {
         PROMPT,
     );
     assert_eq!(plain.format.name(), "plain");
-    // A schema with no call forced is an answer: the table reads it without its calls.
     let schema = ("json_schema".to_string(), "{}".to_string());
     let answer = assign(
         &ModelNames::default(),
@@ -1174,9 +1099,6 @@ fn an_unknown_model_reads_plain_and_a_json_schema_constrains_its_answer() {
     .is_none());
 }
 
-/// The two calls a JSON schema forces, as the request asks and as the model writes them
-/// after a thought the prompt opened: the function the request names, whose JSON is the
-/// arguments alone, and a required call, whose JSON is the list.
 fn forced_under_the_schema() -> [(Value, Option<&'static str>, ForcedCall, &'static str); 2] {
     [
         (
@@ -1194,7 +1116,6 @@ fn forced_under_the_schema() -> [(Value, Option<&'static str>, ForcedCall, &'sta
     ]
 }
 
-/// The reasoning text among `events`.
 fn thought_of(events: &[Event<'_>]) -> String {
     events
         .iter()
@@ -1205,11 +1126,6 @@ fn thought_of(events: &[Event<'_>]) -> String {
         .collect()
 }
 
-/// A call the gateway's JSON schema forces, on an engine that holds the output to the schema
-/// once the model's thought is over: the output thinks, closes the thought and then writes
-/// the JSON. The model's table reads it with its forced call, so the thought is reasoning and
-/// the call holds the JSON alone, for the function the request names and for a required
-/// call's list. No legacy parser reads it, and the output counts under the model's table.
 #[test]
 fn a_forced_call_under_the_schema_keeps_the_thought_the_models_table_reads() {
     let declared = serde_json::to_value(tools()).expect("tools");
@@ -1240,9 +1156,6 @@ fn a_forced_call_under_the_schema_keeps_the_thought_the_models_table_reads() {
     }
 }
 
-/// The JSON-schema pair the older registry writes for `forced`'s call over `tools`, the ones
-/// its choice calls, as request building passes it: a named function's parameters, or the
-/// list of a required call.
 fn schema_of(forced: &ChatCompletionRequest, tools: &[Tool]) -> (String, String) {
     let schema = if matches!(
         forced.tool_choice.as_ref(),
@@ -1255,9 +1168,6 @@ fn schema_of(forced: &ChatCompletionRequest, tools: &[Tool]) -> (String, String)
     ("json_schema".to_owned(), schema)
 }
 
-/// What the reader of `forced`'s call under `schema` reads of an output in `pieces`, each a
-/// step of its own, after the tests' prompt, for workers that start a grammar at `start`
-/// together: the thought, the content and the calls.
 fn forced_reading(
     forced: &ChatCompletionRequest,
     schema: &(String, String),
@@ -1269,7 +1179,6 @@ fn forced_reading(
     (thought_of(&events), content_of(&events), calls_of(&events))
 }
 
-/// The events of that reading, the prompt's replay first.
 fn forced_events(
     forced: &ChatCompletionRequest,
     schema: &(String, String),
@@ -1302,8 +1211,6 @@ fn forced_events(
     events
 }
 
-/// The forced request of the tests' `lookup` tool under `choice`, the reasoning separated or
-/// kept in the content, with the schema pair it is sent with.
 fn forced_lookup(
     choice: &Value,
     separate_reasoning: bool,
@@ -1316,13 +1223,6 @@ fn forced_lookup(
     (forced, schema)
 }
 
-/// The same request on workers that do not say where they start a grammar: the output is the
-/// JSON alone, where the engine held it to the schema from the first token, or the thought,
-/// its close and the JSON, and its first bytes say which. The assignment keeps the prompt's
-/// replay and names the JSON's opener, and the reader replays nothing until the output
-/// decides: the opener and then a byte the JSON writes after it make the output the call
-/// from the opener, and any other output is read where the replay leaves the reader, the
-/// thought as reasoning, or as content where the request keeps it there, and then the call.
 #[test]
 fn a_forced_call_on_workers_that_do_not_say_starts_where_the_outputs_first_bytes_say() {
     let call = vec![("lookup".to_string(), json!({"q": 1}))];
@@ -1330,7 +1230,6 @@ fn a_forced_call_on_workers_that_do_not_say_starts_where_the_outputs_first_bytes
         let (_, json_alone) = thought_first
             .split_once("</think>")
             .expect("a thought first");
-        // The same JSON with whitespace after its opener, as a grammar lets a model write it.
         let spaced = format!("{}\n {}", &json_alone[..1], &json_alone[1..]);
         for separate_reasoning in [true, false] {
             let (forced, schema) = forced_lookup(&choice, separate_reasoning);
@@ -1352,10 +1251,6 @@ fn a_forced_call_on_workers_that_do_not_say_starts_where_the_outputs_first_bytes
                 (spaced.as_str(), "", GrammarStart::FirstToken),
                 (thought_first, "plan", GrammarStart::AfterReasoning),
             ] {
-                // Whitespace decides nothing, and neither does the opener alone: the byte
-                // after them does, and what came before it is read with the rest as the
-                // start it names reads it, whether it came with that byte or in steps of
-                // its own before it.
                 let led = format!("\n {output}");
                 let (first, rest) = output.split_at(1);
                 for pieces in [
@@ -1386,8 +1281,6 @@ fn a_forced_call_on_workers_that_do_not_say_starts_where_the_outputs_first_bytes
                     assert_eq!(said.2, call, "{case}");
                 }
             }
-            // The opener, the whitespace after it and the rest, each a step of its own: the
-            // two held steps are read with the third, which decides.
             let pieces = [&spaced[..1], &spaced[1..3], &spaced[3..]];
             let said = read(GrammarStart::Unknown, &pieces);
             assert_eq!(said, read(GrammarStart::FirstToken, &pieces), "{pieces:?}");
@@ -1396,12 +1289,6 @@ fn a_forced_call_on_workers_that_do_not_say_starts_where_the_outputs_first_bytes
     }
 }
 
-/// A thought that begins with the JSON's own opener, on workers that do not say: the byte
-/// after the opener is none the JSON writes there, so the output is read where the prompt's
-/// replay leaves the reader, as on workers that start a grammar once the thought is over:
-/// the thought, its first byte included, and then the call. That byte tells it whether it
-/// comes in the opener's step or in a later one, behind whitespace or not, and a second
-/// opener is such a byte, whatever follows it: the opener is looked for once.
 #[test]
 fn a_thought_that_begins_with_the_jsons_opener_is_read_after_the_prompts_replay() {
     let call = vec![("lookup".to_string(), json!({"q": 1}))];
@@ -1465,11 +1352,6 @@ fn a_thought_that_begins_with_the_jsons_opener_is_read_after_the_prompts_replay(
     }
 }
 
-/// The JSON alone on workers that do not say: after its opener comes a byte the JSON writes
-/// there, a member's key or the closing brace after an object's brace, a call's brace or the
-/// closing bracket after a list's bracket, behind whitespace or not. Every such output is
-/// read as on workers that hold the output to the schema from the first token, cut anywhere
-/// into two steps: none of it is taken for the thought the prompt opened.
 #[test]
 fn the_json_alone_starts_in_the_call_whatever_the_json_writes_after_its_opener() {
     for (choice, forcing, _, _) in forced_under_the_schema() {
@@ -1510,20 +1392,12 @@ fn the_json_alone_starts_in_the_call_whatever_the_json_writes_after_its_opener()
     }
 }
 
-/// A named function whose arguments the schema does not hold to an object, on workers that
-/// do not say: its JSON alone may open with any byte, so no opener tells it from a thought.
-/// With the reasoning kept in the content the reader starts in the call, as on workers that
-/// hold the output from the first token: read after the replay, that JSON would be content
-/// and no call. With the reasoning separated the opener stays named, and a JSON that opens
-/// otherwise is read after the replay, as the thought the prompt opened. A schema whose root
-/// says `object` names the opener on both sides.
 #[test]
 fn a_named_call_not_held_to_an_object_starts_in_the_call_where_the_thought_is_kept() {
     let named = json!({"type": "function", "function": {"name": "lookup"}});
     let object = json!({"type": "object", "properties": {"q": {"type": "integer"}}});
     for (parameters, held_to_an_object, written) in [
         (Some(object), true, vec![json!({"q": 1}), json!({})]),
-        // A function declared without parameters is sent the empty schema: any value.
         (None, false, vec![json!({}), json!("Paris"), json!(null)]),
         (Some(json!({"type": "string"})), false, vec![json!("Paris")]),
         (
@@ -1584,8 +1458,6 @@ fn a_named_call_not_held_to_an_object_starts_in_the_call_where_the_thought_is_ke
                 let said =
                     forced_reading(&forced, &schema, &tools, GrammarStart::Unknown, &[&output]);
                 if separate_reasoning && !output.starts_with('{') {
-                    // The stated limit: no byte tells this JSON from a thought, and it is
-                    // read as on workers that start a grammar once the thought is over.
                     assert_eq!(
                         said,
                         forced_reading(
@@ -1611,9 +1483,6 @@ fn a_named_call_not_held_to_an_object_starts_in_the_call_where_the_thought_is_ke
     }
 }
 
-/// The root of a schema's text holds the output to an object where it says so, and nowhere
-/// else: a root that names no type, a list of types or another type, a root that is no
-/// object of keywords, and a text that is no JSON all leave the first byte open.
 #[test]
 fn a_schemas_root_holds_the_output_to_an_object_only_where_its_type_says_object() {
     for schema in [
@@ -1643,10 +1512,6 @@ fn a_schemas_root_holds_the_output_to_an_object_only_where_its_type_says_object(
     }
 }
 
-/// The steps held before the start is decided keep their tokens, each span at its place in
-/// the joined text: the opener's token and a token of whitespace, read as two steps, are
-/// held as two spans one after the other, and the step that decides feeds them to the engine
-/// ahead of its own, so the call holds every byte.
 #[test]
 fn the_steps_held_before_the_start_is_decided_keep_each_tokens_span_at_its_place() {
     let named = json!({"type": "function", "function": {"name": "lookup"}});
@@ -1697,10 +1562,6 @@ fn the_steps_held_before_the_start_is_decided_keep_each_tokens_span_at_its_place
     assert_eq!(thought_of(&events), "", "{events:?}");
 }
 
-/// An output that never decides its start, on workers that do not say: whitespace alone,
-/// nothing, or the opener with nothing after it, as an output cut there by its length. Its
-/// end starts the reader where the prompt's replay leaves it, and the output ends as it does
-/// for workers that start a grammar once the thought is over.
 #[test]
 fn a_forced_call_whose_output_never_decides_ends_after_the_prompts_replay() {
     for (choice, forcing, _, _) in forced_under_the_schema() {
@@ -1738,16 +1599,8 @@ fn a_forced_call_whose_output_never_decides_ends_after_the_prompts_replay() {
     }
 }
 
-/// The output's first [`DECIDING_BYTES`] decide, wherever the steps cut them, on workers
-/// that do not say. Whitespace is the JSON's until a byte says otherwise: a run of it that
-/// fills those bytes, ahead of the opener or behind it, starts the reader in the call, so
-/// the JSON behind it is the call, and a thought behind it is read as workers that hold the
-/// output to the schema from the first token read it, the stated limit. One byte short of
-/// them the next byte still decides: the JSON there is the call and a thought is read after
-/// the prompt's replay.
 #[test]
 fn whitespace_that_fills_the_outputs_deciding_bytes_starts_the_reader_in_the_call() {
-    // One call of the tool whose arguments, as written, are the JSON the model meant.
     let is_the_call = |calls: &[(String, String)]| {
         matches!(calls, [(name, arguments)] if name == "lookup"
             && serde_json::from_str::<Value>(arguments).ok() == Some(json!({"q": 1})))
@@ -1759,7 +1612,6 @@ fn whitespace_that_fills_the_outputs_deciding_bytes_starts_the_reader_in_the_cal
         let (opener, rest) = json_alone.split_at(1);
         let filled = " ".repeat(DECIDING_BYTES);
         let short = &filled[1..];
-        // Behind the opener, itself the first of the deciding bytes.
         let (opened_filled, opened_short) = (&filled[1..], &filled[2..]);
         for separate_reasoning in [true, false] {
             let (forced, schema) = forced_lookup(&choice, separate_reasoning);
@@ -1802,7 +1654,6 @@ fn whitespace_that_fills_the_outputs_deciding_bytes_starts_the_reader_in_the_cal
                     GrammarStart::AfterReasoning,
                     true,
                 ),
-                // The stated limit: the thought behind whitespace that fills them.
                 (
                     format!("{filled}{thought_first}"),
                     GrammarStart::FirstToken,
@@ -1839,10 +1690,6 @@ fn whitespace_that_fills_the_outputs_deciding_bytes_starts_the_reader_in_the_cal
     }
 }
 
-/// What the reader keeps while the output decides nothing stays short of the deciding
-/// bytes, however long the model writes whitespace, ahead of the opener or behind it: a
-/// byte a step, each held, until the byte that fills them starts the reader, after which
-/// nothing is held. A step that brings more than them at once is not held at all.
 #[test]
 fn the_reader_holds_less_than_the_deciding_bytes_before_it_starts() {
     let named = json!({"type": "function", "function": {"name": "lookup"}});
@@ -1883,9 +1730,6 @@ fn the_reader_holds_less_than_the_deciding_bytes_before_it_starts() {
     assert!(reader.undecided.is_none(), "one long step");
 }
 
-/// The steps of `tokens` read through a decoder that stops at `stops`, then the output's
-/// end, on workers that start a grammar at `start` together: whether each step stopped, and
-/// the events.
 fn read_stopping(
     forced: &ChatCompletionRequest,
     schema: &(String, String),
@@ -1925,10 +1769,6 @@ fn read_stopping(
     (stopped, events)
 }
 
-/// A token whose bytes the stop decoder keeps back while the start is undecided (they may
-/// begin a stop sequence) is held as its span alone, and the step that decides feeds it to
-/// the engine ahead of its own: the output reads as on workers whose start is known, token
-/// for token.
 #[test]
 fn a_held_token_whose_bytes_the_decoder_kept_back_is_read_with_the_step_that_decides() {
     let named = json!({"type": "function", "function": {"name": "lookup"}});
@@ -1939,7 +1779,6 @@ fn a_held_token_whose_bytes_the_decoder_kept_back_is_read_with_the_step_that_dec
         let stops = llm_tokenizer::StopSequenceConfig::default().with_stop_sequence("pq");
         read_stopping(&forced, &schema, start, stops, &[&kept_back, &rest])
     };
-    // The thought, the calls and the tokens the engine counted for the thought.
     let said = |events: &[Event<'_>]| {
         let counted = finished(events).expect("a finish").reasoning_tokens;
         (thought_of(events), calls_of(events), counted)
@@ -1956,9 +1795,6 @@ fn a_held_token_whose_bytes_the_decoder_kept_back_is_read_with_the_step_that_dec
     assert_eq!(said(&events), said(&known));
 }
 
-/// A stop the decoder meets while the start is undecided ends the output there: the step
-/// says so, as a step read after the start does, and the end reads what was held, as on
-/// workers that start a grammar once the thought is over.
 #[test]
 fn a_stop_met_before_the_start_is_decided_ends_the_output() {
     const STOP: u32 = 0x1f;
@@ -1985,9 +1821,6 @@ fn a_stop_met_before_the_start_is_decided_ends_the_output() {
     assert_eq!(format!("{events:?}"), format!("{known:?}"));
 }
 
-/// A schema with no call forced is an answer: the table reads it without its calls, so the
-/// thought the prompt opened is reasoning and the JSON after its close is content, a call's
-/// marker inside it included.
 #[test]
 fn an_answer_under_the_schema_is_the_thought_and_then_content_with_no_call() {
     let schema = ("json_schema".to_string(), "{}".to_string());
@@ -2004,11 +1837,6 @@ fn an_answer_under_the_schema_is_the_thought_and_then_content_with_no_call() {
     assert!(calls_of(&events).is_empty(), "{events:?}");
 }
 
-/// Every table of the registry, the call forced by name and as required: the assignment
-/// under the schema is the table's own forced variant, named by the table, with the forced
-/// function's name where the request names one. The crate reads a thought and then the JSON
-/// with that variant on every table, so the two together are every table under both choices
-/// (its case `every_table_reads_a_forced_call_after_each_way_into_its_thought`).
 #[test]
 fn every_table_is_assigned_its_forced_variant_under_the_schema() {
     let declared = serde_json::to_value(tools()).expect("tools");
@@ -2043,7 +1871,6 @@ fn every_table_is_assigned_its_forced_variant_under_the_schema() {
     }
 }
 
-/// The ids of the calls among `events`.
 fn ids_of(events: &[Event<'_>]) -> Vec<String> {
     events
         .iter()
@@ -2054,10 +1881,6 @@ fn ids_of(events: &[Event<'_>]) -> Vec<String> {
         .collect()
 }
 
-/// Under a choice that forbids some calls a family that numbers its ids by the conversation
-/// numbers the calls returned: a call kept after a dropped one takes the id of the place it
-/// is returned in, so the first call of the next turn, counted on from the one call the
-/// history then holds, takes a different id.
 #[test]
 fn a_call_kept_after_a_dropped_one_takes_the_familys_id_of_its_place() {
     let declared = serde_json::to_value(tools()).expect("tools");
@@ -2076,7 +1899,6 @@ fn a_call_kept_after_a_dropped_one_takes_the_familys_id_of_its_place() {
             ["lookup_0", "lookup_1"],
         ),
     ] {
-        // The second turn's history holds the one call the first turn returned.
         let second = json!([
             {"role": "user", "content": "hi"},
             {"role": "assistant", "tool_calls": [
@@ -2106,8 +1928,6 @@ fn a_call_kept_after_a_dropped_one_takes_the_familys_id_of_its_place() {
     }
 }
 
-/// Two calls kept after a dropped one take the ids of the first two places, where the family
-/// numbers its ids by the conversation.
 #[test]
 fn two_calls_kept_after_a_dropped_one_take_the_familys_ids_of_their_places() {
     let declared = serde_json::to_value(tools()).expect("tools");
@@ -2144,9 +1964,6 @@ fn two_calls_kept_after_a_dropped_one_take_the_familys_ids_of_their_places() {
     }
 }
 
-/// The `kimi` table reads in the place of the legacy parsers, which numbered a Kimi model's
-/// calls by the conversation: each call takes the family's id, counted on from the call the
-/// history holds, where the model wrote the first number again.
 #[test]
 fn the_kimi_table_uses_the_models_call_id_format() {
     let asked = request(json!({
@@ -2177,16 +1994,10 @@ fn the_kimi_table_uses_the_models_call_id_format() {
     assert_eq!(ids_of(&events), ["functions.lookup:1"], "{events:?}");
 }
 
-/// A forced call's JSON has no header for the table to take an id from. On a family that
-/// numbers its ids by the conversation the reader gives the family's id, as the older forced
-/// arm does: the K2 line's `functions.{name}:{n}` and the K3 line's `{name}_{n}`, counted on
-/// from the calls the history holds, for the function the request names and for a required
-/// call's list. Every other model keeps the id the table mints.
 #[test]
 fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
     let declared = serde_json::to_value(tools()).expect("tools");
     let schema = ("json_schema".to_string(), "{}".to_string());
-    // Two calls in the history: the forced calls are the conversation's third and fourth.
     let history = json!([
         {"role": "user", "content": "hi"},
         {"role": "assistant", "tool_calls": [
@@ -2233,7 +2044,6 @@ fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
             assert_eq!(ids_of(&events), expected, "{model}: {events:?}");
         }
     }
-    // A model whose ids are minted: the table's id stands.
     let minted = request(json!({
         "messages": history, "tools": declared, "tool_choice": named,
     }));
@@ -2248,7 +2058,6 @@ fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
     );
 }
 
-/// The events of `output` read as two deltas cut at `cut`, then ended by a stop, owned.
 fn read_cut(reader: &mut Reader, output: &str, cut: usize) -> Vec<Event<'static>> {
     let mut all = Vec::new();
     for part in [&output[..cut], &output[cut..]] {
@@ -2267,12 +2076,6 @@ fn read_cut(reader: &mut Reader, output: &str, cut: usize) -> Vec<Event<'static>
     all
 }
 
-/// The JSON a schema forces reads through every table as the older arm reads it: the same
-/// calls by name and by JSON value and no content, for the function the request names and
-/// for a required call's list, whole and cut anywhere into two deltas. The output is the
-/// JSON alone after a prompt that opens no thought, which every table reads from its
-/// arguments state: a table without a thought has no other, and a table with one was
-/// written none.
 #[test]
 fn every_table_reads_the_json_a_schema_forces_as_the_older_arm_does() {
     let declared = serde_json::to_value(tools()).expect("tools");
@@ -2358,8 +2161,6 @@ fn the_engines_finish_reasons_map_and_the_rest_carry_through() {
     );
 }
 
-/// How each call in `output` ended, read over `format` after `prompt` and ended by the engine's
-/// `stop`, with or without a stop sequence matched.
 fn call_ends(format: Format, prompt: &str, output: &str, stop_sequence: bool) -> Vec<CallEnd> {
     let matched = Value::String("<days>".to_string());
     read_pieces(
@@ -2376,10 +2177,6 @@ fn call_ends(format: Format, prompt: &str, output: &str, stop_sequence: bool) ->
     .collect()
 }
 
-/// A stop sequence never completes a call. Under a table's stop row (gpt-oss, Muse Spark) the
-/// model's stop closes the call it finds open, as the call's stop token would, and a stop
-/// sequence that matched at the same place leaves the call cut; MiniMax M3's call, which the
-/// model's stop finds open between two parameters, is cut by the stop sequence too.
 #[test]
 fn a_stop_sequence_leaves_cut_the_call_the_models_stop_would_close() {
     let gpt_oss = concat!(
@@ -2430,9 +2227,6 @@ fn a_stop_sequence_leaves_cut_the_call_the_models_stop_would_close() {
     );
 }
 
-/// The assignment's `json_answer` reaches the reader's engine: a JSON answer that spells the
-/// table's message close inside a string comes back whole under it, with no malformed run,
-/// where the table alone reads the spelling as the close.
 #[test]
 fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignment() {
     let json = "{\"note\": \"the close is <|end_message|> here\", \"n\": 1}";
@@ -2447,6 +2241,7 @@ fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignmen
             opener: None,
             forced_ids: None,
             json_answer,
+            fold_reasoning: false,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -2475,13 +2270,6 @@ fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignmen
 
 #[test]
 fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
-    // The table whose messages say their kind after their opener, as a request without tools
-    // reads it, over the two outputs an engine that starts a JSON answer's grammar after its
-    // own reasoning parser lets the model write: the text marker twice, or a second thought
-    // opened inside the answer's message; and over the answer's marker written inside the
-    // thought, which starts the answer there, as the family's own parsers read it. The
-    // client sees the bare JSON as content, the thoughts as reasoning, and the reader reads
-    // no malformed run.
     let assignment = Assignment {
         format: Arc::new(symphony::formats::inkling().without_calls()),
         prompt: "<|message_model|>".to_string(),
@@ -2491,6 +2279,7 @@ fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2547,10 +2336,6 @@ fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
 
 #[test]
 fn a_string_value_a_calls_closing_marker_finds_open_is_delivered_whole_under_tool_calls() {
-    // The keyed syntax as a live stream carries it: the model skips the value's closing tag,
-    // writes the call's closing marker and then its stop token, which the engine hides. The
-    // message carries one call whose arguments parse, the value every byte the model wrote,
-    // under `tool_calls`; the output is counted malformed under the marker's reason.
     use symphony::{adapt::chat::message, formats::glm4};
     let tools: Vec<Tool> = serde_json::from_value(json!([{
         "type": "function", "function": {
@@ -2568,6 +2353,7 @@ fn a_string_value_a_calls_closing_marker_finds_open_is_delivered_whole_under_too
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2631,6 +2417,7 @@ fn a_reader_ends_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2674,8 +2461,6 @@ fn an_assignment_carries_the_span_current_where_it_is_made_and_a_failed_output_m
         );
         let mut events = Events::new();
         let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
-        // One byte read whole, then the token no character carries: the output fails after
-        // one byte, outside the span, as a stream's reading runs.
         let mut delta = Delta::default();
         reader
             .read(&mut decoder, &[u32::from('H')], &mut delta, &mut events)
@@ -2698,12 +2483,8 @@ fn an_assignment_carries_the_span_current_where_it_is_made_and_a_failed_output_m
 
 #[test]
 fn one_assignment_marks_the_span_once_and_writes_its_line_inside_the_span() {
-    // The streamed order: the access line goes out first, then two choices' readers built
-    // from one assignment end outside the span, the first with an unterminated call and the
-    // second with nothing. The first output's line is written inside the request span with
-    // the fields just marked, and the second reading leaves the first's mark. The table is
-    // one no other test of this binary reads, so its line buckets hold both lines, and each
-    // line is found by its own fields: a suppressed line fails the test instead of passing it.
+    // The table is one no other test of this binary reads, so its line buckets hold the two
+    // readers' lines, and each line is found by its own fields.
     let lines = json_lines(|| {
         let span = request_span();
         let assignment = span.in_scope(|| {
@@ -2774,6 +2555,7 @@ fn a_token_the_decoder_refuses_fails_the_output_and_counts_it_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2796,7 +2578,6 @@ fn a_token_the_decoder_refuses_fails_the_output_and_counts_it_once() {
                 if why.contains("Stop decoder failed to process token 55296")),
             "{error}"
         );
-        // The output is over: its end counts nothing more.
         assert!(reader.ended());
         let mut again = Events::new();
         reader
@@ -2829,15 +2610,12 @@ async fn hf_reads_with_the_response_templates_table_and_refuses_a_model_without_
     let read = |names: &ModelNames<'_>, request: &ChatCompletionRequest| {
         reads(names, &request.model, &templates)
     };
-    // The template's table reads the model the registry knows with another table, named
-    // on both sides or on either alone.
     for names in [&hf, &names(Some("hf"), None), &names(None, Some("hf"))] {
         let format = read(names, &request(json!({})))
             .expect("read")
             .expect("a table");
         assert_eq!(format.name(), "response_template");
     }
-    // What the request asks of the channels takes a variant of the templates' table.
     let kept = request(json!({"separate_reasoning": false}));
     let assigned = super::assign(&hf, Asks::Chat(&kept), None, PROMPT, &templates).expect("read");
     assert_eq!(
@@ -2846,7 +2624,6 @@ async fn hf_reads_with_the_response_templates_table_and_refuses_a_model_without_
             .without_calls()
             .without_reasoning()
     );
-    // A model with no table of its own is refused with the reason, in both decisions.
     let unknown = request(json!({"model": "unknown"}));
     assert_eq!(
         read(&hf, &unknown).expect_err("refused"),
@@ -2865,8 +2642,6 @@ async fn hf_reads_with_the_response_templates_table_and_refuses_a_model_without_
     assert_eq!(assigned.prompt, "<|im_start|>assistant\n<think>\n");
 }
 
-/// Limited to one call, the reader keeps the first call's events and
-/// counts one call; unlimited, both calls come through.
 #[test]
 fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
     const TWO_CALLS: &str = "<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": 1}}\n</tool_call>\
@@ -2880,6 +2655,7 @@ fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2902,10 +2678,6 @@ fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
     assert_eq!(calls(true), (1, 1));
 }
 
-/// The unary reads feed the output and then the decoder's last text into one buffer, where
-/// content at the output's end and the flushed text join one event: the tally counts the
-/// joined bytes, so a malformed run the end reports after them stands at the byte it stands
-/// at when the output comes in one step.
 #[test]
 fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
     let assignment = Assignment {
@@ -2917,6 +2689,7 @@ fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2932,7 +2705,6 @@ fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
         reader
             .end(EngineFinish::Stop, who(), &mut events)
             .expect("ended");
-        // Where the first malformed event stands, by the events' own bytes.
         let before = events
             .as_slice()
             .iter()
@@ -2970,6 +2742,7 @@ fn a_bare_answer_the_json_table_reads_as_a_call_comes_back_as_its_text() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2994,10 +2767,6 @@ fn a_bare_answer_the_json_table_reads_as_a_call_comes_back_as_its_text() {
     assert_eq!(*tool_calls, 0);
 }
 
-/// `tool_choice: none` over declared tools: the table keeps its calls, the call the model
-/// writes anyway is read whole, and the reader drops it, as the engine's own server reads
-/// and withholds such a call; the thought and the text are what they are under `auto`, the
-/// finish is the engine's `stop`, and the call is counted per table as forbidden.
 #[test]
 fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
     use symphony::{formats::qwen3, CallSyntax, FinishReason};
@@ -3010,6 +2779,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -3058,7 +2828,6 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
     let forbidden = line_with(&scrape, telemetry::CALLS_FORBIDDEN, &["table=\"qwen3\""])
         .expect("the forbidden counter");
     assert!(forbidden.ends_with(" 1"), "{forbidden}");
-    // The same output under `auto` is a call: the ask, not the table, decides.
     let allowed = Assignment {
         forbids_calls: Forbids::Nothing,
         past_the_end: false,
@@ -3066,6 +2835,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
         ..assignment
@@ -3080,7 +2850,6 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
 
 #[test]
 fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
-    // The table itself: the thought apart, the call a call.
     let events = read_with(qwen3(CallSyntax::Json));
     assert!(events.iter().any(|e| matches!(e, Event::Reasoning(_))));
     assert!(events
@@ -3091,7 +2860,6 @@ fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
         panic!("a finish");
     };
     assert_eq!(*tool_calls, 1);
-    // Without its calls: the call and its markers are content, the finish counts no call.
     let events = read_with(qwen3(CallSyntax::Json).without_calls());
     assert!(!events
         .iter()
@@ -3110,7 +2878,6 @@ fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
         panic!("a finish");
     };
     assert_eq!(*tool_calls, 0);
-    // Without its thought: the thought and its markers are content, the call stays a call.
     let events = read_with(qwen3(CallSyntax::Json).without_reasoning());
     assert!(!events
         .iter()
@@ -3131,8 +2898,6 @@ fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
     assert_eq!(*reasoning_tokens, 0);
 }
 
-/// The events of `output` read whole by `format` after `prompt`, with the request's one
-/// declared tool, under a recorder of their own: the events and the scrape.
 fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'static>>, String) {
     let mut events = Vec::new();
     let scrape = rendered(|| {
@@ -3145,6 +2910,7 @@ fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'stati
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -3156,8 +2922,6 @@ fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'stati
     (events, scrape)
 }
 
-/// Where the `UnknownTool` events stand among `events`, each with the name of the call that
-/// starts right after it.
 fn undeclared_calls(events: &[Event<'_>]) -> Vec<(usize, String)> {
     events
         .iter()
@@ -3181,7 +2945,6 @@ fn undeclared_calls(events: &[Event<'_>]) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// The calls among `events`: each name with its arguments joined, as the events spell them.
 fn calls_written(events: &[Event<'_>]) -> Vec<(String, String)> {
     let mut calls: Vec<(String, String)> = Vec::new();
     for event in events {
@@ -3196,7 +2959,6 @@ fn calls_written(events: &[Event<'_>]) -> Vec<(String, String)> {
     calls
 }
 
-/// The calls among `events`: each name with its arguments joined.
 fn calls_of(events: &[Event<'_>]) -> Vec<(String, Value)> {
     calls_written(events)
         .into_iter()
@@ -3210,11 +2972,6 @@ fn calls_of(events: &[Event<'_>]) -> Vec<(String, Value)> {
 #[tracing_test::traced_test]
 #[test]
 fn a_call_to_a_function_the_request_did_not_declare_goes_out_as_written_and_is_counted() {
-    // The request declares `lookup`; the model calls `lookup_v2`. The engine announces it
-    // with its event of no bytes right before the call's start, and the call's events are
-    // the ones a declared call gets, the name as written. The output counts once under
-    // `unknown_tool`, the call under its reason, and one line names the table and the
-    // function; nothing on the wire says so.
     let output = QWEN3_OUTPUT.replace("\"lookup\"", "\"lookup_v2\"");
     let (events, scrape) =
         read_scraped(qwen3(CallSyntax::Json), "<|im_start|>assistant\n", &output);
@@ -3255,9 +3012,6 @@ fn a_call_to_a_function_the_request_did_not_declare_goes_out_as_written_and_is_c
 #[tracing_test::traced_test]
 #[test]
 fn a_declared_and_an_undeclared_call_in_one_output_announce_the_undeclared_one_alone() {
-    // Two keyed blocks back to back, the second to a function the request did not declare:
-    // one event, right before the second call's start; both calls go out, in order, with
-    // their arguments; the output counts once, with two calls and one undeclared.
     let output = concat!(
         "plan</think>Sure.",
         "<tool_call>lookup<arg_key>q</arg_key><arg_value>1</arg_value></tool_call>",
@@ -3300,9 +3054,6 @@ fn a_declared_and_an_undeclared_call_in_one_output_announce_the_undeclared_one_a
 
 #[test]
 fn a_forced_call_reads_as_before_the_name_being_the_requests() {
-    // `tool_choice` naming a function: the table reads the output under its structural tag,
-    // whose grammar holds the name to the declared one; the reader adds no rule of its own,
-    // so the forced call reads clean, as it did.
     let declared = serde_json::to_value(tools()).expect("tools");
     let forced = request(json!({
         "tools": declared,
@@ -3341,11 +3092,6 @@ fn a_forced_call_reads_as_before_the_name_being_the_requests() {
     assert!(outputs.ends_with(" 1"), "{outputs}");
 }
 
-/// A whole output read a chunk of tokens at a time ([`Reader::read_whole`]) reads as the same
-/// output read in one piece ([`Reader::read`]): the same delta (its text, spans and tokens),
-/// the same events and the same stop, for outputs from no token to more than two chunks and
-/// for a stop string of two tokens at every place of a long one, so across every chunk
-/// boundary. On the test's one thread another task has its turns while a long output is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
     use symphony::formats::minimax_m3;
@@ -3358,6 +3104,7 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -3448,4 +3195,1137 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         turns.load(Ordering::Relaxed) > 0,
         "the read of a long output held the thread to its end"
     );
+}
+
+#[test]
+fn harmony_chat_with_kept_reasoning_returns_bodies_alone_streamed_and_whole() {
+    use symphony::{adapt::chat::message, formats};
+
+    const PROMPT: &str = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+    let declared = serde_json::to_value(tools()).expect("tools");
+    let run = |table: Format,
+               req_body: Value,
+               constraint: Option<&(String, String)>,
+               output: &str,
+               streamed: bool| {
+        let req = request(req_body);
+        let provider = ProviderProfile::for_model(&req.model);
+        let assignment = assign_for(
+            Reading(Arc::new(table), false),
+            Asks::Chat(&req),
+            constraint,
+            PROMPT,
+            provider,
+            || GrammarStart::Unknown,
+        );
+        let req_tools: Arc<[Tool]> = req.tools.clone().unwrap_or_default();
+        let mut all = Vec::new();
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, req_tools, &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        let ids: Vec<u32> = output.chars().map(u32::from).collect();
+        if streamed {
+            for id in ids {
+                let mut delta = Delta::default();
+                let mut step = Events::new();
+                reader
+                    .read(&mut decoder, &[id], &mut delta, &mut step)
+                    .expect("read");
+                all.extend(step.into_owned().drain());
+            }
+        } else {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &ids, &mut delta, &mut step)
+                .expect("read");
+            all.extend(step.into_owned().drain());
+        }
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        all.extend(end.into_owned().drain());
+        all
+    };
+    let summary = |events: &[Event<'_>]| {
+        let msg = message(0, events).message;
+        let calls: Vec<(String, String)> = msg
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.function.name, c.function.arguments.unwrap_or_default()))
+            .collect();
+        let rt = finished(events).map_or(0, |f| f.reasoning_tokens);
+        (
+            msg.content.unwrap_or_default(),
+            msg.reasoning_content.unwrap_or_default(),
+            calls,
+            rt,
+        )
+    };
+
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        for streamed in [false, true] {
+            for (output, want_content) in [
+                ("<|channel|>final<|message|>Hello", "Hello"),
+                (
+                    "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                     <|channel|>final<|message|>Hello",
+                    "Plan.Hello",
+                ),
+            ] {
+                let evs = run(
+                    table.clone(),
+                    json!({"separate_reasoning": false}),
+                    None,
+                    output,
+                    streamed,
+                );
+                assert!(
+                    !evs.iter().any(|e| matches!(
+                        e,
+                        Event::Reasoning(_) | Event::ReasoningStart | Event::ReasoningEnd
+                    )),
+                    "{name} streamed={streamed} leaked reasoning events"
+                );
+                assert_eq!(
+                    summary(&evs),
+                    (want_content.to_string(), String::new(), vec![], 0),
+                    "{name} streamed={streamed} {output:?}"
+                );
+            }
+            // Control: separate_reasoning: true stays split and counts reasoning tokens.
+            let split = run(
+                table.clone(),
+                json!({"separate_reasoning": true}),
+                None,
+                "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                 <|channel|>final<|message|>Hello",
+                streamed,
+            );
+            let (ct, rs, calls, rt) = summary(&split);
+            assert_eq!(
+                (ct.as_str(), rs.as_str(), calls.len()),
+                ("Hello", "Plan.", 0)
+            );
+            assert!(rt > 0, "{name} expected reasoning_tokens > 0");
+        }
+    }
+
+    // gpt_oss: commentary preamble, built-in tool aside, tool call, and forced call.
+    for (output, req_body, want_ct, want_calls) in [
+        (
+            "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+             <|channel|>commentary<|message|>One moment.<|end|><|start|>assistant\
+             <|channel|>final<|message|>Hello",
+            json!({"separate_reasoning": false}),
+            "Plan.One moment.Hello",
+            vec![],
+        ),
+        (
+            " to=python<|channel|>analysis<|message|>print(1)<|end|><|start|>assistant\
+             <|channel|>final<|message|>Done.",
+            json!({"separate_reasoning": false}),
+            "print(1)Done.",
+            vec![],
+        ),
+        (
+            "<|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+             {\"q\": \"Paris\"}<|call|>",
+            json!({"separate_reasoning": false, "tools": declared}),
+            "",
+            vec![("lookup".to_string(), "{\"q\": \"Paris\"}".to_string())],
+        ),
+        (
+            "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+             <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+             {\"q\": \"Paris\"}<|call|>",
+            json!({"separate_reasoning": false, "tools": declared}),
+            "Plan.",
+            vec![("lookup".to_string(), "{\"q\": \"Paris\"}".to_string())],
+        ),
+    ] {
+        for streamed in [false, true] {
+            let evs = run(formats::gpt_oss(), req_body.clone(), None, output, streamed);
+            assert_eq!(
+                summary(&evs),
+                (want_ct.to_string(), String::new(), want_calls.clone(), 0),
+                "gpt_oss streamed={streamed} {output:?}"
+            );
+        }
+    }
+
+    // gpt_oss forced JSON-schema call with kept reasoning.
+    let schema = (
+        "json_schema".to_string(),
+        r#"{"type":"object","properties":{"q":{"type":"string"}}}"#.to_string(),
+    );
+    let forced_evs = run(
+        formats::gpt_oss(),
+        json!({
+            "separate_reasoning": false,
+            "tools": declared,
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+        }),
+        Some(&schema),
+        "<|channel|>analysis<|message|>Plan.<|end|>{\"q\": \"Paris\"}",
+        false,
+    );
+    assert_eq!(
+        summary(&forced_evs),
+        (
+            "Plan.".to_string(),
+            String::new(),
+            vec![("lookup".to_string(), "{\"q\": \"Paris\"}".to_string())],
+            0,
+        )
+    );
+
+    // Beam without tools: thought header dropped, unwritten call stays in content.
+    let beam_no_tools = run(
+        formats::beam(),
+        json!({"separate_reasoning": false}),
+        None,
+        "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant \
+         to=lookup<|channel|>analysis <|constrain|>xml<|message|>\
+         <rfl:parameter name=\"q\">\nParis\n</rfl:parameter><|call|>",
+        false,
+    );
+    assert_eq!(
+        summary(&beam_no_tools),
+        (
+            "Plan. to=lookup<|channel|>analysis <|constrain|>xml<|message|>\
+             <rfl:parameter name=\"q\">\nParis\n</rfl:parameter>"
+                .to_string(),
+            String::new(),
+            vec![],
+            0,
+        )
+    );
+    // Untabled json_schema + separate_reasoning: false strips headers, and every assign_for arm
+    // keeps the separate_reasoning: true format when folding.
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let untabled_evs = run(
+            table.clone(),
+            json!({"separate_reasoning": false}),
+            Some(&schema),
+            "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+             <|channel|>final<|message|>{\"q\":\"Paris\"}",
+            false,
+        );
+        assert_eq!(
+            summary(&untabled_evs),
+            (
+                "Plan.{\"q\":\"Paris\"}".to_string(),
+                String::new(),
+                vec![],
+                0,
+            ),
+            "{name} untabled json_schema leaked headers"
+        );
+        for (req_body, cons) in [
+            (json!({}), None),
+            (json!({}), Some(&schema)),
+            (
+                json!({
+                    "tools": declared,
+                    "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+                }),
+                Some(&schema),
+            ),
+            (
+                json!({"tools": declared, "tool_choice": "required"}),
+                Some(&schema),
+            ),
+        ] {
+            let mut kept_body = req_body.clone();
+            kept_body["separate_reasoning"] = json!(false);
+            let mut split_body = req_body;
+            split_body["separate_reasoning"] = json!(true);
+            let (kept_req, split_req) = (request(kept_body), request(split_body));
+            let shared = Arc::new(table.clone());
+            let a_kept = assign_for(
+                Reading(Arc::clone(&shared), false),
+                Asks::Chat(&kept_req),
+                cons,
+                PROMPT,
+                ProviderProfile::for_model(&kept_req.model),
+                || GrammarStart::Unknown,
+            );
+            let a_split = assign_for(
+                Reading(shared, false),
+                Asks::Chat(&split_req),
+                cons,
+                PROMPT,
+                ProviderProfile::for_model(&split_req.model),
+                || GrammarStart::Unknown,
+            );
+            assert!(a_kept.fold_reasoning, "{name}");
+            assert!(!a_split.fold_reasoning, "{name}");
+            assert_eq!(a_kept.format, a_split.format, "{name}");
+        }
+    }
+
+    // Non-Harmony tables do not fold reasoning under separate_reasoning: false.
+    let qwen_req = request(json!({"separate_reasoning": false}));
+    let qwen_assign = assign_for(
+        Reading(Table::Qwen3.shared(), false),
+        Asks::Chat(&qwen_req),
+        None,
+        "",
+        ProviderProfile::for_model(&qwen_req.model),
+        || GrammarStart::Unknown,
+    );
+    assert!(!qwen_assign.fold_reasoning);
+    let qwen_evs = run(
+        Table::Qwen3.format(),
+        json!({"separate_reasoning": false}),
+        None,
+        "<think>Plan.</think>\nHello",
+        false,
+    );
+    assert_eq!(
+        summary(&qwen_evs),
+        (
+            "<think>Plan.</think>\nHello".to_string(),
+            String::new(),
+            vec![],
+            0,
+        )
+    );
+}
+
+#[test]
+fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
+    use symphony::{
+        adapt::chat::{delta_without_role, message},
+        formats,
+    };
+
+    const PROMPT: &str = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+    let declared = serde_json::to_value(tools()).expect("tools");
+    let run = |table: Format, req_body: Value, output: &str, streamed: bool| {
+        let req = request(req_body);
+        let assignment = assign_for(
+            Reading(Arc::new(table), false),
+            Asks::Chat(&req),
+            None,
+            PROMPT,
+            ProviderProfile::for_model(&req.model),
+            || GrammarStart::Unknown,
+        );
+        let req_tools: Arc<[Tool]> = req.tools.clone().unwrap_or_default();
+        let mut all = Vec::new();
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, req_tools, &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        let ids: Vec<u32> = output.chars().map(u32::from).collect();
+        if streamed {
+            for id in ids {
+                let mut delta = Delta::default();
+                let mut step = Events::new();
+                reader
+                    .read(&mut decoder, &[id], &mut delta, &mut step)
+                    .expect("read");
+                all.extend(step.into_owned().drain());
+            }
+        } else {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &ids, &mut delta, &mut step)
+                .expect("read");
+            all.extend(step.into_owned().drain());
+        }
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        all.extend(end.into_owned().drain());
+        all
+    };
+
+    // Blank thought followed by blank final releases "\n\t" once and records outcome="empty".
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let label = format!("table=\"{name}\"");
+        for streamed in [false, true] {
+            let scrape = rendered(|| {
+                let evs = run(
+                    table.clone(),
+                    json!({"separate_reasoning": false}),
+                    "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+                     <|channel|>final<|message|>\t",
+                    streamed,
+                );
+                assert_eq!(content_events(&evs).0, vec!["\n\t"], "{name} {streamed}");
+                let sse: Vec<Option<String>> = evs
+                    .iter()
+                    .filter_map(|e| delta_without_role(0, e))
+                    .map(|c| c.delta.content)
+                    .collect();
+                assert_eq!(
+                    sse,
+                    vec![Some("\n\t".to_string()), None],
+                    "{name} {streamed}"
+                );
+                assert_eq!(message(0, &evs).message.content, None, "{name} {streamed}");
+            });
+            let empty = line_with(
+                &scrape,
+                "smg_symphony_outputs_total",
+                &[&label, "outcome=\"empty\""],
+            )
+            .expect("empty outcome counter");
+            assert!(empty.ends_with(" 1"), "{name} {streamed}: {empty}");
+            assert!(
+                line_with(
+                    &scrape,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"clean\""],
+                )
+                .is_none(),
+                "{name} {streamed} recorded clean on blank answer: {scrape}"
+            );
+        }
+
+        // U+001F strip space and cut blank thoughts release once as empty too.
+        for (input, released) in [
+            (
+                "<|channel|>analysis<|message|>\u{1f}<|end|><|start|>assistant\
+                 <|channel|>final<|message|>\t",
+                "\u{1f}\t",
+            ),
+            ("<|channel|>analysis<|message|>\n", "\n"),
+        ] {
+            let evs = run(
+                table.clone(),
+                json!({"separate_reasoning": false}),
+                input,
+                true,
+            );
+            assert_eq!(content_events(&evs).0, vec![released], "{name} {input:?}");
+        }
+    }
+
+    // Blank thought before a tool call emits no content delta (streamed or whole).
+    for (name, table, call_output) in [
+        (
+            "gpt_oss",
+            formats::gpt_oss(),
+            "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+             <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+             {\"q\": \"Paris\"}<|call|>",
+        ),
+        (
+            "beam",
+            formats::beam(),
+            "<|channel|>analysis<|message|>\n<|end|><|start|>assistant \
+             to=lookup<|channel|>analysis <|constrain|>xml<|message|>\
+             <rfl:parameter name=\"q\">\nParis\n</rfl:parameter><|call|>",
+        ),
+    ] {
+        for streamed in [false, true] {
+            let evs = run(
+                table.clone(),
+                json!({"separate_reasoning": false, "tools": declared}),
+                call_output,
+                streamed,
+            );
+            assert!(
+                content_events(&evs).0.is_empty(),
+                "{name} streamed={streamed} emitted spurious content before call: {evs:?}"
+            );
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "{name} streamed={streamed}");
+            let calls = msg.tool_calls.unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{name} streamed={streamed}");
+            assert_eq!(calls[0].function.name, "lookup");
+        }
+    }
+
+    // Multi-chunk leading whitespace merges with non-whitespace (preserving token counts),
+    // trailing whitespace inside an active thought streams directly, and a second blank thought
+    // resets holdback so its whitespace is dropped.
+    let streamed_lead = run(
+        formats::gpt_oss(),
+        json!({"separate_reasoning": false}),
+        "<|channel|>analysis<|message|> \nPlan. <|end|><|start|>assistant\
+         <|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+         <|channel|>final<|message|>Hello",
+        true,
+    );
+    let first_content = streamed_lead
+        .iter()
+        .find_map(|e| match e {
+            Event::Content(t) => Some((t.text.as_ref(), t.tokens)),
+            _ => None,
+        })
+        .expect("first content");
+    assert_eq!(first_content, (" \nP", Some(3)));
+    assert_eq!(
+        message(0, &streamed_lead).message.content.as_deref(),
+        Some(" \nPlan. Hello")
+    );
+    let whole_lead = run(
+        formats::gpt_oss(),
+        json!({"separate_reasoning": false}),
+        "<|channel|>analysis<|message|> \nPlan. <|end|><|start|>assistant\
+         <|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+         <|channel|>final<|message|>Hello",
+        false,
+    );
+    assert_eq!(
+        message(0, &whole_lead).message.content.as_deref(),
+        Some(" \nPlan. Hello")
+    );
+
+    // Events::text() preserves exact output byte order (<|message|>\n<|end|>, not <|end|>\n)
+    // for blank folded thoughts, both whole and 1-char streamed.
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let blank_then_hello = "<|channel|>analysis<|message|> \n<|end|><|start|>assistant\
+             <|channel|>final<|message|>Hello";
+        for streamed in [false, true] {
+            let evs = run(
+                table.clone(),
+                json!({"separate_reasoning": false}),
+                blank_then_hello,
+                streamed,
+            );
+            assert_eq!(
+                message(0, &evs).message.content.as_deref(),
+                Some("Hello"),
+                "{name} streamed={streamed}"
+            );
+            let mut gathered = Events::new();
+            for event in evs {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                blank_then_hello,
+                "{name} streamed={streamed} broke Events::text() byte order"
+            );
+        }
+    }
+
+    // tool_choice: "none" + forbidden call with leading "\t" inside arguments never leaks "\t"
+    // into chat content, with or without a blank folded thought and for both separate_reasoning modes.
+    let forbidden_call = "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+         <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+         \t{\"q\": \"Paris\"}<|call|>";
+    let forbidden_call_bare = "<|channel|>commentary to=functions.lookup <|constrain|>json\
+         <|message|>\t{\"q\": \"Paris\"}<|call|>";
+    for streamed in [false, true] {
+        let scrape = rendered(|| {
+            let evs = run(
+                formats::gpt_oss(),
+                json!({"separate_reasoning": false, "tools": declared, "tool_choice": "none"}),
+                forbidden_call,
+                streamed,
+            );
+            assert_eq!(content_events(&evs).0, vec!["\n"], "streamed={streamed}");
+            let sse: Vec<Option<String>> = evs
+                .iter()
+                .filter_map(|e| delta_without_role(0, e))
+                .map(|c| c.delta.content)
+                .collect();
+            assert_eq!(
+                sse,
+                vec![Some("\n".to_string()), None],
+                "streamed={streamed}"
+            );
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "streamed={streamed}");
+            assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+            let mut dropped_only = Events::new();
+            for event in evs {
+                if !matches!(event, Event::Content(_)) {
+                    dropped_only.push(event);
+                }
+            }
+            assert_eq!(dropped_only.text(), forbidden_call, "streamed={streamed}");
+        });
+        let empty = line_with(
+            &scrape,
+            "smg_symphony_outputs_total",
+            &["table=\"gpt_oss\"", "outcome=\"empty\""],
+        )
+        .expect("empty outcome counter");
+        assert!(empty.ends_with(" 1"), "streamed={streamed}: {empty}");
+        assert!(
+            line_with(
+                &scrape,
+                "smg_symphony_outputs_total",
+                &["table=\"gpt_oss\"", "outcome=\"clean\""],
+            )
+            .is_none(),
+            "streamed={streamed} recorded clean on forbidden blank answer"
+        );
+
+        let scrape_sep = rendered(|| {
+            let evs = run(
+                formats::gpt_oss(),
+                json!({"separate_reasoning": true, "tools": declared, "tool_choice": "none"}),
+                forbidden_call_bare,
+                streamed,
+            );
+            assert!(
+                content_events(&evs).0.is_empty(),
+                "separate_reasoning=true streamed={streamed} leaked call whitespace: {evs:?}"
+            );
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "streamed={streamed}");
+            assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+            let mut gathered = Events::new();
+            for event in &evs {
+                gathered.push(event.clone());
+            }
+            assert_eq!(gathered.text(), forbidden_call_bare, "streamed={streamed}");
+            assert!(
+                evs.iter().any(|e| matches!(
+                    e,
+                    Event::Dropped {
+                        text,
+                        why: DropReason::ForbiddenCall
+                    } if text.text == "\t"
+                )),
+                "call-internal whitespace must be reclassified as ForbiddenCall"
+            );
+        });
+        let empty_sep = line_with(
+            &scrape_sep,
+            "smg_symphony_outputs_total",
+            &["table=\"gpt_oss\"", "outcome=\"empty\""],
+        )
+        .expect("empty outcome counter");
+        assert!(
+            empty_sep.ends_with(" 1"),
+            "streamed={streamed}: {empty_sep}"
+        );
+    }
+
+    // Prompt-begun thought preserves trailing whitespace ("\nOK") when substantive output follows
+    // while releasing "\n\t" once with outcome="empty" on whitespace-only generation, keeping
+    // Events::text() verbatim across both whole and 1-char streamed reads.
+    let run_with_prompt_req =
+        |table: Format, prompt_text: &str, body: Value, output: &str, streamed: bool| {
+            let req = request(body);
+            let assignment = assign_for(
+                Reading(Arc::new(table), false),
+                Asks::Chat(&req),
+                None,
+                prompt_text,
+                ProviderProfile::for_model(&req.model),
+                || GrammarStart::Unknown,
+            );
+            let mut all = Vec::new();
+            let mut events = Events::new();
+            let mut reader = Reader::new(&assignment, req.tools.unwrap_or_default(), &mut events)
+                .expect("reader");
+            all.extend(events.into_owned().drain());
+            let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+            let mut decoder = StopSequenceDecoder::new(
+                tokenizer,
+                llm_tokenizer::StopSequenceConfig::default(),
+                false,
+            );
+            let ids: Vec<u32> = output.chars().map(u32::from).collect();
+            if streamed {
+                for id in ids {
+                    let mut delta = Delta::default();
+                    let mut step = Events::new();
+                    reader
+                        .read(&mut decoder, &[id], &mut delta, &mut step)
+                        .expect("read");
+                    all.extend(step.into_owned().drain());
+                }
+            } else {
+                let mut delta = Delta::default();
+                let mut step = Events::new();
+                reader
+                    .read(&mut decoder, &ids, &mut delta, &mut step)
+                    .expect("read");
+                all.extend(step.into_owned().drain());
+            }
+            let mut end = Events::new();
+            reader
+                .end(EngineFinish::Stop, who(), &mut end)
+                .expect("end");
+            all.extend(end.into_owned().drain());
+            assert_eq!(reader.tally.at(), output.len());
+            all
+        };
+    let run_with_prompt =
+        |table: Format, prompt_text: &str, sep: bool, output: &str, streamed: bool| {
+            run_with_prompt_req(
+                table,
+                prompt_text,
+                json!({"separate_reasoning": sep}),
+                output,
+                streamed,
+            )
+        };
+    let begun_prompt = format!("{PROMPT}<|channel|>analysis<|message|>Plan");
+    let empty_prompt = format!("{PROMPT}<|channel|>analysis<|message|>");
+    let ws_prompt = format!("{PROMPT}<|channel|>analysis<|message|>\n  ");
+    let continued = "\n<|end|><|start|>assistant<|channel|>final<|message|>OK";
+    let continued_blank = "\n<|end|><|start|>assistant<|channel|>final<|message|>\t";
+    let continued_three_blank =
+        "\n<|end|><|start|>assistant<|channel|>analysis<|message|>\r<|end|><|start|>assistant\
+         <|channel|>final<|message|>\t";
+    let continued_second_thought =
+        "\n<|end|><|start|>assistant<|channel|>analysis<|message|>Second";
+    let continued_same_thought = " \nMore. <|end|><|start|>assistant<|channel|>final<|message|>OK";
+    let continued_with_second_blank =
+        "\n<|end|><|start|>assistant<|channel|>analysis<|message|>\t<|end|><|start|>assistant\
+         <|channel|>final<|message|>OK";
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let label = format!("table=\"{name}\"");
+        for streamed in [false, true] {
+            let split = run_with_prompt(table.clone(), &begun_prompt, true, continued, streamed);
+            let split_msg = message(0, &split).message;
+            assert_eq!(split_msg.reasoning_content.as_deref(), Some("\n"), "{name}");
+            assert_eq!(split_msg.content.as_deref(), Some("OK"), "{name}");
+
+            let scrape_ok = rendered(|| {
+                let kept =
+                    run_with_prompt(table.clone(), &begun_prompt, false, continued, streamed);
+                assert_eq!(
+                    message(0, &kept).message.content.as_deref(),
+                    Some("\nOK"),
+                    "{name} streamed={streamed} dropped trailing whitespace of prompt-begun thought"
+                );
+                let mut gathered = Events::new();
+                for event in kept {
+                    gathered.push(event);
+                }
+                assert_eq!(
+                    gathered.text(),
+                    continued,
+                    "{name} streamed={streamed} broke Events::text() on begun_prompt + OK"
+                );
+            });
+            assert!(
+                line_with(
+                    &scrape_ok,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"clean\""],
+                )
+                .is_some_and(|line| line.ends_with(" 1")),
+                "{name} streamed={streamed}: {scrape_ok}"
+            );
+
+            let scrape_blank = rendered(|| {
+                let blank = run_with_prompt(
+                    table.clone(),
+                    &begun_prompt,
+                    false,
+                    continued_blank,
+                    streamed,
+                );
+                assert_eq!(
+                    content_events(&blank).0,
+                    vec!["\n\t"],
+                    "{name} streamed={streamed}"
+                );
+                let sse: Vec<Option<String>> = blank
+                    .iter()
+                    .filter_map(|e| delta_without_role(0, e))
+                    .map(|c| c.delta.content)
+                    .collect();
+                assert_eq!(
+                    sse,
+                    vec![Some("\n\t".to_string()), None],
+                    "{name} streamed={streamed}"
+                );
+                assert_eq!(
+                    message(0, &blank).message.content,
+                    None,
+                    "{name} streamed={streamed}"
+                );
+                let mut dropped_only = Events::new();
+                for event in blank {
+                    if !matches!(event, Event::Content(_)) {
+                        dropped_only.push(event);
+                    }
+                }
+                assert_eq!(
+                    dropped_only.text(),
+                    continued_blank,
+                    "{name} streamed={streamed} broke verbatim Events::text() on blank begun_prompt"
+                );
+            });
+            assert!(
+                line_with(
+                    &scrape_blank,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"empty\""],
+                )
+                .is_some_and(|line| line.ends_with(" 1")),
+                "{name} streamed={streamed}: {scrape_blank}"
+            );
+            assert!(
+                line_with(
+                    &scrape_blank,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"clean\""],
+                )
+                .is_none(),
+                "{name} streamed={streamed} recorded clean on blank begun_prompt"
+            );
+
+            let three_blank = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_three_blank,
+                streamed,
+            );
+            assert_eq!(
+                content_events(&three_blank).0,
+                vec!["\n\r\t"],
+                "{name} streamed={streamed}"
+            );
+
+            let cut_blank = run_with_prompt(table.clone(), &begun_prompt, false, "\n", streamed);
+            assert_eq!(
+                content_events(&cut_blank).0,
+                vec!["\n"],
+                "{name} streamed={streamed}"
+            );
+
+            let second_thought = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_second_thought,
+                streamed,
+            );
+            assert_eq!(
+                message(0, &second_thought).message.content.as_deref(),
+                Some("\nSecond"),
+                "{name} streamed={streamed}"
+            );
+            let mut gathered = Events::new();
+            for event in second_thought {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                continued_second_thought,
+                "{name} streamed={streamed} broke Events::text() across thought close"
+            );
+
+            let same_thought = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_same_thought,
+                streamed,
+            );
+            if streamed {
+                let first = same_thought
+                    .iter()
+                    .find_map(|e| match e {
+                        Event::Content(t) => Some((t.text.as_ref(), t.tokens)),
+                        _ => None,
+                    })
+                    .expect("first content");
+                assert_eq!(first, (" \nM", Some(3)), "{name}");
+            }
+            assert_eq!(
+                message(0, &same_thought).message.content.as_deref(),
+                Some(" \nMore. OK"),
+                "{name} streamed={streamed}"
+            );
+            let mut gathered = Events::new();
+            for event in same_thought {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                continued_same_thought,
+                "{name} streamed={streamed}"
+            );
+
+            let second = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_with_second_blank,
+                streamed,
+            );
+            assert_eq!(
+                message(0, &second).message.content.as_deref(),
+                Some("\nOK"),
+                "{name} streamed={streamed} inherited prompt_begun into second thought"
+            );
+            let mut gathered = Events::new();
+            for event in second {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                continued_with_second_blank,
+                "{name} streamed={streamed}"
+            );
+
+            for (kind, p) in [("empty", &empty_prompt), ("ws", &ws_prompt)] {
+                let open = run_with_prompt(table.clone(), p, false, continued, streamed);
+                assert_eq!(
+                    message(0, &open).message.content.as_deref(),
+                    Some("OK"),
+                    "{name} {kind} prompt streamed={streamed}"
+                );
+            }
+        }
+    }
+
+    // Prompt-begun "\n" followed by a forbidden call with call-internal "\t" releases only "\n" as
+    // empty, while an allowed call keeps "\n" as content and preserves verbatim Events::text().
+    let begun_call = "\n<|end|><|start|>assistant\
+         <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+         \t{\"q\": \"Paris\"}<|call|>";
+    for streamed in [false, true] {
+        let allowed = run_with_prompt_req(
+            formats::gpt_oss(),
+            &begun_prompt,
+            json!({"separate_reasoning": false, "tools": declared}),
+            begun_call,
+            streamed,
+        );
+        assert_eq!(
+            content_events(&allowed).0,
+            vec!["\n"],
+            "streamed={streamed}"
+        );
+        let allowed_msg = message(0, &allowed).message;
+        assert_eq!(allowed_msg.content, None, "streamed={streamed}");
+        assert_eq!(allowed_msg.tool_calls.unwrap_or_default().len(), 1);
+        let mut gathered = Events::new();
+        for event in allowed {
+            gathered.push(event);
+        }
+        assert_eq!(gathered.text(), begun_call, "streamed={streamed}");
+
+        let scrape = rendered(|| {
+            let evs = run_with_prompt_req(
+                formats::gpt_oss(),
+                &begun_prompt,
+                json!({"separate_reasoning": false, "tools": declared, "tool_choice": "none"}),
+                begun_call,
+                streamed,
+            );
+            assert_eq!(content_events(&evs).0, vec!["\n"], "streamed={streamed}");
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "streamed={streamed}");
+            assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+        });
+        assert!(
+            line_with(
+                &scrape,
+                "smg_symphony_outputs_total",
+                &["table=\"gpt_oss\"", "outcome=\"empty\""],
+            )
+            .is_some_and(|line| line.ends_with(" 1")),
+            "streamed={streamed}: {scrape}"
+        );
+    }
+
+    // Streaming many whitespace chunks inside a prompt-begun thought queues zero empty wrappers,
+    // coalesces retained framing to O(1) events, and drains pending cleanly on both release paths.
+    let feed_chunks = |table: Format, prompt_text: &str, chunks: &[&str]| {
+        let req = request(json!({"separate_reasoning": false}));
+        let assignment = assign_for(
+            Reading(Arc::new(table), false),
+            Asks::Chat(&req),
+            None,
+            prompt_text,
+            ProviderProfile::for_model(&req.model),
+            || GrammarStart::Unknown,
+        );
+        let mut all = Vec::new();
+        let mut events = Events::new();
+        let mut reader =
+            Reader::new(&assignment, req.tools.unwrap_or_default(), &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        for chunk in chunks {
+            let ids: Vec<u32> = chunk.chars().map(u32::from).collect();
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &ids, &mut delta, &mut step)
+                .expect("read");
+            all.extend(step.into_owned().drain());
+        }
+        let mid_pending = reader
+            .fold
+            .as_ref()
+            .map(|f| (f.pending.len(), f.pending.capacity()));
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        all.extend(end.into_owned().drain());
+        (all, reader, mid_pending)
+    };
+
+    let many_ws: String = "\n".repeat(120);
+    let resume_tail = "More.<|end|><|start|>assistant<|channel|>final<|message|>OK";
+    let resume_full = format!("{many_ws}{resume_tail}");
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        // Feed only the 120 whitespace chunks first and verify zero pending wrappers allocated.
+        let req = request(json!({"separate_reasoning": false}));
+        let assignment = assign_for(
+            Reading(Arc::new(table.clone()), false),
+            Asks::Chat(&req),
+            None,
+            &begun_prompt,
+            ProviderProfile::for_model(&req.model),
+            || GrammarStart::Unknown,
+        );
+        let mut init = Events::new();
+        let mut reader =
+            Reader::new(&assignment, req.tools.unwrap_or_default(), &mut init).expect("reader");
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        let mut streamed_evs = Vec::new();
+        streamed_evs.extend(init.into_owned().drain());
+        for _ in 0..120 {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &[u32::from('\n')], &mut delta, &mut step)
+                .expect("read");
+            streamed_evs.extend(step.into_owned().drain());
+        }
+        let fold = reader.fold.as_ref().expect("fold");
+        assert!(fold.pending.is_empty(), "{name}: queued empty wrappers");
+        assert_eq!(fold.pending.capacity(), 0, "{name}: allocated pending vec");
+        assert!(reader.framing.is_empty(), "{name}: queued empty framing");
+        assert_eq!(
+            reader.framing.capacity(),
+            0,
+            "{name}: allocated framing vec"
+        );
+        for ch in resume_tail.chars() {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &[u32::from(ch)], &mut delta, &mut step)
+                .expect("read");
+            streamed_evs.extend(step.into_owned().drain());
+        }
+        assert!(
+            reader.fold.as_ref().expect("fold").pending.is_empty(),
+            "{name}: pending not drained on same-thought resume"
+        );
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        streamed_evs.extend(end.into_owned().drain());
+        let first = streamed_evs
+            .iter()
+            .find_map(|e| match e {
+                Event::Content(t) => Some((t.text.as_ref(), t.tokens)),
+                _ => None,
+            })
+            .expect("first content");
+        assert_eq!(first.0, format!("{many_ws}M"), "{name}");
+        assert_eq!(first.1, Some(121), "{name}");
+        assert_eq!(
+            message(0, &streamed_evs).message.content.as_deref(),
+            Some(format!("{many_ws}More.OK").as_str()),
+            "{name}"
+        );
+        assert_eq!(reader.tally.at(), resume_full.len(), "{name}");
+        let mut gathered = Events::new();
+        for event in streamed_evs {
+            gathered.push(event);
+        }
+        assert_eq!(gathered.text(), resume_full, "{name}");
+
+        let (whole_evs, whole_reader, _) =
+            feed_chunks(table.clone(), &begun_prompt, &[&resume_full]);
+        assert_eq!(
+            message(0, &whole_evs).message.content.as_deref(),
+            Some(format!("{many_ws}More.OK").as_str()),
+            "{name} whole"
+        );
+        assert_eq!(whole_reader.tally.at(), resume_full.len(), "{name} whole");
+
+        // Adjacent retained Dropped { Wrapper } events coalesce into 1 pending event before flush.
+        let framing_only = [
+            "\n",
+            "<|end|>",
+            "<|start|>assistant<|channel|>analysis<|message|>",
+            "<|end|>",
+            "<|start|>assistant<|channel|>final<|message|>",
+        ];
+        let (_, _, mid) = feed_chunks(table.clone(), &begun_prompt, &framing_only);
+        assert_eq!(mid.map(|(len, _)| len), Some(1), "{name}: did not coalesce");
+
+        // Held continuation bytes advance tally.at in source order so FirstRun.at is chunk-invariant.
+        let with_malformed = format!("{continued}<|start|>X");
+        let char_chunks: Vec<String> = with_malformed.chars().map(|c| c.to_string()).collect();
+        let char_refs: Vec<&str> = char_chunks.iter().map(String::as_str).collect();
+        for (mode, chunks) in [
+            ("whole", vec![with_malformed.as_str()]),
+            ("split_after_ok", vec![continued, "<|start|>X"]),
+            ("1char", char_refs),
+        ] {
+            let (evs, r, _) = feed_chunks(table.clone(), &begun_prompt, &chunks);
+            assert_eq!(
+                r.tally.first_run().expect("MarkerOutOfPlace").at,
+                55,
+                "{name} {mode}"
+            );
+            assert_eq!(r.tally.at(), with_malformed.len(), "{name} {mode}");
+            assert!(
+                r.fold.as_ref().expect("fold").pending.is_empty(),
+                "{name} {mode}: pending not drained"
+            );
+            assert_eq!(
+                r.tally.held_counts().0,
+                3 + "<|start|>X".len() as u64,
+                "{name} {mode}: shown includes held newline"
+            );
+            let mut g = Events::new();
+            for event in evs {
+                g.push(event);
+            }
+            assert_eq!(g.text(), with_malformed, "{name} {mode}");
+        }
+
+        let (_, blank_r, _) = feed_chunks(table.clone(), &begun_prompt, &[continued_blank]);
+        assert_eq!(
+            blank_r.tally.held_counts(),
+            (0, 2, continued_blank.len() as u32),
+            "{name}: blank continuation records dropped_space and dropped_tokens"
+        );
+    }
 }

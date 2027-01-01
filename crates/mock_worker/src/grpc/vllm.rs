@@ -1,16 +1,4 @@
-//! The vLLM engine service of the mock gRPC worker: this proto's `Generate`
-//! read into the core's input (its logprobs ride in the sampling params, its
-//! prompt in a `oneof` the gateway always fills with token ids) and the
-//! core's frames shaped into its chunks and completions; its info (a struct
-//! of named fields, not a bag of server args: the width is
-//! `data_parallel_size`, a role is `kv_role` behind `kv_connector` and, for
-//! the encoder-cache handoff, `ec_role` behind `ec_connector`), loads and
-//! KV-event subscription. An encode worker answers the encoder's completion
-//! alone ([`encoder_completion`]).
-//! The admin fan-out's flush and profile RPCs are answered by the core, the
-//! same on every wire.
-
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use futures::{Stream, StreamExt};
 use prost::Message;
@@ -30,17 +18,16 @@ use crate::{
     config::{Config, Role},
     drain::InFlight,
     engine::KvEventStream,
+    kv_transfer::{override_text, vllm_prefill_transfer_params, PrefillHandoff},
+    overrides::WorkerOverrides,
     replay::f32_json,
     script::{self, MatchedStop},
 };
 
-/// The gRPC paths of this wire's two info calls, as a recorder writes them
-/// beside a record file ([`script::recorded_info`]).
 const MODEL_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetModelInfo";
 const SERVER_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetServerInfo";
 const TOKENIZER_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetTokenizer";
 
-/// The model of a record file made on this wire ([`super::recorded_model`]).
 pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     let recorded = script::recorded_info(MODEL_INFO_CALL)?;
     let info = vllm::GetModelInfoResponse::decode(recorded).ok()?;
@@ -58,19 +45,6 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     })
 }
 
-/// What a `Generate` request asks beyond its prompt, under the names every
-/// wire's recorded lines use (`recorded.asked`): the recorder writes it and a
-/// replay keys on it ([`script::ask_fold`]). A media item reads as its
-/// content hash, a batch that states no hash as the one item with no hash
-/// it counts for, at its place, and a media reference as the fold of its
-/// modality and URL whatever its length, with its per-item hints when it
-/// carries some ([`media_id`]): a reference can carry a credential, and a
-/// record file keeps what this returns. A reference without hints folds as
-/// it did before hints existed. A constraint started at the first token
-/// (where the request has a constraint, as the engine reads it) and the chat
-/// template's kwargs (the value they parse to, so their spelling moves no
-/// key; text that does not parse keys as itself) are part of it only where the
-/// request sets them, so a request that sets neither keeps its key.
 pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
     use vllm::sampling_params::Constraint;
     let batches = || request.mm_inputs.iter().chain(&request.extra_mm_inputs);
@@ -127,8 +101,6 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
         "stop": params.stop,
         "stop_token_ids": params.stop_token_ids,
         "logprobs": params.logprobs,
-        // An item for each hash a batch states, as the other two wires
-        // count the same items, and one for a batch that states none.
         "media": batches().map(|batch| batch.mm_hashes.len().max(1)).sum::<usize>()
             + references().count(),
         "media_ids": media,
@@ -151,6 +123,14 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
                 Err(_) => fields.insert("chat_template_kwargs_json".to_string(), json!(kwargs)),
             };
         }
+        if parse_kv_transfer_params(
+            request.kv_transfer_params_json.as_deref(),
+            request.kv_transfer_params.as_ref(),
+        )
+        .is_err()
+        {
+            fields.insert("kv_transfer_params_refused".to_string(), json!(true));
+        }
     }
     asked
 }
@@ -158,24 +138,11 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
 pub(super) type Server = VllmEngineServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<vllm::GenerateResponse, Status>> + Send>>;
 
-/// What this wire's servicer calls itself.
 const SERVER_TYPE: &str = "vllm-grpc";
-/// The connector a disaggregated mock worker advertises on this wire: the one
-/// that carries the mock's transport (`super::KV_TRANSPORT`), which the
-/// gateway reads the transport off.
+#[cfg(test)]
 const KV_CONNECTOR: &str = "MooncakeConnector";
-/// The encoder-cache connector an encode worker and a prefill worker
-/// advertise on this wire: the pull connector, whose handles name the
-/// encoder's own address (`peer_host`, `peer_port`) and whose consumer
-/// advertises no destination list, so the gateway reserves nothing before
-/// the encode and validates the handles alone.
 const EC_CONNECTOR: &str = "ECCPUConnector";
-/// The media processor an encode worker advertises (`mm_processor`): the
-/// gateway forwards media references to a vLLM encoder that names one, and
-/// this worker turns each reference into a hash and a handle.
 const MOCK_PROCESSOR: &str = "mock";
-/// The reference schemes an encode worker takes (`mm_media_ref_schemes`):
-/// it fetches nothing, so any scheme the gateway forwards is fine.
 const MOCK_REF_SCHEMES: &str = "http,https,data";
 
 #[tonic::async_trait]
@@ -190,19 +157,17 @@ impl VllmEngine for MockScheduler {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let traceparent = super::trace_context(request.metadata());
         let mut req = request.into_inner();
+        let kv_input = parse_kv_transfer_params(
+            req.kv_transfer_params_json.as_deref(),
+            req.kv_transfer_params.as_ref(),
+        )?;
         let asked = script::recorded().then(|| asked(&req));
-        // An encode worker answers the encoder's completion alone: nothing
-        // reaches the core and no script is read, but the realistic engine's
-        // fault and admission hooks apply as to the prefill role, and the
-        // request counts in flight until its completion is out. The
-        // completion's own checks come first, as the prefill role checks its
-        // input before the hooks: a request sent to the wrong pool is refused
-        // without spending an armed fault.
         if self.cfg.role == Some(Role::Encode) {
             let in_flight = InFlight::enter_on(&self.in_flight);
             let request_id = std::mem::take(&mut req.request_id);
             let pin = req.data_parallel_rank;
             let taken = media_taken(&req);
+            // Checked before the hooks: a request sent to the wrong pool spends no armed fault.
             let mut complete = encoder_completion(&self.cfg, self.port(), req)?;
             let (finish_error, rank) = self.admit_without_tokens(&request_id, pin).await?;
             if finish_error {
@@ -220,12 +185,8 @@ impl VllmEngine for MockScheduler {
                 Box::pin(in_flight.until_done(futures::stream::once(async move { Ok(complete) })));
             return Ok(Response::new(stream));
         }
-        // One road for a request's media, chosen as the engine's servicer
-        // chooses it. Where a batch carries tensors (pixels, or the grid
-        // tensors the decode side of a pair keeps), the i-th hash of each
-        // such batch keys the batch's i-th placeholder span, the tokens of
-        // the batch's image token id alone where it names one, and a batch
-        // without tensors keys nothing.
+        // Where a batch carries tensors, the i-th hash of each such batch keys its i-th placeholder
+        // span; a batch without tensors keys nothing.
         let batches = || req.mm_inputs.iter().chain(&req.extra_mm_inputs);
         let tensors = |batch: &&vllm::MultimodalInputs| {
             batch.pixel_values.is_some() || !batch.model_specific_tensors.is_empty()
@@ -242,10 +203,8 @@ impl VllmEngine for MockScheduler {
                 })
             })
             .collect();
-        // Where no batch carries tensors, as on the decode side of a pair
-        // that holds the language model alone, every batch's hashes, in
-        // order, salt the prompt as a whole, folded with its first token
-        // into the key of that token.
+        // Where no batch carries tensors, as on the decode side of a pair, every batch's hashes in
+        // order salt the prompt as a whole, folded with its first token into the key of that token.
         let salt = if batches().any(|batch| tensors(&batch)) {
             String::new()
         } else {
@@ -276,29 +235,12 @@ impl VllmEngine for MockScheduler {
             });
         }
         let params = req.sampling_params.unwrap_or_default();
-        // The pair's rendezvous on this wire is the connector's parameters,
-        // opaque to the mock: present in either form, or absent. A typed
-        // pair that names no host or port is carried, not absent: the check
-        // reports it under its own field, not as a missing JSON form.
-        let rendezvous = if req
-            .kv_transfer_params_json
-            .as_deref()
-            .is_some_and(|json| !json.is_empty())
-        {
-            Rendezvous::Opaque
-        } else {
-            match req.kv_transfer_params {
-                Some(params) if !params.remote_host.is_empty() && params.remote_port > 0 => {
-                    Rendezvous::Opaque
-                }
-                Some(params) => Rendezvous::Emptied {
-                    field: "kv_transfer_params",
-                    host: params.remote_host,
-                    port: params.remote_port,
-                },
-                None => Rendezvous::None,
-            }
+        let (rendezvous, kv_json) = match kv_input {
+            KvTransferInput::Json(map) => (Rendezvous::Opaque, Some(map)),
+            KvTransferInput::Legacy => (Rendezvous::Opaque, None),
+            KvTransferInput::None => (Rendezvous::None, None),
         };
+        let handoff = PrefillTransfer::from_request(self, &req.request_id, kv_json);
         let frames = self
             .generate_frames(GenerateInput {
                 request_id: req.request_id,
@@ -307,30 +249,24 @@ impl VllmEngine for MockScheduler {
                 choices: usize::try_from(params.n).unwrap_or(usize::MAX),
                 max_new: params.max_tokens,
                 stream: req.stream,
-                // The alternatives per token; -1 (all) reads as none beyond
-                // the sampled token's own.
+                // -1 (all) reads as none beyond the sampled token's own.
                 logprobs: params.logprobs.map(|top| usize::try_from(top).unwrap_or(0)),
-                // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
                 named_logprobs: params.logprobs.map(i64::from),
                 named_score_ids: Vec::new(),
                 pin: req.data_parallel_rank,
                 rendezvous,
-                // The encoder answers before the gateway sends the prefill
-                // its handles: nothing is left to wait for.
                 encode_items: 0,
                 media: Box::new(move || media),
                 asked,
                 traceparent,
             })
             .await?;
-        Ok(Response::new(Box::pin(
-            frames.map(|item| item.map(response)),
-        )))
+        Ok(Response::new(Box::pin(frames.map(move |item| {
+            item.map(|frame| response(frame, handoff.as_ref()))
+        }))))
     }
 
-    /// One vector per request, deterministic from the input's ids
-    /// ([`super::embedding_of`]); the prompt tokens are the ids' count.
     async fn embed(
         &self,
         request: Request<vllm::EmbedRequest>,
@@ -398,14 +334,11 @@ impl VllmEngine for MockScheduler {
         _request: Request<vllm::GetModelInfoRequest>,
     ) -> Result<Response<vllm::GetModelInfoResponse>, Status> {
         self.overrides.model_info().refusal("model info")?;
-        // A replay of a record file made on this wire answers what the
-        // recorded engine did; a tokenizer stated on the command line is the
-        // one of this host, so its path goes in place of the engine's own.
         if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
             let mut info = vllm::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
             if super::own_tokenizer(&self.cfg) {
-                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+                info.tokenizer_path = self.cfg.advertised_tokenizer_path().to_string();
             }
             return Ok(Response::new(info));
         }
@@ -414,17 +347,14 @@ impl VllmEngine for MockScheduler {
             is_generation: true,
             max_context_length: self.cfg.context_length,
             vocab_size: 32000,
-            // On this wire the field is the servicer's own verdict, so the
-            // gateway reads a `false` as one: a text-only mock, unless the
-            // admin API says otherwise. An encode worker is the vision side
-            // of its fleet: it takes the media, so it reads as vision-capable
-            // unless the admin API says otherwise.
+            // On this wire the field is the servicer's own verdict, so the gateway reads a `false`
+            // as one; an encode worker reads as vision-capable unless the admin API says otherwise.
             supports_vision: self
                 .overrides
                 .info_bool("supports_vision")
                 .unwrap_or_else(|| self.cfg.role == Some(Role::Encode)),
             served_model_name: self.cfg.model_id.clone(),
-            tokenizer_path: self.cfg.tokenizer_path.clone(),
+            tokenizer_path: self.cfg.advertised_tokenizer_path().to_string(),
             model_type: "mock".to_string(),
             architectures: vec!["MockForCausalLM".to_string()],
             eos_token_ids: vec![2],
@@ -464,13 +394,6 @@ impl VllmEngine for MockScheduler {
             pairing_protocol: self.cfg.pairing_protocol.clone().unwrap_or_default(),
             ..Default::default()
         };
-        // A disaggregated worker advertises its role as this wire's servicer
-        // does: the connector of the KV handoff and its side of it (the
-        // prefill side produces, the decode side consumes), and the connector
-        // of the encoder-cache handoff and its side of it (an encode worker
-        // produces, a prefill worker consumes; a decode worker takes no
-        // part). The rendezvous port is the operator's to tell the gateway,
-        // as for the engine.
         if let Some(role) = self.cfg.role {
             let kv_role = match role {
                 Role::Prefill => Some("kv_producer"),
@@ -478,7 +401,7 @@ impl VllmEngine for MockScheduler {
                 Role::Encode => None,
             };
             if let Some(kv_role) = kv_role {
-                info.kv_connector = KV_CONNECTOR.to_string();
+                info.kv_connector = self.cfg.kv_connector.vllm_name().to_string();
                 info.kv_role = kv_role.to_string();
             }
             let ec_role = match role {
@@ -491,17 +414,11 @@ impl VllmEngine for MockScheduler {
                 info.ec_connector = EC_CONNECTOR.to_string();
                 info.ec_role = ec_role.to_string();
             }
-            // An encode worker processes the media references the gateway
-            // forwards to it (it names each one by a digest and hands out a
-            // handle), as an engine encoder with a worker-side processor
-            // does, so it advertises one and the schemes it takes.
             if role == Role::Encode {
                 info.mm_processor = MOCK_PROCESSOR.to_string();
                 info.mm_media_ref_schemes = MOCK_REF_SCHEMES.to_string();
             }
         }
-        // The configured server args and the admin API's info patch land in
-        // the fields they name.
         for (key, value) in &self.cfg.server_args {
             set_field(&mut info, key, &Value::String(value.clone()));
         }
@@ -515,10 +432,12 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GetLoadsRequest>,
     ) -> Result<Response<vllm::GetLoadsResponse>, Status> {
+        let wanted = request.into_inner().dp_rank;
         let loads: Vec<vllm::SchedulerLoad> = self
-            .load_rows(request.into_inner().dp_rank)?
+            .load_rows(wanted)?
             .into_iter()
             .map(|(dp_rank, s, fields)| vllm::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
@@ -526,6 +445,7 @@ impl VllmEngine for MockScheduler {
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
+                active_token_usage: fields.active_token_usage.flatten(),
                 gen_throughput: s.gen_throughput,
                 prefill_throughput: s.prefill_throughput,
                 cache_hit_rate: s.cache_hit_rate,
@@ -535,11 +455,13 @@ impl VllmEngine for MockScheduler {
                 values: fields.into_values(),
             })
             .collect();
+        let (dp_rank_count, dp_rank_count_verified) = self.load_rank_count(wanted, loads.len());
         Ok(Response::new(vllm::GetLoadsResponse {
             timestamp: String::new(),
             version: "mock".to_string(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count,
             loads,
+            dp_rank_count_verified,
         }))
     }
 
@@ -547,9 +469,7 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        // A replay hands back the fetch its record holds; the mock has no
-        // tokenizer artifacts of its own to serve.
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }
@@ -563,12 +483,99 @@ impl VllmEngine for MockScheduler {
     }
 }
 
-/// A frame in this wire's shape (its responses carry no request id). A
-/// chunk carries the running counts and the completion the whole output and
-/// the totals, as the Rust servicer streams them; the deprecated Python
-/// servicer streamed per-chunk deltas, and the gateway sums the chunk ids
-/// under either shape.
-fn response(frame: Frame) -> vllm::GenerateResponse {
+enum KvTransferInput {
+    None,
+    Json(serde_json::Map<String, Value>),
+    Legacy,
+}
+
+fn parse_kv_transfer_params(
+    json: Option<&str>,
+    legacy: Option<&vllm::KvTransferParams>,
+) -> Result<KvTransferInput, Status> {
+    if let Some(raw) = json {
+        let value: Value = serde_json::from_str(raw).map_err(|e| {
+            Status::invalid_argument(format!("Invalid kv_transfer_params_json: {e}"))
+        })?;
+        return match value {
+            Value::Object(map) => Ok(KvTransferInput::Json(map)),
+            _ => Err(Status::invalid_argument(
+                "kv_transfer_params_json must be a JSON object",
+            )),
+        };
+    }
+    if let Some(params) = legacy {
+        if params.remote_host.is_empty() || !(1..=65535).contains(&params.remote_port) {
+            return Err(Status::invalid_argument(
+                "Invalid kv_transfer_params: remote_host must be set and remote_port must be in [1, 65535].",
+            ));
+        }
+        return Ok(KvTransferInput::Legacy);
+    }
+    Ok(KvTransferInput::None)
+}
+
+struct PrefillTransfer {
+    cfg: Arc<Config>,
+    overrides: Arc<WorkerOverrides>,
+    worker_name: String,
+    request_id: String,
+    req_params: serde_json::Map<String, Value>,
+}
+
+impl PrefillTransfer {
+    fn from_request(
+        scheduler: &MockScheduler,
+        request_id: &str,
+        req_params: Option<serde_json::Map<String, Value>>,
+    ) -> Option<Self> {
+        if scheduler.cfg.role != Some(Role::Prefill) {
+            return None;
+        }
+        let req_params = req_params?;
+        if req_params.get("do_remote_decode") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        Some(Self {
+            cfg: Arc::clone(&scheduler.cfg),
+            overrides: Arc::clone(&scheduler.overrides),
+            worker_name: scheduler.name.clone(),
+            request_id: request_id.to_string(),
+            req_params,
+        })
+    }
+
+    fn build(&self, prompt_tokens: u32, cached_tokens: u32) -> Option<Value> {
+        let info_overrides = self.overrides.info();
+        vllm_prefill_transfer_params(PrefillHandoff {
+            cfg: &self.cfg,
+            info_overrides: &info_overrides,
+            worker_name: &self.worker_name,
+            request_id: &self.request_id,
+            prompt_tokens: prompt_tokens as usize,
+            cached_tokens,
+            req_params: &self.req_params,
+        })
+    }
+}
+
+fn typed_transfer_params(params: &Value) -> Option<vllm::KvTransferParams> {
+    let remote_host = params
+        .get("remote_host")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let remote_port = params
+        .get("remote_port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p != 0)?;
+    Some(vllm::KvTransferParams {
+        remote_host: remote_host.to_string(),
+        remote_port: u32::from(remote_port),
+    })
+}
+
+fn response(frame: Frame, handoff: Option<&PrefillTransfer>) -> vllm::GenerateResponse {
     let response = match frame {
         Frame::Chunk(chunk) => GenResp::Chunk(vllm::GenerateStreamChunk {
             token_ids: chunk.token_ids,
@@ -579,29 +586,39 @@ fn response(frame: Frame) -> vllm::GenerateResponse {
             input_logprobs: None,
             index: chunk.index,
         }),
-        Frame::Complete(complete) => GenResp::Complete(vllm::GenerateComplete {
-            output_ids: complete.output_ids,
-            finish_reason: complete.finish_reason,
-            prompt_tokens: complete.prompt_tokens,
-            completion_tokens: complete.completion_tokens,
-            cached_tokens: complete.cached_tokens,
-            output_logprobs: complete.logprobs.map(logprobs),
-            matched_stop: complete.matched_stop.map(|stop| match stop {
-                MatchedStop::Token(id) => vllm::generate_complete::MatchedStop::MatchedTokenId(id),
-                MatchedStop::Text(text) => {
-                    vllm::generate_complete::MatchedStop::MatchedStopStr(text)
-                }
-            }),
-            index: complete.index,
-            ..Default::default()
-        }),
+        Frame::Complete(complete) => {
+            let kv_params = (complete.finish_reason == "stop")
+                .then(|| handoff?.build(complete.prompt_tokens, complete.cached_tokens))
+                .flatten();
+            let kv_transfer_params = kv_params.as_ref().and_then(typed_transfer_params);
+            let kv_transfer_params_json = kv_params.map(|params| params.to_string());
+            GenResp::Complete(vllm::GenerateComplete {
+                output_ids: complete.output_ids,
+                finish_reason: complete.finish_reason,
+                prompt_tokens: complete.prompt_tokens,
+                completion_tokens: complete.completion_tokens,
+                cached_tokens: complete.cached_tokens,
+                output_logprobs: complete.logprobs.map(logprobs),
+                matched_stop: complete.matched_stop.map(|stop| match stop {
+                    MatchedStop::Token(id) => {
+                        vllm::generate_complete::MatchedStop::MatchedTokenId(id)
+                    }
+                    MatchedStop::Text(text) => {
+                        vllm::generate_complete::MatchedStop::MatchedStopStr(text)
+                    }
+                }),
+                index: complete.index,
+                kv_transfer_params,
+                kv_transfer_params_json,
+                ..Default::default()
+            })
+        }
     };
     vllm::GenerateResponse {
         response: Some(response),
     }
 }
 
-/// The frame's logprobs in this wire's shape, one top entry per position.
 fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
     vllm::OutputLogProbs {
         token_logprobs: logprobs.token_logprobs,
@@ -617,10 +634,6 @@ fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
     }
 }
 
-/// The media an encoder completion takes, by [`Media`] in its order: each
-/// media reference under its own modality, or each hash of a
-/// router-preprocessed batch under the batch's, as [`encoder_completion`]
-/// answers one hash per media item.
 fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
     let mut taken = [(Media::Image, 0), (Media::Video, 0), (Media::Audio, 0)];
     let mut take = |modality, references| taken[media_of(modality) as usize].1 += references;
@@ -640,17 +653,6 @@ fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
     taken
 }
 
-/// An encode worker's answer to a `Generate`: the encoder's token-less
-/// completion the gateway consumes (`finish_reason` stop, no output), with
-/// the media identity (the prompt ids as sent, one hash per media item under
-/// its placeholder) and one encoder-cache transfer handle per hash in the
-/// pull connector's shape (`peer_host`, `peer_port`, `size_bytes`). The
-/// hashes are the request's own for router-preprocessed batches, whose
-/// tensors the identity drops, and a digest of each reference's URL for
-/// media references, so a repeated image repeats its hash and its handle.
-/// A request without transfer parameters, or without a media item, is
-/// refused: the gateway sends such a request to a worker it did not select
-/// as an encoder.
 fn encoder_completion(
     cfg: &Config,
     port: u16,
@@ -751,11 +753,6 @@ fn encoder_completion(
     })
 }
 
-/// The hash an encode worker gives a media reference: a digest of its
-/// modality and URL (FNV-1a over the bytes), with its per-item hints and
-/// detail when it carries some, hex under a `mock-` prefix, the same for the
-/// same reference. A reference without hints hashes as it did before hints
-/// existed.
 fn reference_hash(item: &vllm::MediaRef) -> String {
     let hints = item.item_hints();
     let hinted = match (
@@ -783,8 +780,6 @@ fn reference_hash(item: &vllm::MediaRef) -> String {
     format!("mock-{hash:016x}")
 }
 
-/// A multimodal batch without its tensors: the hashes, placeholders, token id
-/// and modality a decode side reads, as a prefill side's identity carries them.
 fn without_tensors(batch: vllm::MultimodalInputs) -> vllm::MultimodalInputs {
     vllm::MultimodalInputs {
         im_token_id: batch.im_token_id,
@@ -795,16 +790,8 @@ fn without_tensors(batch: vllm::MultimodalInputs) -> vllm::MultimodalInputs {
     }
 }
 
-/// Set the field of `info` that `key` names, from a configured server arg
-/// or an admin info patch: the keys the gateway reads off this wire's info,
-/// with the other wires' spellings of the width and the running window
-/// taken too. A key naming no field of this info is dropped with a warning
-/// (the wires whose info is a struct of server args carry any key).
 fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
-    let text = || match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
+    let text = || override_text(value);
     let number = || {
         value
             .as_i64()
@@ -879,7 +866,6 @@ fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
         "mm_device_do_normalize" => info.mm_device_do_normalize = flag(),
         "mm_item_hints" => info.mm_item_hints = flag(),
         "mm_item_detail" => info.mm_item_detail = flag(),
-        // The model info's, read there.
         "supports_vision" => {}
         other => tracing::warn!(
             "server info on the vllm wire has no field {other:?}; the entry is dropped"
@@ -906,8 +892,6 @@ mod tests {
         script::{self, Answer},
     };
 
-    /// The request with the connector parameters the gateway sets for a
-    /// disaggregated pair on this wire, opaque to the mock.
     fn disaggregated(mut req: vllm::GenerateRequest) -> vllm::GenerateRequest {
         req.kv_transfer_params_json = Some(r#"{"do_remote_decode":true}"#.to_string());
         req
@@ -941,10 +925,6 @@ mod tests {
         frames
     }
 
-    /// A scripted answer streams as this wire's chunks (one per token, the
-    /// running count on each) and ends with its completion; the logprobs
-    /// ride along with the alternatives the sampling params ask for, and
-    /// the matched stop text comes back in the proto's `oneof`.
     #[tokio::test]
     async fn a_scripted_answer_takes_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_201);
@@ -1009,8 +989,6 @@ mod tests {
         }
     }
 
-    /// A request for two choices takes one scripted answer per choice, each
-    /// completion under its index, as a non-streaming request reads them.
     #[tokio::test]
     async fn a_request_for_several_choices_completes_each_under_its_index() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_202);
@@ -1040,11 +1018,6 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
-    /// A call on this wire that takes a scripted answer leaves what it asked
-    /// under its worker ([`script::asked`]): the choices as the request names
-    /// them (`n`), its token limit (`max_tokens`), the stream flag and the
-    /// top logprobs as it names them (`logprobs`: -1 here, every
-    /// alternative); this proto has no ids to score.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
@@ -1081,7 +1054,6 @@ mod tests {
         );
     }
 
-    /// A scripted call keeps the `traceparent` its metadata carries.
     #[tokio::test]
     async fn a_scripted_call_keeps_its_trace_context() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_481);
@@ -1103,9 +1075,6 @@ mod tests {
         assert_eq!(asked[0]["traceparent"], traceparent, "vLLM");
     }
 
-    /// A call is kept as it takes its answer, beside the hit: one whose
-    /// scripted text cannot go on the wire (no tokenizer is loaded here) is
-    /// refused, and what it asked stands under its worker all the same.
     #[tokio::test]
     async fn a_scripted_call_refused_at_the_encoding_is_kept() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_476);
@@ -1134,8 +1103,6 @@ mod tests {
         assert_eq!(asked[0]["request_id"], "vw-refused");
     }
 
-    /// The canned ids come as they do on every wire; a text prompt is the
-    /// one input this wire carries that the mock does not serve.
     #[tokio::test]
     async fn the_canned_answer_streams_and_a_text_prompt_is_refused() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -1157,9 +1124,6 @@ mod tests {
         assert_eq!(refused.code(), Code::InvalidArgument);
     }
 
-    /// A pinned request runs on its rank's engine, a pin past the ranks is
-    /// refused as the servicers refuse it, and the width is this wire's
-    /// `data_parallel_size`.
     #[tokio::test]
     async fn a_pinned_request_runs_on_its_rank_and_the_info_carries_the_width() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -1229,12 +1193,6 @@ mod tests {
         assert_eq!((one.dp_rank_count, one.loads[0].dp_rank), (1, 1));
     }
 
-    /// A decode worker on this wire refuses a request without the connector
-    /// parameters the gateway sets for the pair, as the HTTP wire refuses a
-    /// request without its `bootstrap_room`. A prefill worker takes one: the
-    /// gateway names the pair to the decode side, and relays the parameters
-    /// to the prefill under some connectors alone. With either form of them
-    /// (the JSON, the typed host and port) both sides answer.
     #[tokio::test]
     async fn a_decode_worker_refuses_a_request_without_its_kv_transfer_params() {
         for (role, port) in [(Role::Prefill, 65_215), (Role::Decode, 65_216)] {
@@ -1284,93 +1242,525 @@ mod tests {
         }
     }
 
-    /// A typed pair that names no host or no port is refused as that pair,
-    /// not as a missing `kv_transfer_params_json`: the legacy connector path
-    /// sends the typed pair, so an unresolved bootstrap host there reads under
-    /// its own field, with the port as the wire carried it. The prefill side
-    /// takes it, as it takes a request without the parameters.
     #[tokio::test]
     async fn an_emptied_typed_pair_is_refused_under_its_own_field() {
-        let (decode, _stop) = MockScheduler::for_tests(
+        const EXPECTED_MSG: &str = "Invalid kv_transfer_params: remote_host must be set and remote_port must be in [1, 65535].";
+        for (role, port) in [
+            (Some(Role::Decode), 65_236),
+            (Some(Role::Prefill), 65_237),
+            (Some(Role::Encode), 65_266),
+            (None, 65_267),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    ..Config::default()
+                },
+                port,
+            );
+            for (label, remote_host, remote_port) in [
+                ("emptied", "", 0),
+                ("empty-host-valid-port", "", 5600),
+                ("empty-host-high-port", "", 3_000_000_000),
+                ("port-zero", "10.0.0.9", 0),
+                ("port-above-65535", "10.0.0.9", 65_536),
+                ("port-far-above-65535", "10.0.0.9", 3_000_000_000),
+            ] {
+                let mut req = request(&format!("vw-legacy-{label}"), &[1, 2, 3], false);
+                req.kv_transfer_params = Some(vllm::KvTransferParams {
+                    remote_host: remote_host.to_string(),
+                    remote_port,
+                });
+                let refused = worker
+                    .generate(Request::new(req))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?} {label}: expected InvalidArgument"));
+                assert_eq!(
+                    refused.code(),
+                    Code::InvalidArgument,
+                    "{role:?} {label}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.message(),
+                    EXPECTED_MSG,
+                    "{role:?} {label}: {refused:?}"
+                );
+            }
+            if role != Some(Role::Encode) {
+                for (label, remote_port) in [("port-1", 1), ("port-65535", 65_535)] {
+                    let mut req = request(&format!("vw-legacy-ok-{label}"), &[1, 2, 3], false);
+                    req.kv_transfer_params = Some(vllm::KvTransferParams {
+                        remote_host: "10.0.0.9".to_string(),
+                        remote_port,
+                    });
+                    let frames = read_frames(&worker, req).await;
+                    assert!(
+                        !frames.is_empty(),
+                        "{role:?} {label}: boundary port should complete"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kv_transfer_params_json_must_be_a_json_object_across_all_roles() {
+        for (role, port) in [
+            (Some(Role::Prefill), 65_251),
+            (Some(Role::Decode), 65_252),
+            (Some(Role::Encode), 65_253),
+            (None, 65_254),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    ..Config::default()
+                },
+                port,
+            );
+            for (label, payload, with_legacy) in [
+                ("malformed-word", "not-json", false),
+                ("malformed-brace", "{", false),
+                ("empty-alone", "", false),
+                ("empty-with-legacy", "", true),
+            ] {
+                let mut req = request(&format!("vw-bad-{label}"), &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some(payload.to_string());
+                if with_legacy {
+                    req.kv_transfer_params = Some(vllm::KvTransferParams {
+                        remote_host: "10.0.0.9".to_string(),
+                        remote_port: 5600,
+                    });
+                }
+                let refused = worker
+                    .generate(Request::new(req))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?} {label}: expected InvalidArgument"));
+                assert_eq!(
+                    refused.code(),
+                    Code::InvalidArgument,
+                    "{role:?} {label}: {refused:?}"
+                );
+                assert!(
+                    refused
+                        .message()
+                        .starts_with("Invalid kv_transfer_params_json: "),
+                    "{role:?} {label}: {refused:?}"
+                );
+            }
+            for (label, payload) in [
+                ("array", "[1, 2]"),
+                ("number", "42"),
+                ("null", "null"),
+                ("string", r#""str""#),
+                ("bool", "true"),
+            ] {
+                let mut req = request(&format!("vw-nonobj-{label}"), &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some(payload.to_string());
+                let refused = worker
+                    .generate(Request::new(req))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?} {label}: expected InvalidArgument"));
+                assert_eq!(
+                    refused.code(),
+                    Code::InvalidArgument,
+                    "{role:?} {label}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.message(),
+                    "kv_transfer_params_json must be a JSON object",
+                    "{role:?} {label}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kv_transfer_params_json_accepts_objects_with_arbitrary_field_types() {
+        for (role, port) in [
+            (Some(Role::Prefill), 65_255),
+            (Some(Role::Decode), 65_256),
+            (None, 65_257),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    kv_connector: crate::config::KvConnector::Nixl,
+                    ..Config::default()
+                },
+                port,
+            );
+            for (id, payload) in [
+                (
+                    "vw-obj-types",
+                    r#"{"do_remote_decode":"yes","remote_port":"bad","remote_host":123}"#,
+                ),
+                ("vw-obj-empty", "{}"),
+            ] {
+                let mut req = request(id, &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some(payload.to_string());
+                let frames = read_frames(&worker, req).await;
+                assert!(!frames.is_empty(), "{role:?} {id}: expected completion");
+                if role == Some(Role::Prefill) {
+                    let done = complete_frame(frames);
+                    assert_eq!(done.kv_transfer_params_json, None, "{id}");
+                    assert_eq!(done.kv_transfer_params, None, "{id}");
+                }
+            }
+            if role == Some(Role::Decode) {
+                for (id, legacy) in [
+                    (
+                        "vw-obj-over-emptied-legacy",
+                        vllm::KvTransferParams::default(),
+                    ),
+                    (
+                        "vw-obj-over-high-port-legacy",
+                        vllm::KvTransferParams {
+                            remote_host: "10.0.0.9".to_string(),
+                            remote_port: 65_536,
+                        },
+                    ),
+                ] {
+                    let mut req = request(id, &[1, 2, 3], false);
+                    req.kv_transfer_params_json = Some("{}".to_string());
+                    req.kv_transfer_params = Some(legacy);
+                    let frames = read_frames(&worker, req).await;
+                    assert!(
+                        !frames.is_empty(),
+                        "{id}: valid JSON takes precedence over an invalid legacy pair"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_kv_transfer_params_json_spends_no_armed_fault_or_script_capture() {
+        let (faulty, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                ..Config::default()
+            },
+            65_258,
+        );
+        faulty.ranks[0]
+            .engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 503,
+                stall: std::time::Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
+        let mut bad = request("vw-bad-before-fault", &[1, 2, 3], false);
+        bad.kv_transfer_params_json = Some("[1]".to_string());
+        let refused = faulty
+            .generate(Request::new(bad))
+            .await
+            .err()
+            .expect("invalid JSON refused before fault hook");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(
+            refused.message(),
+            "kv_transfer_params_json must be a JSON object"
+        );
+        let armed = faulty
+            .generate(Request::new(disaggregated(request(
+                "vw-hits-armed-fault",
+                &[1, 2, 3],
+                false,
+            ))))
+            .await
+            .err()
+            .expect("armed 503 fault still triggers on the next valid request");
+        assert_eq!(armed.code(), Code::Unavailable, "{armed:?}");
+
+        let (scripted, _stop) = MockScheduler::for_tests(
             Config {
                 role: Some(Role::Decode),
                 grpc_wire: SchedulerWire::Vllm,
                 ..Config::default()
             },
-            65_236,
+            65_259,
         );
-        let mut emptied = request("vw-e1", &[1, 2, 3], false);
-        emptied.kv_transfer_params = Some(vllm::KvTransferParams {
-            remote_host: String::new(),
-            remote_port: 0,
-        });
-        let refused = decode
-            .generate(Request::new(emptied))
+        script::enqueue(
+            &scripted.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let mut bad_script = request("vw-bad-script", &[7, 8], false);
+        bad_script.kv_transfer_params_json = Some("{".to_string());
+        let refused = scripted
+            .generate(Request::new(bad_script))
             .await
             .err()
-            .expect("an emptied pair, not a stream");
+            .expect("malformed JSON refused before script capture");
         assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
         assert!(
             refused
                 .message()
-                .contains("kv_transfer_params names no rendezvous (host \"\", port 0)"),
+                .starts_with("Invalid kv_transfer_params_json: "),
             "{refused:?}"
         );
-        let mut no_port = request("vw-e2", &[1, 2, 3], false);
-        no_port.kv_transfer_params = Some(vllm::KvTransferParams {
-            remote_host: "10.0.0.9".to_string(),
-            remote_port: 0,
-        });
-        let refused = decode
-            .generate(Request::new(no_port))
-            .await
-            .err()
-            .expect("no port, not a stream");
-        assert!(
-            refused.message().contains("host \"10.0.0.9\", port 0"),
-            "{refused:?}"
-        );
-        // The other half of the guard, with a port the wire's uint32 carries
-        // and an i32 would not: the refusal names it whole.
-        let mut no_host = request("vw-e4", &[1, 2, 3], false);
-        no_host.kv_transfer_params = Some(vllm::KvTransferParams {
-            remote_host: String::new(),
-            remote_port: 3_000_000_000,
-        });
-        let refused = decode
-            .generate(Request::new(no_host))
-            .await
-            .err()
-            .expect("no host, not a stream");
-        assert!(
-            refused.message().contains("host \"\", port 3000000000"),
-            "{refused:?}"
-        );
-        let (prefill, _stop) = MockScheduler::for_tests(
+        let status = script::status(&scripted.name).expect("a registered worker");
+        assert_eq!(status["hits"], 0, "{status}");
+        assert_eq!(script::asked(&scripted.name), Some(vec![]));
+
+        let frames = read_frames(
+            &scripted,
+            disaggregated(request("vw-good-script", &[7, 8], false)),
+        )
+        .await;
+        assert!(!frames.is_empty(), "queued scripted answer still served");
+        let status = script::status(&scripted.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&scripted.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-good-script");
+    }
+
+    #[tokio::test]
+    async fn invalid_legacy_kv_transfer_params_spends_no_armed_fault_or_script_capture() {
+        const EXPECTED_MSG: &str = "Invalid kv_transfer_params: remote_host must be set and remote_port must be in [1, 65535].";
+        let (faulty, _stop) = MockScheduler::for_tests(
             Config {
                 role: Some(Role::Prefill),
                 grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
                 ..Config::default()
             },
-            65_237,
+            65_268,
         );
-        let mut emptied = request("vw-e3", &[1, 2, 3], false);
-        emptied.kv_transfer_params = Some(vllm::KvTransferParams {
-            remote_host: String::new(),
-            remote_port: 0,
+        faulty.ranks[0]
+            .engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 503,
+                stall: std::time::Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("arm 503 fault");
+        let mut bad = request("vw-legacy-before-fault", &[1, 2, 3], false);
+        bad.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 65_536,
         });
-        assert!(
-            !read_frames(&prefill, emptied).await.is_empty(),
-            "the prefill side takes an emptied pair, as it takes none"
+        let refused = faulty
+            .generate(Request::new(bad))
+            .await
+            .err()
+            .expect("invalid legacy pair refused before fault hook");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(refused.message(), EXPECTED_MSG);
+
+        let mut good = request("vw-legacy-hits-fault", &[1, 2, 3], false);
+        good.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 65_535,
+        });
+        let armed = faulty
+            .generate(Request::new(good))
+            .await
+            .err()
+            .expect("armed 503 fault still triggers on the next valid request");
+        assert_eq!(armed.code(), Code::Unavailable, "{armed:?}");
+
+        let (scripted, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Decode),
+                grpc_wire: SchedulerWire::Vllm,
+                ..Config::default()
+            },
+            65_265,
         );
+        script::enqueue(
+            &scripted.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let mut bad_script = request("vw-legacy-bad-script", &[7, 8], false);
+        bad_script.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: String::new(),
+            remote_port: 5600,
+        });
+        let refused = scripted
+            .generate(Request::new(bad_script))
+            .await
+            .err()
+            .expect("invalid legacy pair refused before script capture");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(refused.message(), EXPECTED_MSG);
+        let status = script::status(&scripted.name).expect("a registered worker");
+        assert_eq!(status["hits"], 0, "{status}");
+        assert_eq!(script::asked(&scripted.name), Some(vec![]));
+
+        let mut good_script = request("vw-legacy-good-script", &[7, 8], false);
+        good_script.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 1,
+        });
+        let frames = read_frames(&scripted, good_script).await;
+        assert!(!frames.is_empty(), "queued scripted answer still served");
+        let status = script::status(&scripted.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&scripted.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-legacy-good-script");
     }
 
-    /// A prefill worker answers the prompt side's completion alone and
-    /// advertises its roles as this wire's servicer does: the KV connector
-    /// and the producer side of that handoff, the encoder-cache connector and
-    /// the consumer side of that one; a decode worker the KV consumer side
-    /// alone; an encode worker the encoder-cache producer side alone; a
-    /// regular worker none of them.
+    #[tokio::test]
+    async fn kv_transfer_entry_refusals_leave_requests_and_received_unchanged() {
+        let received_ids = |worker: &str| -> Vec<String> {
+            serde_json::to_value(crate::admin_ops::AdminOps::received(worker, 0, usize::MAX))
+                .expect("receipts serialize")
+                .as_array()
+                .expect("receipt array")
+                .iter()
+                .map(|r| {
+                    r["request_id"]
+                        .as_str()
+                        .expect("receipt request_id")
+                        .to_string()
+                })
+                .collect()
+        };
+        for (role, port) in [
+            (Some(Role::Prefill), 65_270),
+            (Some(Role::Decode), 65_271),
+            (Some(Role::Encode), 65_272),
+            (None, 65_273),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    ..Config::default()
+                },
+                port,
+            );
+            assert_eq!(worker.ops.requests(), 0, "{role:?}: starts at zero");
+            assert!(
+                received_ids(&worker.name).is_empty(),
+                "{role:?}: starts empty"
+            );
+
+            let base_request = |id: &str| {
+                let mut req = request(id, &[1, 2, 3], false);
+                if role == Some(Role::Encode) {
+                    req.ec_transfer_params_json = Some("{}".to_string());
+                    req.mm_inputs = Some(vllm::MultimodalInputs {
+                        mm_hashes: vec!["h1".to_string()],
+                        ..Default::default()
+                    });
+                }
+                req
+            };
+
+            let mut bad_legacy = base_request("vw-cnt-legacy");
+            bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+                remote_host: "10.0.0.9".to_string(),
+                remote_port: 0,
+            });
+            let err = worker
+                .generate(Request::new(bad_legacy))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{role:?}: invalid legacy pair must be refused"));
+            assert_eq!(err.code(), Code::InvalidArgument, "{role:?}: {err:?}");
+            assert_eq!(
+                err.message(),
+                "Invalid kv_transfer_params: remote_host must be set and remote_port must be in [1, 65535].",
+                "{role:?}: {err:?}"
+            );
+            assert_eq!(
+                worker.ops.requests(),
+                0,
+                "{role:?}: legacy refusal uncounted"
+            );
+            assert!(
+                received_ids(&worker.name).is_empty(),
+                "{role:?}: legacy refusal files no receipt"
+            );
+
+            let mut bad_json = base_request("vw-cnt-json");
+            bad_json.kv_transfer_params_json = Some("[1]".to_string());
+            let err = worker
+                .generate(Request::new(bad_json))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{role:?}: non-object JSON must be refused"));
+            assert_eq!(err.code(), Code::InvalidArgument, "{role:?}: {err:?}");
+            assert_eq!(
+                err.message(),
+                "kv_transfer_params_json must be a JSON object",
+                "{role:?}: {err:?}"
+            );
+            assert_eq!(worker.ops.requests(), 0, "{role:?}: JSON refusal uncounted");
+            assert!(
+                received_ids(&worker.name).is_empty(),
+                "{role:?}: JSON refusal files no receipt"
+            );
+
+            if role == Some(Role::Decode) {
+                let missing = request("vw-cnt-missing", &[1, 2, 3], false);
+                let err = worker
+                    .generate(Request::new(missing))
+                    .await
+                    .err()
+                    .expect("decode missing rendezvous refused by check_rendezvous");
+                assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+                assert!(err.message().contains("kv_transfer_params_json"), "{err:?}");
+                assert_eq!(
+                    worker.ops.requests(),
+                    1,
+                    "missing-rendezvous refusal is counted"
+                );
+                assert_eq!(
+                    received_ids(&worker.name),
+                    vec!["vw-cnt-missing".to_string()],
+                    "missing-rendezvous refusal files a receipt"
+                );
+            }
+
+            let mut valid = base_request("vw-cnt-valid");
+            if role != Some(Role::Encode) {
+                valid.kv_transfer_params_json = Some("{}".to_string());
+            }
+            let frames = read_frames(&worker, valid).await;
+            assert!(!frames.is_empty(), "{role:?}: valid request completes");
+
+            match role {
+                Some(Role::Decode) => {
+                    assert_eq!(worker.ops.requests(), 2);
+                    assert_eq!(
+                        received_ids(&worker.name),
+                        vec!["vw-cnt-missing".to_string(), "vw-cnt-valid".to_string()]
+                    );
+                }
+                Some(Role::Encode) => {
+                    assert_eq!(worker.ops.requests(), 0);
+                    assert!(received_ids(&worker.name).is_empty());
+                }
+                Some(Role::Prefill) | None => {
+                    assert_eq!(worker.ops.requests(), 1);
+                    assert_eq!(received_ids(&worker.name), vec!["vw-cnt-valid".to_string()]);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_roles_are_advertised_as_kv_role_behind_the_connector() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -1427,6 +1817,30 @@ mod tests {
             !info.supports_ec_transfer && info.ec_connector.is_empty() && info.ec_role.is_empty(),
             "a decode worker takes no part in the encoder-cache handoff"
         );
+        for (connector, want, port) in [
+            (crate::config::KvConnector::Nixl, "NixlConnector", 65_209),
+            (
+                crate::config::KvConnector::MoriIo,
+                "MoRIIOConnector",
+                65_210,
+            ),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Prefill),
+                    kv_connector: connector,
+                    ..Config::default()
+                },
+                port,
+            );
+            let info = worker
+                .get_server_info(Request::new(vllm::GetServerInfoRequest {}))
+                .await
+                .expect("info")
+                .into_inner();
+            assert_eq!(info.kv_connector, want);
+            assert_eq!(info.kv_role, "kv_producer");
+        }
         let (encode, _stop) = MockScheduler::for_tests(
             Config {
                 role: Some(Role::Encode),
@@ -1485,14 +1899,575 @@ mod tests {
         assert!(!info.supports_ec_transfer && info.ec_role.is_empty());
     }
 
-    /// An encode worker answers the encoder's completion alone, in the shape
-    /// the gateway's encode stage consumes: no output, `stop`, the prompt
-    /// ids as sent, one hash per media item under its placeholder, and one
-    /// pull-connector handle per hash naming this worker's address. A
-    /// reference's hash is a digest of the reference, so a repeated image
-    /// repeats it; a router-preprocessed batch keeps its own hashes and
-    /// loses its tensors. A request without transfer parameters or without
-    /// a media item is refused.
+    fn complete_frame(frames: Vec<GenResp>) -> vllm::GenerateComplete {
+        assert_eq!(frames.len(), 1, "expected one complete frame");
+        match frames.into_iter().next().expect("frame") {
+            GenResp::Complete(complete) => complete,
+            other @ GenResp::Chunk(_) => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    fn kv_request(id: &str, prompt: &[u32], kv_json: Option<&str>) -> vllm::GenerateRequest {
+        let mut req = request(id, prompt, false);
+        req.kv_transfer_params_json = kv_json.map(str::to_string);
+        req
+    }
+
+    #[tokio::test]
+    async fn prefill_returns_nixl_and_moriio_transfer_params_on_generate_complete() {
+        let (nixl, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::Nixl,
+                ..Config::default()
+            },
+            65_240,
+        );
+        let complete = complete_frame(
+            read_frames(
+                &nixl,
+                kv_request(
+                    "req-nixl-1",
+                    &[1, 2, 3, 4, 5],
+                    Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#),
+                ),
+            )
+            .await,
+        );
+        assert!(complete.output_ids.is_empty());
+        assert_eq!(complete.finish_reason, "stop");
+        assert_eq!(
+            (
+                complete.prompt_tokens,
+                complete.completion_tokens,
+                complete.cached_tokens
+            ),
+            (5, 0, 0)
+        );
+        let parsed: Value = serde_json::from_str(
+            complete
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("NIXL kv_transfer_params_json"),
+        )
+        .expect("valid JSON");
+        assert_eq!(
+            parsed,
+            json!({
+                "do_remote_prefill": true,
+                "do_remote_decode": false,
+                "remote_block_ids": [[1]],
+                "remote_engine_id": "grpc:65240",
+                "remote_request_id": "req-nixl-1",
+                "remote_host": "127.0.0.1",
+                "remote_port": 5600,
+                "tp_size": 1,
+                "dcp_size": 1,
+                "pp_size": 1,
+                "remote_num_tokens": 5,
+                "remote_blocks_expiry_time": Value::Null,
+                "remote_lease_extension": Value::Null,
+                "remote_registration_generation": 0,
+                "transfer_mode": "pull",
+                "remote_prefill_cached_tokens": 0,
+            })
+        );
+        assert_eq!(
+            complete.kv_transfer_params,
+            Some(vllm::KvTransferParams {
+                remote_host: "127.0.0.1".to_string(),
+                remote_port: 5600,
+            })
+        );
+
+        let (empty_host, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::Nixl,
+                host: String::new(),
+                ..Config::default()
+            },
+            65_241,
+        );
+        let empty_complete = complete_frame(
+            read_frames(
+                &empty_host,
+                kv_request(
+                    "req-nixl-no-host",
+                    &[1, 2],
+                    Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#),
+                ),
+            )
+            .await,
+        );
+        assert!(empty_complete.kv_transfer_params_json.is_some());
+        assert_eq!(empty_complete.kv_transfer_params, None);
+
+        let (moriio, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::MoriIo,
+                ..Config::default()
+            },
+            65_242,
+        );
+        let moriio_complete = complete_frame(
+            read_frames(
+                &moriio,
+                kv_request(
+                    "req-moriio-1",
+                    &[10, 20, 30],
+                    Some(
+                        r#"{"do_remote_decode":true,"do_remote_prefill":false,"transfer_id":"tx-grpc-1","remote_dp_rank":2,"remote_dp_size":4}"#,
+                    ),
+                ),
+            )
+            .await,
+        );
+        let moriio_parsed: Value = serde_json::from_str(
+            moriio_complete
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("MoRI-IO kv_transfer_params_json"),
+        )
+        .expect("valid JSON");
+        assert_eq!(
+            moriio_parsed,
+            json!({
+                "do_remote_prefill": true,
+                "do_remote_decode": false,
+                "remote_block_ids": [[1]],
+                "remote_engine_id": "grpc:65242",
+                "remote_host": "127.0.0.1",
+                "remote_handshake_port": 6301,
+                "remote_notify_port": 61005,
+                "remote_dp_rank": 2,
+                "remote_dp_rank_override": true,
+                "remote_dp_size": 4,
+                "remote_dp_size_local": 4,
+                "tp_size": 1,
+                "transfer_id": "tx-grpc-1",
+                "remote_prefill_cached_tokens": 0,
+            })
+        );
+        assert_eq!(moriio_complete.kv_transfer_params, None);
+
+        let no_tid = complete_frame(
+            read_frames(
+                &moriio,
+                kv_request(
+                    "req-moriio-no-tid",
+                    &[10, 20],
+                    Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(no_tid.kv_transfer_params_json, None);
+        assert_eq!(no_tid.kv_transfer_params, None);
+    }
+
+    #[tokio::test]
+    async fn prefill_engine_reports_real_cached_tokens_in_nixl_transfer_params() {
+        let (worker, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                role: Some(Role::Prefill),
+                prefill_engine: true,
+                kv_connector: crate::config::KvConnector::Nixl,
+                engine: engine::EngineParams {
+                    block_size: 16,
+                    prefix_cache: true,
+                    timing: engine::TimingModel::Linear {
+                        prefill_tps: 1e9,
+                        decode_base_ms: 0.0,
+                        decode_per_req_ms: 0.0,
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_243,
+        );
+        let prompt: Vec<u32> = (1..=32).collect();
+        let handoff = Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#);
+
+        let first =
+            complete_frame(read_frames(&worker, kv_request("req-cache-1", &prompt, handoff)).await);
+        assert_eq!(first.cached_tokens, 0);
+        let first_json: Value = serde_json::from_str(
+            first
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("first NIXL params"),
+        )
+        .expect("json");
+        assert_eq!(first_json["remote_num_tokens"], 32);
+        assert_eq!(first_json["remote_prefill_cached_tokens"], 0);
+
+        let second =
+            complete_frame(read_frames(&worker, kv_request("req-cache-2", &prompt, handoff)).await);
+        assert_eq!(second.cached_tokens, 16);
+        let second_json: Value = serde_json::from_str(
+            second
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("second NIXL params"),
+        )
+        .expect("json");
+        assert_eq!(second_json["remote_num_tokens"], 32);
+        assert_eq!(second_json["remote_prefill_cached_tokens"], 16);
+    }
+
+    #[tokio::test]
+    async fn prefill_engine_reports_real_cached_tokens_in_moriio_transfer_params() {
+        let (worker, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                role: Some(Role::Prefill),
+                prefill_engine: true,
+                kv_connector: crate::config::KvConnector::MoriIo,
+                engine: engine::EngineParams {
+                    block_size: 16,
+                    prefix_cache: true,
+                    timing: engine::TimingModel::Linear {
+                        prefill_tps: 1e9,
+                        decode_base_ms: 0.0,
+                        decode_per_req_ms: 0.0,
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_249,
+        );
+        let prompt: Vec<u32> = (1..=32).collect();
+
+        let first = complete_frame(
+            read_frames(
+                &worker,
+                kv_request(
+                    "req-moriio-cache-1",
+                    &prompt,
+                    Some(
+                        r#"{"do_remote_decode":true,"do_remote_prefill":false,"transfer_id":"tx-cache-1"}"#,
+                    ),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(first.cached_tokens, 0);
+        let first_json: Value = serde_json::from_str(
+            first
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("first MoRI-IO params"),
+        )
+        .expect("json");
+        assert_eq!(first_json["transfer_id"], "tx-cache-1");
+        assert_eq!(first_json["remote_prefill_cached_tokens"], 0);
+
+        let second = complete_frame(
+            read_frames(
+                &worker,
+                kv_request(
+                    "req-moriio-cache-2",
+                    &prompt,
+                    Some(
+                        r#"{"do_remote_decode":true,"do_remote_prefill":false,"transfer_id":"tx-cache-2"}"#,
+                    ),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(second.cached_tokens, 16);
+        let second_json: Value = serde_json::from_str(
+            second
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("second MoRI-IO params"),
+        )
+        .expect("json");
+        assert_eq!(second_json["transfer_id"], "tx-cache-2");
+        assert_eq!(second_json["remote_prefill_cached_tokens"], 16);
+    }
+
+    #[tokio::test]
+    async fn prefill_omits_transfer_params_when_connector_request_role_or_fault_forbids_them() {
+        let handoff = Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#);
+
+        let (mooncake, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::Mooncake,
+                ..Config::default()
+            },
+            65_244,
+        );
+        let mc =
+            complete_frame(read_frames(&mooncake, kv_request("req-mc", &[1, 2, 3], handoff)).await);
+        assert_eq!(mc.kv_transfer_params_json, None);
+        assert_eq!(mc.kv_transfer_params, None);
+
+        let (nixl, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::Nixl,
+                ..Config::default()
+            },
+            65_245,
+        );
+        for (id, payload) in [
+            ("req-false", Some(r#"{"do_remote_decode":false}"#)),
+            ("req-absent", Some(r#"{"do_remote_prefill":false}"#)),
+            ("req-none", None),
+        ] {
+            let done = complete_frame(read_frames(&nixl, kv_request(id, &[1, 2], payload)).await);
+            assert_eq!(done.kv_transfer_params_json, None, "{id}");
+            assert_eq!(done.kv_transfer_params, None, "{id}");
+        }
+
+        let mut unknown = serde_json::Map::new();
+        unknown.insert("kv_connector".to_string(), json!("LMCacheConnectorV1"));
+        nixl.overrides.patch_info(&unknown);
+        let done = complete_frame(
+            read_frames(&nixl, kv_request("req-unknown-conn", &[1, 2], handoff)).await,
+        );
+        assert_eq!(done.kv_transfer_params_json, None);
+        assert_eq!(done.kv_transfer_params, None);
+
+        let (faulty, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::Nixl,
+                ..Config::default()
+            },
+            65_246,
+        );
+        faulty.ranks[0]
+            .engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: std::time::Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error: true,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
+        let err_done =
+            complete_frame(read_frames(&faulty, kv_request("req-err", &[1, 2, 3], handoff)).await);
+        assert_eq!(err_done.finish_reason, "error");
+        assert_eq!(err_done.kv_transfer_params_json, None);
+        assert_eq!(err_done.kv_transfer_params, None);
+
+        let (decode, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Decode),
+                kv_connector: crate::config::KvConnector::Nixl,
+                output_tokens: 2,
+                ..Config::default()
+            },
+            65_247,
+        );
+        let decode_frames =
+            read_frames(&decode, kv_request("req-decode", &[1, 2, 3], handoff)).await;
+        let decode_complete = match decode_frames.into_iter().last().expect("complete") {
+            GenResp::Complete(c) => c,
+            other @ GenResp::Chunk(_) => panic!("expected Complete, got {other:?}"),
+        };
+        assert_eq!(decode_complete.kv_transfer_params_json, None);
+        assert_eq!(decode_complete.kv_transfer_params, None);
+    }
+
+    #[tokio::test]
+    async fn prefill_transfer_params_follow_admin_patch_and_server_arg_for_connector_and_engine_id()
+    {
+        let mut server_args = std::collections::BTreeMap::new();
+        server_args.insert("kv_engine_id".to_string(), "arg-engine".to_string());
+        let (worker, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                role: Some(Role::Prefill),
+                kv_connector: crate::config::KvConnector::Mooncake,
+                server_args,
+                ..Config::default()
+            },
+            65_248,
+        );
+        let handoff =
+            Some(r#"{"do_remote_decode":true,"do_remote_prefill":false,"transfer_id":"tx-patch"}"#);
+
+        let before =
+            complete_frame(read_frames(&worker, kv_request("req-p0", &[1, 2], handoff)).await);
+        assert_eq!(before.kv_transfer_params_json, None);
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("kv_connector".to_string(), json!("NixlConnector"));
+        worker.overrides.patch_info(&patch);
+        let nixl_done =
+            complete_frame(read_frames(&worker, kv_request("req-p1", &[1, 2], handoff)).await);
+        let nixl_json: Value = serde_json::from_str(
+            nixl_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("patched NIXL params"),
+        )
+        .expect("json");
+        assert_eq!(nixl_json["transfer_mode"], "pull");
+        assert_eq!(nixl_json["remote_engine_id"], "arg-engine");
+        assert_eq!(
+            nixl_done.kv_transfer_params,
+            Some(vllm::KvTransferParams {
+                remote_host: "127.0.0.1".to_string(),
+                remote_port: 5600,
+            })
+        );
+
+        patch.insert("kv_engine_id".to_string(), json!("patch-engine"));
+        worker.overrides.patch_info(&patch);
+        let id_done =
+            complete_frame(read_frames(&worker, kv_request("req-p2", &[1, 2], handoff)).await);
+        let id_json: Value = serde_json::from_str(
+            id_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("patched engine_id params"),
+        )
+        .expect("json");
+        assert_eq!(id_json["remote_engine_id"], "patch-engine");
+
+        patch.insert("kv_connector".to_string(), json!("MoRIIOConnector"));
+        patch.insert("moriio_handshake_port".to_string(), json!(7301));
+        patch.insert("moriio_notify_port".to_string(), json!(" 7302 "));
+        worker.overrides.patch_info(&patch);
+        let moriio_done =
+            complete_frame(read_frames(&worker, kv_request("req-p3", &[1, 2], handoff)).await);
+        let moriio_json: Value = serde_json::from_str(
+            moriio_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("patched MoRI-IO params"),
+        )
+        .expect("json");
+        assert_eq!(moriio_json["remote_engine_id"], "patch-engine");
+        assert_eq!(moriio_json["remote_handshake_port"], 7301);
+        assert_eq!(moriio_json["remote_notify_port"], 7302);
+        assert_eq!(moriio_json["transfer_id"], "tx-patch");
+        assert_eq!(moriio_done.kv_transfer_params, None);
+
+        patch.insert("kv_connector".to_string(), json!("NixlConnector"));
+        patch.insert("kv_engine_id".to_string(), json!(42));
+        worker.overrides.patch_info(&patch);
+        let info = worker
+            .get_server_info(Request::new(vllm::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        assert_eq!(info.kv_engine_id, "42");
+        let num_done =
+            complete_frame(read_frames(&worker, kv_request("req-p4", &[1, 2], handoff)).await);
+        let num_json: Value = serde_json::from_str(
+            num_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("numeric engine_id params"),
+        )
+        .expect("json");
+        assert_eq!(num_json["remote_engine_id"], "42");
+
+        patch.insert("kv_engine_id".to_string(), json!(""));
+        worker.overrides.patch_info(&patch);
+        let empty_done =
+            complete_frame(read_frames(&worker, kv_request("req-p5", &[1, 2], handoff)).await);
+        let empty_json: Value = serde_json::from_str(
+            empty_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("fallback engine_id params"),
+        )
+        .expect("json");
+        assert_eq!(empty_json["remote_engine_id"], "arg-engine");
+    }
+
+    #[tokio::test]
+    async fn prefill_engine_omits_transfer_params_when_aborted_via_rpc() {
+        let (worker, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                role: Some(Role::Prefill),
+                prefill_engine: true,
+                kv_connector: crate::config::KvConnector::Nixl,
+                engine: engine::EngineParams {
+                    block_size: 16,
+                    prefix_cache: true,
+                    timing: engine::TimingModel::Linear {
+                        prefill_tps: 1e9,
+                        decode_base_ms: 0.0,
+                        decode_per_req_ms: 0.0,
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_250,
+        );
+        worker.ranks[0].engine.pause();
+        worker.ranks[0]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("restarted");
+
+        let mut stream = worker
+            .generate(Request::new(kv_request(
+                "req-abort-prefill",
+                &[1, 2, 3, 4],
+                Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#),
+            )))
+            .await
+            .expect("accepted")
+            .into_inner();
+        worker.ranks[0]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("restarted");
+        assert_eq!(worker.ranks[0].engine.in_flight(), 1);
+
+        worker
+            .abort(Request::new(vllm::AbortRequest {
+                request_ids: vec!["req-abort-prefill".to_string()],
+            }))
+            .await
+            .expect("abort rpc");
+
+        let frames = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut out = Vec::new();
+            while let Some(frame) = stream.next().await {
+                out.push(frame.expect("clean frame").response.expect("response"));
+            }
+            out
+        })
+        .await
+        .expect("abort completes stream");
+        let done = complete_frame(frames);
+        assert_eq!(done.finish_reason, "abort");
+        assert_eq!(done.kv_transfer_params_json, None);
+        assert_eq!(done.kv_transfer_params, None);
+    }
+
     #[tokio::test]
     async fn an_encode_worker_answers_the_encoder_completion_with_a_handle_per_item() {
         let (encode, _stop) = MockScheduler::for_tests(
@@ -1569,8 +2544,6 @@ mod tests {
             assert!(handle["size_bytes"].as_u64().is_some_and(|size| size > 0));
         }
 
-        // A router-preprocessed batch: its hashes and placeholders stay, its
-        // tensors go, the handles follow its hashes.
         let mut req = request("vw-encode-pixels", &[4, 5], false);
         req.mm_inputs = Some(vllm::MultimodalInputs {
             pixel_values: Some(vllm::TensorData::default()),
@@ -1607,7 +2580,6 @@ mod tests {
             vec!["h1", "h2"]
         );
 
-        // Refusals: no transfer parameters, and no media item.
         let plain = request("vw-encode-plain", &[1], false);
         let status = encode
             .generate(Request::new(plain))
@@ -1632,8 +2604,6 @@ mod tests {
         );
     }
 
-    /// A configured server arg or an admin info patch lands in the field it
-    /// names, the other wires' spellings included; an unknown key is dropped.
     #[test]
     fn server_args_and_info_patches_set_the_fields_they_name() {
         let mut info = vllm::GetServerInfoResponse::default();
@@ -1684,9 +2654,6 @@ mod tests {
         );
     }
 
-    /// The admin fan-out's three RPCs on this wire call the core's answers:
-    /// the flush succeeds, a profiling run starts and stops with one trace
-    /// file in the requested directory, and a second stop is refused.
     #[tokio::test]
     async fn the_admin_fan_out_rpcs_answer_on_this_wire() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_208);
@@ -1735,9 +2702,6 @@ mod tests {
         assert!(!again.success, "a stop with no run in progress is refused");
     }
 
-    /// The served worker answers this wire's health check and names its
-    /// service on the standard health service; the other wires' checks are
-    /// unimplemented there, which is how the gateway tells the runtime.
     #[tokio::test]
     async fn the_served_worker_answers_this_wires_health_check_alone() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1791,10 +2755,6 @@ mod tests {
         assert_eq!(unknown.code(), Code::NotFound);
     }
 
-    /// A regular worker started with `--supports-vision true` reports it, and
-    /// the realistic engine keys a media item's tokens by the item's hash:
-    /// the same item is served from the cache, another item under the same
-    /// placeholder id parts the prompt at the item's first token.
     #[tokio::test]
     async fn a_media_items_tokens_are_cached_by_the_item() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -1816,15 +2776,12 @@ mod tests {
             .expect("model info")
             .into_inner();
         assert!(info.supports_vision, "the start flag's answer");
-        // A block of text, two blocks under the image token id, text again.
         let ids: Vec<u32> = (100..116).chain([9; 32]).chain(200..219).collect();
         let mut events = service
             .subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest::default()))
             .await
             .expect("subscribed")
             .into_inner();
-        // A batch as a request carries it: its hashes, its spans, the image
-        // token id it names and whether it carries pixels.
         let batch = |hashes: &[&str], spans: &[(u32, u32)], slot, pixels: bool| {
             let span = |&(offset, length)| vllm::PlaceholderRange { offset, length };
             vllm::MultimodalInputs {
@@ -1837,22 +2794,6 @@ mod tests {
         };
         let image = [(16, 32)];
         let mut cached = Vec::new();
-        // A request's batches and one token it sends by its place: 9 at 16 is
-        // the prompt as it stands. "b2" names the span twice: the hash that
-        // comes first keys it, so it is the prompt of "b". "m7" and "m8" name
-        // the image token id and send a marker first under the span, which
-        // stays as sent: the image of "b" behind another marker parts there.
-        // "o-p" and "o-q" name that marker's id for a second item over the
-        // first one's span: the marker is the second item's, and another
-        // such item parts the prompt there. "b-c" ends an item of no named
-        // id halfway under an item of "c" that names the image token id: the
-        // first keeps its tokens and the rest are the second's, the prompt
-        // of "b" for one block more. "a-x" carries a batch of hashes
-        // alone beside the pixels of "a": it keys nothing. The last five
-        // carry no tensor, as the decode side of a pair does: the hashes
-        // salt the whole prompt whether or not a span is named, and the last
-        // of them, under the hashes of "d-a1", differs from it in the first
-        // token alone.
         for (id, at, token, batches) in [
             (
                 "vw-media-a1",
@@ -1968,19 +2909,20 @@ mod tests {
         }
         let expected = [0, 64, 16, 64, 16, 16, 16, 16, 32, 64, 0, 64, 0, 64, 0].map(Some);
         assert_eq!(cached, expected);
-        // The item is in a block's key alone: the stored-block events keep
-        // the ids as sent, as the gateway's index hashes a request's. The
-        // first request's second block is the image token id sixteen times.
-        let stored = loop {
-            let batch = events.next().await.expect("an item").expect("a batch");
-            let stored = batch.events.into_iter().find_map(|event| match event.data {
-                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
-                _ => None,
-            });
-            if let Some(stored) = stored {
-                break stored;
+        let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let batch = events.next().await.expect("an item").expect("a batch");
+                let stored = batch.events.into_iter().find_map(|event| match event.data {
+                    Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                    _ => None,
+                });
+                if let Some(stored) = stored {
+                    break stored;
+                }
             }
-        };
+        })
+        .await
+        .expect("a stored batch in time");
         assert_eq!(stored.blocks[1].token_ids, [9; 16]);
     }
 
@@ -2000,16 +2942,10 @@ mod tests {
         let image = asked_with(common::Modality::Image, "http://a/1");
         assert_eq!(image, asked_with(common::Modality::Image, "http://a/1"));
         assert_ne!(image, asked_with(common::Modality::Image, "http://a/2"));
-        // The same URL under another modality asks another answer.
         assert_ne!(image, asked_with(common::Modality::Video, "http://a/1"));
-        // A record file keeps the fold of a reference, never its URL.
         assert!(!image.to_string().contains("http://"), "{image}");
     }
 
-    /// An encode worker's hash of a reference folds its hints in when it
-    /// carries some, so two differently capped copies of one URL get two
-    /// handles; a reference without hints hashes as it did before hints
-    /// existed.
     #[test]
     fn a_hinted_reference_hashes_apart_and_a_plain_one_as_before() {
         let reference = |hints: smg_grpc_client::MediaItemHints| {
@@ -2056,9 +2992,6 @@ mod tests {
         assert_eq!(reference_hash(&plain), format!("mock-{legacy:016x}"));
     }
 
-    /// A reference's per-item hints are part of what it asks: a hinted copy
-    /// of a URL keys apart from the plain one and from another hint, and the
-    /// plain one keys as it did before hints existed.
     #[test]
     fn a_hinted_reference_keys_apart_from_the_plain_copy() {
         let asked_with = |hints: smg_grpc_client::MediaItemHints| {
@@ -2110,11 +3043,6 @@ mod tests {
         );
     }
 
-    /// A constraint started at the first token and the chat template's
-    /// kwargs are part of what a request asks: each keys apart from the
-    /// request that sets neither, the start only where the request has a
-    /// constraint and the kwargs whatever their spelling; that request states
-    /// neither, as a line recorded before they were read does.
     #[test]
     fn a_first_token_grammar_and_template_kwargs_key_apart() {
         let first_token = |mut req: vllm::GenerateRequest| {
@@ -2132,7 +3060,6 @@ mod tests {
             asked(&plain),
             "a first-token grammar keys apart"
         );
-        // With no constraint the start leaves the answer alone.
         let free = request("r", &[1, 2, 3], false);
         assert_eq!(asked(&first_token(free.clone())), asked(&free));
         let kwargs = |text: &str| {
@@ -2144,7 +3071,6 @@ mod tests {
         assert_ne!(enabled, asked(&plain), "template kwargs key apart");
         assert_eq!(enabled, kwargs(r#"{ "thinking_mode": "enabled" }"#));
         assert_ne!(enabled, kwargs(r#"{"thinking_mode":"disabled"}"#));
-        // Text that does not parse keys as itself, apart from no kwargs.
         assert_ne!(kwargs(""), asked(&plain));
         let neither = asked(&plain);
         for name in [
@@ -2156,12 +3082,52 @@ mod tests {
         }
     }
 
-    /// An encode worker's completion counts each media reference under its
-    /// own modality in the admin answer, and each hash of a preprocessed
-    /// batch under the batch's; under `encode_ms_per_item` the completion
-    /// waits for them: still pending at its first poll, the media counted,
-    /// its wait the cost of each times the media counted, then out. At the
-    /// default 0 it is out at its first poll.
+    #[test]
+    fn asked_marks_refused_kv_transfer_params_without_moving_valid_keys() {
+        let plain = request("r", &[1, 2, 3], false);
+        let plain_asked = asked(&plain);
+        assert!(plain_asked.get("kv_transfer_params_refused").is_none());
+
+        let mut valid_legacy = plain.clone();
+        valid_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 5600,
+        });
+        assert_eq!(asked(&valid_legacy), plain_asked);
+
+        let mut valid_json = plain.clone();
+        valid_json.kv_transfer_params_json = Some(r#"{"do_remote_prefill":true}"#.to_string());
+        assert_eq!(asked(&valid_json), plain_asked);
+
+        let mut valid_json_over_bad_legacy = valid_json;
+        valid_json_over_bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 65_536,
+        });
+        assert_eq!(asked(&valid_json_over_bad_legacy), plain_asked);
+
+        let mut bad_legacy = plain.clone();
+        bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 65_536,
+        });
+        let bad_legacy_asked = asked(&bad_legacy);
+        assert_eq!(bad_legacy_asked["kv_transfer_params_refused"], json!(true));
+        assert_ne!(
+            script::ask_fold(&bad_legacy_asked),
+            script::ask_fold(&plain_asked)
+        );
+
+        let mut bad_json = plain;
+        bad_json.kv_transfer_params_json = Some("[1]".to_string());
+        let bad_json_asked = asked(&bad_json);
+        assert_eq!(bad_json_asked["kv_transfer_params_refused"], json!(true));
+        assert_ne!(
+            script::ask_fold(&bad_json_asked),
+            script::ask_fold(&plain_asked)
+        );
+    }
+
     #[tokio::test]
     async fn an_encode_worker_takes_its_media_at_the_cost_per_item() {
         use std::time::Duration;
