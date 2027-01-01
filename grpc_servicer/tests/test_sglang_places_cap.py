@@ -429,6 +429,30 @@ def test_default_pd_decode_caps_when_sglang_disables_radix_cache(monkeypatch, ca
         ),
         (
             {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(),
+            None,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(is_hybrid_swa=None),
+            None,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(is_compressed_kv_arch=True),
+            256,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            SimpleNamespace(is_hybrid_swa=None, is_compressed_kv_arch=True),
+            256,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
             {"disable_hybrid_swa_memory": True},
             None,
             256,

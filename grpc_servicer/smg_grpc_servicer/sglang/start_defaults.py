@@ -80,8 +80,8 @@ def _hybrid_swa_request_cap(res: Any) -> bool:
     mc = getattr(res, "_model_config", None)
     if mc is None:
         return True
-    return bool(
-        getattr(mc, "is_hybrid_swa", False) and not getattr(mc, "is_compressed_kv_arch", False)
+    return getattr(mc, "is_hybrid_swa", None) is not False and not getattr(
+        mc, "is_compressed_kv_arch", False
     )
 
 
