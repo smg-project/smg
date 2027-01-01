@@ -38,7 +38,7 @@ use crate::{
     metrics::writers::Metrics,
     registry::Generation,
     runtime::WorkerRuntime,
-    worker::ConnectionMode,
+    worker::{ConnectionMode, LoadRecord},
 };
 
 /// What a worker's stream is for.
@@ -378,6 +378,15 @@ impl<S: KvEventSink> WorkerSubscription<'_, S> {
         } else {
             liveness::on_sibling_record(member);
         }
+    }
+
+    fn note_load_record(&self, member: &Arc<dyn Worker>, load: &EngineLoad) {
+        liveness::on_load_record_contact(
+            member,
+            Arc::ptr_eq(member, self.worker),
+            load.engine_silence(),
+            load.reports_every_step(),
+        );
     }
 
     /// A failure of that connection, or no answer on it in time, carries a source. A status without
@@ -1277,7 +1286,7 @@ impl Rounds {
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
-            sub.note_record(worker);
+            sub.note_load_record(worker, load);
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
@@ -1630,7 +1639,7 @@ mod tests {
             no_health_check, BasicWorkerBuilder, LoadReaders, Script, ScriptedEngine,
             WorkerMonitor, WorkerRegistry,
         },
-        worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
+        worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerStatus, WorkerType},
     };
 
     const URL: &str = "grpc://w1:9000";
@@ -4041,6 +4050,129 @@ mod tests {
         assert_eq!(pushed[0].0, workers[1].url());
         assert_eq!(pushed[1].0, unpinned.url());
         assert_eq!(pushed[0].1, pushed[1].1);
+    }
+
+    #[tokio::test]
+    async fn primary_load_record_reporting_continued_silence_keeps_wedged_with_deferred_token_progress(
+    ) {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let build = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("register worker");
+            w
+        };
+        let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+
+        let w = build("grpc://w-primary-load-silence:9000");
+        let rt = w.runtime_state().unwrap();
+        let (fail_resume_tx, fail_thread) =
+            liveness::tests::defer_token_behind_queued_disconnect(&w);
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &w,
+            worker_url: w.url(),
+            roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                Arc::clone(&w),
+            ]))),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+            avail: &avail,
+            incarnation: AtomicU64::new(0),
+        };
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            engine_silence_ms: Some(5_000),
+            engine_reports_steps: Some(true),
+            prefill_pending_tokens: Some(156_752),
+            load_only: true,
+            ..Default::default()
+        };
+        let batch = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            load: Some(stalled_load.clone()),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        Rounds::forward_record(&sub, &batch, &stalled_load, now, now);
+
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "primary load record reporting continued silence must not clear Wedged via deferred progress"
+        );
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(!rt.transport_failure_pending());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+
+        let healthy = build("grpc://w-primary-load-healthy:9000");
+        let healthy_rt = healthy.runtime_state().unwrap();
+        let (fail_resume_tx, fail_thread) =
+            liveness::tests::defer_token_behind_queued_disconnect(&healthy);
+        let sub_healthy = WorkerSubscription {
+            worker: &healthy,
+            worker_url: healthy.url(),
+            roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                Arc::clone(&healthy),
+            ]))),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&sink),
+            wake: None,
+            avail: &avail,
+            incarnation: AtomicU64::new(0),
+        };
+        let healthy_load = EngineLoad {
+            running_requests: 1,
+            engine_silence_ms: Some(0),
+            engine_reports_steps: Some(true),
+            prefill_pending_tokens: Some(156_752),
+            load_only: true,
+            ..Default::default()
+        };
+        let healthy_batch = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            load: Some(healthy_load.clone()),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        Rounds::forward_record(&sub_healthy, &healthy_batch, &healthy_load, now, now);
+
+        assert_eq!(healthy.stall_reason(), None);
+        assert!(!healthy_rt.engine_stalled());
+        assert!(healthy.published_available());
+        assert!(healthy.is_available());
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(healthy.stall_reason(), None);
+        assert!(!healthy_rt.transport_failure_pending());
+        assert!(healthy.published_available());
+        assert!(healthy.is_available());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

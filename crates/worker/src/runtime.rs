@@ -1017,6 +1017,7 @@ pub struct WorkerRuntime {
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
+    engine_stall_gen: AtomicU64,
     deferred_wedged_clear: AtomicBool,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -1718,6 +1719,7 @@ impl WorkerRuntime {
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
+            engine_stall_gen: AtomicU64::new(0),
             deferred_wedged_clear: AtomicBool::new(false),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -2481,6 +2483,13 @@ impl WorkerRuntime {
 
     pub fn note_engine_stall(&self, stalled: bool) {
         self.engine_stalled.store(stalled, Ordering::Relaxed);
+        if stalled {
+            self.engine_stall_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn engine_stall_gen(&self) -> u64 {
+        self.engine_stall_gen.load(Ordering::Acquire)
     }
 
     pub fn engine_stalled(&self) -> bool {

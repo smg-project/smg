@@ -778,6 +778,59 @@ pub(crate) fn on_sibling_record(worker: &Arc<dyn Worker>) {
     }
 }
 
+pub(crate) fn on_load_record_contact(
+    worker: &Arc<dyn Worker>,
+    primary: bool,
+    engine_silence: Option<Duration>,
+    engine_reports_steps: bool,
+) {
+    let wedge = thresholds().1;
+    if !engine_stalled(
+        engine_silence,
+        engine_reports_steps,
+        wedge,
+        Some(wedge),
+        Duration::ZERO,
+    ) {
+        if primary {
+            on_contact(worker);
+        } else {
+            on_sibling_record(worker);
+        }
+        return;
+    }
+    let Some(rt) = worker.runtime_state() else {
+        clear_unreachable_on_contact(worker, None, || true);
+        return;
+    };
+    let contact = primary.then(|| (rt.contact_failure_seq(), now_ms()));
+    with_live_worker(&rt, worker, true, |target| {
+        let live = || BasicWorker::slot_live(worker, &rt);
+        let liveness = rt.liveness_lock();
+        if !is_of_same_engine(target, &rt) || !live() {
+            return;
+        }
+        let wedged = stall_reason_of(target, Some(&rt)) == Some(StallReason::Wedged);
+        if wedged && !is_superseded(worker) {
+            rt.note_engine_stall(true);
+            rt.set_deferred_wedged_clear(false);
+        }
+        match contact {
+            Some((seq, ms)) if !rt.note_contact_if_failure_seq(seq, ms, live) => return,
+            Some(_) => {}
+            None => rt.note_sibling_contact(),
+        }
+        if !wedged
+            && stall_reason_of(target, Some(&rt)) == Some(StallReason::Unreachable)
+            && !rt.contact_failure_active()
+        {
+            set(target, Some(&rt), None, "contact");
+            drop(liveness);
+            signal_if_demoted(target);
+        }
+    });
+}
+
 /// The engine refused the sibling's stream that the worker's records come on: the sweep vetoes the
 /// worker once it is silent, until the next record or contact.
 pub(crate) fn on_sibling_refused(worker: &Arc<dyn Worker>) {
@@ -1131,6 +1184,7 @@ pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, n
 /// Record primary-transport contact and stall recovery for a stream whose own [`EngineActivity`]
 /// was already stamped at `now_ms`.
 pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
+    let stall_gen = runtime.engine_stall_gen();
     let seq = runtime.contact_failure_seq();
     let mut ok = false;
     if !with_live_worker(runtime, worker, false, |_| {
@@ -1156,6 +1210,7 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
                 drop(liveness);
                 signal_if_demoted(target);
             }
+            Some(StallReason::Wedged) if runtime.engine_stall_gen() != stall_gen => {}
             Some(StallReason::Wedged)
                 if ok
                     || !runtime.contact_failure_active()
@@ -1491,8 +1546,8 @@ fn finish_stall(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::thread;
+pub(crate) mod tests {
+    use std::{sync::mpsc as std_mpsc, thread};
 
     use tokio::sync::mpsc;
 
@@ -7253,12 +7308,12 @@ mod tests {
             "rejected token must retain Wedged while the worker's own disconnect is queued"
         );
         assert!(
-            !w.is_available(),
-            "rejected token must not readmit worker while the worker's own disconnect is queued"
-        );
-        assert!(
             !w.published_available(),
             "rejected token must not publish availability while the worker's own disconnect is queued"
+        );
+        assert!(
+            !w.is_available(),
+            "rejected token must not readmit worker while the worker's own disconnect is queued"
         );
         assert!(!w.routing_state().eligible());
 
@@ -7266,16 +7321,72 @@ mod tests {
         fail_thread.join().unwrap();
 
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
-        assert!(!w.is_available());
         assert!(!w.published_available());
+        assert!(!w.is_available());
         assert!(rt.transport_failure_pending());
+    }
+
+    pub(crate) fn defer_token_behind_queued_disconnect(
+        w: &Arc<dyn Worker>,
+    ) -> (std_mpsc::Sender<()>, thread::JoinHandle<()>) {
+        use crate::identity::basic::tests::LIVENESS_GUARD_HOOK;
+
+        let rt = w.runtime_state().unwrap();
+        rt.set_last_contact_for_test(1);
+        rt.note_engine_stall(true);
+        w.set_stall(Some(StallReason::Wedged));
+
+        let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+        let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+        let (w_tok, rt_tok) = (Arc::clone(w), Arc::clone(&rt));
+        let token_thread = thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok_paused_tx.send(()).unwrap();
+                    tok_resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("token resumed");
+                }));
+            });
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token paused");
+
+        let (fail_paused_tx, fail_paused_rx) = std_mpsc::channel();
+        let (fail_resume_tx, fail_resume_rx) = std_mpsc::channel();
+        let w_fail = Arc::clone(w);
+        let fail_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |at| {
+                    if at == LivenessHook::FailureBeforeLivenessLock {
+                        fail_paused_tx.send(()).unwrap();
+                        fail_resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("disconnect resumed");
+                    }
+                }));
+            });
+            on_contact_failed(&w_fail, "primary transport");
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        fail_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("disconnect queued");
+
+        tok_resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+        (fail_resume_tx, fail_thread)
     }
 
     #[test]
     fn reconnect_superseding_queued_disconnect_applies_deferred_token_wedged_clear() {
-        use std::sync::mpsc as std_mpsc;
-
-        use crate::{identity::basic::tests::LIVENESS_GUARD_HOOK, worker::RuntimeType};
+        use crate::worker::RuntimeType;
 
         let build = |url: &str, engine: &str| -> Arc<dyn Worker> {
             let mut spec = WorkerSpec::new(url);
@@ -7289,59 +7400,6 @@ mod tests {
             );
             w.set_status(WorkerStatus::Ready);
             w
-        };
-
-        let defer_token_behind_queued_disconnect = |w: &Arc<dyn Worker>| {
-            let rt = w.runtime_state().unwrap();
-            rt.set_last_contact_for_test(1);
-            rt.note_engine_stall(true);
-            w.set_stall(Some(StallReason::Wedged));
-
-            let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
-            let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
-            let (w_tok, rt_tok) = (Arc::clone(w), Arc::clone(&rt));
-            let token_thread = thread::spawn(move || {
-                LIVENESS_GUARD_HOOK.with(|slot| {
-                    *slot.borrow_mut() = Some(Box::new(move || {
-                        tok_paused_tx.send(()).unwrap();
-                        tok_resume_rx
-                            .recv_timeout(Duration::from_secs(5))
-                            .expect("token resumed");
-                    }));
-                });
-                on_token_progress_on(&rt_tok, &w_tok, now_ms());
-                LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
-            });
-            tok_paused_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("token paused");
-
-            let (fail_paused_tx, fail_paused_rx) = std_mpsc::channel();
-            let (fail_resume_tx, fail_resume_rx) = std_mpsc::channel();
-            let w_fail = Arc::clone(w);
-            let fail_thread = thread::spawn(move || {
-                LIVENESS_HOOK.with(|slot| {
-                    *slot.borrow_mut() = Some(Box::new(move |at| {
-                        if at == LivenessHook::FailureBeforeLivenessLock {
-                            fail_paused_tx.send(()).unwrap();
-                            fail_resume_rx
-                                .recv_timeout(Duration::from_secs(5))
-                                .expect("disconnect resumed");
-                        }
-                    }));
-                });
-                on_contact_failed(&w_fail, "primary transport");
-                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
-            });
-            fail_paused_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("disconnect queued");
-
-            tok_resume_tx.send(()).unwrap();
-            token_thread.join().unwrap();
-            assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
-            assert!(!w.is_available());
-            (fail_resume_tx, fail_thread)
         };
 
         let w = build(
@@ -7358,8 +7416,8 @@ mod tests {
             "reconnect superseding queued disconnect must apply deferred token progress clear"
         );
         assert!(!rt.engine_stalled());
-        assert!(w.is_available());
         assert!(w.published_available());
+        assert!(w.is_available());
 
         fail_resume_tx.send(()).unwrap();
         fail_thread.join().unwrap();
@@ -7403,5 +7461,191 @@ mod tests {
             Some(StallReason::Wedged),
             "reconnect without deferred token progress must leave Wedged standing"
         );
+    }
+
+    #[test]
+    fn pushed_engine_stall_report_clears_deferred_token_wedged_clear() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-pushed-stall-clears-deferred:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        let (fail_resume_tx, fail_thread) = defer_token_behind_queued_disconnect(&w);
+
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(10)),
+            true,
+            None,
+            thresholds().1,
+        );
+        on_contact(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "pushed stall report must clear deferred token progress before reconnect"
+        );
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+    }
+
+    #[test]
+    fn delayed_token_does_not_clear_or_defer_wedged_set_by_newer_engine_stall_report() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::identity::basic::tests::LIVENESS_GUARD_HOOK;
+
+        let build = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let w = build("grpc://w-delayed-token-defer-gen:8000");
+        let rt = w.runtime_state().unwrap();
+        rt.set_last_contact_for_test(1);
+        assert!(rt.contact_age() >= thresholds().0);
+
+        let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+        let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+        let (w_tok, rt_tok) = (Arc::clone(&w), Arc::clone(&rt));
+        let token_thread = thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok_paused_tx.send(()).unwrap();
+                    tok_resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("token resumed");
+                }));
+            });
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token paused after capture");
+
+        let (fail_paused_tx, fail_paused_rx) = std_mpsc::channel();
+        let (fail_resume_tx, fail_resume_rx) = std_mpsc::channel();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |at| {
+                    if at == LivenessHook::FailureBeforeLivenessLock {
+                        fail_paused_tx.send(()).unwrap();
+                        fail_resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("disconnect resumed");
+                    }
+                }));
+            });
+            on_contact_failed(&w_fail, "primary transport");
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        fail_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("disconnect queued");
+
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(10)),
+            true,
+            None,
+            thresholds().1,
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+
+        tok_resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+
+        on_probe_passed(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "passing probe must not erase Wedged established after the delayed token"
+        );
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(!w.published_available());
+        assert!(!w.is_available());
+
+        let w_ok = build("grpc://w-delayed-token-ok-gen:8000");
+        let rt_ok = w_ok.runtime_state().unwrap();
+        let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+        let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+        let (w_tok, rt_tok) = (Arc::clone(&w_ok), Arc::clone(&rt_ok));
+        let token_thread = thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok_paused_tx.send(()).unwrap();
+                    tok_resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("token resumed");
+                }));
+            });
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token paused after capture");
+
+        on_load_report_with(
+            &w_ok,
+            0,
+            Some(Duration::from_secs(10)),
+            true,
+            None,
+            thresholds().1,
+        );
+        assert_eq!(w_ok.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt_ok.engine_stalled());
+
+        tok_resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+        assert_eq!(
+            w_ok.stall_reason(),
+            Some(StallReason::Wedged),
+            "delayed token with matching seq must not clear newer engine-stall Wedged"
+        );
+        assert!(rt_ok.engine_stalled());
+        assert!(!w_ok.published_available());
+        assert!(!w_ok.is_available());
+
+        on_token_progress_on(&rt_ok, &w_ok, now_ms());
+        assert_eq!(w_ok.stall_reason(), None);
+        assert!(!rt_ok.engine_stalled());
+        assert!(w_ok.published_available());
+        assert!(w_ok.is_available());
     }
 }
