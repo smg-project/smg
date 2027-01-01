@@ -712,10 +712,14 @@ fn store_walk_locked_restarts_on_stale_child_to_reincarnated_run() {
     let outcome = index.store_walk_locked(
         w1,
         &reincarnated_blocks,
-        Some((prefix_blocks[1].seq_hash, BlockRef { run: r1, offset: 1 })),
+        Some((
+            prefix_blocks[1].seq_hash,
+            BlockRef { run: r1, offset: 1 },
+            None,
+        )),
         &mut map1,
         &mut pending,
     );
-    assert!(matches!(outcome, Walk::Restart));
+    assert!(matches!(outcome, Walk::Restart(_)));
     assert!(pending.as_slice().is_empty());
 }
