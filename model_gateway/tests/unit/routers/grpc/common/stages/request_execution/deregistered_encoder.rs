@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -8,22 +9,29 @@ use std::{
 
 use axum::{http::StatusCode, response::Response};
 use mock_worker::{
-    config::{Config as MockConfig, SchedulerWire},
+    config::{Config as MockConfig, Role, SchedulerWire},
     grpc::serve_with_listener,
     overrides::fresh_for_port,
 };
 use openai_protocol::worker::WorkerStatus;
 use smg_grpc_client::{
+    common_proto,
+    sglang_encoder_proto::{
+        self as sglang_enc,
+        sglang_encoder_server::{SglangEncoder, SglangEncoderServer},
+    },
+    sglang_proto,
     tokenspeed_encoder::tokenspeed_encoder_proto::{
         self as enc_proto,
         token_speed_encoder_server::{TokenSpeedEncoder, TokenSpeedEncoderServer},
     },
     tokenspeed_proto::{GenerateRequest, SamplingParams, TokenizedInput},
-    TokenSpeedSchedulerClient,
+    vllm_proto, SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     model_card::ModelCard,
+    pd::prepared_input::CAPABILITY_LABEL,
     test_support::no_health_check,
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
@@ -37,7 +45,7 @@ use crate::{
     routers::{
         common::{
             pd_admission::{self, try_admit_decode, Tried},
-            placement::{PipelinePin, Placed, Stated, WireConstraint},
+            placement::{self, PipelinePin, Placed, Stated, WireConstraint},
             prefill_load::hold_unbounded,
             retry::is_retryable_response,
             snapshot::WorkerRegistry,
@@ -46,10 +54,17 @@ use crate::{
             backend_client::{BackendClient, BasicWorkerBuilder},
             client::GrpcClient,
             common::stages::{
-                cache_partition::CachePartitionDemand, encode::tests::test_rendezvous_dispatch,
-                worker_selection::WorkerSelectionMode, ContextRequirements,
+                cache_partition::CachePartitionDemand,
+                encode::{self, tests::test_rendezvous_dispatch},
+                worker_selection::WorkerSelectionMode,
+                ContextRequirements,
             },
-            context::{DispatchMetadata, EncodeWorkerAssignment, RoutingSnapshot, WorkerSelection},
+            context::{
+                DispatchMetadata, EncodeWorkerAssignment, RequestContext, RoutingSnapshot,
+                WorkerSelection,
+            },
+            multimodal::ec_push::PushEncodePlan,
+            proto_wrapper::{cleanup_mm_shm_handles, write_tokenspeed_shm_with},
             test_engine::serve_on_loopback,
             utils::error_reason_for_response,
         },
@@ -71,7 +86,9 @@ impl TokenSpeedEncoder for CountingEncoder {
     ) -> Result<tonic::Response<enc_proto::EncodeResponse>, tonic::Status> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         let _ = self.seen.send(());
-        Ok(tonic::Response::new(enc_proto::EncodeResponse::default()))
+        Ok(tonic::Response::new(enc_proto::EncodeResponse {
+            accepted: true,
+        }))
     }
 }
 
@@ -287,6 +304,20 @@ async fn run_beside<T>(
     (outcome, stepped)
 }
 
+async fn assert_encode_succeeded(watch: &mut Option<EncodeWatch>) {
+    let rx = &mut watch.as_mut().expect("encode watch present").watch;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while rx.changed().await.is_ok() {}
+    })
+    .await;
+    assert!(closed.is_ok(), "encode supervisor timed out");
+    assert!(
+        rx.borrow().is_none(),
+        "encode supervisor reported failure: {:?}",
+        *rx.borrow()
+    );
+}
+
 #[tokio::test]
 async fn a_tokenspeed_epd_request_refuses_dispatch_when_a_pending_encoder_leaves_during_decode_wait(
 ) {
@@ -393,6 +424,7 @@ async fn a_tokenspeed_epd_request_refuses_dispatch_when_a_pending_encoder_leaves
                     .expect("enc2 signal");
                 assert_eq!(enc1_hits.load(Ordering::SeqCst), 1);
                 assert_eq!(enc2_hits.load(Ordering::SeqCst), 1);
+                assert_encode_succeeded(&mut ctx.encode_watch).await;
             }
             _ => {
                 let response =
@@ -511,6 +543,7 @@ async fn a_tokenspeed_epd_retry_with_pending_encode_jobs_revalidates_encoders_wi
                 .expect("enc called")
                 .expect("enc signal");
             assert_eq!(enc_hits.load(Ordering::SeqCst), 1);
+            assert_encode_succeeded(&mut ctx.encode_watch).await;
         }
 
         drop(ctx);
@@ -518,6 +551,699 @@ async fn a_tokenspeed_epd_retry_with_pending_encode_jobs_revalidates_encoders_wi
             assert_eq!(prefill.load(), 0);
         }
         for h in [enc_srv, p_srv, d_srv] {
+            h.abort();
+        }
+    }
+}
+
+struct ShmGuard(Option<common_proto::ShmHandle>);
+
+impl Drop for ShmGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            cleanup_mm_shm_handles(&[handle]);
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; mock engine task is aborted before exit"
+)]
+async fn spawn_vllm_side() -> (String, BackendClient, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock vllm");
+    let port = listener.local_addr().expect("mock addr").port();
+    let config = Arc::new(MockConfig {
+        admin_port: None,
+        host: "127.0.0.1".to_owned(),
+        http_base_port: 0,
+        http_count: 0,
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: SchedulerWire::Vllm,
+        zmq_handshake: None,
+        zmq_count: 0,
+        zmq_start_index: 0,
+        model_id: MODEL.to_owned(),
+        tokenizer_path: MODEL.to_owned(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..MockConfig::default()
+    });
+    fresh_for_port(port);
+    let handle = tokio::spawn(serve_with_listener(config, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let client = VllmEngineClient::connect(&url)
+        .await
+        .expect("connect mock vllm");
+    (url, BackendClient::Grpc(GrpcClient::Vllm(client)), handle)
+}
+
+fn vllm_worker(url: &str, worker_type: WorkerType, window: Option<&str>) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(worker_type)
+        .runtime_type(RuntimeType::Vllm)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check());
+    if let Some(w) = window {
+        builder = builder.label("max_running_requests", w);
+    }
+    let worker = builder.build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+fn vllm_shm_plan(id: &str, handle: common_proto::ShmHandle, epd: bool) -> ExecutionPlan {
+    let req = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
+        request_id: id.to_owned(),
+        mm_inputs: Some(vllm_proto::MultimodalInputs {
+            pixel_values: Some(vllm_proto::TensorData {
+                shape: vec![16],
+                dtype: "uint8".to_owned(),
+                payload: Some(vllm_proto::tensor_data::Payload::Shm(handle)),
+            }),
+            ..Default::default()
+        }),
+        sampling_params: Some(vllm_proto::SamplingParams {
+            max_tokens: Some(4),
+            n: 1,
+            ..Default::default()
+        }),
+        stream: true,
+        ..Default::default()
+    }));
+    if epd {
+        ExecutionPlan::EncodePrefillDecode { request: req }
+    } else {
+        ExecutionPlan::PrefillDecode(req)
+    }
+}
+
+#[tokio::test]
+async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        PushEncoderRemoved,
+        AdmissionTimeout,
+        PrefillRemovedTerminal,
+        PrefillRemovedRetryable,
+    }
+
+    let _on = pd_admission::disable_for_thread(false);
+
+    for case in [
+        Case::PushEncoderRemoved,
+        Case::AdmissionTimeout,
+        Case::PrefillRemovedTerminal,
+        Case::PrefillRemovedRetryable,
+    ] {
+        let wait_limit = if case == Case::AdmissionTimeout {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(30)
+        };
+        let _wait = pd_admission::wait_for_thread(wait_limit);
+
+        let (p_url, p_client, p_srv) = spawn_vllm_side().await;
+        let (d_url, d_client, d_srv) = spawn_vllm_side().await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let enc = vllm_worker("grpc://127.0.0.1:9", WorkerType::Encode, None);
+        let prefill = vllm_worker(&p_url, WorkerType::Prefill, None);
+        let decode = vllm_worker(&d_url, WorkerType::Decode, Some("1"));
+        for w in [&enc, &prefill, &decode] {
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let is_push = case != Case::PrefillRemovedRetryable;
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            if is_push {
+                WorkerSelectionMode::EncodePrefillDecode
+            } else {
+                WorkerSelectionMode::PrefillDecode
+            },
+            None,
+        );
+        let clients = ClientSelection::Disaggregated {
+            prefill: p_client,
+            decode: d_client,
+        };
+        let mut ctx = epd_context(
+            if is_push {
+                std::slice::from_ref(&enc)
+            } else {
+                &[]
+            },
+            &prefill,
+            &decode,
+            clients,
+            0,
+        );
+        ctx.wire.runtime = RuntimeType::Vllm;
+        ctx.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: is_push.then(|| {
+                vec![EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: Arc::clone(&enc),
+                }]
+            }),
+            prefill: Arc::clone(&prefill),
+            decode: Placed::from(Arc::clone(&decode)),
+            runtime_type: RuntimeType::Vllm,
+        });
+        ctx.encode_outputs = is_push.then(|| {
+            EncodeOutputs::Push(PushEncodePlan {
+                encoder: Arc::clone(&enc),
+                destination: None,
+                fanout: None,
+            })
+        });
+
+        let handle = write_tokenspeed_shm_with(16, |buf| {
+            buf.fill(7);
+            Ok(())
+        })
+        .expect("stage shm");
+        let shm_path = Path::new("/dev/shm").join(&handle.name);
+        let _cleanup = ShmGuard(Some(handle.clone()));
+        assert!(shm_path.exists(), "{case:?}: shm must exist before run");
+
+        let Tried::Claimed(room) = try_admit_decode(&decode, 1) else {
+            panic!("decode has one room");
+        };
+        let last_attempt = case != Case::PrefillRemovedRetryable;
+        let plan = vllm_shm_plan("vllm-shm", handle, is_push);
+        let outcome = if case == Case::AdmissionTimeout {
+            let outcome = execute_plan(
+                &mut ctx,
+                plan,
+                last_attempt,
+                None,
+                GroupedDpSticky::default(),
+                &stage,
+            )
+            .await;
+            drop(room);
+            outcome
+        } else {
+            let run = execute_plan(
+                &mut ctx,
+                plan,
+                last_attempt,
+                None,
+                GroupedDpSticky::default(),
+                &stage,
+            );
+            let meanwhile = async {
+                while decode.pd_waiting_rooms() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if case == Case::PushEncoderRemoved {
+                    assert!(registry.remove_by_url(enc.url()).is_some());
+                } else {
+                    assert!(registry.remove_by_url(prefill.url()).is_some());
+                }
+                drop(room);
+            };
+            run_beside(run, meanwhile).await.0
+        };
+
+        let response = outcome.expect_err("pre-dispatch check must refuse");
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{case:?}"
+        );
+        if case == Case::PushEncoderRemoved {
+            assert_eq!(
+                error_code(&response).as_deref(),
+                Some("encode_worker_failed_to_start")
+            );
+            assert!(!is_retryable_response(&response));
+        }
+        if case == Case::PrefillRemovedRetryable {
+            assert!(is_retryable_response(&response));
+            assert!(
+                shm_path.exists(),
+                "{case:?}: retryable early return must keep SHM for the next attempt"
+            );
+        } else {
+            assert!(
+                !shm_path.exists(),
+                "{case:?}: terminal pre-dispatch return must unlink staged SHM"
+            );
+        }
+
+        drop(ctx);
+        for h in [p_srv, d_srv] {
+            h.abort();
+        }
+    }
+}
+
+struct CountingSglangEncoder {
+    hits: Arc<AtomicUsize>,
+    seen: mpsc::UnboundedSender<()>,
+}
+
+#[tonic::async_trait]
+impl SglangEncoder for CountingSglangEncoder {
+    async fn encode(
+        &self,
+        _request: tonic::Request<sglang_enc::EncodeRequest>,
+    ) -> Result<tonic::Response<sglang_enc::EncodeResponse>, tonic::Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let _ = self.seen.send(());
+        Ok(tonic::Response::new(sglang_enc::EncodeResponse::default()))
+    }
+
+    async fn send(
+        &self,
+        _request: tonic::Request<sglang_enc::SendRequest>,
+    ) -> Result<tonic::Response<sglang_enc::SendResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn scheduler_receive_url(
+        &self,
+        _request: tonic::Request<sglang_enc::SchedulerReceiveUrlRequest>,
+    ) -> Result<tonic::Response<sglang_enc::SchedulerReceiveUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+}
+
+fn sglang_prepared_cap(role: WorkerType, receive_endpoint: &str) -> String {
+    let mut cap = encode::test_capability(role, 1);
+    cap.bootstrap_host = "127.0.0.1".into();
+    cap.bootstrap_port = 8998;
+    cap.receive_endpoint = receive_endpoint.into();
+    cap.ready = true;
+    serde_json::to_string(&cap).expect("capability json")
+}
+
+fn sglang_prepared_worker(
+    url: &str,
+    role: WorkerType,
+    receive_endpoint: &str,
+    window: Option<&str>,
+) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(role)
+        .runtime_type(RuntimeType::Sglang)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .label("supports_vision", "true")
+        .label("sglang_prepared_key", "same-pd-contract")
+        .label(
+            "mm_processor",
+            if role == WorkerType::Encode {
+                "smg"
+            } else {
+                ""
+            },
+        )
+        .label("mm_media_ref_schemes", "http,https,data")
+        .label(
+            CAPABILITY_LABEL,
+            sglang_prepared_cap(role, receive_endpoint),
+        );
+    if let Some(w) = window {
+        builder = builder.label("max_running_requests", w);
+    }
+    let worker = builder.build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+async fn spawn_sglang_encoder(
+    receive_endpoint: &str,
+) -> (
+    Arc<dyn Worker>,
+    Arc<AtomicUsize>,
+    mpsc::UnboundedReceiver<()>,
+    JoinHandle<()>,
+) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (seen_tx, seen_rx) = mpsc::unbounded_channel();
+    let service = SglangEncoderServer::new(CountingSglangEncoder {
+        hits: Arc::clone(&hits),
+        seen: seen_tx,
+    });
+    let (addr, handle) = serve_on_loopback(Server::builder().add_service(service)).await;
+    let worker = sglang_prepared_worker(
+        &format!("grpc://{addr}"),
+        WorkerType::Encode,
+        receive_endpoint,
+        None,
+    );
+    (worker, hits, seen_rx, handle)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; mock engine task is aborted before exit"
+)]
+async fn spawn_sglang_side(role: Role) -> (String, BackendClient, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock sglang");
+    let port = listener.local_addr().expect("mock addr").port();
+    let config = Arc::new(MockConfig {
+        admin_port: None,
+        host: "127.0.0.1".to_owned(),
+        http_base_port: 0,
+        http_count: 0,
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: SchedulerWire::Sglang,
+        role: Some(role),
+        bootstrap_base_port: Some(8998),
+        zmq_handshake: None,
+        zmq_count: 0,
+        zmq_start_index: 0,
+        model_id: MODEL.to_owned(),
+        tokenizer_path: MODEL.to_owned(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..MockConfig::default()
+    });
+    fresh_for_port(port);
+    let handle = tokio::spawn(serve_with_listener(config, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let client = SglangSchedulerClient::connect(&url)
+        .await
+        .expect("connect mock sglang");
+    (url, BackendClient::Grpc(GrpcClient::Sglang(client)), handle)
+}
+
+fn prepared_image_and_two_videos_plan(n: u32) -> PreparedInputPlan {
+    let req = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "model": MODEL,
+            "n": n,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/img.png"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/v1.mp4"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/v2.mp4"}}
+            ]}]
+        }))
+        .expect("chat request"),
+    );
+    let ctx = RequestContext::for_chat(req, None, MODEL.into(), encode::test_components());
+    encode::plan_prepared_input(&ctx)
+        .expect("valid prepared plan")
+        .expect("media produces a prepared plan")
+}
+
+fn sglang_epd_plan(id: &str, n: u32) -> ExecutionPlan {
+    ExecutionPlan::EncodePrefillDecode {
+        request: ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
+            request_id: id.to_owned(),
+            tokenized: Some(sglang_proto::TokenizedInput {
+                original_text: "hi".to_owned(),
+                input_ids: vec![1, 2],
+            }),
+            sampling_params: Some(sglang_proto::SamplingParams {
+                max_new_tokens: Some(4),
+                n,
+                ..Default::default()
+            }),
+            disaggregated_params: Some(sglang_proto::DisaggregatedParams {
+                bootstrap_host: "127.0.0.1".to_owned(),
+                bootstrap_port: 8998,
+                bootstrap_room: 17,
+            }),
+            stream: true,
+            ..Default::default()
+        })),
+    }
+}
+
+#[tokio::test]
+async fn a_prepared_input_epd_request_ignores_unused_departed_encoder_and_fails_over_used_one() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        UnusedRemovedSingle,
+        UnusedRemovedFanout,
+        UsedRemovedSingleFailover,
+        UsedReplacedSingleFailover,
+        UsedRemovedFanoutNonRetryable,
+    }
+
+    let _on = pd_admission::disable_for_thread(false);
+    let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+    for case in [
+        Case::UnusedRemovedSingle,
+        Case::UnusedRemovedFanout,
+        Case::UsedRemovedSingleFailover,
+        Case::UsedReplacedSingleFailover,
+        Case::UsedRemovedFanoutNonRetryable,
+    ] {
+        let n = match case {
+            Case::UnusedRemovedFanout | Case::UsedRemovedFanoutNonRetryable => 2,
+            _ => 1,
+        };
+        let (enc_a, a_hits, mut a_seen, a_srv) = spawn_sglang_encoder("10.0.0.9:5000").await;
+        let (enc_b, b_hits, mut b_seen, b_srv) = spawn_sglang_encoder("10.0.0.10:5000").await;
+        let (enc_c, c_hits, _c_seen, c_srv) = spawn_sglang_encoder("10.0.0.11:5000").await;
+        let (enc_spare, _spare_hits, _spare_seen, spare_srv) =
+            spawn_sglang_encoder("10.0.0.12:5000").await;
+        let (p_url, p_client, p_srv) = spawn_sglang_side(Role::Prefill).await;
+        let (d_url, d_client, d_srv) = spawn_sglang_side(Role::Decode).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = sglang_prepared_worker(&p_url, WorkerType::Prefill, "10.0.0.9:5000", None);
+        let decode = sglang_prepared_worker(&d_url, WorkerType::Decode, "10.0.0.9:5000", Some("2"));
+        for w in [&enc_a, &enc_b, &enc_c, &enc_spare, &prefill, &decode] {
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let clients = ClientSelection::Disaggregated {
+            prefill: p_client,
+            decode: d_client,
+        };
+        let encoders = [Arc::clone(&enc_a), Arc::clone(&enc_b), Arc::clone(&enc_c)];
+        let mut ctx = epd_context(&encoders, &prefill, &decode, clients, 0);
+        ctx.wire.runtime = RuntimeType::Sglang;
+        ctx.wire.requires_media_refs = true;
+        ctx.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: Some(
+                encoders
+                    .iter()
+                    .enumerate()
+                    .map(|(item_index, worker)| EncodeWorkerAssignment {
+                        item_index,
+                        worker: Arc::clone(worker),
+                    })
+                    .collect(),
+            ),
+            prefill: Arc::clone(&prefill),
+            decode: Placed::from(Arc::clone(&decode)),
+            runtime_type: RuntimeType::Sglang,
+        });
+        ctx.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(
+            prepared_image_and_two_videos_plan(n),
+        )));
+
+        let Tried::Claimed(rooms) = try_admit_decode(&decode, 2) else {
+            panic!("decode has two rooms");
+        };
+        let last_attempt = n > 1;
+        let plan = sglang_epd_plan("sg-prep-wait", n);
+        let run = execute_plan(
+            &mut ctx,
+            plan.clone(),
+            last_attempt,
+            None,
+            GroupedDpSticky::default(),
+            &stage,
+        );
+        let meanwhile = async {
+            while decode.pd_waiting_rooms() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            match case {
+                Case::UnusedRemovedSingle | Case::UnusedRemovedFanout => {
+                    assert!(registry.remove_by_url(enc_c.url()).is_some());
+                }
+                Case::UsedRemovedSingleFailover => {
+                    assert!(registry.remove_by_url(enc_a.url()).is_some());
+                }
+                Case::UsedReplacedSingleFailover => {
+                    assert!(registry.remove_by_url(enc_a.url()).is_some());
+                    registry
+                        .register(sglang_prepared_worker(
+                            enc_a.url(),
+                            WorkerType::Encode,
+                            "10.0.0.9:5000",
+                            None,
+                        ))
+                        .expect("reregister enc_a");
+                }
+                Case::UsedRemovedFanoutNonRetryable => {
+                    assert!(registry.remove_by_url(enc_b.url()).is_some());
+                }
+            }
+            drop(rooms);
+        };
+        let (outcome, ()) = run_beside(run, meanwhile).await;
+
+        match case {
+            Case::UnusedRemovedSingle | Case::UnusedRemovedFanout => {
+                outcome.expect("unused departed encoder must not block prepared dispatch");
+                for _ in 0..(2 * n) {
+                    tokio::time::timeout(Duration::from_secs(5), a_seen.recv())
+                        .await
+                        .expect("enc_a called")
+                        .expect("enc_a signal");
+                }
+                for _ in 0..n {
+                    tokio::time::timeout(Duration::from_secs(5), b_seen.recv())
+                        .await
+                        .expect("enc_b called")
+                        .expect("enc_b signal");
+                }
+                assert_eq!(a_hits.load(Ordering::SeqCst), (2 * n) as usize, "{case:?}");
+                assert_eq!(b_hits.load(Ordering::SeqCst), n as usize, "{case:?}");
+                assert_eq!(c_hits.load(Ordering::SeqCst), 0, "{case:?}");
+                if n == 1 {
+                    assert_encode_succeeded(&mut ctx.encode_watch).await;
+                }
+            }
+            Case::UsedRemovedSingleFailover | Case::UsedReplacedSingleFailover => {
+                let response = outcome.expect_err("used stale encoder must refuse dispatch");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{case:?}"
+                );
+                assert_eq!(
+                    error_code(&response).as_deref(),
+                    Some("encode_worker_failed_to_start"),
+                    "{case:?}"
+                );
+                assert!(
+                    is_retryable_response(&response),
+                    "{case:?}: single-sample prepared request must stay retryable for encoder failover"
+                );
+                let FailedEncode(failed_url) = response
+                    .extensions()
+                    .get::<FailedEncode>()
+                    .expect("single-sample prepared refusal must attach FailedEncode");
+                assert_eq!(failed_url, enc_a.base_url(), "{case:?}");
+                assert!(
+                    matches!(ctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_))),
+                    "{case:?}: prepared plan must stay retained for retry"
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    (
+                        a_hits.load(Ordering::SeqCst),
+                        b_hits.load(Ordering::SeqCst),
+                        c_hits.load(Ordering::SeqCst),
+                    ),
+                    (0, 0, 0),
+                    "{case:?}: no encoder RPC may be sent"
+                );
+
+                // Exercise the pipeline's FailedEncode failover path: keep P/D, re-pick encoders.
+                ctx.load_guards = None;
+                ctx.pd_prefill_guard = None;
+                assert_eq!(decode.pd_admitted(), 0, "{case:?}");
+                assert_eq!(
+                    (
+                        prefill.load(),
+                        decode.load(),
+                        enc_a.load(),
+                        enc_b.load(),
+                        enc_c.load(),
+                    ),
+                    (0, 0, 0, 0, 0),
+                    "{case:?}"
+                );
+                placement::note_tried(&mut ctx.tried, failed_url);
+                if let Some(WorkerSelection::Disaggregated {
+                    decode: kept_d,
+                    encode_assignments,
+                    ..
+                }) = &mut ctx.workers
+                {
+                    *kept_d = Placed::from(Arc::clone(kept_d.worker()));
+                    *encode_assignments = None;
+                }
+                stage
+                    .reselect(&mut ctx, &plan)
+                    .await
+                    .expect("reselect must keep live P/D and pick live spare encoders");
+                let picked = ctx.workers.as_ref().expect("reselected workers");
+                assert!(Arc::ptr_eq(picked.prefill_worker().expect("p"), &prefill));
+                assert!(Arc::ptr_eq(picked.decode_worker().expect("d"), &decode));
+                let reselected = picked.encode_assignments().expect("reselected encoders");
+                assert!(!reselected.is_empty());
+                assert!(
+                    reselected
+                        .iter()
+                        .all(|a| a.worker.base_url() != enc_a.base_url()),
+                    "{case:?}: stale encoder URL must be excluded on failover"
+                );
+            }
+            Case::UsedRemovedFanoutNonRetryable => {
+                let response =
+                    outcome.expect_err("used stale encoder must refuse fan-out dispatch");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{case:?}"
+                );
+                assert_eq!(
+                    error_code(&response).as_deref(),
+                    Some("encode_worker_failed_to_start"),
+                    "{case:?}"
+                );
+                assert!(
+                    !is_retryable_response(&response),
+                    "{case:?}: multi-sample prepared fan-out must remain non-retryable"
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    (
+                        a_hits.load(Ordering::SeqCst),
+                        b_hits.load(Ordering::SeqCst),
+                        c_hits.load(Ordering::SeqCst),
+                    ),
+                    (0, 0, 0),
+                    "{case:?}: no fan-out child may dispatch when a used encoder is stale"
+                );
+                ctx.load_guards = None;
+                ctx.pd_prefill_guard = None;
+                assert_eq!(decode.pd_admitted(), 0);
+                assert_eq!(
+                    (
+                        prefill.load(),
+                        decode.load(),
+                        enc_a.load(),
+                        enc_b.load(),
+                        enc_c.load(),
+                    ),
+                    (0, 0, 0, 0, 0),
+                );
+            }
+        }
+
+        drop(ctx);
+        for h in [a_srv, b_srv, c_srv, spare_srv, p_srv, d_srv] {
             h.abort();
         }
     }

@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -46,7 +47,7 @@ use crate::{
             pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_load::{PrefillAhead, PrefillLoadGuard},
-            retry::mark_non_retryable,
+            retry::{self, mark_non_retryable},
             snapshot::WorkerRegistry,
         },
         error,
@@ -64,8 +65,9 @@ use crate::{
             },
             multimodal::ec_push::PushCleanup,
             proto_wrapper::{
-                DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
-                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
+                cleanup_generate_request_shm, DispatchBooking, FanoutStream, FirstItem,
+                PrefillTicket, ProtoEmbedRequest, ProtoGenerateRequest, ProtoGenerateResponse,
+                ProtoRequest, ProtoStream,
             },
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
@@ -239,7 +241,7 @@ const PEER_LOOKUPS: Duration = Duration::from_millis(1);
 )]
 pub(crate) fn execute_plan<'a>(
     ctx: &'a mut DispatchContext,
-    mut execution_plan: ExecutionPlan,
+    execution_plan: ExecutionPlan,
     last_attempt: bool,
     request_timeout: Option<Duration>,
     grouped_dp_sticky: GroupedDpSticky,
@@ -247,8 +249,10 @@ pub(crate) fn execute_plan<'a>(
 ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
     #[inline(always)]
     async move {
+        let mut execution_plan = PlanShm(execution_plan, last_attempt);
         if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
             if scope.has_tls() {
+                execution_plan.1 = true;
                 return Err(backend_tls_unsupported(format!(
                     "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
                 )));
@@ -271,7 +275,7 @@ pub(crate) fn execute_plan<'a>(
 
         // Admission runs before this attempt claims anything else: a request waiting in the
         // engine's queue would burn the prefill's bootstrap deadline and strand both rooms.
-        let admission = match ctx
+        let (admission, waited) = match ctx
             .workers
             .as_ref()
             .and_then(WorkerSelection::decode_worker)
@@ -286,7 +290,9 @@ pub(crate) fn execute_plan<'a>(
                 };
                 let admission =
                     pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
-                        .await?;
+                        .await;
+                let admission = admission
+                    .inspect_err(|r| execution_plan.1 |= !retry::is_retryable_response(r))?;
                 let waited = admission.as_ref().is_some_and(|claim| claim.waited);
                 if waited
                     || (ctx.attempt > 0
@@ -294,16 +300,16 @@ pub(crate) fn execute_plan<'a>(
                 {
                     pending_encoders_still_registered(
                         ctx.encode_outputs.as_ref(),
-                        ctx.workers.as_ref(),
                         selection.worker_registry(),
-                    )?;
+                    )
+                    .inspect_err(|_| execution_plan.1 = true)?;
                 }
                 if waited {
                     pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
                 }
-                admission
+                (admission, waited)
             }
-            None => None,
+            None => (None, false),
         };
 
         // Dispatch consumes the encode jobs; an early error before dispatch drops them and reclaims
@@ -403,6 +409,7 @@ pub(crate) fn execute_plan<'a>(
             input.limit_deadline(limit);
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
+        let execution_plan = execution_plan.take();
         let dispatch = async {
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
@@ -428,7 +435,8 @@ pub(crate) fn execute_plan<'a>(
                 // The disaggregated arms are boxed: their futures are over ten times the single
                 // arm's and would size every attempt's dispatch future.
                 ExecutionPlan::PrefillDecode(req) => {
-                    let prefill = require_prefill_guard(prefill_guard)?;
+                    let prefill = require_prefill_guard(prefill_guard)
+                        .inspect_err(|_| cleanup_generate_request_shm(&req))?;
                     Box::pin(execute_pd_dispatch(
                         req,
                         clients,
@@ -446,7 +454,8 @@ pub(crate) fn execute_plan<'a>(
                     .await
                 }
                 ExecutionPlan::EncodePrefillDecode { request } => {
-                    let prefill = require_prefill_guard(prefill_guard)?;
+                    let prefill = require_prefill_guard(prefill_guard)
+                        .inspect_err(|_| cleanup_generate_request_shm(&request))?;
                     Box::pin(execute_epd_dispatch(
                         request,
                         clients,
@@ -459,6 +468,7 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
+                        waited,
                     ))
                     .await
                 }
@@ -795,47 +805,97 @@ fn pair_still_registered(
     Ok(())
 }
 
-fn pending_encoders_still_registered(
-    encode: Option<&EncodeOutputs>,
-    workers: Option<&WorkerSelection>,
-    registry: &WorkerRegistry,
-) -> Result<(), Response> {
-    let gone = match encode {
-        Some(EncodeOutputs::Rendezvous { dispatch, .. }) => dispatch
-            .jobs()
-            .iter()
-            .map(PreparedEncodeJob::worker)
-            .find(|w| !registry.is_current_handle(w)),
-        Some(EncodeOutputs::Push(p)) => std::iter::once(&p.encoder)
-            .chain(
-                p.fanout
-                    .iter()
-                    .flat_map(|f| f.assignments.iter().map(|a| &a.worker)),
-            )
-            .find(|w| !registry.is_current_handle(w)),
-        Some(EncodeOutputs::PreparedInput(_)) => workers
-            .and_then(WorkerSelection::encode_assignments)
-            .into_iter()
-            .flatten()
-            .map(|a| &a.worker)
-            .find(|w| !registry.is_current_handle(w)),
-        None => None,
-    };
-    gone.map_or(Ok(()), |w| Err(deregistered_encode_response(w.as_ref())))
+struct PlanShm(ExecutionPlan, bool);
+
+impl PlanShm {
+    fn take(mut self) -> ExecutionPlan {
+        self.1 = false;
+        let empty = ExecutionPlan::EmbedBatch {
+            shared_request_id: String::new(),
+            requests: Vec::new(),
+        };
+        std::mem::replace(&mut self.0, empty)
+    }
 }
 
-fn deregistered_encode_response(worker: &dyn Worker) -> Response {
+impl Deref for PlanShm {
+    type Target = ExecutionPlan;
+    fn deref(&self) -> &ExecutionPlan {
+        &self.0
+    }
+}
+
+impl DerefMut for PlanShm {
+    fn deref_mut(&mut self) -> &mut ExecutionPlan {
+        &mut self.0
+    }
+}
+
+impl Drop for PlanShm {
+    fn drop(&mut self) {
+        if !self.1 {
+            return;
+        }
+        match &self.0 {
+            ExecutionPlan::Single(ProtoRequest::Generate(r))
+            | ExecutionPlan::PrefillDecode(r)
+            | ExecutionPlan::EncodePrefillDecode { request: r } => cleanup_generate_request_shm(r),
+            ExecutionPlan::Batch { requests, .. } => {
+                requests.iter().for_each(cleanup_generate_request_shm);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stale_encoder<'a>(
+    mut workers: impl Iterator<Item = &'a Arc<dyn Worker>>,
+    registry: Option<&WorkerRegistry>,
+    retryable: bool,
+) -> Result<(), Response> {
+    let gone = registry.and_then(|r| workers.find(|w| !r.is_current_handle(w)));
+    gone.map_or(Ok(()), |w| {
+        Err(deregistered_encode_response(w.as_ref(), retryable))
+    })
+}
+
+fn pending_encoders_still_registered(
+    encode: Option<&EncodeOutputs>,
+    registry: &WorkerRegistry,
+) -> Result<(), Response> {
+    let r = Some(registry);
+    match encode {
+        Some(EncodeOutputs::Rendezvous { dispatch, .. }) => {
+            let jobs = dispatch.jobs().iter().map(PreparedEncodeJob::worker);
+            stale_encoder(jobs, r, false)
+        }
+        Some(EncodeOutputs::Push(p)) => {
+            let rest = p
+                .fanout
+                .iter()
+                .flat_map(|f| f.assignments.iter().map(|a| &a.worker));
+            stale_encoder(std::iter::once(&p.encoder).chain(rest), r, false)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn deregistered_encode_response(worker: &dyn Worker, retryable: bool) -> Response {
     warn!(
         worker = worker.redacted_url(),
-        "Selected encode worker is no longer the live registered instance; \
-         aborting its EPD dispatch"
+        "Selected encode worker is no longer the live registered instance; aborting its EPD dispatch"
     );
     let mut response = error::service_unavailable(
         "encode_worker_failed_to_start",
         "Encode worker failed to start: selected encode worker was deregistered or replaced",
     );
     mark_error_reason(&mut response, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
-    mark_non_retryable(&mut response);
+    if retryable {
+        let failed = FailedEncode(worker.base_url().to_owned());
+        response.extensions_mut().insert(failed);
+    } else {
+        mark_non_retryable(&mut response);
+    }
     response
 }
 
@@ -892,6 +952,7 @@ pub(super) async fn execute_pd_dispatch(
                         ledger,
                         room_residue,
                         encode,
+                        None,
                         None,
                     )
                     .await
@@ -988,9 +1049,15 @@ fn launch_fanout_prepared_encodes(
     workers: &WorkerSelection,
     count: &mut CountAtSend,
     ledger: &AttemptLedger,
+    revalidate: Option<&WorkerRegistry>,
 ) -> Result<Vec<(EncodeWatch, tokio::time::Instant)>, Response> {
     let request = input.request_deadline;
-    build_fanout_prepared_encodes(subs, input, workers).map(|jobs| {
+    let jobs = build_fanout_prepared_encodes(subs, input, workers).and_then(|jobs| {
+        jobs.iter()
+            .try_for_each(|j| stale_encoder(j.encoders().iter(), revalidate, false))?;
+        Ok(jobs)
+    });
+    jobs.map(|jobs| {
         jobs.into_iter()
             .map(|job| {
                 let encoders = job.encoders();
@@ -1015,6 +1082,7 @@ async fn execute_fanout_pd(
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
     prepared: Option<PreparedInputPlan>,
+    revalidate: Option<&WorkerRegistry>,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -1024,10 +1092,12 @@ async fn execute_fanout_pd(
     );
     let child_encodes: Vec<(Option<EncodeWatch>, Option<tokio::time::Instant>)> =
         if let Some(input) = prepared {
-            launch_fanout_prepared_encodes(&mut subs, input, workers, &mut count, ledger)?
-                .into_iter()
-                .map(|(watch, deadline)| (Some(watch), Some(deadline)))
-                .collect()
+            launch_fanout_prepared_encodes(
+                &mut subs, input, workers, &mut count, ledger, revalidate,
+            )?
+            .into_iter()
+            .map(|(watch, deadline)| (Some(watch), Some(deadline)))
+            .collect()
         } else {
             vec![(encode, None); subs.len()]
         };
@@ -1112,6 +1182,7 @@ pub(super) async fn execute_epd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
+    revalidate_prepared: bool,
 ) -> Result<ExecutionResult, Response> {
     let non_retryable_encode = matches!(
         encode,
@@ -1119,6 +1190,7 @@ pub(super) async fn execute_epd_dispatch(
     );
     let single = proto_request.sampling_n() == 1;
     let streaming = proto_request.stream();
+    let revalidate_encoders = revalidate_prepared.then_some(worker_registry);
     let outcome: Result<ExecutionResult, Response> = async {
         if let Some(n) = workers
             .disaggregated_runtime_type()
@@ -1136,6 +1208,7 @@ pub(super) async fn execute_epd_dispatch(
                     None,
                     None,
                     Some(*input),
+                    revalidate_encoders,
                 )
                 .await?;
                 return Ok(attribute_pd_sides(result, workers, streaming, None));
@@ -1148,6 +1221,7 @@ pub(super) async fn execute_epd_dispatch(
             encode_watch,
             &mut prefill,
             ledger,
+            revalidate_encoders,
         )
         .await?;
         let result = execute_pd_dispatch(
@@ -1195,6 +1269,7 @@ async fn prepare_epd_attempt(
     carried: &mut Option<EncodeWatch>,
     prefill: &mut PrefillAhead,
     ledger: &AttemptLedger,
+    revalidate_encoders: Option<&WorkerRegistry>,
 ) -> Result<(Option<Vec<PushCleanup>>, Option<tokio::time::Instant>), Response> {
     match encode {
         Some(EncodeOutputs::PreparedInput(input)) => {
@@ -1209,6 +1284,7 @@ async fn prepare_epd_attempt(
                 .job(request, workers)
                 .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
             let encoders = job.encoders();
+            stale_encoder(encoders.iter(), revalidate_encoders, true)?;
             let deadline = job.deadline();
             let send = job.dispatch(prefill.share_count(), ledger.charges().clone());
             let mut watch = launch_prepared_encode(encoders, send);
@@ -4916,6 +4992,7 @@ pub(crate) mod tests {
             &mut carried,
             &mut classic_ahead(&tokenspeed_pair()),
             &AttemptLedger::default(),
+            None,
         )
         .await
         .expect("nothing to encode");
@@ -5236,6 +5313,7 @@ pub(crate) mod tests {
                 &mut carried,
                 &mut classic_ahead(&tokenspeed_pair()),
                 &AttemptLedger::default(),
+                None,
             )
             .await
             .expect("nothing to encode");
@@ -5373,9 +5451,15 @@ pub(crate) mod tests {
         let delay = Duration::from_secs(5);
         plan.limit_deadline(RequestDeadline::after(delay));
         let mut count = CountAtSend::default();
-        let mut jobs =
-            launch_fanout_prepared_encodes(&mut subs, plan.clone(), &workers, &mut count, &ledger)
-                .unwrap();
+        let mut jobs = launch_fanout_prepared_encodes(
+            &mut subs,
+            plan.clone(),
+            &workers,
+            &mut count,
+            &ledger,
+            None,
+        )
+        .unwrap();
         assert_eq!(jobs.len(), 2);
         let mut watch = None;
         let (_, at) = prepare_epd_attempt(
@@ -5385,6 +5469,7 @@ pub(crate) mod tests {
             &mut watch,
             &mut classic_ahead(&workers),
             &ledger,
+            None,
         )
         .await
         .unwrap();
@@ -5695,6 +5780,7 @@ pub(crate) mod tests {
                 &workers,
                 &mut count_one,
                 &ledger_one,
+                None,
             )
             .expect("launch fan-out encodes")
             .into_iter()
@@ -5739,6 +5825,7 @@ pub(crate) mod tests {
                 &mut carried,
                 &mut classic_ahead(&workers),
                 &ledger_two,
+                None,
             )
             .await
             .expect("prepare second request");
@@ -6146,6 +6233,7 @@ pub(crate) mod tests {
             &mut carried,
             &mut classic_ahead(&retry_workers),
             &AttemptLedger::default(),
+            None,
         )
         .await
         .expect("retry carries first attempt's encode watch");
@@ -9062,6 +9150,7 @@ pub(crate) mod tests {
             None,
             false,
             &WorkerRegistry::new(),
+            false,
         )
         .await
         else {
