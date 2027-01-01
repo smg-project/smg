@@ -449,15 +449,16 @@ fn check_warnings<'a>(
 
 #[test]
 #[traced_test]
-fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
+fn a_queue_over_the_highest_band_is_warned_once_for_each_spec_that_has_one() {
     let policies = PolicyRegistry::of_config(&RouterConfig {
         grand_central: true,
         ..RouterConfig::default()
     });
-    engine_on(&policies, queued(&["held"], &CUT, 1).1);
+    let over_stock = [r#""priority":200,"#, ""];
+    engine_on(&policies, queued(&["held"], &over_stock, 1).1);
     let workers = WorkerRegistry::new();
     let engine = policies.engine().expect("the engine of the start");
-    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let tenants = r#""auth:acme":{"max_priority":100},"*":{"max_priority":0}"#;
     let (document, stale) = queued_under(tenants, &["stale"], &CUT, 1);
     assert!(policies
         .put_pushed(engine, &workers, document, stale)
@@ -471,7 +472,7 @@ fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
     );
     for (generation, queues) in [
         (2, &[""][..]),
-        (3, &[r#""priority":0,"#, r#""priority":100,"#]),
+        (3, &[r#""priority":200,"#, r#""priority":300,"#]),
     ] {
         let (document, spec) = queued(&["held"], queues, generation);
         let put = policies.put_pushed(engine, &workers, document, spec);
@@ -492,7 +493,8 @@ fn one_warning_names_every_admission_cut_off() {
         grand_central: true,
         ..RouterConfig::default()
     });
-    engine_on(&policies, queued(&["first", "second"], &CUT, 1).1);
+    let over_stock = [r#""priority":200,"#, ""];
+    engine_on(&policies, queued(&["first", "second"], &over_stock, 1).1);
     traced_lines_assert(|lines: &[&str]| {
         let said: Vec<_> = out_of_reach(lines).collect();
         match said[..] {
@@ -515,8 +517,12 @@ fn tenant_keys(ids: &[&str]) -> Vec<TenantApiKeyEntry> {
 #[traced_test]
 fn a_cap_that_reaches_every_queue_is_not_warned() {
     for (tenants, queues) in [
+        ("", &CUT[..]),
         (r#""*":{"max_priority":100}"#, &CUT[..]),
-        (r#""auth:acme":{"max_priority":100}"#, &CUT[..]),
+        (
+            r#""auth:acme":{"max_priority":100},"*":{"max_priority":0}"#,
+            &CUT[..],
+        ),
         ("", &[r#""priority":-1,"#, ""][..]),
     ] {
         let policies = PolicyRegistry::of_config(&RouterConfig {
@@ -583,7 +589,7 @@ fn only_a_tenant_the_gateway_can_resolve_can_raise_the_band() {
 #[test]
 #[traced_test]
 fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
-    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let tenants = r#""auth:acme":{"max_priority":100},"*":{"max_priority":0}"#;
     let config = RouterConfig {
         tenant_api_keys: tenant_keys(&["other"]),
         grand_central: true,
@@ -622,7 +628,7 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
 #[tokio::test]
 #[traced_test]
 async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
-    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let tenants = r#""auth:acme":{"max_priority":100},"*":{"max_priority":0}"#;
     let config = RouterConfig {
         tenant_api_keys: tenant_keys(&["other"]),
         grand_central: true,
@@ -677,7 +683,12 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
     let workers = WorkerRegistry::new();
     let mut rows = Vec::new();
     let lowered = r#""*":{"max_priority":-100}"#;
-    for (pushed, tenants, band) in [(true, lowered, -100), (false, "", 0)] {
+    let zero_cap = r#""*":{"max_priority":0}"#;
+    for (pushed, tenants, band) in [
+        (true, lowered, -100),
+        (false, "", 200),
+        (false, zero_cap, 0),
+    ] {
         for (lower, cut) in [(band - 1, false), (band, true), (band + 1, true)] {
             let name = format!("r{}", rows.len());
             let policies = PolicyRegistry::of_config(&RouterConfig {
@@ -746,7 +757,14 @@ fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
         ("own", higher, 79, None),
         ("above_own", higher, 80, Some("above 80")),
         ("inherited", inherited, 75, Some("above 75")),
-        ("default_cap", "", 4, Some("above 4")),
+        ("uncapped_header", "", 70, Some("above 70")),
+        ("uncapped_below", "", 69, None),
+        (
+            "explicit_cap",
+            r#""*":{"max_priority":4}"#,
+            4,
+            Some("above 4"),
+        ),
         ("probe", probe, 4, Some("above 4")),
         ("below_probe", probe, 3, None),
         (
