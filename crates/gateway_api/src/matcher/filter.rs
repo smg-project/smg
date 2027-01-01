@@ -1,3 +1,5 @@
+use std::{borrow::Cow, fmt::Write as _};
+
 use http::{
     header::{HeaderName, HeaderValue},
     HeaderMap,
@@ -146,31 +148,47 @@ impl RequestRedirect {
             Some(s) => well_known_port(s),
             None => Some(listener_port),
         });
+        let port = port.filter(|&p| Some(p) != well_known_port(scheme));
         let host = self.hostname.as_deref().unwrap_or(host);
-        let formatted_host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        };
+        let bracket = host.contains(':') && !host.starts_with('[');
         let path = match &self.path {
-            Some(modifier) => modifier.apply(path, matched_prefix),
-            None => path.to_owned(),
+            Some(modifier) => Cow::Owned(modifier.apply(path, matched_prefix)),
+            None => Cow::Borrowed(path),
         };
-        let authority = match port {
-            Some(p) if Some(p) != well_known_port(scheme) => format!("{formatted_host}:{p}"),
-            _ => formatted_host,
-        };
-        match query {
-            Some(q) if !q.is_empty() => format!("{scheme}://{authority}{path}?{q}"),
-            _ => format!("{scheme}://{authority}{path}"),
+        let query = query.filter(|q| !q.is_empty());
+        let cap = scheme.len()
+            + 3
+            + host.len()
+            + if bracket { 2 } else { 0 }
+            + if port.is_some() { 6 } else { 0 }
+            + path.len()
+            + query.map_or(0, |q| 1 + q.len());
+        let mut out = String::with_capacity(cap);
+        out.push_str(scheme);
+        out.push_str("://");
+        if bracket {
+            out.push('[');
         }
+        out.push_str(host);
+        if bracket {
+            out.push(']');
+        }
+        if let Some(p) = port {
+            let _ = write!(out, ":{p}");
+        }
+        out.push_str(&path);
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(q);
+        }
+        out
     }
 }
 
 fn well_known_port(scheme: &str) -> Option<u16> {
     match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
+        s if s.eq_ignore_ascii_case("http") => Some(80),
+        s if s.eq_ignore_ascii_case("https") => Some(443),
         _ => None,
     }
 }
@@ -180,4 +198,89 @@ fn well_known_port(scheme: &str) -> Option<u16> {
 pub struct UrlRewrite {
     pub hostname: Option<String>,
     pub path: Option<PathModifier>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_location_omits_well_known_ports_case_insensitively_and_presizes_once() {
+        for (scheme, port, expected) in [
+            ("HTTP", 80, "HTTP://a.com/x"),
+            ("Http", 80, "Http://a.com/x"),
+            ("HTTPS", 443, "HTTPS://a.com/x"),
+            ("Https", 443, "Https://a.com/x"),
+            ("HTTP", 443, "HTTP://a.com:443/x"),
+            ("HTTPS", 80, "HTTPS://a.com:80/x"),
+            ("ftp", 80, "ftp://a.com:80/x"),
+            ("ftp", 443, "ftp://a.com:443/x"),
+        ] {
+            let redirect = RequestRedirect {
+                scheme: Some(scheme.to_owned()),
+                hostname: None,
+                path: None,
+                port: Some(port),
+                status_code: 301,
+            };
+            assert_eq!(
+                redirect.location("http", "a.com", 8080, "/x", None, None),
+                expected,
+                "explicit {scheme} port {port}"
+            );
+        }
+
+        // Derived port when self.scheme is uppercase and self.port is None.
+        let derived_https = RequestRedirect {
+            scheme: Some("HTTPS".to_owned()),
+            hostname: None,
+            path: None,
+            port: None,
+            status_code: 301,
+        };
+        assert_eq!(
+            derived_https.location("http", "a.com", 8080, "/x", None, None),
+            "HTTPS://a.com/x"
+        );
+        // Inherited uppercase request_scheme with matching default listener_port.
+        let inherit = RequestRedirect {
+            scheme: None,
+            hostname: Some("b.com".to_owned()),
+            path: None,
+            port: None,
+            status_code: 302,
+        };
+        assert_eq!(
+            inherit.location("HTTPS", "a.com", 443, "/x", Some("q=1"), None),
+            "HTTPS://b.com/x?q=1"
+        );
+        assert_eq!(
+            inherit.location("HTTP", "a.com", 80, "/x", Some(""), None),
+            "HTTP://b.com/x"
+        );
+
+        // IPv6 bracketing (unbracketed and already bracketed), path modifier, query, and exact capacity.
+        let plain = derived_https.location("http", "a.com", 80, "/x", None, None);
+        assert_eq!(plain, "HTTPS://a.com/x");
+        assert_eq!(plain.capacity(), plain.len());
+
+        let with_query = derived_https.location("http", "a.com", 80, "/x", Some("q=1"), None);
+        assert_eq!(with_query, "HTTPS://a.com/x?q=1");
+        assert_eq!(with_query.capacity(), with_query.len());
+
+        let ipv6_max_port = RequestRedirect {
+            scheme: Some("https".to_owned()),
+            hostname: None,
+            path: Some(PathModifier::ReplaceFullPath("/new".to_owned())),
+            port: Some(65535),
+            status_code: 308,
+        };
+        let v6_bare = ipv6_max_port.location("http", "2001:db8::1", 80, "/old", Some("k=v"), None);
+        assert_eq!(v6_bare, "https://[2001:db8::1]:65535/new?k=v");
+        assert_eq!(v6_bare.capacity(), v6_bare.len());
+
+        let v6_bracketed = ipv6_max_port.location("http", "[2001:db8::1]", 80, "/old", None, None);
+        assert_eq!(v6_bracketed, "https://[2001:db8::1]:65535/new");
+        assert_eq!(v6_bracketed.capacity(), v6_bracketed.len());
+    }
 }

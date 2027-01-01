@@ -649,14 +649,6 @@ fn a_tenant_without_its_own_cap_takes_its_priority_up_to_the_wildcard_cap() {
     assert_priority_cap(spec, "acme");
 }
 
-#[test]
-fn a_tenant_without_either_cap_takes_its_priority_up_to_the_table_default() {
-    let mut spec = bounding(r#"{"acme":{"priority":7},"*":{"priority":7}}"#);
-    spec.view.priority.default = 7;
-    assert_priority_cap(spec.clone(), "acme");
-    assert_priority_cap(spec, "*");
-}
-
 #[cfg(feature = "in-process")]
 #[test]
 fn a_priority_read_from_the_wildcard_is_not_held_to_the_entrys_own_cap() {
@@ -688,4 +680,34 @@ fn a_tenant_no_request_of_the_host_is_of_is_refused_at_the_section() {
     assert_eq!(said.as_deref(), Some(reads));
     #[cfg(feature = "in-process")]
     assert_eq!(answered(r#"{"acme":{},"*":{"max_priority":0}}"#), None);
+}
+
+#[test]
+fn a_tenant_without_any_cap_may_state_any_priority() {
+    let host = stating();
+    for default in [0, -50] {
+        let mut spec = bounding(r#"{"acme":{"priority":100},"*":{"priority":50}}"#);
+        spec.view.priority.default = default;
+        let checked = spec.validate_in(&host, &[]).err();
+        #[cfg(feature = "in-process")]
+        assert_eq!(checked, None, "default {default}");
+        #[cfg(not(feature = "in-process"))]
+        assert!(matches!(checked, Some(SpecError::NotInBuild { path, .. }) if path == "tenants"));
+    }
+
+    #[cfg(feature = "in-process")]
+    {
+        let inherited = bounding(r#"{"acme":{"max_priority":10},"*":{"priority":50}}"#);
+        assert_eq!(inherited.validate_in(&host, &[]).err(), None);
+    }
+
+    for section in [
+        r#"{"acme":{"priority":11,"max_priority":10}}"#,
+        r#"{"acme":{"priority":11},"*":{"max_priority":10}}"#,
+    ] {
+        let refused = bounding(section)
+            .validate_in(&host, &[])
+            .expect_err("over explicit cap");
+        assert_eq!(refused.field_path(), "tenants.acme.priority");
+    }
 }
