@@ -112,6 +112,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `consistent-hashing-by-header`, `consistent-hashing-by-header-no-key` | The same keyed and unkeyed ring decisions behind a binding matching the session-key header. |
 | `random`, `round-robin`, `passthrough` | A plain decision under each of those presets, which one pick of its picker decides. |
 | `least-load` | A plain decision under the `least_load` preset, which reads every worker's report. |
+| `least-load-unread` | That decision over a stating gRPC fleet whose pushed reports state unread prompt tokens, beside `least-load`. |
 | `bucket`, `pair-bucket` | A single request and a pair under the `bucket` preset: its scorer leads a pair's prefill alone. |
 | `prefix-hash` | A request with no routing key under the `prefix_hash` preset, keyed by its prompt's first 256 tokens. |
 | `manual` | A returning routing key under the `manual` preset, placed by its pin. |
