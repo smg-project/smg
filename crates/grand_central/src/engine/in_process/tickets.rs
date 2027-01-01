@@ -3275,8 +3275,8 @@ impl Tickets {
     ///   ([`Held::of_entry`]), or its host holds no requests ([`Asked::holds`], refused as at
     ///   the cap). The ticket waits the admission's or band entry's timeout, or the request's
     ///   `wait_left` if shorter.
-    /// - Under entries that age, at most one starved ticket per queue per
-    ///   `starvation_threshold_ms` goes before a new arrival of any band ([`File::starved_ahead`]).
+    /// - Under entries that age, at most one starved ticket per queue per `starvation_threshold_ms`
+    ///   goes before a new arrival of any band ([`File::maybe_starved_ahead`], which may unlock).
     /// - Under a controller, an arrival may state a number an older leader minted
     ///   ([`of_an_older_term`]) that this file does not hold. It keeps that number, so it sorts
     ///   ahead of every ticket this leader mints in its band. No other stated number is kept: a
