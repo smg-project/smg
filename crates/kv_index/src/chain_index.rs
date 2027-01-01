@@ -318,10 +318,10 @@ enum Claim {
 
 enum InRun<'b> {
     Done,
-    /// The run was not compared as it is now: look again, without its lock.
     Again,
     Continue(&'b [StoredBlock]),
     ContinueAt(&'b [StoredBlock], usize, bool),
+    MoveTo(u32, u32),
     AtCap,
 }
 
@@ -801,6 +801,15 @@ impl ChainIndex {
     #[inline]
     fn hash_at(&self, run: &Run, offset: usize) -> u64 {
         let data = run.block.load(Ordering::Relaxed) + run.base.load(Ordering::Relaxed);
+        self.arena
+            .word(data + offset as u32)
+            .load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn engine_at(&self, run_id: u32, run: &Run, offset: usize) -> u64 {
+        let data = self.slab.writer(run_id).engine.load(Ordering::Relaxed)
+            + run.base.load(Ordering::Relaxed);
         self.arena
             .word(data + offset as u32)
             .load(Ordering::Relaxed)
@@ -1384,7 +1393,7 @@ impl ChainIndex {
         }
     }
 
-    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<(), AtCap> {
+    fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let len = run.len();
         debug_assert!(at > 0 && at < len, "split inside the run: 0 < {at} < {len}");
@@ -1502,7 +1511,7 @@ impl ChainIndex {
             suffix_id,
             generation,
         );
-        Ok(())
+        Ok(suffix_id)
     }
 
     /// `NONE` where its table has a free slot, else a grown copy for `add_forward` to publish;
@@ -2081,6 +2090,7 @@ impl ChainIndex {
                             );
                             next
                         }
+                        InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
                         InRun::AtCap => Err(AtCap),
                     };
                     drop(meta);
@@ -2222,11 +2232,19 @@ impl ChainIndex {
         let current = self.holding_of(state, worker);
         let held = current.held(len);
         if held < offset {
-            if self.split_locked(run_id, meta, offset).is_err() {
+            let same_content = remaining[0].content_hash.0 == self.hash_at(run, offset);
+            let same_engine = remaining[0].seq_hash.0 == self.engine_at(run_id, run, offset);
+            let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
                 return InRun::AtCap;
-            }
+            };
             self.count_split(SplitCause::MidRunStore);
-            return InRun::Continue(remaining);
+            if suffix == GONE {
+                return InRun::Continue(remaining);
+            }
+            if same_content {
+                return InRun::MoveTo(suffix, self.slab.run(suffix).generation());
+            }
+            return InRun::ContinueAt(remaining, offset, same_engine);
         }
         let block = run.block.load(Ordering::Relaxed);
         let window = || run.snapshot_full(self.slab.writer(run_id)).0;

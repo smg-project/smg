@@ -4347,7 +4347,10 @@ fn a_mid_run_store_declined_before_or_after_its_split_credits_nothing() {
             .slab
             .next
             .store((end - left) as u32, Ordering::Relaxed);
-        let other = blocks_of(&[content(2, 0)]);
+        let other = [StoredBlock {
+            seq_hash: blocks[6].seq_hash,
+            content_hash: content(2, 0),
+        }];
         assert!(matches!(
             index.apply_stored(b, &other, Some(twins[1].seq_hash), &mut map_b),
             Err(ApplyError::ArenaCapReached { placed: 0 })
@@ -4355,6 +4358,7 @@ fn a_mid_run_store_declined_before_or_after_its_split_credits_nothing() {
         let split = index.splits_mid_run.load(Ordering::Relaxed);
         assert_eq!(split, splits, "{left} ids left");
         assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
+        assert_eq!(index.stats().landing_mismatches, 0);
         assert_eq!(index.slab.allocated(), end, "the suffix alone took an id");
         assert_eq!(index.worker_block_count(b), 4);
         assert_eq!(map_b.get(other[0].seq_hash), None);

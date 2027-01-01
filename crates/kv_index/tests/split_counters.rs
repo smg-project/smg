@@ -425,3 +425,135 @@ fn a_store_under_a_name_whose_run_went_to_another_chain_scores_nothing_there() {
         );
     }
 }
+
+#[test]
+fn a_matching_mid_run_store_reaches_its_suffix_under_a_child_key_collision() {
+    // child_key(2, 0x9f036b085644911b) == child_key(6, 7) for every random salt because the
+    // offset-mixed XOR cancels before child_key_xor is applied.
+    const COLLIDING_HEAD: u64 = 0x9f03_6b08_5644_911b;
+    const SUFFIX_HEAD: u64 = 7;
+
+    let index = ChainIndex::new();
+    let w0 = index.intern_worker("w0").expect("worker 0");
+    let w1 = index.intern_worker("w1").expect("worker 1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let mut base_contents = chain_contents(60, 8);
+    base_contents[6] = ContentHash(SUFFIX_HEAD);
+    let base = blocks_of(&base_contents);
+
+    let mut branch_contents = base_contents[..2].to_vec();
+    branch_contents.push(ContentHash(COLLIDING_HEAD));
+    branch_contents.push(content(61, 0));
+    let branch = blocks_of(&branch_contents);
+
+    index
+        .apply_stored(w0, &base, None, &mut m0)
+        .expect("w0 base");
+    index
+        .apply_stored(w0, &branch, None, &mut m0)
+        .expect("w0 colliding branch at offset 2");
+    index
+        .apply_stored(w1, &base, None, &mut m1)
+        .expect("w1 base");
+
+    let twin4 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(62, 1))[0].seq_hash,
+        content_hash: base[4].content_hash,
+    };
+    let twin5 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(63, 1))[0].seq_hash,
+        content_hash: base[5].content_hash,
+    };
+    index
+        .apply_stored(w1, &[twin4, twin5], Some(base[3].seq_hash), &mut m1)
+        .expect("w1 twins");
+    let remove_tail: Vec<_> = base[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &remove_tail, &mut m1);
+    assert_eq!(index.worker_block_count(w1), 4);
+
+    // Matching mid-run store at offset 6 whose key collides with `branch` at offset 2.
+    index
+        .apply_stored(w1, &base[6..], Some(twin5.seq_hash), &mut m1)
+        .expect("w1 matching mid-run store");
+    let stats = index.stats();
+    assert_eq!(stats.splits_by_mid_run_store, 1);
+    assert_eq!(
+        stats.runs_live, 3,
+        "prefix, colliding branch, and suffix only — no child hung under branch"
+    );
+    assert_eq!(
+        stats.blocks_live, 10,
+        "8 base + 2 branch, no duplicate suffix"
+    );
+    assert_eq!(stats.landing_mismatches, 0);
+    assert_eq!(index.worker_block_count(w1), 6);
+
+    // Removing the colliding branch must unlink it cleanly without stranding w1's suffix.
+    let remove_branch: Vec<_> = branch[2..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w0, &remove_branch, &mut m0);
+    assert_eq!(index.stats().runs_live, 2, "prefix and suffix remain");
+    assert_eq!(index.stats().blocks_live, 8);
+
+    // Filling w1's gap restores full score on `base` for both workers.
+    index
+        .apply_stored(w1, &base[4..6], Some(base[3].seq_hash), &mut m1)
+        .expect("w1 fills gap");
+    assert_eq!(
+        scores_of(&index, &base_contents),
+        BTreeMap::from([(w0, 8), (w1, 8)])
+    );
+}
+
+#[test]
+fn mid_run_divergence_counts_reused_engine_hash_as_landing_mismatch() {
+    // Base-0 run: diverging block at offset 6 reuses base[6].seq_hash with different content.
+    let mut case = PastThePrefix::new();
+    case.diverged[6].seq_hash = case.base[6].seq_hash;
+    case.diverge();
+    assert_eq!(case.index.stats().landing_mismatches, 1);
+
+    // Control: distinct seq_hash on diverging block counts no mismatch.
+    let mut clean = PastThePrefix::new();
+    clean.diverge();
+    assert_eq!(clean.index.stats().landing_mismatches, 0);
+
+    // Non-zero base run (suffix from an earlier hole split): verifies engine_at adds run.base.
+    let index = ChainIndex::new();
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let contents = chain_contents(70, 10);
+    let base = blocks_of(&contents);
+    index.apply_stored(w0, &base, None, &mut m0).expect("w0");
+    index.apply_stored(w1, &base, None, &mut m1).expect("w1");
+    // Removing block 1 from both workers splits off suffix run `base[2..10]` with run.base == 2.
+    index.apply_removed(w0, &[base[1].seq_hash], &mut m0);
+    index.apply_removed(w1, &[base[1].seq_hash], &mut m1);
+    assert_eq!(index.stats().splits_by_hole, 1);
+
+    // On suffix `base[2..10]`, leave w1 holding local 0..4 (`base[2..6]`) with twins at 4..6.
+    let twin6 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(71, 1))[0].seq_hash,
+        content_hash: base[6].content_hash,
+    };
+    let twin7 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(72, 1))[0].seq_hash,
+        content_hash: base[7].content_hash,
+    };
+    index
+        .apply_stored(w1, &[twin6, twin7], Some(base[5].seq_hash), &mut m1)
+        .expect("w1 suffix twins");
+    let tail: Vec<_> = base[6..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &tail, &mut m1);
+
+    let reused = StoredBlock {
+        seq_hash: base[8].seq_hash,
+        content_hash: content(73, 0),
+    };
+    index
+        .apply_stored(w1, &[reused], Some(twin7.seq_hash), &mut m1)
+        .expect("w1 diverges on nonzero-base suffix");
+    assert_eq!(index.stats().splits_by_mid_run_store, 1);
+    assert_eq!(index.stats().landing_mismatches, 1);
+}
