@@ -302,11 +302,8 @@ pub struct EngineHost {
     rings: Arc<KeptRings>,
     labels: Arc<labels::Labels>,
     callers: Arc<Callers>,
-    /// The room of the requests this gateway holds on a ticket under a
-    /// controller's address ([`Self::wait_place`]): fewer than its bound
-    /// on requests in flight (`RouterConfig::hold_room`). `None` where
-    /// nothing bounds them here: with that bound off, and with no
-    /// controller, where the spec's own check holds its caps under it.
+    /// Held and returning ticket permits for this gateway ([`Self::wait_place`]):
+    /// one fewer than `max_concurrent_requests` (`RouterConfig::hold_room`), or `None` when off.
     hold_room: Option<Arc<Semaphore>>,
 }
 

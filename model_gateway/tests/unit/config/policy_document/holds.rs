@@ -155,8 +155,10 @@ fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     assert_eq!(room(true, false, 1), Some(0));
     assert_eq!(room(true, true, 256), Some(0));
     assert_eq!(room(true, false, 0), None);
-    assert_eq!(room(false, false, 256), None);
-    assert_eq!(room(false, true, 256), None);
+    assert_eq!(room(false, false, 256), Some(255));
+    assert_eq!(room(false, false, 1), Some(0));
+    assert_eq!(room(false, true, 256), Some(0));
+    assert_eq!(room(false, false, 0), None);
 }
 
 #[test]

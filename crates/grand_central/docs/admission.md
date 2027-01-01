@@ -594,7 +594,9 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
   On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
-  An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
+  An oversized part under `share` below 1 skips that recheck.
+  A refused non-starved `first-fit` or `best-fit` return waits again past the queue's and scheduler's `size`, keeping its deadline and order.
+  It releases its turn quietly and wakes the order off the request path.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -1779,6 +1781,9 @@ Under `--grand-central on`, a spec that holds meets them so:
 
 - Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+
+- A standalone gateway keeps that same per-gateway limit on held and returning requests whenever `--max-concurrent-requests` is active.
+  Each held request keeps its permit across its turn until placement, so returning `first-fit` and `best-fit` turns never fill every in-flight slot.
 
 - The gateway states the tenant and passes the request's headers to the engine.
   Its engine reads the priority header named by the spec.

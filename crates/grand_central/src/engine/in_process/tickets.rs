@@ -3017,7 +3017,8 @@ impl Tickets {
                             if max_wait_micros != 0 {
                                 let terms = room.terms();
                                 let entries = room.entries();
-                                let (full, band_alone) = if put_back(id) {
+                                let by_size = !aged && entries.sizes(ticket.band);
+                                let (full, band_alone) = if put_back(id) || by_size {
                                     (false, false)
                                 } else {
                                     let held = locked.held.get(&*ticket.admission);

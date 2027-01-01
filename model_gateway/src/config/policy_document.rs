@@ -438,10 +438,9 @@ impl RouterConfig {
         Ok(())
     }
 
-    /// Under a controller the judge holds no cap against this gateway's bound, so routes keep it:
+    /// Bounds held and returning requests on a gateway so at least one in-flight permit stays free:
     /// one fewer than the bound, 0 beside the priority scheduler.
     pub(crate) fn hold_room(&self) -> Option<usize> {
-        self.grand_central_address.as_ref()?;
         if self.priority_scheduler_enabled {
             return Some(0);
         }

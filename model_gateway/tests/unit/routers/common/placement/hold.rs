@@ -938,6 +938,153 @@ async fn a_new_ticket_replaces_the_refusal_block_of_the_last() {
     assert!(reply.headers().get("x-busy").is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_standalone_gateway_bounds_held_and_returning_sized_turns_below_max_concurrent_requests()
+{
+    let sized_spec = |order: &str| -> PolicySpec {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "batch": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 10,
+                            "metrics": [{ "name": "sent.tokens" }],
+                            "reopen_at_percent": 100
+                        }]
+                    },
+                    "scheduler": {
+                        "size": 1,
+                        "retry_after_s": { "min": 3, "max": 3 },
+                        "queues": [{
+                            "priority": -100,
+                            "size": 1,
+                            "timeout_ms": 60_000,
+                            "order": order
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+        }))
+        .expect("sized standalone spec")
+    };
+
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        max_concurrent_requests: 2,
+        ..RouterConfig::default()
+    });
+    policies.set_engine(engine_under(&registry, &sized_spec("first-fit")));
+
+    let stays = ask_sized(&registry, &policies, 2, None).expect("2 tokens fit");
+    let leaves = ask_sized(&registry, &policies, 8, None).expect("8 tokens fill worker");
+
+    let h1 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies, 6, Some(&h1)).is_err());
+    let wait1 = turn(h1, &policies).expect("r1 takes the sole standalone hold_room permit");
+    drop(leaves);
+    let h1 = wait1.await.expect("r1 gets its turn");
+
+    let refill_inputs = PlacementInputs {
+        tokens: Some(&IDS[..8]),
+        ..PlacementInputs::default()
+    };
+    let refill = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        POOL,
+        None,
+        refill_inputs,
+        || caller("", 0),
+    )
+    .expect("priority 0 bypasses hold");
+    let ahead = refill.ahead(None);
+    let sent = refill.sent(ahead);
+    drop(refill);
+
+    let h2 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies, 6, Some(&h2)).is_err());
+    let mut wait2 = turn(h2, &policies).expect("r2 issued a ticket while r1 turn is out");
+    let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut wait2) else {
+        panic!("standalone hold_room must refuse r2 while r1 keeps the 1/1 permit across its turn");
+    };
+    assert_eq!(
+        read(&refusal),
+        (StatusCode::TOO_MANY_REQUESTS, HOLD_FULL_CODE, Some("1"))
+    );
+
+    assert!(ask_sized(&registry, &policies, 6, Some(&h1)).is_err());
+    assert!(
+        h1.waits(),
+        "r1 waits again on its original hold_room permit"
+    );
+    let mut wait1_again = turn(h1, &policies).expect("r1 reuses its existing permit");
+    assert!(futures::poll!(&mut wait1_again).is_pending());
+
+    drop(sent);
+    let h1 = wait1_again.await.expect("r1 wakes after worker recovers");
+    let placed = ask_sized(&registry, &policies, 6, Some(&h1)).expect("r1 places");
+    assert!(
+        turn(h1, &policies).is_none(),
+        "placement frees hold_room permit"
+    );
+    drop((placed, stays));
+
+    let policies3 = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        max_concurrent_requests: 3,
+        ..RouterConfig::default()
+    });
+    policies3.set_engine(engine_under(&registry, &sized_spec("best-fit")));
+    let stays = ask_sized(&registry, &policies3, 2, None).expect("2 tokens fit");
+    let leaves = ask_sized(&registry, &policies3, 8, None).expect("8 tokens fill");
+    let h1 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies3, 6, Some(&h1)).is_err());
+    let wait1 = turn(h1, &policies3).expect("r1 takes permit 1/2");
+    drop(leaves);
+    let h1 = wait1.await.expect("r1 gets turn");
+    let refill = select_single(
+        &registry,
+        &policies3,
+        MODEL,
+        POOL,
+        None,
+        refill_inputs,
+        || caller("", 0),
+    )
+    .expect("priority 0 passes");
+    let ahead = refill.ahead(None);
+    let sent = refill.sent(ahead);
+    drop(refill);
+
+    let h2 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies3, 6, Some(&h2)).is_err());
+    let mut wait2 = turn(h2, &policies3).expect("r2 fills queue and takes permit 2/2");
+    assert!(futures::poll!(&mut wait2).is_pending());
+
+    assert!(ask_sized(&registry, &policies3, 6, Some(&h1)).is_err());
+    assert!(
+        h1.waits(),
+        "r1 waits past full size-1 queue while keeping its 1/2 hold_room permit"
+    );
+    let mut wait1_again = turn(h1, &policies3).expect("r1 waits again without 429");
+    assert!(futures::poll!(&mut wait1_again).is_pending());
+    drop(sent);
+    let h1 = wait1_again.await.expect("r1 wakes on recovery");
+    let p1 = ask_sized(&registry, &policies3, 6, Some(&h1)).expect("r1 places");
+    assert!(turn(h1, &policies3).is_none());
+    drop((p1, stays));
+    let h2 = wait2.await.expect("r2 wakes after r1 frees room");
+    let p2 = ask_sized(&registry, &policies3, 6, Some(&h2)).expect("r2 places");
+    assert!(turn(h2, &policies3).is_none());
+    drop(p2);
+}
+
 fn held_once(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     let hold = RequestHold::default();
     assert!(ask(registry, policies, Some(&hold)).is_err());

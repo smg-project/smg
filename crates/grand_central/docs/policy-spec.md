@@ -547,6 +547,9 @@ With no controller it also refuses the admission at which the caps of the writte
 Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
 It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
+A standalone gateway enforces that same per-gateway limit on held and returning requests whenever `--max-concurrent-requests` is active.
+A non-starved returning `first-fit` or `best-fit` turn whose room closed can wait again past the queue's and scheduler's `size`, counted in `smg_policy_admission_held`.
+
 The block, with every word of every entry written.
 A value shown is the default or an example, and an empty value has no default:
 
