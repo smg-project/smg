@@ -362,6 +362,15 @@ fn pushed_nonfinite_usage_records_fail_closed_in_scored_summary_and_overload() {
             (500, 1_000),
             "active bad={bad}"
         );
+        let fallback_bad = summarize(vec![push(0, bad, Some(0.0))]);
+        assert_eq!(
+            (
+                fallback_bad.kv_usage_permille,
+                fallback_bad.active_kv_permille
+            ),
+            (1_000, 0),
+            "fallback bad={bad} with explicit active=0.0"
+        );
     }
 
     let mixed = report(vec![push(0, 0.9, None), push(1, f64::NAN, None)]);

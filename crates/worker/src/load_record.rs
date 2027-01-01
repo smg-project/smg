@@ -33,8 +33,11 @@ impl From<&common::NamedValue> for NamedValue {
     }
 }
 
-fn usage_is_finite(record: &common::EngineLoad) -> bool {
-    record.token_usage.is_finite() && record.active_token_usage.is_none_or(f64::is_finite)
+fn active_usage_is_finite(record: &common::EngineLoad) -> bool {
+    record
+        .active_token_usage
+        .unwrap_or(record.token_usage)
+        .is_finite()
 }
 
 /// A part the record left out is at the type's default and bears no mark; a reader of named values
@@ -50,7 +53,7 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
         let disagg = record.disaggregation.as_ref();
         let token_usage = usage(record.token_usage);
         Self {
-            is_placeholder: record.dp_rank_count == Some(0) || !usage_is_finite(record),
+            is_placeholder: record.dp_rank_count == Some(0) || !active_usage_is_finite(record),
             active_token_usage: record.active_token_usage.map(usage),
             num_resident_tokens: record
                 .num_resident_tokens
@@ -165,7 +168,6 @@ impl LoadRecord for common::EngineLoad {
     #[inline]
     fn dp_rank_count(&self) -> Option<u32> {
         self.dp_rank_count
-            .map(|count| if usage_is_finite(self) { count } else { 0 })
     }
 
     #[inline]
@@ -503,7 +505,7 @@ mod tests {
         assert_eq!(snapshot.prefill_queue_reqs, Some(2));
         assert_eq!(snapshot.decode_queue_reqs, Some(1));
         assert!(snapshot.is_placeholder);
-        assert_eq!(LoadRecord::dp_rank_count(&record), Some(0));
+        assert_eq!(LoadRecord::dp_rank_count(&record), Some(2));
 
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
         let round_trip: SchedulerLoadSnapshot =
@@ -553,7 +555,7 @@ mod tests {
             let snap = bad_rank.snapshot();
             assert_eq!((snap.token_usage, snap.utilization), (1.0, 1.0));
             assert!(snap.is_placeholder);
-            assert_eq!(LoadRecord::dp_rank_count(&bad_rank), Some(0));
+            assert_eq!(LoadRecord::dp_rank_count(&bad_rank), Some(1));
             let resp = WorkerLoadResponse {
                 dp_rank_count: 1,
                 loads: vec![snap],
@@ -574,7 +576,29 @@ mod tests {
             assert_eq!(snap.active_token_usage, Some(1.0));
             assert_eq!(snap.token_usage, 0.5);
             assert!(snap.is_placeholder);
-            assert_eq!(LoadRecord::dp_rank_count(&rec), Some(0));
+            assert_eq!(LoadRecord::dp_rank_count(&rec), Some(1));
+        }
+
+        for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            let explicit_active = common::EngineLoad {
+                running_requests: 0,
+                max_total_num_tokens: Some(1_000),
+                token_usage: bad,
+                active_token_usage: Some(0.0),
+                dp_rank_count: Some(1),
+                ..Default::default()
+            };
+            let snap = explicit_active.snapshot();
+            assert_eq!((snap.token_usage, snap.utilization), (1.0, 1.0));
+            assert_eq!(snap.active_token_usage, Some(0.0));
+            assert!(!snap.is_placeholder);
+            assert_eq!(LoadRecord::dp_rank_count(&explicit_active), Some(1));
+            let resp = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![snap],
+                ..Default::default()
+            };
+            assert_eq!(resp.total_active_kv_tokens(), Some(0));
         }
         let legacy = common::EngineLoad {
             token_usage: f64::NEG_INFINITY,

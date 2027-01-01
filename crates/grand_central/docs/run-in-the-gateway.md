@@ -38,7 +38,7 @@ A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
 A preset writes no `tenants` entries.
-Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default` or when `--priority-scheduler-config` lists any resolvable tenant.
 With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
 A supplied spec sets its own caps independently of the scheduler's settings.
 
@@ -362,6 +362,31 @@ A gateway that stops leaves the mesh before it drains, so its peers take its par
 In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
 The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
 A gateway cut off from that API keeps its last count, so its part can be stale.
+
+### What a mesh shares of cached prompts
+
+Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.
+A request that arrives at another gateway can then go to the worker that holds its prefix.
+
+| A request | Shared |
+|---|---|
+| Routed by its text to a single worker, as an HTTP chat | Yes, where the cache index is a tree, the default |
+| Routed by token ids: a gRPC worker, `input_ids`, the routing-tokens header | Not yet. A worker that pushes cache events tells each gateway itself |
+| Placed on a prefill-decode pair | Not yet |
+
+The start says the same in one warning.
+
+- **A late gateway:** one that joins learns a model's prompts from its first repair, keeping each prompt's peer age.
+- **Workers:** a gateway drops what it hears of a worker that it does not know, that does not serve the prompt's model, or that is host-local (ZMQ or an InferencePool).
+- **`/flush_cache`:** it empties the record of the gateway that takes the call, as under classic (cross-gateway flush propagation is tracked in #15028).
+  Its peers keep theirs, so a later peer repair or send can name the flushed worker again until peers evict or flush it.
+- **Classic gateways:** one that runs the classic policies shares with one that runs Grand Central.
+  Where a worker serves several models, the two kinds share the prompts of its first model alone.
+
+**Prompts cross the mesh.**
+A gateway sends a hash of each prompt.
+A peer that lacks the text asks another gateway, whose answer carries the prompts of that model whole.
+Without `--mesh-tls-ca-cert`, `--mesh-tls-cert` and `--mesh-tls-key` they cross the network in clear text, as between classic gateways.
 
 ## What the start refuses
 

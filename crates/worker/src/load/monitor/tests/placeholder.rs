@@ -2855,3 +2855,110 @@ async fn unpinned_single_rank_nonfinite_usage_push_republishes_as_unverified_one
     assert!(!report.loads[0].is_placeholder);
     assert_eq!(report.total_active_kv_tokens(), Some(400));
 }
+
+#[tokio::test]
+async fn nonfinite_fallback_token_usage_keeps_verified_explicit_active_token_usage() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://nonfinite-fallback-verified-active.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = test_origin();
+    let idle = common::EngineLoad {
+        running_requests: 0,
+        max_total_num_tokens: Some(1_000),
+        token_usage: f64::NAN,
+        active_token_usage: Some(0.0),
+        dp_rank_count: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &idle, t0);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("report published");
+    assert_eq!(report.loads.len(), 1);
+    assert_eq!(report.dp_rank_count, 1);
+    assert!(!report.dp_rank_count_unverified);
+    assert!(!report.loads[0].is_placeholder);
+    assert_eq!(report.loads[0].token_usage, 1.0);
+    assert_eq!(report.loads[0].active_token_usage, Some(0.0));
+    assert_eq!(report.total_active_kv_tokens(), Some(0));
+    assert_eq!(
+        report.decode_active_kv_tokens(&worker.metadata().spec),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn nonfinite_push_with_inconsistent_rank_mask_preserves_peer_rank_and_overload_veto() {
+    let (registry, monitor) = build_monitor();
+    let worker: Arc<dyn Worker> = {
+        let worker = BasicWorkerBuilder::new("grpc://nonfinite-bad-mask.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: None,
+            })
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = test_origin();
+    let rank0 = common::EngineLoad {
+        waiting_requests: 0,
+        max_total_num_tokens: Some(1_000),
+        token_usage: 0.2,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    let rank1 = common::EngineLoad {
+        waiting_requests: 12,
+        max_total_num_tokens: Some(1_000),
+        token_usage: 0.3,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &rank0, t0);
+    monitor.apply_pushed_load(&worker, 1, &rank1, t0);
+    monitor.flush_pushed();
+    assert!(worker.is_overloaded(), "rank 1 waiting requests set veto");
+
+    let inconsistent = common::EngineLoad {
+        waiting_requests: 0,
+        max_total_num_tokens: Some(1_000),
+        token_usage: f64::NAN,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b01),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &inconsistent, t0 + Duration::from_millis(50));
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("report published");
+    assert_eq!(report.loads.len(), 2, "rank 1 must not be discarded");
+    assert!(report.loads[0].is_placeholder);
+    assert_eq!(report.loads[0].token_usage, 1.0);
+    assert!(!report.loads[1].is_placeholder);
+    assert_eq!(report.loads[1].num_waiting_reqs, 12);
+    assert!(report.dp_rank_count_unverified);
+    assert_eq!(report.total_active_kv_tokens(), None);
+    assert!(
+        worker.is_overloaded(),
+        "rank 1 waiting-request overload veto must remain active"
+    );
+}

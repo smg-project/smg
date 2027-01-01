@@ -1940,7 +1940,7 @@ pub struct SchedulerLoadSnapshot {
     /// `regular`, `prefill`, `decode`, or `encode`. Set alongside `worker`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_type: Option<String>,
-    /// Filled before the rank reported its first snapshot, or when pushed usage was non-finite.
+    /// Filled before the rank reported its first snapshot, or when pushed active usage was non-finite.
     /// A legacy response without a marker keeps its original row count.
     #[serde(skip)]
     #[schemars(skip)]
@@ -2255,8 +2255,8 @@ pub trait LoadRecord {
     fn prefill_pending(&self) -> Option<u64>;
 
     /// Managed DP rank count of the sender when the record states it: `Some(n)`
-    /// with `n >= 1` for an authoritative width, `Some(0)` for an unverified
-    /// placeholder (no snapshot yet or non-finite usage), or `None` when the
+    /// with `n >= 1` for an authoritative width, `Some(0)` for a zero-filled
+    /// placeholder whose rank has no engine snapshot yet, or `None` when the
     /// sender predates the field.
     fn dp_rank_count(&self) -> Option<u32> {
         None
