@@ -552,6 +552,15 @@ impl JobHost for AppContext {
     }
 
     async fn execute(self: &Arc<Self>, job: &Job, run: &JobRun<'_>) -> Result<String, String> {
+        self.execute_with_admission(job, run, None).await
+    }
+
+    async fn execute_with_admission(
+        self: &Arc<Self>,
+        job: &Job,
+        run: &JobRun<'_>,
+        admission_id: Option<u64>,
+    ) -> Result<String, String> {
         let context = self;
         match job {
             Job::AddWorker {
@@ -581,10 +590,7 @@ impl JobHost for AppContext {
                     asker.clone(),
                 );
                 workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
-                workflow_data.host_notes.registration_epoch = context
-                    .worker_job_queue
-                    .get()
-                    .and_then(|queue| queue.active_registration_epoch(&config.url));
+                workflow_data.host_notes.registration_admission = admission_id;
                 let instance_id = engines
                     .worker_registration
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)

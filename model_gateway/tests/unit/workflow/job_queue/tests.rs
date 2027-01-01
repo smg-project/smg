@@ -3549,7 +3549,7 @@ async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
 
     enum Starter {
         ApiPost,
-        Discovery,
+        Discovery(WorkerRegistrationMode),
     }
     enum MidDeleteAction {
         None,
@@ -3568,8 +3568,15 @@ async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
             MidDeleteAction::None,
         ),
         (
-            "discovery single worker",
-            Starter::Discovery,
+            "discovery create-only single worker",
+            Starter::Discovery(WorkerRegistrationMode::CreateOnly),
+            json!({}),
+            "",
+            MidDeleteAction::None,
+        ),
+        (
+            "discovery upsert single worker",
+            Starter::Discovery(WorkerRegistrationMode::Upsert),
             json!({}),
             "",
             MidDeleteAction::None,
@@ -3625,12 +3632,12 @@ async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
                 let posted = service.create_worker(WorkerSpec::new(base.as_str())).await;
                 posted.expect("the POST is accepted").worker_id
             }
-            Starter::Discovery => {
+            Starter::Discovery(mode) => {
                 let id = context.worker_registry.reserve_id_for_url(&base);
                 let queued = queue
                     .add_worker(
                         WorkerSpec::new(base.as_str()),
-                        WorkerRegistrationMode::CreateOnly,
+                        mode,
                         WorkerJobAsker::Discovery,
                     )
                     .await;
@@ -3798,6 +3805,137 @@ async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
                 context.worker_registry.get_url_by_id(&id),
                 None,
                 "{case}: deleted id must be unbound"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delete_keeps_a_later_startup_registration_that_overtakes_an_in_flight_post() {
+    use http::StatusCode;
+    use serde_json::json;
+    use smg_worker::registry::WorkerOrigin;
+    use tokio::{sync::Notify, time::timeout};
+
+    use crate::{
+        app_context::testing::live_app_context, workflow::steps::shared::registration_hold,
+    };
+
+    for startup_before_delete in [false, true] {
+        let case = format!("startup_before_delete={startup_before_delete}");
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue is set");
+        let (base, _turned) = engine_whose_server_info_turns(
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, json!({})),
+        )
+        .await;
+
+        let post_hold = registration_hold::place(&base);
+        let service = &context.worker_service;
+        let id = service
+            .create_worker(WorkerSpec::new(base.as_str()))
+            .await
+            .expect("the POST is accepted")
+            .worker_id;
+        timeout(Duration::from_secs(30), post_hold.reached.notified())
+            .await
+            .expect("the POST reaches its registry step");
+
+        let startup_job = || Job::AddWorker {
+            config: Box::new(WorkerSpec::new(base.as_str())),
+            registration_mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
+        };
+        let startup_hold = if startup_before_delete {
+            let hold = registration_hold::place(&base);
+            queue
+                .submit(startup_job())
+                .await
+                .expect("startup upsert is submitted before DELETE");
+            timeout(Duration::from_secs(30), hold.reached.notified())
+                .await
+                .expect("startup upsert reaches its registry step");
+            Some(hold)
+        } else {
+            None
+        };
+        assert!(
+            context.worker_registry.get(&id).is_none(),
+            "{case}: neither registration has published a worker yet"
+        );
+
+        let delete_hold = registration_hold::place(&format!("cancel:{}", id.as_str()));
+        let overtake_mid_delete = async {
+            timeout(Duration::from_secs(30), delete_hold.reached.notified())
+                .await
+                .expect("the DELETE passes its initial worker read before cancellation");
+            let startup_registered = Arc::new(Notify::new());
+            let notify = Arc::clone(&startup_registered);
+            registration_hold::on_after_register(&base, move || notify.notify_one());
+            if let Some(hold) = startup_hold {
+                hold.release.notify_one();
+            } else {
+                queue
+                    .submit(startup_job())
+                    .await
+                    .expect("startup upsert is submitted after DELETE began");
+            }
+            timeout(Duration::from_secs(30), startup_registered.notified())
+                .await
+                .expect("startup upsert registers under the reserved id");
+            post_hold.release.notify_one();
+            wait_for_the_jobs_at(&context, &base).await;
+            assert!(
+                !queue.has_registration_in_flight(&base),
+                "{case}: both registrations ended before cancellation ran"
+            );
+            assert_eq!(
+                context.worker_registry.origin_of(&id),
+                Some(WorkerOrigin::Local),
+                "{case}: startup worker stands under the reserved id"
+            );
+            delete_hold.release.notify_one();
+        };
+        let (deleted, ()) = tokio::join!(service.delete_worker(id.as_str()), overtake_mid_delete);
+        assert!(deleted.is_ok(), "{case}: {deleted:?}");
+
+        wait_for_the_jobs_at(&context, &base).await;
+        if startup_before_delete {
+            assert_eq!(
+                standing_at(&context, &base),
+                Vec::<String>::new(),
+                "{case}: DELETE must remove the startup worker that was already active"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_none(),
+                "{case}: worker under the deleted id must be removed"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id),
+                None,
+                "{case}: deleted id must be unbound"
+            );
+        } else {
+            assert_eq!(
+                standing_at(&context, &base),
+                vec![base.clone()],
+                "{case}: DELETE must keep the later startup worker"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_some(),
+                "{case}: later startup worker under the id must stay alive"
+            );
+            assert_eq!(
+                context.worker_registry.origin_of(&id),
+                Some(WorkerOrigin::Local),
+                "{case}: later startup worker origin must stay Local"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id).as_deref(),
+                Some(base.as_str()),
+                "{case}: later startup worker id must stay bound"
             );
         }
     }

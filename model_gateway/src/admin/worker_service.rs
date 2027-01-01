@@ -966,14 +966,17 @@ impl WorkerService {
         let mut in_flight = false;
         // Watch before the worker lookup so a registration acquiring this id and ending mid-read
         // is not missed, without mistaking a later worker adopting a reserved id for it.
-        let acquisition_watch = job_queue.active_registration_epoch(&url).and_then(|epoch| {
-            job_queue.host().and_then(|context| {
-                context
-                    .workflow_engines
-                    .get()
-                    .map(|engines| engines.watch_acquisition(&worker_id, epoch))
-            })
-        });
+        let active = job_queue.active_registration_ids(&url);
+        let acquisition_watch = (!active.is_empty())
+            .then_some(active)
+            .and_then(|admissions| {
+                job_queue.host().and_then(|context| {
+                    context
+                        .workflow_engines
+                        .get()
+                        .map(|engines| engines.watch_acquisition(&worker_id, admissions))
+                })
+            });
         let mut has_worker = self.worker_registry.get(&worker_id).is_some();
         if !has_worker {
             #[cfg(test)]

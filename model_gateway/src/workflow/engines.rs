@@ -46,7 +46,7 @@ pub type WasmRegistrationEngine =
 pub type WasmRemovalEngine =
     WorkflowEngine<WasmRemovalWorkflowData, InMemoryStore<WasmRemovalWorkflowData>>;
 
-type AcquisitionWaiters = Mutex<HashMap<WorkerId, Vec<(u64, Arc<AtomicBool>)>>>;
+type AcquisitionWaiters = Mutex<HashMap<WorkerId, Vec<(Vec<u64>, Arc<AtomicBool>)>>>;
 
 pub(crate) struct AcquisitionWatch {
     waiters: Arc<AcquisitionWaiters>,
@@ -139,13 +139,17 @@ impl WorkflowEngines {
         engines
     }
 
-    pub(crate) fn watch_acquisition(&self, worker_id: &WorkerId, epoch: u64) -> AcquisitionWatch {
+    pub(crate) fn watch_acquisition(
+        &self,
+        worker_id: &WorkerId,
+        admissions: Vec<u64>,
+    ) -> AcquisitionWatch {
         let acquired = Arc::new(AtomicBool::new(false));
         self.acquisitions
             .lock()
             .entry(worker_id.clone())
             .or_default()
-            .push((epoch, Arc::clone(&acquired)));
+            .push((admissions, Arc::clone(&acquired)));
         AcquisitionWatch {
             waiters: Arc::clone(&self.acquisitions),
             worker_id: worker_id.clone(),
@@ -155,10 +159,10 @@ impl WorkflowEngines {
 
     /// Called only once `worker_id`'s worker is in the registry: a watch placed after this call
     /// misses the flag and relies on its own worker lookup to find that worker.
-    pub(crate) fn note_acquired(&self, worker_id: &WorkerId, epoch: u64) {
+    pub(crate) fn note_acquired(&self, worker_id: &WorkerId, admission: u64) {
         if let Some(waiters) = self.acquisitions.lock().get(worker_id) {
-            for (watched_epoch, flag) in waiters {
-                if *watched_epoch == epoch {
+            for (watched, flag) in waiters {
+                if watched.contains(&admission) {
                     flag.store(true, Ordering::Release);
                 }
             }

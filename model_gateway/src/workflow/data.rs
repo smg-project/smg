@@ -61,7 +61,7 @@ pub trait WorkerRegistrationData: WorkflowData {
         None
     }
 
-    fn registration_epoch(&self) -> Option<u64> {
+    fn registration_admission(&self) -> Option<u64> {
         None
     }
 }
@@ -71,7 +71,7 @@ pub trait WorkerRegistrationData: WorkflowData {
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
     pub registered_ids: Arc<Mutex<Vec<WorkerId>>>,
-    pub registration_epoch: Option<u64>,
+    pub registration_admission: Option<u64>,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -111,8 +111,8 @@ impl WorkerRegistrationData for WorkerWorkflowData {
         Some(&self.host_notes.registered_ids)
     }
 
-    fn registration_epoch(&self) -> Option<u64> {
-        self.host_notes.registration_epoch
+    fn registration_admission(&self) -> Option<u64> {
+        self.host_notes.registration_admission
     }
 }
 

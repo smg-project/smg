@@ -56,6 +56,15 @@ pub trait JobHost: Send + Sync + 'static {
     /// Runs the job to its end.
     async fn execute(self: &Arc<Self>, job: &Self::Job, run: &JobRun<'_>)
         -> Result<String, String>;
+    /// Runs the job to its end with its registration admission id when the job is a registration.
+    async fn execute_with_admission(
+        self: &Arc<Self>,
+        job: &Self::Job,
+        run: &JobRun<'_>,
+        _admission_id: Option<u64>,
+    ) -> Result<String, String> {
+        self.execute(job, run).await
+    }
     /// The id whose cancel mark the job owns, if any.
     fn mark_id(&self, _job: &Self::Job) -> Option<WorkerId> {
         None
@@ -94,17 +103,28 @@ impl Default for JobQueueConfig {
     }
 }
 
-static NEXT_REGISTRATION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_REGISTRATION_ADMISSION: AtomicU64 = AtomicU64::new(1);
 
-type ActiveRegistrations = DashMap<String, (usize, u64)>;
+#[derive(Default)]
+struct ActiveKey {
+    admissions: Vec<u64>,
+    unclaimed: Option<u64>,
+}
 
-fn count_active_registration(active_registrations: &ActiveRegistrations, key: &str) {
-    match active_registrations.entry(key.to_string()) {
-        Entry::Occupied(mut active) => active.get_mut().0 += 1,
-        Entry::Vacant(slot) => {
-            slot.insert((1, NEXT_REGISTRATION_EPOCH.fetch_add(1, Ordering::Relaxed)));
-        }
+type ActiveRegistrations = DashMap<String, ActiveKey>;
+
+fn admit_registration(
+    active_registrations: &ActiveRegistrations,
+    key: &str,
+    store_unclaimed: bool,
+) -> u64 {
+    let id = NEXT_REGISTRATION_ADMISSION.fetch_add(1, Ordering::Relaxed);
+    let mut active = active_registrations.entry(key.to_string()).or_default();
+    active.admissions.push(id);
+    if store_unclaimed {
+        active.unclaimed = Some(id);
     }
+    id
 }
 
 /// Queues jobs for a host and tracks their status and outcomes.
@@ -128,20 +148,27 @@ pub struct JobQueue<H: JobHost> {
 struct ActiveRegGuard {
     active_registrations: Arc<ActiveRegistrations>,
     key: String,
+    id: u64,
 }
 
 impl ActiveRegGuard {
     fn acquire(active_registrations: &Arc<ActiveRegistrations>, key: &str) -> Self {
-        count_active_registration(active_registrations, key);
-        Self::of_claim(active_registrations, key)
-    }
-
-    /// Takes over the count that [`JobQueue::place_claim`] raised.
-    fn of_claim(active_registrations: &Arc<ActiveRegistrations>, key: &str) -> Self {
+        let id = admit_registration(active_registrations, key, false);
         Self {
             active_registrations: Arc::clone(active_registrations),
             key: key.to_string(),
+            id,
         }
+    }
+
+    /// Takes over the admission that [`JobQueue::place_claim`] placed.
+    fn of_claim(active_registrations: &Arc<ActiveRegistrations>, key: &str) -> Option<Self> {
+        let id = active_registrations.get_mut(key)?.unclaimed.take()?;
+        Some(Self {
+            active_registrations: Arc::clone(active_registrations),
+            key: key.to_string(),
+            id,
+        })
     }
 }
 
@@ -149,10 +176,12 @@ impl Drop for ActiveRegGuard {
     fn drop(&mut self) {
         let key = std::mem::take(&mut self.key);
         if let Entry::Occupied(mut active) = self.active_registrations.entry(key) {
-            if active.get().0 <= 1 {
+            let entry = active.get_mut();
+            if let Some(pos) = entry.admissions.iter().position(|&id| id == self.id) {
+                entry.admissions.swap_remove(pos);
+            }
+            if entry.admissions.is_empty() {
                 active.remove();
-            } else {
-                active.get_mut().0 -= 1;
             }
         }
     }
@@ -502,10 +531,12 @@ impl<H: JobHost> JobQueue<H> {
         self.active_registrations.contains_key(key)
     }
 
-    /// Epoch of the registration activity currently in flight for `key`; stays fixed across
-    /// overlapping registrations and advances once activity drains to zero.
-    pub fn active_registration_epoch(&self, key: &str) -> Option<u64> {
-        self.active_registrations.get(key).map(|active| active.1)
+    /// Admission ids of the registrations currently in flight for `key`.
+    pub fn active_registration_ids(&self, key: &str) -> Vec<u64> {
+        self.active_registrations
+            .get(key)
+            .map(|active| active.admissions.clone())
+            .unwrap_or_default()
     }
 
     fn claim(&self, url: &str, guard_type: Option<&'static str>, job_type: &'static str) -> bool {
@@ -535,7 +566,7 @@ impl<H: JobHost> JobQueue<H> {
             || (guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
                 && active_registrations
                     .get(entry.key())
-                    .is_some_and(|active| active.0 > own))
+                    .is_some_and(|active| active.admissions.len() > own))
     }
 
     /// Claims the URL's entry for a job of `job_type` unless [`Self::holds`] finds one of
@@ -564,7 +595,7 @@ impl<H: JobHost> JobQueue<H> {
     ) {
         let url = entry.key().clone();
         if job_type == H::Job::REGISTRATION_TYPE {
-            count_active_registration(active_registrations, &url);
+            admit_registration(active_registrations, &url, true);
         }
         entry.insert(JobStatus::pending(job_type, &url));
     }
@@ -697,7 +728,8 @@ impl<H: JobHost> JobQueue<H> {
             let mut held = HeldCount {
                 queue: turn.queue.clone(),
                 count: (job_type == H::Job::REGISTRATION_TYPE)
-                    .then(|| ActiveRegGuard::of_claim(counts, worker_url)),
+                    .then(|| ActiveRegGuard::of_claim(counts, worker_url))
+                    .flatten(),
             };
             debug!(
                 asker = job.asker().map(field::debug),
@@ -720,7 +752,8 @@ impl<H: JobHost> JobQueue<H> {
                 own_id: own_id.as_ref(),
                 ended_by_delete: &ended_by_delete,
             };
-            let result = host.execute(&job, &run).await;
+            let admission_id = held.count.as_ref().map(|guard| guard.id);
+            let result = host.execute_with_admission(&job, &run, admission_id).await;
             if let (Some(id), Err(error)) = (&own_id, &result) {
                 Self::keep_own_failure(
                     status_map,
@@ -770,7 +803,9 @@ impl<H: JobHost> JobQueue<H> {
             queue: self,
             url: &worker_url,
             job_type,
-            count: registers.then(|| ActiveRegGuard::of_claim(counts, &worker_url)),
+            count: registers
+                .then(|| ActiveRegGuard::of_claim(counts, &worker_url))
+                .flatten(),
             held: false,
             refused: false,
         });
@@ -970,7 +1005,8 @@ impl<H: JobHost> JobQueue<H> {
                     own_id: own_id.as_ref(),
                     ended_by_delete: &ended_by_delete,
                 };
-                let result = host.execute(&job, &run).await;
+                let admission_id = held.count.as_ref().map(|guard| guard.id);
+                let result = host.execute_with_admission(&job, &run, admission_id).await;
                 let duration = start.elapsed();
                 if let (Some(id), Err(error)) = (&own_id, &result) {
                     Self::keep_own_failure(
