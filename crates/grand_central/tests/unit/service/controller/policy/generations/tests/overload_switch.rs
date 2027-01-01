@@ -73,6 +73,240 @@ fn printed_default_single_and_mixed_specs_are_accepted_by_controller() {
 }
 
 #[test]
+fn mixed_igw_spec_scopes_controller_defaults_to_pair_roles_and_keeps_single_overrides() {
+    use crate::{
+        document::{ConnectionModeSetting, ModeSettings, RoutingSettings},
+        store::Overload,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let holder =
+        Arc::new(Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(START));
+    let served = Arc::new(Controller::served_catalog(StageRegistry::builtin()));
+    let door = Generations::stating(
+        Arc::clone(&store),
+        served,
+        Arc::clone(&holder),
+        None,
+        Lag::new(Duration::ZERO).1,
+        None,
+    );
+    let add = |url: &str, role: Role, engine_kind: &str, overload: Overload| {
+        let facts = WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            role,
+            engine_kind: engine_kind.to_owned(),
+            models: vec!["m".to_owned()],
+            dp_size: 1,
+            overload,
+            ..WorkerFacts::default()
+        };
+        holder
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert")
+            .id()
+    };
+    let (encode, prefill, decode) = ("http://e:8000", "http://p:8000", "http://d:8000");
+    let (plain, partial, full_own, ext) = (
+        "http://s-plain:8000",
+        "http://s-part:8000",
+        "http://s-full:8000",
+        "http://s-ext:8000",
+    );
+    let partial_override = Overload {
+        waiting_requests: Some(4),
+        kv_usage_permille: None,
+    };
+    let full_override = Overload {
+        waiting_requests: Some(4),
+        kv_usage_permille: Some(700),
+    };
+    add(encode, Role::Encode, "", Overload::default());
+    add(prefill, Role::Prefill, "", Overload::default());
+    add(decode, Role::Decode, "", Overload::default());
+    add(plain, Role::Single, "", Overload::default());
+    add(partial, Role::Single, "", partial_override);
+    add(full_own, Role::Single, "", full_override);
+    add(ext, Role::Single, "external", Overload::default());
+
+    let (enc_0, pre_0, dec_0, full_0, ext_0) = (
+        object(&holder, encode),
+        object(&holder, prefill),
+        object(&holder, decode),
+        object(&holder, full_own),
+        object(&holder, ext),
+    );
+    let apply_settings = |settings: RoutingSettings| {
+        let mut doc = settings.policy_document().expect("policy document");
+        doc.generation = 0;
+        yaml(&door, serde_yaml::to_string(&doc).expect("yaml"))
+            .expect("controller accepts document");
+    };
+
+    apply_settings(RoutingSettings {
+        enable_igw: true,
+        ..RoutingSettings::default()
+    });
+    let none = OverloadThresholds::default();
+    let partial_none = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: None,
+    };
+    let partial_filled = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: Some(0.8),
+    };
+    let full_expected = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: Some(0.7),
+    };
+    assert_eq!(stated(&holder, encode), START);
+    assert_eq!(stated(&holder, prefill), START);
+    assert_eq!(stated(&holder, decode), START);
+    assert!(Arc::ptr_eq(&object(&holder, encode), &enc_0));
+    assert!(Arc::ptr_eq(&object(&holder, prefill), &pre_0));
+    assert!(Arc::ptr_eq(&object(&holder, decode), &dec_0));
+    assert_eq!(
+        stated(&holder, plain),
+        none,
+        "plain single worker must not inherit controller defaults on mixed IGW spec"
+    );
+    assert_eq!(stated(&holder, partial), partial_none);
+    assert_eq!(stated(&holder, full_own), full_expected);
+    assert!(Arc::ptr_eq(&object(&holder, full_own), &full_0));
+    assert_eq!(stated(&holder, ext), none);
+    assert!(Arc::ptr_eq(&object(&holder, ext), &ext_0));
+
+    let (late_plain, late_prefill) = ("http://s-late:8000", "http://p-late:8000");
+    add(late_plain, Role::Single, "", Overload::default());
+    add(late_prefill, Role::Prefill, "", Overload::default());
+    assert_eq!(stated(&holder, late_plain), none);
+    assert_eq!(stated(&holder, late_prefill), START);
+
+    apply_settings(RoutingSettings {
+        enable_igw: true,
+        worker_overload_stated: (true, true),
+        ..RoutingSettings::default()
+    });
+    assert_eq!(stated(&holder, plain), START);
+    assert_eq!(stated(&holder, late_plain), START);
+    assert_eq!(stated(&holder, partial), partial_filled);
+    assert_eq!(stated(&holder, prefill), START);
+    assert!(Arc::ptr_eq(&object(&holder, prefill), &pre_0));
+
+    apply_settings(RoutingSettings {
+        enable_igw: true,
+        ..RoutingSettings::default()
+    });
+    assert_eq!(stated(&holder, plain), none);
+    assert_eq!(stated(&holder, partial), partial_none);
+    assert!(Arc::ptr_eq(&object(&holder, prefill), &pre_0));
+
+    let plain_off = object(&holder, plain);
+    apply_settings(RoutingSettings::default());
+    assert_eq!(stated(&holder, encode), none);
+    assert_eq!(stated(&holder, prefill), none);
+    assert_eq!(stated(&holder, decode), none);
+    assert_eq!(stated(&holder, plain), none);
+    assert!(Arc::ptr_eq(&object(&holder, plain), &plain_off));
+    assert_eq!(stated(&holder, partial), partial_none);
+    assert_eq!(stated(&holder, full_own), full_expected);
+
+    apply_settings(RoutingSettings {
+        enable_igw: true,
+        ..RoutingSettings::default()
+    });
+    assert_eq!(stated(&holder, encode), START);
+    assert_eq!(stated(&holder, prefill), START);
+    assert_eq!(stated(&holder, decode), START);
+    assert_eq!(stated(&holder, plain), none);
+    assert!(Arc::ptr_eq(&object(&holder, plain), &plain_off));
+
+    apply_settings(RoutingSettings {
+        mode: ModeSettings::PrefillDecode {
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        connection_mode: ConnectionModeSetting::Grpc,
+        ..RoutingSettings::default()
+    });
+    assert_eq!(stated(&holder, prefill), START);
+    assert_eq!(stated(&holder, plain), START);
+
+    apply_settings(RoutingSettings {
+        mode: ModeSettings::PrefillDecode {
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        connection_mode: ConnectionModeSetting::Http,
+        ..RoutingSettings::default()
+    });
+    assert_eq!(stated(&holder, prefill), START);
+    assert_eq!(stated(&holder, plain), START);
+
+    yaml(&door, switched(None, None)).expect("pure single with enabled default");
+    assert_eq!(stated(&holder, plain), START);
+    assert_eq!(stated(&holder, prefill), START);
+}
+
+#[test]
+fn standby_follows_mixed_igw_role_scoped_overload_defaults() {
+    use crate::{document::RoutingSettings, store::Overload};
+
+    let (_, leader) = generations();
+    let mixed = RoutingSettings {
+        enable_igw: true,
+        ..RoutingSettings::default()
+    }
+    .policy_document()
+    .expect("mixed IGW spec");
+    yaml(&leader, serde_yaml::to_string(&mixed).expect("yaml")).expect("leader applies mixed");
+
+    let elector = election();
+    let (store, holder, standby) = stating_under(Some(elector.fence()));
+    let add = |url: &str, role: Role, overload: Overload| {
+        let facts = WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            role,
+            models: vec!["m".to_owned()],
+            dp_size: 1,
+            overload,
+            ..WorkerFacts::default()
+        };
+        holder
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert")
+            .id()
+    };
+    let (prefill, plain, own) = ("http://sp:8000", "http://ss:8000", "http://so:8000");
+    let own_overload = Overload {
+        waiting_requests: Some(5),
+        kv_usage_permille: None,
+    };
+    add(prefill, Role::Prefill, Overload::default());
+    let plain_row = add(plain, Role::Single, Overload::default());
+    add(own, Role::Single, own_overload);
+    let rev = holder.read_row(plain_row).expect("row").revision;
+    holder.connect_row(&store, plain_row, rev);
+    let pre_before = object(&holder, prefill);
+
+    followed(&standby, &sent(&leader)).expect("standby follows mixed spec");
+    assert!(Arc::ptr_eq(&object(&holder, prefill), &pre_before));
+    assert_eq!(stated(&holder, prefill), START);
+    assert_eq!(stated(&holder, plain), OverloadThresholds::default());
+    assert_eq!(
+        stated(&holder, own),
+        OverloadThresholds {
+            waiting_requests: Some(5),
+            token_usage: None,
+        }
+    );
+    assert_eq!(told(&store, &holder, plain_row), WorkerStatus::Ready);
+}
+
+#[test]
 fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_words() {
     let (store, door) = generations();
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
@@ -181,7 +415,7 @@ fn a_controllers_door_accepts_a_shadow_whatever_its_catalog_says() {
 }
 
 #[test]
-fn a_controllers_door_refuses_a_load_keeping_stage_at_its_offending_shadow_binding() {
+fn a_controllers_door_accepts_a_load_keeping_shadow_and_refuses_one_without_labels() {
     use crate::{
         document::spec::Needs,
         engine::{
@@ -225,11 +459,10 @@ fn a_controllers_door_refuses_a_load_keeping_stage_at_its_offending_shadow_bindi
     base.scorer("load-keeper", || Box::new(LoadKeeper))
         .expect("free scorer name");
     let served = Controller::served_catalog(base);
-    let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
+    let store = Arc::new(MemoryStore::new());
+    let door = Generations::new(Arc::clone(&store), Arc::new(served));
 
-    // A plain shadow at bindings[0] ahead of a load-keeping shadow at bindings[1] must report
-    // bindings[1].shadow, not bindings[0].shadow.
-    let refused = "\
+    let shadowed_keeper = "\
 apiVersion: smg.policy/v1
 view: { labels: [lane=live, lane=trial] }
 profiles:
@@ -245,18 +478,20 @@ bindings:
     profile: keeping
     shadow: { labels: [lane=trial] }
 ";
-    let err = yaml(&door, refused.to_owned())
-        .expect_err("keeps_loads stage on a shadowed binding must be refused");
-    let err = err.to_string();
-    assert!(
-        err.contains(
-            "bindings[1].shadow: a `shadow` whose profile has a stage that keeps worker load reports"
-        ),
-        "unexpected error: {err}"
-    );
+    yaml(&door, shadowed_keeper.to_owned())
+        .expect("keeps_loads stage on a shadowed binding must be accepted");
+    assert!(store.deciding(|world| {
+        world
+            .copies_world()
+            .expect("copies world stands")
+            .spec()
+            .engine()
+            .keeps_loads()
+    }));
 
-    // A live-only load-keeping binding beside a shadowed round-robin binding remains valid.
-    let accepted = "\
+    // A live-only load-keeping binding beside a shadowed plain binding stays valid with no
+    // load-keeping stage on the copies engine.
+    let live_only_keeper = "\
 apiVersion: smg.policy/v1
 view: { labels: [lane=live, lane=trial] }
 profiles:
@@ -271,8 +506,17 @@ bindings:
     profile: plain
     shadow: { labels: [lane=trial] }
 ";
-    yaml(&door, accepted.to_owned())
+    yaml(&door, live_only_keeper.to_owned())
         .expect("live-only load-keeping stage beside a plain shadow remains valid");
+    assert!(store.deciding(|world| {
+        world.spec().engine().keeps_loads()
+            && !world
+                .copies_world()
+                .expect("copies world stands")
+                .spec()
+                .engine()
+                .keeps_loads()
+    }));
 
     // A shadow with no labels (gateway-only smg.ai/shadow sets) is refused on a controller.
     let no_labels = "\

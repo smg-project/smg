@@ -159,6 +159,7 @@ Pass `--spec-file` on every start.
   `GetSnapshot`'s `SLICE_WORKERS` shows each row's own thresholds under `overload`; a field left unset there takes these flags, except on a worker of the `external` runtime, which takes no default.
 
 - A spec whose bindings all say `overload.enabled: false` switches the defaults off.
+  A mixed spec with pair load limits and a bare `single` binding switches them off for `single` workers while pair roles keep them.
   See [Overload](policy-spec.md#overload).
 
 - A count over 2^63 - 1 is refused.
@@ -239,7 +240,7 @@ The binary then takes the gateway's worker discovery flags, under the same names
 |---|---|---|
 | `--discovery-provider` | unset | One of `kubernetes`, `file`, `slurm` and `consul`. With neither this nor `--service-discovery`, the controller runs no provider. |
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
-| `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. The second pass over the found rows' cache-event word runs after it too. |
+| `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive and at most 31,536,000: one year. Failed starts retry after it. The second pass over found rows' cache-event word runs after it too. |
 | `--worker-startup-timeout-secs` | 1800 | Seconds a found worker that is still starting is polled before its registration fails, positive. |
 | `--worker-startup-delay` | 0 | Seconds a found worker is left alone before its first startup check, at most 31,536,000: one year. |
 | `--worker-startup-check-interval` | 30 | Seconds between two startup checks of a found worker, positive and at most 31,536,000: one year. |
@@ -1174,8 +1175,11 @@ The call takes no principal.
 
 - Pairing `mirror` with another phase, `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket` is out of range, and `again` on a mirror ask ends no earlier lease.
 
-- The controller accepts a `shadow` with `labels` unless its binding's profile runs a stage that keeps worker load reports.
+- The controller accepts a `shadow` with `labels`, including profiles that run a stage keeping worker load reports.
   It places valid `mirror` asks from an isolated copies engine without moving non-mirror counters.
+
+- `Link` omits mirror pins from `Hello` pages and lists held mirror leases as `chosen` singles with no session key, including while an unread end awaits replay.
+  The controller reconciles or restores them as copy leases without affecting live leases or live pins.
 
 - The controller pushes such a spec too: a gateway under a controller sends no copy yet, so it refuses the push at `bindings[N].shadow` and keeps its earlier spec.
 
@@ -1257,6 +1261,13 @@ The controller also records it on the served worker's circuit breaker, under a l
 - Resume from a term and sequence.
   A position outside the retained history can require a new snapshot.
 
+- Each event on the stream also states the take that wrote it, where the replica knows it, and a watcher hands it back on a resume.
+  After a lost lease record two leaders can take one term and write different rows at the same positions.
+
+- A replica that knows another take for the term answers as for a position under another term.
+  Where the replica knows none, or the watcher states none, the term and the sequence alone decide.
+  An older build on either side is such a case.
+
 - On a held resume with no pending event to send, the response carries `x-smg-watch-caught-up`.
   A watcher may then treat its held rows as current.
   Older controllers never send it, so quiet reconnects keep copied vetoes lowered until an event or snapshot lands.
@@ -1313,11 +1324,12 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
 
 - A watch that resumes from a position its standby has not applied yet is held until the standby applies it.
-  Under a term reused by a restore from another take, an unverified restore or a rollback, it gets `SnapshotRequired` instead.
-  A position that standby's log cannot reach also gets `SnapshotRequired`.
 
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
+
+- A watch gets `SnapshotRequired` at once where its standby knows another take for the term, or its log cannot reach the position.
+  It is the same under a term reused by a restore from another take, an unverified restore or a rollback.
 
 - A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
   The watcher can resume from its position at any synced replica.

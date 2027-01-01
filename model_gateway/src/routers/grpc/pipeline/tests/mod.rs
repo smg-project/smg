@@ -9,6 +9,7 @@ mod model_label;
 mod outcome;
 mod pair_outcome;
 mod partition;
+mod prefill_connect_tried;
 mod pretokenized;
 mod rate_limit_reserve;
 mod refusal_lines;
@@ -49,7 +50,7 @@ use smg_worker::{
     },
     labels::SUPPORTS_VISION_LABEL,
 };
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 use tracing_subscriber::prelude::*;
@@ -140,10 +141,17 @@ struct GatedScheduler {
     empty_stream: bool,
     hold_after_first: bool,
     abort_closes_stream: bool,
-    abort_notify: Arc<Notify>,
+    abort_notify: Arc<tokio::sync::Notify>,
     gate_after_first: Option<Arc<AtomicBool>>,
-    call_gates: Vec<(usize, Arc<Notify>, Arc<Notify>, bool)>,
+    call_gates: Vec<(
+        usize,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        bool,
+    )>,
     chunk_token_id: Option<u32>,
+    pause_after: Option<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    scripted_frames: Option<Vec<ts::GenerateResponse>>,
     abort_gate: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
@@ -387,6 +395,8 @@ impl TokenSpeedScheduler for GatedScheduler {
             .map(|(_, arrived, release, after_first)| {
                 (Arc::clone(arrived), Arc::clone(release), *after_first)
             });
+        let pause_after = self.pause_after.clone();
+        let scripted_frames = self.scripted_frames.clone();
         let first_sent = Arc::clone(&self.first_sent);
         let first_sent_count = Arc::clone(&self.first_sent_count);
         let cached = self.cached;
@@ -400,7 +410,10 @@ impl TokenSpeedScheduler for GatedScheduler {
                 Self::await_probe(&probe, &released).await;
             }
             use ts::generate_response::Response as GenResp;
-            let mut frames = generate_frames(&request_id, prompt_tokens, cached);
+            let mut frames: Vec<Result<ts::GenerateResponse, Status>> = match scripted_frames {
+                Some(frames) => frames.into_iter().map(Ok).collect(),
+                None => generate_frames(&request_id, prompt_tokens, cached),
+            };
             if let (
                 Some(tok),
                 Some(Ok(ts::GenerateResponse {
@@ -433,6 +446,22 @@ impl TokenSpeedScheduler for GatedScheduler {
                         arrived.notify_one();
                         release.notified().await;
                     }
+                }
+                if let Some((_, arrived, release)) =
+                    pause_after.as_ref().filter(|(i, _, _)| *i == index)
+                {
+                    arrived.notify_one();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                        if abort_closes_stream {
+                            tokio::select! {
+                                () = release.notified() => {}
+                                () = abort_notify.notified() => {}
+                            }
+                        } else {
+                            release.notified().await;
+                        }
+                    })
+                    .await;
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.
@@ -5259,6 +5288,8 @@ impl crate::rate_limit::RateLimitBackend for CountingRateLimitBackend {
 #[tokio::test]
 async fn before_first_byte_preempted_grpc_victim_requeues_and_completes_200_without_charging_breaker(
 ) {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         rate_limit::{RateLimitBackend, RateLimitManager},
@@ -5439,6 +5470,8 @@ async fn before_first_byte_preempted_grpc_victim_requeues_and_completes_200_with
 
 #[tokio::test]
 async fn post_first_byte_grpc_stream_is_never_preempted_or_requeued() {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         routers::common::placement::{
@@ -5548,6 +5581,8 @@ async fn post_first_byte_grpc_stream_is_never_preempted_or_requeued() {
 
 #[tokio::test]
 async fn requeued_grpc_victim_client_disconnect_releases_ticket() {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         rate_limit::{RateLimitBackend, RateLimitManager},
@@ -5697,6 +5732,8 @@ async fn requeued_grpc_victim_client_disconnect_releases_ticket() {
 
 #[tokio::test]
 async fn requeued_grpc_victim_expires_with_429_when_queue_timeout_elapses() {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         routers::{
@@ -5821,6 +5858,8 @@ async fn requeued_grpc_victim_expires_with_429_when_queue_timeout_elapses() {
 
 #[tokio::test]
 async fn requeued_grpc_victim_is_not_evicted_a_second_time() {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         routers::common::placement::{
@@ -5960,6 +5999,8 @@ async fn requeued_grpc_victim_is_not_evicted_a_second_time() {
 
 #[tokio::test]
 async fn run_ingress_takes_preemptible_so_ingress_eviction_requeues_instead_of_503() {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         routers::common::placement::{self, hold::engine_under, tests::engine_registry},
@@ -6096,6 +6137,8 @@ fn watch_attempt_holds_work_by_pin_ref_not_by_value() {
 
 #[tokio::test]
 async fn client_rid_grpc_victim_returns_503_instead_of_requeueing_while_minted_rid_requeues() {
+    use tokio::sync::Notify;
+
     use crate::{
         middleware::TenantRequestMeta,
         routers::{

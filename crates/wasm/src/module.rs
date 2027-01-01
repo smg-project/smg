@@ -25,14 +25,16 @@ where
         )));
     }
 
+    if !hex_string.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(serde::de::Error::custom("Invalid hex digit"));
+    }
+
     let mut hash = [0u8; 32];
-    for (i, chunk) in hex_string.as_bytes().chunks(2).enumerate() {
-        if chunk.len() != 2 {
-            return Err(serde::de::Error::custom("Invalid hex string format"));
-        }
+    let (chunks, _) = hex_string.as_bytes().as_chunks::<2>();
+    for (slot, chunk) in hash.iter_mut().zip(chunks) {
         let byte_str = std::str::from_utf8(chunk)
             .map_err(|e| serde::de::Error::custom(format!("Invalid UTF-8: {e}")))?;
-        hash[i] = u8::from_str_radix(byte_str, 16)
+        *slot = u8::from_str_radix(byte_str, 16)
             .map_err(|e| serde::de::Error::custom(format!("Invalid hex digit: {e}")))?;
     }
 
@@ -73,7 +75,10 @@ where
             let dt_utc = dt.with_timezone(&Utc);
             let secs = dt_utc.timestamp();
             let nanos = dt_utc.timestamp_subsec_nanos();
-            Ok((secs as u64) * 1_000_000_000 + (nanos as u64))
+            u64::try_from(secs)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000)?.checked_add(u64::from(nanos)))
+                .ok_or_else(|| serde::de::Error::custom("Timestamp out of u64 nanosecond range"))
         }
         Err(_) => {
             // Fallback: try to parse as u64 directly
@@ -180,3 +185,7 @@ pub struct WasmMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub average_execution_time_ms: Option<f64>,
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/module/tests.rs"]
+mod tests;

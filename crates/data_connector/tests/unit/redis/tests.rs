@@ -494,6 +494,101 @@ fn the_retention_in_seconds_is_the_configured_days() {
 }
 
 #[test]
+fn retention_seconds_never_overflows_or_produces_negative_ttl() {
+    let make_cfg = |retention_days: Option<u64>| RedisConfig {
+        url: "redis://127.0.0.1:1/0".to_string(),
+        pool_max: 1,
+        op_timeout_secs: 1,
+        schema: None,
+        retention_days,
+    };
+    assert!(RedisStore::new(make_cfg(Some(0))).is_err());
+    assert!(RedisStore::new(make_cfg(Some(MAX_RETENTION_DAYS + 1))).is_err());
+    assert!(RedisStore::new(make_cfg(Some(u64::MAX))).is_err());
+
+    let mut store =
+        RedisStore::new(make_cfg(Some(MAX_RETENTION_DAYS))).expect("max retention days is valid");
+    assert_eq!(MAX_RETENTION_SECONDS, 4_611_686_018_371_200);
+    assert_eq!(store.retention_seconds(), Some(MAX_RETENTION_SECONDS));
+    assert!(MAX_RETENTION_SECONDS.checked_mul(1_000).is_some());
+
+    store.retention_days = Some(0);
+    assert_eq!(store.retention_seconds(), Some(86_400));
+
+    for days in [
+        MAX_RETENTION_DAYS + 1,
+        (i64::MAX as u64) / SECONDS_PER_DAY + 1,
+        u64::MAX / SECONDS_PER_DAY + 1,
+        u64::MAX,
+    ] {
+        store.retention_days = Some(days);
+        let secs = store.retention_seconds().expect("retention set");
+        assert_eq!(secs, MAX_RETENTION_SECONDS, "days={days}");
+        assert!(secs > 0, "TTL must stay positive for days={days}");
+    }
+}
+
+#[tokio::test]
+async fn create_conversation_expires_with_bounded_retention_seconds() {
+    let (url, state) = spawn_fake_redis().await;
+    for (retention_days, expected_ttl) in [
+        (Some(2), Some(172_800)),
+        (Some(MAX_RETENTION_DAYS), Some(MAX_RETENTION_SECONDS)),
+        (None, None),
+    ] {
+        state.lock().commands.clear();
+        let store = RedisStore::new(RedisConfig {
+            url: url.clone(),
+            pool_max: 2,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days,
+        })
+        .expect("valid redis config");
+        let mut idx_pipe = redis::pipe();
+        idx_pipe.cmd("PING").ignore();
+        store.expire_index(&mut idx_pipe, "idx:test");
+        let mut conn = store.pool.get().await.expect("fake redis conn");
+        idx_pipe
+            .query_async::<()>(&mut conn)
+            .await
+            .expect("expire_index pipeline succeeds");
+        let idx_expires: Vec<_> = state
+            .lock()
+            .commands
+            .iter()
+            .filter(|(cmd, k, _)| cmd == "EXPIRE" && k == "idx:test")
+            .map(|(_, _, secs)| *secs)
+            .collect();
+        match expected_ttl {
+            Some(secs) => assert_eq!(idx_expires, vec![secs], "expire_index {retention_days:?}"),
+            None => assert!(idx_expires.is_empty(), "None expire_index emits no EXPIRE"),
+        }
+        let convs = RedisConversationStorage::new(store);
+        let created = convs
+            .create_conversation(NewConversation {
+                id: None,
+                metadata: None,
+                tenant: None,
+            })
+            .await
+            .expect("create_conversation succeeds");
+        let key = format!("conversation:{}", created.id.0);
+        let expires: Vec<_> = state
+            .lock()
+            .commands
+            .iter()
+            .filter(|(cmd, k, _)| cmd == "EXPIRE" && k == &key)
+            .map(|(_, _, secs)| *secs)
+            .collect();
+        match expected_ttl {
+            Some(secs) => assert_eq!(expires, vec![secs], "retention_days={retention_days:?}"),
+            None => assert!(expires.is_empty(), "None retention must not emit EXPIRE"),
+        }
+    }
+}
+
+#[test]
 fn a_read_of_the_index_asks_no_count_it_cannot_hold() {
     let largest = isize::MAX.unsigned_abs();
     for (limit, behind_cursor, asked) in [
@@ -1960,6 +2055,7 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                     let reply = match cmd.as_str() {
                         "CLIENT" => "+OK\r\n".to_string(),
                         "PING" => "+PONG\r\n".to_string(),
+                        "HSET" => ":1\r\n".to_string(),
                         "HGET" if args[2] == "safety_identifier" => "$3\r\nsid\r\n".to_string(),
                         "HGETALL" => {
                             let raw = conn_state.lock().hashes[&args[1]].clone();

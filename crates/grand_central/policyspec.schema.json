@@ -251,7 +251,7 @@
           }
         },
         "default": {
-          "description": "The priority of a request that states none: no listed value in its\nheader, no number other than 0 from its host, and none under its\ntenant. Also the cap of a tenant for which neither its entry nor\nthat of `\"*\"` writes a `max_priority`. Unwritten: 0.",
+          "description": "The priority of a request that states none: no listed value in its\nheader, no number other than 0 from its host, and none under its\ntenant. Unwritten: 0.",
           "type": "integer",
           "format": "int32",
           "default": 0
@@ -2244,7 +2244,7 @@
       "type": "object",
       "properties": {
         "max_priority": {
-          "description": "The tenant's cap: the engine cuts the priority that a request of\nthe tenant asks to it, ahead of every match. A request may lower\nits priority freely, and is raised no higher than the cap. Absent:\nthat of the `\"*\"` entry, and with none there\n`view.priority.default`.",
+          "description": "The tenant's cap: the engine cuts the priority that a request of\nthe tenant asks to it, ahead of every match. A request may lower\nits priority freely, and is raised no higher than the cap. Absent:\nthat of the `\"*\"` entry, and with none there no cap.",
           "type": [
             "integer",
             "null"
@@ -2252,7 +2252,7 @@
           "format": "int32"
         },
         "priority": {
-          "description": "The priority of a request of the tenant that states none: no listed\nvalue in its header, and no number other than 0 from its host.\nOne written above the tenant's cap is refused. The cap is the first\nthat is written of three: the entry's `max_priority`, that of the\n`\"*\"` entry, `view.priority.default`. An entry that writes none\nreads that of the `\"*\"` entry, which is cut to the entry's own cap\nand never refused by it.",
+          "description": "The priority of a request of the tenant that states none: no listed\nvalue in its header, and no number other than 0 from its host.\nOne written above the tenant's cap is refused. The cap is the\nentry's `max_priority`, or that of the `\"*\"` entry where absent;\nwith neither written there is no cap. An entry that writes none\nreads that of the `\"*\"` entry, which is cut to the entry's own cap\nand never refused by it.",
           "type": [
             "integer",
             "null"

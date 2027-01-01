@@ -1220,56 +1220,57 @@ impl Reader {
         if in_set || c == '0' {
             return self.octal_escape(c);
         }
-        let mut digits = c.to_string();
+        let first = c.to_digit(10).unwrap_or(0) as usize;
         let mut saved = self.pos;
-        if let Some(d) = self.get().filter(char::is_ascii_digit) {
-            digits.push(d);
+        let mut group = first;
+        if let Some((d, second)) = self.get().and_then(|d| Some((d, d.to_digit(10)? as usize))) {
             saved = self.pos;
-            if let Some(o) = self.get().filter(|&o| is_octal_digit(o)) {
-                if digits.chars().all(is_octal_digit) {
-                    let value = u32::from_str_radix(&format!("{digits}{o}"), 8).unwrap_or(0);
-                    return Ok(Escaped::Char(value & 0x1ff));
+            group = first * 10 + second;
+            if let (Some(a), Some(b)) = (c.to_digit(8), d.to_digit(8)) {
+                if let Some(o) = self.get().and_then(|o| o.to_digit(8)) {
+                    return Ok(Escaped::Char((a * 8 + b) * 8 + o));
                 }
             }
         }
         self.pos = saved;
-        if self.is_open_group(&digits) {
+        if self.open_groups.contains(&group) {
             return syntax("cannot refer to an open group");
         }
-        Ok(Escaped::Node(self.backref(digits)))
+        Ok(Escaped::Node(self.backref(group.to_string())))
     }
 
     fn octal_escape(&mut self, first: char) -> Read<Escaped> {
-        let mut digits = first.to_string();
+        let Some(mut value) = first.to_digit(8) else {
+            return syntax(format!("bad escape \\{first}"));
+        };
         let mut saved = self.pos;
-        while digits.len() < 3 {
-            match self.get() {
-                Some(c) if is_octal_digit(c) => {
-                    digits.push(c);
-                    saved = self.pos;
-                }
-                _ => break,
-            }
+        for _ in 0..2 {
+            let Some(digit) = self.get().and_then(|c| c.to_digit(8)) else {
+                break;
+            };
+            value = value * 8 + digit;
+            saved = self.pos;
         }
         self.pos = saved;
-        match u32::from_str_radix(&digits, 8) {
-            Ok(value) => Ok(Escaped::Char(value)),
-            Err(_) if is_octal_digit(first) => syntax(format!("incomplete escape \\{digits}")),
-            Err(_) => syntax(format!("bad escape \\{first}")),
-        }
+        Ok(Escaped::Char(value))
     }
 
     fn hex_escape(&mut self, escape: char, len: usize) -> Read<Escaped> {
-        let mut digits = String::new();
-        for _ in 0..len {
-            match self.get() {
-                Some(c) if c.is_ascii_hexdigit() => digits.push(c),
-                _ => return syntax(format!("incomplete escape \\{escape}{digits}")),
-            }
+        let mut digits = [0u8; 8];
+        let mut value = 0u32;
+        for (i, slot) in digits[..len].iter_mut().enumerate() {
+            let Some((c, digit)) = self.get().and_then(|c| Some((c, c.to_digit(16)?))) else {
+                let read = std::str::from_utf8(&digits[..i]).unwrap_or("");
+                return syntax(format!("incomplete escape \\{escape}{read}"));
+            };
+            *slot = c as u8;
+            value = value * 16 + digit;
         }
-        match u32::from_str_radix(&digits, 16) {
-            Ok(value) if value < 0x11_0000 => Ok(Escaped::Char(value)),
-            _ => syntax(format!("bad hex escape \\{escape}{digits}")),
+        if value < 0x11_0000 {
+            Ok(Escaped::Char(value))
+        } else {
+            let read = std::str::from_utf8(&digits[..len]).unwrap_or("");
+            syntax(format!("bad hex escape \\{escape}{read}"))
         }
     }
 
@@ -1545,10 +1546,6 @@ fn names_outside_ascii(chars: &[char], ignore: bool) -> Vec<bool> {
     outside
 }
 
-fn is_octal_digit(c: char) -> bool {
-    ('0'..='7').contains(&c)
-}
-
 /// A lone surrogate (`\ud800`) is a character no text of this crate holds, so it matches nothing.
 fn code_point(value: u32) -> Set {
     match char::from_u32(value) {
@@ -1681,3 +1678,7 @@ impl From<ReadError> for Fuzzy {
         Self::Error(e)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/pyre/parse/tests.rs"]
+mod tests;
