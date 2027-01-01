@@ -66,12 +66,14 @@ impl MuseSparkAudioParams {
             params.sample_rate = positive_usize(value, "sampling_rate")?;
         }
         if let Some(value) = preprocessor_config.extra.get("padding_value") {
-            params.padding_value = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
-                MuseSparkAudioConfigError::Invalid {
+            params.padding_value = value
+                .as_f64()
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| MuseSparkAudioConfigError::Invalid {
                     field: "padding_value".to_string(),
-                    reason: "expected a finite number".to_string(),
-                }
-            })? as f32;
+                    reason: "expected a finite f32 number".to_string(),
+                })?;
         }
 
         let declared = preprocessor_config
@@ -589,6 +591,43 @@ mod tests {
             MuseSparkAudioParams::from_configs(&empty_sizes, &PreProcessorConfig::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn padding_value_rejects_f32_overflow_and_non_numbers_and_preserves_finite_f32() {
+        let model = json!({});
+        for raw in [
+            r#"{"padding_value": 1e40}"#,
+            r#"{"padding_value": -1e40}"#,
+            r#"{"padding_value": 3.4028236e38}"#,
+            r#"{"padding_value": -3.4028236e38}"#,
+            r#"{"padding_value": "0.0"}"#,
+            r#"{"padding_value": null}"#,
+        ] {
+            let extractor = PreProcessorConfig::from_json(raw).unwrap();
+            let err = MuseSparkAudioParams::from_configs(&model, &extractor)
+                .expect_err(&format!("must reject {raw}"));
+            assert!(
+                matches!(err, MuseSparkAudioConfigError::Invalid { ref field, .. } if field == "padding_value"),
+                "unexpected error for {raw}: {err:?}"
+            );
+            assert!(
+                MuseSparkAudioProcessor::from_configs(&model, &extractor).is_err(),
+                "processor constructor must also reject {raw}"
+            );
+        }
+
+        for (raw, expected) in [
+            (r#"{"padding_value": 0.0}"#, 0.0_f32),
+            (r#"{"padding_value": -0.5}"#, -0.5_f32),
+            (r#"{"padding_value": 3.4028234e38}"#, 3.4028234e38_f32),
+            (r#"{"padding_value": -3.4028234e38}"#, -3.4028234e38_f32),
+        ] {
+            let extractor = PreProcessorConfig::from_json(raw).unwrap();
+            let params = MuseSparkAudioParams::from_configs(&model, &extractor).unwrap();
+            assert_eq!(params.padding_value, expected, "{raw}");
+            assert!(params.padding_value.is_finite(), "{raw}");
+        }
     }
 
     fn wav_f32(sample_rate: u32, channels: u16, interleaved: &[f32]) -> Vec<u8> {
