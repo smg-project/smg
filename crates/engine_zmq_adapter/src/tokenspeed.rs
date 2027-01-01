@@ -100,6 +100,10 @@ impl TokenSpeedGenerateStream {
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64, Instant)> {
         self.prefill_sample.take()
     }
+    /// Batch receipt instant captured on the PULL socket for the last yielded output.
+    pub fn last_received_at(&self) -> Option<Instant> {
+        self.inner.last_received_at()
+    }
 
     /// The choice index this stream stamps on its responses.
     pub fn index(&self) -> u32 {
@@ -262,9 +266,9 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
                 self.prefill_sampled = true;
                 let s = &self.state;
-                let at = self.inner.last_received_at().unwrap_or_else(Instant::now);
-                let toks = s.prompt_tokens.saturating_sub(s.cached_tokens);
-                self.prefill_sample = Some((toks, prefill, tail, at));
+                let at = self.last_received_at().unwrap_or_else(Instant::now);
+                let computed_tokens = s.prompt_tokens.saturating_sub(s.cached_tokens);
+                self.prefill_sample = Some((computed_tokens, prefill, tail, at));
             }
         }
         Ok(response)
@@ -775,9 +779,7 @@ impl TokenSpeedHandshakes {
         };
         let (logprobs, shared) = LogprobColumns::of(engines);
         let carries_request_timing = shared.request_timing.is_some()
-            && engines
-                .iter()
-                .all(|e| e.ready_response.disaggregation_role() != Some("prefill"));
+            && every_engine(|r| r.disaggregation_role() != Some("prefill"));
         Self {
             can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
             // A decode engine reads from no peer, and a pair sends it a copy of the prefill's

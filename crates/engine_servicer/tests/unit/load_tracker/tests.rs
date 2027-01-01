@@ -617,7 +617,11 @@ fn backdated_samples_evict_oldest_observed_never_fresher_samples() {
     assert!(loads.prefill_anchored_at(0, 200, 0.02, 0.0, at(99.97), at(99.97)));
     for idx in 0..PREFILL_ENTRIES {
         let tail = 59.1 + (idx as f64) * 0.01;
-        let _ = loads.prefill_anchored_at(0, 100, 0.002, tail, at(100.0), at(100.0));
+        assert_eq!(
+            loads.prefill_anchored_at(0, 100, 0.002, tail, at(100.0), at(100.0)),
+            idx < PREFILL_ENTRIES - 2,
+            "first 62 backdated entries fill the ring; last 2 older entries are rejected"
+        );
     }
     let rate = loads
         .estimate_at(0, 0, at(101.0))
@@ -632,7 +636,10 @@ fn backdated_samples_evict_oldest_observed_never_fresher_samples() {
     assert!(descending.prefill_anchored_at(0, 200, 0.02, 0.0, d_at(99.97), d_at(99.97)));
     for idx in (0..PREFILL_ENTRIES).rev() {
         let tail = 59.1 + (idx as f64) * 0.01;
-        let _ = descending.prefill_anchored_at(0, 100, 0.002, tail, d_at(100.0), d_at(100.0));
+        assert!(
+            descending.prefill_anchored_at(0, 100, 0.002, tail, d_at(100.0), d_at(100.0)),
+            "ascending observations replace older entries once full"
+        );
     }
     assert!(
         !descending.prefill_anchored_at(0, 100, 0.002, 59.95, d_at(100.0), d_at(100.0)),
@@ -643,6 +650,24 @@ fn backdated_samples_evict_oldest_observed_never_fresher_samples() {
         .prefill_throughput
         .expect("fresh samples must survive descending backdated completions");
     assert!((d_rate - 10_000.0).abs() < 1e-6, "{d_rate}");
+
+    let full = LoadTracker::default();
+    let f_at = |s: f64| full.epoch + Duration::from_secs_f64(s);
+    let add = |tokens, s: f64| full.prefill_anchored_at(0, tokens, 0.5, 0.0, f_at(s), f_at(s));
+    assert!(add(50_000, 10.0));
+    for i in 1..PREFILL_ENTRIES {
+        assert!(add(100, 10.0 + 0.6 * i as f64));
+    }
+    assert!(add(100, 50.0), "a fresh sample at a full ring is kept");
+    assert_eq!(full.prefill_entries(0), PREFILL_ENTRIES);
+    let full_rate = full
+        .estimate_at(0, 0, f_at(50.0))
+        .prefill_throughput
+        .expect("rate");
+    assert!(
+        (full_rate - 200.0).abs() < 1e-6,
+        "the oldest entry must be the one evicted: {full_rate}"
+    );
 }
 
 #[test]
@@ -680,4 +705,24 @@ fn anchored_one_millisecond_prefill_is_accepted_regardless_of_uptime() {
     assert!(loads.prefill_anchored_at(0, 100, 0.001, 0.0, at(100.0), at(100.0)));
     assert!(!loads.prefill_anchored_at(0, 100, 0.000_999, 0.0, at(10.0), at(10.0)));
     assert_eq!(loads.prefill_samples(0), 2);
+}
+
+#[test]
+fn rejected_engine_timing_preserves_provisional_fallback_for_matched_stop() {
+    let loads = LoadTracker::default();
+    let now = Instant::now();
+    let mut choice = ChoiceLoad::new(0, 0, PrefillProbe::armed(now).defer());
+    choice.count_prompt(&loads, "r1", 200, 0, now + Duration::from_millis(20));
+    assert_eq!(loads.prefill_samples(0), 0);
+    choice.prefill_computed(
+        &loads,
+        PrefillSample::Anchored(200, 0.000_2, 0.0, now + Duration::from_millis(30)),
+    );
+    assert_eq!(loads.prefill_samples(0), 0);
+    choice.commit_provisional(&loads);
+    assert_eq!(
+        loads.prefill_samples(0),
+        1,
+        "rejected 200 us engine sample must not erase provisional fallback"
+    );
 }

@@ -30,6 +30,9 @@ pub(crate) trait EngineChoice:
     fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         None
     }
+    fn last_received_at(&self) -> Option<Instant> {
+        None
+    }
 }
 
 pub(crate) trait MatchesStops: EngineChoice {}
@@ -46,7 +49,10 @@ impl EngineChoice for SglangGenerateStream {}
 impl EngineChoice for TokenSpeedGenerateStream {
     fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         TokenSpeedGenerateStream::take_prefill_sample(self)
-            .map(|(t, p, d, at)| PrefillSample::Anchored(t, p, d, at))
+            .map(|(tokens, prefill, tail, at)| PrefillSample::Anchored(tokens, prefill, tail, at))
+    }
+    fn last_received_at(&self) -> Option<Instant> {
+        TokenSpeedGenerateStream::last_received_at(self)
     }
 }
 
@@ -126,6 +132,7 @@ impl<S: Shape> Plain<S> {
     #[inline]
     fn account(&mut self, item: &vllm::GenerateResponse) -> Result<(), Status> {
         let loads = &self.state.shared().loads;
+        let received = self.inner.as_ref().and_then(EngineChoice::last_received_at);
         if let Some(sample) = self
             .inner
             .as_mut()
@@ -148,7 +155,7 @@ impl<S: Shape> Plain<S> {
                     &self.request_id,
                     chunk.prompt_tokens,
                     chunk.cached_tokens,
-                    at,
+                    received.unwrap_or(at),
                 );
                 self.load.generated(loads, tokens, at);
             }
@@ -158,7 +165,7 @@ impl<S: Shape> Plain<S> {
                     &self.request_id,
                     complete.prompt_tokens,
                     complete.cached_tokens,
-                    Instant::now(),
+                    received.unwrap_or_else(Instant::now),
                 );
                 self.metrics.complete(
                     &complete.finish_reason,

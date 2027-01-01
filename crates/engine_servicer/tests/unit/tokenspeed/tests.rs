@@ -5710,3 +5710,122 @@ async fn unmatched_string_stop_records_engine_timing_not_provisional_fallback() 
     );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn delayed_polling_of_mixed_batch_uses_batch_receipt_for_fallback_rows() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let mut s_engine = generate::generate(
+        &h.server.state,
+        generate_request("mix_d_eng", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    let mut s_chunk = generate::generate(
+        &h.server.state,
+        generate_request("mix_d_chunk", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    let mut s_complete = generate::generate(
+        &h.server.state,
+        generate_request("mix_d_done", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("mix_d_eng", vec![10], "length", 200, 1, 0),
+            ("mix_d_chunk", vec![11], "length", 200, 1, 0),
+            ("mix_d_done", vec![], "length", 200, 0, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "prefill",
+                Some("10000000000"),
+                Some("10100000000"),
+                Some("10100000000"),
+            ),
+            wire_timing_entry("prefill", Some("10000000000"), None, Some("10100000000")),
+            wire_timing_entry("prefill", Some("10000000000"), None, Some("10100000000")),
+        ]),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    while s_engine.next().bounded().await.is_some() {}
+    while s_chunk.next().bounded().await.is_some() {}
+    while s_complete.next().bounded().await.is_some() {}
+    assert_eq!(loads.prefill_samples(0), 3);
+    assert_eq!(loads.prefill_entries(0), 1);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("mixed batch delayed polling throughput");
+    assert!(
+        (rate - 6_000.0).abs() < 1e-3,
+        "delayed polling must not add poll delay to fallback busy time: expected 6000 tok/s, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn rejected_engine_timing_on_matching_string_stop_commits_provisional_fallback() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut stream = h
+        .client
+        .generate(generate_request(
+            "stop_rej",
+            true,
+            vec!["Hello world".to_string()],
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_rej", vec![1], "", 200, 1, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(loads.prefill_samples(0), 0);
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_rej", vec![2], "", 200, 2, 0)],
+        serde_json::json!([wire_timing_entry(
+            "plain",
+            Some("10000000000"),
+            Some("10000200000"),
+            Some("10000200000"),
+        )]),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["stop_rej".to_string()]
+    );
+    assert_eq!(
+        loads.prefill_samples(0),
+        1,
+        "rejected 200 us engine sample on matching stop chunk must commit provisional fallback"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
