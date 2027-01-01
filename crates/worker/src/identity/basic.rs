@@ -1498,7 +1498,9 @@ impl BasicWorker {
             slot: self.engine_connection.slot_weak(),
             breaker: self.circuit_breaker.load_full(),
         }));
-        let slot = &self.runtime.load().liveness_guard;
+        let rt = self.runtime.load();
+        let _contact = rt.contact_lock.lock();
+        let slot = &rt.liveness_guard;
         if replace {
             slot.store(g);
             return;
@@ -2540,7 +2542,10 @@ impl Worker for BasicWorker {
 
     fn abort_background_tasks(&self) {
         self.superseded.store(true, Ordering::Release);
+        let rt = self.runtime.load();
+        let contact = rt.contact_lock.lock();
         self.liveness_retired.store(true, Ordering::Release);
+        drop(contact);
         if let Some(handle) = self.zmq_connect_abort.swap(None) {
             handle.abort();
             // The bound sockets are released with the cancelled future; reset

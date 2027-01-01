@@ -1009,6 +1009,8 @@ pub struct WorkerRuntime {
     last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
+    /// Leaf lock serializing slot guard moves, failure-seq bumps, and guarded contact stamps.
+    pub(crate) contact_lock: Mutex<()>,
     contact_state: AtomicU64,
     stream_refused_ms: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
@@ -1708,6 +1710,7 @@ impl WorkerRuntime {
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
+            contact_lock: Mutex::new(()),
             contact_state: AtomicU64::new(0),
             stream_refused_ms: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
@@ -1791,6 +1794,7 @@ impl WorkerRuntime {
 
     pub fn note_transport_failure(&self) {
         let _g = self.unreachable_since_ms.lock();
+        let _contact = self.contact_lock.lock();
         self.contact_state
             .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 bump_failure_seq(cur) | TRANSPORT_FAILED_BIT
@@ -1801,12 +1805,18 @@ impl WorkerRuntime {
         self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK
     }
 
-    pub(crate) fn queue_contact_failure(&self) -> u64 {
-        self.contact_state
-            .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                inc_queued_failures(bump_failure_seq(cur))
-            })
-            & CONTACT_EPOCH_MASK
+    pub(crate) fn queue_contact_failure_if_live(
+        &self,
+        still_live: impl FnOnce() -> bool,
+    ) -> Option<u64> {
+        let _contact = self.contact_lock.lock();
+        still_live().then(|| {
+            self.contact_state
+                .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    inc_queued_failures(bump_failure_seq(cur))
+                })
+                & CONTACT_EPOCH_MASK
+        })
     }
 
     pub(crate) fn cancel_queued_contact_failure(&self, observed_epoch: u64) {
@@ -2281,9 +2291,11 @@ impl WorkerRuntime {
     }
 
     pub fn note_contact(&self) {
+        let contact = self.contact_lock.lock();
         self.last_contact_ms
             .fetch_max(super::health::liveness::now_ms(), Ordering::Release);
         self.advance_contact_epoch();
+        drop(contact);
         self.contact_wake.notify_one();
     }
 
@@ -2291,23 +2303,19 @@ impl WorkerRuntime {
         &self,
         expected_failure_seq: u64,
         contact_ms: u64,
+        still_live: impl FnOnce() -> bool,
     ) -> bool {
         let expected = expected_failure_seq & FAILURE_SEQ_MASK;
-        if self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK != expected {
+        let contact = self.contact_lock.lock();
+        if !still_live()
+            || self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK != expected
+        {
             return false;
         }
         self.last_contact_ms
             .fetch_max(contact_ms, Ordering::Release);
-        if self
-            .contact_state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                ((cur & FAILURE_SEQ_MASK) == expected).then_some(advance_epoch_word(cur))
-            })
-            .is_err()
-        {
-            return false;
-        }
-        fence(Ordering::SeqCst);
+        self.advance_contact_epoch();
+        drop(contact);
         #[cfg(test)]
         tests::fire_probe_epoch_hook();
         self.contact_wake.notify_one();
@@ -2333,16 +2341,23 @@ impl WorkerRuntime {
         {
             return;
         }
+        let contact = self.contact_lock.lock();
         self.last_contact_ms.fetch_max(now, Ordering::Release);
         self.advance_contact_epoch();
+        drop(contact);
         self.contact_wake.notify_one();
     }
 
-    pub(crate) fn note_token_contact_if_failure_seq(&self, expected: u64, now: u64) -> bool {
+    pub(crate) fn note_token_contact_if_failure_seq(
+        &self,
+        expected: u64,
+        now: u64,
+        still_live: impl FnOnce() -> bool,
+    ) -> bool {
         let cur = self.contact_state.load(Ordering::Acquire);
         cur & FAILURE_SEQ_MASK == expected & FAILURE_SEQ_MASK
             && ((self.last_contact_ms.load(Ordering::Relaxed) >= now && cur & FAILURE_BITS == 0)
-                || self.note_contact_if_failure_seq(expected, now))
+                || self.note_contact_if_failure_seq(expected, now, still_live))
     }
 
     /// Record decoded token progress without touching primary-transport contact state.
@@ -3389,6 +3404,11 @@ pub(crate) mod tests {
 
         pub(crate) fn failure_queued_for_test(&self) -> bool {
             self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_MASK != 0
+        }
+
+        pub(crate) fn queue_contact_failure(&self) -> u64 {
+            self.queue_contact_failure_if_live(|| true)
+                .expect("always live")
         }
     }
 
