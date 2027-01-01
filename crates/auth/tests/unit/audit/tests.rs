@@ -250,6 +250,10 @@ fn test_sanitize_for_log_newlines() {
 fn test_sanitize_for_log_control_chars() {
     assert_eq!(sanitize_for_log("test\x00null"), "test\\x00null");
     assert_eq!(sanitize_for_log("test\x1bescape"), "test\\x1bescape");
+    assert_eq!(
+        sanitize_for_log("a\tb\x00\x1b\u{0085}"),
+        "a\\tb\\x00\\x1b\\x85"
+    );
 }
 
 #[test]
@@ -291,12 +295,6 @@ fn test_sanitize_for_log_multibyte_utf8_truncates_by_char_count() {
     assert_eq!(
         sanitize_for_log(&ascii_over),
         format!("{ascii_exact}...[TRUNCATED]")
-    );
-
-    // Control characters and tabs escape identically via direct write!.
-    assert_eq!(
-        sanitize_for_log("a\tb\x00\x1b\u{0085}"),
-        "a\\tb\\x00\\x1b\\x85"
     );
 }
 
