@@ -293,6 +293,98 @@ fn registration(url: &str) -> Job {
 }
 
 #[tokio::test]
+async fn get_worker_prefers_live_group_health_over_failed_base_url_jobs() {
+    let (_context, queue, registry, service) = service_that_runs_no_job(10);
+    let url = "http://group:8000";
+    let id = registry.reserve_id_for_url(url);
+    register_ranks(&registry, url, 2);
+    let ranks = find_workers_by_url(&registry, url);
+    for rank in &ranks {
+        rank.set_status(WorkerStatus::Ready);
+    }
+
+    for job_type in [Job::REGISTRATION_TYPE, "UpdateWorker", "RemoveWorker"] {
+        let failure = JobStatus::failed(job_type, url, "unrelated job failed".to_string());
+        QueueTest::state(&queue)
+            .status_map
+            .insert(url.to_string(), failure);
+        for healthy in [true, false] {
+            ranks[1].set_status(if healthy {
+                WorkerStatus::Ready
+            } else {
+                WorkerStatus::NotReady
+            });
+            let GetWorkerResponse(group) = service.get_worker(id.as_str()).expect("live group");
+            assert_eq!(group.id, id.as_str());
+            assert_eq!(group.is_healthy, healthy, "{job_type}");
+            assert!(
+                ranks.iter().any(|rank| rank.url() == group.spec.url),
+                "{job_type}: the response describes a live rank"
+            );
+            let status = group.job_status.expect("the job failure stays visible");
+            assert_eq!(
+                (status.job_type.as_str(), status.status.as_str()),
+                (job_type, "failed")
+            );
+            assert_eq!(status.message.as_deref(), Some("unrelated job failed"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_worker_preserves_active_group_jobs_and_failures_without_live_ranks() {
+    let (_context, queue, registry, service) = service_that_runs_no_job(10);
+    let url = "http://group:8000";
+    let id = registry.reserve_id_for_url(url);
+    register_ranks(&registry, url, 2);
+    for rank in find_workers_by_url(&registry, url) {
+        rank.set_status(WorkerStatus::Ready);
+    }
+    for job_type in [Job::REGISTRATION_TYPE, "RemoveWorker", "UpdateWorker"] {
+        for status in [
+            JobStatus::pending(job_type, url),
+            JobStatus::processing(job_type, url),
+        ] {
+            let expected = status.status.clone();
+            QueueTest::state(&queue)
+                .status_map
+                .insert(url.to_string(), status);
+            let GetWorkerResponse(group) = service.get_worker(id.as_str()).expect("active job");
+            assert_eq!(group.id, id.as_str());
+            assert_eq!(group.spec.url, url);
+            assert!(!group.is_healthy, "{job_type}: {expected}");
+            let status = group.job_status.expect("the active job stays visible");
+            assert_eq!(
+                (status.job_type.as_str(), status.status.as_str()),
+                (job_type, expected.as_str())
+            );
+        }
+    }
+
+    for rank in find_workers_by_url(&registry, url) {
+        registry.remove_by_url(rank.url());
+    }
+    QueueTest::state(&queue).status_map.insert(
+        url.to_string(),
+        JobStatus::failed(
+            Job::REGISTRATION_TYPE,
+            url,
+            "registration failed".to_string(),
+        ),
+    );
+    let GetWorkerResponse(worker) = service
+        .get_worker(id.as_str())
+        .expect("failure without live ranks");
+    assert_eq!(worker.id, id.as_str());
+    assert_eq!(worker.spec.url, url);
+    assert!(!worker.is_healthy);
+    assert_eq!(
+        worker.job_status.expect("failure").message.as_deref(),
+        Some("registration failed")
+    );
+}
+
+#[tokio::test]
 async fn a_post_under_a_posts_registration_in_flight_is_told_to_poll_its_id_and_leaves_it() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";

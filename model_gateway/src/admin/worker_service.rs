@@ -920,25 +920,29 @@ impl WorkerService {
                 .get_status(worker_id.as_str())
                 .filter(|status| status.job_type == Job::REGISTRATION_TYPE)
         };
+        let active = in_flight
+            .as_ref()
+            .is_some_and(|status| matches!(status.status.as_str(), "pending" | "processing"));
+        if !active {
+            // A group is healthy once every rank is ready, regardless of an earlier job's failure.
+            let group = url.and_then(|url| {
+                find_workers_by_url(&self.worker_registry, &url)
+                    .iter()
+                    .map(worker_to_info)
+                    .min_by_key(|rank| rank.is_healthy)
+            });
+            if let Some(mut worker_info) = group {
+                worker_info.id = worker_id.as_str().to_string();
+                worker_info.job_status = in_flight;
+                return Ok(GetWorkerResponse(worker_info));
+            }
+        }
         if let Some(status) = in_flight.or_else(failed) {
             return Ok(GetWorkerResponse(WorkerInfo::pending(
                 worker_id.as_str(),
                 status.worker_url.clone(),
                 Some(status),
             )));
-        }
-
-        // The read of the group's id answers with the least ready rank, so a client polling it
-        // reads healthy once every rank is.
-        let group = url.and_then(|url| {
-            find_workers_by_url(&self.worker_registry, &url)
-                .iter()
-                .map(worker_to_info)
-                .min_by_key(|rank| rank.is_healthy)
-        });
-        if let Some(mut worker_info) = group {
-            worker_info.id = worker_id.as_str().to_string();
-            return Ok(GetWorkerResponse(worker_info));
         }
 
         Err(WorkerServiceError::NotFound {
