@@ -98,11 +98,15 @@ pub(crate) fn coerce(raw: &str, types: &[String], taint: &mut Taint) -> PyResult
                 }
                 _ => {}
             },
-            "boolean" => match py::strip(raw).to_lowercase().as_str() {
-                "true" | "1" => return Ok(Value::Bool(true)),
-                "false" | "0" => return Ok(Value::Bool(false)),
-                _ => {}
-            },
+            "boolean" => {
+                let stripped = py::strip(raw);
+                if stripped.eq_ignore_ascii_case("true") || stripped == "1" {
+                    return Ok(Value::Bool(true));
+                }
+                if stripped.eq_ignore_ascii_case("false") || stripped == "0" {
+                    return Ok(Value::Bool(false));
+                }
+            }
             "null" if matches!(py::strip(raw), "null" | "None") => return Ok(Value::Null),
             "object" | "array" => {
                 let mut t = None;
@@ -628,3 +632,7 @@ pub fn parse_response(
     parser.feed(text)?;
     parser.finalize().map(|(message, _)| message)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/response_parser/tests.rs"]
+mod tests;

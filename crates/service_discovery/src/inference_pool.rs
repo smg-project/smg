@@ -34,6 +34,7 @@ use super::{
     label_selector::{LabelSelectorError, LabelSelectorMatcher},
     provider::{DiscoveredWorker, DiscoveryKind},
     reconciler::{self, DesiredState},
+    validation::MAX_CHECK_INTERVAL_SECS,
 };
 
 /// The application protocol that puts a pool on gRPC (HTTP/2 over cleartext).
@@ -364,8 +365,8 @@ pub(crate) fn inference_pool_workers(
         .collect()
 }
 
-const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(1);
-const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(31_536_000);
+const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(MAX_CHECK_INTERVAL_SECS);
 
 fn clamp_check_interval(interval: Duration) -> Duration {
     interval.clamp(MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL)
@@ -448,7 +449,7 @@ pub async fn run_inference_pool_discovery(
         let check_interval = clamp_check_interval(config.check_interval);
         info!(
             namespace = config.namespace.as_deref().unwrap_or("*"),
-            check_interval_secs = check_interval.as_secs(),
+            check_interval_secs = check_interval.as_secs_f64(),
             "InferencePool Pod store synced; reconciling on change and periodically"
         );
         let mut interval = time::interval(check_interval);

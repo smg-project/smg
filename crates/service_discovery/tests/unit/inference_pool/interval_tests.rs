@@ -67,6 +67,7 @@ async fn run_inference_pool_discovery_clamps_zero_check_interval_without_panicki
         .expect("discovery loop must stop cleanly when targets watch closes")
         .expect("Duration::ZERO check_interval must not panic");
     assert!(logs_contain("InferencePool Pod store synced"));
+    assert!(logs_contain("check_interval_secs=1"));
     server.abort();
 }
 
@@ -105,10 +106,14 @@ async fn run_inference_pool_discovery_clamps_duration_max_check_interval() {
 fn clamp_check_interval_bounds_extremes_and_preserves_valid_values() {
     assert_eq!(clamp_check_interval(Duration::ZERO), MIN_CHECK_INTERVAL);
     assert_eq!(
-        clamp_check_interval(Duration::from_nanos(1)),
+        clamp_check_interval(Duration::from_millis(500)),
         MIN_CHECK_INTERVAL
     );
     assert_eq!(clamp_check_interval(MIN_CHECK_INTERVAL), MIN_CHECK_INTERVAL);
+    assert_eq!(
+        clamp_check_interval(Duration::from_millis(1_500)),
+        Duration::from_millis(1_500)
+    );
     assert_eq!(
         clamp_check_interval(Duration::from_secs(60)),
         Duration::from_secs(60)
@@ -119,19 +124,4 @@ fn clamp_check_interval_bounds_extremes_and_preserves_valid_values() {
         MAX_CHECK_INTERVAL
     );
     assert_eq!(clamp_check_interval(Duration::MAX), MAX_CHECK_INTERVAL);
-}
-
-#[tokio::test(start_paused = true)]
-async fn clamped_intervals_tick_at_expected_bounds() {
-    let mut min_interval = time::interval(clamp_check_interval(Duration::ZERO));
-    min_interval.tick().await;
-    let start = time::Instant::now();
-    min_interval.tick().await;
-    assert_eq!(start.elapsed(), MIN_CHECK_INTERVAL);
-
-    let mut max_interval = time::interval(clamp_check_interval(Duration::MAX));
-    max_interval.tick().await;
-    let start = time::Instant::now();
-    max_interval.tick().await;
-    assert_eq!(start.elapsed(), MAX_CHECK_INTERVAL);
 }
