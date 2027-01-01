@@ -120,8 +120,8 @@ fn test_gc_keeps_recent_partials() {
 
 #[test]
 fn test_gc_skips_complete_assemblies() {
-    // A complete assembly sitting in the map (before its owning receive_chunk extracts it) must not
-    // be removed by gc even if the timeout would otherwise apply.
+    // `receive_chunk` removes complete assemblies under its shard lock, so none sit in the map;
+    // this test pins the defensive `!is_complete()` guard in `gc` even past the timeout.
     let asm = ChunkAssembler::new();
     let old = Instant::now() - Duration::from_secs(60);
     let k: AssemblyKey = ("peer".into(), "complete".into());
