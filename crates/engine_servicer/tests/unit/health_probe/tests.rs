@@ -1,6 +1,8 @@
 use std::{
+    collections::HashSet,
     future::{pending, ready},
-    sync::{Arc, Mutex},
+    sync::{Arc, Barrier, Mutex},
+    thread,
 };
 
 use super::*;
@@ -104,12 +106,112 @@ async fn neither_within_the_bound_times_out() {
 
 #[test]
 fn a_role_other_than_null_is_disaggregated() {
-    assert!(!disaggregated_role(""));
-    assert!(!disaggregated_role(r#"{"tp_size":2}"#));
-    assert!(!disaggregated_role(r#"{"disaggregation_mode":"null"}"#));
+    for raw in [
+        "",
+        "null",
+        "{invalid",
+        "[]",
+        r#""prefill""#,
+        r#"{"disaggregation_mode":"prefill""#,
+        r#"{"disaggregation_mode":"prefill"} trailing"#,
+        r#"{"tp_size":2}"#,
+        r#"{"disaggregation_mode":null}"#,
+        r#"{"disaggregation_mode":123}"#,
+        r#"{"disaggregation_mode":-1}"#,
+        r#"{"disaggregation_mode":1.5}"#,
+        r#"{"disaggregation_mode":true}"#,
+        r#"{"disaggregation_mode":{"kind":"prefill"}}"#,
+        r#"{"disaggregation_mode":["prefill"]}"#,
+        r#"{"disaggregation_mode":""}"#,
+        r#"{"disaggregation_mode":"   "}"#,
+        r#"{"disaggregation_mode":"null"}"#,
+        r#"{"disaggregation_mode":"NULL"}"#,
+        r#"{"disaggregation_mode":" null "}"#,
+        r#"{"disaggregation_mode":"nu\u006cl"}"#,
+        r#"{"disaggregation_mode":"none"}"#,
+        r#"{"disaggregation_mode":"None"}"#,
+        r#"{"disaggregation_mode":"NONE"}"#,
+        r#"{"disaggregation_mode":" none "}"#,
+        r#"{"disaggregation_mode":"no\u006ee"}"#,
+        r#"{"disaggregation_mode":"prefill","disaggregation_mode":"null"}"#,
+        r#"{"disaggregation_mode":"prefill","disaggregation_mode":null}"#,
+        r#"{"disaggregation_mode":"prefill","disaggregation_mode":123}"#,
+    ] {
+        assert!(!disaggregated_role(raw), "expected false for {raw}");
+    }
     for role in ["prefill", "decode", "encode"] {
         assert!(disaggregated_role(&format!(
-            r#"{{"disaggregation_mode":"{role}"}}"#
+            r#"{{"tp_size":4,"nested":{{"a":[1,2]}},"disaggregation_mode":"{role}"}}"#
         )));
     }
+    for raw in [
+        r#"{"disaggregation_mode":" prefill "}"#,
+        r#"{"disaggregation_mode":"\u0070refill"}"#,
+        r#"{"disaggregation\u005fmode":"prefill"}"#,
+        r#"{"disaggregation_mode":"null","disaggregation_mode":"prefill"}"#,
+        r#"{"disaggregation_mode":123,"disaggregation_mode":"prefill"}"#,
+        r#"{"disaggregation_mode":"prefill","disaggregation_mode":"prefill"}"#,
+    ] {
+        assert!(disaggregated_role(raw), "expected true for {raw}");
+    }
+    let err = serde_json::Deserializer::from_str("123")
+        .deserialize_map(DisaggregatedRole)
+        .expect_err("non-object JSON fails map visitor");
+    assert!(err.to_string().contains("JSON object"));
+}
+
+#[test]
+fn probe_request_id_is_unique_across_threads_and_carries_monotonic_seq() {
+    let parse_id = |id: &str| -> (u128, u64) {
+        let rest = id
+            .strip_prefix("HEALTH_CHECK_")
+            .expect("HEALTH_CHECK_ prefix");
+        let (nanos, seq) = rest.split_once('_').expect("nanos_seq suffix");
+        assert_eq!(seq.len(), 16, "fixed 16-hex-digit suffix: {id}");
+        assert!(
+            seq.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "lowercase hex suffix: {id}"
+        );
+        (
+            nanos.parse::<u128>().expect("nanos u128"),
+            u64::from_str_radix(seq, 16).expect("seq hex u64"),
+        )
+    };
+
+    let sample: Vec<String> = (0..16).map(|_| probe_request_id()).collect();
+    let parsed: Vec<(u128, u64)> = sample.iter().map(|id| parse_id(id)).collect();
+    for pair in parsed.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert!(pair[1].1 > pair[0].1, "seq must advance: {pair:?}");
+    }
+    for (i, a) in sample.iter().enumerate() {
+        for b in &sample[i + 1..] {
+            assert!(!a.starts_with(b.as_str()) && !b.starts_with(a.as_str()));
+        }
+    }
+
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 500;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                (0..PER_THREAD)
+                    .map(|_| probe_request_id())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+
+    let mut seen = HashSet::with_capacity(THREADS * PER_THREAD);
+    for handle in handles {
+        for id in handle.join().expect("probe worker thread") {
+            let _ = parse_id(&id);
+            assert!(seen.insert(id), "duplicate probe request id");
+        }
+    }
+    assert_eq!(seen.len(), THREADS * PER_THREAD);
 }

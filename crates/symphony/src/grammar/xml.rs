@@ -8,10 +8,12 @@ use serde_json::Value;
 
 use super::{
     schema::{
-        has_local_reference, keyword, kind, sent_bytes, shape, string_enum, Definitions, Required,
+        has_local_reference, is_closed_empty, is_closed_empty_root, keyword, kind, sent_bytes,
+        shape, string_enum, Definitions, Required,
     },
     words, CallMarkers, Count, Grammar, Tag,
 };
+use crate::tagged::value::Kind;
 
 /// The words the assembler reads as a boolean.
 const BOOLEAN_WORDS: [&str; 4] = ["true", "false", "True", "False"];
@@ -132,18 +134,16 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Option<Grammar> {
     let block = markers.block.as_ref()?;
-    let writer = Writer {
-        separator,
-        exits: &markers.call_exits,
-    };
     let invokes = tools
         .iter()
         .map(|tool| {
-            writer.invoke(
-                markers,
-                &tool.function.name,
-                tool.function.parameters_schema(),
-            )
+            let parameters = tool.function.parameters_schema();
+            Writer {
+                separator,
+                exits: &markers.call_exits,
+                root: parameters,
+            }
+            .invoke(markers, &tool.function.name, parameters)
         })
         .collect();
     let invokes = count.separated(invokes);
@@ -169,6 +169,7 @@ pub(super) fn calls(
 struct Writer<'a> {
     separator: &'a str,
     exits: &'a [&'a str],
+    root: &'a Value,
 }
 
 impl Writer<'_> {
@@ -203,7 +204,17 @@ impl Writer<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_text(close);
+            return if depth == DEPTH && is_closed_empty_root(schema, definitions) {
+                Grammar::ConstString(String::new())
+            } else if depth < DEPTH && is_closed_empty(schema, definitions) {
+                Grammar::ConstString(if Kind::of(self.root, schema) == Some(Kind::Object) {
+                    String::new()
+                } else {
+                    "{}".to_string()
+                })
+            } else {
+                self.any_text(close)
+            };
         };
         if !budget.has_an_element() {
             // What the loop below would write for the whole object, before any property of it

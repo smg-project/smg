@@ -165,9 +165,9 @@ fn one_switch(
 
 fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entered {
     Box::new(move |store: &MemoryStore| {
-        let switch = store.with_snapshot(|world| world.spec().overload_switch());
+        let roles = store.with_snapshot(|world| world.spec().overload_roles());
         let leads = || lead_under(fence.as_deref()).is_some();
-        holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
+        holder.state_overload_roles(store, roles, &leads);
         holder.publish_again();
         warm_lists::warm_all(store, &holder);
     })
