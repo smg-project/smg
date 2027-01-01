@@ -168,7 +168,7 @@ impl Dispatches {
 /// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
 /// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
 /// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
-/// delay (`RankCredit::told_delay`) and generation. A send/end reads `copied` after `copy_told`.
+/// delay (`RankCredit::told_delay`), generation, and unread cache; `copied` follows `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -684,6 +684,8 @@ impl RankCredit {
 
     /// Held sends after `rel` and the `(tokens, unsized)` subset at or before `hi`.
     /// Lane 7's spare words cache `(hi, prev)` under a seqlock so steady-state reads take no lock.
+    /// Whatever takes a held send out of the lanes or folds calls `invalidate_unread` first, under
+    /// every lane's lock. A send held after the cache fills counts above `prev`, whatever its date.
     pub(crate) fn partition_unread(
         &self,
         rel: u64,

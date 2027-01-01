@@ -1682,7 +1682,33 @@ fn partition_unread_caches_prev_lock_free_until_release_or_window_change() {
         )
     );
 
-    // Concurrent writers (record + release) and readers never see torn totals.
+    // Concurrent alternating windows over fixed sends catch torn seqlock (hi, prev) pairings.
+    let fixed = Arc::new(RankCredit::default());
+    fixed.record(95, SendSize::stated(10));
+    fixed.record(105, SendSize::stated(10));
+    fixed.record(105, SendSize::estimated(50));
+    std::thread::scope(|scope| {
+        for t in 0..4u64 {
+            let row = Arc::clone(&fixed);
+            scope.spawn(move || {
+                for step in 0..2_000u64 {
+                    let hi = if (step + t).is_multiple_of(2) {
+                        100
+                    } else {
+                        110
+                    };
+                    let (sent, pt, pu) = row.partition_unread(80, hi, false);
+                    assert_eq!(
+                        (sent.requests, sent.tokens, sent.unsized_requests),
+                        (3, 20, 1)
+                    );
+                    assert_eq!((pt, pu), if hi == 100 { (10, 0) } else { (20, 1) });
+                }
+            });
+        }
+    });
+
+    // Concurrent writers (record + release) and readers make progress without panic or deadlock.
     let shared = Arc::new(RankCredit::default());
     std::thread::scope(|scope| {
         for t in 0..4u64 {
@@ -1702,7 +1728,7 @@ fn partition_unread_caches_prev_lock_free_until_release_or_window_change() {
             scope.spawn(move || {
                 for step in 1..=500u64 {
                     let (sent, pt, pu) = s.partition_unread(80 + step / 2, 100 + step / 2, false);
-                    assert!(pt <= sent.tokens && pu <= sent.unsized_requests);
+                    assert!(pt <= sent.tokens && pt.is_multiple_of(10) && pu == 0);
                 }
             });
         }
