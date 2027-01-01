@@ -1625,7 +1625,10 @@ impl BasicWorker {
         let _liveness = shared_runtime.liveness_lock();
         let old_slot = other.engine_connection.slot_weak();
         if !self.engine_connection.slot_ptr_eq(&old_slot) {
-            liveness::clear_deferred_wedged(self, same_engine.then_some(&shared_runtime), true);
+            if same_engine && shared_runtime.liveness_veto() == Some(StallReason::Wedged) {
+                let view: Arc<dyn Worker> = Arc::new(self.liveness_view());
+                liveness::clear_deferred_wedged(&view, Some(&shared_runtime), true);
+            }
             shared_runtime.discard_deferred_wedged(true);
         }
         if !same_engine {

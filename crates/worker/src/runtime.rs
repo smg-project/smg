@@ -1941,30 +1941,29 @@ impl WorkerRuntime {
     pub(crate) fn take_deferred_wedged(&self, stall: Duration, confirmed: bool) -> bool {
         let hot = !self.contact_failure_active() || self.contact_age() < stall;
         let ok = self.liveness_veto() == Some(StallReason::Wedged) && hot;
-        let s = u64::from(confirmed) * self.load_report_seq.load(Ordering::Acquire);
+        let s = self.engine_stall_gen.load(Ordering::Acquire);
         let h = u64::from(!confirmed) * HOLD_MASK;
         ok && self.update_deferred(|c| (c & h == 0 && c & GEN_MASK > s).then_some(c & !GEN_MASK))
     }
 
     pub(crate) fn defer_drained(&self, stall: Duration) -> bool {
-        let hot = !self.contact_failure_active() || self.contact_age() < stall;
-        self.tracked_load() == 0 && !self.engine_stalled() && hot && self.defer_wedged(None, true)
+        self.tracked_load() == 0 && !self.engine_stalled() && self.defer_wedged(None, stall)
     }
 
-    pub(crate) fn defer_wedged(&self, stall_gen: Option<u64>, hot: bool) -> bool {
+    pub(crate) fn defer_wedged(&self, stall_gen: Option<u64>, stall: Duration) -> bool {
         if stall_gen.is_some_and(|g| self.engine_stall_gen.load(Ordering::Acquire) > g) {
             return false;
         }
         let (mut now, a) = (false, stall_gen.map(|g| g.saturating_add(1).min(GEN_MASK)));
         self.update_deferred(|c| {
+            let h = !self.contact_failure_active() || self.contact_age() < stall;
             #[cfg(test)]
             tests::fire_defer_wedged_hook(c & HOLD_MASK != 0);
-            now = hot && c & HOLD_MASK == 0;
+            now = h && c & HOLD_MASK == 0;
             let m = if a.is_some() { GEN_MASK } else { DRAINED_BIT };
             let s = a.map_or(DRAINED_BIT, |g| (c & GEN_MASK).max(g));
-            Some(if now { c & !m } else { (c & !m) | s })
-        });
-        now
+            (h || a.is_some()).then_some(if now { c & !m } else { (c & !m) | s })
+        }) && now
     }
 
     pub(crate) fn enter_load_record(&self, live: impl FnOnce() -> bool) -> Option<(u64, u64)> {

@@ -719,12 +719,9 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     }
 }
 
-pub(crate) fn clear_deferred_wedged(w: &dyn Worker, st: Option<&WorkerRuntime>, confirmed: bool) {
-    let t = thresholds().0;
-    if let Some(s) = st.filter(|s| s.take_deferred_wedged(t, confirmed) && w.set_stall(None)) {
-        s.note_engine_stall(false);
-        s.note_admitted();
-        Metrics::set_worker_stalled(w.url(), StallReason::Wedged.as_str(), false);
+pub(crate) fn clear_deferred_wedged(w: &Arc<dyn Worker>, st: Option<&WorkerRuntime>, force: bool) {
+    if let Some(s) = st.filter(|s| s.take_deferred_wedged(thresholds().0, force)) {
+        set(w, Some(s), None, "progress");
     }
 }
 
@@ -748,7 +745,7 @@ fn clear_unreachable_on_contact(
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
         || state.is_some_and(WorkerRuntime::contact_failure_active)
     {
-        clear_deferred_wedged(worker.as_ref(), state, false);
+        clear_deferred_wedged(worker, state, false);
         return;
     }
     set(worker, state, None, "contact");
@@ -794,7 +791,7 @@ impl Drop for LoadGuard<'_> {
                 if !is_of_same_engine(t, s) || !BasicWorker::slot_live(self.0, s) {
                     return;
                 }
-                clear_deferred_wedged(t.as_ref(), (m & 1 != 0).then_some(s), false);
+                clear_deferred_wedged(t, (m & 1 != 0).then_some(s), false);
                 let stop = records_stopped(s.pushes_load_records(), s.latest_contact_age(), stale);
                 let ok = m & 2 != 0 && s.liveness_veto() == Some(StallReason::Wedged);
                 if ok && !s.silent_since_failure(stall) && !stop && s.defer_drained(stall) {
@@ -919,7 +916,7 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
         if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
             || state.is_some_and(WorkerRuntime::contact_failure_active)
         {
-            clear_deferred_wedged(worker.as_ref(), state, false);
+            clear_deferred_wedged(worker, state, false);
             return;
         }
         set(worker, state, None, "probe");
@@ -968,7 +965,7 @@ fn on_contact_failed_on(
             let u = Some(StallReason::Unreachable);
             finish_stall(worker, Some(state), (prev, u), what, true);
         } else {
-            clear_deferred_wedged(worker.as_ref(), Some(state), false);
+            clear_deferred_wedged(worker, Some(state), false);
         }
         return;
     }
@@ -1113,7 +1110,7 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
             } else if load == 0 && state.is_none_or(|s| s.defer_drained(stall)) {
                 set(worker, state, None, "drained");
             } else {
-                clear_deferred_wedged(worker.as_ref(), state, false);
+                clear_deferred_wedged(worker, state, false);
             }
             return;
         }
@@ -1197,14 +1194,13 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
         if !is_of_same_engine(target, runtime) || !BasicWorker::slot_live(worker, runtime) {
             return;
         }
-        let hot = ok || !runtime.contact_failure_active() || runtime.contact_age() < thresholds().0;
         match runtime.liveness_veto() {
             Some(StallReason::Unreachable) if ok && !runtime.contact_failure_active() => {
                 set(target, Some(runtime), None, "contact");
                 drop(liveness);
                 signal_if_demoted(target);
             }
-            Some(StallReason::Wedged) if runtime.defer_wedged(Some(stall_gen), hot) => {
+            Some(StallReason::Wedged) if runtime.defer_wedged(Some(stall_gen), thresholds().0) => {
                 set(target, Some(runtime), None, "progress");
             }
             Some(StallReason::Wedged | StallReason::Unreachable) | None => {}
@@ -7634,5 +7630,83 @@ pub(crate) mod tests {
         assert!(!rt_ok.engine_stalled());
         assert!(w_ok.published_available());
         assert!(w_ok.is_available());
+    }
+
+    #[test]
+    fn clear_deferred_wedged_logs_readmission_via_set() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tracing::{
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+            Event, Level, Metadata, Subscriber,
+        };
+
+        struct Capture(Arc<AtomicUsize>);
+        struct Seen {
+            msg: String,
+            cause: String,
+        }
+        impl Visit for Seen {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "cause" {
+                    self.cause = value.to_string();
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.msg = format!("{value:?}");
+                }
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                *meta.level() <= Level::INFO
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut seen = Seen {
+                    msg: String::new(),
+                    cause: String::new(),
+                };
+                event.record(&mut seen);
+                if seen.msg == "Worker re-admitted by liveness" && seen.cause == "progress" {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-clear-deferred-log:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        let (fail_resume_tx, fail_thread) = defer_token_behind_queued_disconnect(&w);
+
+        let logged = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::with_default(Capture(Arc::clone(&logged)), || {
+            on_contact(&w);
+        });
+
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.engine_stalled());
+        assert!(w.published_available());
+        assert_eq!(
+            logged.load(Ordering::Relaxed),
+            1,
+            "clear_deferred_wedged must log \"Worker re-admitted by liveness\" via set"
+        );
     }
 }
