@@ -261,6 +261,18 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     workers.iter().map(stated).collect()
 }
 
+/// Zero while `tried` is empty, else the route's attempt, else `derived` when it states none.
+#[must_use]
+pub(crate) fn attempt_number(inputs: &PlacementInputs<'_>, derived: impl FnOnce() -> usize) -> u8 {
+    if inputs.tried.is_empty() {
+        return 0;
+    }
+    match inputs.attempt.filter(|&attempt| attempt > 0) {
+        Some(attempt) => u8::try_from(attempt).unwrap_or(u8::MAX),
+        None => u8::try_from(derived()).unwrap_or(u8::MAX),
+    }
+}
+
 /// The classic sticky `rid_key` lacks retry and turn suffixes and must never substitute for a
 /// missing `rid`.
 #[must_use]
@@ -283,14 +295,7 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = if inputs.tried.is_empty() {
-        0
-    } else {
-        inputs.attempt.filter(|&attempt| attempt > 0).map_or_else(
-            || u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX),
-            |attempt| u8::try_from(attempt).unwrap_or(u8::MAX),
-        )
-    };
+    request.attempt = attempt_number(inputs, || inputs.tried.len());
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs

@@ -81,7 +81,9 @@ use crate::{
             overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
+            place_request::{
+                attempt_number, named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER,
+            },
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -155,6 +157,8 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    /// The route's 0-based attempt. Ignored while `tried` is empty so a retry that tried nobody
+    /// stays a first ask; `None` and `Some(0)` both fall back to counting `tried`.
     pub attempt: Option<u32>,
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
@@ -3210,8 +3214,8 @@ pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
     tried.iter().any(|engine| engine == worker.base_url())
 }
 
-/// The list counts the engines the request tried, which a placement reads as its retry number (a
-/// pair's, half of it rounded up).
+/// The list counts the engines the request tried, which a placement reads as its retry number
+/// where the route states no `attempt` (a pair's, half of it rounded up).
 pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
     if !tried.iter().any(|noted| noted == engine) {
         tried.push(engine.to_string());
@@ -3763,21 +3767,14 @@ fn with_pair_request<'e, R>(
     if inputs.paid_admission.is_some() {
         request.paid_admission = Some(&paid);
     }
-    request.attempt = if inputs.tried.is_empty() {
-        0
-    } else {
-        inputs.attempt.filter(|&attempt| attempt > 0).map_or_else(
-            || {
-                let attempts = if request.pair_already_targeted {
-                    inputs.tried.len()
-                } else {
-                    inputs.tried.len().div_ceil(2)
-                };
-                u8::try_from(attempts).unwrap_or(u8::MAX)
-            },
-            |attempt| u8::try_from(attempt).unwrap_or(u8::MAX),
-        )
-    };
+    let targeted = request.pair_already_targeted;
+    request.attempt = attempt_number(&inputs, || {
+        if targeted {
+            inputs.tried.len()
+        } else {
+            inputs.tried.len().div_ceil(2)
+        }
+    });
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
