@@ -28,12 +28,15 @@ use super::{
 };
 use crate::{
     document::spec::QueueOrder,
-    engine::framework::{
-        admission::{
-            at_the_in_flight_read, edges::tests::logged, over_bit, sizing::tests as sizing_tests,
-            BandTerms, Since,
+    engine::{
+        framework::{
+            admission::{
+                at_the_in_flight_read, edges::tests::logged, over_bit,
+                sizing::tests as sizing_tests, BandTerms, Since,
+            },
+            limits::Charged,
         },
-        limits::Charged,
+        in_process::InProcess,
     },
     stages::cost_terms::CostTerm,
     tracking::Placed,
@@ -4936,7 +4939,7 @@ fn gone_brackets_retirement_marks_with_odd_then_even_restating_generation() {
 
 #[test]
 fn room_on_closes_finite_in_flight_rule_on_load_panic() {
-    use super::super::{booked::Measure, uncounted_bit, DeferredPayloads, LoadDefer, RETIRED};
+    use super::super::{booked::Measure, uncounted_bit, DeferredPayloads, LoadDefer};
     use crate::{
         engine::{records::WorkerVerdict, view::Role},
         stages::cost_terms::LoadField,
@@ -5092,6 +5095,11 @@ fn room_on_closes_finite_in_flight_rule_on_load_panic() {
         assert!(room.load_limits.book(Part::default(), FIRST));
         room.load_limits.unbook(FIRST);
     }
+}
+
+#[test]
+fn room_on_excludes_panicked_worker_stale_request_room_from_two_worker_measure() {
+    use super::super::{DeferredPayloads, LoadDefer};
 
     let mut mixed = live(0, 1000.0);
     mixed.terms.in_flight = 100.0;
@@ -5136,6 +5144,11 @@ fn room_on_closes_finite_in_flight_rule_on_load_panic() {
     assert!(room.load_limits.open());
     drop(_hook);
     drop(w1_guards);
+}
+
+#[test]
+fn room_on_load_panic_defers_reentrant_payload_drop_past_sizing_lock() {
+    use super::super::{booked::Measure, DeferredPayloads, LoadDefer, RETIRED};
 
     struct GoneOnDrop {
         member: Arc<Since>,
@@ -5147,6 +5160,7 @@ fn room_on_closes_finite_in_flight_rule_on_load_panic() {
             self.dropped.store(true, SeqCst);
         }
     }
+
     let (room, member, _) = single(measure::sizing(COUNT_ONLY), vec![live(0, 10.0)], 0);
     let room = Arc::new(room);
     let dropped = Arc::new(AtomicBool::new(false));
@@ -5183,101 +5197,105 @@ fn room_on_closes_finite_in_flight_rule_on_load_panic() {
     assert!(!room.load_limits.open());
 }
 
-#[test]
-fn first_fit_and_best_fit_queues_close_panicking_worker_inside_room_on() {
+fn sized_queue_engine(order: &str, rules: serde_json::Value) -> &'static InProcess {
     use serde_json::json;
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+    };
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "random"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": { "single": rules },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 60_000,
+                        "order": order
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid sized queue policy spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+#[test]
+fn first_fit_queue_closes_panicking_worker_inside_room_on() {
+    use serde_json::json;
+
+    use crate::{
         engine::{
             decision_engine::DecisionEngine,
-            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            in_process::{lists::PublishedList, WorkerLists},
             records::WorkerVerdict,
             view::Role,
             PlaceRequest, Prompt, Unplaced,
         },
-        stages::registry::StageRegistry,
         tracking::{lease::ReleaseReason, placement::Placement},
     };
 
-    let build_engine = |order: &str, rules: serde_json::Value| {
-        let doc: PolicySpec = serde_json::from_value(json!({
-            "apiVersion": "smg.policy/v1",
-            "generation": 1,
-            "profiles": {
-                "default": {
-                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
-                    "pick": "random"
-                }
-            },
-            "admissions": {
-                "batch": {
-                    "load_limits": { "single": rules },
-                    "scheduler": {
-                        "retry_after_s": { "min": 1, "max": 2 },
-                        "queues": [{
-                            "priority": -1,
-                            "size": 4,
-                            "timeout_ms": 60_000,
-                            "order": order
-                        }]
-                    }
-                }
-            },
-            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
-        }))
-        .expect("valid sized queue policy spec");
-        let catalog = StageRegistry::builtin()
-            .holding_requests()
-            .counting_worker_load();
-        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
-        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
-        engine
-    };
-
-    let ff_engine = build_engine(
+    let engine = sized_queue_engine(
         "first-fit",
         json!([
             { "limit": 100, "reopen_at_percent": 100, "metrics": [{ "name": "sent.tokens" }] },
             { "limit": 10, "reopen_at_percent": 100, "metrics": [{ "name": "candidate.in_flight" }] }
         ]),
     );
-    let ff_w0: Arc<dyn Worker> = ready_worker("http://ff-w0:8000", MODEL);
-    let ff_w1: Arc<dyn Worker> = ready_worker("http://ff-w1:8000", MODEL);
-    let ff_id0 = worker_id(&*ff_w0);
-    let ff_id1 = worker_id(&*ff_w1);
-    let ff_members = PublishedList::new(Arc::from([Arc::clone(&ff_w0), Arc::clone(&ff_w1)]));
+    let w0: Arc<dyn Worker> = ready_worker("http://ff-w0:8000", MODEL);
+    let w1: Arc<dyn Worker> = ready_worker("http://ff-w1:8000", MODEL);
+    let id0 = worker_id(&*w0);
+    let id1 = worker_id(&*w1);
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
     let tokens80 = vec![1_u32; 80];
     let tokens10 = vec![1_u32; 10];
-    let ff_place = |tokens: &[u32], ticket| {
-        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(ff_members.lent()));
+    let place = |tokens: &[u32], ticket| {
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
         req.priority = -10;
         req.ticket = ticket;
         req.prompt = Prompt {
             tokens: Some(tokens),
             ..Prompt::NONE
         };
-        ff_engine.place(&req).map(Placement::kept)
+        engine.place(&req).map(Placement::kept)
     };
-    let ff_prime = ff_place(&tokens10, None).expect("prime staffs both first-fit workers");
-    drop(ff_prime);
-    let (admitted, limits) = ff_engine.with_spec(|spec| {
+    let prime = place(&tokens10, None).expect("prime staffs both first-fit workers");
+    drop(prime);
+    let (admitted, limits) = engine.with_spec(|spec| {
         let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
         let limits = admitted.load_limits(0, MODEL).expect("load limits");
         (admitted, limits)
     });
-    let ff_m0 = admitted
-        .member_of(&limits, 0, (ff_id0, 0))
+    let m0 = admitted
+        .member_of(&limits, 0, (id0, 0))
         .expect("ff_w0 member");
-    let ff_m1 = admitted
-        .member_of(&limits, 0, (ff_id1, 0))
+    let m1 = admitted
+        .member_of(&limits, 0, (id1, 0))
         .expect("ff_w1 member");
-    let ff_t0 = Target {
-        id: ff_id0,
+    let t0 = Target {
+        id: id0,
         ..Target::default()
     };
-    let ff_t1 = Target {
-        id: ff_id1,
+    let t1_target = Target {
+        id: id1,
         ..Target::default()
     };
     let tok = |tokens| Part {
@@ -5285,55 +5303,55 @@ fn first_fit_and_best_fit_queues_close_panicking_worker_inside_room_on() {
         uncached: 0,
         output: 0,
     };
-    assert!(admitted.record(Key::Seed(101), &limits, tok(50), FIRST, &ff_t0));
-    assert!(admitted.record(Key::Seed(102), &limits, tok(50), FIRST, &ff_t0));
-    assert!(admitted.record(Key::Seed(103), &limits, tok(50), FIRST, &ff_t1));
-    assert!(admitted.record(Key::Seed(104), &limits, tok(50), FIRST, &ff_t1));
+    assert!(admitted.record(Key::Seed(101), &limits, tok(50), FIRST, &t0));
+    assert!(admitted.record(Key::Seed(102), &limits, tok(50), FIRST, &t0));
+    assert!(admitted.record(Key::Seed(103), &limits, tok(50), FIRST, &t1_target));
+    assert!(admitted.record(Key::Seed(104), &limits, tok(50), FIRST, &t1_target));
     assert!(!limits.open());
-    let Err(Unplaced::Held(t1)) = ff_place(&tokens80, None) else {
+    let Err(Unplaced::Held(t1)) = place(&tokens80, None) else {
         panic!("first-fit: 80-token arrival must queue when both workers are full");
     };
-    let Err(Unplaced::Held(t2)) = ff_place(&tokens10, None) else {
+    let Err(Unplaced::Held(t2)) = place(&tokens10, None) else {
         panic!("first-fit: 10-token t2 must queue behind t1");
     };
-    let Err(Unplaced::Held(t3)) = ff_place(&tokens10, None) else {
+    let Err(Unplaced::Held(t3)) = place(&tokens10, None) else {
         panic!("first-fit: 10-token t3 must queue behind t2");
     };
 
     admitted.unbook(Key::Seed(102), FIRST);
     admitted.unbook(Key::Seed(104), FIRST);
-    assert_eq!(ff_m0.load.over.load(SeqCst), 0);
-    assert_eq!(ff_m1.load.over.load(SeqCst), 0);
-    let ff_w1_url = ff_w1.url().to_owned();
+    assert_eq!(m0.load.over.load(SeqCst), 0);
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    let w1_url = w1.url().to_owned();
     let armed = Arc::new(AtomicBool::new(true));
     let panicked = Arc::new(AtomicUsize::new(0));
     let armed_cb = Arc::clone(&armed);
     let panicked_cb = Arc::clone(&panicked);
-    let ff_m1_cb = Arc::clone(&ff_m1);
+    let m1_cb = Arc::clone(&m1);
     let _hook = on_worker_load(move |worker| {
-        if worker.url() == ff_w1_url
+        if worker.url() == w1_url
             && armed_cb.load(SeqCst)
-            && !ff_m1_cb.load.judging.is_locked()
-            && ff_m1_cb.load.restating.load(SeqCst) & 1 == 0
+            && !m1_cb.load.judging.is_locked()
+            && m1_cb.load.restating.load(SeqCst) & 1 == 0
         {
             panicked_cb.fetch_add(1, SeqCst);
             panic_any("ff_w1 panics inside first-fit room_on");
         }
     });
-    ff_engine.sweep(Instant::now() + Duration::from_secs(1));
+    engine.sweep(Instant::now() + Duration::from_secs(1));
 
     assert_eq!(
         panicked.load(SeqCst),
         1,
         "first-fit: sweep wake must panic on ff_w1 inside room_on"
     );
-    assert!(ff_m1.load.load_panicked.load(SeqCst));
+    assert!(m1.load.load_panicked.load(SeqCst));
     assert_ne!(
-        ff_m1.load.over.load(SeqCst) & over_bit(1, 0),
+        m1.load.over.load(SeqCst) & over_bit(1, 0),
         0,
         "first-fit: finite candidate.in_flight rule on ff_w1 must close when room_on panics"
     );
-    assert_eq!(ff_m0.load.over.load(SeqCst), 0);
+    assert_eq!(m0.load.over.load(SeqCst), 0);
     assert!(
         !limits.open(),
         "first-fit: room must have zero free workers beyond t2's turn after ff_w1 panics"
@@ -5341,180 +5359,215 @@ fn first_fit_and_best_fit_queues_close_panicking_worker_inside_room_on() {
     assert_eq!(
         admitted
             .verdicts(&limits, Some(-10))
-            .overloaded(Role::Single, (ff_id1, 0)),
+            .overloaded(Role::Single, (id1, 0)),
         Some(true),
         "first-fit: verdicts must report panicked ff_w1 overloaded"
     );
-    let Err(Unplaced::Held(_)) = ff_place(&tokens10, Some(t3)) else {
+    let Err(Unplaced::Held(_)) = place(&tokens10, Some(t3)) else {
         panic!("first-fit: t3 must NOT be granted a second turn after ff_w1 panicked in room_on");
     };
-    let p_t2 = ff_place(&tokens10, Some(t2)).expect("first-fit: t2 places on healthy ff_w0");
+    let p_t2 = place(&tokens10, Some(t2)).expect("first-fit: t2 places on healthy ff_w0");
 
     armed.store(false, SeqCst);
     drop(_hook);
-    ff_engine.sweep(Instant::now() + Duration::from_secs(2));
-    assert!(!ff_m1.load.load_panicked.load(SeqCst));
-    assert_eq!(ff_m1.load.over.load(SeqCst), 0);
-    let p_t3 = ff_place(&tokens10, Some(t3)).expect("first-fit: t3 places after ff_w1 recovers");
-    ff_engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.sweep(Instant::now() + Duration::from_secs(2));
+    assert!(!m1.load.load_panicked.load(SeqCst));
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    let p_t3 = place(&tokens10, Some(t3)).expect("first-fit: t3 places after ff_w1 recovers");
+    engine.give_up(t1, ReleaseReason::ClientGone);
     drop((p_t2, p_t3));
     admitted.unbook(Key::Seed(101), FIRST);
     admitted.unbook(Key::Seed(103), FIRST);
+}
 
-    let bf_engine = build_engine(
+#[test]
+fn best_fit_queue_closes_panicking_worker_inside_room_on() {
+    use serde_json::json;
+
+    use crate::{
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, WorkerLists},
+            records::WorkerVerdict,
+            view::Role,
+            PlaceRequest, Prompt, Unplaced,
+        },
+        tracking::{lease::ReleaseReason, placement::Placement},
+    };
+
+    let engine = sized_queue_engine(
         "best-fit",
         json!([
             { "limit": 2, "reopen_at_percent": 100, "metrics": [{ "name": "candidate.in_flight" }] }
         ]),
     );
-    let bf_w0: Arc<dyn Worker> = without_runtime_state(ready_worker("http://bf-w0:8000", MODEL));
-    let bf_w1: Arc<dyn Worker> = without_runtime_state(ready_worker("http://bf-w1:8000", MODEL));
-    let bf_id0 = worker_id(&*bf_w0);
-    let bf_id1 = worker_id(&*bf_w1);
-    let bf_members = PublishedList::new(Arc::from([Arc::clone(&bf_w0), Arc::clone(&bf_w1)]));
-    let bf_place = |tokens: &[u32], ticket| {
-        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(bf_members.lent()));
+    let w0: Arc<dyn Worker> = without_runtime_state(ready_worker("http://bf-w0:8000", MODEL));
+    let w1: Arc<dyn Worker> = without_runtime_state(ready_worker("http://bf-w1:8000", MODEL));
+    let id0 = worker_id(&*w0);
+    let id1 = worker_id(&*w1);
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let tokens10 = vec![1_u32; 10];
+    let place = |tokens: &[u32], ticket| {
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
         req.priority = -10;
         req.ticket = ticket;
         req.prompt = Prompt {
             tokens: Some(tokens),
             ..Prompt::NONE
         };
-        bf_engine.place(&req).map(Placement::kept)
+        engine.place(&req).map(Placement::kept)
     };
-    let prime = bf_place(&tokens10, None).expect("prime staffs both best-fit workers");
+    let prime = place(&tokens10, None).expect("prime staffs both best-fit workers");
     drop(prime);
-    let (bf_admitted, bf_limits) = bf_engine.with_spec(|spec| {
+    let (admitted, limits) = engine.with_spec(|spec| {
         let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
         let limits = admitted.load_limits(0, MODEL).expect("load limits");
         (admitted, limits)
     });
-    let bf_m0 = bf_admitted
-        .member_of(&bf_limits, 0, (bf_id0, 0))
+    let m0 = admitted
+        .member_of(&limits, 0, (id0, 0))
         .expect("bf_w0 member");
-    let bf_m1 = bf_admitted
-        .member_of(&bf_limits, 0, (bf_id1, 0))
+    let m1 = admitted
+        .member_of(&limits, 0, (id1, 0))
         .expect("bf_w1 member");
-    let g0a = Placed::from(Arc::clone(&bf_w0)).guard(None);
-    let g0b = Placed::from(Arc::clone(&bf_w0)).guard(None);
-    let g1a = Placed::from(Arc::clone(&bf_w1)).guard(None);
-    let g1b = Placed::from(Arc::clone(&bf_w1)).guard(None);
-    bf_engine.sweep(Instant::now() + Duration::from_secs(1));
-    assert!(!bf_limits.open());
-    let Err(Unplaced::Held(bt1)) = bf_place(&tokens10, None) else {
+    let g0a = Placed::from(Arc::clone(&w0)).guard(None);
+    let g0b = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1a = Placed::from(Arc::clone(&w1)).guard(None);
+    let g1b = Placed::from(Arc::clone(&w1)).guard(None);
+    engine.sweep(Instant::now() + Duration::from_secs(1));
+    assert!(!limits.open());
+    let Err(Unplaced::Held(bt1)) = place(&tokens10, None) else {
         panic!("best-fit: bt1 must queue when both workers are full");
     };
-    let Err(Unplaced::Held(bt2)) = bf_place(&tokens10, None) else {
+    let Err(Unplaced::Held(bt2)) = place(&tokens10, None) else {
         panic!("best-fit: bt2 must queue behind bt1");
     };
-    let Err(Unplaced::Held(bt3)) = bf_place(&tokens10, None) else {
+    let Err(Unplaced::Held(bt3)) = place(&tokens10, None) else {
         panic!("best-fit: bt3 must queue behind bt2");
     };
 
     drop((g0b, g1b));
-    let bf_w1_url = bf_w1.url().to_owned();
-    let bf_armed = Arc::new(AtomicBool::new(true));
-    let bf_w1_calls = Arc::new(AtomicUsize::new(0));
-    let bf_panicked = Arc::new(AtomicUsize::new(0));
-    let bf_armed_cb = Arc::clone(&bf_armed);
-    let bf_w1_calls_cb = Arc::clone(&bf_w1_calls);
-    let bf_panicked_cb = Arc::clone(&bf_panicked);
-    let bf_m1_cb = Arc::clone(&bf_m1);
-    let _bf_hook = on_worker_load(move |worker| {
-        if worker.url() == bf_w1_url
-            && bf_armed_cb.load(SeqCst)
-            && !bf_m1_cb.load.judging.is_locked()
-            && bf_m1_cb.load.restating.load(SeqCst) & 1 == 0
-            && bf_w1_calls_cb.fetch_add(1, SeqCst) == 1
+    let w1_url = w1.url().to_owned();
+    let armed = Arc::new(AtomicBool::new(true));
+    let w1_calls = Arc::new(AtomicUsize::new(0));
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let w1_calls_cb = Arc::clone(&w1_calls);
+    let panicked_cb = Arc::clone(&panicked);
+    let m1_cb = Arc::clone(&m1);
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == w1_url
+            && armed_cb.load(SeqCst)
+            && !m1_cb.load.judging.is_locked()
+            && m1_cb.load.restating.load(SeqCst) & 1 == 0
+            && w1_calls_cb.fetch_add(1, SeqCst) == 1
         {
-            bf_panicked_cb.fetch_add(1, SeqCst);
+            panicked_cb.fetch_add(1, SeqCst);
             panic_any("bf_w1 panics inside best-fit second room_on pass");
         }
     });
-    bf_engine.sweep(Instant::now() + Duration::from_secs(2));
+    engine.sweep(Instant::now() + Duration::from_secs(2));
 
     assert_eq!(
-        bf_panicked.load(SeqCst),
+        panicked.load(SeqCst),
         1,
         "best-fit: second BestFit::next measure must panic on bf_w1"
     );
-    assert!(bf_m1.load.load_panicked.load(SeqCst));
+    assert!(m1.load.load_panicked.load(SeqCst));
     assert_ne!(
-        bf_m1.load.over.load(SeqCst) & over_bit(0, 0),
+        m1.load.over.load(SeqCst) & over_bit(0, 0),
         0,
         "best-fit: bf_w1 must close immediately when room_on panics"
     );
-    assert_eq!(bf_m0.load.over.load(SeqCst), 0);
+    assert_eq!(m0.load.over.load(SeqCst), 0);
     assert!(
-        !bf_limits.open(),
+        !limits.open(),
         "best-fit: room must have zero remaining free workers beyond bt1's turn"
     );
     assert_eq!(
-        bf_admitted
-            .verdicts(&bf_limits, Some(-10))
-            .overloaded(Role::Single, (bf_id1, 0)),
+        admitted
+            .verdicts(&limits, Some(-10))
+            .overloaded(Role::Single, (id1, 0)),
         Some(true)
     );
-    let Err(Unplaced::Held(_)) = bf_place(&tokens10, Some(bt2)) else {
+    let Err(Unplaced::Held(_)) = place(&tokens10, Some(bt2)) else {
         panic!("best-fit: bt2 must NOT be granted a second turn after bf_w1 panicked in room_on");
     };
-    let p_bt1 = bf_place(&tokens10, Some(bt1)).expect("best-fit: bt1 places on healthy bf_w0");
+    let p_bt1 = place(&tokens10, Some(bt1)).expect("best-fit: bt1 places on healthy bf_w0");
 
-    bf_armed.store(false, SeqCst);
-    drop(_bf_hook);
-    bf_engine.sweep(Instant::now() + Duration::from_secs(3));
-    assert!(!bf_m1.load.load_panicked.load(SeqCst));
-    assert_eq!(bf_m1.load.over.load(SeqCst), 0);
-    let p_bt2 = bf_place(&tokens10, Some(bt2)).expect("best-fit: bt2 places after bf_w1 recovers");
-    bf_engine.give_up(bt3, ReleaseReason::ClientGone);
+    armed.store(false, SeqCst);
+    drop(_hook);
+    engine.sweep(Instant::now() + Duration::from_secs(3));
+    assert!(!m1.load.load_panicked.load(SeqCst));
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    let p_bt2 = place(&tokens10, Some(bt2)).expect("best-fit: bt2 places after bf_w1 recovers");
+    engine.give_up(bt3, ReleaseReason::ClientGone);
     drop((p_bt1, p_bt2, g0a, g1a));
 }
 
-#[test]
-fn reopens_closes_finite_in_flight_rule_on_load_panic() {
-    use serde_json::json;
+fn pd_preempt_entries() -> BandEntries {
+    use crate::document::spec::QueuePreemptible;
 
+    BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ])
+}
+
+fn banded_preempt_hold() -> Hold {
+    use crate::document::spec::QueuePreemptible;
+
+    Hold {
+        entries: BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                limit_percent: 100,
+                ..BandTerms::default()
+            },
+            BandTerms {
+                bands: (-50, -11),
+                limit_percent: 50,
+                ..BandTerms::default()
+            },
+            BandTerms {
+                bands: (-100, -51),
+                limit_percent: 50,
+                ..BandTerms::default()
+            },
+        ])
+        .putting_out([
+            (false, QueuePreemptible::Never),
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..COUNT_ONLY
+    }
+}
+
+#[test]
+fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
     use super::super::{
         booked::DECODES,
         put_out::{Carried, PutOut},
-        RETIRED,
     };
-    use crate::{
-        document::spec::{AppliedSpec, PolicySpec, QueuePreemptible},
-        engine::{
-            decision::Pair,
-            decision_engine::DecisionEngine,
-            in_process::{lists::PublishedList, InProcess, WorkerLists},
-            records::WorkerVerdict,
-            view::Role,
-            PlaceRequest, Unplaced,
-        },
-        stages::registry::StageRegistry,
-        tracking::lease::ReleaseReason,
-    };
+    use crate::engine::{decision::Pair, records::WorkerVerdict, view::Role};
 
     let part = |tokens| Part {
         tokens,
         uncached: 0,
         output: 0,
-    };
-    let pd_entries = || {
-        BandEntries::of([
-            BandTerms {
-                bands: (-10, -1),
-                queue_order: QueueOrder::FirstFit,
-                ..BandTerms::default()
-            },
-            BandTerms {
-                bands: (-100, -11),
-                queue_order: QueueOrder::FirstFit,
-                ..BandTerms::default()
-            },
-        ])
-        .putting_out([
-            (true, QueuePreemptible::Never),
-            (false, QueuePreemptible::BeforeFirstByte),
-        ])
     };
     for (panic_call, mixed_request) in [(0, false), (1, false), (0, true)] {
         let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
@@ -5541,7 +5594,7 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
             (-100, -1),
             vec![p_tokens, p_if, d_rule],
             Hold {
-                entries: pd_entries(),
+                entries: pd_preempt_entries(),
                 ..COUNT_ONLY
             },
             [0],
@@ -5663,7 +5716,21 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
         drop(listed);
         admitted.unbook(Key::Seed(1), FIRST | DECODES);
     }
+}
 
+#[test]
+fn reopens_aborts_pd_eviction_when_serves_panic_exhausts_prefill_room() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+    };
+    use crate::engine::decision::Pair;
+
+    let part = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
     let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
     p_tokens.index = 0;
     p_tokens.role = "prefill";
@@ -5681,7 +5748,7 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
         (-100, -1),
         vec![p_tokens, p_if, d_rule],
         Hold {
-            entries: pd_entries(),
+            entries: pd_preempt_entries(),
             ..COUNT_ONLY
         },
         [0],
@@ -5776,10 +5843,15 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
     drop((v0, v1));
     admitted.unbook(Key::Seed(1), FIRST | DECODES);
     admitted.unbook(Key::Seed(2), FIRST);
+}
 
-    let (unb_room, unb_member, _) = single(
+#[test]
+fn reopens_panic_on_unbounded_only_in_flight_rule_leaves_rule_unmarked() {
+    use super::super::put_out::{Carried, PutOut};
+
+    let (room, member, _) = single(
         Hold {
-            entries: pd_entries(),
+            entries: pd_preempt_entries(),
             ..COUNT_ONLY
         },
         vec![
@@ -5788,66 +5860,44 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
         ],
         0,
     );
-    assert!(unb_room.pick(1, 0, Part::default()));
-    assert_eq!(unb_member.load.over.load(SeqCst), over_bit(0, 0));
-    let unb_target = Target {
-        id: unb_room.ids[0],
+    assert!(room.pick(1, 0, Part::default()));
+    assert_eq!(member.load.over.load(SeqCst), over_bit(0, 0));
+    let target = Target {
+        id: room.ids[0],
         ..Target::default()
     };
-    let unb_listed = unb_room
+    let listed = room
         .admitted
         .list_placed(
-            &unb_room.load_limits,
+            &room.load_limits,
             (Part::default(), FIRST, -100),
-            &unb_target,
+            &target,
             Carried::default(),
         )
         .expect("unbounded victim listed");
-    unb_listed.guard_added();
-    let unb_armed = Arc::new(AtomicBool::new(true));
-    let unb_hook = panic_load_while(&unb_armed);
-    let unb_out = unb_room
-        .load_limits
-        .put_out_checked((-10, false), None, true);
-    assert!(matches!(unb_out, PutOut::None));
-    assert!(unb_member.load.load_panicked.load(SeqCst));
+    listed.guard_added();
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+    assert!(matches!(outcome, PutOut::None));
+    assert!(member.load.load_panicked.load(SeqCst));
     assert_eq!(
-        unb_member.load.over.load(SeqCst),
+        member.load.over.load(SeqCst),
         over_bit(0, 0),
         "unbounded-only candidate.in_flight panic in reopens must not mark unbound rule"
     );
-    drop((unb_hook, unb_listed));
-    unb_room.admitted.unbook(Key::Seed(1), FIRST);
+    drop((_hook, listed));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+}
 
-    let three_band = Hold {
-        entries: BandEntries::of([
-            BandTerms {
-                bands: (-10, -1),
-                limit_percent: 100,
-                ..BandTerms::default()
-            },
-            BandTerms {
-                bands: (-50, -11),
-                limit_percent: 50,
-                ..BandTerms::default()
-            },
-            BandTerms {
-                bands: (-100, -51),
-                limit_percent: 50,
-                ..BandTerms::default()
-            },
-        ])
-        .putting_out([
-            (false, QueuePreemptible::Never),
-            (true, QueuePreemptible::Never),
-            (false, QueuePreemptible::BeforeFirstByte),
-        ]),
-        ..COUNT_ONLY
-    };
+#[test]
+fn reopens_panic_on_lower_band_closes_open_higher_band() {
+    use super::super::put_out::{Carried, PutOut};
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
     let mut rule0 = live(0, 10.0);
     rule0.reopen = 100;
-    let (room, member, start) = single(three_band, vec![rule0], 0);
-    let room = Arc::new(room);
+    let (room, member, start) = single(banded_preempt_hold(), vec![rule0], 0);
     let guards: Vec<_> = (0..5)
         .map(|_| Placed::from(Arc::clone(&room.workers[0])).guard(None))
         .collect();
@@ -5870,12 +5920,7 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
     listed.guard_added();
 
     let armed = Arc::new(AtomicBool::new(true));
-    let armed_cb = Arc::clone(&armed);
-    let _hook = on_worker_load(move |_| {
-        if armed_cb.load(SeqCst) {
-            panic_any("lower-band reopens panics while higher band is open");
-        }
-    });
+    let _hook = panic_load_while(&armed);
     let outcome = room.load_limits.put_out_checked((-20, false), None, true);
     assert!(matches!(outcome, PutOut::None));
     assert!(member.load.load_panicked.load(SeqCst));
@@ -5897,13 +5942,21 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
     );
     armed.store(false, SeqCst);
     drop(_hook);
-    drop(guards);
+    drop((listed, guards));
     room.admitted
         .swept(&room.clock, start + Duration::from_secs(1));
     assert_eq!(member.load.over.load(SeqCst), 0);
     assert!(!member.load.load_panicked.load(SeqCst));
     assert!(room.load_limits.open_at(0));
     assert!(room.load_limits.open_at(1));
+}
+
+#[test]
+fn reopens_load_panic_defers_reentrant_shard_drop_past_listed_lock() {
+    use super::super::{
+        put_out::{Carried, PutOut},
+        RETIRED,
+    };
 
     struct ReenterShardOnDrop {
         room: Arc<Room>,
@@ -5924,10 +5977,30 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
             self.dropped.store(true, SeqCst);
         }
     }
+
+    let mut rule0 = live(0, 10.0);
+    rule0.reopen = 100;
+    let (room, member, start) = single(banded_preempt_hold(), vec![rule0], 0);
+    let room = Arc::new(room);
     let guards: Vec<_> = (0..5)
         .map(|_| Placed::from(Arc::clone(&room.workers[0])).guard(None))
         .collect();
     assert!(room.load_limits.open_at(0) && !room.load_limits.open_at(1));
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("low-band victim listed");
+    listed.guard_added();
+
     let dropped = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel();
     let room_bg = Arc::clone(&room);
@@ -5941,7 +6014,7 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
                 panic_any(ReenterShardOnDrop {
                     room: Arc::clone(&room_cb),
                     target,
-                    at: start + Duration::from_secs(2),
+                    at: start + Duration::from_secs(1),
                     dropped: Arc::clone(&dropped_cb),
                 });
             }
@@ -5959,6 +6032,30 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
     assert!(dropped.load(SeqCst));
     assert_eq!(member.load.over.load(SeqCst) & RETIRED, 0);
     drop((listed, guards));
+}
+
+#[test]
+fn reopens_panic_during_release_deferred_seek_closes_open_higher_band() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, WorkerLists},
+            records::WorkerVerdict,
+            view::Role,
+            PlaceRequest, Unplaced,
+        },
+        stages::registry::StageRegistry,
+        tracking::lease::ReleaseReason,
+    };
 
     let doc: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -6043,15 +6140,12 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
     assert_eq!(limits.lacking_checked(0), (0, false));
     assert_eq!(limits.lacking_checked(1), (FIRST, false));
 
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let evicted_idx = victims
         .iter()
         .position(|(_, _, _, wait)| {
-            wait.as_ref().is_some_and(|w| {
-                let mut fut = std::pin::pin!(w.preempted());
-                std::future::Future::poll(fut.as_mut(), &mut cx).is_ready()
-            })
+            wait.as_ref()
+                .is_some_and(|w| pin!(w.preempted()).poll(&mut cx).is_ready())
         })
         .expect("t1 must evict one low-band victim");
     let evicted_victim = victims.remove(evicted_idx);
@@ -6079,6 +6173,7 @@ fn reopens_closes_finite_in_flight_rule_on_load_panic() {
         }
     });
     drop(evicted_victim);
+    let all_levels = over_bit(0, 0) | over_bit(0, 1);
     assert_eq!(calls.load(SeqCst), 1);
     assert!(other_member.load.load_panicked.load(SeqCst));
     assert_eq!(

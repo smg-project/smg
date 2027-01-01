@@ -430,10 +430,7 @@ impl LoadLimits {
                 self.is_back(marks, held, added, 0.0)
             }
         });
-        if load.live_worker.is_some()
-            && load.load_panicked.load(SeqCst)
-            && self.close_panicked_in_flight(load, pool)
-        {
+        if self.closed_by_panic(load, pool) {
             return false;
         }
         takes
@@ -516,10 +513,7 @@ impl LoadLimits {
                 continue;
             }
             let ((used, _), added) = rule.live(member, turn, held, stated);
-            if member.live_worker.is_some()
-                && member.load_panicked.load(SeqCst)
-                && self.close_panicked_in_flight(member, rule.pool)
-            {
+            if self.closed_by_panic(member, rule.pool) {
                 continue;
             }
             let load = used + added;
