@@ -23,7 +23,6 @@ from smg_grpc_servicer.vllm.start_defaults import (
     START_DEFAULTS_ENV,
     apply_start_defaults,
     default_max_num_seqs_cap,
-    detect_engine_default_max_num_seqs,
     start_defaults_enabled,
 )
 
@@ -146,6 +145,19 @@ def _reset_logged(monkeypatch):
     monkeypatch.delenv(START_DEFAULTS_ENV, raising=False)
     _mock_cuda_platform(monkeypatch)
     _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    loggers = (logging.getLogger("vllm"), logging.getLogger("smg_grpc_servicer"))
+    saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
+    for lg in loggers:
+        lg.handlers = []
+        lg.setLevel(logging.NOTSET)
+        lg.propagate = True
+    try:
+        yield
+    finally:
+        for lg, handlers, level, propagate in saved:
+            lg.handlers = handlers
+            lg.setLevel(level)
+            lg.propagate = propagate
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +326,8 @@ def test_small_max_num_batched_tokens_skips_cap(step, tp, want):
 @pytest.mark.parametrize(
     ("is_cuda", "memory", "device_name", "want_default"),
     [
-        (True, 180 * GIB, "NVIDIA B200", 1024),
+        (True, 180 * GIB, "NVIDIA H200", 1024),
+        (True, 180 * GIB, "NVIDIA A100-180GB", 1024),
         (True, 80 * GIB, "NVIDIA H100 80GB HBM3", 1024),
         (True, 80 * GIB, "NVIDIA A100-SXM4-80GB", 256),
         (True, 48 * GIB, "NVIDIA L40S", 256),
@@ -328,21 +341,40 @@ def test_small_max_num_batched_tokens_skips_cap(step, tp, want):
         (True, 80 * GIB, "", None),
     ],
 )
-def test_detect_engine_default_max_num_seqs(
-    monkeypatch, is_cuda, memory, device_name, want_default
+def test_platform_memory_tiers_through_apply_start_defaults(
+    monkeypatch, caplog, is_cuda, memory, device_name, want_default
 ):
     _mock_cuda_platform(
         monkeypatch, is_cuda=is_cuda, memory=memory, capability=(9, 0), device_name=device_name
     )
-    assert detect_engine_default_max_num_seqs() == want_default
+    tp1 = _ns(max_num_seqs=None, tensor_parallel_size=1)
+    tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
+    with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
+        r1 = apply_start_defaults(tp1, environ={})
+        r2 = apply_start_defaults(tp2, environ={})
+    if want_default == 1024:
+        assert (r1, tp1.max_num_seqs) == ({"max_num_seqs": 160}, 160)
+        assert (r2, tp2.max_num_seqs) == ({"max_num_seqs": 256}, 256)
+        assert any("default was 1024" in r.getMessage() for r in caplog.records)
+    elif want_default == 256:
+        assert (r1, tp1.max_num_seqs) == ({"max_num_seqs": 160}, 160)
+        assert (r2, tp2.max_num_seqs) == ({}, None)
+        assert any("default was 256" in r.getMessage() for r in caplog.records)
+    else:
+        assert (r1, tp1.max_num_seqs) == ({}, None)
+        assert (r2, tp2.max_num_seqs) == ({}, None)
 
 
-def test_detect_engine_default_when_vllm_platforms_missing(monkeypatch):
+def test_missing_vllm_platforms_leaves_none_default_unset(monkeypatch, caplog):
     monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
     pkg = types.ModuleType("vllm")
     pkg.__path__ = []
     monkeypatch.setitem(sys.modules, "vllm", pkg)
-    assert detect_engine_default_max_num_seqs() is None
+    ns = _ns(max_num_seqs=None, tensor_parallel_size=1)
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert apply_start_defaults(ns, environ={}) == {}
+    assert ns.max_num_seqs is None
+    assert any("vllm.platforms" in r.getMessage() for r in caplog.records)
 
 
 def test_none_default_uses_platform_inference_and_never_raises(monkeypatch):
@@ -507,6 +539,15 @@ def _serve_parser(parser_class, *, seq_default: int | None = None) -> argparse.A
     parser.add_argument("--data-parallel-size", "-dp", type=int, default=1)
     parser.add_argument("--data-parallel-size-local", type=int, default=None)
     parser.add_argument("--data-parallel-start-rank", type=int, default=None)
+    parser.add_argument("--data-parallel-rank", type=int, default=None)
+    parser.add_argument("--data-parallel-hybrid-lb", action="store_true", default=False)
+    parser.add_argument("--data-parallel-external-lb", action="store_true", default=False)
+    parser.add_argument("--data-parallel-address", default=None)
+    parser.add_argument("--data-parallel-rpc-port", type=int, default=None)
+    parser.add_argument("--data-parallel-backend", default="mp")
+    parser.add_argument("--distributed-executor-backend", default=None)
+    parser.add_argument("--master-addr", default=None)
+    parser.add_argument("--headless-client-handshake-address", default=None)
     parser.add_argument("--runner", default="auto")
     parser.add_argument("--max-num-seqs", type=int, default=seq_default)
     parser.add_argument("--tensor-parallel-size", "-tp", type=int, default=1)
@@ -735,7 +776,6 @@ def test_failed_memory_probe_logs_warning_and_leaves_window_unset(monkeypatch, c
     _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
     _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
-        assert detect_engine_default_max_num_seqs() is None
         ns = _ns(max_num_seqs=None, tensor_parallel_size=1)
         assert apply_start_defaults(ns, environ={}) == {}
     assert ns.max_num_seqs is None
@@ -839,7 +879,6 @@ def test_detect_engine_default_matches_vllm_batch_defaults_a100_and_small_gpu(mo
     _mock_cuda_platform(
         monkeypatch, memory=80 * GIB, capability=(8, 0), device_name="NVIDIA A100-SXM4-80GB"
     )
-    assert detect_engine_default_max_num_seqs() == 256
     with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
         tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
         assert apply_start_defaults(tp2, environ={}) == {}
@@ -850,7 +889,6 @@ def test_detect_engine_default_matches_vllm_batch_defaults_a100_and_small_gpu(mo
     assert any("default was 256" in r.getMessage() for r in caplog.records)
 
     _mock_cuda_platform(monkeypatch, memory=16 * GIB, capability=(7, 5), device_name="Tesla T4")
-    assert detect_engine_default_max_num_seqs() == 256
     t4_tp1 = _ns(max_num_seqs=None, tensor_parallel_size=1)
     t4_tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
     assert apply_start_defaults(t4_tp1, environ={}) == {"max_num_seqs": 160}
@@ -919,7 +957,6 @@ def test_platform_import_oserror_does_not_abort_and_logs_warning(parser_class, m
 
     monkeypatch.setitem(sys.modules, "vllm.platforms", _BrokenPlatforms("vllm.platforms"))
     with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
-        assert detect_engine_default_max_num_seqs() is None
         parsed = _serve_parser(parser_class, seq_default=1024).parse_args(["--grpc", "m"])
         ns_none = _ns(max_num_seqs=None, tensor_parallel_size=1)
         assert apply_start_defaults(ns_none, environ={}) == {}
@@ -998,14 +1035,18 @@ def test_plugin_opted_in_multinode_rejects_indeterminate_probes(parser_class, mo
     assert exc_run.value.code == 2
     assert "hf-offline" in capsys.readouterr().err
 
-    # Worker with missing vllm.platforms also fails fast.
+    # Worker with missing vllm.platforms also fails fast (with healthy runner restored).
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
+    monkeypatch.delattr(sys.modules["vllm"], "platforms", raising=False)
     with pytest.raises(SystemExit) as exc_imp:
         _serve_parser(parser_class, seq_default=1024).parse_args(
             [*flags, "--node-rank", "1", "--headless"]
         )
     assert exc_imp.value.code == 2
-    assert "--max-num-seqs" in capsys.readouterr().err
+    imp_err = capsys.readouterr().err
+    assert "vllm.platforms" in imp_err
+    assert "--max-num-seqs" in imp_err
 
     # Explicit shared --max-num-seqs bypasses probing and succeeds on the failing worker.
     explicit = _serve_parser(parser_class, seq_default=1024).parse_args(
@@ -1019,3 +1060,145 @@ def test_plugin_opted_in_multinode_rejects_indeterminate_probes(parser_class, mo
         [*flags, "--node-rank", "1", "--headless"]
     )
     assert auto_worker.max_num_seqs == 1024
+
+
+def test_plugin_standalone_zmq_headless_warns_on_probe_failure(
+    parser_class, monkeypatch, caplog, capsys
+):
+    zmq_base = [
+        "m",
+        "--headless",
+        "--data-parallel-size",
+        "1",
+        "--data-parallel-size-local",
+        "1",
+        "--data-parallel-address",
+        "127.0.0.1",
+        "--data-parallel-rpc-port",
+        "24321",
+    ]
+    # Conservative headless exclusion stays active under default auto mode.
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    assert _serve_parser(parser_class, seq_default=None).parse_args(zmq_base).max_num_seqs is None
+
+    # Under explicit =on, a healthy probe caps standalone ZMQ workers normally.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    assert _serve_parser(parser_class, seq_default=None).parse_args(zmq_base).max_num_seqs == 160
+    assert (
+        _serve_parser(parser_class, seq_default=None)
+        .parse_args([*zmq_base, "-tp", "2"])
+        .max_num_seqs
+        == 256
+    )
+
+    # Under =on, a failed probe warns and preserves the engine default on confirmed single-node
+    # headless launches (dp=1, grouped dp=2, IPv6 loopback, localhost).
+    _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
+    for extra_args in (
+        zmq_base,
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "2",
+            "--data-parallel-size-local",
+            "2",
+            "--data-parallel-address",
+            "127.0.0.1",
+            "--data-parallel-rpc-port",
+            "24321",
+        ],
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "::1",
+            "--data-parallel-rpc-port",
+            "24321",
+        ],
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "[::1]",
+            "--master-addr",
+            "127.0.0.1",
+            "--headless-client-handshake-address",
+            "tcp://127.0.0.1:5555",
+        ],
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "localhost",
+            "--headless-client-handshake-address",
+            "ipc:///tmp/smg.sock",
+        ],
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+            parsed = _serve_parser(parser_class, seq_default=None).parse_args(extra_args)
+        assert parsed.max_num_seqs is None
+        assert any("nvml" in r.getMessage() for r in caplog.records)
+
+    # Remote or unconfirmed headless launches still exit 2 on probe failure under =on.
+    for remote_args in (
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "10.0.0.1",
+            "--data-parallel-rpc-port",
+            "24321",
+        ],
+        ["m", "--headless", "-tp", "2"],
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "[127.0.0.1",
+        ],
+        [*zmq_base, "--master-addr", "10.0.0.1"],
+        [*zmq_base, "--headless-client-handshake-address", "tcp://10.0.0.1:5555"],
+        [*zmq_base, "--data-parallel-backend", "ray"],
+        [*zmq_base, "--distributed-executor-backend", "ray"],
+        [*zmq_base, "--nnodes", "2"],
+        [
+            "m",
+            "--headless",
+            "--data-parallel-size",
+            "2",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "127.0.0.1",
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            _serve_parser(parser_class, seq_default=None).parse_args(remote_args)
+        assert exc.value.code == 2
+        assert "nvml" in capsys.readouterr().err
+
+
+def test_dead_detect_wrapper_removed():
+    assert not hasattr(start_defaults, "detect_engine_default_max_num_seqs")

@@ -1,6 +1,7 @@
 """Measured vLLM start defaults applied when left unstated."""
 
 import argparse
+import importlib
 import json
 import logging
 import os
@@ -8,12 +9,16 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 
+from smg_grpc_servicer.hostport import host_flags, split_tcp_host_port
 from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 from smg_grpc_servicer.vllm import attach_vllm_logging
 
 logger, START_DEFAULTS_ENV = logging.getLogger(__name__), "SMG_VLLM_SERVICER_DEFAULTS"
 DEFAULT_MAX_NUM_SEQS_TP1, DEFAULT_MAX_NUM_SEQS_MULTI_TP = 160, 256
 _FLAG, _MISSING, _logged = "--max-num-seqs", object(), set[str]()
+_RANKS = ("node_rank", "data_parallel_start_rank", "data_parallel_rank")
+_LB = ("data_parallel_hybrid_lb", "data_parallel_external_lb")
+_RAY = ("data_parallel_backend", "distributed_executor_backend")
 
 
 def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -41,21 +46,24 @@ def _attr(parsed: Any, attr: str, key: str | None = None) -> str:
     return "" if o is None or isinstance(v, bool) or isinstance(o, bool) else str(o).strip().lower()
 
 
-def _probe_platform(res: int | None, *, check_sm10x: bool = True) -> int | None:
-    from vllm.platforms import current_platform as p
+def _local(parsed: Any, attr: str, empty: bool = False, ep: bool = False) -> bool:
+    if not (raw := _attr(parsed, attr)) or (ep and raw.startswith("ipc://")):
+        return empty or bool(raw)
+    h = split_tcp_host_port(raw)[0] if ep and raw.startswith("tcp://") else ("" if ep else raw)
+    return bool(h) and host_flags(h[1:-1] if h[:1] == "[" and h[-1:] == "]" else h)[0]
 
+
+def _probe_platform(res: int | None) -> int | None:
+    p = importlib.import_module("vllm.platforms").current_platform
     if not p.is_cuda():
         return None
-    if check_sm10x:
-        if callable(fam := getattr(p, "is_device_capability_family", None)):
-            if fam(100):
-                return None
-            if callable(gc := getattr(p, "get_device_capability", None)) and gc() is None:
-                raise ValueError("unusable CUDA device capability")
-        else:
-            cc = p.get_device_capability()
-            if int(cc.major if hasattr(cc, "major") else cc[0]) == 10:
-                return None
+    if callable(fam := getattr(p, "is_device_capability_family", None)):
+        if fam(100):
+            return None
+        if callable(gc := getattr(p, "get_device_capability", None)) and gc() is None:
+            raise ValueError("unusable CUDA device capability")
+    elif int(cc.major if hasattr(cc := p.get_device_capability(), "major") else cc[0]) == 10:
+        return None
     if res is not None:
         return res
     if not (mem := _pi(p.get_device_total_memory())):
@@ -65,15 +73,6 @@ def _probe_platform(res: int | None, *, check_sm10x: bool = True) -> int | None:
     if not isinstance(name := p.get_device_name(), str) or not name.strip():
         raise ValueError(f"unusable CUDA device name {name!r}")
     return 256 if "a100" in name.lower() else 1024
-
-
-def detect_engine_default_max_num_seqs() -> int | None:
-    try:
-        return _probe_platform(None, check_sm10x=False)
-    except Exception as exc:
-        attach_vllm_logging()
-        logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
-        return None
 
 
 def default_max_num_seqs_cap(parsed: Any) -> int:
@@ -91,13 +90,17 @@ def apply_start_defaults(
     env, cur = os.environ if environ is None else environ, getattr(parsed, "max_num_seqs", _MISSING)
     if not start_defaults_enabled(env) or cur is _MISSING or isinstance(cur, bool) or explicit:
         return {}
-    auto = (env.get(START_DEFAULTS_ENV) or "").strip().lower() in ("", "auto")
     dp, d = _pi(parsed, "data_parallel_size") or 1, _pi(parsed, "data_parallel_size_local", True)
-    multi = getattr(parsed, "headless", False) or (_pi(parsed, "nnodes") or 1) > 1
-    multi = multi or bool(_pi(parsed, "node_rank") or _pi(parsed, "data_parallel_start_rank"))
-    multi = multi or (d is not None and d < dp)
-    if auto and multi:
+    g, headless = getattr, bool(getattr(parsed, "headless", False))
+    multi = (_pi(parsed, "nnodes") or 1) > 1 or (d is not None and d < dp)
+    multi = multi or any(_pi(parsed, k) for k in _RANKS) or any(g(parsed, k, False) for k in _LB)
+    if (env.get(START_DEFAULTS_ENV) or "").strip().lower() in ("", "auto") and (multi or headless):
         return {}
+    if headless and not multi:
+        ok = d == dp or (g(parsed, "data_parallel_size_local", None) is None and dp == 1)
+        ok = ok and _local(parsed, "data_parallel_address") and _local(parsed, "master_addr", True)
+        ok = ok and _local(parsed, "headless_client_handshake_address", True, True)
+        multi = not (ok and all(_attr(parsed, k) != "ray" for k in _RAY))
     for a in argv or ():
         if a == "--":
             break
@@ -120,12 +123,10 @@ def apply_start_defaults(
         if not (res := _probe_platform(res)) or res <= cap:
             return {}
         if not (rt := _attr(parsed, "runner_type") or (r if r == "generate" else "")):
-            from vllm.engine.arg_utils import AsyncEngineArgs
-
+            aea = importlib.import_module("vllm.engine.arg_utils").AsyncEngineArgs
             ns = argparse.Namespace(**vars(parsed))
-            ns.model = getattr(ns, "model_tag", None) or getattr(ns, "model", None)
-            cfg = AsyncEngineArgs.from_cli_args(ns).create_model_config()
-            if not (rt := _attr(cfg, "runner_type")):
+            ns.model = g(ns, "model_tag", None) or g(ns, "model", None)
+            if not (rt := _attr(aea.from_cli_args(ns).create_model_config(), "runner_type")):
                 raise ValueError("unusable runner_type")
     except Exception as exc:
         if multi:

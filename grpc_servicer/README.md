@@ -1024,9 +1024,11 @@ set `SMG_VLLM_SERVICER_DEFAULTS=off` (or `0`/`false`/`no`/`engine`; default
 multi-node gRPC deployment, set `SMG_VLLM_SERVICER_DEFAULTS=on` on every pod
 (leader and `--headless` workers); do not set `=on` on the `--headless` pods of
 an HTTP cluster, whose leader ignores the variable. If a device or runner probe
-fails on an opted-in multi-node launch, startup exits with code 2 rather than
-risking rank divergence; pass a shared explicit `--max-num-seqs` on every pod or
-set `SMG_VLLM_SERVICER_DEFAULTS=off`.
+fails on an opted-in multi-node or unconfirmed `--headless` launch, startup
+exits with code 2 rather than risking rank divergence; confirmed single-node
+loopback `--headless` workers warn and preserve the engine default. Pass a
+shared explicit `--max-num-seqs` on every pod or set
+`SMG_VLLM_SERVICER_DEFAULTS=off` to bypass probing.
 
 #### CUDA-graph capture cap
 
