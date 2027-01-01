@@ -8,12 +8,13 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Weak,
     },
     time::Instant,
 };
 
+use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
@@ -1360,9 +1361,9 @@ pub struct LoadSnapshot {
     sequence: u64,
     delta_len: u8,
     deltas: [ChangedKeys; DELTA_HISTORY],
-    /// Strong refs held internally by overflow views for feedless retry discovery, discounted
-    /// when checking whether external callers still hold this generation.
-    internal_pins: AtomicUsize,
+    /// Lazily allocated per-generation pin state for feedless overflow retry discovery; stays
+    /// `None` behind a load feed so `LoadState::publish` allocates nothing extra.
+    internal_pins: ArcSwapOption<AtomicU64>,
 }
 
 impl Clone for LoadSnapshot {
@@ -1380,7 +1381,7 @@ impl Clone for LoadSnapshot {
             sequence: self.sequence,
             delta_len: self.delta_len,
             deltas: self.deltas.clone(),
-            internal_pins: AtomicUsize::new(0),
+            internal_pins: ArcSwapOption::empty(),
         }
     }
 }
@@ -1406,18 +1407,26 @@ impl LoadSnapshot {
     }
 
     #[inline]
-    pub(crate) fn add_internal_pin(&self) {
-        self.internal_pins.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn pin_counter(&self) -> Arc<AtomicU64> {
+        if let Some(counter) = self.internal_pins.load_full() {
+            return counter;
+        }
+        self.init_pin_counter()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_pin_counter(&self) -> Arc<AtomicU64> {
+        let fresh = Arc::new(AtomicU64::new(0));
+        let prev = self
+            .internal_pins
+            .compare_and_swap(&Option::<Arc<AtomicU64>>::None, Some(Arc::clone(&fresh)));
+        prev.as_ref().map_or(fresh, Arc::clone)
     }
 
     #[inline]
-    pub(crate) fn sub_internal_pin(&self) {
-        self.internal_pins.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    #[inline]
-    pub(crate) fn internal_pins(&self) -> usize {
-        self.internal_pins.load(Ordering::Acquire)
+    pub(crate) fn existing_pin_counter(&self) -> Option<Arc<AtomicU64>> {
+        self.internal_pins.load_full()
     }
 
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {

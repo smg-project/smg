@@ -83,6 +83,11 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     #[inline]
+    pub(super) fn is_fed(&self) -> bool {
+        self.fed.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<KeptLoad>>> {
         self.newest.load()
     }
@@ -208,6 +213,11 @@ impl InProcess {
     pub fn set_loads(&self, loads: LoadReceiver) {
         self.loads.hand_over(loads);
         self.found_seen.store(UNSEEN, Ordering::Relaxed);
+        if self.has_overflow_pools.load(Ordering::Acquire) {
+            for index in self.live_overflow_pools() {
+                index.mark_load_feed_attached();
+            }
+        }
     }
 
     /// Spawn once on a runtime with timers enabled; the first poll runs upkeep and takes any

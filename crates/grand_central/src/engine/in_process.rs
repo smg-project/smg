@@ -746,6 +746,9 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     pub(super) fn register_overflow_pool(&self, index: &Arc<PoolOverflowIndex>) {
+        if self.loads.is_fed() {
+            index.mark_load_feed_attached();
+        }
         if !index.mark_background_registered() {
             return;
         }
