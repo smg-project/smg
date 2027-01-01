@@ -382,14 +382,14 @@ anything, a lock included. A host's own `EngineConnection` can be dropped there
 too, when its worker is dropped while the hook runs. If that drop waits, all
 reports on the channel can stall.
 
-**Outside the list.** The worker's own hook stores the circuit breaker,
-takes locks of the worker, logs, sets metrics, wakes tasks and runs the
-observers. On its own it does not stall the reports: this crate waits for no
-call, task or timer while it holds one of those locks. But each log line and
-each metric of the hook runs the host's log subscriber or metrics recorder
-before the hook returns. If one of them waits, for example for a lock whose
-holder makes a call, all reports on the channel can stall. What they may safely
-do is not listed here.
+**Outside the list.** The worker's own hook clones a view with the current
+circuit breaker when it has changed, takes locks of the worker, logs, sets
+metrics, wakes tasks and runs the observers. On its own it does not stall the
+reports: this crate waits for no call, task or timer while it holds one of those
+locks. But each log line and each metric of the hook runs the host's log
+subscriber or metrics recorder before the hook returns. If one of them waits,
+for example for a lock whose holder makes a call, all reports on the channel can
+stall. What they may safely do is not listed here.
 
 **What a woken task knows.** A task that reads `routing_state()` only when an
 observer wakes it can act on an old answer, and nothing bounds how old. A change

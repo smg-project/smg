@@ -1300,10 +1300,13 @@ const PREFILL_WINDOW_MS: u64 = 1_000;
 const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
 
 const TRANSPORT_FAILED_BIT: u64 = 1;
-const FAILURE_QUEUED_BIT: u64 = 1 << 1;
-const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT;
-const FAILURE_SEQ_SHIFT: u32 = 2;
-const FAILURE_SEQ_BITS: u32 = 31;
+const FAILURE_QUEUED_SHIFT: u32 = 1;
+const FAILURE_QUEUED_BITS: u32 = 10;
+const FAILURE_QUEUED_STEP: u64 = 1 << FAILURE_QUEUED_SHIFT;
+const FAILURE_QUEUED_MASK: u64 = ((1u64 << FAILURE_QUEUED_BITS) - 1) << FAILURE_QUEUED_SHIFT;
+const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_MASK;
+const FAILURE_SEQ_SHIFT: u32 = FAILURE_QUEUED_SHIFT + FAILURE_QUEUED_BITS;
+const FAILURE_SEQ_BITS: u32 = 26;
 const FAILURE_SEQ_STEP: u64 = 1 << FAILURE_SEQ_SHIFT;
 const FAILURE_SEQ_MASK: u64 = ((1u64 << FAILURE_SEQ_BITS) - 1) << FAILURE_SEQ_SHIFT;
 const CONTACT_EPOCH_SHIFT: u32 = FAILURE_SEQ_SHIFT + FAILURE_SEQ_BITS;
@@ -1313,6 +1316,15 @@ const CONTACT_EPOCH_MASK: u64 = !((1u64 << CONTACT_EPOCH_SHIFT) - 1);
 fn bump_failure_seq(cur: u64) -> u64 {
     let next = (cur & FAILURE_SEQ_MASK).wrapping_add(FAILURE_SEQ_STEP) & FAILURE_SEQ_MASK;
     (cur & !FAILURE_SEQ_MASK) | next
+}
+
+fn inc_queued_failures(cur: u64) -> u64 {
+    cur + u64::from(cur & FAILURE_QUEUED_MASK != FAILURE_QUEUED_MASK) * FAILURE_QUEUED_STEP
+}
+
+fn dec_queued_failures(cur: u64) -> u64 {
+    let q = cur & FAILURE_QUEUED_MASK;
+    cur - u64::from(q != 0 && q != FAILURE_QUEUED_MASK) * FAILURE_QUEUED_STEP
 }
 
 fn advance_epoch_word(cur: u64) -> u64 {
@@ -1792,9 +1804,17 @@ impl WorkerRuntime {
     pub(crate) fn queue_contact_failure(&self) -> u64 {
         self.contact_state
             .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                bump_failure_seq(cur) | FAILURE_QUEUED_BIT
+                inc_queued_failures(bump_failure_seq(cur))
             })
             & CONTACT_EPOCH_MASK
+    }
+
+    pub(crate) fn cancel_queued_contact_failure(&self, observed_epoch: u64) {
+        let _ = self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur & CONTACT_EPOCH_MASK == observed_epoch).then_some(dec_queued_failures(cur))
+            });
     }
 
     pub(crate) fn note_contact_failure(
@@ -1807,7 +1827,7 @@ impl WorkerRuntime {
             .contact_state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
-                    .then_some((cur & !FAILURE_QUEUED_BIT) | TRANSPORT_FAILED_BIT)
+                    .then_some(dec_queued_failures(cur) | TRANSPORT_FAILED_BIT)
             })
             .is_err()
         {
@@ -2272,9 +2292,12 @@ impl WorkerRuntime {
         expected_failure_seq: u64,
         contact_ms: u64,
     ) -> bool {
+        let expected = expected_failure_seq & FAILURE_SEQ_MASK;
+        if self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK != expected {
+            return false;
+        }
         self.last_contact_ms
             .fetch_max(contact_ms, Ordering::Release);
-        let expected = expected_failure_seq & FAILURE_SEQ_MASK;
         if self
             .contact_state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -2313,6 +2336,13 @@ impl WorkerRuntime {
         self.last_contact_ms.fetch_max(now, Ordering::Release);
         self.advance_contact_epoch();
         self.contact_wake.notify_one();
+    }
+
+    pub(crate) fn note_token_contact_if_failure_seq(&self, expected: u64, now: u64) -> bool {
+        let cur = self.contact_state.load(Ordering::Acquire);
+        cur & FAILURE_SEQ_MASK == expected & FAILURE_SEQ_MASK
+            && ((self.last_contact_ms.load(Ordering::Relaxed) >= now && cur & FAILURE_BITS == 0)
+                || self.note_contact_if_failure_seq(expected, now))
     }
 
     /// Record decoded token progress without touching primary-transport contact state.
@@ -3358,7 +3388,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn failure_queued_for_test(&self) -> bool {
-            self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
+            self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_MASK != 0
         }
     }
 
@@ -5626,5 +5656,39 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.load_at_window(t1, t1), Some(1));
         assert_eq!(runtime.load_at_window(t0, t1), None);
+    }
+
+    #[test]
+    fn queued_failure_counter_saturates_stays_sticky_and_resets_on_epoch_advance() {
+        assert_eq!(
+            TRANSPORT_FAILED_BIT | FAILURE_QUEUED_MASK | FAILURE_SEQ_MASK | CONTACT_EPOCH_MASK,
+            u64::MAX
+        );
+        assert_eq!(TRANSPORT_FAILED_BIT & FAILURE_QUEUED_MASK, 0);
+        assert_eq!(FAILURE_QUEUED_MASK & FAILURE_SEQ_MASK, 0);
+        assert_eq!(FAILURE_SEQ_MASK & CONTACT_EPOCH_MASK, 0);
+
+        let base = TRANSPORT_FAILED_BIT | FAILURE_SEQ_STEP | CONTACT_EPOCH_STEP;
+        assert_eq!(dec_queued_failures(base), base);
+
+        let mut word = base;
+        let max_count = (1u64 << FAILURE_QUEUED_BITS) - 1;
+        for _ in 0..max_count {
+            word = inc_queued_failures(word);
+        }
+        assert_eq!(word & FAILURE_QUEUED_MASK, FAILURE_QUEUED_MASK);
+        assert_eq!(word & !FAILURE_QUEUED_MASK, base);
+        assert_eq!(inc_queued_failures(word), word);
+        assert_eq!(dec_queued_failures(word), word);
+
+        let two = inc_queued_failures(inc_queued_failures(base));
+        let one = dec_queued_failures(two);
+        assert_eq!(one & FAILURE_QUEUED_MASK, FAILURE_QUEUED_STEP);
+        assert_eq!(dec_queued_failures(one), base);
+
+        let advanced = advance_epoch_word(word);
+        assert_eq!(advanced & FAILURE_BITS, 0);
+        assert_eq!(advanced & FAILURE_SEQ_MASK, FAILURE_SEQ_STEP);
+        assert_eq!(advanced & CONTACT_EPOCH_MASK, 2 * CONTACT_EPOCH_STEP);
     }
 }

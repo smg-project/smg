@@ -1551,28 +1551,44 @@ impl BasicWorker {
         true
     }
 
+    fn live_guard(rt: &WorkerRuntime, slot: &ConnectionSlot) -> Option<Arc<WorkerLivenessGuard>> {
+        let _alive = slot.upgrade()?;
+        rt.liveness_guard
+            .load_full()
+            .filter(|g| !g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot))
+    }
+
+    pub(crate) fn slot_live(worker: &Arc<dyn Worker>, rt: &WorkerRuntime) -> bool {
+        worker.as_any().downcast_ref::<Self>().is_none_or(|b| {
+            rt.liveness_guard.load().as_deref().map_or_else(
+                || !b.liveness_retired.load(Ordering::Acquire),
+                |g| !g.retired.load(Ordering::Acquire) && b.engine_connection.slot_ptr_eq(&g.slot),
+            )
+        })
+    }
+
     fn primary_transport_hook(&self) -> TransportStateHook {
         self.attach_liveness_guard(false);
         let worker = Arc::new(self.liveness_view());
         let slot = self.engine_connection.slot_weak();
         Arc::new(move |state| {
-            let Some(g) = slot
-                .upgrade()
-                .and_then(|_| worker.runtime.load().liveness_guard.load_full())
-                .filter(|g| !g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot))
-            else {
+            let rt = worker.runtime.load();
+            let contact = (state == TransportState::Connected)
+                .then(|| (rt.contact_failure_seq(), liveness::now_ms()));
+            let Some(g) = Self::live_guard(&rt, &slot) else {
                 return;
             };
-            if !Arc::ptr_eq(&worker.circuit_breaker.load(), &g.breaker) {
-                worker.circuit_breaker.store(Arc::clone(&g.breaker));
-            }
-            let target = Arc::clone(&worker) as Arc<dyn Worker>;
-            match state {
-                TransportState::Connected => liveness::on_primary_transport_connected(&target),
-                TransportState::Failed => {
-                    liveness::on_primary_transport_failed(&target, "primary transport");
-                }
-            }
+            let target = if Arc::ptr_eq(&worker.circuit_breaker.load(), &g.breaker) {
+                Arc::clone(&worker)
+            } else {
+                let view = worker.liveness_view();
+                view.circuit_breaker.store(Arc::clone(&g.breaker));
+                Arc::new(view)
+            } as Arc<dyn Worker>;
+            #[cfg(test)]
+            tests::fire_liveness_guard_hook();
+            let live = || Self::live_guard(&rt, &slot).is_some();
+            liveness::on_primary_transport(&target, &rt, contact, live);
         })
     }
 

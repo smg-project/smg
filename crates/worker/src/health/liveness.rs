@@ -686,24 +686,28 @@ fn is_retired(worker: &Arc<dyn Worker>) -> bool {
 pub fn on_contact(worker: &Arc<dyn Worker>) {
     match worker.runtime_state() {
         Some(rt) => {
+            let contact = (rt.contact_failure_seq(), now_ms());
             with_live_worker(&rt, worker, true, |target| {
-                on_contact_on(target, Some(&rt));
+                let live = || BasicWorker::slot_live(worker, &rt);
+                on_primary_transport(target, &rt, Some(contact), live);
             });
         }
-        None => on_contact_on(worker, None),
+        None => clear_unreachable_on_contact(worker, None, || true),
     }
 }
 
-pub(crate) fn on_primary_transport_connected(worker: &Arc<dyn Worker>) {
-    let state = worker.runtime_state();
-    on_contact_on(worker, state.as_deref());
-}
-
-fn on_contact_on(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
-    if let Some(state) = state {
-        state.note_contact();
+pub(crate) fn on_primary_transport(
+    worker: &Arc<dyn Worker>,
+    rt: &WorkerRuntime,
+    contact: Option<(u64, u64)>,
+    live: impl Fn() -> bool,
+) {
+    let Some((seq, ms)) = contact else {
+        return on_contact_failed_on(worker, Some(rt), "primary transport", thresholds().0, live);
+    };
+    if rt.note_contact_if_failure_seq(seq, ms) {
+        clear_unreachable_on_contact(worker, Some(rt), live);
     }
-    clear_unreachable_on_contact(worker, state);
 }
 
 fn signal_if_demoted(worker: &Arc<dyn Worker>) {
@@ -715,7 +719,11 @@ fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     }
 }
 
-fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
+fn clear_unreachable_on_contact(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    still_live: impl FnOnce() -> bool,
+) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
         WorkerRuntime::unreachable_or_provisional,
@@ -726,7 +734,7 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
     let liveness = state.map(WorkerRuntime::liveness_lock);
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
-        || state.is_some_and(|state| !is_of_same_engine(worker, state))
+        || state.is_some_and(|state| !is_of_same_engine(worker, state) || !still_live())
         || state.is_some_and(WorkerRuntime::contact_failure_active)
     {
         return;
@@ -751,7 +759,8 @@ pub(crate) fn on_sibling_record(worker: &Arc<dyn Worker>) {
     if let Some(state) = worker.runtime_state() {
         with_live_worker(&state, worker, true, |target| {
             state.note_sibling_contact();
-            clear_unreachable_on_contact(target, Some(&state));
+            let live = || BasicWorker::slot_live(worker, &state);
+            clear_unreachable_on_contact(target, Some(&state), live);
         });
     }
 }
@@ -853,19 +862,15 @@ pub fn on_contact_failed(worker: &Arc<dyn Worker>, what: &'static str) {
     on_contact_failed_with(worker, what, thresholds().0);
 }
 
-pub(crate) fn on_primary_transport_failed(worker: &Arc<dyn Worker>, what: &'static str) {
-    let state = worker.runtime_state();
-    on_contact_failed_on(worker, state.as_deref(), what, thresholds().0);
-}
-
 fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
     match worker.runtime_state() {
         Some(rt) => {
             with_live_worker(&rt, worker, true, |target| {
-                on_contact_failed_on(target, Some(&rt), what, stall);
+                let live = || BasicWorker::slot_live(worker, &rt);
+                on_contact_failed_on(target, Some(&rt), what, stall, live);
             });
         }
-        None => on_contact_failed_on(worker, None, what, stall),
+        None => on_contact_failed_on(worker, None, what, stall, || true),
     }
 }
 
@@ -874,10 +879,22 @@ fn on_contact_failed_on(
     state: Option<&WorkerRuntime>,
     what: &'static str,
     stall: Duration,
+    still_live: impl Fn() -> bool,
 ) {
     if let Some(state) = state {
+        if !still_live() {
+            return;
+        }
+        #[cfg(test)]
+        tests::fire_liveness_hook(tests::LivenessHook::FailureBeforeQueue);
         let observed = state.queue_contact_failure();
+        #[cfg(test)]
+        tests::fire_liveness_hook(tests::LivenessHook::FailureBeforeLivenessLock);
         let _liveness = state.liveness_lock();
+        if !still_live() {
+            state.cancel_queued_contact_failure(observed);
+            return;
+        }
         if let Some(prev) = state.note_contact_failure(stall, observed) {
             let u = Some(StallReason::Unreachable);
             finish_stall(worker, Some(state), (prev, u), what, true);
@@ -1067,20 +1084,14 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
 /// `now_ms` is on the gateway clock (`now_ms`'s), a stamp the caller read once for this note and
 /// the others of the same message.
 pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    if let Some(rt) = worker.runtime_state() {
+        return on_token_progress_on(&rt, worker, now_ms);
+    }
     if let Some(activity) = worker.engine_activity() {
         activity.note_engine_progress_at(now_ms);
     }
-    if let Some(state) = state {
-        state.note_token_contact_at(now_ms);
-    }
-    if state.map_or_else(
-        || worker.stall_reason().is_some(),
-        WorkerRuntime::has_stall_or_provisional,
-    ) {
-        let _liveness = state.map(WorkerRuntime::liveness_lock);
-        set(worker, state, None, "progress");
+    if worker.stall_reason().is_some() {
+        set(worker, None, None, "progress");
     }
 }
 
@@ -1096,19 +1107,21 @@ pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, n
 /// Record primary-transport contact and stall recovery for a stream whose own [`EngineActivity`]
 /// was already stamped at `now_ms`.
 pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
+    let seq = runtime.contact_failure_seq();
+    let mut ok = false;
     if !with_live_worker(runtime, worker, false, |_| {
-        runtime.note_token_contact_at(now_ms);
+        ok = runtime.note_token_contact_if_failure_seq(seq, now_ms);
     }) {
         return;
     }
-    if !runtime.has_stall_or_provisional() {
+    if !ok || !runtime.has_stall_or_provisional() {
         return;
     }
     with_live_worker(runtime, worker, true, |target| {
         #[cfg(test)]
         tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
         let liveness = runtime.liveness_lock();
-        if !is_of_same_engine(target, runtime) {
+        if !is_of_same_engine(target, runtime) || !BasicWorker::slot_live(worker, runtime) {
             return;
         }
         match runtime.liveness_veto() {
@@ -1463,6 +1476,8 @@ mod tests {
     pub(super) enum LivenessHook {
         SweepSelectedUnreachable,
         ContactBeforeLivenessLock,
+        FailureBeforeQueue,
+        FailureBeforeLivenessLock,
         ProbeBeforeLivenessLock,
         TokenBeforeLivenessLock,
     }
@@ -6179,5 +6194,675 @@ mod tests {
             50
         );
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
+    }
+
+    #[test]
+    fn late_contact_paused_after_target_check_does_not_drop_replacements_queued_failure() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{identity::basic::tests::LIVENESS_GUARD_HOOK, worker::RuntimeType};
+
+        let stall = Duration::from_secs(1);
+        let build = |url: &str, engine: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+
+        for (mode, replacement_engine) in [
+            ("incompatible", "grpc://eng-b:8000"),
+            ("compatible", "grpc://eng-a:8000"),
+        ] {
+            for (name, _, recover) in RECOVERIES {
+                let url = format!("grpc://w-late-contact-{mode}-{name}:8000");
+                let old = build(&url, "grpc://eng-a:8000");
+                let new = build(&url, replacement_engine);
+                let rt = old.runtime_state().unwrap();
+                rt.set_last_contact_for_test(1);
+
+                let (paused_tx, paused_rx) = std_mpsc::channel();
+                let (resume_tx, resume_rx) = std_mpsc::channel();
+                let (w_old, rt_old) = (Arc::clone(&old), Arc::clone(&rt));
+                let contact_thread = thread::spawn(move || {
+                    LIVENESS_GUARD_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            paused_tx.send(()).unwrap();
+                            resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("contact thread resumed");
+                        }));
+                    });
+                    recover(&w_old, &rt_old);
+                    LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+                });
+
+                paused_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("old callback paused after target check");
+
+                assert!(new.inherit_shared_state_from(old.as_ref()));
+                old.abort_background_tasks();
+
+                let (locked_tx, locked_rx) = std_mpsc::channel();
+                let (unlock_tx, unlock_rx) = std_mpsc::channel();
+                let rt_hold = Arc::clone(&rt);
+                let hold_thread = thread::spawn(move || {
+                    let _liveness = rt_hold.liveness_lock();
+                    locked_tx.send(()).unwrap();
+                    unlock_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("liveness lock released");
+                });
+                locked_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("liveness lock acquired");
+
+                let w_fail = Arc::clone(&new);
+                let fail_thread = thread::spawn(move || {
+                    on_contact_failed_with(&w_fail, "primary transport", stall);
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !rt.failure_queued_for_test() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{mode}/{name}: replacement failure did not queue"
+                    );
+                    thread::yield_now();
+                }
+
+                resume_tx.send(()).unwrap();
+                contact_thread.join().unwrap();
+
+                unlock_tx.send(()).unwrap();
+                hold_thread.join().unwrap();
+                fail_thread.join().unwrap();
+
+                assert!(
+                    rt.transport_failure_pending(),
+                    "{mode}/{name}: late contact must not drop replacement's queued failure"
+                );
+                assert_eq!(
+                    new.stall_reason(),
+                    Some(StallReason::Unreachable),
+                    "{mode}/{name}: replacement must still become Unreachable"
+                );
+
+                // The replacement's own reconnect clears Unreachable across repeated cycles.
+                let new_hook = transport_hook_of(new.as_ref());
+                new_hook(TransportState::Connected);
+                assert_eq!(new.stall_reason(), None, "{mode}/{name}: first reconnect");
+                assert!(!rt.transport_failure_pending());
+
+                rt.set_last_contact_for_test(1);
+                on_contact_failed_with(&new, "primary transport", stall);
+                assert_eq!(
+                    new.stall_reason(),
+                    Some(StallReason::Unreachable),
+                    "{mode}/{name}: second failure"
+                );
+                new_hook(TransportState::Connected);
+                assert_eq!(
+                    new.stall_reason(),
+                    None,
+                    "{mode}/{name}: repeated reconnect on same transport hook must work"
+                );
+                assert!(!rt.transport_failure_pending());
+            }
+        }
+    }
+
+    #[test]
+    fn shared_transport_hook_failed_callback_does_not_swap_replacements_breaker_into_pending_connected(
+    ) {
+        use std::sync::{atomic::AtomicBool, mpsc as std_mpsc, Mutex};
+
+        use crate::{
+            health::circuit_breaker::CircuitState, identity::basic::tests::LIVENESS_GUARD_HOOK,
+        };
+
+        let build = |threshold| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("grpc://w-hook-shared-view:8000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: threshold,
+                        ..CircuitBreakerConfig::default()
+                    })
+                    .build(),
+            )
+        };
+
+        let old = build(3);
+        old.set_stall(Some(StallReason::Unreachable));
+        let hook = transport_hook_of(old.as_ref());
+        let replacement = build(1);
+        let rt = old.runtime_state().unwrap();
+
+        let (resume_failed_tx, resume_failed_rx) = std_mpsc::channel();
+        let failed_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let reached = Arc::new(AtomicBool::new(false));
+        let (old_hook, repl_hook, hook_for_fail, handle_slot, seen) = (
+            Arc::clone(&old),
+            Arc::clone(&replacement),
+            Arc::clone(&hook),
+            Arc::clone(&failed_handle),
+            Arc::clone(&reached),
+        );
+        let resume_failed_rx = Mutex::new(Some(resume_failed_rx));
+
+        LIVENESS_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |at| {
+                if at == LivenessHook::ContactBeforeLivenessLock
+                    && !seen.swap(true, Ordering::AcqRel)
+                {
+                    assert!(repl_hook.inherit_shared_state_from(old_hook.as_ref()));
+                    repl_hook.record_circuit_breaker_outcome(false);
+                    assert_eq!(repl_hook.circuit_breaker_state(), CircuitState::Open);
+
+                    let (failed_paused_tx, failed_paused_rx) = std_mpsc::channel();
+                    let rx = resume_failed_rx.lock().unwrap().take().unwrap();
+                    let fail_cb = Arc::clone(&hook_for_fail);
+                    let handle = thread::spawn(move || {
+                        LIVENESS_GUARD_HOOK.with(|slot| {
+                            *slot.borrow_mut() = Some(Box::new(move || {
+                                failed_paused_tx.send(()).unwrap();
+                                rx.recv_timeout(Duration::from_secs(5))
+                                    .expect("failed callback resumed");
+                            }));
+                        });
+                        fail_cb(TransportState::Failed);
+                        LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+                    });
+                    failed_paused_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("failed callback paused after target check");
+                    *handle_slot.lock().unwrap() = Some(handle);
+                }
+            }));
+        });
+        hook(TransportState::Connected);
+        LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(reached.load(Ordering::Acquire));
+
+        assert_eq!(
+            replacement.circuit_breaker_state(),
+            CircuitState::Open,
+            "concurrent Failed on shared hook must not swap replacement breaker into older Connected"
+        );
+        assert!(!replacement.is_available());
+        assert!(!replacement.published_available());
+        assert!(!replacement.routing_state().can_execute);
+
+        resume_failed_tx.send(()).unwrap();
+        failed_handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("failed callback spawned")
+            .join()
+            .unwrap();
+
+        assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+        assert!(rt.transport_failure_pending());
+
+        // Active replacement's own reconnect after an outage still resets its own breaker.
+        rt.set_last_contact_for_test(1);
+        on_contact_failed_with(&replacement, "primary transport", Duration::from_secs(1));
+        assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+        hook(TransportState::Connected);
+        assert_eq!(replacement.stall_reason(), None);
+        assert_eq!(replacement.circuit_breaker_state(), CircuitState::Closed);
+        assert!(replacement.is_available());
+    }
+
+    #[test]
+    fn late_disconnect_callback_racing_replacement_never_marks_replacement_unreachable() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{
+            health::circuit_breaker::CircuitState, identity::basic::tests::LIVENESS_GUARD_HOOK,
+            worker::RuntimeType,
+        };
+
+        let stall = Duration::from_secs(1);
+        let build = |url: &str, engine: &str, key: &str, threshold: u32| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            spec.api_key = Some(key.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: threshold,
+                        ..CircuitBreakerConfig::default()
+                    })
+                    .build(),
+            )
+        };
+
+        type FailCall = fn(&Arc<dyn Worker>, Duration);
+        let fail_paths: [(&str, FailCall); 2] = [
+            ("on_contact_failed", |w, s| {
+                on_contact_failed_with(w, "load poll", s);
+            }),
+            ("transport_hook", |w, _| {
+                transport_hook_of(w.as_ref())(TransportState::Failed);
+            }),
+        ];
+
+        // 1. Paused at LIVENESS_GUARD_HOOK (before queue_contact_failure) across replacement.
+        for (name, fail_fn) in fail_paths {
+            let url = format!("grpc://w-late-fail-before-queue-{name}:8000");
+            let old = build(&url, "grpc://eng-a:8000", "k1", 3);
+            let new = build(&url, "grpc://eng-b:8000", "k1", 3);
+            let rt = old.runtime_state().unwrap();
+            rt.set_last_contact_for_test(1);
+            let seq_before = rt.contact_failure_seq();
+
+            let (paused_tx, paused_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let w_old = Arc::clone(&old);
+            let handle = thread::spawn(move || {
+                LIVENESS_GUARD_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        paused_tx.send(()).unwrap();
+                        resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("failed thread resumed");
+                    }));
+                });
+                fail_fn(&w_old, stall);
+                LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+
+            paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("old failure paused before queue");
+            assert!(new.inherit_shared_state_from(old.as_ref()));
+            old.abort_background_tasks();
+            resume_tx.send(()).unwrap();
+            handle.join().unwrap();
+
+            assert_eq!(
+                new.stall_reason(),
+                None,
+                "{name}: late failure before queue must not mark replacement Unreachable"
+            );
+            assert!(!rt.transport_failure_pending());
+            assert!(!rt.contact_failure_active());
+            assert_eq!(rt.contact_failure_seq(), seq_before);
+        }
+
+        // 2. Paused at FailureBeforeLivenessLock (after queue_contact_failure, before lock).
+        for (name, fail_fn) in fail_paths {
+            for (case, key_b, engine_b) in [
+                ("diff-engine", "k1", "grpc://eng-b:8000"),
+                ("diff-key", "k2", "grpc://eng-a:8000"),
+            ] {
+                let url = format!("grpc://w-late-fail-before-lock-{name}-{case}:8000");
+                let old = build(&url, "grpc://eng-a:8000", "k1", 3);
+                let new = build(&url, engine_b, key_b, 3);
+                let rt = old.runtime_state().unwrap();
+                rt.set_last_contact_for_test(1);
+
+                let (paused_tx, paused_rx) = std_mpsc::channel();
+                let (resume_tx, resume_rx) = std_mpsc::channel();
+                let w_old = Arc::clone(&old);
+                let handle = thread::spawn(move || {
+                    LIVENESS_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move |at| {
+                            if at == LivenessHook::FailureBeforeLivenessLock {
+                                paused_tx.send(()).unwrap();
+                                resume_rx
+                                    .recv_timeout(Duration::from_secs(5))
+                                    .expect("failed thread resumed");
+                            }
+                        }));
+                    });
+                    fail_fn(&w_old, stall);
+                    LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+                });
+
+                paused_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("old failure paused before liveness lock");
+                assert!(new.inherit_shared_state_from(old.as_ref()));
+                old.abort_background_tasks();
+                resume_tx.send(()).unwrap();
+                handle.join().unwrap();
+
+                assert_eq!(
+                    new.stall_reason(),
+                    None,
+                    "{name}/{case}: late failure after queue must not mark replacement Unreachable"
+                );
+                assert!(!rt.transport_failure_pending());
+                assert!(
+                    !rt.contact_failure_active(),
+                    "{name}/{case}: stale queued failure count must be cleared"
+                );
+            }
+        }
+
+        // 3. Stale cancel must not erase a newer failure queued by the replacement.
+        {
+            let url = "grpc://w-late-fail-keeps-newer-failure:8000";
+            let old = build(url, "grpc://eng-a:8000", "k1", 3);
+            let new = build(url, "grpc://eng-b:8000", "k1", 3);
+            let rt = old.runtime_state().unwrap();
+            rt.set_last_contact_for_test(1);
+
+            let (paused_tx, paused_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let w_old = Arc::clone(&old);
+            let handle = thread::spawn(move || {
+                LIVENESS_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |at| {
+                        if at == LivenessHook::FailureBeforeLivenessLock {
+                            paused_tx.send(()).unwrap();
+                            resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("old failure resumed");
+                        }
+                    }));
+                });
+                on_contact_failed_with(&w_old, "primary transport", stall);
+                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+
+            paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("old failure paused");
+            assert!(new.inherit_shared_state_from(old.as_ref()));
+            old.abort_background_tasks();
+
+            let seq_after_old = rt.contact_failure_seq();
+            let (new_paused_tx, new_paused_rx) = std_mpsc::channel();
+            let (new_resume_tx, new_resume_rx) = std_mpsc::channel();
+            let w_new = Arc::clone(&new);
+            let new_fail = thread::spawn(move || {
+                LIVENESS_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |at| {
+                        if at == LivenessHook::FailureBeforeLivenessLock {
+                            new_paused_tx.send(()).unwrap();
+                            new_resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("new failure resumed");
+                        }
+                    }));
+                });
+                on_contact_failed_with(&w_new, "primary transport", stall);
+                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            new_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("new failure queued before liveness lock");
+            assert_ne!(rt.contact_failure_seq(), seq_after_old);
+
+            resume_tx.send(()).unwrap();
+            handle.join().unwrap();
+            assert!(
+                rt.contact_failure_active(),
+                "stale cancel must keep newer queued replacement failure active"
+            );
+            assert!(rt.failure_queued_for_test());
+
+            new_resume_tx.send(()).unwrap();
+            new_fail.join().unwrap();
+
+            assert!(rt.transport_failure_pending());
+            assert!(!rt.failure_queued_for_test());
+            assert_eq!(new.stall_reason(), Some(StallReason::Unreachable));
+        }
+
+        // 4. Rapid replace gen 0 -> gen 1 -> gen 2: late gen 0 and gen 1 callbacks ignored, gen 2 works.
+        {
+            let url = "grpc://w-rapid-gen-chain:8000";
+            let g0 = build(url, "grpc://eng-a:8000", "k0", 3);
+            let g1 = build(url, "grpc://eng-b:8000", "k1", 2);
+            let g2 = build(url, "grpc://eng-c:8000", "k2", 1);
+            let h0 = transport_hook_of(g0.as_ref());
+            assert!(g1.inherit_shared_state_from(g0.as_ref()));
+            g0.abort_background_tasks();
+            let h1 = transport_hook_of(g1.as_ref());
+            assert!(g2.inherit_shared_state_from(g1.as_ref()));
+            g1.abort_background_tasks();
+            let h2 = transport_hook_of(g2.as_ref());
+
+            let rt = g2.runtime_state().unwrap();
+            rt.set_last_contact_for_test(1);
+
+            h0(TransportState::Failed);
+            h1(TransportState::Failed);
+            on_contact_failed_with(&g0, "primary transport", stall);
+            on_contact_failed_with(&g1, "primary transport", stall);
+            assert_eq!(g2.stall_reason(), None);
+            assert!(!rt.transport_failure_pending());
+
+            h2(TransportState::Failed);
+            assert_eq!(g2.stall_reason(), Some(StallReason::Unreachable));
+            assert!(rt.transport_failure_pending());
+
+            h0(TransportState::Connected);
+            h1(TransportState::Connected);
+            on_contact(&g0);
+            on_contact(&g1);
+            assert_eq!(g2.stall_reason(), Some(StallReason::Unreachable));
+            assert!(rt.transport_failure_pending());
+
+            g2.record_circuit_breaker_outcome(false);
+            assert_eq!(g2.circuit_breaker_state(), CircuitState::Open);
+            h2(TransportState::Connected);
+            assert_eq!(g2.stall_reason(), None);
+            assert!(!rt.transport_failure_pending());
+            assert_eq!(g2.circuit_breaker_state(), CircuitState::Closed);
+        }
+    }
+
+    #[test]
+    fn late_contact_paused_before_liveness_lock_after_key_rotation_or_removal_keeps_unreachable() {
+        use crate::worker::RuntimeType;
+
+        let build = |url: &str, key: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some("grpc://eng-a:8000".to_string());
+            spec.api_key = Some(key.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+
+        for (name, point, recover) in RECOVERIES {
+            let url = format!("grpc://w-key-rotate-lock-{name}:8000");
+            let old = build(&url, "k1");
+            old.set_stall(Some(StallReason::Unreachable));
+            let new = build(&url, "k2");
+            let (next, prev) = (Arc::clone(&new), Arc::clone(&old));
+            recover_around((point, recover), &old, move || {
+                assert!(next.inherit_shared_state_from(prev.as_ref()));
+                prev.abort_background_tasks();
+            });
+            assert_eq!(
+                new.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{name}: key-rotated replacement with distinct slot must keep Unreachable"
+            );
+
+            let rem_url = format!("grpc://w-removed-lock-{name}:8000");
+            let doomed = build(&rem_url, "k1");
+            doomed.set_stall(Some(StallReason::Unreachable));
+            let prev = Arc::clone(&doomed);
+            recover_around((point, recover), &doomed, move || {
+                prev.abort_background_tasks();
+            });
+            assert_eq!(
+                doomed.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{name}: retired worker must not clear Unreachable"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_failure_cancel_preserves_earlier_queued_replacement_failure_against_reconnect() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{health::circuit_breaker::CircuitState, worker::RuntimeType};
+
+        let stall = Duration::from_secs(1);
+        let build = |url: &str, engine: &str, threshold: u32| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: threshold,
+                        ..CircuitBreakerConfig::default()
+                    })
+                    .build(),
+            )
+        };
+
+        type FailCall = fn(&Arc<dyn Worker>, Duration);
+        let fail_paths: [(&str, FailCall); 2] = [
+            ("on_contact_failed", |w, s| {
+                on_contact_failed_with(w, "load poll", s);
+            }),
+            ("transport_hook", |w, _| {
+                transport_hook_of(w.as_ref())(TransportState::Failed);
+            }),
+        ];
+
+        for (name, fail_fn) in fail_paths {
+            let url = format!("grpc://w-cancel-preserves-queued-{name}:8000");
+            let old = build(&url, "grpc://eng-a:8000", 3);
+            let new = build(&url, "grpc://eng-b:8000", 1);
+            let rt = old.runtime_state().unwrap();
+            old.set_stall(Some(StallReason::Unreachable));
+
+            // 1. Stale failure passes its initial slot check and pauses right before queueing.
+            let (old_paused_tx, old_paused_rx) = std_mpsc::channel();
+            let (old_resume_tx, old_resume_rx) = std_mpsc::channel();
+            let w_old = Arc::clone(&old);
+            let old_fail = thread::spawn(move || {
+                LIVENESS_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |at| {
+                        if at == LivenessHook::FailureBeforeQueue {
+                            old_paused_tx.send(()).unwrap();
+                            old_resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("old failure resumed");
+                        }
+                    }));
+                });
+                fail_fn(&w_old, stall);
+                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            old_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("old failure paused before queue");
+
+            // 2. Incompatible replacement takes over with an open breaker.
+            assert!(new.inherit_shared_state_from(old.as_ref()));
+            old.abort_background_tasks();
+            new.record_circuit_breaker_outcome(false);
+            assert_eq!(new.circuit_breaker_state(), CircuitState::Open);
+
+            // 3. Replacement reconnect advances epoch and pauses before liveness_lock.
+            let (c_paused_tx, c_paused_rx) = std_mpsc::channel();
+            let (c_resume_tx, c_resume_rx) = std_mpsc::channel();
+            let w_conn = Arc::clone(&new);
+            let c_new = thread::spawn(move || {
+                LIVENESS_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |at| {
+                        if at == LivenessHook::ContactBeforeLivenessLock {
+                            c_paused_tx.send(()).unwrap();
+                            c_resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("reconnect resumed");
+                        }
+                    }));
+                });
+                on_contact(&w_conn);
+                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            c_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("replacement reconnect paused before liveness lock");
+
+            // 4. Replacement's own failure queues in the new epoch and pauses before liveness_lock.
+            let (f_paused_tx, f_paused_rx) = std_mpsc::channel();
+            let (f_resume_tx, f_resume_rx) = std_mpsc::channel();
+            let w_new = Arc::clone(&new);
+            let f_new = thread::spawn(move || {
+                LIVENESS_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |at| {
+                        if at == LivenessHook::FailureBeforeLivenessLock {
+                            f_paused_tx.send(()).unwrap();
+                            f_resume_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("replacement failure resumed");
+                        }
+                    }));
+                });
+                on_contact_failed_with(&w_new, "primary transport", stall);
+                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            f_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("replacement failure queued before liveness lock");
+
+            // 5. Stale failure queues after F_new, acquires liveness_lock first, and cancels itself.
+            old_resume_tx.send(()).unwrap();
+            old_fail.join().unwrap();
+            assert!(
+                rt.contact_failure_active(),
+                "{name}: stale cancel must preserve replacement's earlier queued failure"
+            );
+
+            // 6. C_new acquires liveness_lock before F_new and must keep Unreachable and open cb.
+            c_resume_tx.send(()).unwrap();
+            c_new.join().unwrap();
+            assert_eq!(
+                new.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{name}: reconnect must not clear Unreachable while replacement failure is queued"
+            );
+            assert_eq!(
+                new.circuit_breaker_state(),
+                CircuitState::Open,
+                "{name}: reconnect must not reset replacement's open circuit breaker"
+            );
+
+            // 7. F_new commits TRANSPORT_FAILED_BIT and drains the queued counter to zero.
+            f_resume_tx.send(()).unwrap();
+            f_new.join().unwrap();
+            assert_eq!(new.stall_reason(), Some(StallReason::Unreachable));
+            assert_eq!(new.circuit_breaker_state(), CircuitState::Open);
+            assert!(rt.transport_failure_pending());
+            assert!(!rt.failure_queued_for_test());
+
+            // 8. A fresh reconnect on the active replacement still recovers cleanly.
+            on_contact(&new);
+            assert_eq!(new.stall_reason(), None, "{name}: fresh reconnect recovers");
+            assert_eq!(new.circuit_breaker_state(), CircuitState::Closed);
+            assert!(!rt.transport_failure_pending());
+        }
     }
 }
