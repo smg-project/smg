@@ -212,7 +212,15 @@ impl<O: EngineOutput> RequestRegistry<O> {
         let prompt_tokens = entry.prompt_tokens;
         self.prefill_pending = self.prefill_pending.saturating_add(prompt_tokens);
         let allowance = self.prefill_allowance(prompt_tokens);
-        self.work_end = deadline(self.work_end.max(Instant::now()), allowance);
+        if !allowance.is_zero() {
+            let now = Instant::now();
+            if let Some(since) = self.in_flight_since.filter(|_| now > self.work_end) {
+                self.unanswered_before = self
+                    .unanswered_before
+                    .saturating_add(now.saturating_duration_since(since.max(self.work_end)));
+            }
+            self.work_end = deadline(self.work_end.max(now), allowance);
+        }
     }
 
     fn prefilled(&mut self, entry: &mut InFlight<O>) {
@@ -2287,7 +2295,27 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            false,
+            SHARED,
+            at_send,
+            |req, layout, _| P::encode_add(req, layout),
+        )
+        .await
+    }
+
+    /// [`submit_with_aux_at_send`](Self::submit_with_aux_at_send) charging `prefill_tokens`
+    /// (`None` uses [`EngineProtocol::prompt_tokens`]) to [`Self::prefill_pending_tokens`] and
+    /// the silence-death prefill allowance.
+    pub async fn submit_with_prefill_tokens(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        prefill_tokens: Option<u64>,
+        at_send: AtSend<'_>,
+    ) -> Result<RequestStream<P>> {
+        self.submit_encoded(
+            request,
+            extra_aux_frames,
+            (false, prefill_tokens),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2304,7 +2332,7 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            owned_queue,
+            (owned_queue, None),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2315,7 +2343,7 @@ impl<P: EngineProtocol> Client<P> {
         &self,
         mut request: P::Request,
         extra_aux_frames: Vec<Bytes>,
-        owned_queue: bool,
+        (owned_queue, prefill_tokens): (bool, Option<u64>),
         at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
@@ -2361,8 +2389,8 @@ impl<P: EngineProtocol> Client<P> {
             }
             drop(routing);
             let quiet = registry.reported_every_step() == 0;
-            let receiver =
-                registry.register(request_id.clone(), P::prompt_tokens(&request), every_step)?;
+            let prompt_tokens = prefill_tokens.unwrap_or_else(|| P::prompt_tokens(&request));
+            let receiver = registry.register(request_id.clone(), prompt_tokens, every_step)?;
             if let Some(id) = &caller_id {
                 if let Some(entry) = registry.requests.get_mut(&request_id) {
                     entry.id = FrameStr::from(id.as_str());
@@ -2552,7 +2580,7 @@ impl Client<TokenSpeedProtocol> {
         session_id: &str,
         at_send: AtSend<'_>,
     ) -> Result<TokenSpeedStream> {
-        self.submit_encoded(request, Vec::new(), false, at_send, |req, _, engine| {
+        self.submit_encoded(request, Vec::new(), SHARED, at_send, |req, _, engine| {
             if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
                 return Err(Error::UnsupportedField {
                     context: "the connected TokenSpeed engine's declared request layout",
@@ -2692,6 +2720,7 @@ fn far_future() -> Instant {
 pub const ENGINE_PREFILL_TOKENS_PER_SEC: u64 = 2_000;
 
 const DRAIN_REWAKES_PER_PROMPT: u8 = 3;
+const SHARED: (bool, Option<u64>) = (false, None);
 
 const ENGINE_INPUT_DEATH_TIMEOUT: Duration = ENGINE_SILENCE_DEATH_TIMEOUT;
 

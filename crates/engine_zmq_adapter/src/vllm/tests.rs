@@ -729,7 +729,9 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
     let bounds = VocabBounds::new(1000, Some(1000));
     let check_on = |mut req: vllm::GenerateRequest, tail: Option<usize>| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
-        let tail = tail.and_then(NonZeroUsize::new);
+        let tail = tail
+            .and_then(NonZeroUsize::new)
+            .filter(|_| consumes_remote_prefill(&req));
         validate_token_ids(&req, &media.embed_positions, bounds, tail)
     };
     let check = |req| check_on(req, Some(1));
@@ -816,6 +818,7 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
         }
         req
     };
+    assert!(!consumes_remote_prefill(&scored(vec![1000, 5, 6])));
     assert_eq!(check(scored(vec![1000, 5, 6])), refused);
     assert_eq!(check(with_prompt(vec![1000, 5, 6])), Ok(()));
 
@@ -824,9 +827,22 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
         Some(r#"{"do_remote_prefill": false}"#),
         Some(r#"{"do_remote_prefill": "true"}"#),
     ] {
+        assert!(!consumes_remote_prefill(&decode(
+            vllm::SamplingParams::default(),
+            params
+        )));
         assert_eq!(
             check(decode(vllm::SamplingParams::default(), params)),
             refused,
+            "{params:?}"
+        );
+    }
+    for params in [
+        Some("[true]"),
+        Some(r#"{"do_remote_prefill": true, "bad":"#),
+    ] {
+        assert!(
+            !consumes_remote_prefill(&decode(vllm::SamplingParams::default(), params)),
             "{params:?}"
         );
     }
@@ -863,7 +879,9 @@ fn a_legacy_host_port_pair_alone_is_no_handoff() {
             &req,
             &media.embed_positions,
             VocabBounds::new(1000, Some(1500)),
-            pulls.then_some(NonZeroUsize::MIN),
+            pulls
+                .then_some(NonZeroUsize::MIN)
+                .filter(|_| consumes_remote_prefill(&req)),
         )
     };
     let legacy = |input_ids: Vec<u32>, sampling: vllm::SamplingParams| {

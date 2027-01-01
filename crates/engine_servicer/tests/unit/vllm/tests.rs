@@ -7975,3 +7975,191 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn pd_decode_and_fan_out_bound_queued_and_pending_tokens_while_metrics_keep_true_prompt() {
+    let mut model = decode_side_on("NixlConnector");
+    model.pd_local_tail = 3;
+    let mut h = metrics_harness_with(model, None, None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+
+    let long_req =
+        |id: &str, len: usize, n: u32, kv_json: Option<&str>, prompt_logprobs: Option<i32>| {
+            vllm::GenerateRequest {
+                request_id: id.to_string(),
+                input: Some(vllm::generate_request::Input::Tokenized(
+                    vllm::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids: vec![5; len],
+                    },
+                )),
+                kv_transfer_params_json: kv_json.map(str::to_string),
+                sampling_params: Some(vllm::SamplingParams {
+                    n,
+                    max_tokens: Some(4),
+                    temperature: Some(if n > 1 { 0.8 } else { 0.0 }),
+                    prompt_logprobs,
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            }
+        };
+
+    const DECODE: Option<&str> = Some(r#"{"do_remote_prefill":true}"#);
+    let mut dec = h
+        .client
+        .generate(long_req("pd-dec-1", 600, 1, DECODE, None))
+        .await
+        .expect("pd decode")
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-dec-1");
+
+    let loads = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 3);
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed load");
+    assert_eq!(pushed.waiting_uncached_tokens, Some(3));
+    assert_eq!(pushed.prefill_pending_tokens, Some(3));
+
+    h.engine_out
+        .send_outputs(&batch(
+            "pd-dec-1",
+            vec![10],
+            Some(EngineCoreFinishReason::Stop),
+            Some(SchedulerStats::default()),
+        ))
+        .await
+        .unwrap();
+    while dec.message().bounded().await.unwrap().is_some() {}
+    wait_until(|| h.server.active_requests() == 0).await;
+
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(&body, "smg_servicer_prompt_tokens_total", "rank=\"0\""),
+        600.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_request_prompt_tokens_sum",
+            "rank=\"0\""
+        ),
+        600.0
+    );
+
+    let cancel_before_output = h
+        .client
+        .generate(long_req("pd-dec-cancel", 600, 1, DECODE, None))
+        .await
+        .expect("pd decode cancelled before output")
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-dec-cancel");
+    assert_eq!(
+        h.server.state.shared.loads.estimate(0, 1).queued_token_work,
+        3
+    );
+    drop(cancel_before_output);
+    assert_eq!(recv_abort(&mut h.engine_in).await, vec!["pd-dec-cancel"]);
+    wait_until(|| h.server.active_requests() == 0).await;
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(&body, "smg_servicer_prompt_tokens_total", "rank=\"0\""),
+        600.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_request_prompt_tokens_count",
+            "rank=\"0\""
+        ),
+        2.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_request_prompt_tokens_sum",
+            "rank=\"0\""
+        ),
+        1200.0
+    );
+
+    let scored = h
+        .client
+        .generate(long_req("pd-scored", 600, 1, DECODE, Some(0)))
+        .await
+        .expect("scored pd decode")
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-scored");
+    assert_eq!(
+        h.server.state.shared.loads.estimate(0, 1).queued_token_work,
+        600
+    );
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed scored");
+    assert_eq!(pushed.prefill_pending_tokens, Some(600));
+    drop(scored);
+    assert_eq!(recv_abort(&mut h.engine_in).await, vec!["pd-scored"]);
+    wait_until(|| {
+        kv_events::LoadSource::load(&source, Some(0))
+            .is_some_and(|l| l.prefill_pending_tokens == Some(0))
+    })
+    .await;
+
+    let fan = h
+        .client
+        .generate(long_req("fan-1", 500, 3, None, None))
+        .await
+        .expect("fan-out")
+        .into_inner();
+    for i in 0..3 {
+        assert_eq!(
+            recv_add(&mut h.engine_in).await.request_id,
+            format!("fan-1-{i}")
+        );
+    }
+    assert_eq!(
+        h.server.state.shared.loads.estimate(0, 1).queued_token_work,
+        500
+    );
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed fan-out");
+    assert_eq!(pushed.prefill_pending_tokens, Some(500));
+    drop(fan);
+    wait_until(|| {
+        kv_events::LoadSource::load(&source, Some(0))
+            .is_some_and(|l| l.prefill_pending_tokens == Some(0))
+    })
+    .await;
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let mut h_default = harness(model_info(), None).await;
+    let source_default = kv_events::LoadFromState(Arc::downgrade(&h_default.server.state));
+    let dec_default = h_default
+        .client
+        .generate(long_req("pd-dec-default", 600, 1, DECODE, None))
+        .await
+        .expect("pd decode default tail")
+        .into_inner();
+    assert_eq!(
+        recv_add(&mut h_default.engine_in).await.request_id,
+        "pd-dec-default"
+    );
+    let loads = h_default
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 1);
+    let pushed = kv_events::LoadSource::load(&source_default, Some(0)).expect("pushed default");
+    assert_eq!(pushed.prefill_pending_tokens, Some(1));
+    drop(dec_default);
+    h_default
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}

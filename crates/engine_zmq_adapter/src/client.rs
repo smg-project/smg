@@ -961,8 +961,8 @@ impl ZmqEngineClient {
         self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
-    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim changing nothing:
-    /// the tail is never assumed to be one token.
+    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim loosening no
+    /// prompt token-id bound.
     pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
         let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
             return;
@@ -1277,10 +1277,12 @@ impl ZmqEngineClient {
         // After the media translation: an SHM payload must be read (and so unlinked) even when the
         // request is then refused, and the translation says which positions the media fills.
         let embed_positions = std::mem::take(&mut media.embed_positions);
+        let remote_prefill = crate::vllm::consumes_remote_prefill(&req);
+        let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
         let bounds = self.vocab_bounds();
         if let Some(bounds) = bounds {
-            let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
-            validate_token_ids(&req, &embed_positions, bounds, handoff_tail)
+            let tail = handoff_tail.filter(|_| remote_prefill);
+            validate_token_ids(&req, &embed_positions, bounds, tail)
                 .map_err(tonic::Status::invalid_argument)?;
         }
         drop(embed_positions);
@@ -1320,10 +1322,21 @@ impl ZmqEngineClient {
             let prompt_token_ids = request.prompt_token_ids.as_deref().unwrap_or_default();
             let first_prompt_token = prompt_token_ids.first().copied();
             let prompt_tokens = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
+            let len = prompt_token_ids.len() as u64;
+            let prefill_tokens = match (index, remote_prefill) {
+                (0, true) => len.min(handoff_tail.map_or(1, |tail| tail.get() as u64)),
+                (0, false) => len,
+                _ => 0,
+            };
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
             let stream = client
-                .submit_with_aux_at_send(request, aux_frames, &mut *at_send)
+                .submit_with_prefill_tokens(
+                    request,
+                    aux_frames,
+                    Some(prefill_tokens),
+                    &mut *at_send,
+                )
                 .await
                 .map_err(zmq_status)?;
             streams.push(VllmGenerateStream::new(
@@ -6863,5 +6876,252 @@ mod tests {
                 other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_decode_charges_local_tail_and_keeps_true_prompt_tokens() {
+        use std::collections::BTreeSet;
+
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+        };
+        use futures::StreamExt;
+
+        let make_req =
+            |id: &str, len: usize, kv_json: Option<&str>, prompt_logprobs: Option<i32>| {
+                vllm::GenerateRequest {
+                    request_id: id.to_string(),
+                    input: Some(vllm::generate_request::Input::Tokenized(
+                        vllm::TokenizedInput {
+                            original_text: String::new(),
+                            input_ids: vec![5; len],
+                        },
+                    )),
+                    kv_transfer_params_json: kv_json.map(str::to_string),
+                    sampling_params: Some(vllm::SamplingParams {
+                        max_tokens: Some(4),
+                        prompt_logprobs,
+                        ..Default::default()
+                    }),
+                    stream: true,
+                    ..Default::default()
+                }
+            };
+        let finish_id = |id: &str| {
+            let out = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.to_string().into(),
+                    new_token_ids: vec![7],
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    ..Default::default()
+                }],
+                finished_requests: Some(BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            });
+            vec![bytes::Bytes::from(encode_msgpack(&out).unwrap())]
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let mut regular = client
+            .generate_vllm_streams(make_req("plain", 500, None, None))
+            .await
+            .expect("plain");
+        assert_eq!(next_add(&mut engine).await.request_id, "plain");
+        assert_eq!(client.prefill_pending_tokens(), 500);
+        engine.send_output(finish_id("plain")).await.unwrap();
+        while let Some(item) = regular[0].next().await {
+            item.expect("plain item");
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        const DECODE: Option<&str> = Some(r#"{"do_remote_prefill":true}"#);
+        let mut dec = client
+            .generate_vllm_streams(make_req("dec-default", 500, DECODE, None))
+            .await
+            .expect("decode");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-default");
+        assert_eq!(client.prefill_pending_tokens(), 1);
+        engine.send_output(finish_id("dec-default")).await.unwrap();
+        let mut reported = Vec::new();
+        while let Some(item) = dec[0].next().await {
+            let resp = item.expect("decode item");
+            match resp.response {
+                Some(vllm::generate_response::Response::Chunk(c)) => {
+                    reported.push(c.prompt_tokens);
+                }
+                Some(vllm::generate_response::Response::Complete(c)) => {
+                    reported.push(c.prompt_tokens);
+                }
+                _ => {}
+            }
+        }
+        assert!(!reported.is_empty());
+        assert!(
+            reported.iter().all(|&tokens| tokens == 500),
+            "true prompt_tokens must be preserved on stream responses: {reported:?}"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        client.note_kv_transfer_config("NixlConnector", "kv_consumer", 3);
+        let dec_tail = client
+            .generate_vllm_streams(make_req("dec-tail3", 500, DECODE, None))
+            .await
+            .expect("decode tail 3");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-tail3");
+        assert_eq!(client.prefill_pending_tokens(), 3);
+        drop(dec_tail);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-tail3"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let dec_short = client
+            .generate_vllm_streams(make_req("dec-short", 2, DECODE, None))
+            .await
+            .expect("decode short");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-short");
+        assert_eq!(client.prefill_pending_tokens(), 2);
+        drop(dec_short);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-short"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let scored = client
+            .generate_vllm_streams(make_req("dec-scored", 500, DECODE, Some(0)))
+            .await
+            .expect("scored decode");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-scored");
+        assert_eq!(client.prefill_pending_tokens(), 500);
+        drop(scored);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-scored"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_fan_out_charges_prompt_once_and_clears_on_output_and_cancel() {
+        use std::collections::BTreeSet;
+
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+        };
+        use futures::StreamExt;
+
+        let fan_req = |id: &str, n: u32, kv_json: Option<&str>| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            kv_transfer_params_json: kv_json.map(str::to_string),
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let step_id = |id: &str, finish: Option<EngineCoreFinishReason>| {
+            let out = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.to_string().into(),
+                    new_token_ids: vec![9],
+                    finish_reason: finish,
+                    ..Default::default()
+                }],
+                finished_requests: finish.map(|_| BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            });
+            vec![bytes::Bytes::from(encode_msgpack(&out).unwrap())]
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let mut streams = client
+            .generate_vllm_streams(fan_req("fan-a", 4, None))
+            .await
+            .expect("fan-out");
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(next_add(&mut engine).await.request_id);
+        }
+        assert_eq!(ids, ["fan-a-0", "fan-a-1", "fan-a-2", "fan-a-3"]);
+        assert_eq!(client.prefill_pending_tokens(), 400);
+
+        engine.send_output(step_id("fan-a-2", None)).await.unwrap();
+        streams[2].next().await.expect("sub 2 chunk").unwrap();
+        assert_eq!(client.prefill_pending_tokens(), 400);
+
+        engine
+            .send_output(step_id("fan-a-0", Some(EngineCoreFinishReason::Stop)))
+            .await
+            .unwrap();
+        while let Some(item) = streams[0].next().await {
+            item.expect("sub 0");
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        for (i, id) in [(1, "fan-a-1"), (2, "fan-a-2"), (3, "fan-a-3")] {
+            engine
+                .send_output(step_id(id, Some(EngineCoreFinishReason::Stop)))
+                .await
+                .unwrap();
+            while let Some(item) = streams[i].next().await {
+                item.expect("sibling");
+            }
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let cancelled = client
+            .generate_vllm_streams(fan_req("fan-b", 4, None))
+            .await
+            .expect("fan-out cancel");
+        for _ in 0..4 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(cancelled);
+        client.flush_aborts().await;
+        let mut aborted = Vec::new();
+        while aborted.len() < 4 {
+            match engine.recv().await.unwrap() {
+                EngineInbound::Abort(ids) => aborted.extend(ids),
+                other => panic!("expected abort, got {other:?}"),
+            }
+        }
+        aborted.sort();
+        assert_eq!(aborted, ["fan-b-0", "fan-b-1", "fan-b-2", "fan-b-3"]);
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let pd_fan = client
+            .generate_vllm_streams(fan_req("fan-pd", 2, Some(r#"{"do_remote_prefill":true}"#)))
+            .await
+            .expect("fan-out with do_remote_prefill");
+        for _ in 0..2 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(pd_fan);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
     }
 }
