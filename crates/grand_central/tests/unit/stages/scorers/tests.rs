@@ -1,6 +1,4 @@
 use super::*;
-
-mod cost_bounds;
 use crate::{
     document::spec::LeastCostParams,
     engine::{
@@ -11,6 +9,8 @@ use crate::{
     stages::pickers::{target_of, Best},
     Draw,
 };
+
+mod cost_bounds;
 
 impl ResidentWork {
     fn reported_cost(
