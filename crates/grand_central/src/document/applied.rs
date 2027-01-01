@@ -188,6 +188,7 @@ impl AppliedSpec {
     {
         let claims = Arc::clone(self.membership_claims.get_or_init(Arc::default));
         move |doc, catalog, denied| {
+            // Held across the build, so only the first of two overlapping builds claims a plugin.
             Self::build(doc, catalog, denied, None, Some(&mut claims.lock()))
         }
     }

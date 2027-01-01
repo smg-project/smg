@@ -1111,13 +1111,10 @@ bindings:
         assert_eq!(picker_p.counts(), (1, 2, 0));
     }
 
-    #[test]
-    fn concurrent_failing_and_succeeding_copies_builds_keep_shadow_only_observer() {
+    fn shadow_only_copies() -> (Arc<StageRegistry>, PolicySpec, PolicySpec) {
         let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
         let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
         catalog.plugin(&shadow_only).expect("register shadow-b");
-        let catalog = Arc::new(catalog);
-
         let live_doc: PolicySpec = serde_yaml::from_str(
             "\
 apiVersion: smg.policy/v1
@@ -1129,21 +1126,6 @@ bindings:
 ",
         )
         .expect("parse live spec");
-        let broken_doc: PolicySpec = serde_yaml::from_str(
-            "\
-apiVersion: smg.policy/v1
-plugins:
-  shadow-b: {}
-profiles:
-  shadow-p:
-    score: [shadow-b]
-    pick: best
-bindings:
-  - match: { model: \"*\" }
-    profile: nonexistent-profile
-",
-        )
-        .expect("parse broken spec");
         let valid_doc: PolicySpec = serde_yaml::from_str(
             "\
 apiVersion: smg.policy/v1
@@ -1159,6 +1141,27 @@ bindings:
 ",
         )
         .expect("parse valid spec");
+        (Arc::new(catalog), live_doc, valid_doc)
+    }
+
+    #[test]
+    fn concurrent_failing_and_succeeding_copies_builds_keep_shadow_only_observer() {
+        let (catalog, live_doc, valid_doc) = shadow_only_copies();
+        let broken_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: nonexistent-profile
+",
+        )
+        .expect("parse broken spec");
 
         for _ in 0..8 {
             let live_spec =
@@ -1183,6 +1186,38 @@ bindings:
             assert!(
                 valid.engine().hears().contains(EventKind::Membership),
                 "successful shadow-only build must retain its membership observer"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_succeeding_copies_builds_keep_one_shadow_only_observer() {
+        let (catalog, live_doc, valid_doc) = shadow_only_copies();
+
+        for _ in 0..8 {
+            let live_spec =
+                AppliedSpec::validate_in(&live_doc, &catalog, &[]).expect("valid live spec");
+            let validate = Arc::new(live_spec.copies_validator());
+            let gate = Arc::new(std::sync::Barrier::new(2));
+
+            let (v_b, c_b, g_b, d_b) = (
+                Arc::clone(&validate),
+                Arc::clone(&catalog),
+                Arc::clone(&gate),
+                valid_doc.clone(),
+            );
+            let other = std::thread::spawn(move || {
+                g_b.wait();
+                let spec = v_b(&d_b, &c_b, &[]).expect("valid copies spec");
+                spec.engine().hears().contains(EventKind::Membership)
+            });
+
+            gate.wait();
+            let here = validate(&valid_doc, &catalog, &[]).expect("valid copies spec");
+            let there = other.join().expect("other thread");
+            assert!(
+                here.engine().hears().contains(EventKind::Membership) ^ there,
+                "exactly one of two overlapping successful builds observes membership"
             );
         }
     }
