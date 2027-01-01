@@ -749,7 +749,7 @@ enum EventSink {
 
 enum DeliverItem {
     Plain(mpsc::UnboundedSender<GenEvent>, GenEvent),
-    Pass(mpsc::UnboundedSender<PassBatch>, PassBatch),
+    Pass(mpsc::WeakUnboundedSender<PassBatch>, PassBatch),
 }
 
 #[cfg(test)]
@@ -2497,7 +2497,7 @@ async fn run(
                 if let Some(at) = at {
                     let _ = shared
                         .deliver_tx
-                        .send((at, DeliverItem::Pass(tx.clone(), batch)));
+                        .send((at, DeliverItem::Pass(tx.downgrade(), batch)));
                 } else {
                     let _ = tx.send(batch);
                 }
@@ -2624,7 +2624,9 @@ async fn deliver(mut rx: mpsc::UnboundedReceiver<(Instant, DeliverItem)>) {
                 let _ = tx.send(ev);
             }
             DeliverItem::Pass(tx, batch) => {
-                let _ = tx.send(batch);
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(batch);
+                }
             }
         }
     }
@@ -19649,6 +19651,35 @@ mod tests {
                 idle.num_used_tokens,
             ),
             (0, 0, 0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_engine_stop_closes_receiver_before_delayed_overhead_deadline() {
+        let mut p = base_params(16, 16 * 8, 256, 1);
+        p.timing = TimingModel::linear();
+        p.request_overhead_ms = 60_000.0;
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-eof-overhead".into(), false);
+
+        let _la = engine.submit_for_pass("a".into(), vec![1; 8], 4096, 1, &pass_rx);
+        let _lb = engine.submit_for_pass("b".into(), vec![2; 8], 4096, 2, &pass_rx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(engine.in_flight(), 2);
+        let snap = engine.load();
+        assert_eq!((snap.num_running_reqs, snap.num_waiting_reqs), (1, 1));
+        assert!(
+            pass_rx.rx.try_recv().is_err(),
+            "delayed batch must still be waiting in deliver"
+        );
+
+        engine.stop_for_test();
+        let next = tokio::time::timeout(Duration::from_secs(1), pass_rx.recv())
+            .await
+            .expect("pass_rx must close immediately on engine stop before 60s overhead deadline");
+        assert!(
+            next.is_none(),
+            "ended engine must drop delayed batches and close pass_rx"
         );
     }
 }

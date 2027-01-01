@@ -260,7 +260,6 @@ async fn forward_canned(
 }
 
 struct OwnedRow {
-    seq: u64,
     rid: String,
     tok: Option<u32>,
     reason: &'static str,
@@ -276,6 +275,7 @@ fn build_pass_batch(
     realistic_live: &mut HashMap<u64, LiveRealistic>,
 ) -> Option<BatchTokenIDOutSlim> {
     let mut rows: Vec<OwnedRow> = Vec::with_capacity(batch.events.len());
+    let mut row_by_seq: HashMap<u64, usize> = HashMap::with_capacity(batch.events.len());
     for (seq, ev) in batch.events {
         let Some(entry) = realistic_live.get_mut(&seq) else {
             continue;
@@ -288,8 +288,8 @@ fn build_pass_batch(
                 ..
             } => {
                 entry.emitted = entry.emitted.saturating_add(1);
+                row_by_seq.insert(seq, rows.len());
                 rows.push(OwnedRow {
-                    seq,
                     rid: entry.rid.clone(),
                     tok: Some(token_id),
                     reason: "",
@@ -314,14 +314,14 @@ fn build_pass_batch(
                     }
                     // Join a finishing request's final token and finish_reason into one row,
                     // matching TokenSpeed v0.1.1 generation_output_processor.py:1252-1277.
-                    if let Some(existing) = rows.iter_mut().find(|r| r.seq == seq) {
+                    if let Some(&pos) = row_by_seq.get(&seq) {
+                        let existing = &mut rows[pos];
                         existing.reason = finish_reason;
                         existing.prompt = prompt_tokens;
                         existing.comp = completion_tokens;
                         existing.cached = cached_tokens;
                     } else {
                         rows.push(OwnedRow {
-                            seq,
                             rid: entry.rid,
                             tok: None,
                             reason: finish_reason,
@@ -1569,6 +1569,8 @@ mod tests {
         r.add("cnt-a", (1..=14).collect(), 2).await;
         r.add("cnt-b", (101..=114).collect(), 2).await;
         r.wait_in_flight(2).await;
+        // Request updates `in_flight` without publishing `load()`; reset forces a fresh snapshot.
+        assert!(r.engine.reset_prefix_cache(false).await);
         let pre = r.engine.load();
         assert_eq!(
             (
@@ -2379,5 +2381,48 @@ mod tests {
             vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
             "premature engine EOF on a stopped, drained rank must still emit ENGINE_CORE_DEAD"
         );
+    }
+
+    #[tokio::test]
+    async fn premature_engine_eof_with_delayed_batch_sends_engine_core_dead_before_overhead() {
+        use std::time::Duration;
+
+        use tokio::time::timeout;
+        use zeromq::SocketRecv;
+
+        let idx = 315u32;
+        let mut cfg = (*wire_test_cfg(idx, 1, 64, false)).clone();
+        cfg.engine.request_overhead_ms = 60_000.0;
+        let mut r = WireTestRank::start(idx, Arc::new(cfg)).await;
+
+        r.add("a", vec![1, 2, 3, 4], 200).await;
+        r.add("b", vec![5, 6, 7, 8], 4).await;
+        timeout(WIRE_BOUND, async {
+            loop {
+                let load = r.engine.load();
+                if load.num_running_reqs == 1 && load.num_waiting_reqs == 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("A must queue a delayed pass while B waits behind max_running = 1");
+
+        r.engine.stop_for_test();
+        let msg = timeout(WIRE_BOUND, r.t.output_socket.recv())
+            .await
+            .expect("rank must emit ENGINE_CORE_DEAD long before 60s overhead deadline")
+            .expect("recv dead frame ok")
+            .into_vec();
+        assert_eq!(
+            msg,
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
+            "ended engine with delayed batch must emit only ENGINE_CORE_DEAD"
+        );
+        timeout(WIRE_BOUND, r.rank)
+            .await
+            .expect("rank must exit after ENGINE_CORE_DEAD")
+            .expect("rank join");
     }
 }
