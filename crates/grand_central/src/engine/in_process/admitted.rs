@@ -1144,6 +1144,7 @@ impl InProcess {
 
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
+        let _found = self.held(|| self.find_hosts(&document, now));
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
             let (_lists, mut joined) = self.join_lists(&document, now);

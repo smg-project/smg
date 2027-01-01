@@ -35,7 +35,7 @@ use crate::{
 
 const UPKEEP: Duration = Duration::from_secs(1);
 const RECHECK: Duration = Duration::from_millis(100);
-const UNSEEN: u64 = u64::MAX;
+pub(super) const UNSEEN: u64 = u64::MAX;
 
 /// `Some((gen, list_rev))` when kept for one controller generation and worker-list revision;
 /// `None` when shared across generations by the gateway's own task.
@@ -137,7 +137,6 @@ impl Loads {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn seen_published(&self) -> u64 {
         self.seen_published.load(Ordering::Acquire)
     }
@@ -203,6 +202,7 @@ impl InProcess {
     /// the latest handover wins.
     pub fn set_loads(&self, loads: LoadReceiver) {
         self.loads.hand_over(loads);
+        self.found_seen.store(UNSEEN, Ordering::Relaxed);
     }
 
     /// Spawn once on a runtime with timers enabled; the first poll runs upkeep and takes any
