@@ -1580,13 +1580,12 @@ impl BasicWorker {
             let Some(g) = Self::live_guard(&rt, &slot) else {
                 return;
             };
-            let target = if Arc::ptr_eq(&worker.circuit_breaker.load(), &g.breaker) {
-                Arc::clone(&worker)
-            } else {
+            let mut target = Arc::clone(&worker) as Arc<dyn Worker>;
+            if !Arc::ptr_eq(&worker.circuit_breaker.load(), &g.breaker) {
                 let view = worker.liveness_view();
                 view.circuit_breaker.store(Arc::clone(&g.breaker));
-                Arc::new(view)
-            } as Arc<dyn Worker>;
+                target = Arc::new(view);
+            }
             #[cfg(test)]
             tests::fire_liveness_guard_hook();
             let live = || Self::live_guard(&rt, &slot).is_some();
@@ -1629,8 +1628,8 @@ impl BasicWorker {
         let same_slot = self
             .engine_connection
             .slot_ptr_eq(&other.engine_connection.slot_weak());
-        if !same_engine || !same_slot {
-            shared_runtime.set_deferred_wedged_clear(None);
+        if !same_slot {
+            shared_runtime.clear_deferred_wedged(true);
         }
         if !same_engine {
             shared_runtime.forget_load_records();

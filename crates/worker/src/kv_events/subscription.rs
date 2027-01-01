@@ -1616,7 +1616,7 @@ mod tests {
     mod offload_tests;
     mod silence_tests;
 
-    use std::sync::Mutex;
+    use std::sync::{mpsc as std_mpsc, Mutex};
 
     use tonic::Status;
     use tracing_test::traced_test;
@@ -4925,6 +4925,700 @@ mod tests {
             None,
             "drained worker must recover on sweep after rejected rank 64 load records"
         );
+        assert!(w.published_available());
+        assert!(w.is_available());
+    }
+
+    struct PausingLoadSink {
+        inner: Arc<dyn PushedLoadSink>,
+        entered: Mutex<Option<std_mpsc::Sender<()>>>,
+        resume: Mutex<Option<std_mpsc::Receiver<()>>>,
+    }
+
+    impl PushedLoadSink for PausingLoadSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            received_at: Instant,
+        ) {
+            self.push_load_sent_by(worker, dp_rank, record, received_at, received_at);
+        }
+
+        fn push_load_sent_by(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            received_at: Instant,
+            sent_by: Instant,
+        ) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).unwrap();
+            }
+            if let Some(rx) = self.resume.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("pausing sink resumed");
+            }
+            Arc::clone(&self.inner).push_load_sent_by(
+                worker,
+                dp_rank,
+                record,
+                received_at,
+                sent_by,
+            );
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.inner.stream_connected(worker);
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_sibling_load_and_record_paused_at_guard_hook_do_not_refresh_replacement_contact_clock(
+    ) {
+        use crate::{identity::basic::tests::LIVENESS_GUARD_HOOK, worker::WorkerSpec};
+
+        let build = |url: &str, key: &str, rank: usize| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some("grpc://eng-sib-guard:9000".to_string());
+            spec.dp_rank = Some(rank);
+            spec.dp_size = Some(2);
+            spec.api_key = Some(key.to_string());
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let carrier = build("grpc://carrier-sib-guard:9000", "k1", 0);
+        let stale = Duration::from_secs(5);
+        let stall = Duration::from_secs(60);
+        let wedge = Duration::from_secs(3);
+
+        for case in ["load", "record", "contact"] {
+            let url = format!("grpc://member-sib-guard-{case}:9000");
+            let old = build(&url, "k1", 1);
+            let new = build(&url, "k2", 1);
+            let rt = old.runtime_state().unwrap();
+            rt.note_load_record();
+            rt.set_last_contact_for_test(1);
+
+            let (paused_tx, paused_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let carrier_t = Arc::clone(&carrier);
+            let old_t = Arc::clone(&old);
+            let mon_t = Arc::clone(&monitor);
+            let handle = tokio::runtime::Handle::current();
+            let t = std::thread::spawn(move || {
+                let _enter = handle.enter();
+                LIVENESS_GUARD_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        paused_tx.send(()).unwrap();
+                        resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("sibling callback resumed");
+                    }));
+                });
+                match case {
+                    "load" => {
+                        let sink: Weak<dyn PushedLoadSink> =
+                            Arc::downgrade(&mon_t) as Weak<dyn PushedLoadSink>;
+                        let avail = parking_lot::Mutex::new(());
+                        let sub = WorkerSubscription {
+                            worker: &carrier_t,
+                            worker_url: carrier_t.url(),
+                            roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                                Arc::clone(&carrier_t),
+                                Arc::clone(&old_t),
+                            ]))),
+                            role: Role::<Said>::Loads,
+                            model_id: "m",
+                            load_sink: Some(&sink),
+                            wake: None,
+                            avail: &avail,
+                            incarnation: AtomicU64::new(0),
+                        };
+                        let load = EngineLoad {
+                            running_requests: 1,
+                            engine_silence_ms: Some(5_000),
+                            engine_reports_steps: Some(true),
+                            load_only: true,
+                            ..Default::default()
+                        };
+                        let batch = KvEventBatch {
+                            sequence_number: 1,
+                            dp_rank: Some(1),
+                            load: Some(load.clone()),
+                            ..Default::default()
+                        };
+                        let now = Instant::now();
+                        Rounds::forward_record(&sub, &batch, &load, now, now);
+                    }
+                    "record" => liveness::on_sibling_record(&old_t),
+                    _ => liveness::on_sibling_contact(&old_t),
+                }
+                LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("sibling paused at LIVENESS_GUARD_HOOK");
+
+            assert!(new.inherit_shared_state_from(old.as_ref()));
+            old.abort_background_tasks();
+            rt.set_last_contact_for_test(1);
+
+            resume_tx.send(()).unwrap();
+            t.join().unwrap();
+
+            assert!(
+                rt.latest_contact_age() >= stale,
+                "{case}: retired sibling paused at LIVENESS_GUARD_HOOK must not refresh replacement contact clock"
+            );
+            liveness::sweep_with(&new, stall, wedge, stale);
+            assert_eq!(
+                new.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{case}: silent replacement must still receive stale-record veto"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_respects_in_flight_load_guard_and_retries_drained_recovery_on_disposition() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+
+        let run_case = |url: &str, dp_rank: i32, stalled: bool| {
+            let registry = Arc::clone(&registry);
+            let monitor = Arc::clone(&monitor);
+            let url = url.to_string();
+            let handle = tokio::runtime::Handle::current();
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(&url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("register worker");
+            let rt = w.runtime_state().unwrap();
+            w.set_stall(Some(StallReason::Wedged));
+            assert!(!rt.engine_stalled());
+
+            let (entered_tx, entered_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let pausing: Arc<dyn PushedLoadSink> = Arc::new(PausingLoadSink {
+                inner: monitor as Arc<dyn PushedLoadSink>,
+                entered: Mutex::new(Some(entered_tx)),
+                resume: Mutex::new(Some(resume_rx)),
+            });
+            let w_t = Arc::clone(&w);
+            let p_t = Arc::clone(&pausing);
+            let load_thread = std::thread::spawn(move || {
+                let _enter = handle.enter();
+                let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p_t);
+                let avail = parking_lot::Mutex::new(());
+                let sub = WorkerSubscription {
+                    worker: &w_t,
+                    worker_url: w_t.url(),
+                    roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                        Arc::clone(&w_t),
+                    ]))),
+                    role: Role::<Said>::Loads,
+                    model_id: "m",
+                    load_sink: Some(&sink),
+                    wake: None,
+                    avail: &avail,
+                    incarnation: AtomicU64::new(0),
+                };
+                let load = EngineLoad {
+                    running_requests: 1,
+                    engine_silence_ms: Some(5_000),
+                    engine_reports_steps: Some(true),
+                    prefill_pending_tokens: Some(156_752),
+                    load_only: true,
+                    ..Default::default()
+                };
+                let batch = KvEventBatch {
+                    sequence_number: 1,
+                    dp_rank: Some(dp_rank),
+                    load: Some(load.clone()),
+                    ..Default::default()
+                };
+                let now = Instant::now();
+                Rounds::forward_record(&sub, &batch, &load, now, now);
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("report paused in sink");
+
+            liveness::sweep(&w);
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Wedged),
+                "sweep must not clear drained Wedged while load report is awaiting evaluation"
+            );
+
+            resume_tx.send(()).unwrap();
+            load_thread.join().unwrap();
+
+            if stalled {
+                assert_eq!(
+                    w.stall_reason(),
+                    Some(StallReason::Wedged),
+                    "stalled report evaluated against standing Wedged must retain veto"
+                );
+                assert!(rt.engine_stalled());
+                assert!(!w.published_available());
+                assert!(!w.is_available());
+            } else {
+                assert_eq!(
+                    w.stall_reason(),
+                    None,
+                    "drained recovery must retry immediately after rejected report disposition"
+                );
+                assert!(!rt.engine_stalled());
+                assert!(w.published_available());
+                assert!(w.is_available());
+            }
+        };
+
+        run_case("grpc://w-sweep-inflight-stalled:9000", 0, true);
+        run_case("grpc://w-sweep-inflight-rejected:9000", 64, false);
+    }
+
+    #[tokio::test]
+    async fn old_slot_load_guard_across_key_rotation_does_not_block_replacements_deferred_recovery()
+    {
+        use crate::{
+            health::liveness::tests::defer_token_behind_queued_disconnect, worker::WorkerSpec,
+        };
+
+        let build = |url: &str, key: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some("grpc://eng-slot-guard:9000".to_string());
+            spec.api_key = Some(key.to_string());
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let url = "grpc://w-slot-guard-rotate:9000";
+        let old = build(url, "k1");
+        let new = build(url, "k2");
+        registry.register(Arc::clone(&old)).expect("register old");
+        let rt = old.runtime_state().unwrap();
+
+        let (old_entered_tx, old_entered_rx) = std_mpsc::channel();
+        let (old_resume_tx, old_resume_rx) = std_mpsc::channel();
+        let pausing_old: Arc<dyn PushedLoadSink> = Arc::new(PausingLoadSink {
+            inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+            entered: Mutex::new(Some(old_entered_tx)),
+            resume: Mutex::new(Some(old_resume_rx)),
+        });
+        let old_t = Arc::clone(&old);
+        let p_old = Arc::clone(&pausing_old);
+        let handle = tokio::runtime::Handle::current();
+        let old_thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p_old);
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription {
+                worker: &old_t,
+                worker_url: old_t.url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                    Arc::clone(&old_t),
+                ]))),
+                role: Role::<Said>::Loads,
+                model_id: "m",
+                load_sink: Some(&sink),
+                wake: None,
+                avail: &avail,
+                incarnation: AtomicU64::new(0),
+            };
+            let load = EngineLoad {
+                running_requests: 1,
+                engine_silence_ms: Some(0),
+                engine_reports_steps: Some(true),
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(64),
+                load: Some(load.clone()),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            Rounds::forward_record(&sub, &batch, &load, now, now);
+        });
+        old_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old guard held");
+
+        assert!(new.inherit_shared_state_from(old.as_ref()));
+        old.abort_background_tasks();
+
+        let (fail_resume_tx, fail_thread) = defer_token_behind_queued_disconnect(&new);
+        liveness::on_contact(&new);
+        fail_resume_tx.send(()).unwrap();
+        fail_thread.join().unwrap();
+
+        assert_eq!(
+            new.stall_reason(),
+            None,
+            "old slot load guard must not block replacement deferred recovery on reconnect"
+        );
+        assert!(!rt.engine_stalled());
+        assert!(new.published_available());
+        assert!(new.is_available());
+
+        let (fail2_tx, fail2_thread) = defer_token_behind_queued_disconnect(&new);
+        let (new_entered_tx, new_entered_rx) = std_mpsc::channel();
+        let (new_resume_tx, new_resume_rx) = std_mpsc::channel();
+        let pausing_new: Arc<dyn PushedLoadSink> = Arc::new(PausingLoadSink {
+            inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+            entered: Mutex::new(Some(new_entered_tx)),
+            resume: Mutex::new(Some(new_resume_rx)),
+        });
+        let new_t = Arc::clone(&new);
+        let p_new = Arc::clone(&pausing_new);
+        let handle2 = tokio::runtime::Handle::current();
+        let new_thread = std::thread::spawn(move || {
+            let _enter = handle2.enter();
+            let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p_new);
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription {
+                worker: &new_t,
+                worker_url: new_t.url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                    Arc::clone(&new_t),
+                ]))),
+                role: Role::<Said>::Loads,
+                model_id: "m",
+                load_sink: Some(&sink),
+                wake: None,
+                avail: &avail,
+                incarnation: AtomicU64::new(0),
+            };
+            let load = EngineLoad {
+                running_requests: 1,
+                engine_silence_ms: Some(0),
+                engine_reports_steps: Some(true),
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 2,
+                dp_rank: Some(64),
+                load: Some(load.clone()),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            Rounds::forward_record(&sub, &batch, &load, now, now);
+        });
+        new_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("new guard held");
+
+        old_resume_tx.send(()).unwrap();
+        old_thread.join().unwrap();
+
+        fail2_tx.send(()).unwrap();
+        fail2_thread.join().unwrap();
+        assert_eq!(
+            new.stall_reason(),
+            Some(StallReason::Wedged),
+            "dropping old slot guard must not release replacement hold count"
+        );
+        new_resume_tx.send(()).unwrap();
+        new_thread.join().unwrap();
+
+        assert_eq!(
+            new.stall_reason(),
+            None,
+            "replacement deferred clear must still apply when replacement own guard drops"
+        );
+        assert!(new.published_available());
+        assert!(new.is_available());
+    }
+
+    #[tokio::test]
+    async fn last_load_guard_dropping_before_token_defers_does_not_strand_wedged_clear() {
+        use crate::{
+            health::liveness::tests::{LivenessHook, LIVENESS_HOOK},
+            identity::basic::tests::LIVENESS_GUARD_HOOK,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-last-guard-race:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register worker");
+        let rt = w.runtime_state().unwrap();
+        rt.note_load_record();
+        rt.note_engine_stall(true);
+        w.set_stall(Some(StallReason::Wedged));
+
+        let (tok_guard_tx, tok_guard_rx) = std_mpsc::channel();
+        let (tok_guard_go_tx, tok_guard_go_rx) = std_mpsc::channel();
+        let (tok_defer_tx, tok_defer_rx) = std_mpsc::channel();
+        let (tok_defer_go_tx, tok_defer_go_rx) = std_mpsc::channel();
+        let (w_tok, rt_tok) = (Arc::clone(&w), Arc::clone(&rt));
+        let token_thread = std::thread::spawn(move || {
+            let mut defer_tx = Some(tok_defer_tx);
+            let mut defer_rx = Some(tok_defer_go_rx);
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok_guard_tx.send(()).unwrap();
+                    tok_guard_go_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("token released from guard hook");
+                }));
+            });
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::TokenBeforeDefer {
+                        defer_tx.take().unwrap().send(()).unwrap();
+                        defer_rx
+                            .take()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("token released from defer hook");
+                    }
+                }));
+            });
+            liveness::on_token_progress_on(&rt_tok, &w_tok, liveness::now_ms());
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_guard_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token captured stall_gen before report");
+
+        let (sink_entered_tx, sink_entered_rx) = std_mpsc::channel();
+        let (sink_resume_tx, sink_resume_rx) = std_mpsc::channel();
+        let pausing: Arc<dyn PushedLoadSink> = Arc::new(PausingLoadSink {
+            inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+            entered: Mutex::new(Some(sink_entered_tx)),
+            resume: Mutex::new(Some(sink_resume_rx)),
+        });
+        let w_load = Arc::clone(&w);
+        let p_load = Arc::clone(&pausing);
+        let handle = tokio::runtime::Handle::current();
+        let load_thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p_load);
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription {
+                worker: &w_load,
+                worker_url: w_load.url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                    Arc::clone(&w_load),
+                ]))),
+                role: Role::<Said>::Loads,
+                model_id: "m",
+                load_sink: Some(&sink),
+                wake: None,
+                avail: &avail,
+                incarnation: AtomicU64::new(0),
+            };
+            let load = EngineLoad {
+                running_requests: 1,
+                engine_silence_ms: Some(0),
+                engine_reports_steps: Some(true),
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(64),
+                load: Some(load.clone()),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            Rounds::forward_record(&sub, &batch, &load, now, now);
+        });
+        sink_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rejected rank-64 report paused in sink");
+
+        tok_guard_go_tx.send(()).unwrap();
+        tok_defer_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token paused before deferring clear");
+
+        sink_resume_tx.send(()).unwrap();
+        load_thread.join().unwrap();
+
+        tok_defer_go_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "token must immediately clear Wedged when the last load guard dropped before deferral"
+        );
+        assert!(!rt.engine_stalled());
+        assert!(w.published_available());
+        assert!(w.is_available());
+    }
+
+    #[tokio::test]
+    async fn fresh_token_arriving_after_stalled_report_receipt_not_rewedged_when_token_runs_first()
+    {
+        use crate::health::liveness::tests::{LivenessHook, LIVENESS_HOOK};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-token-before-sink:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register worker");
+        let rt = w.runtime_state().unwrap();
+        rt.note_engine_stall(true);
+        w.set_stall(Some(StallReason::Wedged));
+
+        let (sink_entered_tx, sink_entered_rx) = std_mpsc::channel();
+        let (sink_resume_tx, sink_resume_rx) = std_mpsc::channel();
+        let pausing: Arc<dyn PushedLoadSink> = Arc::new(PausingLoadSink {
+            inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+            entered: Mutex::new(Some(sink_entered_tx)),
+            resume: Mutex::new(Some(sink_resume_rx)),
+        });
+        let w_load = Arc::clone(&w);
+        let p_load = Arc::clone(&pausing);
+        let handle = tokio::runtime::Handle::current();
+        let load_thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p_load);
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription {
+                worker: &w_load,
+                worker_url: w_load.url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                    Arc::clone(&w_load),
+                ]))),
+                role: Role::<Said>::Loads,
+                model_id: "m",
+                load_sink: Some(&sink),
+                wake: None,
+                avail: &avail,
+                incarnation: AtomicU64::new(0),
+            };
+            let stalled_load = EngineLoad {
+                running_requests: 1,
+                engine_silence_ms: Some(150_000),
+                engine_reports_steps: Some(true),
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(0),
+                load: Some(stalled_load.clone()),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            Rounds::forward_record(&sub, &batch, &stalled_load, now, now);
+        });
+        sink_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stalled report paused in sink after receipt");
+
+        let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+        let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+        let (w_tok, rt_tok) = (Arc::clone(&w), Arc::clone(&rt));
+        let token_thread = std::thread::spawn(move || {
+            let mut paused_tx = Some(tok_paused_tx);
+            let mut resume_rx = Some(tok_resume_rx);
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::TokenBeforeLivenessLock {
+                        paused_tx.take().unwrap().send(()).unwrap();
+                        resume_rx
+                            .take()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("token resumed");
+                    }
+                }));
+            });
+            liveness::on_token_progress_on(&rt_tok, &w_tok, liveness::now_ms());
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fresh token paused at TokenBeforeLivenessLock");
+
+        tok_resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+
+        sink_resume_tx.send(()).unwrap();
+        load_thread.join().unwrap();
+
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "fresh token arriving after stalled report receipt must not be re-wedged when token runs before report commit"
+        );
+        assert!(!rt.engine_stalled());
         assert!(w.published_available());
         assert!(w.is_available());
     }
