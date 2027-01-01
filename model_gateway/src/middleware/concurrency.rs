@@ -95,7 +95,7 @@ impl AutoAdmissionBound {
     }
 
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
-        let (old, next, sum, gateways) = {
+        let (old, next, sum, gateways, spec_holds, labeled_pools) = {
             let mut s = self.state.lock();
             mutate(&mut s);
             let next = match s.window_sum {
@@ -111,9 +111,16 @@ impl AutoAdmissionBound {
             let old = std::mem::replace(&mut s.applied, next);
             self.bucket.set_capacity(next);
             Metrics::set_admission_inflight_limit(next);
-            (old, next, s.window_sum, s.gateways.get())
+            (
+                old,
+                next,
+                s.window_sum,
+                s.gateways.get(),
+                s.spec_holds,
+                s.labeled_pools,
+            )
         };
-        info!(old, new = next, reported_window_sum = ?sum, gateways, "Admission bound updated");
+        info!(old, new = next, reported_window_sum = ?sum, gateways, spec_holds, labeled_pools, "Admission bound updated");
     }
 }
 
