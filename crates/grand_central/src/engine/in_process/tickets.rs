@@ -2312,7 +2312,9 @@ impl File {
         (end, until): (TicketEnd, Instant),
         (rooms, defer): (&'a R, bool),
     ) -> Option<R::Room<'a>> {
-        if !emptied && ticket.stands == Stands::Closed {
+        if ticket.stands == Stands::Closed
+            && (!emptied || matches!(ticket.waiter.read(), Some(Wait::Expired { .. })))
+        {
             return None;
         }
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);

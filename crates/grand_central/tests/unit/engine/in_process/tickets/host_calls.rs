@@ -357,8 +357,7 @@ async fn deferred_expiry_returns_turn_waited_on_late_turn_and_sweeps_unconsumed(
     engine.given_up_deferred(t_drop.id);
     assert_eq!(engine.tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
 
-    let expired_at = Instant::now() + Duration::from_secs(11);
-    engine.wake_tickets(expired_at);
+    engine.wake_tickets(Instant::now() + Duration::from_secs(11));
     assert!(engine.tickets.waiting().is_empty());
 
     assert_eq!(
@@ -369,15 +368,14 @@ async fn deferred_expiry_returns_turn_waited_on_late_turn_and_sweeps_unconsumed(
         "late engine.turn after deferred expiry must return Turn::Waited, not Turn::Now"
     );
     assert!(engine.tickets.waiter(t_late.id).is_none());
-    assert!(
-        engine.tickets.waiter(t_unconsumed.id).is_some(),
-        "unconsumed expired ticket stays retained until swept"
-    );
-    engine.sweep(
-        Instant::now() + Duration::from_secs(10) + DISPATCH_TTL - Duration::from_millis(500),
-    );
+    let retained_deadline = engine
+        .tickets
+        .waiter(t_unconsumed.id)
+        .expect("unconsumed expired ticket stays retained until swept")
+        .deadline;
+    engine.sweep(retained_deadline + DISPATCH_TTL - Duration::from_millis(1));
     assert!(engine.tickets.waiter(t_unconsumed.id).is_some());
-    engine.sweep(expired_at + DISPATCH_TTL);
+    engine.sweep(retained_deadline + DISPATCH_TTL);
     assert!(
         engine.tickets.waiter(t_unconsumed.id).is_none(),
         "unconsumed expired ticket is swept after DISPATCH_TTL"

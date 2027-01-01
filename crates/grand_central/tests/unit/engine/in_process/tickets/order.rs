@@ -1525,15 +1525,16 @@ fn deferred_wake_unobservable_refresh_expires_last_local_waiter_and_drops_empty_
         let now = Instant::now();
         let spec = make_spec();
         let tickets = Tickets::default();
-        let expired_last = held(tickets.admit(&asked(-100, 1), spec.spec.pool(), &spec, now));
+        let expired_consumed = held(tickets.admit(&asked(-100, 1), spec.spec.pool(), &spec, now));
+        let expired_unconsumed = held(tickets.admit(&asked(-100, 2), spec.spec.pool(), &spec, now));
         let rejected = held(tickets.admit(
-            &asked(-100, 2),
+            &asked(-100, 3),
             spec.spec.pool(),
             &spec,
             now + Duration::from_millis(7),
         ));
         assert!(tickets.give_up_deferred(rejected, &spec, now + Duration::from_millis(7)));
-        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
 
         let expired_at = now + Duration::from_millis(11);
         if via_sweep {
@@ -1547,13 +1548,15 @@ fn deferred_wake_unobservable_refresh_expires_last_local_waiter_and_drops_empty_
             1,
             "via_sweep={via_sweep}: unobservable room must refresh before post-relock expiry"
         );
-        assert_eq!(
-            stands(&tickets, expired_last),
-            Some(Wait::Expired {
-                retry_after_secs: 7
-            }),
-            "via_sweep={via_sweep}: post-refresh expiry must mark last local waiter timed out"
-        );
+        for id in [expired_consumed, expired_unconsumed] {
+            assert_eq!(
+                stands(&tickets, id),
+                Some(Wait::Expired {
+                    retry_after_secs: 7
+                }),
+                "via_sweep={via_sweep}: post-refresh expiry must mark local waiter timed out"
+            );
+        }
         assert_eq!(spec.spec.pool().booked.get(), 0);
         assert!(!spec.spec.pool().waits.get());
         assert!(tickets.waiting().is_empty());
@@ -1561,18 +1564,43 @@ fn deferred_wake_unobservable_refresh_expires_last_local_waiter_and_drops_empty_
             tickets.file.lock().held.is_empty(),
             "via_sweep={via_sweep}: drop_empty_order and drop_empty_held must remove empty held entry"
         );
-        assert!(
-            spec.spec.pool().ended.borrow().contains(&(
-                -100,
-                TicketEnd::Waited,
-                Duration::from_millis(10)
-            )),
-            "via_sweep={via_sweep}: expired last waiter must record TicketEnd::Waited at deadline"
+        assert_eq!(
+            spec.spec
+                .pool()
+                .ended
+                .borrow()
+                .iter()
+                .filter(|entry| **entry == (-100, TicketEnd::Waited, Duration::from_millis(10)))
+                .count(),
+            2,
+            "via_sweep={via_sweep}: expired waiters must record TicketEnd::Waited at deadline"
         );
         assert_eq!(
-            tickets.waited(expired_last, &spec, expired_at),
+            tickets.waited(expired_consumed, &spec, expired_at),
             Waited::Hint(7)
         );
-        assert!(tickets.waiter(expired_last).is_none());
+        assert!(tickets.waiter(expired_consumed).is_none());
+
+        tickets.sweep(&spec, now + Duration::from_millis(10) + DISPATCH_TTL);
+        assert!(
+            tickets.waiter(expired_unconsumed).is_none(),
+            "via_sweep={via_sweep}: sweep must drop unconsumed expired ticket after DISPATCH_TTL"
+        );
+        assert_eq!(
+            spec.refreshes.get(),
+            1,
+            "via_sweep={via_sweep}: sweeping an unconsumed timeout must not refresh the unobservable room again"
+        );
+        assert_eq!(
+            spec.spec
+                .pool()
+                .ended
+                .borrow()
+                .iter()
+                .filter(|entry| **entry == (-100, TicketEnd::Waited, Duration::from_millis(10)))
+                .count(),
+            2,
+            "via_sweep={via_sweep}: sweeping an unconsumed timeout must not recount TicketEnd::Waited"
+        );
     }
 }
