@@ -10,6 +10,7 @@ pub(crate) struct Transport {
 }
 
 const RETRYABLE_STATUSES: &[u16] = &[429, 500, 503];
+const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Transport {
     #[expect(
@@ -102,7 +103,7 @@ impl Transport {
         builder: RequestBuilder,
         body: Option<T>,
     ) -> Result<Response, SmgError> {
-        let max_attempts = self.config.max_retries + 1;
+        let max_attempts = self.config.max_retries.saturating_add(1);
         let mut last_err = None;
 
         for attempt in 0..max_attempts {
@@ -120,13 +121,7 @@ impl Transport {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if RETRYABLE_STATUSES.contains(&status) && attempt < max_attempts - 1 {
-                        let delay = resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<f64>().ok())
-                            .filter(|&v| v.is_finite() && v >= 0.0)
-                            .map(std::time::Duration::from_secs_f64)
+                        let delay = parse_retry_after(resp.headers())
                             .unwrap_or_else(|| backoff_delay(attempt));
 
                         let body_text = resp.text().await.unwrap_or_default();
@@ -158,6 +153,19 @@ async fn check_status(resp: Response) -> Result<Response, SmgError> {
     }
     let body = resp.text().await.unwrap_or_default();
     Err(SmgError::from_status(status, &body))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let secs = headers
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    std::time::Duration::try_from_secs_f64(secs)
+        .ok()
+        .map(|delay| delay.min(MAX_RETRY_AFTER))
 }
 
 fn backoff_delay(attempt: u32) -> std::time::Duration {
