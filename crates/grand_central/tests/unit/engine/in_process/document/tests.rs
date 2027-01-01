@@ -58,7 +58,7 @@ impl InProcess {
     /// Each such profile holds a document of its own, so the 65,535 profile numbers of the process
     /// cannot be spent by a spec; the numbers are taken from the engine's own document.
     pub(crate) fn with_no_number(self) -> Self {
-        let mut document = Arc::into_inner(self.document)
+        let mut document = Arc::into_inner(self.document.into_inner())
             .expect("an engine no thread shares holds its document alone")
             .into_inner();
         let held = Arc::get_mut(&mut document);
@@ -67,7 +67,7 @@ impl InProcess {
             named.number = None;
         }
         Self {
-            document: Arc::new(ArcSwap::new(document)),
+            document: crate::sync_barrier::SyncBox::new(Arc::new(ArcSwap::new(document))),
             ..self
         }
     }

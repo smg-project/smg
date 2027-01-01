@@ -1149,7 +1149,7 @@ async fn a_registration_whose_job_panics_is_no_longer_counted() {
 
 fn uncounted<H: JobHost>() -> HeldCount<H> {
     HeldCount {
-        queue: Weak::new(),
+        queue: SyncWeak::default(),
         count: None,
     }
 }
@@ -1501,7 +1501,7 @@ fn a_panic_that_takes_the_runtime_down_keeps_the_removal_and_frees_the_url() {
     left("the runtime shut down");
 
     let held = HeldCount {
-        queue: Arc::downgrade(&queue),
+        queue: SyncWeak::from_weak(Arc::downgrade(&queue)),
         count: Some(ActiveRegGuard::acquire(&queue.active_registrations, url)),
     };
     let panicked = std::thread::spawn(move || {

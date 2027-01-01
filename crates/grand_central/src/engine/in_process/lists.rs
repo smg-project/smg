@@ -27,7 +27,7 @@ enum ListMeta {
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
-    OnceLock<Box<Made>>,
+    OnceLock<crate::sync_barrier::SyncBox<Made>>,
     Option<ListMeta>,
     #[cfg(feature = "follower")] OnceLock<Arc<PoolMemberIndex>>,
 );
@@ -135,7 +135,7 @@ impl ListCell {
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let made = cell.0.get_or_init(|| {
                 filled = true;
-                Box::new(Made {
+                crate::sync_barrier::SyncBox::new(Made {
                     under: number,
                     warned: warn,
                     members: make(live),

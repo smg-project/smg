@@ -706,7 +706,7 @@ fn the_session_table_is_the_engines_own_under_every_document() {
             assert_eq!(made.absence_micros(), stated, "the rule's own idle time");
         }
         let engine = InProcess::new(document());
-        let own = &*engine.sessions;
+        let own = &**engine.sessions;
         assert!(
             std::ptr::eq(engine.spec().engine().sessions(), own),
             "{name}: the document's engine reads the engine's table"

@@ -17,11 +17,14 @@ use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::stages::cost_terms::Coefficients;
 #[cfg(feature = "in-process")]
+use crate::sync_barrier::SyncArc;
+#[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
+    sync_barrier::SyncBox,
     tracking::{
         rank_credit::{Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize},
         Lease, Membership, Side,
@@ -53,7 +56,7 @@ pub(crate) struct SentSettings {
 #[derive(Debug)]
 pub struct DispatchCredit {
     credits: Credits,
-    follows: OnceLock<Arc<DispatchCredit>>,
+    follows: OnceLock<SyncBox<Arc<DispatchCredit>>>,
     /// `u64::MAX` where the profile sets no time limit: no clock reaches a cutoff that far back.
     ttl_micros: u64,
     pub(crate) report_delay_micros: u64,
@@ -70,7 +73,7 @@ pub struct DispatchCredit {
     #[cfg(feature = "in-process")]
     ends_since: AtomicU64,
     #[cfg(feature = "in-process")]
-    heirs: OnceLock<Arc<Heirs>>,
+    heirs: OnceLock<SyncArc<Heirs>>,
 }
 
 #[cfg(feature = "in-process")]
@@ -123,7 +126,7 @@ impl DispatchCredit {
         debug_assert!(delay || whole, "one delay, but for a whole count");
         debug_assert!(leader.follows.get().is_none(), "its leader follows none");
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
-        let set = self.follows.set(Arc::clone(leader));
+        let set = self.follows.set(SyncBox::new(Arc::clone(leader)));
         debug_assert!(set.is_ok(), "a count follows one count");
     }
 
@@ -177,7 +180,7 @@ impl DispatchCredit {
     /// those entries follows that count: no chain of followers grows.
     #[cfg(feature = "in-process")]
     pub(crate) fn leader(self: &Arc<Self>) -> &Arc<Self> {
-        self.follows.get().unwrap_or(self)
+        self.follows.get().map_or(self, |leader| leader)
     }
 
     /// A count an engine kept is the standing one itself and takes nothing over: stored over
@@ -411,9 +414,9 @@ impl DispatchCredit {
     pub(crate) fn copy_told(self: &Arc<Self>, copy: &Arc<Self>, generation: u64) {
         debug_assert!(self.follows.get().is_none(), "an engine's own count");
         debug_assert!(copy.follows.get().is_none(), "an engine's own count");
-        let list = self.heirs.get_or_init(Arc::default);
+        let list = self.heirs.get_or_init(SyncArc::default);
         let mut heirs = list.lock();
-        if copy.heirs.set(Arc::clone(list)).is_err() {
+        if copy.heirs.set(list.clone()).is_err() {
             return;
         }
         heirs.retain(|(at, _, heir)| at.strong_count() > 0 && heir.strong_count() > 0);

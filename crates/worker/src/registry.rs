@@ -46,6 +46,7 @@ use crate::{
     registry::event::{WorkerEvent, WorkerSignal},
     runtime::{ReadinessNotifyDefer, WorkerRuntime},
     settings::RetryConfig,
+    sync_barrier::SyncBox,
     worker::{ProviderType, WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
 };
@@ -761,14 +762,14 @@ pub type ShadowSets<G> = FxHashMap<Arc<str>, Arc<G>>;
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
-    workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
+    workers: SyncBox<Arc<DashMap<WorkerId, Arc<dyn Worker>>>>,
 
-    model_index: ModelIndex<G>,
+    model_index: SyncBox<ModelIndex<G>>,
 
-    model_group_summaries: ModelGroupSummaries,
+    model_group_summaries: SyncBox<ModelGroupSummaries>,
 
-    worker_indexed_models: WorkerIndexedModels,
-    worker_registered_models: WorkerRegisteredModels,
+    worker_indexed_models: SyncBox<WorkerIndexedModels>,
+    worker_registered_models: SyncBox<WorkerRegisteredModels>,
 
     indexed_models: AtomicUsize,
     fleet_models: AtomicUsize,
@@ -776,65 +777,65 @@ pub struct WorkerRegistry<G> {
 
     atomic_gate: AtomicGate,
     has_pending_ready_promotions: AtomicU8,
-    global_routing_update: parking_lot::Mutex<FleetUpdate>,
-    global_routing_snapshot: ArcSwap<G>,
-    shadow_sets: ArcSwap<FxHashMap<String, Arc<ShadowSets<G>>>>,
-    empty_generation: Arc<G>,
+    global_routing_update: SyncBox<parking_lot::Mutex<FleetUpdate>>,
+    global_routing_snapshot: SyncBox<ArcSwap<G>>,
+    shadow_sets: SyncBox<ArcSwap<FxHashMap<String, Arc<ShadowSets<G>>>>>,
+    empty_generation: SyncBox<Arc<G>>,
 
     /// Lock order: `global_routing_update` precedes an entry of this map, which precedes
     /// `model_index`; never take them in the reverse order.
-    model_alias_index: ModelAliasIndex<G>,
+    model_alias_index: SyncBox<ModelAliasIndex<G>>,
 
     #[cfg(any(test, feature = "test-util"))]
     transition_test_hooks: parking_lot::Mutex<TransitionTestHooks>,
 
-    type_workers: Arc<DashMap<WorkerType, WorkerIdIndex>>,
+    type_workers: SyncBox<Arc<DashMap<WorkerType, WorkerIdIndex>>>,
 
-    connection_workers: Arc<DashMap<ConnectionMode, WorkerIdIndex>>,
+    connection_workers: SyncBox<Arc<DashMap<ConnectionMode, WorkerIdIndex>>>,
 
-    url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
+    url_to_id: SyncBox<Arc<DashMap<String, WorkerId, FxBuildHasher>>>,
 
-    ranked_dp_bases: DashMap<String, usize, FxBuildHasher>,
+    ranked_dp_bases: SyncBox<DashMap<String, usize, FxBuildHasher>>,
 
-    worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
+    worker_mutation_locks: SyncBox<Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>>,
 
-    model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
+    model_overloaded: SyncBox<Arc<DashMap<String, AtomicUsize, FxBuildHasher>>>,
 
     pool_sizes: pool::PoolSizes,
 
     overload_shed: Arc<AtomicBool>,
 
-    overload_transitions: Arc<parking_lot::Mutex<CountedModels>>,
+    overload_transitions: SyncBox<Arc<parking_lot::Mutex<CountedModels>>>,
 
     overload_edges: Arc<AtomicU64>,
 
     /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
 
-    healthy_external_urls: ArcSwap<ExternalUrls>,
-    external_urls_update: parking_lot::Mutex<PublishedExternalUrls>,
+    healthy_external_urls: SyncBox<ArcSwap<ExternalUrls>>,
+    external_urls_update: SyncBox<parking_lot::Mutex<PublishedExternalUrls>>,
 
-    model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
+    model_retry_configs: SyncBox<Arc<DashMap<String, ModelRetry, FxBuildHasher>>>,
 
     retry_overrides_allowing: AtomicUsize,
 
     retry_overrides_stored: AtomicUsize,
 
-    model_imports: ModelImports,
+    model_imports: SyncBox<ModelImports>,
 
-    worker_origins: Arc<DashMap<WorkerId, WorkerOrigin>>,
+    worker_origins: SyncBox<Arc<DashMap<WorkerId, WorkerOrigin>>>,
 
-    import_records: Arc<DashMap<WorkerId, ImportRecord>>,
+    import_records: SyncBox<Arc<DashMap<WorkerId, ImportRecord>>>,
 
-    event_tx: broadcast::Sender<WorkerEvent>,
+    event_tx: SyncBox<broadcast::Sender<WorkerEvent>>,
 
-    monitor_event_tx: broadcast::Sender<MonitorEvent>,
+    monitor_event_tx: SyncBox<broadcast::Sender<MonitorEvent>>,
 
-    refreshes: watch::Sender<u64>,
+    refreshes: SyncBox<watch::Sender<u64>>,
 
-    connect_signal_tx: mpsc::UnboundedSender<WorkerSignal>,
+    connect_signal_tx: SyncBox<mpsc::UnboundedSender<WorkerSignal>>,
 
-    connect_signal_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<WorkerSignal>>>,
+    connect_signal_rx: SyncBox<parking_lot::Mutex<Option<mpsc::UnboundedReceiver<WorkerSignal>>>>,
 
     connect_signal_home: Notify,
 
@@ -850,70 +851,75 @@ impl<G: Generation> WorkerRegistry<G> {
         let capped_shards =
             capped_shard_amount(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN));
         Self {
-            workers: Arc::new(DashMap::new()),
-            model_index: Arc::new(DashMap::with_hasher_and_shard_amount(
+            workers: SyncBox::new(Arc::new(DashMap::new())),
+            model_index: SyncBox::new(Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
+            ))),
+            model_group_summaries: SyncBox::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
             )),
-            model_group_summaries: DashMap::with_hasher_and_shard_amount(
+            worker_indexed_models: SyncBox::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
-            ),
-            worker_indexed_models: DashMap::with_hasher_and_shard_amount(
+            )),
+            worker_registered_models: SyncBox::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
-            ),
-            worker_registered_models: DashMap::with_hasher_and_shard_amount(
-                FxBuildHasher,
-                capped_shards,
-            ),
+            )),
             indexed_models: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
             unpublished_body_edit: AtomicBool::new(false),
             atomic_gate: AtomicGate::default(),
             has_pending_ready_promotions: AtomicU8::new(PROMOTIONS_NONE),
-            global_routing_update: parking_lot::Mutex::default(),
-            global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
-            shadow_sets: ArcSwap::default(),
-            empty_generation,
-            model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            global_routing_update: SyncBox::new(parking_lot::Mutex::default()),
+            global_routing_snapshot: SyncBox::new(ArcSwap::from(Arc::clone(&empty_generation))),
+            shadow_sets: SyncBox::new(ArcSwap::default()),
+            empty_generation: SyncBox::new(empty_generation),
+            model_alias_index: SyncBox::new(Arc::new(DashMap::with_hasher(FxBuildHasher))),
             #[cfg(any(test, feature = "test-util"))]
             transition_test_hooks: parking_lot::Mutex::new(TransitionTestHooks::default()),
-            type_workers: Arc::new(DashMap::new()),
-            connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
-            url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
-            ranked_dp_bases: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
-            worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
-            model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
+            type_workers: SyncBox::new(Arc::new(DashMap::new())),
+            connection_workers: SyncBox::new(Arc::new(DashMap::with_shard_amount(capped_shards))),
+            url_to_id: SyncBox::new(Arc::new(DashMap::with_hasher(FxBuildHasher))),
+            ranked_dp_bases: SyncBox::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
             )),
+            worker_mutation_locks: SyncBox::new(Arc::new(DashMap::with_shard_amount(
+                capped_shards,
+            ))),
+            model_overloaded: SyncBox::new(Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            ))),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
-            overload_transitions: Arc::default(),
+            overload_transitions: SyncBox::new(Arc::default()),
             overload_edges: Arc::new(AtomicU64::new(0)),
             external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
-            healthy_external_urls: ArcSwap::default(),
-            external_urls_update: parking_lot::Mutex::default(),
-            model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
+            healthy_external_urls: SyncBox::new(ArcSwap::default()),
+            external_urls_update: SyncBox::new(parking_lot::Mutex::default()),
+            model_imports: SyncBox::new(Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
-            )),
-            model_retry_configs: Arc::new(DashMap::with_hasher_and_shard_amount(
+            ))),
+            model_retry_configs: SyncBox::new(Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
-            )),
+            ))),
             retry_overrides_allowing: AtomicUsize::new(0),
             retry_overrides_stored: AtomicUsize::new(0),
-            worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
-            import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            worker_origins: SyncBox::new(Arc::new(DashMap::with_shard_amount(capped_shards))),
+            import_records: SyncBox::new(Arc::new(DashMap::with_shard_amount(capped_shards))),
             // A lagged subscriber forces a full state resync, so the capacity should comfortably
             // exceed realistic worker counts.
-            event_tx: broadcast::Sender::new(1024),
-            monitor_event_tx: broadcast::Sender::new(1024),
-            refreshes: watch::channel(0).0,
-            connect_signal_tx,
-            connect_signal_rx: parking_lot::Mutex::new(Some(connect_signal_rx)),
+            event_tx: SyncBox::new(broadcast::Sender::new(1024)),
+            monitor_event_tx: SyncBox::new(broadcast::Sender::new(1024)),
+            refreshes: SyncBox::new(watch::channel(0).0),
+            connect_signal_tx: SyncBox::new(connect_signal_tx),
+            connect_signal_rx: SyncBox::new(parking_lot::Mutex::new(Some(connect_signal_rx))),
             connect_signal_home: Notify::new(),
             engine_connector: None,
         }
@@ -1181,7 +1187,7 @@ impl<G: Generation> WorkerRegistry<G> {
             return self.global_generation();
         }
         self.model_generation(model_id)
-            .unwrap_or_else(|| Arc::clone(&self.empty_generation))
+            .unwrap_or_else(|| Arc::clone(&*self.empty_generation))
     }
 
     /// Like [`Self::generation`], consulting `model_index` only (never aliases).
@@ -1190,7 +1196,7 @@ impl<G: Generation> WorkerRegistry<G> {
             return self.global_generation();
         }
         self.canonical_model_generation(model_id)
-            .unwrap_or_else(|| Arc::clone(&self.empty_generation))
+            .unwrap_or_else(|| Arc::clone(&*self.empty_generation))
     }
 
     /// Whether an all-overloaded candidate pool is refused (`true`) or steered to its least-loaded
@@ -1709,7 +1715,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     pub(crate) fn load_group_keys(&self) -> Vec<WorkerGroupKey> {
         let mut keys = Vec::new();
-        for entry in &self.model_group_summaries {
+        for entry in &*self.model_group_summaries {
             let model_id = entry.key();
             for (&(worker_type, connection_mode), summary) in entry.value() {
                 if summary.member_count > 0 {

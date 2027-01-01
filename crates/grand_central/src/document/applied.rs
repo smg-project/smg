@@ -15,6 +15,8 @@ use crate::document::spec::{
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
+#[cfg(feature = "in-process")]
+use crate::sync_barrier::SyncBox;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -46,7 +48,7 @@ pub(crate) struct NamedProfile {
     pub(crate) name: Box<str>,
     /// The validated override, or `None` to use the original spec for the binding's own
     /// profile (for a pair, the name shared by prefill and decode).
-    pub(crate) spec: Option<AppliedSpec>,
+    pub(crate) spec: Option<SyncBox<AppliedSpec>>,
 }
 
 /// Roles inheriting controller default overload thresholds ([`AppliedSpec::overload_roles`]).
@@ -141,7 +143,7 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
     #[cfg(feature = "controller")]
-    copies: Option<Box<AppliedSpec>>,
+    copies: Option<SyncBox<AppliedSpec>>,
 }
 
 impl AppliedSpec {
@@ -220,7 +222,7 @@ impl AppliedSpec {
                     what,
                 });
             }
-            let copies = Some(Box::new(built));
+            let copies = Some(SyncBox::new(built));
             Self { copies, ..spec }
         } else {
             spec
@@ -336,7 +338,7 @@ impl AppliedSpec {
                 named.push(NamedProfile {
                     binding: place,
                     name: name.as_str().into(),
-                    spec,
+                    spec: spec.map(SyncBox::new),
                 });
             }
         }
@@ -396,7 +398,7 @@ impl AppliedSpec {
 
     #[cfg(feature = "controller")]
     pub(crate) fn take_copies(&mut self) -> Option<Self> {
-        self.copies.take().map(|spec| *spec)
+        self.copies.take().map(SyncBox::into_inner)
     }
 
     #[cfg(feature = "in-process")]
@@ -454,7 +456,7 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn share_sessions(&mut self, table: Arc<SessionTable>) {
         let named = self.named.iter_mut();
-        for spec in named.filter_map(|named| named.spec.as_mut()) {
+        for spec in named.filter_map(|named| named.spec.as_deref_mut()) {
             spec.engine.share_sessions(Arc::clone(&table));
         }
         self.engine.share_sessions(table);
@@ -466,7 +468,7 @@ impl AppliedSpec {
     pub(crate) fn take_named(&mut self) -> Vec<NamedProfile> {
         let mut named = std::mem::take(&mut self.named).into_vec();
         named.retain_mut(|named| {
-            let Some(spec) = named.spec.as_mut() else {
+            let Some(spec) = named.spec.as_deref_mut() else {
                 return true;
             };
             // Before the keep, else the count its own admission reads takes over the one a kept

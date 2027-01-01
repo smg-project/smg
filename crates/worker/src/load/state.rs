@@ -36,6 +36,7 @@ use crate::{
     labels::shadow_set,
     registry::{Generation, WorkerRegistry},
     runtime::DecodeMembers,
+    sync_barrier::SyncCloneBox,
     value_bounds::MAX_RANKS,
     worker::{
         ConnectionMode, LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
@@ -937,7 +938,7 @@ struct DecodeCounts {
     free: Option<NonZeroU32>,
     unmeasured: usize,
     fleet: DecodeModelTotals,
-    by_model: PersistentMap<DecodeModelTotals>,
+    by_model: SyncCloneBox<PersistentMap<DecodeModelTotals>>,
 }
 
 impl DecodeCounts {
@@ -1248,7 +1249,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 /// An immutable point-in-time view of every published worker load.
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
-    entries: PersistentMap<LoadEntry>,
+    entries: SyncCloneBox<PersistentMap<LoadEntry>>,
     scored_rows: ScoredRows,
     counts: DecodeCounts,
     placeholder_waiting: usize,
@@ -1884,7 +1885,7 @@ impl LoadSnapshot {
 
 #[derive(Clone, Default)]
 struct UnreadModels {
-    by_model: PersistentMap<usize>,
+    by_model: SyncCloneBox<PersistentMap<usize>>,
     wildcard: usize,
     total: usize,
 }
@@ -2714,7 +2715,7 @@ impl<G: Generation> LoadState<G> {
                 || snapshot.baselines.used != 0
                 || snapshot.latest_complete_at.is_some()
             {
-                snapshot.entries = PersistentMap::default();
+                snapshot.entries = SyncCloneBox::default();
                 snapshot.scored_rows = ScoredRows::default();
                 snapshot.counts = DecodeCounts::default();
                 snapshot.placeholder_waiting = 0;

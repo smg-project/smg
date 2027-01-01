@@ -1311,6 +1311,7 @@ impl Default for Extensions {
 /// application-wide layer with nothing to do is left uninstalled.
 trait LayerIfSome<L> {
     fn layer_if_some(self, layer: Option<L>) -> Self;
+    fn route_layer_if_some(self, layer: Option<L>) -> Self;
 }
 
 impl<S, L> LayerIfSome<L> for Router<S>
@@ -1325,6 +1326,13 @@ where
     fn layer_if_some(self, layer: Option<L>) -> Self {
         match layer {
             Some(layer) => self.layer(layer),
+            None => self,
+        }
+    }
+
+    fn route_layer_if_some(self, layer: Option<L>) -> Self {
+        match layer {
+            Some(layer) => self.route_layer(layer),
             None => self,
         }
     }
@@ -1448,13 +1456,6 @@ pub fn build_apps(
         && app_state.context.wasm_manager.is_some())
     .then(|| axum::middleware::from_fn_with_state(app_state.clone(), middleware::wasm_middleware));
 
-    // One stack: axum boxes routes once per `route_layer` call. The body-read bound is innermost,
-    // inside admission, so a stalled upload releases its permit.
-    let typed_protection = tower::ServiceBuilder::new()
-        .layer(middleware::MessagesErrorEnvelopeLayer)
-        .layer(InertLayer(wasm_layer.clone()))
-        .layer(InertLayer(serving_auth_layer.clone()))
-        .layer(tenant_resolution_state.clone().layer());
     let access_log_fields = middleware::AccessLogFields::from_fields(
         &app_state.context.router_config.access_log_fields,
     );
@@ -1467,11 +1468,8 @@ pub fn build_apps(
     let own_request_id = own_request_id_layer(policies.engine(), pushed);
     let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let websocket_enabled = app_state.context.router_config.enable_responses_websocket;
-    let typed_protection =
-        typed_protection
-            .layer(InertLayer(websocket_enabled.then(|| {
-                axum::middleware::from_fn(responses_ws::tenant_binding_guard)
-            })));
+    let tenant_binding_guard =
+        websocket_enabled.then(|| axum::middleware::from_fn(responses_ws::tenant_binding_guard));
     let typed_routes = Router::new()
         .route("/v1/responses", post(v1_responses))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
@@ -1515,10 +1513,10 @@ pub fn build_apps(
         .route("/v1/classify", post(v1_classify))
         .route("/v1/decisions", post(v1_decisions))
         .route("/v1/systemone", post(v1_systemone))
+        // The body-read bound stays innermost so a stalled upload releases its admission permit.
+        // Optional layers use `route_layer_if_some` to avoid 2^N `InertService` type nesting.
         .route_layer(
-            typed_protection
-                .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
+            tower::ServiceBuilder::new()
                 .layer(
                     middleware::SseKeepAlive::from_config(&app_state.context.router_config).layer(),
                 )
@@ -1530,7 +1528,14 @@ pub fn build_apps(
                     middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
                         .layer(),
                 ),
-        );
+        )
+        .route_layer_if_some(legacy_limit.clone())
+        .route_layer_if_some(priority_admission.clone())
+        .route_layer_if_some(tenant_binding_guard)
+        .route_layer(tenant_resolution_state.clone().layer())
+        .route_layer_if_some(serving_auth_layer.clone())
+        .route_layer_if_some(wasm_layer.clone())
+        .route_layer(middleware::MessagesErrorEnvelopeLayer);
     let plain_protected_routes = Router::new()
         .route("/v1/tokenize", post(v1_tokenize))
         .route("/v1/detokenize", post(v1_detokenize))
@@ -1544,34 +1549,26 @@ pub fn build_apps(
             post(v1_realtime_transcription_session),
         )
         .route_layer(
-            tower::ServiceBuilder::new()
-                .layer(middleware::MessagesErrorEnvelopeLayer)
-                .layer(InertLayer(wasm_layer))
-                .layer(InertLayer(serving_auth_layer.clone()))
-                .layer(tenant_resolution_state.clone().layer())
-                .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
-                .layer(
-                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
-                        .layer(),
-                ),
-        );
+            middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).layer(),
+        )
+        .route_layer_if_some(legacy_limit.clone())
+        .route_layer_if_some(priority_admission.clone())
+        .route_layer(tenant_resolution_state.clone().layer())
+        .route_layer_if_some(serving_auth_layer.clone())
+        .route_layer_if_some(wasm_layer)
+        .route_layer(middleware::MessagesErrorEnvelopeLayer);
     let protected_routes = typed_routes.merge(plain_protected_routes);
 
     let realtime_routes = Router::new()
         .route("/v1/realtime", get(v1_realtime_ws))
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
         .route_layer(
-            tower::ServiceBuilder::new()
-                .layer(InertLayer(serving_auth_layer.clone()))
-                .layer(tenant_resolution_state.clone().layer())
-                .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
-                .layer(
-                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
-                        .layer(),
-                ),
-        );
+            middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).layer(),
+        )
+        .route_layer_if_some(legacy_limit.clone())
+        .route_layer_if_some(priority_admission.clone())
+        .route_layer(tenant_resolution_state.clone().layer())
+        .route_layer_if_some(serving_auth_layer.clone());
     let realtime_routes = if websocket_enabled {
         let max_payload_bytes = max_payload_size.min(responses_ws::MAX_PAYLOAD_BYTES);
         let dispatch = responses_ws::Dispatch {
@@ -1617,16 +1614,16 @@ pub fn build_apps(
         middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).stall_only();
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
+        .route_layer(upload_body.layer())
+        .route_layer_if_some(legacy_limit)
+        .route_layer_if_some(priority_admission)
         .route_layer(
             tower::ServiceBuilder::new()
-                .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.layer())
                 // A refusal reads the rest of an upload under this route's bounds.
-                .layer(Extension(upload_body))
-                .layer(InertLayer(priority_admission))
-                .layer(InertLayer(legacy_limit))
-                .layer(upload_body.layer()),
-        );
+                .layer(Extension(upload_body)),
+        )
+        .route_layer_if_some(serving_auth_layer);
 
     // Each route names its builder at its own call: the control plane's route list is checked
     // against those calls.

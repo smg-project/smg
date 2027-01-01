@@ -23,7 +23,8 @@ use crate::routers::{
         common::stages::request_execution::PdSides,
         context::WorkerSelection,
         proto_wrapper::{
-            FanoutStream, ProtoGenerateRequest, ProtoGenerateResponse, ENGINE_ERROR_MESSAGE,
+            FanoutNextFuture, FanoutStream, ProtoGenerateRequest, ProtoGenerateResponse,
+            ENGINE_ERROR_MESSAGE,
         },
         regular::streaming::tests::eof::{complete, scripted_stream, status_stream},
         sequential_pd::sequential_prefill_side,
@@ -33,8 +34,8 @@ use crate::routers::{
 struct ExhaustedStream;
 
 impl FanoutChild for ExhaustedStream {
-    async fn next_item(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
-        None
+    fn next_item(&mut self) -> FanoutNextFuture<'_> {
+        Box::pin(async { None })
     }
 
     fn mark_completed(&mut self) {}
@@ -47,8 +48,9 @@ impl FanoutChild for ExhaustedStream {
 struct FailingStream(Option<tonic::Status>);
 
 impl FanoutChild for FailingStream {
-    async fn next_item(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
-        self.0.take().map(Err)
+    fn next_item(&mut self) -> FanoutNextFuture<'_> {
+        let item = self.0.take().map(Err);
+        Box::pin(async move { item })
     }
 
     fn mark_completed(&mut self) {}
@@ -61,19 +63,21 @@ impl FanoutChild for FailingStream {
 struct ChunkThenFailing(Option<tonic::Status>, bool);
 
 impl FanoutChild for ChunkThenFailing {
-    async fn next_item(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
-        if !self.1 {
-            self.1 = true;
-            return Some(Ok(ProtoGenerateResponse::Sglang(Box::new(
-                sglang::GenerateResponse {
-                    response: Some(sglang::generate_response::Response::Chunk(
-                        sglang::GenerateStreamChunk::default(),
-                    )),
-                    ..Default::default()
-                },
-            ))));
-        }
-        self.0.take().map(Err)
+    fn next_item(&mut self) -> FanoutNextFuture<'_> {
+        Box::pin(async move {
+            if !self.1 {
+                self.1 = true;
+                return Some(Ok(ProtoGenerateResponse::Sglang(Box::new(
+                    sglang::GenerateResponse {
+                        response: Some(sglang::generate_response::Response::Chunk(
+                            sglang::GenerateStreamChunk::default(),
+                        )),
+                        ..Default::default()
+                    },
+                ))));
+            }
+            self.0.take().map(Err)
+        })
     }
 
     fn mark_completed(&mut self) {}
@@ -86,19 +90,21 @@ impl FanoutChild for ChunkThenFailing {
 struct CompleteThenFailing(Option<tonic::Status>, bool);
 
 impl FanoutChild for CompleteThenFailing {
-    async fn next_item(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
-        if !self.1 {
-            self.1 = true;
-            return Some(Ok(ProtoGenerateResponse::Sglang(Box::new(
-                sglang::GenerateResponse {
-                    response: Some(sglang::generate_response::Response::Complete(
-                        sglang::GenerateComplete::default(),
-                    )),
-                    ..Default::default()
-                },
-            ))));
-        }
-        self.0.take().map(Err)
+    fn next_item(&mut self) -> FanoutNextFuture<'_> {
+        Box::pin(async move {
+            if !self.1 {
+                self.1 = true;
+                return Some(Ok(ProtoGenerateResponse::Sglang(Box::new(
+                    sglang::GenerateResponse {
+                        response: Some(sglang::generate_response::Response::Complete(
+                            sglang::GenerateComplete::default(),
+                        )),
+                        ..Default::default()
+                    },
+                ))));
+            }
+            self.0.take().map(Err)
+        })
     }
 
     fn mark_completed(&mut self) {}

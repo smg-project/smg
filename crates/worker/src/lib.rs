@@ -32,6 +32,8 @@ pub mod registry;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod settings;
+#[cfg(feature = "runtime")]
+pub(crate) mod sync_barrier;
 #[cfg(all(feature = "runtime", any(test, feature = "test-util")))]
 pub mod test_support;
 mod value_bounds;
