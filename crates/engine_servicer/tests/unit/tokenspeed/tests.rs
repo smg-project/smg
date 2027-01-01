@@ -5042,3 +5042,207 @@ async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn server_info_uses_peer_prefix_fallback_and_prefers_handshake_over_fallback() {
+    let mut fallback_model = model_info();
+    fallback_model.scheduler_info_json = r#"{"shm_namespace_id":"boot:1","peer_prefix_endpoints":["10.0.0.9:7100"],"peer_prefix_identity":"fallback-id"}"#.to_string();
+
+    let mut omitted =
+        harness_with_ready(fallback_model.clone(), None, default_ready_response()).await;
+    let info = omitted
+        .client
+        .get_server_info(ts::GetServerInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let sched = info.scheduler_info.expect("scheduler_info");
+    assert_eq!(
+        sched.fields["peer_prefix_endpoints"].kind,
+        Some(Kind::ListValue(prost_types::ListValue {
+            values: vec![prost_types::Value {
+                kind: Some(Kind::StringValue("10.0.0.9:7100".to_string()))
+            }]
+        }))
+    );
+    assert_eq!(
+        sched.fields["peer_prefix_identity"].kind,
+        Some(Kind::StringValue("fallback-id".to_string()))
+    );
+    omitted
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+
+    let ready = EngineCoreReadyResponse {
+        peer_prefix_endpoint: Some("10.0.0.5:7200".to_string()),
+        peer_prefix_identity: Some("engine-id".to_string()),
+        ..default_ready_response()
+    };
+    let mut authoritative = harness_with_ready(fallback_model, None, ready).await;
+    let info = authoritative
+        .client
+        .get_server_info(ts::GetServerInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let sched = info.scheduler_info.expect("scheduler_info");
+    assert_eq!(
+        sched.fields["peer_prefix_endpoints"].kind,
+        Some(Kind::ListValue(prost_types::ListValue {
+            values: vec![prost_types::Value {
+                kind: Some(Kind::StringValue("10.0.0.5:7200".to_string()))
+            }]
+        }))
+    );
+    assert_eq!(
+        sched.fields["peer_prefix_identity"].kind,
+        Some(Kind::StringValue("engine-id".to_string()))
+    );
+    authoritative
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}
+
+#[tokio::test]
+async fn server_info_clears_peer_prefix_fallback_when_handshake_ranks_disagree() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    model.scheduler_info_json = r#"{"shm_namespace_id":"boot:1","peer_prefix_endpoints":["10.0.0.9:7100","10.0.0.9:7100/1"],"peer_prefix_identity":"fallback-id"}"#.to_string();
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 2;
+    let server = TokenSpeedServicerServer::start(cfg).expect("servicer starts");
+
+    let ready0 = EngineCoreReadyResponse {
+        data_parallel_size: 2,
+        data_parallel_rank: 0,
+        peer_prefix_endpoint: Some("10.0.0.5:7100".to_string()),
+        peer_prefix_identity: Some("id-a".to_string()),
+        ..default_ready_response()
+    };
+    let ready1 = EngineCoreReadyResponse {
+        data_parallel_size: 2,
+        data_parallel_rank: 1,
+        peer_prefix_endpoint: Some("10.0.0.5:7100/1".to_string()),
+        peer_prefix_identity: Some("id-b".to_string()),
+        ..default_ready_response()
+    };
+    let (e0, e1) = tokio::join!(
+        connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready0),
+        connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready1),
+    );
+    let _e0 = e0.expect("rank 0");
+    let _e1 = e1.expect("rank 1");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut grpc = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let info = grpc
+        .get_server_info(ts::GetServerInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let sched = info.scheduler_info.expect("scheduler_info");
+    assert!(!sched.fields.contains_key("peer_prefix_endpoints"));
+    assert!(!sched.fields.contains_key("peer_prefix_identity"));
+    assert_eq!(
+        sched.fields["shm_namespace_id"].kind,
+        Some(Kind::StringValue("boot:1".to_string()))
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    for partial in [
+        EngineCoreReadyResponse {
+            peer_prefix_endpoint: Some("10.0.0.5:7100".to_string()),
+            peer_prefix_identity: None,
+            ..default_ready_response()
+        },
+        EngineCoreReadyResponse {
+            peer_prefix_endpoint: None,
+            peer_prefix_identity: Some("engine-id".to_string()),
+            ..default_ready_response()
+        },
+    ] {
+        let mut fallback_model = model_info();
+        fallback_model.scheduler_info_json = r#"{"shm_namespace_id":"boot:1","peer_prefix_endpoints":["10.0.0.9:7100"],"peer_prefix_identity":"fallback-id"}"#.to_string();
+        let mut h = harness_with_ready(fallback_model, None, partial).await;
+        let info = h
+            .client
+            .get_server_info(ts::GetServerInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let sched = info.scheduler_info.expect("scheduler_info");
+        assert!(!sched.fields.contains_key("peer_prefix_endpoints"));
+        assert!(!sched.fields.contains_key("peer_prefix_identity"));
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn server_info_withholds_peer_prefix_fallback_until_handshake_completes() {
+    let cases = [
+        (default_ready_response(), "10.0.0.9:7100", "fallback-id"),
+        (
+            EngineCoreReadyResponse {
+                peer_prefix_endpoint: Some("10.0.0.5:7200".to_string()),
+                peer_prefix_identity: Some("engine-id".to_string()),
+                ..default_ready_response()
+            },
+            "10.0.0.5:7200",
+            "engine-id",
+        ),
+    ];
+    for (ready, expected_endpoint, expected_identity) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = handshake_address(dir.path());
+        let mut model = model_info();
+        model.scheduler_info_json = r#"{"shm_namespace_id":"boot:1","peer_prefix_endpoints":["10.0.0.9:7100"],"peer_prefix_identity":"fallback-id"}"#.to_string();
+        let server =
+            TokenSpeedServicerServer::start(config(dir.path(), &handshake, model)).unwrap();
+        let mut grpc = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+
+        let before = grpc
+            .get_server_info(ts::GetServerInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .scheduler_info
+            .expect("scheduler_info");
+        assert!(!before.fields.contains_key("peer_prefix_endpoints"));
+        assert!(!before.fields.contains_key("peer_prefix_identity"));
+        assert_eq!(
+            before.fields["shm_namespace_id"].kind,
+            Some(Kind::StringValue("boot:1".to_string()))
+        );
+
+        let _engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+            .await
+            .expect("connect");
+        wait_until(|| server.engine_ready()).await;
+
+        let after = grpc
+            .get_server_info(ts::GetServerInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .scheduler_info
+            .expect("scheduler_info");
+        assert_eq!(
+            after.fields["peer_prefix_endpoints"].kind,
+            Some(Kind::ListValue(prost_types::ListValue {
+                values: vec![prost_types::Value {
+                    kind: Some(Kind::StringValue(expected_endpoint.to_string()))
+                }]
+            }))
+        );
+        assert_eq!(
+            after.fields["peer_prefix_identity"].kind,
+            Some(Kind::StringValue(expected_identity.to_string()))
+        );
+        server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}

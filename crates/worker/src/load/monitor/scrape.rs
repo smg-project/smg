@@ -2,20 +2,61 @@
 //! `0.0` and make an engine of unknown pressure look idle.
 
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
-    mem,
     sync::{Arc, LazyLock},
 };
 
 use crate::worker::{LoadReportSource, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse};
 
+type LabelKey<'a> = Vec<(&'a str, &'a str)>;
+
 pub(super) struct PromScrape<'a> {
     samples: HashMap<&'a str, (f64, usize)>,
 }
 
+fn parse_labels(head: &str, split_reason: bool) -> Option<(LabelKey<'_>, Option<&str>)> {
+    #[cfg(test)]
+    tests::note_label_parse();
+    let Some((_, rest)) = head.split_once('{') else {
+        return (!head.ends_with('}')).then_some((Vec::new(), None));
+    };
+    let mut rest = rest.strip_suffix('}')?.trim();
+    let mut labels = Vec::new();
+    let mut reason = None;
+    while !rest.is_empty() {
+        let (key, after_eq) = rest.split_once('=')?;
+        let key = key.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        let after_quote = after_eq.trim_start().strip_prefix('"')?;
+        let mut chars = after_quote.char_indices();
+        let end = loop {
+            match chars.next()? {
+                (_, '\\') => {
+                    chars.next()?;
+                }
+                (idx, '"') => break idx,
+                _ => {}
+            }
+        };
+        let value = &after_quote[..end];
+        if split_reason && key == "reason" {
+            reason = Some(value);
+        } else if !value.is_empty() {
+            labels.push((key, value));
+        }
+        rest = after_quote[end + 1..].trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+    }
+    labels.sort_unstable();
+    Some((labels, reason))
+}
+
 impl<'a> PromScrape<'a> {
-    fn each_sample(text: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>, f64)) {
+    fn each_sample(text: &'a str, mut visit: impl FnMut(&'a str, &'a str, f64)) {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -41,18 +82,15 @@ impl<'a> PromScrape<'a> {
             if !value.is_finite() {
                 continue;
             }
-            let (name, labels) = match head.split_once('{') {
-                Some((name, rest)) => (name.trim(), rest.strip_suffix('}')),
-                None => (head.trim(), (!head.ends_with('}')).then_some("")),
-            };
-            visit(name, labels, value);
+            let name = head.split('{').next().unwrap_or(head).trim();
+            visit(name, head, value);
         }
     }
 
     pub(super) fn parse(text: &'a str) -> Self {
         let mut samples = HashMap::new();
-        Self::each_sample(text, |name, _, value| {
-            fold_sample(samples.entry(name).or_insert((0.0, 0)), value);
+        Self::each_sample(text, |k, _, v| {
+            fold_sample(samples.entry(k).or_default(), v);
         });
         Self { samples }
     }
@@ -77,12 +115,11 @@ impl<'a> PromScrape<'a> {
 
 static PREEMPTIONS_LABELS: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| [Arc::from("num_preemptions_total"), Arc::from("preemptions")]);
-type Row<'a> = (Vec<(&'a str, &'a str)>, [((f64, usize), usize); 2]);
+type Row<'a> = (LabelKey<'a>, [((f64, usize), usize); 2]);
 type BLists = [[Vec<usize>; 2]; 2];
 type Cell = (Vec<usize>, [Option<usize>; 2], (usize, usize), u8);
 type Set = HashSet<usize>;
 type Pairs = Vec<(usize, usize)>;
-const RANK_KEYS: [&str; 5] = ["dp_rank", "dp", "engine", "engine_id", "rank"];
 const TIERS: usize = 12;
 const NO_AMBIG: u8 = TIERS as u8;
 const MAX_CLASH: u8 = 64;
@@ -101,35 +138,14 @@ fn cmodel<'a>(l: &[(&'a str, &'a str)]) -> Option<&'a str> {
 fn unpaired(r: &Row<'_>) -> Option<usize> {
     ((r.1[0].0 .1 > 0) != (r.1[1].0 .1 > 0)).then(|| usize::from(r.1[1].0 .1 > 0))
 }
-fn parse_labels(mut s: &str) -> Option<Vec<(&str, &str)>> {
-    #[cfg(test)]
-    tests::note_label_parse();
-    let mut out = Vec::new();
-    while !s.trim_start().is_empty() {
-        let (k, r) = s.split_once('=')?;
-        let (k, r) = (k.trim(), r.trim_start().strip_prefix('"')?);
-        let q = |e: bool, (i, b)| match (!e, b) {
-            (true, b'"') => Err(i),
-            _ => Ok(!e && b == b'\\'),
-        };
-        let end = r.bytes().enumerate().try_fold(false, q).err()?;
-        let ok = !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        ok.then_some(())?;
-        out.extend((end > 0).then_some((k, &r[..end])));
-        s = r[end + 1..].trim_start();
-        s = s.strip_prefix(',').or_else(|| s.is_empty().then_some(s))?;
-    }
-    out.sort_unstable();
-    Some(out)
-}
 fn labels_clash(a: &[(&str, &str)], b: &[(&str, &str)]) -> bool {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         match a[i].0.cmp(b[j].0) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal if a[i].1 != b[j].1 => return true,
-            Ordering::Equal => (i, j) = (i + 1, j + 1),
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal if a[i].1 != b[j].1 => return true,
+            std::cmp::Ordering::Equal => (i, j) = (i + 1, j + 1),
         }
     }
     matches!((cmodel(a), cmodel(b)), (Some(x), Some(y)) if x != y)
@@ -152,9 +168,9 @@ impl KvMatcher {
     }
     fn push(&mut self, t: u8, b: &BLists, r: &[Row<'_>]) {
         let rk = |i: usize| r[i].0.iter().map(|x| x.0);
+        let ne = |v: &[usize], g: &[usize]| !v.is_empty() && !g.is_empty();
         let ps = [(0, 0), (0, 1), (1, 0)].map(|(f, of)| (&b[0][f], &b[1][of]));
-        let ne = |(v, g): &(&Vec<usize>, &Vec<usize>)| !v.is_empty() && !g.is_empty();
-        for (v, g) in ps.into_iter().filter(ne) {
+        for (v, g) in ps.into_iter().filter(|(v, g)| ne(v, g)) {
             let kv: HashSet<_> = v.iter().flat_map(|&i| rk(i)).collect();
             let gk = g.iter().flat_map(|&i| rk(i));
             let sh: HashSet<_> = gk.filter(|k| kv.contains(k)).collect();
@@ -162,15 +178,12 @@ impl KvMatcher {
             for (s, i) in v.iter().map(|&i| (0, i)).chain(g.iter().map(|&i| (1, i))) {
                 let mut ks: Vec<_> = rk(i).filter(|k| sh.contains(k)).collect();
                 ks.dedup();
-                gp[s]
-                    .entry((cmodel(&r[i].0).is_some(), ks))
-                    .or_default()
-                    .push(i);
+                let key = (cmodel(&r[i].0).is_some(), ks);
+                gp[s].entry(key).or_default().push(i);
             }
             let cap = usize::from(MAX_CLASH) * (v.len() + g.len());
             if gp[1].len() * v.len() + gp[0].len() * g.len() > cap {
-                let one = |xs: &Vec<usize>| HashMap::from([((false, vec![]), xs.clone())]);
-                gp = [one(v), one(g)];
+                gp = [v, g].map(|xs| HashMap::from([((false, vec![]), xs.clone())]));
             }
             for ((mv, ksv), vs) in &gp[0] {
                 for ((mg, ksg), gs) in &gp[1] {
@@ -181,8 +194,7 @@ impl KvMatcher {
                         k.extend((*mv && *mg).then(|| cmodel(&r[i].0)));
                         by.entry(k).or_default()[s].push(i);
                     }
-                    let ok = |p: &[Vec<usize>; 2]| !p[0].is_empty() && !p[1].is_empty();
-                    for p in by.into_values().filter(ok) {
+                    for p in by.into_values().filter(|p| ne(&p[0], &p[1])) {
                         let (bi, l) = (self.buckets.len(), [p[0].len(), p[1].len()]);
                         let mut add = |&x| self.cells.entry((x, t)).or_default().0.push(bi);
                         p.iter().flatten().for_each(&mut add);
@@ -206,8 +218,7 @@ impl KvMatcher {
                 cur = (cur.0 + 1, 0);
                 continue;
             };
-            cur.1 += 1;
-            self.visits += 1;
+            (cur.1, self.visits) = (cur.1 + 1, self.visits + 1);
             if ok(j) && Some(j) != w[0] {
                 if labels_clash(&r[i].0, &r[j].0) {
                     cl += 1;
@@ -224,16 +235,15 @@ impl KvMatcher {
         (w[0], cl >= MAX_CLASH || w[1].is_some())
     }
     fn update_ambig(&mut self, i: usize) -> (u8, u8) {
-        let bad = |c: &Cell| c.1[1].is_some() || c.3 >= MAX_CLASH;
-        let n = (0..NO_AMBIG).find(|&t| self.cells.get(&(i, t)).is_some_and(bad));
+        let b = |c: &Cell| c.1[1].is_some() || c.3 >= MAX_CLASH;
+        let n = (0..NO_AMBIG).find(|&t| self.cells.get(&(i, t)).is_some_and(b));
         let n = n.unwrap_or(NO_AMBIG);
         (self.ambig.insert(i, n).unwrap_or(NO_AMBIG), n)
     }
     fn peel(&mut self, t: u8, sr: usize, r: &[Row<'_>], sb: &mut [Set; 2]) -> Option<Pairs> {
         let amb = |m: &Self, x| m.ambig.get(&x).copied().unwrap_or(NO_AMBIG);
-        let c = self.cells.get(&(sr, t))?;
         let ok = self.leaf(t, sr) && amb(self, sr) >= t && !sb[0].contains(&sr);
-        let first = c.1[0].filter(|f| ok && !sb[1].contains(f))?;
+        let first = self.cells.get(&(sr, t))?.1[0].filter(|f| ok && !sb[1].contains(f))?;
         let (mut tent, mut q, mut out) = (Set::new(), vec![sr], Vec::new());
         while let Some(u) = q.pop() {
             if tent.contains(&u) || unpaired(&r[u]).is_none() {
@@ -252,9 +262,7 @@ impl KvMatcher {
             };
             (amb(self, v) < t).then(|| self.reg(v, t, sr));
             let good = amb(self, u) >= t && amb(self, v) >= t && !sb[0].contains(&v);
-            self.cells
-                .get(&(v, t))
-                .filter(|c| good && c.3 < MAX_CLASH)?;
+            (good && self.cells.get(&(v, t)).is_some_and(|c| c.3 < MAX_CLASH)).then_some(())?;
             tent.extend([u, v]);
             out.push(if r[u].1[0].0 .1 > 0 { (u, v) } else { (v, u) });
             let ws = self.watched_by.get(&v).into_iter().flatten();
@@ -275,9 +283,9 @@ fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
     let (mut by_mask, mut meta): ([[Vec<usize>; 32]; 2], Vec<_>) = Default::default();
     let mut bm: HashMap<&str, BLists> = HashMap::new();
     for (i, row) in r.iter().enumerate() {
-        let (rk, md) = (RANK_KEYS.map(|k| label(&row.0, k)), cmodel(&row.0));
+        let rk = ["dp_rank", "dp", "engine", "engine_id", "rank"].map(|k| label(&row.0, k));
         let mask = (0..5).fold(0usize, |m, b| m | (usize::from(rk[b].is_some()) << b));
-        let f = usize::from(mask != 0);
+        let (md, f) = (cmodel(&row.0), usize::from(mask != 0));
         if let Some(s) = unpaired(row) {
             by_mask[s][mask].extend((mask != 0).then_some(i));
             md.into_iter()
@@ -305,10 +313,9 @@ fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
         }
     }
     bm.into_values().for_each(|b| m.push(NO_AMBIG - 2, &b, r));
-    let keys: Vec<_> = m.cells.keys().copied().collect();
-    keys.iter().for_each(|&(x, t)| _ = m.scan(t, x, r, None));
     let (mut leaves, mut fb_done) = (<[Vec<usize>; TIERS]>::default(), false);
-    for (x, t) in keys {
+    for (x, t) in m.cells.keys().copied().collect::<Vec<_>>() {
+        m.scan(t, x, r, None);
         m.update_ambig(x);
         leaves[t as usize].extend(m.leaf(t, x).then_some(x));
     }
@@ -326,7 +333,7 @@ fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
                 }
             }
             let (mut done, mut sb) = (Vec::new(), [Set::new(), Set::new()]);
-            for x in mem::take(&mut leaves[t]) {
+            for x in std::mem::take(&mut leaves[t]) {
                 for (vi, gi) in m.peel(t as u8, x, r, &mut sb).into_iter().flatten() {
                     (r[vi].1[1], r[gi].1[1]) = (r[gi].1[1], ((0.0, 0), 0));
                     done.extend([(vi, 0), (gi, 1)]);
@@ -360,14 +367,16 @@ fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
     (m.cells.len(), m.visits)
 }
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
-    let (mut agg, mut ctrs) = ([(0.0, 0usize); 4], BTreeMap::<_, [Option<f64>; 4]>::new());
+    let (mut agg, mut ctrs) = ([(0.0, 0usize); 3], BTreeMap::<_, [Option<f64>; 4]>::new());
     let (mut kv_rows, mut seq) = (HashMap::<_, [((f64, usize), usize); 2]>::new(), 0usize);
-    PromScrape::each_sample(text, |name, labels, v| {
+    let (mut wait, mut waiting) = (HashMap::<LabelKey<'_>, (f64, f64)>::new(), 0.0);
+    PromScrape::each_sample(text, |name, head, v| {
         let kind = match name.strip_prefix("vllm:") {
             Some("num_requests_running") => return fold_sample(&mut agg[0], v),
-            Some("num_requests_waiting") => return fold_sample(&mut agg[1], v),
-            Some("gpu_prefix_cache_hit_rate") => return fold_sample(&mut agg[2], v),
-            Some("num_preemptions_total") if v >= 0.0 => return fold_sample(&mut agg[3], v + 0.0),
+            Some("num_requests_waiting") => 6,
+            Some("num_requests_waiting_by_reason") if v > 0.0 => 7,
+            Some("gpu_prefix_cache_hit_rate") => return fold_sample(&mut agg[1], v),
+            Some("num_preemptions_total") if v >= 0.0 => return fold_sample(&mut agg[2], v + 0.0),
             Some("kv_cache_usage_perc") => 4,
             Some("gpu_cache_usage_perc") => 5,
             Some("prefix_cache_hits_total") if v >= 0.0 => 0,
@@ -376,15 +385,17 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
             Some("gpu_prefix_cache_queries_total") if v >= 0.0 => 3,
             _ => return,
         };
-        if let Some(key) = labels.and_then(parse_labels) {
-            if kind >= 4 {
+        match (kind, parse_labels(head, kind >= 6)) {
+            (6, Some((ls, _))) => wait.entry(ls).or_default().0 += v,
+            (6, None) => waiting += v.max(0.0),
+            (7, Some((ls, Some("deferred")))) => wait.entry(ls).or_default().1 += v,
+            (4 | 5, Some((key, _))) => {
                 let s = &mut kv_rows.entry(key).or_default()[kind - 4];
-                s.1 = if s.0 .1 == 0 { seq } else { s.1 };
+                (s.1, seq) = (if s.0 .1 == 0 { seq } else { s.1 }, seq + 1);
                 fold_sample(&mut s.0, v);
-                seq += 1;
-            } else {
-                *ctrs.entry(key).or_default()[kind].get_or_insert(0.0) += v;
             }
+            (0..=3, Some((key, _))) => *ctrs.entry(key).or_default()[kind].get_or_insert(0.0) += v,
+            _ => {}
         }
     });
     let mut rows: Vec<Row<'_>> = kv_rows.into_iter().collect();
@@ -394,22 +405,18 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
         ss.for_each(|s| *s = if ok_s(*s) { *s } else { ((0.0, 0), 0) });
     }
     pair_kv_rows(&mut rows);
-    let (mut valid, mut fb, mut all_v1) = (Vec::new(), Vec::new(), true);
+    let (mut out, mut all_v1) = ([Vec::new(), Vec::new()], true);
     let ok = |&(_, u): &(usize, f64)| (0.0..=1.0).contains(&u);
     for (_, [v, g]) in rows {
-        let kv = finite_mean(v.0).map(|u| (v.1, u));
-        let lg = finite_mean(g.0).map(|u| (g.1, u));
+        let [kv, lg] = [v, g].map(|x| finite_mean(x.0).map(|u| (x.1, u)));
         let (v1, l1) = (kv.filter(ok), lg.filter(ok));
         let (v2, l2) = (kv.filter(|e| e.1 > 1.0), lg.filter(|e| e.1 > 1.0));
-        if let Some(e) = v1.or(l1).or(v2).or(l2) {
-            valid.push(e);
-            all_v1 &= v1.is_some();
-        } else {
-            fb.extend(kv.or(lg));
-        }
+        let e = v1.or(l1).or(v2).or(l2);
+        all_v1 &= e.is_none() || v1.is_some();
+        out[usize::from(e.is_none())].extend(e.or(kv).or(lg));
     }
-    let (mut acc, has_v) = ((0.0, 0), !valid.is_empty());
-    let mut chosen = if has_v { valid } else { fb };
+    let (mut acc, has_v) = ((0.0, 0), !out[0].is_empty());
+    let chosen = &mut out[usize::from(!has_v)];
     chosen.sort_unstable_by_key(|&(p, _)| p);
     chosen.iter().for_each(|&(_, u)| fold_sample(&mut acc, u));
     let token_usage = finite_mean(acc)?;
@@ -420,17 +427,19 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
         let v = (hs > 0.0 && qs > 0.0).then(|| (hs / qs).min(1.0));
         (ok && hs.is_finite() && qs.is_finite()).then(|| v.unwrap_or(0.0))
     };
+    wait.values()
+        .for_each(|&(w, d)| waiting += (w - d).max(0.0));
     // Cumulative since start (V0 parity; stateless); gRPC uses a 64-sample window.
-    let hit = finite_mean(agg[2]).or_else(|| ratio(0, 1));
-    let pv = (agg[3].1 > 0 && agg[3].0.is_finite()).then(|| NamedValue {
+    let hit = finite_mean(agg[1]).or_else(|| ratio(0, 1));
+    let pv = (agg[2].1 > 0 && agg[2].0.is_finite()).then(|| NamedValue {
         name: PREEMPTIONS_LABELS[0].clone(),
         unit: PREEMPTIONS_LABELS[1].clone(),
-        value: agg[3].0,
+        value: agg[2].0,
         age_ms: None,
     });
     Some(SchedulerLoadSnapshot {
         num_running_reqs: agg[0].0 as i32,
-        num_waiting_reqs: agg[1].0 as i32,
+        num_waiting_reqs: waiting as i32,
         token_usage,
         active_token_usage: (has_v && all_v1).then_some(token_usage),
         cache_hit_rate: hit.or_else(|| ratio(2, 3)).unwrap_or(0.0),
@@ -1974,16 +1983,102 @@ vllm:gpu_cache_usage_perc{engine=\"0\",pod=\"x\"} 0.125
         }
         body.push_str(
             "vllm:num_preemptions_total{dp_rank=\"0\"} -1\n\
-             vllm:prefix_cache_hits_total{dp_rank=\"0\"} -5\n",
+             vllm:prefix_cache_hits_total{dp_rank=\"0\"} -5\n\
+             vllm:num_requests_waiting_by_reason{dp_rank=\"0\",reason=\"deferred\"} 0\n",
         );
         LABEL_PARSES.with(|c| c.set(0));
         let snap = vllm(&body).expect("gauge present");
         let parses = LABEL_PARSES.with(std::cell::Cell::get);
         assert_eq!(snap.token_usage, 0.25);
         assert_eq!(
-            parses, 8,
-            "only the 8 KV gauges should parse labels, not 1568 unrelated or invalid series"
+            parses, 16,
+            "only the 8 KV gauges and 8 waiting gauges should parse labels, not 1568 unrelated or invalid series"
         );
+    }
+
+    #[test]
+    fn vllm_scrape_subtracts_deferred_waiting_by_reason() {
+        let mixed = r#"
+vllm:num_requests_running{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting{model_name="llama",engine="0"} 12.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="capacity"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} 10.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.5
+"#;
+        let snap = vllm(mixed).expect("vllm v1 gauges present");
+        assert_eq!(snap.num_running_reqs, 4);
+        assert_eq!(snap.num_waiting_reqs, 2);
+
+        let multi_rank = r#"
+vllm:num_requests_waiting{model_name="a,reason=\"deferred\"",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="a,reason=\"deferred\"",engine="0",reason="capacity"} 1.0
+vllm:num_requests_waiting_by_reason{model_name="a,reason=\"deferred\"",engine="0",reason="deferred"} 4.0
+vllm:num_requests_waiting{model_name="a\\",engine="1"} 7.0
+vllm:num_requests_waiting_by_reason{model_name="a\\",engine="1",reason="capacity"} 3.0
+vllm:num_requests_waiting_by_reason{model_name="a\\",engine="1",reason="deferred"} 4.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.3
+vllm:kv_cache_usage_perc{model_name="llama",engine="1"} 0.5
+"#;
+        assert_eq!(vllm(multi_rank).unwrap().num_waiting_reqs, 4);
+
+        let deferred_only = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting_by_reason{ reason = "deferred" , model_name="llama",engine="0"} 6.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(deferred_only).unwrap().num_waiting_reqs, 0);
+
+        let bad_deferred = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} -3.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="1",reason="deferred"} NaN
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(bad_deferred).unwrap().num_waiting_reqs, 5);
+    }
+
+    #[test]
+    fn vllm_scrape_clamps_deferred_waiting_per_rank_before_summing() {
+        let excess_and_runnable = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting_by_reason{ reason = "deferred" , model_name="llama",engine="0"} 6.0
+vllm:num_requests_waiting{model_name="llama",engine="1"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="1",reason="deferred"} 0.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+vllm:kv_cache_usage_perc{model_name="llama",engine="1"} 0.5
+"#;
+        assert_eq!(vllm(excess_and_runnable).unwrap().num_waiting_reqs, 2);
+
+        let reordered_and_unmatched = r#"
+vllm:num_requests_waiting{engine="0",model_name="llama"} 4.0
+vllm:num_requests_waiting_by_reason{model_name="llama",reason="deferred",engine="0"} 6.0
+vllm:num_requests_waiting{model_name="llama",engine="1"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="2",reason="deferred"} 5.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(reordered_and_unmatched).unwrap().num_waiting_reqs, 2);
+
+        let unlabeled = r#"
+vllm:num_requests_waiting 5.0
+vllm:num_requests_waiting_by_reason{reason="deferred"} 3.0
+vllm:kv_cache_usage_perc 0.4
+"#;
+        assert_eq!(vllm(unlabeled).unwrap().num_waiting_reqs, 2);
+
+        let malformed_deferred = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="llama" engine="0",reason="deferred"} 3.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
+"#;
+        assert_eq!(vllm(malformed_deferred).unwrap().num_waiting_reqs, 5);
+
+        let malformed_waiting = r#"
+vllm:num_requests_waiting{model_name="llama" engine="0"} 5.0
+vllm:num_requests_waiting{model_name="llama" engine="1"} -2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} 3.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
+"#;
+        assert_eq!(vllm(malformed_waiting).unwrap().num_waiting_reqs, 5);
     }
 }
 

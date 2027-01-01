@@ -1,20 +1,27 @@
 use std::{sync::Arc, time::Duration};
 
-use engine_zmq_adapter::ZmqDialect;
+use engine_zmq_adapter::{pulls_on_do_remote_prefill, PoolerDefaults, ZmqDialect, ZmqEngineClient};
+use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::vllm_proto as vllm;
 use tonic::Status;
 use tracing::info;
 
-use super::{State, HEALTHY, SERVER_TYPE};
+use super::{State, SERVER_TYPE};
 use crate::{
+    health_probe::{self, Verdict},
     load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     servicer::proto_token_ids,
 };
 
+const PASSED: &str = "Health check passed";
+
 pub(super) const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) async fn log_engine_stats(state: Arc<State>) {
+    if state.model.log_stats == Some(false) {
+        return;
+    }
     let mut ticker = tokio::time::interval(STATS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut last_prompt, mut last_generation) = (0u64, 0u64);
@@ -64,10 +71,92 @@ pub(super) async fn log_engine_stats(state: Arc<State>) {
     }
 }
 
-pub(super) fn health_check(state: &State) -> vllm::HealthCheckResponse {
-    vllm::HealthCheckResponse {
-        healthy: state.shared.is_serving(),
-        message: state.shared.health_message(HEALTHY).to_string(),
+pub(super) async fn health_check(state: &Arc<State>) -> vllm::HealthCheckResponse {
+    health_check_with(state, state.health_probe_timeout).await
+}
+
+pub(super) async fn health_check_with(
+    state: &Arc<State>,
+    timeout: Duration,
+) -> vllm::HealthCheckResponse {
+    let reply = |healthy, message| vllm::HealthCheckResponse { healthy, message };
+    if !state.shared.is_serving() {
+        return reply(false, state.shared.health_message(PASSED).to_string());
+    }
+    let disaggregated = matches!(state.model.kv_role.as_str(), "kv_producer" | "kv_consumer")
+        || (state.model.kv_role == "kv_both"
+            && (state.model.runs_mooncake
+                || pulls_on_do_remote_prefill(&state.model.kv_connector, &state.model.kv_role)))
+        || state.model.ec_role == "ec_producer";
+    if disaggregated {
+        return reply(true, health_probe::SHALLOW_MESSAGE.to_string());
+    }
+    let Ok(client) = state.shared.engine() else {
+        return reply(false, state.shared.health_message(PASSED).to_string());
+    };
+    let probe = Box::pin(probe(state, client));
+    let verdict = health_probe::run(timeout, || client.last_scheduler_output_at(), probe).await;
+    if !state.shared.is_serving() {
+        return reply(false, state.shared.health_message(PASSED).to_string());
+    }
+    let message = match verdict {
+        Verdict::Passed => PASSED.to_string(),
+        Verdict::Failed => "Health check probe failed".to_string(),
+        Verdict::TimedOut => format!("Health check timeout after {}s", timeout.as_secs()),
+    };
+    reply(verdict.healthy(), message)
+}
+
+/// Dropping the probe before its output aborts the request on EngineCore; it counts neither as a
+/// client request nor as load.
+async fn probe(state: &State, client: &ZmqEngineClient) -> Result<(), Status> {
+    let request_id = health_probe::probe_request_id();
+    let (_registration, cancel) = state.shared.registry.register_uncounted(&request_id)?;
+    let tokenized = vllm::TokenizedInput {
+        input_ids: vec![0],
+        original_text: String::new(),
+    };
+    let work = async {
+        if !state.model.is_generation {
+            let pooler = PoolerDefaults {
+                use_activation: state.model.pooler_use_activation,
+                dimensions: state.model.pooler_dimensions,
+            };
+            let request = vllm::EmbedRequest {
+                request_id,
+                tokenized: Some(tokenized),
+            };
+            return client.embed(request, pooler).await.map(|_| ());
+        }
+        let request = vllm::GenerateRequest {
+            request_id,
+            input: Some(vllm::generate_request::Input::Tokenized(tokenized)),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(1),
+                temperature: Some(0.0),
+                n: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let subs = client.generate_vllm_streams(request).await?;
+        let Some(mut stream) = subs.into_iter().next() else {
+            return Err(Status::internal(
+                "the probe's stream ended without an output",
+            ));
+        };
+        match stream.next().await {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(status)) => Err(status),
+            None => Err(Status::internal(
+                "the probe's stream ended without an output",
+            )),
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel => Err(Status::aborted("health probe aborted")),
+        result = work => result,
     }
 }
 

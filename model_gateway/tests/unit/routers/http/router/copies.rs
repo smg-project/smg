@@ -3296,6 +3296,149 @@ fn flush_clears(sets: &[&str], shadow: Value) {
 }
 
 #[test]
+fn rl_lifecycle_routes_clear_live_and_shadow_copy_prefix_trees() {
+    use tower::ServiceExt;
+
+    drop(page_of(async {
+        let (live, new_copy, flags_copy) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "labels": ["lane=live", "lane=trial"],
+                "headers": [SESSION],
+                "routing_key": { "sources": [{ "header": SESSION }] },
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" }
+            },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "shadow": { "percent": 100 }
+            }],
+        });
+        let mut config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(serde_json::from_value(written).expect("policy spec")),
+            ..RouterConfig::default()
+        };
+        config.rl.enabled = true;
+        let context = Arc::new(
+            Box::pin(AppContext::from_config(config, 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        for w in [
+            worker(&live.url, "live"),
+            in_set(&new_copy.url, "new"),
+            in_set(&flags_copy.url, "flags"),
+        ] {
+            context.worker_registry.register_or_replace(Arc::new(w));
+        }
+        let router = Router::new(&context).await.expect("http router");
+        let copies = copies_of(&router);
+        free_of(copies, "not started");
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        let live_has = || {
+            context
+                .policy_registry
+                .lent_trees()
+                .expect("lent trees")
+                .string_tree("m")
+                .get_tenant_char_count()
+                .get(&live.url)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        };
+        let shadow_has = |set: &str| copy_tree_chars(copies, set, "m") > 0;
+        until("live and shadow sets keep the prompt", || {
+            live_has() && shadow_has("new") && shadow_has("flags")
+        })
+        .await;
+
+        let rl_app = smg_rl::router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+        let call_rl = |url: &str, route: &str, body: &'static str| {
+            let id = context
+                .worker_registry
+                .get_id_by_url(url)
+                .expect("worker id");
+            let app = rl_app.clone();
+            let uri = format!("/workers/{}/engine/{route}", id.as_str());
+            async move {
+                let req = http::Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("request");
+                app.oneshot(req).await.expect("response").status()
+            }
+        };
+
+        assert_eq!(
+            call_rl(&live.url, "sleep?level=0", "").await,
+            StatusCode::OK
+        );
+        assert!(live_has(), "sleep level=0 must keep live tree");
+        assert!(shadow_has("new") && shadow_has("flags"));
+
+        assert_eq!(
+            call_rl(&live.url, "sleep?level=1", "").await,
+            StatusCode::OK
+        );
+        assert!(!live_has(), "sleep level=1 must clear live tree");
+        assert!(
+            shadow_has("new") && shadow_has("flags"),
+            "clearing live worker must keep shadow copy trees"
+        );
+
+        assert_eq!(
+            call_rl(
+                &new_copy.url,
+                "release_memory_occupation",
+                r#"{"tags":["weights"]}"#,
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(
+            shadow_has("new") && shadow_has("flags"),
+            "weights-only release must keep shadow copy trees"
+        );
+
+        assert_eq!(
+            call_rl(
+                &new_copy.url,
+                "release_memory_occupation",
+                r#"{"tags":["kv_cache"]}"#,
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(
+            !shadow_has("new"),
+            "kv_cache release must clear targeted shadow copy tree"
+        );
+        assert!(
+            shadow_has("flags"),
+            "unrelated shadow copy set must stay cached"
+        );
+
+        assert_eq!(
+            call_rl(&flags_copy.url, "reset_prefix_cache", "").await,
+            StatusCode::OK
+        );
+        assert!(
+            !shadow_has("flags"),
+            "reset_prefix_cache must clear targeted shadow copy tree"
+        );
+    }));
+}
+
+#[test]
 fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
     use smg_worker::identity::basic::WorkerLoadGuard;
 
