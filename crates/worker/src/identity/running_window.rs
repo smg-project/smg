@@ -317,12 +317,11 @@ impl<'a> WindowSource<'a> {
     }
 }
 
-/// The running window a worker's newest complete load record states. Each
-/// worker holds its own: a replacement at the same URL starts with none.
+/// The running window a worker's newest complete load record states (fenced by leader term once
+/// recorded with one). Each worker holds its own: a replacement at the same URL starts with none.
 ///
-/// A record moves the window with no registry event, so each move is also
-/// sent on a watch for whoever derived a value from the window before it.
-/// Requests read the atomic, which takes no lock.
+/// A record moves the window with no registry event, so each move is also sent on a watch for
+/// whoever derived a value from the window before it. Requests read the atomic without locking.
 pub struct ReportedWindow {
     window: AtomicU16,
     term: AtomicU64,
@@ -394,18 +393,18 @@ impl ReportedWindow {
     }
 
     /// Set the reported running window (`0` marks it unreported) and notify observers.
+    /// Ignored once a term-fenced write has landed.
     pub fn set(&self, window: u16) {
         self.set_term(window, 0);
     }
 
     fn set_term(&self, window: u16, term: u64) {
-        if self.window.load(Ordering::Acquire) == window
-            && term <= self.term.load(Ordering::Acquire)
-        {
+        let current = self.term.load(Ordering::Acquire);
+        if term < current || (term == current && self.window.load(Ordering::Acquire) == window) {
             return;
         }
         let mut observers = self.observers.lock();
-        if term > 0 && term < self.term.load(Ordering::Acquire) {
+        if term < self.term.load(Ordering::Acquire) {
             return self.unlock_and_drain(observers);
         }
         let prev = self.window.load(Ordering::Relaxed);
@@ -432,11 +431,10 @@ impl ReportedWindow {
         self.unlock_and_drain(observers);
     }
 
-    /// Keep the window `load` states; a record that states none leaves the
-    /// window kept before.
+    /// Keep the window `load` states; a record that states none leaves the window kept before.
+    /// Ignored once a term-fenced write has landed.
     pub fn record(&self, load: &WorkerLoadResponse) {
-        if let Some(window) = stated_window(load).filter(|_| self.term.load(Ordering::Acquire) == 0)
-        {
+        if let Some(window) = stated_window(load) {
             self.set(window);
         }
     }
@@ -853,5 +851,46 @@ mod tests {
             })
             .expect("spawn bounded-stack thread");
         handle.join().expect("deep PendingStack drop overflowed");
+    }
+
+    #[test]
+    fn term_fenced_window_rejects_older_and_unfenced_writes() {
+        let window = ReportedWindow::default();
+        let mut moves = window.moves();
+
+        window.source().record_for_term(&record(&[140], 1), 2);
+        assert_eq!((window.get(), window.source().term()), (Some(140), 2));
+        assert!(moves.has_changed().expect("window alive"));
+        assert_eq!(*moves.borrow_and_update(), 140);
+
+        window.source().record_for_term(&record(&[100], 1), 1);
+        assert_eq!((window.get(), window.source().term()), (Some(140), 2));
+        assert!(!moves.has_changed().expect("window alive"));
+
+        window.set(120);
+        assert_eq!((window.get(), window.source().term()), (Some(140), 2));
+        assert!(!moves.has_changed().expect("window alive"));
+
+        window.set(0);
+        assert_eq!((window.get(), window.source().term()), (Some(140), 2));
+        assert!(!moves.has_changed().expect("window alive"));
+
+        window.record(&record(&[90], 1));
+        assert_eq!((window.get(), window.source().term()), (Some(140), 2));
+        assert!(!moves.has_changed().expect("window alive"));
+
+        window.source().record_for_term(&record(&[160], 1), 2);
+        assert_eq!((window.get(), window.source().term()), (Some(160), 2));
+        assert!(moves.has_changed().expect("window alive"));
+        assert_eq!(*moves.borrow_and_update(), 160);
+
+        window.source().record_for_term(&record(&[160], 1), 3);
+        assert_eq!((window.get(), window.source().term()), (Some(160), 3));
+        assert!(!moves.has_changed().expect("window alive"));
+
+        window.source().record_for_term(&record(&[180], 1), 4);
+        assert_eq!((window.get(), window.source().term()), (Some(180), 4));
+        assert!(moves.has_changed().expect("window alive"));
+        assert_eq!(*moves.borrow_and_update(), 180);
     }
 }

@@ -1083,7 +1083,7 @@ bindings:
 }
 
 #[tokio::test]
-async fn reelected_leader_clears_load_derived_window_while_preserving_fixed_labels() {
+async fn reelected_leader_fences_load_derived_window_while_preserving_fixed_labels() {
     use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
     use crate::{
@@ -1234,7 +1234,7 @@ async fn stale_older_term_refresh_cannot_overwrite_newer_leaders_serving_window(
 }
 
 #[tokio::test]
-async fn direct_term_jump_before_first_refresh_clears_stale_load_derived_window() {
+async fn direct_term_jump_before_first_refresh_fences_stale_load_derived_window() {
     use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
     use crate::{
@@ -1575,7 +1575,7 @@ bindings:
 }
 
 #[tokio::test]
-async fn elect_before_stamp_clears_reported_windows_without_sent_trees() {
+async fn elected_term_excludes_unfenced_reported_window() {
     use smg_worker::{
         registry::WorkerRegistry,
         worker::{SchedulerLoadSnapshot, WorkerLoadResponse},

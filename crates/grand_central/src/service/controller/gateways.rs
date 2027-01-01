@@ -123,8 +123,9 @@ pub(crate) struct Gateways {
     stated: AtomicU32,
     window: AtomicU64,
     window_term: AtomicU64,
+    /// Serializes serving-window refreshes: `(term, raw, effective, policy_generation)`.
     window_refresh: Mutex<(u64, u64, u64, u64)>,
-    /// Counts sweep passes that found the count changed. Sessions whose gateway reads counts
+    /// Counts passes that found the count or window changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
     /// The shared `HashingPush` snapshot from the sweep's last pass ([`Self::resized`]).

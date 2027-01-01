@@ -370,7 +370,7 @@ impl Shared {
 
     fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>, rt: Option<&Handle>) {
         if self.awaits_alone(&welcome) {
-            if let Some(h) = rt.cloned().or_else(|| Handle::try_current().ok()) {
+            if let Some(h) = Handle::try_current().ok().or_else(|| rt.cloned()) {
                 drop(h.spawn(Self::sleep_alone(Arc::downgrade(self), welcome)));
             }
         }

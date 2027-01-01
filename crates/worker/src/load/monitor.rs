@@ -1054,8 +1054,14 @@ impl PushedFile {
             )
         });
         let mut observe = Vec::new();
+        let mut term: Option<u64> = None;
         for (row, sample) in load.loads.iter().zip(&self.samples) {
-            if !row.verdict_excluded && row.is_placeholder {
+            if row.verdict_excluded {
+                continue;
+            }
+            let rank_term = sample.version.map_or(0, |(t, _)| t);
+            term = Some(term.map_or(rank_term, |cur| cur.min(rank_term)));
+            if row.is_placeholder {
                 observe.extend(
                     sample
                         .observe_at
@@ -1063,7 +1069,7 @@ impl PushedFile {
                 );
             }
         }
-        let term = self.window_term(&load.loads, None);
+        let term = term.unwrap_or(0);
         let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
             self.revision,
             freshness,
@@ -1080,13 +1086,13 @@ impl PushedFile {
     }
 
     fn window_term(&self, loads: &[SchedulerLoadSnapshot], fallback: Option<(u64, u64)>) -> u64 {
+        let filed = &self.report.loads;
         let rank = |r: &SchedulerLoadSnapshot| {
-            let s = self
-                .samples
-                .iter()
-                .zip(&self.report.loads)
-                .find(|(_, s)| s.dp_rank == r.dp_rank);
-            s.map_or(fallback, |(s, _)| s.version).map_or(0, |(t, _)| t)
+            let ver = filed
+                .binary_search_by_key(&r.dp_rank, |l| l.dp_rank)
+                .ok()
+                .map_or(fallback, |i| self.samples[i].version);
+            ver.map_or(0, |(t, _)| t)
         };
         loads
             .iter()

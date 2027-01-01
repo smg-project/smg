@@ -237,8 +237,8 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
 
 type Hashing = Vec<proto::ModelHashing>;
 
-/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`)
-/// so each session can only trim, never grow, the list.
+/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`,
+/// `window = 0`) so each session can only trim, never grow, the list.
 #[derive(Clone, Default)]
 pub(crate) struct HashingSnapshot {
     pub(crate) epoch: u32,
