@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 
 /// Default cap on partial assemblies held at once across all peers, so a sender that keeps using
 /// new keys cannot grow them without bound.
@@ -41,6 +41,7 @@ struct AssemblyState {
 #[cfg(test)]
 thread_local! {
     static SLOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BOUND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn slot_len(slot: Option<&Bytes>) -> usize {
@@ -50,15 +51,16 @@ fn slot_len(slot: Option<&Bytes>) -> usize {
 }
 
 impl AssemblyState {
-    fn new(generation: u64, total: u32) -> Self {
-        let n = total as usize;
-        Self {
+    fn new(generation: u64, total: u32, index: usize, data: Bytes) -> Self {
+        let mut state = Self {
             generation,
             received_count: 0,
             payload_bytes: 0,
-            chunks: vec![None; n],
+            chunks: vec![None; total as usize],
             created_at: Instant::now(),
-        }
+        };
+        state.fill(index, data);
+        state
     }
 
     fn fill(&mut self, index: usize, data: Bytes) {
@@ -81,7 +83,9 @@ impl AssemblyState {
     }
 
     fn assemble(self) -> Vec<Bytes> {
-        self.chunks.into_iter().flatten().collect()
+        let mut out = Vec::with_capacity(self.chunks.len());
+        out.extend(self.chunks.into_iter().flatten());
+        out
     }
 }
 
@@ -118,74 +122,72 @@ impl ChunkAssembler {
 
         let asm_key: AssemblyKey = (peer_id.to_string(), key.to_string());
 
-        let completed = {
-            let mut entry = self
-                .assemblies
-                .entry(asm_key.clone())
-                .or_insert_with(|| AssemblyState::new(generation, total));
-
-            match generation.cmp(&entry.generation) {
-                Ordering::Greater => {
-                    *entry = AssemblyState::new(generation, total);
-                }
-                Ordering::Less => {
-                    return None;
-                }
+        match self.assemblies.entry(asm_key) {
+            Entry::Occupied(mut occ) => match generation.cmp(&occ.get().generation) {
+                Ordering::Less => return None,
                 Ordering::Equal => {
-                    if entry.chunks.len() != total as usize {
+                    let state = occ.get_mut();
+                    if state.chunks.len() != total as usize {
                         return None;
                     }
+                    state.fill(index as usize, data);
+                    if state.is_complete() {
+                        return Some(occ.remove().assemble());
+                    }
                 }
+                Ordering::Greater => {
+                    if total == 1 {
+                        occ.remove();
+                        return Some(vec![data]);
+                    }
+                    *occ.get_mut() = AssemblyState::new(generation, total, index as usize, data);
+                }
+            },
+            Entry::Vacant(slot) => {
+                if total == 1 {
+                    return Some(vec![data]);
+                }
+                slot.insert(AssemblyState::new(generation, total, index as usize, data));
             }
-
-            entry.fill(index as usize, data);
-
-            entry.is_complete()
-        };
-
-        if !completed {
-            self.enforce_bounds();
-            return None;
         }
 
-        // Recheck atomically. A newer generation may have replaced ours since the lock dropped.
-        self.assemblies
-            .remove_if(&asm_key, |_, state| {
-                state.generation == generation && state.is_complete()
-            })
-            .map(|(_, state)| state.assemble())
+        self.enforce_bounds();
+        None
     }
 
     /// Exclude complete entries from the bound checks and evictions here while `receive_chunk`
     /// takes them.
     fn enforce_bounds(&self) {
-        while self.incomplete_count() > self.max_concurrent {
+        let (mut count, mut bytes) = self.incomplete_stats();
+        while count > self.max_concurrent {
             let Some((k, gen)) = self.oldest_incomplete() else {
                 break;
             };
             self.try_evict_stale(&k, gen);
+            (count, bytes) = self.incomplete_stats();
         }
-        while self.incomplete_bytes() > self.max_bytes {
+        while bytes > self.max_bytes {
             let Some((k, gen)) = self.largest_incomplete() else {
                 break;
             };
             self.try_evict_stale(&k, gen);
+            (_, bytes) = self.incomplete_stats();
         }
     }
 
-    fn incomplete_count(&self) -> usize {
-        self.assemblies
-            .iter()
-            .filter(|e| !e.value().is_complete())
-            .count()
-    }
-
-    fn incomplete_bytes(&self) -> usize {
-        self.assemblies
-            .iter()
-            .filter(|e| !e.value().is_complete())
-            .map(|e| e.value().bytes_held())
-            .sum()
+    fn incomplete_stats(&self) -> (usize, usize) {
+        #[cfg(test)]
+        BOUND_SCANS.set(BOUND_SCANS.get() + 1);
+        let mut count = 0;
+        let mut bytes = 0;
+        for entry in &self.assemblies {
+            let state = entry.value();
+            if !state.is_complete() {
+                count += 1;
+                bytes += state.bytes_held();
+            }
+        }
+        (count, bytes)
     }
 
     fn try_evict_stale(&self, key: &AssemblyKey, gen: u64) {
