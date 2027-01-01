@@ -4422,12 +4422,12 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
         .expect("victim listed");
     listed.guard_added();
 
-    // Retire the worker inside the committing second `reopens` look (`holds`) after `over` is read.
+    // Retire the worker inside the committing third `reopens` look (`holds`) after `over` is read.
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_cb = Arc::clone(&calls);
     let member_cb = Arc::clone(&member);
     let _hook = on_worker_load(move |_| {
-        if calls_cb.fetch_add(1, SeqCst) == 1 {
+        if calls_cb.fetch_add(1, SeqCst) == 2 {
             member_cb.gone();
         }
     });
@@ -4435,8 +4435,8 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
 
     assert_eq!(
         calls.load(SeqCst),
-        2,
-        "put_out_checked must run both serves and holds reopens looks"
+        3,
+        "put_out_checked must run both serves looks and the committing holds look"
     );
     assert!(
         matches!(outcome, PutOut::None),
@@ -5569,7 +5569,7 @@ fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
         uncached: 0,
         output: 0,
     };
-    for (panic_call, mixed_request) in [(0, false), (1, false), (0, true)] {
+    for (panic_call, mixed_request) in [(0, false), (1, false), (2, false), (0, true)] {
         let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
         p_tokens.index = 0;
         p_tokens.role = "prefill";
