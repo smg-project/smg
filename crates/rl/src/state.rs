@@ -91,6 +91,11 @@ impl<'a> FlushCollector<'a> {
         }
     }
 
+    pub(crate) fn push_keys(&self, keys: impl IntoIterator<Item = FlushKey>) {
+        let mut locked = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        locked.extend(keys);
+    }
+
     fn take_keys(&mut self) -> Vec<FlushKey> {
         std::mem::take(self.keys.get_mut().unwrap_or_else(PoisonError::into_inner))
     }
