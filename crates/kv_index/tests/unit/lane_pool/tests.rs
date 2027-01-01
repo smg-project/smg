@@ -1,5 +1,8 @@
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex, PoisonError,
+    },
     time::Duration,
 };
 
@@ -157,18 +160,49 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     let lanes_own: Vec<u32> = order.iter().map(|(w, _)| *w).collect();
     assert_eq!(lanes_own, vec![0, 0, 1, 1, 0, 1]);
 
-    let blocked = AtomicBool::new(true);
-    let stolen = std::sync::Mutex::new(Vec::new());
+    #[derive(Default)]
+    struct Gate {
+        entered: bool,
+        lane0_done: bool,
+        release: bool,
+    }
+    struct NotifyDone<'a>(&'a (Mutex<Gate>, Condvar));
+    impl Drop for NotifyDone<'_> {
+        fn drop(&mut self) {
+            let (lock, cvar) = self.0;
+            super::lock(lock).lane0_done = true;
+            cvar.notify_all();
+        }
+    }
+    struct ReleaseLane0<'a>(&'a (Mutex<Gate>, Condvar));
+    impl Drop for ReleaseLane0<'_> {
+        fn drop(&mut self) {
+            let (lock, cvar) = self.0;
+            super::lock(lock).release = true;
+            cvar.notify_all();
+        }
+    }
+
+    let gate = (Mutex::new(Gate::default()), Condvar::new());
+    let stolen = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        let (pool, blocked) = (&pool, &blocked);
+        let (pool, gate) = (&pool, &gate);
         scope.spawn(move || {
+            let _done = NotifyDone(gate);
             pool.run_lane(
                 0,
                 &mut (
                     |claimed: Claimed<'_, Vec<u32>>, event: u32| {
-                        while blocked.load(Ordering::SeqCst) {
-                            std::thread::yield_now();
+                        let (lock, cvar) = gate;
+                        let mut g = super::lock(lock);
+                        if !g.entered {
+                            g.entered = true;
+                            cvar.notify_all();
+                            g = cvar
+                                .wait_while(g, |g| !g.release)
+                                .unwrap_or_else(PoisonError::into_inner);
                         }
+                        drop(g);
                         claimed.state.get_or_insert_with(Vec::new).push(event);
                     },
                     || Control::Continue,
@@ -176,9 +210,15 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
                 ),
             );
         });
-        while !pool.lanes[0].serving.load(Ordering::Relaxed) {
-            std::thread::yield_now();
-        }
+        let _release = ReleaseLane0(gate);
+        let entered = {
+            let (lock, cvar) = gate;
+            let g = cvar
+                .wait_while(super::lock(lock), |g| !g.entered && !g.lane0_done)
+                .unwrap_or_else(PoisonError::into_inner);
+            g.entered
+        };
+        assert!(entered, "lane 0 exited before entering apply");
         pool.run_lane(
             1,
             &mut (
@@ -190,7 +230,10 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
                 || Control::Stop,
             ),
         );
-        blocked.store(false, Ordering::SeqCst);
+        assert!(
+            !pool.has_stealable(),
+            "stealing the last ready worker must clear the victim's stealable bit"
+        );
     });
     let metrics = pool.metrics();
     assert_eq!(metrics.steals, 1, "{metrics:?}");
