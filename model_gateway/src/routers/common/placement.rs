@@ -91,7 +91,7 @@ use crate::{
         },
         error,
         grpc::{
-            common::stages::pd_protocol::PdProtocol,
+            common::stages::pd_protocol::{EncodeHandoff, PdProtocol},
             utils::{error_reason_for_response, error_type_for_response},
         },
         http::{router::take_paid_admission, tenant_rate_limit::TenantCharge},
@@ -140,6 +140,8 @@ pub(crate) fn admission_prefilters(
 
 pub(crate) type CandidateFilter<'a> = &'a (dyn Fn(&dyn Worker) -> bool + Sync);
 
+pub(crate) type PairWaitFilter<'a> = &'a (dyn Fn(&dyn Worker, &dyn Worker) -> bool + Sync);
+
 pub(crate) type PairsAgain<'a> = &'a dyn Fn() -> Arc<PdPairIndex>;
 
 #[derive(Clone, Copy, Default)]
@@ -162,6 +164,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
     pub one_decode_room: OneDecodeRoom,
+    pub pair_wait_filter: Option<PairWaitFilter<'a>>,
 }
 
 /// The pairs on which a request can wait for a decode room: it takes one there, and no check behind
@@ -172,6 +175,7 @@ pub(crate) enum OneDecodeRoom {
     Never,
     /// Several samples: the pairs whose dispatch does not split them.
     Sequential,
+    RendezvousEncode,
     Always,
 }
 
@@ -3562,6 +3566,7 @@ struct PairGates<'a> {
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
     one_decode_room: OneDecodeRoom,
+    pair_wait_filter: Option<PairWaitFilter<'a>>,
 }
 
 impl fmt::Debug for PairGates<'_> {
@@ -3613,12 +3618,16 @@ impl PairAdmission for PairGates<'_> {
         PdProtocol::for_runtime(runtime).is_some_and(|protocol| match self.one_decode_room {
             OneDecodeRoom::Never => false,
             OneDecodeRoom::Sequential => !protocol.dispatch.splits_samples(),
+            OneDecodeRoom::RendezvousEncode => protocol.encode == Some(EncodeHandoff::Rendezvous),
             OneDecodeRoom::Always => true,
         }) && !pd_admission::admission_wait().is_zero()
             && decode.metadata().spec.runtime_type == runtime
             && pd_admission::admission_window(decode.as_ref()).is_some_and(|window| window >= 1)
             && !is_moriio_worker(prefill.as_ref())
             && !is_moriio_worker(decode.as_ref())
+            && self
+                .pair_wait_filter
+                .is_none_or(|admits| admits(prefill.as_ref(), decode.as_ref()))
     }
 }
 
@@ -3724,6 +3733,7 @@ fn with_pair_request<'e, R>(
         decodes: decode.workers,
         capacity: prefill_capacity,
         one_decode_room: inputs.one_decode_room,
+        pair_wait_filter: inputs.pair_wait_filter,
     };
     let claimed = claimed.map(|claimed| ClaimedGates {
         gates: &gates,

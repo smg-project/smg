@@ -387,6 +387,7 @@ mod tests {
             paid_admission: None,
             paid_admission_kept: None,
             one_decode_room: Default::default(),
+            pair_wait_filter: None,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(
