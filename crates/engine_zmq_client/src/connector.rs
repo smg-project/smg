@@ -821,6 +821,12 @@ impl RoutingState {
         }
         (load, received.received_at)
     }
+
+    fn clear_active_kv_usage(&mut self, index: u32) {
+        if let Some(ReceivedLoad { load, .. }) = self.load.get_mut(&index) {
+            load.active_kv_usage = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1254,8 +1260,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         if zero_kv && !retains_kv {
             rank.release_leases();
         }
+        let mut cleared_idle = false;
         if retains_kv {
             rank.kv_pinned_by_transfer = true;
+            cleared_idle = rank.idle == Idle::Confirmed && raw_counts.is_none();
             rank.idle = Idle::Unknown;
         }
         if handed_empty && !live_aborted && (matched_finish || raw_counts == Some((0, 0))) {
@@ -1265,6 +1273,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&engine_index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(engine_index);
         }
     }
 
@@ -1282,8 +1293,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             return AbortRecorded::None;
         };
         let mut recorded = AbortRecorded::None;
+        let mut cleared_idle = false;
         if let Some(entry) = rank.inflight.remove(request_id) {
             if let Some(progress) = progress {
+                cleared_idle = rank.idle == Idle::Confirmed;
                 recorded = rank.record_abort(request_id, entry, progress, Instant::now());
             }
         }
@@ -1296,6 +1309,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(index);
         }
         recorded
     }
@@ -1365,6 +1381,9 @@ impl<P: EngineProtocol> ClientInner<P> {
                             rank.last_idle_report = None;
                         }
                     }
+                }
+                if cleared_idle {
+                    routing.clear_active_kv_usage(index);
                 }
             }
         }

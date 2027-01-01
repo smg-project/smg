@@ -6725,6 +6725,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vllm_rank_forwards_measured_active_token_usage_and_rejects_invalid() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        for (step, (running, waiting, kv, expected_active)) in [
+            (2_u64, 1_u64, 0.25_f64, Some(0.25)),
+            (0, 1, 0.15, Some(0.15)),
+            (1, 0, 0.0, Some(0.0)),
+            (1, 0, 1.0, Some(1.0)),
+            (2, 0, f64::NAN, None),
+            (3, 0, 1.5, None),
+            (4, 0, -0.1, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    kv_cache_usage: kv,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            engine
+                .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
+                .await
+                .expect("send stats");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(snap) = client.rank_load(0) {
+                    let kv_matches = (kv.is_nan() && snap.token_usage.is_nan())
+                        || (snap.token_usage - kv).abs() < 1e-9;
+                    if snap.num_running_reqs == running as i32
+                        && snap.num_waiting_reqs == waiting as i32
+                        && kv_matches
+                    {
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "step {step} stats recorded");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let loads = client.get_loads();
+            let bulk = client.rank_loads_by_rank();
+            let sample = client.rank_load_sample_by_rank(0).expect("rank 0 sample");
+            let (observed, _) = client.observed_load(0).expect("observed load");
+            for snapshot in [
+                &loads.loads[0],
+                &bulk.loads[0].snapshot,
+                &sample.snapshot,
+                &observed,
+            ] {
+                assert_eq!(
+                    snapshot.active_token_usage, expected_active,
+                    "step {step} (running={running}, kv={kv})"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rank_loads_clear_after_terminal_engine_disconnect() {
         use engine_zmq_client::{
             codec::encode_msgpack,

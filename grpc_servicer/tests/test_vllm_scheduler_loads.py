@@ -693,3 +693,25 @@ def test_single_rank_get_loads_looks_up_only_the_requested_rank_capacity():
         (item.dp_rank, item.max_total_num_tokens, item.num_used_tokens) for item in result.loads
     ] == [(2, 3000, 1500)]
     assert cap_map.lookups == 1
+
+
+def test_scheduler_loads_and_push_records_populate_active_token_usage():
+    """Valid vLLM V1 kv_cache_usage populates active_token_usage on GetLoads and pushed records."""
+    raw_stats = {
+        0: stats(running=0, waiting=0, usage=0.0),
+        1: stats(running=0, waiting=1, usage=0.25),
+        2: stats(running=3, waiting=0, usage=0.5),
+        3: stats(running=4, waiting=2, usage=1.0),
+    }
+    eng = engine([NS(last_scheduler_stats_dict=raw_stats)], (0, 1, 2, 3), capacity=4000)
+
+    response = loads.build_loads_response(eng, pb.GetLoadsRequest())
+    lookup = loads.load_record_lookup(eng)
+    for rank, expected in ((0, 0.0), (1, 0.25), (2, 0.5), (3, 1.0)):
+        item = response.loads[rank]
+        assert item.HasField("active_token_usage")
+        assert item.active_token_usage == expected
+        record = lookup(rank)
+        assert record is not None
+        assert record.HasField("active_token_usage")
+        assert record.active_token_usage == expected

@@ -35,6 +35,12 @@ use crate::{
     },
 };
 
+fn active_kv_ratio(usage: f64) -> Option<f64> {
+    (0.0..=1.0)
+        .contains(&usage)
+        .then_some(if usage == 0.0 { 0.0 } else { usage })
+}
+
 impl From<SchedulerStats> for EngineLoad {
     fn from(stats: SchedulerStats) -> Self {
         Self {
@@ -43,6 +49,7 @@ impl From<SchedulerStats> for EngineLoad {
                 .num_waiting_reqs
                 .saturating_add(stats.num_skipped_waiting_reqs),
             kv_cache_usage: stats.kv_cache_usage,
+            active_kv_usage: active_kv_ratio(stats.kv_cache_usage),
             ..Self::default()
         }
     }
@@ -450,6 +457,41 @@ mod tests {
             assert_eq!(load.num_waiting, total);
             assert_eq!(load.num_running, 2);
             assert_eq!(load.kv_cache_usage, 0.5);
+            assert_eq!(load.active_kv_usage, Some(0.5));
+        }
+    }
+
+    #[test]
+    fn scheduler_load_populates_and_sanitizes_active_kv_usage() {
+        for (raw, expected) in [(0.0, 0.0), (-0.0, 0.0), (0.25, 0.25), (1.0, 1.0)] {
+            let load = EngineLoad::from(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: raw,
+                ..Default::default()
+            });
+            assert_eq!(load.active_kv_usage, Some(expected));
+            if expected == 0.0 {
+                assert!(load.active_kv_usage.unwrap().is_sign_positive());
+            }
+        }
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.001,
+            -1.0,
+            1.001,
+            1.5,
+        ] {
+            let load = EngineLoad::from(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: invalid,
+                ..Default::default()
+            });
+            assert_eq!(
+                load.active_kv_usage, None,
+                "invalid kv_cache_usage={invalid} must leave active_kv_usage unset"
+            );
         }
     }
 
