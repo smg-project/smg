@@ -17,20 +17,18 @@ use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 
 fn sse_chunks(raw: &str) -> anyhow::Result<Vec<Value>> {
-    let mut out = Vec::new();
-    for block in raw.split("\n\n") {
-        let data = block
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        out.push(serde_json::from_str(&data).context("valid SSE JSON chunk")?);
-    }
-    Ok(out)
+    let frames: Vec<&str> = raw
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    anyhow::ensure!(
+        frames.last().copied() == Some("[DONE]"),
+        "SSE stream missing terminal [DONE]: {raw}"
+    );
+    frames[..frames.len() - 1]
+        .iter()
+        .map(|frame| serde_json::from_str(frame).context("valid SSE JSON chunk"))
+        .collect()
 }
 
 fn strip_ephemeral(mut frame: Value) -> Value {
@@ -94,8 +92,8 @@ async fn canned_worker_without_script_or_role_reads_prompt_for_input_logprobs() 
         .context("json plain")?;
     assert_eq!(plain["meta_info"]["prompt_tokens"], 1, "{plain}");
     assert_eq!(
-        plain["meta_info"]["input_token_logprobs"],
-        Value::Null,
+        plain["meta_info"].get("input_token_logprobs"),
+        Some(&Value::Null),
         "{plain}"
     );
 
@@ -240,6 +238,13 @@ async fn canned_batch_input_ids_with_return_logprob_matches_plain_batch() -> any
                         raw_lp, raw_plain,
                         "canned none batch must be byte-identical (stream={stream}, start={start})"
                     );
+                    if stream {
+                        assert_eq!(
+                            sse_chunks(&raw_lp)?.len(),
+                            1,
+                            "canned none batch stream must emit 1 data frame before [DONE]: {raw_lp}"
+                        );
+                    }
                 } else {
                     let norm = |raw: &str| -> anyhow::Result<Vec<Value>> {
                         let frames = if stream {
@@ -251,6 +256,18 @@ async fn canned_batch_input_ids_with_return_logprob_matches_plain_batch() -> any
                     };
                     let got = norm(&raw_lp)?;
                     let want = norm(&raw_plain)?;
+                    if stream {
+                        assert_eq!(
+                            want.len(),
+                            1,
+                            "prefill plain batch stream must emit 1 data frame before [DONE]: {raw_plain}"
+                        );
+                        assert_eq!(
+                            got.len(),
+                            1,
+                            "prefill logprob batch stream must emit 1 data frame before [DONE]: {raw_lp}"
+                        );
+                    }
                     assert_eq!(
                         got, want,
                         "canned prefill batch must match plain batch (stream={stream}, start={start})"

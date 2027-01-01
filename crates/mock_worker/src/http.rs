@@ -7161,17 +7161,16 @@ mod tests {
                     let mut whole_k1: Option<Value> = None;
                     for stream in [false, true] {
                         let expect_frames = |frames: &[Value], want: &Value, case: &str| {
-                            assert!(
-                                !frames.is_empty(),
-                                "{role_tag}/{mode_tag}/{prompt_kind}/stream={stream}/{case}"
+                            let want_len = if realistic && stream && role != Some(Role::Prefill) {
+                                3
+                            } else {
+                                1
+                            };
+                            assert_eq!(
+                                frames.len(),
+                                want_len,
+                                "{role_tag}/{mode_tag}/{prompt_kind}/stream={stream}/{case}: {frames:?}"
                             );
-                            if realistic && stream && role != Some(Role::Prefill) {
-                                assert_eq!(
-                                    frames.len(),
-                                    3,
-                                    "2 token chunks + 1 done frame: {frames:?}"
-                                );
-                            }
                             for (idx, frame) in frames.iter().enumerate() {
                                 assert_eq!(
                                     frame["meta_info"]["prompt_tokens"], 3,
@@ -7390,7 +7389,13 @@ mod tests {
                             "{role_tag}/{mode_tag}/stream={stream}: canned answers must be byte-identical"
                         );
                         let frame = if stream {
-                            sse_chunks(&raw_omitted).into_iter().next().expect("chunk")
+                            let mut chunks = sse_chunks(&raw_omitted);
+                            assert_eq!(
+                                chunks.len(),
+                                1,
+                                "{role_tag}/{mode_tag}/stream=true: expected 1 canned frame: {raw_omitted}"
+                            );
+                            chunks.pop().expect("chunk")
                         } else {
                             serde_json::from_str(&raw_omitted).expect("json")
                         };
@@ -7398,7 +7403,11 @@ mod tests {
                             frame["meta_info"]["prompt_tokens"], 1,
                             "{role_tag}/{mode_tag}/stream={stream}: canned count without return_logprob stays 1"
                         );
-                        assert_eq!(frame["meta_info"]["input_token_logprobs"], Value::Null);
+                        assert_eq!(
+                            frame["meta_info"].get("input_token_logprobs"),
+                            Some(&Value::Null),
+                            "{role_tag}/{mode_tag}/stream={stream}: canned answer must carry explicit null: {frame}"
+                        );
                     } else {
                         let norm = |raw: &str| -> Vec<Value> {
                             if stream {
@@ -7409,6 +7418,16 @@ mod tests {
                         };
                         let frames_omitted = norm(&raw_omitted);
                         let frames_false = norm(&raw_false);
+                        let want_len = if realistic && stream && role != Some(Role::Prefill) {
+                            3
+                        } else {
+                            1
+                        };
+                        assert_eq!(
+                            frames_omitted.len(),
+                            want_len,
+                            "{role_tag}/{mode_tag}/stream={stream}: {frames_omitted:?}"
+                        );
                         assert_eq!(
                             frames_omitted, frames_false,
                             "{role_tag}/{mode_tag}/stream={stream}: answers must match without return_logprob"
@@ -7591,7 +7610,13 @@ mod tests {
                 .await;
                 assert_eq!(resp.status(), StatusCode::OK);
                 let frames = if stream {
-                    sse_chunks(&text_of(resp).await)
+                    let chunks = sse_chunks(&text_of(resp).await);
+                    assert_eq!(
+                        chunks.len(),
+                        2,
+                        "{tag} off: 1 piece + 1 final frame: {chunks:?}"
+                    );
+                    chunks
                 } else {
                     vec![json_of(resp).await]
                 };
