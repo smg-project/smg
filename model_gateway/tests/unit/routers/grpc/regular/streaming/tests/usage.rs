@@ -2850,12 +2850,16 @@ async fn a_collected_symphony_answer_builds_its_logprob_rows_a_chunk_between_two
 async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
     const ANSWER_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
     const THINK_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
-    for (enabled, declared_name, thinks, argument_closer) in [
-        (false, "lookup", false, "<|close|>argument<|sep|>"),
-        (true, "lookup", false, "<|close|>argument<|sep|>"),
-        (true, "other", false, "<|close|>argument<|sep|>"),
-        (true, "other", true, "<|close|>argument<|sep|>"),
-        (true, "lookup", false, "<|close|>argument"),
+    let continued =
+        format!("{THINK_PROMPT}draft<|close|>think<|sep|><|open|>response<|sep|>answer");
+    let close = "<|close|>argument<|sep|>";
+    for (enabled, declared_name, prompt, prefix, argument_closer) in [
+        (false, "lookup", ANSWER_PROMPT, 12092, close),
+        (true, "lookup", ANSWER_PROMPT, 12092, close),
+        (true, "other", ANSWER_PROMPT, 12092, close),
+        (true, "other", THINK_PROMPT, 39964, close),
+        (true, "lookup", continued.as_str(), 39964, close),
+        (true, "lookup", ANSWER_PROMPT, 12092, "<|close|>argument"),
     ] {
         let call = [
             "<|open|>call tool=\"",
@@ -2866,7 +2870,7 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
             "<|close|>call<|sep|>",
         ];
         let mut output = Vec::new();
-        if thinks {
+        if prompt == THINK_PROMPT {
             output.extend(["<|close|>think<|sep|>", "<|open|>response<|sep|>"]);
         }
         output.extend(["<|close|>response<|sep|>", "<|open|>tools<|sep|>"]);
@@ -2886,7 +2890,7 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
         let spec = assigned(
             ChatResponseSpec::from(&request),
             symphony::formats::kimi_k3(),
-            if thinks { THINK_PROMPT } else { ANSWER_PROMPT },
+            prompt,
         );
         let mut frames = scheduler_choice_frames(0, &output, SETTLED, 0);
         for frame in &mut frames {
@@ -2969,7 +2973,6 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
         );
         if enabled {
             let expected: Vec<u32> = call.concat().chars().map(u32::from).collect();
-            let prefix = if thinks { 39964 } else { 12092 };
             assert_eq!(&ids[..3], &[163587, prefix, 163589]);
             assert_eq!(&scores[..3], &[-9999.0; 3]);
             assert_eq!(&ids[3..], expected);

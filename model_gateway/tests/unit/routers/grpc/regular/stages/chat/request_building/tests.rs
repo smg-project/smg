@@ -242,7 +242,7 @@ async fn kimi_internal_content_only_requests_extra_scores_from_grpc() {
     use std::time::Duration;
 
     use engine_zmq_client::{
-        mock_engine::{connect_to_frontend, default_ready_response},
+        mock_engine::{connect_to_frontend, sglang_ready_response},
         EngineId,
     };
     use openai_protocol::worker::RuntimeType;
@@ -279,7 +279,7 @@ async fn kimi_internal_content_only_requests_extra_scores_from_grpc() {
         connect_to_frontend(
             &handshake,
             EngineId::from_engine_index(0),
-            default_ready_response(),
+            sglang_ready_response(),
         ),
     );
     let _engine = engine.expect("mock ZMQ worker");
