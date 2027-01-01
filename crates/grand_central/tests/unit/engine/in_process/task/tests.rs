@@ -1086,8 +1086,7 @@ async fn preconvert_loads_covers_named_override_documents_and_drops_retired_outs
     .expect("spec 2 validates");
     engine.apply(spec2).expect("apply gen 2");
     let doc2 = engine.in_force();
-    let snap = engine.loads.kept().expect("kept snapshot");
-    let [live, retired] = engine.collect_tracked(&snap, doc2.applied);
+    let [live, retired] = engine.collect_tracked(doc2.applied);
     assert!(engine.tracked.try_lock().is_some());
     assert!(
         live.is_empty(),
@@ -1216,4 +1215,42 @@ fn reloading_to_non_preconvert_spec_clears_tracked_lists_and_snapshot() {
         0,
         "reloading to non-preconvert spec must drop the old snapshot weak ref"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reloading_from_least_load_to_round_robin_clears_tracked_via_task() {
+    let engine = preset("least_load");
+    let members = PublishedList::new(pool(4));
+    let _ = engine.members_of(members.lent());
+    let (feed, channel) = monitor(&reports(4, 1));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    let snap1 = engine.loads.kept().expect("initial snapshot kept");
+    assert_eq!(engine.tracked.lock().0.len(), 1);
+    assert!(Arc::weak_count(&snap1) > 0);
+
+    engine
+        .apply(stock("round_robin", 2))
+        .expect("reload to round_robin");
+    drop(members);
+    feed.publish(&reports(4, 2));
+    advance(Duration::from_secs(2)).await;
+    yield_now().await;
+    let snap2 = engine.loads.kept().expect("snap2 kept");
+
+    assert!(
+        engine.tracked.lock().0.is_empty(),
+        "reloading to round-robin must clear tracked weak list entries without manual preconvert"
+    );
+    assert_eq!(
+        Arc::weak_count(&snap1),
+        0,
+        "reloading to round-robin must drop the old snapshot weak ref"
+    );
+    assert_eq!(
+        Arc::weak_count(&snap2),
+        0,
+        "round-robin must not track new snapshot weak refs"
+    );
+    task.abort();
 }

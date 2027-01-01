@@ -276,7 +276,6 @@ impl InProcess {
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
-        self.preconvert_loads(loads, now);
     }
 
     pub(crate) fn ticket_wake(&self) -> Arc<Notify> {

@@ -2267,7 +2267,9 @@ async fn pd_epd_and_copies_preconvert_load_rows_off_path() {
         ),
         ("http://cp-1:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
     ]);
-    copy_store.deciding(|w| w.applied().reported(&copy_snap, now));
+    copy_store.deciding(|w| {
+        w.applied().preconvert_loads(&copy_snap, now, None, |_| {});
+    });
     let _ = take_on_path_conversions();
     let req = Checked::new(frame_for(MODEL, 2, 2)).expect("valid frame");
     let taken = taken_at(&req, GATEWAY, (now, now), None);

@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    mem,
     num::NonZeroU16,
     ops::Deref,
     rc::Rc,
@@ -835,6 +836,7 @@ impl InProcess {
         if reads_in_flight {
             self.reads_in_flight.store(true, Ordering::Release);
         }
+        let clear_tracked = !next.wants_preconvert();
         self.keep_bookings(&next);
         self.document.store(next);
         // A case's step runs here, behind the store.
@@ -858,8 +860,10 @@ impl InProcess {
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
         let wakes = push.applied(&*self.document.load_full(), Instant::now());
+        let stale_tracked = clear_tracked.then(|| mem::take(&mut *self.tracked.lock()));
         self.spec_applied();
         drop(held);
+        drop(stale_tracked);
         drop(wakes);
         Ok(())
     }

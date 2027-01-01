@@ -108,7 +108,7 @@ use super::{
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
-    records::{DecisionClock, PoolRecords},
+    records::{BuiltReported, DecisionClock, PoolRecords},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -1433,65 +1433,90 @@ impl InProcess {
     }
 }
 
+pub(crate) struct StagedLoads(
+    Option<Arc<LoadSnapshot>>,
+    Vec<(Arc<lists::Made>, BuiltReported)>,
+);
+
 impl InProcess {
     fn track_list(&self, made: &Arc<lists::Made>) {
         if made.members.workers().is_empty() {
             return;
         }
-        let mut t = self.tracked.lock();
-        if t.0.len() == t.0.capacity() {
-            t.0.retain(|w| w.strong_count() > 0);
+        let (mut t, doc) = (self.tracked.lock(), self.document.load());
+        if doc.wants_preconvert() && made.under >= doc.applied {
+            if t.0.len() == t.0.capacity() {
+                t.0.retain(|w| w.strong_count() > 0);
+            }
+            t.0.push(Arc::downgrade(made));
         }
-        t.0.push(Arc::downgrade(made));
     }
 
     pub(super) fn preconvert_member(&self, members: &PoolMembers) {
-        if members.workers().is_empty() {
-            return;
-        }
-        let last = self.tracked.lock().1.upgrade();
-        if let (Some(loads), Some(r)) = (last, members.records.get()) {
-            let at = (&self.clock, self.clock.micros(Instant::now()));
-            let _ = self.held(|| r.preconvert((members.workers(), &loads), at));
+        if let (false, Some(r)) = (members.workers().is_empty(), members.records.get()) {
+            if let Some(loads) = self.tracked.lock().1.upgrade() {
+                let at = (&self.clock, self.clock.micros(Instant::now()));
+                let _ = self.held(|| r.preconvert((members.workers(), &loads), at));
+            }
         }
     }
 
-    fn collect_tracked(&self, s: &Arc<LoadSnapshot>, at: u64) -> [Vec<Arc<lists::Made>>; 2] {
-        let (mut live, mut retired) = (Vec::new(), Vec::new());
-        let mut t = self.tracked.lock();
-        t.1 = Arc::downgrade(s);
-        t.0.retain(|w| {
-            w.upgrade().is_some_and(|m| {
-                let keep = m.under >= at;
-                (if keep { &mut live } else { &mut retired }).push(m);
-                keep
-            })
-        });
+    fn collect_tracked(&self, at: u64) -> [Vec<Arc<lists::Made>>; 2] {
+        let (mut live, mut retired, mut stale) = (Vec::new(), Vec::new(), None);
+        let (mut t, doc) = (self.tracked.lock(), self.document.load());
+        if !doc.wants_preconvert() {
+            stale = Some(mem::take(&mut *t));
+        } else if at >= doc.applied {
+            t.0.retain(|w| {
+                w.upgrade().is_some_and(|m| {
+                    let keep = m.under >= at;
+                    (if keep { &mut live } else { &mut retired }).push(m);
+                    keep
+                })
+            });
+        }
+        drop(t);
+        drop(stale);
         [live, retired]
     }
 
-    pub(crate) fn preconvert_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+    pub(crate) fn stage_preconvert(&self, loads: &Arc<LoadSnapshot>, now: Instant) -> StagedLoads {
         let doc = self.document.load();
-        if !doc.wants_preconvert() {
-            let stale = mem::take(&mut *self.tracked.lock());
-            drop(stale);
-            return;
-        }
-        let [live, retired] = self.collect_tracked(loads, doc.applied);
+        let [live, retired] = self.collect_tracked(doc.applied);
         drop(retired);
-        let at = (&self.clock, self.clock.micros(now));
-        let staged: Vec<_> = live
-            .iter()
-            .filter_map(|m| {
-                let r = m.members.records.get()?;
-                self.held(|| r.build_preconvert((m.members.workers(), loads), at))
-                    .flatten()
-                    .map(|b| (r, b))
-            })
-            .collect();
-        for (r, b) in staged {
-            r.publish_preconvert(loads, b);
+        if !doc.wants_preconvert() {
+            return StagedLoads(None, Vec::new());
         }
+        let at = (&self.clock, self.clock.micros(now));
+        let built = |m: Arc<lists::Made>| {
+            let r = m.members.records.get()?;
+            let b = self.held(|| r.build_preconvert((m.members.workers(), loads), at))??;
+            Some((m, b))
+        };
+        StagedLoads(
+            Some(Arc::clone(loads)),
+            live.into_iter().filter_map(built).collect(),
+        )
+    }
+
+    pub(crate) fn publish_staged(&self, StagedLoads(loads, entries): StagedLoads) {
+        if let Some(loads) = loads {
+            for (m, b) in entries {
+                if let Some(r) = m.members.records.get() {
+                    r.publish_preconvert(&loads, b);
+                }
+            }
+            let (mut t, doc) = (self.tracked.lock(), self.document.load());
+            let prev = doc
+                .wants_preconvert()
+                .then(|| mem::replace(&mut t.1, Arc::downgrade(&loads)));
+            drop(t);
+            drop(prev);
+        }
+    }
+
+    pub(crate) fn preconvert_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+        self.publish_staged(self.stage_preconvert(loads, now));
     }
 
     #[must_use]

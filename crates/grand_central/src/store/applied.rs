@@ -282,6 +282,26 @@ impl Applied {
         }
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn preconvert_loads(
+        &self,
+        loads: &Arc<LoadSnapshot>,
+        now: Instant,
+        keeps: Option<bool>,
+        mut after: impl FnMut(bool),
+    ) {
+        let staged = [Some(self), self.copies.as_deref()].map(|a| {
+            a.filter(|a| keeps != Some(!a.spec.engine().keeps_loads()))
+                .map(|a| (a, a.engine.stage_preconvert(loads, now)))
+        });
+        for (i, item) in staged.into_iter().enumerate() {
+            if let Some((a, s)) = item {
+                a.engine.publish_staged(s);
+                after(i == 1);
+            }
+        }
+    }
+
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
@@ -289,10 +309,6 @@ impl Applied {
     )]
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         self.engine.reported(loads, now);
-        #[cfg(feature = "controller")]
-        if let Some(copies) = &self.copies {
-            copies.engine.preconvert_loads(loads, now);
-        }
     }
 
     #[cfg(feature = "in-process")]

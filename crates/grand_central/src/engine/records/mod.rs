@@ -1780,13 +1780,12 @@ impl PoolRecords {
     ) -> Option<BuiltReported> {
         let held = self.reported.load();
         let cur = held.as_deref();
-        if self.fixed.is_empty()
-            || cur.is_some_and(|r| r.is_of(pair.1) || r.outlasts(pair.1, now, true))
-        {
-            return None;
-        }
-        let since = cur.map_or(now, |r| now.max(r.since_micros));
-        Some(BuiltReported(self.build_reported(pair, (clock, since))))
+        let skip = self.fixed.is_empty()
+            || cur.is_some_and(|r| r.is_of(pair.1) || r.outlasts(pair.1, now, true));
+        (!skip).then(|| {
+            let since = cur.map_or(now, |r| now.max(r.since_micros));
+            BuiltReported(self.build_reported(pair, (clock, since)))
+        })
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -1909,12 +1908,10 @@ impl PoolRecords {
         converted: Arc<Reported>,
         force: bool,
     ) -> Option<Arc<Reported>> {
-        let since_micros = converted.since_micros;
-        let guard = if force {
-            Some(self.publishing.lock())
-        } else {
-            self.publishing.try_lock()
-        };
+        let since = converted.since_micros;
+        let guard = force
+            .then(|| self.publishing.lock())
+            .or_else(|| self.publishing.try_lock());
         let Some(_g) = guard else {
             return Some(converted);
         };
@@ -1922,12 +1919,12 @@ impl PoolRecords {
         let old = cur.as_ref();
         let (out, dropped) = if let Some(e) = old.filter(|e| e.is_of(loads)) {
             (Some(Arc::clone(e)), None)
-        } else if old.is_some_and(|e| e.outlasts(loads, since_micros, force)) {
+        } else if old.is_some_and(|e| e.outlasts(loads, since, force)) {
             ((!force).then(|| Arc::clone(&converted)), None)
         } else {
             let dropped = self.reported.swap(Some(Arc::clone(&converted)));
-            let ptr = Arc::as_ptr(loads) as usize;
-            self.reported_snapshot.store(ptr, Ordering::Release);
+            self.reported_snapshot
+                .store(Arc::as_ptr(loads) as usize, Ordering::Release);
             self.conversions.fetch_add(1, Ordering::Relaxed);
             (Some(Arc::clone(&converted)), dropped)
         };

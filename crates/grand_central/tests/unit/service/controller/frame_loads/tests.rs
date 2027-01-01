@@ -3559,7 +3559,7 @@ async fn keeps_loads_delivers_equal_sent_by_buffered_burst_via_revision() {
 async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
     use crate::{
         document::spec::{AcrossRanks, PolicySpec, SignalSpec},
-        engine::view::WireModes,
+        engine::{records::ON_PATH_WORK, view::WireModes},
         service::controller::{
             decision_slots::tests::{holder, written_ready},
             warm_lists,
@@ -3573,9 +3573,9 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         store: Arc<MemoryStore>,
         objects: Arc<Objects<Members>>,
         column: SignalColumn,
-        expect_min: Arc<AtomicU64>,
+        expect_before: Arc<AtomicU64>,
         expect_marker: Arc<AtomicU64>,
-        unconverted: Arc<AtomicUsize>,
+        premature: Arc<AtomicUsize>,
         seen: Arc<Notify>,
     }
 
@@ -3604,8 +3604,8 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                         .members_of(self.objects.lent(&gen, Role::Single))
                         .conversions()
                 });
-                if convs < self.expect_min.load(Ordering::Acquire) {
-                    self.unconverted.fetch_add(1, Ordering::Relaxed);
+                if convs > self.expect_before.load(Ordering::Acquire) {
+                    self.premature.fetch_add(1, Ordering::Relaxed);
                 }
                 self.seen.notify_waiters();
             }
@@ -3638,18 +3638,18 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    let expect_min = Arc::new(AtomicU64::new(0));
+    let expect_before = Arc::new(AtomicU64::new(0));
     let expect_marker = Arc::new(AtomicU64::new(0));
-    let unconverted = Arc::new(AtomicUsize::new(0));
+    let premature = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Notify::new());
 
     let mut catalog = StageRegistry::builtin();
-    let (k_store, k_objects, k_min, k_marker, k_unconv, k_seen) = (
+    let (k_store, k_objects, k_before, k_marker, k_premature, k_seen) = (
         Arc::clone(&store),
         Arc::clone(&objects),
-        Arc::clone(&expect_min),
+        Arc::clone(&expect_before),
         Arc::clone(&expect_marker),
-        Arc::clone(&unconverted),
+        Arc::clone(&premature),
         Arc::clone(&seen),
     );
     catalog
@@ -3658,9 +3658,9 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                 store: Arc::clone(&k_store),
                 objects: Arc::clone(&k_objects),
                 column: build.signal_column("held")?,
-                expect_min: Arc::clone(&k_min),
+                expect_before: Arc::clone(&k_before),
                 expect_marker: Arc::clone(&k_marker),
-                unconverted: Arc::clone(&k_unconv),
+                premature: Arc::clone(&k_premature),
                 seen: Arc::clone(&k_seen),
             }))
         })
@@ -3747,7 +3747,7 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
     // Branch 1: membership event races a fresh LoadSnapshot publication.
     for round in 2..=33u64 {
         let before = convs_of();
-        expect_min.store(before + 1, Ordering::Release);
+        expect_before.store(before, Ordering::Release);
         expect_marker.store(round, Ordering::Release);
         let next = snap_at(round);
         let aux_url = format!("http://aux-ev-{round}:8000");
@@ -3772,11 +3772,22 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         .await
         .expect("event round snapshot published")
         .expect("open");
+        assert!(
+            convs_of() > before,
+            "event round {round} must pre-convert before keeping snapshot"
+        );
+        let _ = ON_PATH_WORK.replace((0, 0));
+        let _ = pick_on(&store, &store.snapshot(), &objects);
+        assert_eq!(
+            ON_PATH_WORK.replace((0, 0)),
+            (0, 0),
+            "event round {round} kept snapshot must incur zero on-path work"
+        );
     }
     assert_eq!(
-        unconverted.load(Ordering::Relaxed),
+        premature.load(Ordering::Relaxed),
         0,
-        "membership-event branch must not install an unconverted snapshot into keepers"
+        "membership-event branch must not publish new rows ahead of keeper delivery"
     );
 
     // Branch 2: retry (yield_now) after an 8-pass revision burst races a fresh LoadSnapshot.
@@ -3784,7 +3795,7 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         let burst_snap = snap_at(round * 2);
         let race_snap = snap_at(round * 2 + 1);
         let before = convs_of();
-        expect_min.store(before + 2, Ordering::Release);
+        expect_before.store(before + 1, Ordering::Release);
         expect_marker.store(round * 2 + 1, Ordering::Release);
         for pass in 0..8usize {
             let (h_store, h_objects, h_tx, h_race) = (
@@ -3821,11 +3832,22 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         .await
         .expect("retry round snapshot published")
         .expect("open");
+        assert!(
+            convs_of() > before,
+            "retry round {round} must pre-convert before keeping snapshot"
+        );
+        let _ = ON_PATH_WORK.replace((0, 0));
+        let _ = pick_on(&store, &store.snapshot(), &objects);
+        assert_eq!(
+            ON_PATH_WORK.replace((0, 0)),
+            (0, 0),
+            "retry round {round} kept snapshot must incur zero on-path work"
+        );
     }
     assert_eq!(
-        unconverted.load(Ordering::Relaxed),
+        premature.load(Ordering::Relaxed),
         0,
-        "retry branch must not install an unconverted snapshot into keepers"
+        "retry branch must not publish new rows ahead of keeper delivery"
     );
 
     stop_tx.send_replace(true);
@@ -4561,4 +4583,620 @@ bindings:
         .await
         .expect("one task")
         .expect("tell_engine stopped cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_shadow_keeper_keeps_warmed_mirror_decision_on_prior_snapshot_rows() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    use smg_worker::{load::monitor::WorkerMonitor, worker::NamedValue};
+
+    use crate::{
+        document::spec::{AcrossRanks, PolicySpec, SignalSpec},
+        engine::records::ON_PATH_WORK,
+        service::controller::{decision_slots::tests::holder, warm_lists},
+        stages::StageRegistry,
+    };
+
+    struct HeldSample(i32, f64);
+    impl LoadRecord for HeldSample {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_uncached_tokens: self.0,
+                values: vec![NamedValue {
+                    name: "held".into(),
+                    unit: "tokens".into(),
+                    value: self.1,
+                    age_ms: None,
+                }],
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            1
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct PauseGate {
+        pause_on_marker: AtomicU64,
+        paused_once: AtomicBool,
+        paused_tx: Mutex<Option<mpsc::Sender<()>>>,
+        resume_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    #[derive(Debug)]
+    struct PausingShadowKeeper {
+        is_shadow: bool,
+        column: SignalColumn,
+        gate: Arc<PauseGate>,
+    }
+
+    impl Lifecycle for PausingShadowKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            let Signal::Load { signals, .. } = *signal else {
+                return;
+            };
+            if !self.is_shadow {
+                return;
+            }
+            let marker = self
+                .column
+                .told(signals)
+                .map_or(0, |cell| cell.value as u64);
+            let want = self.gate.pause_on_marker.load(Ordering::Acquire);
+            if marker == want && want != 0 && !self.gate.paused_once.swap(true, Ordering::AcqRel) {
+                if let Some(tx) = self.gate.paused_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.gate.resume_rx.lock().take() {
+                    rx.recv_timeout(Duration::from_secs(30))
+                        .expect("resume shadow keeper callback");
+                }
+            }
+        }
+    }
+
+    impl Scorer for PausingShadowKeeper {
+        fn name(&self) -> &'static str {
+            "pausing-shadow-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                signal_cells: true,
+                ..Needs::default()
+            }
+        }
+    }
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let gate = Arc::new(PauseGate {
+        pause_on_marker: AtomicU64::new(0),
+        paused_once: AtomicBool::new(false),
+        paused_tx: Mutex::new(Some(paused_tx)),
+        resume_rx: Mutex::new(Some(resume_rx)),
+    });
+    let made = Arc::new(AtomicUsize::new(0));
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let (g_ref, m_ref) = (Arc::clone(&gate), Arc::clone(&made));
+    catalog
+        .scorer_with("pausing-shadow-keeper", move |build| {
+            let is_shadow = m_ref.fetch_add(1, Ordering::Relaxed) > 0;
+            Ok(Box::new(PausingShadowKeeper {
+                is_shadow,
+                column: build.signal_column("held")?,
+                gate: Arc::clone(&g_ref),
+            }))
+        })
+        .expect("free scorer");
+
+    let mut doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  p:
+    filter:
+      - has-room:
+          used: { signal.held: 1 }
+          capacity_per_worker: 1000
+    score:
+      - least-load: { weight: 8 }
+      - pausing-shadow-keeper
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("valid spec");
+    doc.generation = 1;
+    doc.signals.insert(
+        "held".into(),
+        SignalSpec {
+            unit: "tokens".into(),
+            max_age_ms: None,
+            across_ranks: AcrossRanks::default(),
+        },
+    );
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates"))
+        .expect("apply spec");
+    let [live, t0, t1] = lane_workers(&store, &objects);
+    let live_obj = objects.object_of(live).expect("live obj");
+    let t0_obj = objects.object_of(t0).expect("t0 obj");
+    let t1_obj = objects.object_of(t1).expect("t1 obj");
+    warm_lists::warm_all(&store, &objects);
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let base = Instant::now();
+    monitor.apply_pushed_load(&live_obj, 0, &HeldSample(10, 10.0), base);
+    monitor.apply_pushed_load(&t0_obj, 0, &HeldSample(900_000, 10.0), base);
+    monitor.apply_pushed_load(&t1_obj, 0, &HeldSample(0, 10.0), base);
+    monitor.flush_pushed_for_test();
+    let snap_a = monitor.load_snapshot();
+    raw_tx.send_replace(Arc::clone(&snap_a));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap_a)),
+    )
+    .await
+    .expect("snap A published")
+    .expect("channel open");
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(copies_pick(&store, &objects), t1);
+    assert_eq!(pick_on(&store, &store.snapshot(), &objects), live);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "warmed snapshot A decisions must do zero on-path work"
+    );
+
+    gate.pause_on_marker.store(20, Ordering::Release);
+    let later = base + Duration::from_millis(10);
+    monitor.apply_pushed_load(&live_obj, 0, &HeldSample(10, 20.0), later);
+    monitor.apply_pushed_load(&t0_obj, 0, &HeldSample(0, 20.0), later);
+    monitor.apply_pushed_load(&t1_obj, 0, &HeldSample(900_000, 20.0), later);
+    monitor.flush_pushed_for_test();
+    let snap_b = monitor.load_snapshot();
+    assert!(snap_b.cursor().is_after(snap_a.cursor()));
+    raw_tx.send_replace(Arc::clone(&snap_b));
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("shadow keeper callback must pause on snapshot B");
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        copies_pick(&store, &objects),
+        t1,
+        "paused mirror decision must still read kept snapshot A"
+    );
+    let mirror_work = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        mirror_work,
+        (0, 0),
+        "paused shadow keeper must not force mirror decision to rebuild cells or rows on-path"
+    );
+    assert_eq!(pick_on(&store, &store.snapshot(), &objects), live);
+    let main_work = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        main_work,
+        (0, 0),
+        "paused shadow keeper must not force main decision to rebuild cells or rows on-path"
+    );
+
+    resume_tx.send(()).expect("release shadow keeper");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap_b)),
+    )
+    .await
+    .expect("snap B published")
+    .expect("channel open");
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        copies_pick(&store, &objects),
+        t0,
+        "mirror decision after delivery must read kept snapshot B"
+    );
+    assert_eq!(pick_on(&store, &store.snapshot(), &objects), live);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "decisions after keeper delivery must hit pre-converted snapshot B rows"
+    );
+
+    monitor.stop().await;
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_keeper_controller_keeps_prior_snapshot_rows_until_channel_send() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::records::ON_PATH_WORK,
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            warm_lists,
+            wire::Checked,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct Gate {
+        arm: AtomicBool,
+        paused_once: AtomicBool,
+        paused_tx: Mutex<Option<mpsc::Sender<()>>>,
+        resume_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    #[derive(Debug)]
+    struct PausingMainKeeper(Arc<Gate>);
+
+    impl Lifecycle for PausingMainKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            let Signal::Load { .. } = *signal else {
+                return;
+            };
+            if self.0.arm.load(Ordering::Acquire)
+                && !self.0.paused_once.swap(true, Ordering::AcqRel)
+            {
+                if let Some(tx) = self.0.paused_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.0.resume_rx.lock().take() {
+                    rx.recv_timeout(Duration::from_secs(30))
+                        .expect("resume main keeper");
+                }
+            }
+        }
+    }
+
+    impl Scorer for PausingMainKeeper {
+        fn name(&self) -> &'static str {
+            "pausing-main-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let gate = Arc::new(Gate {
+        arm: AtomicBool::new(false),
+        paused_once: AtomicBool::new(false),
+        paused_tx: Mutex::new(Some(paused_tx)),
+        resume_rx: Mutex::new(Some(resume_rx)),
+    });
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let g_ref = Arc::clone(&gate);
+    catalog
+        .scorer("pausing-main-keeper", move || {
+            Box::new(PausingMainKeeper(Arc::clone(&g_ref)))
+        })
+        .expect("free scorer");
+
+    let mut doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  ll:
+    score: [{ least-load: { weight: 8 } }]
+    pick: best
+  keep:
+    score: [pausing-main-keeper]
+    pick: best
+bindings:
+  - match: { model: m }
+    labels: [lane=live]
+    profile: ll
+    shadow: { labels: [lane=trial], percent: 100 }
+  - match: { model: k }
+    labels: [lane=live]
+    profile: keep
+",
+    )
+    .expect("valid spec");
+    doc.generation = 1;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates"))
+        .expect("apply spec");
+    let [live, t0, t1] = lane_workers(&store, &objects);
+    let live_obj = objects.object_of(live).expect("live obj");
+    let t0_obj = objects.object_of(t0).expect("t0 obj");
+    let t1_obj = objects.object_of(t1).expect("t1 obj");
+    warm_lists::warm_all(&store, &objects);
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let decide_copies = |loads: &Arc<LoadSnapshot>| {
+        let world = store.snapshot();
+        let copies = world.copies_world().expect("copies world");
+        assert!(!copies.spec().engine().keeps_loads());
+        let req = Checked::new(frame_for("m", 1, 1)).expect("frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let (decision, _) =
+            frame_decision::decide(&store, copies, &objects, &taken, &mut frames, loads, &own)
+                .expect("copies decision");
+        decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id
+    };
+
+    let base = Instant::now();
+    monitor.apply_pushed_load(&live_obj, 0, &WaitingSample(10), base);
+    monitor.apply_pushed_load(&t0_obj, 0, &WaitingSample(900_000), base);
+    monitor.apply_pushed_load(&t1_obj, 0, &WaitingSample(0), base);
+    monitor.flush_pushed_for_test();
+    let snap_a = monitor.load_snapshot();
+    raw_tx.send_replace(Arc::clone(&snap_a));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap_a)),
+    )
+    .await
+    .expect("snap A published")
+    .expect("open");
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(decide_copies(&dec_rx.borrow().clone()), t1);
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+
+    gate.arm.store(true, Ordering::Release);
+    let later = base + Duration::from_millis(10);
+    monitor.apply_pushed_load(&live_obj, 0, &WaitingSample(20), later);
+    monitor.apply_pushed_load(&t0_obj, 0, &WaitingSample(0), later);
+    monitor.apply_pushed_load(&t1_obj, 0, &WaitingSample(900_000), later);
+    monitor.flush_pushed_for_test();
+    let snap_b = monitor.load_snapshot();
+    assert!(snap_b.cursor().is_after(snap_a.cursor()));
+    raw_tx.send_replace(Arc::clone(&snap_b));
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("main keeper callback must pause before decider channel advances");
+
+    let current = Arc::clone(&dec_rx.borrow());
+    assert!(
+        Arc::ptr_eq(&current, &snap_a),
+        "decider channel must still hold snapshot A while tell_keepers is in flight"
+    );
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(decide_copies(&current), t1);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "non-keeper deciders reading snapshot A before send must not fall back to per-worker reads"
+    );
+
+    resume_tx.send(()).expect("release main keeper");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap_b)),
+    )
+    .await
+    .expect("snap B published")
+    .expect("open");
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(decide_copies(&dec_rx.borrow().clone()), t0);
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+
+    monitor.stop().await;
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
+
+    let mut plain_doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  ll:
+    score: [{ least-load: { weight: 8 } }]
+    pick: best
+bindings:
+  - match: { model: m }
+    labels: [lane=live]
+    profile: ll
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("plain spec");
+    plain_doc.generation = 1;
+    let plain_store = Arc::new(MemoryStore::new());
+    let plain_objects = holder(&plain_store);
+    plain_store
+        .apply(AppliedSpec::validate_in(&plain_doc, &catalog, &[]).expect("plain validates"))
+        .expect("apply plain");
+    let [pl_live, pl_t0, pl_t1] = lane_workers(&plain_store, &plain_objects);
+    let pl_live_obj = plain_objects.object_of(pl_live).expect("live");
+    let pl_t0_obj = plain_objects.object_of(pl_t0).expect("t0");
+    let pl_t1_obj = plain_objects.object_of(pl_t1).expect("t1");
+    warm_lists::warm_all(&plain_store, &plain_objects);
+
+    let plain_mon = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(plain_objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let decide_on = |world: &StoreSnapshot, loads: &Arc<LoadSnapshot>| {
+        let req = Checked::new(frame_for("m", 1, 1)).expect("frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let (d, _) = frame_decision::decide(
+            &plain_store,
+            world,
+            &plain_objects,
+            &taken,
+            &mut frames,
+            loads,
+            &own,
+        )
+        .expect("decide");
+        d.pick().expect("pick").targets.first().expect("target").id
+    };
+    let t0 = Instant::now();
+    plain_mon.apply_pushed_load(&pl_live_obj, 0, &WaitingSample(10), t0);
+    plain_mon.apply_pushed_load(&pl_t0_obj, 0, &WaitingSample(900_000), t0);
+    plain_mon.apply_pushed_load(&pl_t1_obj, 0, &WaitingSample(0), t0);
+    plain_mon.flush_pushed_for_test();
+    let p1 = plain_mon.load_snapshot();
+    plain_store.deciding(|w| {
+        tell(w, &plain_objects, &p1, t0);
+        w.applied().preconvert_loads(&p1, t0, Some(false), |_| {});
+    });
+
+    let t1 = t0 + Duration::from_millis(10);
+    plain_mon.apply_pushed_load(&pl_live_obj, 0, &WaitingSample(20), t1);
+    plain_mon.apply_pushed_load(&pl_t0_obj, 0, &WaitingSample(0), t1);
+    plain_mon.apply_pushed_load(&pl_t1_obj, 0, &WaitingSample(900_000), t1);
+    plain_mon.flush_pushed_for_test();
+    let p2 = plain_mon.load_snapshot();
+    assert!(p2.cursor().is_after(p1.cursor()));
+
+    plain_store.deciding(|w| tell(w, &plain_objects, &p2, t1));
+    let _ = ON_PATH_WORK.replace((0, 0));
+    let pw = plain_store.snapshot();
+    assert_eq!(decide_on(&pw, &p1), pl_live);
+    assert_eq!(decide_on(pw.copies_world().expect("copies"), &p1), pl_t1);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "tell must keep both main and copies on P1 rows until preconvert_loads publishes"
+    );
+
+    plain_store.deciding(|w| w.applied().preconvert_loads(&p2, t1, Some(false), |_| {}));
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(decide_on(&pw, &p2), pl_live);
+    assert_eq!(decide_on(pw.copies_world().expect("copies"), &p2), pl_t0);
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+    plain_mon.stop().await;
 }

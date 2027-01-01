@@ -92,8 +92,11 @@ pub(crate) async fn tell_engine(
     let _ = *gens.borrow_and_update();
     let mut newest = Arc::clone(&channel.borrow_and_update());
     let mut retry = false;
-    let send =
-        |s: &Arc<LoadSnapshot>| _ = publish.as_ref().map(|tx| tx.send_replace(Arc::clone(s)));
+    let send = |s: &Arc<LoadSnapshot>| {
+        let t = Instant::now();
+        store.deciding(|w| w.applied().preconvert_loads(s, t, Some(false), |_| {}));
+        _ = publish.as_ref().map(|tx| tx.send_replace(Arc::clone(s)));
+    };
     if !newest.is_empty() {
         store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
         retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
@@ -387,11 +390,13 @@ impl ToldLoads {
                 if objects.list_revision() == rev_before {
                     self.maybe_shrink();
                     self.cursor = cursor;
-                    world.each_world(|w| {
-                        if w.spec().engine().keeps_loads() {
-                            w.front().keep_loads_if_reads(newest, rev_before);
-                        }
-                    });
+                    world
+                        .applied()
+                        .preconvert_loads(newest, Instant::now(), Some(true), |c| {
+                            if let Some(w) = if c { world.copies_world() } else { Some(world) } {
+                                w.front().keep_loads_if_reads(newest, rev_before);
+                            }
+                        });
                     return true;
                 }
                 full_scan = true;
