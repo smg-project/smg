@@ -1155,7 +1155,7 @@ message WatchWorkersRequest {
   // exclusive: every membership or health event, and with `with_needs` every
   // generation's needs, at a greater log position (a needs event carries its
   // generation's position; the gaps are other event kinds). A log that holds
-  // this seq under another term, or no longer holds the position after it,
+  // this seq under another term or take, or lost the position after it,
   // answers one SnapshotRequired and ends the stream, never a silent skip or
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
@@ -1186,6 +1186,11 @@ message WatchWorkersRequest {
   // The term `resume_seq` was written under, WorkerEvent.term as delivered; 0
   // with resume_seq 0 (INVALID_ARGUMENT, by this field's name, otherwise).
   uint64 resume_term = 4;
+  // The take that wrote `resume_seq` (WorkerEvent fields 13, 14): a log that
+  // knows another take for the term answers as for another term. Where the log
+  // knows none, or the request omits either field, position and term decide.
+  uint64 resume_acquired_at_micros = 5;
+  string resume_acquired_by = 6;
 }
 
 message WorkerEvent {
@@ -1210,7 +1215,7 @@ message WorkerEvent {
     WorkerRow relabelled = 8;
     NeedsSummary needs = 9;
     // The tail cannot resume after the requested seq (the position gone, or
-    // held under another term), the replica restored from a snapshot while
+    // under another term or take), the replica restored from a snapshot while
     // the stream was open, or the watcher fell behind what the log retains:
     // the stream ends and the watcher reconnects with resume_seq 0.
     // The event carries no position of its own: seq and term are 0.
@@ -1223,6 +1228,13 @@ message WorkerEvent {
   }
   // The term `seq` was written under; a watcher hands both back on resume.
   uint64 term = 11;
+  // The acquire stamp and holder of the take that wrote `seq` under `term`
+  // (as ReplicationBatch states its leader's), stamped on WatchWorkers stream
+  // events and replicated membership events; a watcher hands both back on
+  // resume. Zero and empty where the replica does not know that take, on
+  // SnapshotRequired, and on membership call replies.
+  uint64 acquired_at_micros = 13;
+  string acquired_by = 14;
 }
 
 // What a registration that states more than one rank made of each rank, in
