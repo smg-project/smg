@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     document::spec::TenantSpec,
-    engine::in_process::place::target::{reached, Reached},
+    engine::in_process::place::target::{
+        any_taking, opened, reached, reached_pair, taking, taking_and_available, MaskCursor,
+        PairPlaces, Reached, ReachedPair, SidePlaces,
+    },
     policies::consistent_hashing::{self, target_source},
 };
 
@@ -744,4 +747,286 @@ fn prefill_only_single_honors_prefill_target_and_ignores_decode_only_target() {
     let epd_engine = hosted(engine_of(&epd_doc));
     assert_eq!(at_of(epd_engine, true, "1"), Ok(("ring", 1)));
     assert_eq!(at_of(epd_engine, true, "9"), Err(MISSED));
+}
+
+fn ref_taking(
+    admits: Option<WorkerRule<'_>>,
+    workers: &[Arc<dyn Worker>],
+    (among, masked): SidePlaces<'_>,
+    state: impl Fn(&dyn Worker) -> bool,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut visit = |place: u32, worker: &Arc<dyn Worker>| {
+        if masked.binary_search(&place).is_err()
+            && state(worker.as_ref())
+            && admits.is_none_or(|rule| rule(worker.as_ref()))
+        {
+            out.push(place);
+        }
+    };
+    match among {
+        None => {
+            for (place, worker) in (0..).zip(workers) {
+                visit(place, worker);
+            }
+        }
+        Some(among) => {
+            for &place in among {
+                if let Some(worker) = workers.get(place as usize) {
+                    visit(place, worker);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ref_taking_and_available(
+    admits: Option<WorkerRule<'_>>,
+    workers: &[Arc<dyn Worker>],
+    (among, masked): SidePlaces<'_>,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut taken = Vec::new();
+    let mut available = Vec::new();
+    let mut visit = |place: u32, worker: &Arc<dyn Worker>| {
+        let open = worker.is_available();
+        if admits.is_none_or(|rule| rule(worker.as_ref())) {
+            taken.push(place);
+            if open && masked.binary_search(&place).is_err() {
+                available.push(place);
+            }
+        }
+    };
+    match among {
+        None => {
+            for (place, worker) in (0..).zip(workers) {
+                visit(place, worker);
+            }
+        }
+        Some(among) => {
+            for &place in among {
+                if let Some(worker) = workers.get(place as usize) {
+                    visit(place, worker);
+                }
+            }
+        }
+    }
+    (taken, available)
+}
+
+#[test]
+fn cursor_matches_binary_search_across_mask_shapes_and_subsets() {
+    let workers = pool(16);
+    workers[2].set_status(WorkerStatus::NotReady);
+    workers[7].set_overloaded(true);
+    workers[11].set_status(WorkerStatus::NotReady);
+    workers[14].set_overloaded(true);
+
+    let odd_rule = |worker: &dyn Worker| {
+        worker
+            .url()
+            .rsplit_once('-')
+            .and_then(|(_, rest)| rest.split_once(':'))
+            .and_then(|(num, _)| num.parse::<u32>().ok())
+            .is_some_and(|n| n % 3 != 0)
+    };
+    let admits_cases: [Option<WorkerRule<'_>>; 2] = [None, Some(&odd_rule)];
+
+    let all: Vec<u32> = (0..16).collect();
+    let evens: Vec<u32> = (0..16).filter(|n| n % 2 == 0).collect();
+    let sparse_among: Vec<u32> = vec![1, 5, 6, 12, 15, 20];
+    let dup_among: Vec<u32> = vec![1, 3, 3, 5, 5, 10];
+    let among_cases: [Option<&[u32]>; 6] = [
+        None,
+        Some(&[]),
+        Some(&all),
+        Some(&evens),
+        Some(&sparse_among),
+        Some(&dup_among),
+    ];
+
+    let full_mask: Vec<u32> = (0..16).collect();
+    let mask_cases: [&[u32]; 10] = [
+        &[],
+        &[0],
+        &[7],
+        &[15],
+        &[0, 3, 5, 10, 15],
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        &[8, 9, 10, 11, 12, 13, 14, 15],
+        &full_mask,
+        &[2, 2, 5, 5, 14, 99, 120],
+        &[16, 17, 25],
+    ];
+
+    let available = |worker: &dyn Worker| worker.is_available();
+    let but_overloaded = |worker: &dyn Worker| worker.routing_state().eligible_ignoring_overload();
+
+    for admits in admits_cases {
+        for among in among_cases {
+            for masked in mask_cases {
+                let counted = (among, masked);
+                assert_eq!(
+                    taking(admits, &workers, counted, available),
+                    ref_taking(admits, &workers, counted, available),
+                    "taking(available) mismatch for among={among:?} masked={masked:?}"
+                );
+                assert_eq!(
+                    taking(admits, &workers, counted, but_overloaded),
+                    ref_taking(admits, &workers, counted, but_overloaded),
+                    "taking(but_overloaded) mismatch for among={among:?} masked={masked:?}"
+                );
+                assert_eq!(
+                    taking_and_available(admits, &workers, counted),
+                    ref_taking_and_available(admits, &workers, counted),
+                    "taking_and_available mismatch for among={among:?} masked={masked:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn any_taking_short_circuits_and_preserves_visit_order() {
+    let workers = pool(8);
+    let masked = [0, 2, 5];
+    let visited = RefCell::new(Vec::new());
+    let hit = any_taking(
+        None,
+        &workers,
+        (None, &masked),
+        |_| true,
+        |place| {
+            visited.borrow_mut().push(place);
+            place == 4
+        },
+    );
+    assert!(hit);
+    assert_eq!(*visited.borrow(), vec![1, 3, 4]);
+
+    let visited_none = RefCell::new(Vec::new());
+    let miss = any_taking(
+        None,
+        &workers,
+        (Some(&[0, 2, 5, 99]), &masked),
+        |_| true,
+        |place| {
+            visited_none.borrow_mut().push(place);
+            true
+        },
+    );
+    assert!(!miss);
+    assert!(visited_none.borrow().is_empty());
+}
+
+#[test]
+fn taking_and_available_checks_rule_at_masked_places_too() {
+    let workers = pool(6);
+    workers[2].set_status(WorkerStatus::NotReady);
+    let seen = RefCell::new(Vec::new());
+    let rule = |worker: &dyn Worker| {
+        seen.borrow_mut().push(worker.url().to_owned());
+        !worker.url().contains("worker-4:")
+    };
+    let (taken, available) =
+        taking_and_available(Some(&rule), &workers, (Some(&[1, 2, 3, 4, 5]), &[1, 5]));
+    assert_eq!(taken, vec![1, 2, 3, 5]);
+    assert_eq!(available, vec![3]);
+    assert_eq!(seen.borrow().len(), 5);
+}
+
+#[test]
+fn reached_pair_lifted_overload_and_opened_respect_masks() {
+    let prefills = pool(4);
+    let decodes = pool(6);
+    for worker in decodes.iter() {
+        worker.set_overloaded(true);
+    }
+    decodes[1].set_status(WorkerStatus::NotReady);
+    decodes[4].set_status(WorkerStatus::NotReady);
+
+    let prefill_list = PublishedList::new(Arc::clone(&prefills));
+    let decode_list = PublishedList::new(Arc::clone(&decodes));
+    let decode_partners: [&[u32]; 4] = [&[0], &[1, 2], &[3, 4], &[5]];
+    let classes = PartnerClasses::number(decodes.len(), decode_partners);
+    let lists = PairLists::of(prefill_list.lent(), decode_list.lent(), &classes, &Open);
+
+    let counted: [SidePlaces<'_>; 2] = [(None, &[0]), (None, &[0, 5])];
+    let first = reached_pair(&lists, counted, (Some(0), false), None, || true);
+    let ReachedPair::Places(PairPlaces::Prefill(prefill, routed)) = first else {
+        panic!("expected prefill 1 with routed decodes, got {first:?}");
+    };
+    assert_eq!(prefill, 1);
+    assert_eq!(routed, vec![0, 1, 2, 3, 4, 5]);
+
+    let second = reached_pair(&lists, counted, (Some(1), false), None, || true);
+    let ReachedPair::Places(PairPlaces::Prefill(prefill, _)) = second else {
+        panic!("expected prefill 2 on second index, got {second:?}");
+    };
+    assert_eq!(prefill, 2);
+
+    let third = reached_pair(&lists, counted, (Some(2), false), None, || true);
+    assert!(matches!(third, ReachedPair::NoWorker(_)));
+
+    decodes[2].set_overloaded(false);
+    decodes[3].set_overloaded(false);
+    let opened_decodes = opened(&lists, [(None, &[1]), (None, &[0, 5])], None, || false)
+        .expect("prefill 2 partners decode 3");
+    assert_eq!(opened_decodes, vec![2, 3]);
+    assert!(opened(&lists, [(None, &[1, 2]), (None, &[0, 5])], None, || false).is_none());
+}
+
+#[test]
+fn taking_and_available_preallocates_without_under_or_over_reserving() {
+    let workers = pool(256);
+    for worker in workers.iter().skip(65) {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let masked: Vec<u32> = (0..64).collect();
+    let (taken, available) = taking_and_available(None, &workers, (None, &masked));
+    assert_eq!(taken.len(), 256);
+    assert_eq!(available, vec![64]);
+    assert!(
+        available.capacity() >= 192,
+        "expected pre-sized available capacity >= 192, got {}",
+        available.capacity()
+    );
+
+    let disjoint_among: Vec<u32> = (64..80).collect();
+    let disjoint_masked: Vec<u32> = (100..132).collect();
+    let (_, disjoint_available) =
+        taking_and_available(None, &workers, (Some(&disjoint_among), &disjoint_masked));
+    assert_eq!(disjoint_available, vec![64]);
+    assert!(
+        disjoint_available.capacity() >= 16,
+        "expected disjoint available capacity >= 16, got {}",
+        disjoint_available.capacity()
+    );
+
+    let all_masked: Vec<u32> = (0..256).collect();
+    let (taken_all, avail_all) = taking_and_available(None, &workers, (None, &all_masked));
+    assert_eq!(taken_all.len(), 256);
+    assert!(avail_all.is_empty());
+    assert_eq!(avail_all.capacity(), 0);
+
+    let taking_all = taking(None, &workers, (None, &all_masked), |w| w.is_available());
+    assert!(taking_all.is_empty());
+    assert_eq!(taking_all.capacity(), 0);
+}
+
+#[test]
+fn mask_cursor_handles_extremes_duplicates_and_empty_slices() {
+    let mut empty = MaskCursor::new(&[]);
+    assert!(empty.unmasked(0));
+    assert!(empty.unmasked(u32::MAX));
+
+    let mut extremes = MaskCursor::new(&[0, 3, 3, u32::MAX]);
+    assert!(!extremes.unmasked(0));
+    assert!(!extremes.unmasked(0));
+    assert!(extremes.unmasked(1));
+    assert!(extremes.unmasked(2));
+    assert!(!extremes.unmasked(3));
+    assert!(!extremes.unmasked(3));
+    assert!(extremes.unmasked(4));
+    assert!(!extremes.unmasked(u32::MAX));
 }

@@ -395,17 +395,39 @@ fn sides_reading(
 
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
 
+pub(super) struct MaskCursor<'a>(&'a [u32]);
+
+impl<'a> MaskCursor<'a> {
+    pub(super) fn new(masked: &'a [u32]) -> Self {
+        debug_assert!(masked.is_sorted(), "masked places must be ascending");
+        Self(masked)
+    }
+
+    #[inline]
+    pub(super) fn unmasked(&mut self, place: u32) -> bool {
+        while let Some((&head, tail)) = self.0.split_first() {
+            if head >= place {
+                return head != place;
+            }
+            self.0 = tail;
+        }
+        true
+    }
+}
+
 /// Visits `among` (all places for `None`) in ascending order; `masked` must also be sorted.
-fn any_taking(
+pub(super) fn any_taking(
     admits: Option<WorkerRule<'_>>,
     workers: &[Arc<dyn Worker>],
     (among, masked): SidePlaces<'_>,
     state: impl Fn(&dyn Worker) -> bool,
     mut found: impl FnMut(u32) -> bool,
 ) -> bool {
+    debug_assert!(among.is_none_or(<[u32]>::is_sorted));
+    let mut mask = MaskCursor::new(masked);
     let mut ends = |place: u32, worker: &Arc<dyn Worker>| {
         let worker = worker.as_ref();
-        masked.binary_search(&place).is_err()
+        mask.unmasked(place)
             && state(worker)
             && admits.is_none_or(|rule| rule(worker))
             && found(place)
@@ -421,13 +443,14 @@ fn any_taking(
     }
 }
 
-fn taking(
+pub(super) fn taking(
     admits: Option<WorkerRule<'_>>,
     workers: &[Arc<dyn Worker>],
     counted: SidePlaces<'_>,
     state: impl Fn(&dyn Worker) -> bool,
 ) -> Vec<u32> {
-    let mut places = Vec::with_capacity(counted.0.map_or(workers.len(), <[u32]>::len));
+    let cap = counted.0.map_or(workers.len(), <[u32]>::len);
+    let mut places = Vec::with_capacity(cap.min(workers.len().saturating_sub(counted.1.len())));
     any_taking(admits, workers, counted, state, |place| {
         places.push(place);
         false
@@ -436,20 +459,22 @@ fn taking(
 }
 
 /// Reads availability before asking the rule once per place, even at masked places.
-fn taking_and_available(
+pub(super) fn taking_and_available(
     admits: Option<WorkerRule<'_>>,
     workers: &[Arc<dyn Worker>],
     (among, masked): SidePlaces<'_>,
 ) -> (Vec<u32>, Vec<u32>) {
-    let mut taken = Vec::with_capacity(among.map_or(workers.len(), <[u32]>::len));
-    let mut available = Vec::new();
+    let cap = among.map_or(workers.len(), <[u32]>::len);
+    let mut taken = Vec::with_capacity(cap);
+    let mut available = Vec::with_capacity(cap.min(workers.len().saturating_sub(masked.len())));
+    let mut mask = MaskCursor::new(masked);
     let read = Cell::new(false);
     let state = |worker: &dyn Worker| {
         read.set(worker.is_available());
         true
     };
     any_taking(admits, workers, (among, &[]), state, |place| {
-        let open = read.get() && masked.binary_search(&place).is_err();
+        let open = read.get() && mask.unmasked(place);
         taken.push(place);
         if open {
             available.push(place);
@@ -752,13 +777,16 @@ pub(crate) fn reached_pair(
             |worker: &dyn Worker| worker.routing_state().eligible_ignoring_overload();
         decodes = match &routed {
             Some(taken) => {
-                let unmasked = |place: &u32| decode_places.1.binary_search(place).is_err();
+                let mut mask = MaskCursor::new(decode_places.1);
                 let eligible = |place: &u32| {
                     let worker = decode_workers.get(*place as usize);
                     worker.is_some_and(|worker| but_overloaded(worker.as_ref()))
                 };
-                let kept = taken.iter().copied().filter(unmasked);
-                kept.filter(eligible).collect()
+                let max = decode_workers.len().saturating_sub(decode_places.1.len());
+                let mut out = Vec::with_capacity(taken.len().min(max));
+                let kept = taken.iter().copied().filter(|&place| mask.unmasked(place));
+                out.extend(kept.filter(eligible));
+                out
             }
             None => taking(admits, decode_workers, decode_places, but_overloaded),
         };
