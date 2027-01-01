@@ -1,4 +1,5 @@
 mod bounds;
+mod cross_tier_namespace;
 mod shapes;
 mod zero_copy_hashes;
 

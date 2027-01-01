@@ -1180,12 +1180,6 @@ impl TierState {
             || !self.migrated_targets.is_empty()
     }
 
-    fn has_namespaces(&self) -> bool {
-        !self.namespaces.is_empty()
-            || !self.nameless_namespaces.is_empty()
-            || !self.gap_namespaces.is_empty()
-    }
-
     fn migrate_window_signal(&mut self, target: Option<u32>, target_suppressed: bool) {
         for (&hash, entry) in &self.kindless_copies {
             let total = entry.eras.last().map_or(0, |era| era.budget);
@@ -1248,33 +1242,6 @@ impl TierState {
             self.migrated_targets.remove(&(group, hash));
         }
         true
-    }
-
-    /// `namespaces` and `digests` hold only hashes in `copies`, so with no fallback parent they
-    /// answer alone.
-    fn parent_namespace(&self, hash: i64) -> Option<&Arc<CachedNamespace>> {
-        if (self.nameless_namespaces.is_empty() && self.gap_namespaces.is_empty())
-            || self.copies.contains_key(&hash)
-        {
-            self.namespaces.get(&hash)
-        } else {
-            self.gap_namespaces
-                .get(hash)
-                .or_else(|| self.nameless_namespaces.get(hash))
-        }
-    }
-
-    fn parent_digest(&self, hash: i64) -> Option<Digest32> {
-        if (self.nameless_digests.is_empty() && self.gap_digests.is_empty())
-            || self.copies.contains_key(&hash)
-        {
-            self.digests.get(&hash).copied()
-        } else {
-            self.gap_digests
-                .get(hash)
-                .or_else(|| self.nameless_digests.get(hash))
-                .copied()
-        }
     }
 
     fn add_copy(&mut self, group: u32, hash: i64, max_copies: u8, explicit: bool) {
@@ -1497,6 +1464,84 @@ impl RankState {
             });
             self.window_forwarded.clear();
         }
+    }
+
+    fn has_parent_record(&self, hash: i64) -> bool {
+        self.tiers.values().any(|state| {
+            state.copies.contains_key(&hash)
+                || state.nameless_namespaces.get(hash).is_some()
+                || state.gap_namespaces.get(hash).is_some()
+        })
+    }
+
+    fn parent_by_provenance<'a, T, K: Ord>(
+        &'a self,
+        tier: i32,
+        hash: i64,
+        live: impl Fn(&'a TierState) -> Option<T>,
+        gap: impl Fn(&'a TierState) -> Option<T>,
+        nameless: impl Fn(&'a TierState) -> Option<T>,
+        rank: impl Fn(i32, Option<&T>) -> K,
+    ) -> Option<T> {
+        if let Some(state) = self
+            .tiers
+            .get(&tier)
+            .filter(|s| s.copies.contains_key(&hash))
+        {
+            return live(state);
+        }
+        if let Some((_, value)) = self
+            .tiers
+            .iter()
+            .filter(|(&other, state)| other != tier && state.copies.contains_key(&hash))
+            .map(|(&other, state)| (other, live(state)))
+            .min_by_key(|(other, value)| rank(*other, value.as_ref()))
+        {
+            return value;
+        }
+        let fallback = |read: &dyn Fn(&'a TierState) -> Option<T>| {
+            self.tiers.get(&tier).and_then(read).or_else(|| {
+                self.tiers
+                    .iter()
+                    .filter(|(&other, _)| other != tier)
+                    .filter_map(|(&other, state)| read(state).map(|v| (other, v)))
+                    .min_by_key(|(other, val)| rank(*other, Some(val)))
+                    .map(|(_, val)| val)
+            })
+        };
+        fallback(&gap).or_else(|| fallback(&nameless))
+    }
+
+    /// Resolves `hash`'s namespace by provenance: same-tier live `copies` first (authoritative),
+    /// then other-tier live `copies`, `gap_namespaces`, and `nameless_namespaces`, preferring
+    /// explicit salts and ascending `KvCacheTier` order.
+    fn parent_namespace(&self, tier: i32, hash: i64) -> Option<&Arc<CachedNamespace>> {
+        self.parent_by_provenance(
+            tier,
+            hash,
+            |s| s.namespaces.get(&hash),
+            |s| s.gap_namespaces.get(hash),
+            |s| s.nameless_namespaces.get(hash),
+            |other, ns| {
+                (
+                    ns.map_or((true, true), |n| {
+                        (false, n.salt_inferred || n.cache_salt.is_none())
+                    }),
+                    other,
+                )
+            },
+        )
+    }
+
+    fn parent_digest(&self, tier: i32, hash: i64) -> Option<Digest32> {
+        self.parent_by_provenance(
+            tier,
+            hash,
+            |s| s.digests.get(&hash).copied(),
+            |s| s.gap_digests.get(hash).copied(),
+            |s| s.nameless_digests.get(hash).copied(),
+            |other, digest| (digest.is_none(), other),
+        )
     }
 }
 
@@ -2378,15 +2423,13 @@ impl Normalizer {
         if !window_only && main_store && !rank_state.main_shown {
             rank_state.show_main();
         }
-        let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
+        let tier_id = tier as i32;
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
-        if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-            && blocks_state.has_namespaces()
-        {
+        if namespace.lora_name.is_none() || namespace.cache_salt.is_none() {
             if let Some(parent) = stored
                 .parent_block_hash
-                .and_then(|parent| blocks_state.parent_namespace(parent.0))
+                .and_then(|parent| rank_state.parent_namespace(tier_id, parent.0))
             {
                 if namespace.lora_name.is_none() {
                     namespace.lora_name.clone_from(&parent.lora_name);
@@ -2425,6 +2468,15 @@ impl Normalizer {
                 }
             }
         }
+        let parent_unresolved = !track_copies
+            && stored
+                .parent_block_hash
+                .is_some_and(|parent| !rank_state.has_parent_record(parent.0));
+        let parent_digest = self
+            .hash_check
+            .and(stored.parent_block_hash)
+            .and_then(|parent| rank_state.parent_digest(tier_id, parent.0));
+        let blocks_state = rank_state.tiers.entry(tier_id).or_default();
         let stored_namespace = (!namespace.is_empty()).then(|| {
             Arc::new(CachedNamespace {
                 lora_name: namespace.lora_name.clone(),
@@ -2511,11 +2563,6 @@ impl Normalizer {
                 self.counts.duplicate_stores += 1;
             }
         } else {
-            let parent_unresolved = stored.parent_block_hash.is_some_and(|parent| {
-                !blocks_state.copies.contains_key(&parent.0)
-                    && blocks_state.nameless_namespaces.get(parent.0).is_none()
-                    && blocks_state.gap_namespaces.get(parent.0).is_none()
-            });
             for hash in &stored.block_hashes {
                 if blocks_state.copies.contains_key(&hash.0) {
                     continue;
@@ -2569,6 +2616,7 @@ impl Normalizer {
                 HashInput {
                     hashes: &stored.block_hashes,
                     parent: stored.parent_block_hash,
+                    parent_digest,
                     tokens: &token_ids,
                     width,
                     bigram_words: bigram_words.as_deref(),
@@ -2756,6 +2804,7 @@ impl Normalizer {
 struct HashInput<'a> {
     hashes: &'a [BlockHash],
     parent: Option<BlockHash>,
+    parent_digest: Option<Digest32>,
     tokens: &'a [u32],
     width: usize,
     bigram_words: Option<&'a [u32]>,
@@ -2774,7 +2823,7 @@ fn verify_hashes(
 ) {
     let blocks = input.hashes.len() as u64;
     let mut prior: Option<Digest32> = match input.parent {
-        Some(parent) => match records.parent_digest(parent.0) {
+        Some(_) => match input.parent_digest {
             Some(digest) => Some(digest),
             None => {
                 counts.hash_unverifiable += blocks;
