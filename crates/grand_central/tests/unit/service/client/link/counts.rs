@@ -376,6 +376,47 @@ async fn serving_bounds_track_welcome_updates_not_leader_and_older_controllers()
 }
 
 #[tokio::test(start_paused = true)]
+async fn alone_clears_pre_count_serving_window_while_established_count_keeps_bounds() {
+    use crate::service::proto::NotLeader;
+
+    // Pre-count outage: Welcome gave (0, Some(200)), session drops before first count -> alone() clears window.
+    let link = Link::idle();
+    let mut bounds = link.serving_bounds();
+    let (controller, decide) = welcomed_with_bounds(&link, WELCOME_TERM, (Some(0), Some(200)));
+    within(bounds.changed()).await.expect("welcome updates");
+    assert_eq!(*bounds.borrow_and_update(), (0, Some(200)));
+    drop((controller, decide));
+    tokio::time::sleep(GRACE - Duration::from_millis(1)).await;
+    assert_eq!(*bounds.borrow(), (0, Some(200)));
+    within(bounds.changed())
+        .await
+        .expect("alone fires at grace");
+    assert_eq!(*bounds.borrow_and_update(), (1, None));
+
+    // Established count N=2: NotLeader + outage preserves (2, Some(200)) and never triggers alone().
+    let link2 = Link::idle();
+    let mut bounds2 = link2.serving_bounds();
+    let (c2, d2) = welcomed_with_bounds(&link2, WELCOME_TERM, (Some(2), Some(200)));
+    within(bounds2.changed()).await.expect("welcome updates");
+    assert_eq!(*bounds2.borrow_and_update(), (2, Some(200)));
+    closes(&link2, || {
+        c2.send(Ok(ControllerFrame {
+            term: WELCOME_TERM,
+            gateways: Some(0),
+            serving_window: None,
+            frame: Some(controller_frame::Frame::NotLeader(NotLeader::default())),
+            ..ControllerFrame::default()
+        }))
+        .expect("session reads");
+    })
+    .await;
+    drop((c2, d2));
+    tokio::time::sleep(GRACE * 3).await;
+    assert_eq!(*bounds2.borrow(), (2, Some(200)));
+    assert_eq!(bounds2.has_changed().ok(), Some(false));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
     let link = Link::idle();
     let (controller, decide) = welcomed_under(&link, WELCOME_TERM, Some(0));

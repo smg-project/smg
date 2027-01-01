@@ -123,11 +123,19 @@ pub(crate) struct Gateways {
     stated: AtomicU32,
     window: AtomicU64,
     window_term: AtomicU64,
+    /// Serializes serving-window refreshes and tracks the last stated effective window.
+    window_refresh: Mutex<WindowState>,
     /// Counts passes that found the count or window changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
     /// The shared `HashingPush` snapshot from the sweep's last pass ([`Self::resized`]).
     resized: watch::Sender<HashingSnapshot>,
+}
+
+#[derive(Default)]
+struct WindowState {
+    term: u64,
+    stated_effective: u64,
 }
 
 #[derive(Default)]
@@ -354,6 +362,7 @@ impl Gateways {
             stated: AtomicU32::new(0),
             window: AtomicU64::new(0),
             window_term: AtomicU64::new(0),
+            window_refresh: Mutex::default(),
             passes: watch::Sender::new(0),
             resized: watch::Sender::new(HashingSnapshot::default()),
         }
@@ -387,19 +396,43 @@ impl Gateways {
     }
 
     pub(crate) fn refresh_window_for_term(&self, term: u64) {
-        if self.window_term.load(Ordering::Acquire) < term && self.refresh_window(term) {
+        if term == 0 || self.window_term.load(Ordering::Acquire) >= term {
+            return;
+        }
+        if self.refresh_window(term, false) {
             self.passes.send_modify(|passes| *passes += 1);
         }
     }
 
-    fn refresh_window(&self, term: u64) -> bool {
-        if term == 0 || term < self.window_term.load(Ordering::Acquire) {
+    pub(crate) fn refresh_window(&self, term: u64, always: bool) -> bool {
+        if term == 0 {
             return false;
+        }
+        let mut state = self.window_refresh.lock();
+        if term < state.term
+            || (!always && term == state.term)
+            || self.fence.leader_term(Instant::now()) != Some(term)
+        {
+            return false;
+        }
+        if state.term != 0 && term > state.term {
+            if let Some(workers) = &self.workers {
+                for worker in workers.get_all() {
+                    worker.clear_reported_running_window();
+                }
+            }
         }
         let raw = self.workers.as_deref().and_then(serving_window_sum);
         let raw = raw.unwrap_or(0);
-        let moved = self.window.swap(raw, Ordering::AcqRel) != raw;
-        self.window_term.fetch_max(term, Ordering::Release);
+        if self.fence.leader_term(Instant::now()) != Some(term) {
+            return false;
+        }
+        self.window.store(raw, Ordering::Release);
+        state.term = term;
+        self.window_term.store(term, Ordering::Release);
+        let effective = self.current_window();
+        let moved = state.stated_effective != effective;
+        state.stated_effective = effective;
         moved
     }
 
@@ -635,7 +668,7 @@ impl Gateways {
         // no `Hello` waits for the read or for a line.
         let term = table.led.unwrap_or(0);
         drop(table);
-        let moved = moved | self.refresh_window(term);
+        let moved = moved | self.refresh_window(term, true);
         if let Some(sizes) = self.sizes.as_ref() {
             if sizes.block_sizes_epoch() != self.resized.borrow().epoch {
                 let snap = session::hashing_snapshot(sizes, term);

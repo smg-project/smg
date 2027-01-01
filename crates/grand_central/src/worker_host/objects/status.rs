@@ -121,6 +121,9 @@ impl<G: Generation> Objects<G> {
         let _turn = self.turn.lock();
         let Some(leader) = leader else {
             self.registry.clear_all_overload_flags();
+            for worker in self.registry.get_all() {
+                worker.clear_reported_running_window();
+            }
             return;
         };
         let term = leader.term();

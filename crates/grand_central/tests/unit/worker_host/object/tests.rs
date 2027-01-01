@@ -564,6 +564,79 @@ fn a_rows_engine_id_label_is_its_objects_engine_id() {
     assert_eq!(read.labels, empty.labels);
 }
 
+#[test]
+fn grouped_dp_discovered_window_scales_while_operator_override_stays_unscaled() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        load::capacity::serving_window_sum,
+        registry::WorkerRegistry,
+        worker::{WorkerSpec, WorkerStatus as ObjectStatus},
+    };
+
+    let sum_of = |w: Arc<dyn Worker>| {
+        let reg = WorkerRegistry::<crate::worker_host::Members>::new();
+        reg.register(w);
+        serving_window_sum(&reg)
+    };
+
+    // Grouped HTTP DP worker discovered with dp_size=2 and per-replica max_num_seqs=64 -> 128.
+    let mut spec = WorkerSpec::new("http://dp-http:8000".to_owned());
+    spec.worker_type = WorkerType::Regular;
+    spec.connection_mode = ConnectionMode::Http;
+    spec.dp_size = Some(2);
+    spec.models = vec![ModelCard::new("model-a")].into();
+    spec.labels
+        .insert("max_num_seqs".to_owned(), "64".to_owned());
+    spec.labels.insert("dp_size".to_owned(), "2".to_owned());
+    let discovered_worker = <BasicWorkerBuilder>::from_spec(spec)
+        .discovered_labels(HashMap::from([
+            ("max_num_seqs".to_owned(), "64".to_owned()),
+            ("dp_size".to_owned(), "2".to_owned()),
+        ]))
+        .status(ObjectStatus::Ready)
+        .build();
+    let facts = crate::worker_host::facts(&discovered_worker, None);
+    let mut ready_row = row(facts.clone());
+    ready_row.status = WorkerStatus::Ready;
+    let rebuilt = object(&ready_row);
+    assert_eq!(sum_of(Arc::clone(&rebuilt)), Some(128));
+    // Round-trip through `facts` keeps the exact same row facts.
+    assert_eq!(crate::worker_host::facts(rebuilt.as_ref(), None), facts);
+
+    // Operator patch overriding max_num_seqs to 50 stays unscaled (50, not 100).
+    let mut patched_row = ready_row.clone();
+    patched_row
+        .facts
+        .labels
+        .insert("max_num_seqs".to_owned(), "50".to_owned());
+    let patched = object(&patched_row);
+    assert_eq!(sum_of(patched), Some(50));
+
+    // Operator override at registration time (label 50 != discovered 64) stays unscaled.
+    let mut override_spec = WorkerSpec::new("http://dp-override:8000".to_owned());
+    override_spec.worker_type = WorkerType::Regular;
+    override_spec.connection_mode = ConnectionMode::Http;
+    override_spec.dp_size = Some(2);
+    override_spec.models = vec![ModelCard::new("model-a")].into();
+    override_spec
+        .labels
+        .insert("max_num_seqs".to_owned(), "50".to_owned());
+    override_spec
+        .labels
+        .insert("dp_size".to_owned(), "2".to_owned());
+    let overridden_worker = <BasicWorkerBuilder>::from_spec(override_spec)
+        .discovered_labels(HashMap::from([
+            ("max_num_seqs".to_owned(), "64".to_owned()),
+            ("dp_size".to_owned(), "2".to_owned()),
+        ]))
+        .status(ObjectStatus::Ready)
+        .build();
+    let override_facts = crate::worker_host::facts(&overridden_worker, None);
+    let mut override_row = row(override_facts);
+    override_row.status = WorkerStatus::Ready;
+    assert_eq!(sum_of(object(&override_row)), Some(50));
+}
+
 #[cfg(feature = "in-process")]
 #[test]
 fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {

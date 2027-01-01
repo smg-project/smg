@@ -333,6 +333,7 @@ impl Shared {
         let alone = state.gateways == 0 && Arc::ptr_eq(&state.welcome, welcome);
         if alone {
             state.gateways = 1;
+            state.serving_window = None;
         }
         drop(state);
         if alone {

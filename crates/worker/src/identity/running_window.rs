@@ -300,6 +300,10 @@ impl<'a> WindowSource<'a> {
         self.0.record(load);
     }
 
+    pub(crate) fn clear(self) {
+        self.0.set(0);
+    }
+
     pub(crate) fn attach(self, bucket: &Arc<DecodeWindowBucket>) {
         self.0.attach(bucket);
     }
