@@ -527,7 +527,12 @@ impl LeastCost {
             let baseline = if bounds.least.is_finite() {
                 bounds.least
             } else {
-                0.0
+                let least = finite_bounds(costs).least;
+                if least.is_finite() {
+                    least
+                } else {
+                    0.0
+                }
             };
             for cost in costs.iter_mut() {
                 if let RowCost::OverLeast(price) = *cost {
@@ -891,6 +896,48 @@ pub fn score_costs(
     })
 }
 
+#[cold]
+#[inline(never)]
+fn finite_bounds(costs: &[RowCost]) -> CostBounds {
+    let mut bounds = CostBounds::EMPTY;
+    for &cost in costs {
+        if let RowCost::Sum(v) = cost {
+            if v.is_finite() {
+                bounds.include(v);
+            }
+        }
+    }
+    bounds
+}
+
+#[cold]
+#[inline(never)]
+fn write_non_finite_scores(out: &mut [f32], margin: CostMargin, costs: &[RowCost]) {
+    let CostBounds { least, greatest } = finite_bounds(costs);
+    if !least.is_finite() {
+        out.fill(0.0);
+        return;
+    }
+    let limit = least + margin.absolute + margin.relative * least.abs();
+    let scale = if (greatest - least).is_finite() {
+        1.0
+    } else {
+        0.5
+    };
+    let s_least = least * scale;
+    let s_span = greatest * scale - s_least;
+    for (slot, &cost) in out.iter_mut().zip(costs) {
+        let v = cost.value();
+        *slot = if !v.is_finite() {
+            0.0
+        } else if v <= limit {
+            1.0
+        } else {
+            ((1.0 - (v * scale - s_least) / s_span) as f32).min(1.0_f32.next_down())
+        };
+    }
+}
+
 fn write_cost_scores(
     out: &mut [f32],
     margin: CostMargin,
@@ -898,8 +945,12 @@ fn write_cost_scores(
     CostBounds { least, greatest }: CostBounds,
 ) -> TieBand {
     let span = greatest - least;
-    if span == 0.0 {
-        out.fill(1.0);
+    if !span.is_finite() {
+        write_non_finite_scores(out, margin, costs);
+    } else if span == 0.0 {
+        for (slot, &cost) in out.iter_mut().zip(costs) {
+            *slot = if cost.value() == least { 1.0 } else { 0.0 };
+        }
     } else {
         let limit = least + margin.absolute + margin.relative * least.abs();
         for (slot, &cost) in out.iter_mut().zip(costs) {
@@ -907,8 +958,15 @@ fn write_cost_scores(
             *slot = if cost <= limit {
                 1.0
             } else {
-                // Keep rounding to f32 from adding a row to the tie.
-                ((1.0 - (cost - least) / span) as f32).min(1.0_f32.next_down())
+                // Keep rounding to f32 from adding a row to the tie; map NaN to 0.0.
+                let score = (1.0 - (cost - least) / span) as f32;
+                if score < 1.0 {
+                    score
+                } else if score >= 1.0 {
+                    1.0_f32.next_down()
+                } else {
+                    0.0
+                }
             };
         }
     }

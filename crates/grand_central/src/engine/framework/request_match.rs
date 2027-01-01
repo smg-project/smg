@@ -1174,8 +1174,8 @@ impl Engine {
 pub(crate) struct TenantBands {
     /// Sorted by fingerprint so ids of one fingerprint are adjacent.
     named: Box<[(Tenant, Band)]>,
-    /// The words of a request that no id names, one of no tenant too, so a caller lifts no cap
-    /// by leaving its tenant out.
+    /// The words of a request that no id names, one of no tenant too: capped when `"*"` writes
+    /// `max_priority`, and uncapped (`i32::MAX`) otherwise.
     others: Band,
     header: Box<str>,
     kept: KeptName,
@@ -1221,7 +1221,7 @@ impl TenantBands {
             let own = entry.priority.or(every_other.priority);
             Band {
                 own: own.unwrap_or(priority.default),
-                cap: entry.cap(&every_other, priority.default),
+                cap: entry.cap(&every_other).unwrap_or(i32::MAX),
             }
         };
         // An entry that states no priority only lists its tenant: it reads `"*"`'s words.

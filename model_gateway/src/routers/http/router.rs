@@ -1972,6 +1972,12 @@ impl Router {
         inputs: PlacementInputs<'_>,
         scope: Option<&InferencePoolScope>,
     ) -> Result<placement::Placed, Response> {
+        let _pool_hold = placement::arm_pool_hold(
+            inputs.hold,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::HttpRegular,
+        );
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if let Some(pool) = scope {

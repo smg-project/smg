@@ -3947,3 +3947,46 @@ async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
     assert_eq!(taken.load(Ordering::SeqCst), 0);
     assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() {
+    const MODEL: &str = "transcription-pool-hold";
+    let worker = worker_of("http://127.0.0.1:9721", MODEL);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
+    let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
+    router.policy_registry.set_engine(engine);
+    router.policy_registry.single_pool_holds().set_enabled(true);
+    let own = placement::OwnPlacer(Some(engine));
+
+    let full = router
+        .select_transcription_worker(own, None, MODEL, PlacementInputs::default(), None)
+        .expect("first transcription request fills pool")
+        .into_guard(None);
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
+
+    let hold = placement::RequestHold::default();
+    let second = router.select_transcription_worker(
+        own,
+        None,
+        MODEL,
+        PlacementInputs {
+            hold: Some(&hold),
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(second.is_err());
+    assert!(hold.waits());
+    assert_eq!(
+        router.policy_registry.single_pool_holds().tracked(),
+        (1, 1),
+        "select_transcription_worker must arm SinglePoolHold while waiting"
+    );
+    assert!(router
+        .policy_registry
+        .single_pool_holds()
+        .has_other(MODEL, RoutingPool::GrpcPipelineRegular));
+    drop((hold, full));
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
+}
