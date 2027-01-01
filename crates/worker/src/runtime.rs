@@ -412,23 +412,23 @@ const OVERFLOW_LOAD_WATCH_WINDOW: u32 = 30;
 const OVERFLOW_LOAD_WATCH_ANY: u64 = OVERFLOW_LOAD_WATCH_ANCHORED | OVERFLOW_LOAD_WATCH_FALLBACK;
 pub(crate) const MAX_WATCHER_THRESHOLDS: usize = 10;
 
-pub(crate) fn encode_overflow_load_watch(thresholds: &[u32]) -> u64 {
+fn encode_overflow_load_watch_with(visit: impl Fn(&mut dyn FnMut(u32))) -> u64 {
     let mut anchor = 0u32;
-    for &t in thresholds {
+    visit(&mut |t| {
         if t > anchor {
             anchor = t;
         }
-    }
+    });
     if anchor == 0 {
         return OVERFLOW_LOAD_WATCH_NONE;
     }
     if anchor <= OVERFLOW_LOAD_WATCH_DIRECT_MAX {
         let mut mask = 0u64;
-        for &t in thresholds {
+        visit(&mut |t| {
             if t != 0 {
                 mask |= 1u64 << t;
             }
-        }
+        });
         return mask;
     }
     if anchor > u32::from(u16::MAX) {
@@ -436,9 +436,9 @@ pub(crate) fn encode_overflow_load_watch(thresholds: &[u32]) -> u64 {
     }
     let mut window = 0u64;
     let mut outlier = 0u32;
-    for &t in thresholds {
+    visit(&mut |t| {
         if t == 0 {
-            continue;
+            return;
         }
         let delta = anchor - t;
         if delta < OVERFLOW_LOAD_WATCH_WINDOW {
@@ -446,21 +446,28 @@ pub(crate) fn encode_overflow_load_watch(thresholds: &[u32]) -> u64 {
         } else if t > outlier {
             outlier = t;
         }
-    }
+    });
     let mut fallback = 0u64;
     if outlier != 0 {
-        for &t in thresholds {
+        visit(&mut |t| {
             if t != 0 && t < outlier {
                 fallback = OVERFLOW_LOAD_WATCH_FALLBACK;
-                break;
             }
-        }
+        });
     }
     OVERFLOW_LOAD_WATCH_ANCHORED
         | (u64::from(anchor) << 47)
         | (u64::from(outlier) << 31)
         | window
         | fallback
+}
+
+pub(crate) fn encode_overflow_load_watch(thresholds: &[u32]) -> u64 {
+    encode_overflow_load_watch_with(|f| {
+        for &t in thresholds {
+            f(t);
+        }
+    })
 }
 
 #[inline]
@@ -2319,22 +2326,14 @@ impl WorkerRuntime {
     }
 
     fn store_overflow_load_watch(watch: &AtomicU64, watchers: &[OverflowLoadWatcher]) {
-        if watchers.is_empty() {
-            watch.store(OVERFLOW_LOAD_WATCH_NONE, Ordering::SeqCst);
-            return;
-        }
-        if watchers.len() == 1 {
-            watch.store(
-                encode_overflow_load_watch(watchers[0].as_slice()),
-                Ordering::SeqCst,
-            );
-            return;
-        }
-        let mut all = Vec::with_capacity(watchers.len() * 2);
-        for entry in watchers {
-            all.extend_from_slice(entry.as_slice());
-        }
-        watch.store(encode_overflow_load_watch(&all), Ordering::SeqCst);
+        let mask = encode_overflow_load_watch_with(|f| {
+            for entry in watchers {
+                for &t in entry.as_slice() {
+                    f(t);
+                }
+            }
+        });
+        watch.store(mask, Ordering::SeqCst);
     }
 
     #[inline(always)]
@@ -2358,10 +2357,12 @@ impl WorkerRuntime {
         let mut extra = Vec::new();
         {
             let mut watchers = self.overflow_load_watchers.lock();
+            let mut pruned = false;
             let mut i = 0;
             while i < watchers.len() {
                 let Some(inner) = watchers[i].inner.upgrade() else {
                     watchers.swap_remove(i);
+                    pruned = true;
                     continue;
                 };
                 let idx = watchers[i].index as usize;
@@ -2375,7 +2376,9 @@ impl WorkerRuntime {
                 }
                 i += 1;
             }
-            Self::store_overflow_load_watch(&self.overflow_load_watch, &watchers);
+            if pruned {
+                Self::store_overflow_load_watch(&self.overflow_load_watch, &watchers);
+            }
         }
         for (inner, idx) in inline[..n].iter().flatten().chain(&extra) {
             inner.on_worker_load_changed(*idx, self);
