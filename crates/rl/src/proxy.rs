@@ -1,7 +1,7 @@
 //! Verbatim proxy of one engine-native route to one worker.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -403,7 +403,8 @@ async fn call_over_engine_connection(
     let timeout = Duration::from_secs(state.config.control_timeout_secs);
     let started = Instant::now();
     let mut flush = FlushGuard::arm(collector, worker);
-    let replies = calls.call(&req.path, body, timeout).await;
+    let mut ok = None;
+    let replies = calls.call_ranks(&req.path, body, timeout, &mut ok).await;
     let elapsed = started.elapsed();
     let replies = match replies {
         Ok(replies) => replies,
@@ -441,7 +442,17 @@ async fn call_over_engine_connection(
         body_truncated: false,
     };
     if !outcome.is_success() || outcome.body["success"] == false {
-        flush.disarm();
+        let rs = ok.as_deref().unwrap_or(&[]);
+        if rs.is_empty() || (worker.is_dp_aware && !rs.contains(&None)) {
+            if let Some(c) = collector.filter(|_| !rs.is_empty()) {
+                let mut urls = state.view.dp_rank_urls(&worker.base_url);
+                urls.extend((!urls.contains(&worker.url)).then(|| worker.url.clone()));
+                urls.retain(|u| rs.contains(&u.rsplit_once('@').and_then(|p| p.1.parse().ok())));
+                let mut keys = c.keys.lock().unwrap_or_else(PoisonError::into_inner);
+                keys.extend(urls.into_iter().map(|u| (worker.id.clone(), u, None)));
+            }
+            flush.disarm();
+        }
     }
     record_control_call(
         op,

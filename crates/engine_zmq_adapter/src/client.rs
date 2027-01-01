@@ -1875,8 +1875,9 @@ impl ZmqEngineClient {
         method: &str,
         args: Vec<OpaqueValue>,
         wait: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
     ) -> Result<Vec<(bool, String)>, tonic::Status> {
-        match &self.backend {
+        let all = match &self.backend {
             ZmqBackend::Sglang(client) => control_on_every_rank(client, method, args, wait).await,
             ZmqBackend::TokenSpeed(client) => {
                 if !self.tokenspeed_wire_carries_control_calls() {
@@ -1889,9 +1890,13 @@ impl ZmqEngineClient {
                 control_on_every_rank(client, method, args, wait).await
             }
             ZmqBackend::Vllm(_) | ZmqBackend::Trtllm(_) => {
-                Err(only_on(rpc, "an SGLang or TokenSpeed ZMQ backend"))
+                return Err(only_on(rpc, "an SGLang or TokenSpeed ZMQ backend"));
             }
-        }
+        };
+        let pairs = self.engines().iter().zip(&all);
+        let hit = pairs.filter(|(_, o)| matches!(o, Ok((true, _))));
+        *ok = Some(hit.map(|(e, _)| self.routing_rank_of(e)).collect());
+        all.into_iter().collect()
     }
 
     /// Flush the scheduler's cache on every rank, at once when idle or after waiting up to a
@@ -1901,12 +1906,23 @@ impl ZmqEngineClient {
         timeout_s: f32,
         wait: Duration,
     ) -> Result<(bool, String), tonic::Status> {
+        self.flush_cache_ranks(timeout_s, wait, &mut None).await
+    }
+
+    /// [`Self::flush_cache_control`], recording confirmed DP ranks into `ok`.
+    pub async fn flush_cache_ranks(
+        &self,
+        timeout_s: f32,
+        wait: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
+    ) -> Result<(bool, String), tonic::Status> {
         let results = self
             .control_calls(
                 "FlushCache",
                 "flush_cache",
                 vec![OpaqueValue::F64(f64::from(timeout_s))],
                 wait,
+                ok,
             )
             .await?;
         Ok(aggregate_control(&results, "Cache flushed successfully"))
@@ -1933,7 +1949,8 @@ impl ZmqEngineClient {
                 "Stop profiling succeeded",
             ),
         };
-        let results = self.control_calls(rpc, method, args, wait).await?;
+        let mut no = None;
+        let results = self.control_calls(rpc, method, args, wait, &mut no).await?;
         Ok(aggregate_control(&results, ok_message))
     }
 
@@ -1944,6 +1961,17 @@ impl ZmqEngineClient {
         method: &str,
         body: Option<serde_json::Value>,
         wait: Duration,
+    ) -> Result<Vec<(bool, String)>, tonic::Status> {
+        self.rl_control_ranks(method, body, wait, &mut None).await
+    }
+
+    /// [`Self::rl_control_call`], recording confirmed DP ranks into `ok`.
+    pub async fn rl_control_ranks(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        wait: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
     ) -> Result<Vec<(bool, String)>, tonic::Status> {
         if !matches!(&self.backend, ZmqBackend::TokenSpeed(_)) {
             return Err(tonic::Status::unimplemented(format!(
@@ -1957,7 +1985,7 @@ impl ZmqEngineClient {
             )));
         }
         let args = body.map(json_to_msgpack).into_iter().collect();
-        self.control_calls(method, method, args, wait).await
+        self.control_calls(method, method, args, wait, ok).await
     }
 
     /// Local liveness: false once the connection observed `ENGINE_CORE_DEAD` or a transport
@@ -2433,6 +2461,13 @@ impl ZmqEngineClient {
         self.meta.tokenspeed.ranks.rank_of_index(engine_index)
     }
 
+    fn routing_rank_of(&self, e: &ConnectedEngine) -> Option<usize> {
+        let d = e.ready_response.data_parallel_rank;
+        let hit = |h: &_| std::ptr::eq(h, &e.ready_response).then_some(d);
+        let r = Option::and_then(e.engine_id.engine_index(), |i| self.rank_of_engine(i));
+        usize::try_from(r.or_else(|| self.ready_response_for_rank(d).and_then(hit))?).ok()
+    }
+
     fn observed_from(
         &self,
         obs: &[(u32, EngineLoad, std::time::Instant)],
@@ -2722,15 +2757,14 @@ async fn control_on_every_rank<P: EngineProtocol>(
     method: &str,
     args: Vec<OpaqueValue>,
     wait: Duration,
-) -> Result<Vec<(bool, String)>, tonic::Status> {
+) -> Vec<Result<(bool, String), tonic::Status>> {
     let calls = client
         .engines()
         .iter()
         .map(|engine| client.call_utility(&engine.engine_id, method, args.clone(), wait));
-    let replies = futures::future::try_join_all(calls)
-        .await
-        .map_err(utility_status)?;
-    Ok(replies.iter().map(control_outcome).collect())
+    let replies = futures::future::join_all(calls).await;
+    let map = |r: Result<_, _>| r.map(|v| control_outcome(&v)).map_err(utility_status);
+    replies.into_iter().map(map).collect()
 }
 
 /// Enqueue hints on the worker's input FIFO before the parent's generation.
@@ -5552,16 +5586,127 @@ mod tests {
     async fn an_rl_operation_on_a_wire_without_control_calls_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let client = tokenspeed_ranks(&dir.path().join("n"), vec![default_ready_response()]).await;
+        let mut ok = None;
         let error = client
-            .rl_control_call("pause_generation", None, Duration::from_secs(1))
+            .rl_control_ranks("pause_generation", None, Duration::from_secs(1), &mut ok)
             .await
             .expect_err("refused");
         assert_eq!(error.code(), Code::Unimplemented);
+        assert!(ok.is_none());
         assert!(
             error.message().contains("declares no control reply"),
             "{}",
             error.message()
         );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_control_calls_ranks_reports_handshake_ranks_on_partial_failure_and_timeout()
+    {
+        async fn answer(engines: &mut [MockEngine], replies: [Option<(bool, Option<&str>)>; 2]) {
+            use engine_zmq_client::{
+                codec::{decode_msgpack, encode_msgpack},
+                protocol::{control::ControlReplySlim, tokenspeed::request::TokenSpeedRequestType},
+            };
+
+            let ids: Vec<i64> = futures::future::join_all(engines.iter_mut().map(|e| async move {
+                let frames = e.recv_request().await.unwrap();
+                assert_eq!(
+                    TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+                    Some(TokenSpeedRequestType::Control)
+                );
+                let (call_id, _, _): (i64, String, Vec<OpaqueValue>) =
+                    decode_msgpack(frames[1].as_ref()).unwrap();
+                call_id
+            }))
+            .await;
+            for (idx, ((e, call_id), reply)) in engines.iter_mut().zip(ids).zip(replies).enumerate()
+            {
+                if let Some((success, message)) = reply {
+                    let wire = ControlReplySlim {
+                        call_id,
+                        success,
+                        message: message.map(str::to_string),
+                        engine_index: idx as u32,
+                    };
+                    e.send_output(vec![bytes::Bytes::from(encode_msgpack(&wire).unwrap())])
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = |dp_rank: u32| EngineCoreReadyResponse {
+            data_parallel_rank: dp_rank,
+            positional_layouts: BTreeMap::from([(
+                "ControlReplySlim".to_string(),
+                ["call_id", "success", "message", "engine_index"]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )]),
+            ..default_ready_response()
+        };
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &input,
+                &output,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all([
+                connect_to_frontend(&hs, EngineId::from_engine_index(0), ready(1)),
+                connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(0)),
+            ]),
+        );
+        let client = client.expect("adapter connect");
+        let mut engines: Vec<MockEngine> = engines.into_iter().map(Result::unwrap).collect();
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.flush_cache_ranks(0.0, Duration::from_secs(5), &mut ok),
+            answer(&mut engines, [Some((true, None)), Some((true, None))]),
+        );
+        assert!(res.unwrap().0);
+        assert_eq!(ok, Some(vec![Some(1), Some(0)]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.flush_cache_ranks(0.0, Duration::from_secs(5), &mut ok),
+            answer(
+                &mut engines,
+                [Some((true, None)), Some((false, Some("rank 0 busy")))]
+            ),
+        );
+        let (success, msg) = res.unwrap();
+        assert!(!success && msg.contains("rank 0 busy"));
+        assert_eq!(ok, Some(vec![Some(1)]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.rl_control_ranks("flush_cache", None, Duration::from_millis(250), &mut ok),
+            answer(&mut engines, [None, Some((true, None))]),
+        );
+        assert_eq!(res.unwrap_err().code(), Code::DeadlineExceeded);
+        assert_eq!(ok, Some(vec![Some(0)]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.rl_control_ranks("flush_cache", None, Duration::from_secs(5), &mut ok),
+            answer(
+                &mut engines,
+                [Some((false, Some("e1"))), Some((false, Some("e0")))]
+            ),
+        );
+        assert_eq!(res.unwrap().iter().filter(|(ok, _)| *ok).count(), 0);
+        assert_eq!(ok, Some(vec![]));
     }
 
     #[tokio::test]

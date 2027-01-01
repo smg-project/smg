@@ -75,7 +75,7 @@ impl RlState {
 /// Collects flush keys from dispatched calls and spawns cleanup on drop if cancelled mid-flight.
 pub(crate) struct FlushCollector<'a> {
     state: &'a RlState,
-    keys: Mutex<Vec<FlushKey>>,
+    pub(crate) keys: Mutex<Vec<FlushKey>>,
     handle: Option<Handle>,
 }
 

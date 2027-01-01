@@ -35,6 +35,9 @@ pub(crate) type ConnectionSlot = Weak<ArcSwap<ConnectionCell>>;
 /// cached reports.
 pub type LoadRecordStream =
     Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
+/// Confirmed DP ranks (`None` entry for an unattributed rank) and admin RPC outcome aliases.
+pub type RankSet = Option<Vec<Option<usize>>>;
+pub type AdminResult = Result<AdminAnswer, tonic::Status>;
 
 /// Compatible replacements adopt the slot so a probe from either worker can retire its observed
 /// generation; the rank workers of one ZMQ engine group share one cache.
@@ -154,6 +157,11 @@ pub trait EngineConnection: Any + Send + Sync {
 
     /// Flush the engine's KV cache; `timeout_s` is the wait the engine is asked to honor.
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status>;
+
+    /// Like [`Self::flush_cache`], recording confirmed DP ranks into `ok` when supported.
+    async fn flush_cache_ranks(&self, t: f32, _ok: &mut RankSet) -> AdminResult {
+        self.flush_cache(t).await
+    }
 
     /// Start a profiling run on the engine with the worker's `options`.
     async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status>;
