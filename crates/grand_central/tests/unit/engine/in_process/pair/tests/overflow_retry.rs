@@ -332,52 +332,55 @@ async fn a_retry_counts_a_send_its_loads_estimate_once() {
 
 #[tokio::test]
 async fn a_retired_pair_retries_on_a_live_interior_generation() {
-    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 1, 33);
+    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 2, 33);
     let now = Instant::now();
     for worker in bed.host.decodes.iter() {
         bed.monitor.apply_pushed_load(worker, 0, &load(800, 0), now);
     }
     bed.monitor
         .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[1], 0, &load(900, 0), now);
     bed.monitor.flush_pushed_for_test();
     let gen1 = bed.monitor.load_snapshot();
 
     let gen2 = bed.publish(900, &[]);
     let gen3 = bed.publish(800, &[]);
-    let gen4 = {
+    // Interior gen4 flips target eligibility to prefill-1; gen5 flips it back to prefill-0.
+    let push_prefills = |p0: u16, p1: u16| {
         bed.monitor
-            .apply_pushed_load(&bed.host.prefills[0], 0, &load(150, 0), now);
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(p0, 0), now);
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[1], 0, &load(p1, 0), now);
         bed.monitor.flush_pushed_for_test();
         bed.monitor.load_snapshot()
     };
-    let gen5 = {
-        bed.monitor
-            .apply_pushed_load(&bed.host.prefills[0], 0, &load(200, 0), now);
-        bed.monitor.flush_pushed_for_test();
-        bed.monitor.load_snapshot()
-    };
+    let gen4 = push_prefills(900, 150);
+    let gen5 = push_prefills(100, 900);
 
+    let prefills = bed.index(PairSide::Prefill);
     let decodes = bed.index(PairSide::Decode);
     for loads in [&gen1, &gen3, &gen5, &gen4] {
         assert!(decodes
             .snapshot_for(&bed.host.decodes, Some(loads))
             .is_some());
     }
-    let _gen6 = {
-        bed.monitor
-            .apply_pushed_load(&bed.host.prefills[0], 0, &load(250, 0), now);
-        bed.monitor.flush_pushed_for_test();
-        bed.monitor.load_snapshot()
-    };
+    assert!(prefills
+        .snapshot_for(&bed.host.prefills, Some(&gen4))
+        .is_some());
+    let _gen6 = push_prefills(250, 900);
     drop((gen3, gen5));
 
+    // Hold prefill's update lock so gen5 (changing prefills) is rejected on prefills; retry must
+    // select live interior gen4 (covered on both pools) and overflow specifically to prefill-1.
+    let _prefill_lock = prefills.lock_update_for_test();
     let decision = bed.decide(&gen2, None, now);
     assert_eq!(
         taken(&decision),
-        (Some(PairSide::Prefill), 0),
-        "retry must advance from gen2 to live interior gen4 instead of falling back at probe 32"
+        (Some(PairSide::Prefill), 1),
+        "retry must decide on live interior gen4 (prefill-1) rather than gen5 (prefill-0) or fallback"
     );
-    drop((gen1, gen4));
+    drop((_prefill_lock, gen1, gen4));
 }
 
 #[tokio::test]
@@ -426,38 +429,44 @@ async fn an_unpolled_feed_keeps_a_covered_interior_match_when_sources_are_full()
 
 #[tokio::test]
 async fn a_retired_pair_retries_on_the_newest_mutually_usable_generation() {
-    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 1, 33);
+    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 2, 33);
     let now = Instant::now();
     for worker in bed.host.decodes.iter() {
         bed.monitor.apply_pushed_load(worker, 0, &load(800, 0), now);
     }
     bed.monitor
         .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[1], 0, &load(900, 0), now);
     bed.monitor.flush_pushed_for_test();
     let gen1 = bed.monitor.load_snapshot();
 
-    let gen2 = bed.publish(800, &[load(120, 0)]);
-    let gen3 = bed.publish(900, &[load(140, 0)]);
-    let gen4 = bed.publish(800, &[load(160, 0)]);
+    // Only gen2 makes prefill-1 eligible; gen3 is skipped by decode and gen4 favors prefill-0.
+    let gen2 = bed.publish(800, &[load(900, 0), load(120, 0)]);
+    let gen3 = bed.publish(900, &[load(140, 0), load(900, 0)]);
+    let gen4 = bed.publish(800, &[load(160, 0), load(900, 0)]);
 
     let prefills = bed.index(PairSide::Prefill);
     let decodes = bed.index(PairSide::Decode);
-    for g in [&gen2, &gen3, &gen4] {
+    for g in [&gen2, &gen3] {
         assert!(prefills.snapshot_for(&bed.host.prefills, Some(g)).is_some());
     }
     for g in [&gen2, &gen4] {
         assert!(decodes.snapshot_for(&bed.host.decodes, Some(g)).is_some());
     }
-    let _gen5 = bed.publish(800, &[load(180, 0)]);
+    let _gen5 = bed.publish(800, &[load(180, 0), load(900, 0)]);
     drop(gen4);
 
+    // Hold prefill's update lock so gen4 (changing prefills) is blocked on prefills; retry must
+    // skip gen4 and decode-retired gen3 and decide on mutually usable gen2 (prefill-1).
+    let _prefill_lock = prefills.lock_update_for_test();
     let decision = bed.decide(&gen1, None, now);
     assert_eq!(
         taken(&decision),
-        (Some(PairSide::Prefill), 0),
-        "retry must pick mutually usable gen2 instead of decode-skipped gen3"
+        (Some(PairSide::Prefill), 1),
+        "retry must decide on mutually usable gen2 (prefill-1) instead of gen4 or decode-skipped gen3"
     );
-    drop((gen1, gen2, gen3));
+    drop((_prefill_lock, gen1, gen2, gen3));
 }
 
 #[tokio::test]
