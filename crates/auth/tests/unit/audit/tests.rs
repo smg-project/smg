@@ -266,6 +266,41 @@ fn test_sanitize_for_log_truncation() {
 }
 
 #[test]
+fn test_sanitize_for_log_multibyte_utf8_truncates_by_char_count() {
+    // 500 3-byte UTF-8 chars (1,500 bytes, <= 1,024 chars) must not be falsely truncated.
+    let cjk_500 = "日".repeat(500);
+    assert_eq!(sanitize_for_log(&cjk_500), cjk_500);
+
+    // 400 4-byte UTF-8 chars (1,600 bytes, <= 1,024 chars) must not be falsely truncated.
+    let emoji_400 = "🚀".repeat(400);
+    assert_eq!(sanitize_for_log(&emoji_400), emoji_400);
+
+    // Exact 1,024-char boundary (ASCII and multi-byte) is kept intact without truncation suffix.
+    let ascii_exact = "a".repeat(MAX_SANITIZED_LENGTH);
+    assert_eq!(sanitize_for_log(&ascii_exact), ascii_exact);
+    let cjk_exact = "日".repeat(MAX_SANITIZED_LENGTH);
+    assert_eq!(sanitize_for_log(&cjk_exact), cjk_exact);
+
+    // 1,025 chars keeps the first 1,024 chars and appends the truncation marker.
+    let cjk_over = "日".repeat(MAX_SANITIZED_LENGTH + 1);
+    assert_eq!(
+        sanitize_for_log(&cjk_over),
+        format!("{cjk_exact}...[TRUNCATED]")
+    );
+    let ascii_over = "a".repeat(MAX_SANITIZED_LENGTH + 1);
+    assert_eq!(
+        sanitize_for_log(&ascii_over),
+        format!("{ascii_exact}...[TRUNCATED]")
+    );
+
+    // Control characters and tabs escape identically via direct write!.
+    assert_eq!(
+        sanitize_for_log("a\tb\x00\x1b\u{0085}"),
+        "a\\tb\\x00\\x1b\\x85"
+    );
+}
+
+#[test]
 fn test_audit_event_sanitizes_inputs() {
     let ctx = AuditContext::new(
         "user\ninjected",
