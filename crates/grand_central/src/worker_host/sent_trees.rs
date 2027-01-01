@@ -4,19 +4,22 @@
 //! than its models (`Held::tell_a_list_left`).
 
 use std::{
-    collections::HashMap,
     mem,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{self, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use kv_index::{TenantId, TokenTree};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use crate::document::AppliedSpec;
+
+type ModelMap = FxHashMap<Arc<str>, Arc<TokenTree>>;
 
 struct Kept {
     tree: Arc<TokenTree>,
@@ -25,7 +28,7 @@ struct Kept {
 
 #[derive(Default)]
 struct Standing {
-    models: HashMap<Box<str>, Kept>,
+    models: FxHashMap<Arc<str>, Kept>,
     left: Vec<TenantId>,
     retired: Vec<Arc<TokenTree>>,
 }
@@ -33,6 +36,8 @@ struct Standing {
 #[derive(Default)]
 pub(crate) struct SentTrees {
     standing: Mutex<Standing>,
+    /// Wait-free read mirror of `standing.models`, replaced under `standing`.
+    models_read: ArcSwap<ModelMap>,
     passing: Arc<AtomicBool>,
     generation: AtomicU64,
     copies: OnceLock<Arc<SentTrees>>,
@@ -43,16 +48,25 @@ impl SentTrees {
     pub(crate) const PAGE: usize = 2;
 
     pub(crate) fn token_tree(&self, model: &str) -> Arc<TokenTree> {
+        if let Some(tree) = self.models_read.load().get(model) {
+            return Arc::clone(tree);
+        }
         let mut standing = self.standing.lock();
         if let Some(kept) = standing.models.get(model) {
             return Arc::clone(&kept.tree);
         }
         let tree = Arc::new(TokenTree::with_config(Self::PAGE, Default::default()));
+        let key: Arc<str> = Arc::from(model);
         let kept = Kept {
             tree: Arc::clone(&tree),
             met: Instant::now(),
         };
-        standing.models.insert(model.into(), kept);
+        standing.models.insert(Arc::clone(&key), kept);
+        let current = self.models_read.load();
+        let mut next = (**current).clone();
+        next.insert(key, Arc::clone(&tree));
+        drop(current);
+        self.models_read.store(Arc::new(next));
         tree
     }
 
@@ -104,24 +118,49 @@ impl SentTrees {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Caller holds `standing`.
+    /// Caller holds `standing`; clears `models_read` ahead of `generation`'s release bump.
     fn retire(&self, s: &mut Standing) {
+        self.models_read.store(Arc::default());
+        self.retire_standing(s);
+    }
+
+    fn retire_standing(&self, s: &mut Standing) {
         s.left.clear();
         let old = mem::take(&mut s.models);
         s.retired.extend(old.into_values().map(|kept| kept.tree));
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// Read `still_in_force` while holding `standing`: `token_tree` takes the same lock, so a
-    /// newer world's copy decisions cannot add a tree between the check and the retire.
+    /// Swap `models_read` empty under `standing` before `still_in_force` so hits serialize on
+    /// `standing`; restores `prev` on false/unwind (weak memory models need `SeqCst` world stores).
     fn retire_if_unused(&self, still_in_force: impl FnOnce() -> bool) -> Option<Pass> {
+        struct Restore<'a>(&'a ArcSwap<ModelMap>, Option<Arc<ModelMap>>);
+        impl Restore<'_> {
+            fn commit(mut self, retire: impl FnOnce()) {
+                if let Some(prev) = self.1.take() {
+                    retire();
+                    drop(prev);
+                }
+            }
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(prev) = self.1.take() {
+                    self.0.store(prev);
+                }
+            }
+        }
+
         let mut s = self.standing.lock();
+        let guard = Restore(
+            &self.models_read,
+            (!s.models.is_empty()).then(|| self.models_read.swap(Arc::default())),
+        );
+        atomic::fence(Ordering::SeqCst);
         if !still_in_force() {
             return None;
         }
-        if !s.models.is_empty() {
-            self.retire(&mut s);
-        }
+        guard.commit(|| self.retire_standing(&mut s));
         if self.passing.load(Ordering::Acquire) {
             return None;
         }

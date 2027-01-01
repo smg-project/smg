@@ -4521,8 +4521,8 @@ impl Admitted {
                 RetireStaffed::Asked(asked) => !asked.contains(&entry.load_limits.number()),
             };
             if defer && entry.load_limits.was_staffed() {
-                // Kept for the sweep: take its ended listings now, or a request reusing the room
-                // before then drops their host wakers in `List::list_as` under `shard.listed`.
+                // Kept for the next sweep. A join runs none (a sweep drained it above), so drain
+                // ended listings now: their wakers drop with the deferred drops, outside `kept`.
                 entry.load_limits.sweep_put_out(deferred_listings, false);
             } else {
                 candidates.push(idx);

@@ -20,6 +20,18 @@ pub(crate) fn is_upstream_answer(response: &Response) -> bool {
     response.extensions().get::<UpstreamAnswer>().is_some()
 }
 
+/// Marks a disaggregated failure on the prefill side before decode was contacted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UncontactedDecode;
+
+pub(crate) fn mark_uncontacted_decode(response: &mut Response) {
+    response.extensions_mut().insert(UncontactedDecode);
+}
+
+pub(crate) fn is_uncontacted_decode(response: &Response) -> bool {
+    response.extensions().get::<UncontactedDecode>().is_some()
+}
+
 /// The route's 502 for an over-limit worker body bears no [`UpstreamAnswer`] mark and is known by
 /// this code.
 pub(crate) const WORKER_BODY_TOO_LARGE: &str = "upstream_response_too_large";
