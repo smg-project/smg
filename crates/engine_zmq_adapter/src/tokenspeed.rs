@@ -19,6 +19,7 @@ use engine_zmq_client::{
             sampling::SamplingParams as TokenSpeedSamplingParams,
             TokenSpeedProtocol,
         },
+        EngineProtocol,
     },
     ConnectedEngine, EngineId,
 };
@@ -248,7 +249,7 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             .finish_reason
             .as_deref()
             .map(|reason| (normalize_finish_reason(reason).to_string(), None));
-        let timing = output.request_timing;
+        let timing = Option::filter(output.request_timing, |_| self.prefill_sample.is_none());
         // The columns TokenSpeed shares with the other slim wires (counts,
         // sampled and ranked logprobs, prompt logprobs) are mapped once for
         // all of them.
@@ -260,13 +261,10 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             &mut self.pending,
             &mut self.input_logprobs_emitted,
         );
-        if self.prefill_sample.is_none() {
-            if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
-                let state = &self.state;
-                let computed = state.prompt_tokens.saturating_sub(state.cached_tokens);
-                let at = self.output_window().map_or_else(Instant::now, |w| w.1);
-                self.prefill_sample = Some(Some((computed, prefill, tail, at)));
-            }
+        if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
+            let computed = u32::saturating_sub(self.state.prompt_tokens, self.state.cached_tokens);
+            let at = self.output_window().map_or_else(Instant::now, |w| w.1);
+            self.prefill_sample = Some(Some((computed, prefill, tail, at)));
         }
         Ok(response)
     }
@@ -582,12 +580,11 @@ impl LogprobColumns {
     pub(crate) fn of(engines: &[ConnectedEngine]) -> (Self, SlimOutputLayout) {
         let layouts: Vec<SlimOutputLayout> = engines
             .iter()
-            .map(|engine| SlimOutputLayout::declared(&engine.ready_response.positional_layouts))
+            .map(|engine| TokenSpeedProtocol::read_layout(&engine.ready_response))
             .collect();
-        let shared = SlimOutputLayout::shared(&layouts);
-        let prompt = shared.carries_prompt_logprobs();
-        let top = shared.carries_top_logprobs();
-        (Self { prompt, top }, shared)
+        let s = TokenSpeedProtocol::shared_layout(&layouts);
+        let (prompt, top) = (s.carries_prompt_logprobs(), s.carries_top_logprobs());
+        (Self { prompt, top }, s)
     }
 }
 
