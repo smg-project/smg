@@ -9,8 +9,8 @@ The gateway and a controller keep it differently on main.
 
 - **At start.**
   The gateway takes steps 1 to 3 of section 8.1's start.
-  In single-router regular mode it hands its regular single lists for the load limits (step 4).
-  It hands no pair, encoder, multi-router (IGW) or warm-up list yet (IGW turns on via `--enable-igw`, discovery, or `--grand-central-address` outside providers and native SGLang EPD).
+  In single-router regular and multi-router (IGW) modes it hands an unambiguous model's regular single list for the load limits (step 4).
+  It hands no pair, encoder or warm-up list yet.
   A controller takes step 3 alone: its holder lends each role's list with its cell (section 4.1).
   Its store builds one engine object at its start, with no hand-over but the index of cache events the controller lends it (section 4.6), and puts each document it applies in force on it (section 10.2).
 

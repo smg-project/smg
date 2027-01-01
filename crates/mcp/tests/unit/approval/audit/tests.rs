@@ -174,3 +174,63 @@ fn test_for_request_with_zero_limit() {
     let entries = log.for_request("req-1", Some(0));
     assert!(entries.is_empty());
 }
+
+#[test]
+fn test_audit_log_zero_capacity_retains_nothing() {
+    let log = AuditLog::with_capacity(0);
+    let tenant = TenantId::new("test");
+    let name = QualifiedToolName::new("server", "tool");
+
+    log.record(AuditEntry::new(
+        tenant.clone(),
+        Arc::from("req-direct"),
+        Arc::from("server"),
+        Arc::from("tool"),
+        DecisionResult::Approved,
+        DecisionSource::PolicyEngine,
+    ));
+    log.record_decision(
+        &name,
+        &tenant,
+        "req-decision",
+        DecisionResult::Denied {
+            reason: "blocked".into(),
+        },
+        DecisionSource::RuleMatch,
+    );
+
+    assert_eq!(log.len(), 0);
+    assert!(log.is_empty());
+    assert!(log.recent(10).is_empty());
+    assert!(log.for_tenant(&tenant, 10).is_empty());
+    assert!(log.for_request("req-direct", None).is_empty());
+    assert!(log.for_request("req-decision", None).is_empty());
+}
+
+#[test]
+fn test_audit_log_capacity_one_keeps_only_latest_entry() {
+    let log = AuditLog::with_capacity(1);
+    let tenant = TenantId::new("test");
+    let name = QualifiedToolName::new("server", "tool");
+
+    log.record_decision(
+        &name,
+        &tenant,
+        "req-1",
+        DecisionResult::Approved,
+        DecisionSource::PolicyEngine,
+    );
+    log.record_decision(
+        &name,
+        &tenant,
+        "req-2",
+        DecisionResult::Pending,
+        DecisionSource::UserInteractive,
+    );
+
+    assert_eq!(log.len(), 1);
+    assert!(!log.is_empty());
+    let recent = log.recent(10);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].request_id.as_ref(), "req-2");
+}
