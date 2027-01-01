@@ -51,29 +51,37 @@ pub fn ec_role(labels: &HashMap<String, String>, role: &str) -> bool {
         && says(EC_CONNECTOR_LABEL).is_some_and(|value| !value.is_empty())
 }
 
+fn contract_capacity(words: [&str; 4]) -> usize {
+    words
+        .into_iter()
+        .map(|w| w.len().checked_ilog10().map_or(1, |d| d as usize + 1) + w.len() + 2)
+        .sum()
+}
+
 /// Each word is written behind its length, so two workers state one text only where their four
 /// words are the same, word for word.
 pub fn prepared_contract(stated: &PreparedInputCapability, kind: WorkerType) -> Option<String> {
-    let mut other = stated.clone();
     let taken = match kind {
+        WorkerType::Regular | WorkerType::Decode => return None,
         WorkerType::Encode => {
+            let mut other = stated.clone();
             "prefill".clone_into(&mut other.role);
             stated.serves(&other, "prefill")
         }
         WorkerType::Prefill => {
+            let mut other = stated.clone();
             "encoder".clone_into(&mut other.role);
             other.serves(stated, "prefill")
         }
-        WorkerType::Regular | WorkerType::Decode => false,
     };
     taken.then(|| {
         let words = [
-            &stated.model_revision,
-            &stated.processor_contract,
-            &stated.embedding_dtype,
-            &stated.embedding_backend,
+            stated.model_revision.as_str(),
+            stated.processor_contract.as_str(),
+            stated.embedding_dtype.as_str(),
+            stated.embedding_backend.as_str(),
         ];
-        let mut text = String::new();
+        let mut text = String::with_capacity(contract_capacity(words));
         for word in words {
             let _ = write!(text, "{}:{word};", word.len());
         }
@@ -218,5 +226,70 @@ mod tests {
             run.as_deref(),
             Some("11:revision-ap;10:rocessor-a;7:float16;12:embeddings-a;")
         );
+    }
+
+    #[test]
+    fn contract_capacity_matches_formatted_length_across_digit_boundaries() {
+        let len_9 = "a".repeat(9);
+        let len_10 = "b".repeat(10);
+        let len_99 = "c".repeat(99);
+        let len_100 = "d".repeat(100);
+        let cases = [
+            (["", "", "", ""], "0:;0:;0:;0:;".len()),
+            (
+                ["a", len_9.as_str(), len_10.as_str(), "float16"],
+                4 + 12 + 14 + 10,
+            ),
+            (
+                [len_99.as_str(), len_100.as_str(), "", "z"],
+                (2 + 99 + 2) + (3 + 100 + 2) + 3 + 4,
+            ),
+        ];
+        for (words, expected) in cases {
+            assert_eq!(contract_capacity(words), expected, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn prepared_contract_preallocates_exact_capacity_and_rejects_inactive_kinds_and_roles() {
+        let encoder = capability("encoder");
+        let prefill = capability("prefill");
+        let decode = capability("decode");
+        let blank = capability("");
+
+        for (cap, kind) in [
+            (&encoder, WorkerType::Encode),
+            (&prefill, WorkerType::Prefill),
+        ] {
+            let text = prepared_contract(cap, kind).expect("matching role yields contract");
+            assert_eq!(
+                text,
+                "10:revision-a;11:processor-a;7:float16;12:embeddings-a;"
+            );
+            assert_eq!(text.capacity(), text.len(), "{kind:?}");
+        }
+
+        let empty_words = PreparedInputCapability {
+            model_revision: String::new(),
+            processor_contract: String::new(),
+            embedding_dtype: String::new(),
+            embedding_backend: String::new(),
+            ..encoder.clone()
+        };
+        let empty_text =
+            prepared_contract(&empty_words, WorkerType::Encode).expect("empty words are valid");
+        assert_eq!(empty_text, "0:;0:;0:;0:;");
+        assert_eq!(empty_text.capacity(), empty_text.len());
+
+        for cap in [&encoder, &prefill, &decode, &blank] {
+            assert_eq!(prepared_contract(cap, WorkerType::Regular), None);
+            assert_eq!(prepared_contract(cap, WorkerType::Decode), None);
+        }
+        for cap in [&prefill, &decode, &blank] {
+            assert_eq!(prepared_contract(cap, WorkerType::Encode), None);
+        }
+        for cap in [&encoder, &decode, &blank] {
+            assert_eq!(prepared_contract(cap, WorkerType::Prefill), None);
+        }
     }
 }
