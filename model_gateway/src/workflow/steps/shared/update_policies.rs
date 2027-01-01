@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     kv_events::SubscriptionKind,
+    labels::{shadow_set, SHADOW_LABEL},
     registry::WorkerOrigin,
 };
 use tracing::{debug, warn};
@@ -116,6 +117,20 @@ impl Drop for RetireUnstartedStalls<'_> {
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
+    pub(crate) fn warn_on_shadow_without_copies(
+        app_context: &AppContext,
+        worker: &Arc<dyn Worker>,
+    ) {
+        let copies = app_context.policy_registry.copies.get();
+        if copies.is_none_or(|copies| !copies.to_named_sets) {
+            warn!(
+                "Worker {} has the label {SHADOW_LABEL}, so it gets copies alone, and the \
+                 policy spec has no `shadow` without `labels` to send any",
+                worker.redacted_url()
+            );
+        }
+    }
+
     fn warn_on_zmq_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
@@ -239,9 +254,12 @@ impl UpdatePoliciesStep {
         for worker in workers {
             let model_id = worker.model_id().to_string();
 
-            app_context
-                .policy_registry
-                .on_worker_added(&model_id, policy_hint);
+            let shadow = shadow_set(worker.as_ref()).is_some();
+            if !shadow {
+                app_context
+                    .policy_registry
+                    .on_worker_added(&model_id, policy_hint);
+            }
             worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
 
             let all_workers = app_context.worker_registry.get_by_model(&model_id);
@@ -258,6 +276,9 @@ impl UpdatePoliciesStep {
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
+            if shadow {
+                Self::warn_on_shadow_without_copies(app_context, worker);
+            }
 
             if !updated_models.contains(&model_id) {
                 updated_models.push(model_id);
@@ -321,8 +342,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        app_context::{testing::app_context_for_tests, AppContext},
-        config::{PolicyConfig, RouterConfig},
+        app_context::{
+            testing::{app_context_for_tests, classic_app_context, started_app_context},
+            AppContext,
+        },
+        config::{PolicyConfig, RouterConfig, RoutingMode},
         kv_events::event_monitor::KvEventMonitor,
         policies::{
             as_cache_aware, BucketPolicy, LoadBalancingPolicy, PolicyFactory, PolicyRegistry,
@@ -369,14 +393,35 @@ mod tests {
 
     fn context_over(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>) {
         let config = RouterConfig::builder().policy(policy).build_unchecked();
-        let mut context = AppContext::clone(&app_context_for_tests(
-            config,
-            Arc::new(WorkerRegistry::new()),
-        ));
+        reading_events(started_app_context(config))
+    }
+
+    /// A gateway of pairs: `main` places a side that has no policy of its own.
+    fn pair_context_over(
+        main: PolicyConfig,
+        prefill: Option<PolicyConfig>,
+    ) -> (Arc<AppContext>, Arc<KvEventMonitor>) {
+        let mode = RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: prefill,
+            decode_policy: None,
+        };
+        let config = RouterConfig::builder().mode(mode).policy(main);
+        reading_events(started_app_context(config.build_unchecked()))
+    }
+
+    fn classic_context_over(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>) {
+        let config = RouterConfig::builder().policy(policy).build_unchecked();
+        let context = classic_app_context(config);
+        let (context, monitor) = reading_events(AppContext::clone(&context));
+        let policies = &context.policy_registry;
+        policies.set_kv_event_monitor(Some(Arc::clone(&monitor)));
+        (context, monitor)
+    }
+
+    fn reading_events(mut context: AppContext) -> (Arc<AppContext>, Arc<KvEventMonitor>) {
         let monitor = Arc::new(KvEventMonitor::new());
-        context
-            .policy_registry
-            .set_kv_event_monitor(Some(Arc::clone(&monitor)));
         context.kv_event_monitor = Some(Arc::clone(&monitor));
         monitor.set_worker_registry(&context.worker_registry);
         (Arc::new(context), monitor)
@@ -660,10 +705,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_prefill_worker_placed_by_cache_aware_streams_its_kv_events() {
-        let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
-        app_context
-            .policy_registry
-            .set_prefill_policy(PolicyFactory::create_from_config(&cache_aware()));
+        let (app_context, monitor) =
+            pair_context_over(PolicyConfig::RoundRobin, Some(cache_aware()));
 
         register(&app_context, grpc_worker(WorkerType::Prefill), &[]).await;
 
@@ -673,7 +716,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_policy_label_leaves_a_cache_aware_role_its_kv_events() {
-        let (app_context, monitor) = context_over(cache_aware());
+        let (app_context, monitor) = pair_context_over(cache_aware(), None);
 
         register(
             &app_context,
@@ -688,7 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prefill_worker_placed_by_round_robin_streams_no_kv_events() {
-        let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
+        let (app_context, monitor) = pair_context_over(PolicyConfig::RoundRobin, None);
 
         register(
             &app_context,
@@ -717,8 +760,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_under_a_cache_aware_policy_is_routed_through_the_models_tree() {
-        let (app_context, monitor) = context_over(cache_aware());
+    async fn a_shadow_worker_settles_no_policy_of_its_model() {
+        let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
+        let before = app_context.policy_registry.placing_profile(MODEL);
+        let labelled =
+            smg_grand_central::document::RoutingSettings::label_profile("cache_aware", MODEL);
+        assert_ne!(before.as_deref(), Some(labelled.as_str()));
+        let shadow = BasicWorkerBuilder::new("http://shadow:8000").model(ModelCard::new(MODEL));
+        let shadow = Arc::new(shadow.label(SHADOW_LABEL, "new").build());
+
+        register(&app_context, shadow, &[("policy", "cache_aware")]).await;
+
+        assert_eq!(app_context.policy_registry.placing_profile(MODEL), before);
+
+        let live = Arc::new(
+            BasicWorkerBuilder::new("http://live:8000")
+                .model(ModelCard::new(MODEL))
+                .build(),
+        );
+        register(&app_context, live, &[("policy", "cache_aware")]).await;
+
+        assert_eq!(
+            app_context
+                .policy_registry
+                .placing_profile(MODEL)
+                .as_deref(),
+            Some(labelled.as_str())
+        );
+        monitor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn classic_a_worker_under_a_cache_aware_policy_is_routed_through_the_models_tree() {
+        let (app_context, monitor) = classic_context_over(cache_aware());
 
         register(&app_context, grpc_worker(WorkerType::Regular), &[]).await;
 
@@ -734,12 +808,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cache_aware_side_of_a_pair_is_handed_its_own_workers() {
+    async fn classic_a_cache_aware_side_of_a_pair_is_handed_its_own_workers() {
         for (side, own) in [
             (WorkerType::Prefill, "grpc://127.0.0.1:1"),
             (WorkerType::Decode, "grpc://127.0.0.1:2"),
         ] {
-            let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
+            let (app_context, monitor) = classic_context_over(PolicyConfig::RoundRobin);
             let policy = PolicyFactory::create_from_config(&cache_aware());
             let other = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
             let registry = &app_context.policy_registry;
@@ -766,7 +840,7 @@ mod tests {
 
     #[traced_test]
     #[tokio::test]
-    async fn a_prefill_policy_set_during_a_registration_is_handed_its_workers() {
+    async fn classic_a_prefill_policy_set_during_a_registration_is_handed_its_workers() {
         /// The decode side's policy. Once it is armed, the first test of its
         /// type sets the prefill policy, as the making of a router does.
         #[derive(Debug, Default)]
@@ -787,7 +861,7 @@ mod tests {
             }
         }
 
-        let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
+        let (app_context, monitor) = classic_context_over(PolicyConfig::RoundRobin);
         let registry = &app_context.policy_registry;
         let decode = Arc::new(SetsPrefill::default());
         registry.set_decode_policy(Arc::<SetsPrefill>::clone(&decode));
@@ -803,8 +877,8 @@ mod tests {
 
     #[traced_test]
     #[tokio::test]
-    async fn a_bucket_prefill_policy_set_before_a_registration_is_handed_its_workers() {
-        let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
+    async fn classic_a_bucket_prefill_policy_set_before_a_registration_is_handed_its_workers() {
+        let (app_context, monitor) = classic_context_over(PolicyConfig::RoundRobin);
         let registry = &app_context.policy_registry;
         registry.set_prefill_policy(Arc::new(BucketPolicy::new()));
         registry.set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));

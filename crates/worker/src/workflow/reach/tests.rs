@@ -20,6 +20,8 @@ use crate::{
     },
 };
 
+mod scheme_and_timeout;
+
 struct DropFlag(Arc<AtomicBool>);
 
 impl Drop for DropFlag {
@@ -443,16 +445,17 @@ async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+            use crate::worker::EngineConnectError;
             // Only the last runtime can report that the policy changed.
             if self.remaining.fetch_sub(1, Ordering::SeqCst) > 1 {
-                return Err("another runtime".to_owned());
+                return Err(EngineConnectError::not_dialed("another runtime"));
             }
             if matches!(self.revoke, Revoke::Connect | Revoke::ConnectFailure) {
                 self.registry.replace(HashMap::new());
             }
             if self.revoke == Revoke::ConnectFailure {
-                return Err("connect failed".to_owned());
+                return Err(EngineConnectError::failed("connect failed"));
             }
             Ok(Arc::new(self.clone()))
         }

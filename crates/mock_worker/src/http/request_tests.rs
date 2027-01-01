@@ -8,6 +8,7 @@ impl AppState {
             engine: None,
             concurrency: ops.start_http_listener(),
             ops,
+            overrides: None,
             bootstrap_port,
         }
     }
@@ -32,7 +33,7 @@ async fn a_request_counts_at_most_once_until_its_answer() {
 
 #[tokio::test(start_paused = true)]
 async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
-    for sse in [false, true] {
+    for (sse, armed_unfired) in [(false, false), (true, false), (false, true), (true, true)] {
         let engine = Engine::spawn(engine::EngineParams::default());
         engine.pause();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -45,10 +46,15 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
         });
         tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
             .await
-            .expect("queued on paused engine");
+            .expect("queued on paused engine")
+            .expect("applied");
         assert_eq!((engine.fault_status().restarts, engine.in_flight()), (1, 1));
 
-        let mut state = AppState::new(Arc::default(), &format!("http:guard-finish-{sse}"), None);
+        let mut state = AppState::new(
+            Arc::default(),
+            &format!("http:guard-finish-{sse}-{armed_unfired}"),
+            None,
+        );
         state.engine = Some(engine.clone());
         let state = Arc::new(state);
         let response = receive(
@@ -56,7 +62,8 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
             HeaderMap::new(),
             Bytes::new(),
             async move |_, _, request| {
-                request.track_engine("live-on-engine".to_string());
+                let fired = armed_unfired.then(|| Arc::new(AtomicBool::new(false)));
+                request.track_engine("live-on-engine".to_string(), fired);
                 if sse {
                     let body = Body::from_stream(stream::iter([Ok::<_, io::Error>(
                         Bytes::from_static(b"data: ok\n\ndata: [DONE]\n\n"),
@@ -83,16 +90,17 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
 
         tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
             .await
-            .expect("fenced after response drop");
+            .expect("fenced after response drop")
+            .expect("applied");
         assert_eq!(engine.fault_status().restarts, 2);
         assert_eq!(
             engine.in_flight(),
             1,
-            "sse={sse}: normal completion must not abort the tracked engine request"
+            "sse={sse} armed_unfired={armed_unfired}: normal completion must not abort the tracked engine request"
         );
         assert!(
             rx.try_recv().is_err(),
-            "sse={sse}: tracked request must not receive an abort event"
+            "sse={sse} armed_unfired={armed_unfired}: tracked request must not receive an abort event"
         );
     }
 }

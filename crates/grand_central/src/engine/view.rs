@@ -11,7 +11,11 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::DecodeSlot;
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{DecodeSlot, UnreadTable},
+    runtime::WorkerRuntime,
+};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1257,9 +1261,21 @@ impl SessionCountedUnder {
 /// The worker page type fixes the stride at the borrow site.
 pub(crate) const DECODE_PAGE: usize = 256;
 
+/// Regular-pool unread column inside [`DecodeKv`] when `pages` is empty (`DecodeKv::covered` holds coverage).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UnreadView<'a> {
+    Joined(&'a [Option<(u32, u8)>]),
+    Drawn(
+        UnreadTable<'a>,
+        &'a [std::sync::Arc<WorkerRuntime>],
+        &'a [std::sync::Arc<dyn Worker>],
+    ),
+}
+
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DecodeKv<'a> {
     #[cfg(feature = "in-process")]
     pub pages: &'a [std::sync::Arc<[DecodeSlot; DECODE_PAGE]>],
@@ -1272,6 +1288,9 @@ pub(crate) struct DecodeKv<'a> {
     /// folding slot denominators.
     #[cfg(feature = "in-process")]
     pub pool_rows: u32,
+    /// Regular-pool unread column; only set when `pages` is empty.
+    #[cfg(feature = "in-process")]
+    pub unread: Option<UnreadView<'a>>,
 }
 
 impl DecodeKv<'_> {
@@ -1559,8 +1578,35 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of tokens, so that a later call of the request
     /// states it whatever block size that call hashes by. No frame carries it.
     pub(crate) held_tokens: u32,
-    /// Worker-owned measurements for the decode side of a PD placement.
+    /// Decode-KV pages (non-empty) or regular unread view (empty `pages`); use [`Self::decode_kv`].
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    /// Whether the decision's load snapshot may hold a [`LoadRow::lone_estimate_lead_ms`]. A draw of
+    /// two rows leaves it unsaid.
+    pub(crate) estimates: bool,
+}
+
+impl<'a> RequestFacts<'a> {
+    /// Decode-side KV view; excludes regular-pool unread views (which carry empty `pages`).
+    #[inline(always)]
+    pub(crate) fn decode_kv(&self) -> Option<&'a DecodeKv<'a>> {
+        self.decode_kv.filter(|v| !v.pages.is_empty())
+    }
+
+    /// Eligible `(prefill_pending_tokens, observe_lead_ms)` for single-worker `c` in O(1).
+    #[inline(always)]
+    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u8)> {
+        #[cfg(feature = "in-process")]
+        if c.role == Role::Single {
+            let at = c.position as usize;
+            return match self.decode_kv?.unread? {
+                UnreadView::Joined(rows) => rows.get(at).copied().flatten(),
+                UnreadView::Drawn(t, s, w) => t.get(s.get(at)?.load_key(), w.get(at)?.as_ref()),
+            };
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (self, c);
+        None
+    }
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

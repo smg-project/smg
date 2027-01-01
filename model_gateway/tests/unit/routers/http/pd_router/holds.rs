@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::{
     tests::{
-        create_test_pd_router, register_fleet, spawn_recording_stub, spawn_stub, Shape,
+        pd_router_without_engine, register_fleet, spawn_recording_stub, spawn_stub, Shape,
         PENDING_ANSWER,
     },
     *,
@@ -21,7 +21,7 @@ use crate::{
 const DECODE: &str = "http://127.0.0.1:9721";
 
 fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     register_fleet(&router, Shape::Parallel, prefill, &[DECODE]);
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
@@ -82,7 +82,7 @@ fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     let admission = PrefillAdmission::new(1, 1, PENDING_ANSWER);
     let router = PDRouter {
         prefill_admission: Some(Arc::new(admission)),
-        ..create_test_pd_router()
+        ..pd_router_without_engine()
     };
     register_fleet(&router, Shape::Parallel, prefill, &[decode]);
     let engine = holding_engine(&router.worker_registry, wait_ms, true);
@@ -164,7 +164,7 @@ async fn with_no_prefill_admission_a_pair_waits_on_its_ticket_alone() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
     let (decode, decode_seen) = spawn_recording_stub("{}").await;
     let sent = || (seen_by(&prefill_seen), seen_by(&decode_seen));
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     assert!(router.prefill_admission.is_none());
     register_fleet(&router, Shape::Parallel, &prefill, &[&decode]);
     let engine = holding_engine(&router.worker_registry, 60_000, true);
@@ -207,7 +207,7 @@ async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
 }
 
 fn in_flight_router(prefill: &str, decode: &str, limit: u32) -> PDRouter {
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     register_fleet(&router, Shape::Parallel, prefill, &[decode]);
     let engine = engine_under(&router.worker_registry, &in_flight_spec(limit, 8));
     router.policy_registry.set_engine(engine);
@@ -406,7 +406,7 @@ pub(super) fn hash_prefix_affinity_pair_spec() -> &'static str {
         "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"cache_p","decode":"plain"}}]}"#
 }
 
-fn engine_pd_router(spec_json: &str, prefills: &[&str], decodes: &[&str]) -> PDRouter {
+async fn engine_pd_router(spec_json: &str, prefills: &[&str], decodes: &[&str]) -> PDRouter {
     use smg_grand_central::document::PolicySpec;
 
     use crate::{
@@ -420,7 +420,7 @@ fn engine_pd_router(spec_json: &str, prefills: &[&str], decodes: &[&str]) -> PDR
     ));
     let router = PDRouter {
         policy_registry: policies,
-        ..create_test_pd_router()
+        ..pd_router_without_engine()
     };
     let register = |url: &str, role: WorkerType| {
         let worker = BasicWorkerBuilder::new(url.to_owned())
@@ -438,6 +438,9 @@ fn engine_pd_router(spec_json: &str, prefills: &[&str], decodes: &[&str]) -> PDR
     let document: PolicySpec = serde_json::from_str(spec_json).expect("a policy spec");
     let engine = engine_under(&router.worker_registry, &document);
     router.policy_registry.set_engine(engine);
+    // The engine's task reads the registry at its first run, and a worker's join drops the sends
+    // counted on it: that run comes ahead of the case's first request.
+    tokio::task::yield_now().await;
     router
 }
 
@@ -497,7 +500,8 @@ async fn standalone_http_pair_smallest_first_orders_plain_text_and_routing_token
         let (prefill, _) = spawn_recording_stub("{}").await;
         let decode = GatedChats::start(r#"{"choices":[]}"#).await;
         let (ahead_reached, ahead_release) = decode.hold("ahead");
-        let router = engine_pd_router(smallest_first_pair_spec(), &[&prefill], &[&decode.url]);
+        let router =
+            engine_pd_router(smallest_first_pair_spec(), &[&prefill], &[&decode.url]).await;
 
         let (p_ahead, h_ahead) = tagged_prompt("ahead", 4, via_header);
         let fut_ahead = send_chat(&router, p_ahead, h_ahead);
@@ -551,7 +555,8 @@ async fn standalone_http_pair_first_fit_and_best_fit_order_plain_text_and_routin
         let decode = GatedChats::start(r#"{"choices":[]}"#).await;
         let (stays_reached, stays_release) = decode.hold("stays");
         let (leaves_reached, leaves_release) = decode.hold("leaves");
-        let router = engine_pd_router(&fit_pair_spec("first-fit"), &[&prefill], &[&decode.url]);
+        let router =
+            engine_pd_router(&fit_pair_spec("first-fit"), &[&prefill], &[&decode.url]).await;
         assert_eq!(
             send_chat(&router, "prime:hi".to_owned(), None)
                 .await
@@ -641,7 +646,8 @@ async fn standalone_http_pair_first_fit_and_best_fit_order_plain_text_and_routin
         let decode = GatedChats::start(r#"{"choices":[]}"#).await;
         let (stays_reached, stays_release) = decode.hold("stays");
         let (leaves_reached, leaves_release) = decode.hold("leaves");
-        let router = engine_pd_router(&fit_pair_spec("best-fit"), &[&prefill], &[&decode.url]);
+        let router =
+            engine_pd_router(&fit_pair_spec("best-fit"), &[&prefill], &[&decode.url]).await;
         assert_eq!(
             send_chat(&router, "prime:hi".to_owned(), None)
                 .await
@@ -734,7 +740,8 @@ async fn standalone_http_pair_sent_uncached_tokens_holds_on_prefill_and_decode()
             &sent_uncached_pair_spec(role),
             &[&prefill.url],
             &[&decode.url],
-        );
+        )
+        .await;
 
         let (p1, _) = tagged_prompt("first", 65, false);
         let fut1 = send_chat(&router, p1, None);
@@ -779,8 +786,8 @@ async fn standalone_http_pair_prefix_affinity_hash_index_honors_routing_tokens()
         hash_prefix_affinity_pair_spec(),
         &[&p1_url, &p2_url],
         &[&d1_url],
-    );
-    tokio::task::yield_now().await;
+    )
+    .await;
     let p1 = router
         .worker_registry
         .get_by_url(&p1_url)
@@ -842,8 +849,7 @@ async fn standalone_http_count_tokens_honors_routing_tokens_header() {
 
     let (p1_url, p1_seen) = spawn_recording_stub(r#"{"input_tokens":16}"#).await;
     let (p2_url, p2_seen) = spawn_recording_stub(r#"{"input_tokens":16}"#).await;
-    let router = engine_pd_router(spec, &[&p1_url, &p2_url], &[DECODE]);
-    tokio::task::yield_now().await;
+    let router = engine_pd_router(spec, &[&p1_url, &p2_url], &[DECODE]).await;
     let p1 = router
         .worker_registry
         .get_by_url(&p1_url)
@@ -916,7 +922,7 @@ async fn standalone_http_count_tokens_smallest_first_orders_mixed_hinted_and_unh
 
     let prefill = GatedChats::start(r#"{"input_tokens":16}"#).await;
     let (ahead_reached, ahead_release) = prefill.hold("ahead");
-    let router = engine_pd_router(spec, &[&prefill.url], &[DECODE]);
+    let router = engine_pd_router(spec, &[&prefill.url], &[DECODE]).await;
     assert!(!router.policies_need_request_text());
 
     let (p_ahead, h_ahead) = tagged_prompt("ahead", 4, true);
@@ -1045,7 +1051,7 @@ async fn standalone_http_count_tokens_charges_warmed_pair_prefill_sent_tokens_li
 
     let prefill = GatedChats::start(r#"{"input_tokens":16}"#).await;
     let decode = GatedChats::start(r#"{"choices":[]}"#).await;
-    let router = engine_pd_router(spec, &[&prefill.url], &[&decode.url]);
+    let router = engine_pd_router(spec, &[&prefill.url], &[&decode.url]).await;
 
     let (warm_prompt, _) = tagged_prompt("warm", 4, false);
     let warm = send_chat(&router, warm_prompt, None).await;
@@ -1102,7 +1108,7 @@ async fn standalone_http_count_tokens_charges_warmed_pair_prefill_bucket() {
     let (p1_url, p1_seen) = spawn_recording_stub(r#"{"input_tokens":100}"#).await;
     let (p2_url, p2_seen) = spawn_recording_stub(r#"{"input_tokens":100}"#).await;
     let (d1_url, _) = spawn_recording_stub(r#"{"choices":[]}"#).await;
-    let router = engine_pd_router(spec, &[&p1_url, &p2_url], &[&d1_url]);
+    let router = engine_pd_router(spec, &[&p1_url, &p2_url], &[&d1_url]).await;
     let p1 = router
         .worker_registry
         .get_by_url(&p1_url)

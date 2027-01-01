@@ -166,6 +166,50 @@ fn admission_reloads_and_model_churn_prune_held_and_orders() {
 }
 
 #[test]
+fn cells_only_host_keeps_ephemeral_model_rooms_bounded_without_sweep() {
+    #[derive(Debug)]
+    struct CellsOnly;
+
+    impl crate::engine::ModelLists for CellsOnly {
+        fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
+    }
+
+    let engine = leaked_engine(adm_spec(1, "adm_cells_only"));
+    engine.set_lists(Arc::new(CellsOnly));
+    let worker = ready_worker("http://w-cells-only:8000");
+
+    for m in 0..200_u64 {
+        let list =
+            PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+        let model = format!("cells_only_ephemeral_{m}");
+        let req = PlaceRequest::of(&model, WorkerLists::Single(list.lent()));
+        let mut p1 = engine.place(&req).expect("first placed");
+        p1.sent(Side::Single);
+        match engine.place(&req) {
+            Err(Unplaced::Held(t)) => engine.give_up(t, ReleaseReason::Abandoned),
+            other => panic!("expected Held on {model}, got {other:?}"),
+        }
+        p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    }
+
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert!(
+        admitted.retained_rooms().0 <= 1,
+        "cells-only host must keep ephemeral rooms bounded without sweep: {:?}",
+        admitted.retained_rooms()
+    );
+    engine.sweep(Instant::now());
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+}
+
+#[test]
 fn pruning_drained_model_preserves_other_models_active_turns_out_and_metrics() {
     let engine = leaked_engine(adm_spec(1, "batch"));
     let worker_a = ready_worker("http://w0:8000");

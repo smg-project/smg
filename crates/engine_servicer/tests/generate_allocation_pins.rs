@@ -8,6 +8,7 @@
 mod common;
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     sync::{Mutex, PoisonError},
     time::Duration,
@@ -15,7 +16,7 @@ use std::{
 
 use common::counting_alloc::{self, Counting};
 use engine_servicer::{
-    engine_hash::{vllm_chain, EngineHash},
+    engine_hash::{sglang_page, vllm_block, vllm_chain, vllm_none_hash, EngineHash, VllmExtraKey},
     kv_wire::{BlockHash, EventTail, Normalizer, WireBatch, WireEvent, WireStored, WireTokens},
     ServicerConfig, SglangModelInfo, SglangServicerConfig, SglangServicerServer,
     TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer, VllmModelInfo,
@@ -525,4 +526,40 @@ fn a_verified_block_under_the_engine_hash_check_allocates_this_much() {
          the hasher; two with a CBOR buffer per block and the chain's none-hash derived for \
          every block)"
     );
+}
+
+#[test]
+fn engine_hash_parse_and_block_hashing_allocate_nothing() {
+    let _one_at_a_time = ONE_PIN_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let tokens: Vec<u32> = (0..300u32).collect();
+    let extra = [
+        VllmExtraKey::CacheSalt("tenant-salt".to_string()),
+        VllmExtraKey::PromptEmbeds(vec![0xabu8; 300]),
+    ];
+    let prior = vllm_none_hash();
+
+    let before_parse = counting_alloc::THREAD_CALLS.with(Cell::get);
+    for sample in [
+        "sglang",
+        "  SGLang\t",
+        "vllm-sha256-cbor",
+        " VLLM_SHA256_CBOR ",
+        "unknown-engine-hash",
+    ] {
+        let _ = std::hint::black_box(EngineHash::parse(std::hint::black_box(sample)));
+    }
+    let parse_calls = counting_alloc::THREAD_CALLS.with(Cell::get) - before_parse;
+    assert_eq!(
+        parse_calls, 0,
+        "EngineHash::parse allocated {parse_calls} times"
+    );
+
+    let before_hash = counting_alloc::THREAD_CALLS.with(Cell::get);
+    let _ = std::hint::black_box(vllm_none_hash());
+    let _ = std::hint::black_box(sglang_page(Some(&prior), &tokens));
+    let _ = std::hint::black_box(vllm_block(None, &tokens, Some(&extra)));
+    let hash_calls = counting_alloc::THREAD_CALLS.with(Cell::get) - before_hash;
+    assert_eq!(hash_calls, 0, "block hashing allocated {hash_calls} times");
 }

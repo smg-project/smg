@@ -36,9 +36,10 @@ impl Room for LoadLimits {
         }
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        let level = band.map_or(0, |b| self.entries().level_of(b));
-        Self::turn_stands(self, pools, level)
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        let entries = self.entries();
+        let (level, sized) = band.map_or((0, false), |b| (entries.level_of(b), entries.sizes(b)));
+        Self::turn_stands(self, part, pools, level, sized)
     }
 
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
@@ -64,6 +65,10 @@ impl Room for LoadLimits {
 
     fn end_unbook_hold(&self) {
         Self::end_unbook_hold(self);
+    }
+
+    fn defer_unbook(&self, _: Part, pools: u8, unbook: bool) {
+        Self::defer_unbook(self, pools, unbook);
     }
 
     fn mark_unobservable_stale(&self) {
@@ -111,9 +116,10 @@ impl Room for LoadLimits {
         Self::ended(self, band, end, waited);
     }
 
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
-        let arrival = self.entries().sizes(band).then_some((part, pools));
-        Self::put_out_checked(self, band, arrival, scan_open)
+    fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut {
+        // A starved ticket's turn is not sized, but `request.` terms still judge its pick.
+        let sizes = self.entries().sizes(band.0) && (!band.1 || self.reads_request());
+        Self::put_out_checked(self, band, sizes.then_some((part, pools)), scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {

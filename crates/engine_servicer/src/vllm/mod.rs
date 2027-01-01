@@ -6,20 +6,28 @@ mod embed;
 mod encoder_cache;
 mod engine;
 mod generate;
+#[cfg(any(test, feature = "test-util"))]
+mod in_process;
 mod info;
 mod media;
 mod service;
 #[cfg(test)]
 #[path = "../../tests/unit/vllm/tests.rs"]
 mod tests;
+mod trace;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use engine::connect_engine;
 use engine_zmq_adapter::{
     structured_outputs_backend_from_config, ConstraintKinds, StructuredOutputBackend,
     StructuredOutputsBackendConfig, StructuredOutputsSupport,
 };
+#[cfg(feature = "test-util")]
+pub use in_process::{VllmInProcessHandle, VllmInProcessServicer};
 use llm_tokenizer::traits::Tokenizer;
 use media::MediaGate;
 pub use media::{
@@ -29,6 +37,7 @@ pub use media::{
 use service::VllmEngineService;
 use smg_grpc_client::vllm_proto::vllm_engine_server::VllmEngineServer;
 use tonic::service::Routes;
+use trace::Trace;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
@@ -105,6 +114,7 @@ pub struct VllmModelInfo {
     pub constrained_decoding_start: String,
     pub structural_tag_vocabulary: String,
     pub log_stats: Option<bool>,
+    pub otlp_traces_endpoint: Option<String>,
 }
 
 pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {
@@ -207,6 +217,7 @@ impl RankLoads for State {
 }
 
 pub(super) struct State {
+    trace: OnceLock<Trace>,
     pub(super) model: VllmModelInfo,
     pub(super) shared: Shared,
     pub(super) tokenizer: TokenizerSlot,
@@ -259,11 +270,11 @@ impl VllmServicerServer {
         Self::start_inner(config, tokenizer, Some(realtime))
     }
 
-    fn start_inner(
+    fn build_parts(
         config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
         realtime: Option<RealtimeMount>,
-    ) -> Result<Self, ServicerError> {
+    ) -> Result<(Arc<State>, Routes, ServicerConfig), ServicerError> {
         config.servicer.validate()?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
@@ -294,6 +305,7 @@ impl VllmServicerServer {
             config.servicer.metrics_bind_address.is_some(),
         )?;
         let state = Arc::new(State {
+            trace: OnceLock::new(),
             model: config.model,
             shared: Shared::new(
                 kv_relay,
@@ -320,23 +332,38 @@ impl VllmServicerServer {
             "vLLM",
             realtime_driver,
         );
+        Ok((state, routes, config.servicer))
+    }
+
+    fn start_inner(
+        mut config: VllmServicerConfig,
+        tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: Option<RealtimeMount>,
+    ) -> Result<Self, ServicerError> {
+        let parallel_config = std::mem::take(&mut config.parallel_config);
+        let (state, routes, servicer) = Self::build_parts(config, tokenizer, realtime)?;
         let connect_state = Arc::clone(&state);
         let stats_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-vllm-servicer",
-            config.servicer,
+            servicer,
             SERVICE_NAME,
             "vLLM",
             &state,
             routes,
-            move |mut inputs| {
-                inputs.parallel_config = config.parallel_config;
+            move |mut inputs| async move {
+                if let Some(endpoint) = &connect_state.model.otlp_traces_endpoint {
+                    if let Err(error) = Trace::init(endpoint, &connect_state.trace) {
+                        tracing::warn!(%error, "vLLM trace initialization failed, continuing without request tracing");
+                    }
+                }
+                inputs.parallel_config = parallel_config;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the stats log is fire-and-forget; the runtime drop ends it"
                 )]
                 let _stats = tokio::spawn(info::log_engine_stats(stats_state));
-                connect_engine(connect_state, inputs)
+                connect_engine(connect_state, inputs).await;
             },
         )?;
         Ok(Self { server, state })
@@ -402,7 +429,15 @@ impl VllmServicerServer {
 
     /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
     /// cancelled with it (which aborts their engine requests).
-    pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
+    pub fn stop(&self, mut timeout: Duration) -> Result<(), ServicerError> {
+        if let Some(trace) = self.state.trace.get() {
+            // The launcher drains before stop. Keep the runtime alive for the final batch.
+            let started = Instant::now();
+            self.set_serving(false);
+            self.state.shared.registry.cancel_all()?;
+            trace.shutdown(timeout / 2);
+            timeout = timeout.saturating_sub(started.elapsed());
+        }
         self.server.stop(&self.state.shared, timeout)
     }
 }

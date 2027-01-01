@@ -797,3 +797,165 @@ async fn nodelay_incoming_enables_tcp_nodelay_on_accepted_connections() {
         "accepted servicer connections must enable TCP_NODELAY"
     );
 }
+
+#[test]
+fn extend_subscribe_buf_bounds_16k_chunked_8mib_frame_without_doubling_past_frame_len() {
+    let frame_len = 5 + 1 + 4 + 8 * 1024 * 1024; // 8,388,618 bytes
+    let chunk = vec![0u8; 16 * 1024];
+    let mut buf = Vec::new();
+    let mut total_alloc = 0usize;
+    let mut prev_cap = 0usize;
+    let mut remaining = frame_len;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        let known = (buf.len() >= 5).then_some(frame_len);
+        extend_subscribe_buf(&mut buf, &chunk[..take], known);
+        if buf.capacity() != prev_cap {
+            total_alloc += buf.capacity();
+            prev_cap = buf.capacity();
+        }
+        remaining -= take;
+    }
+    assert_eq!(buf.len(), frame_len);
+    assert_eq!(buf.capacity(), frame_len);
+    assert!(
+        total_alloc <= 12 * 1024 * 1024,
+        "16 KiB chunked 8 MiB frame allocated {total_alloc} B (must avoid 8->16 MiB doubling)"
+    );
+
+    // Exact capacity fit (`needed == capacity`) must not reallocate.
+    let mut exact = Vec::with_capacity(32);
+    exact.extend_from_slice(&[0u8; 16]);
+    let ptr_before = exact.as_ptr();
+    extend_subscribe_buf(&mut exact, &[1u8; 16], Some(1024));
+    assert_eq!(exact.len(), 32);
+    assert_eq!(exact.capacity(), 32);
+    assert_eq!(exact.as_ptr(), ptr_before);
+
+    // Growth when `needed > capacity` reserves `min(frame_len, needed * 8)` exactly.
+    let mut grow = Vec::with_capacity(16);
+    grow.extend_from_slice(&[0u8; 16]);
+    extend_subscribe_buf(&mut grow, &[1u8; 16], Some(1024));
+    assert_eq!(grow.len(), 32);
+    assert_eq!(grow.capacity(), 256);
+
+    // Trailing bytes past `frame_len` (`needed > frame_len`) still reserve `needed` safely.
+    let mut with_tail = Vec::with_capacity(8);
+    with_tail.extend_from_slice(&[0u8; 8]);
+    extend_subscribe_buf(&mut with_tail, &[2u8; 24], Some(16));
+    assert_eq!(with_tail.len(), 32);
+    assert_eq!(with_tail.capacity(), 32);
+
+    // Malicious 4 GiB header with 32 KiB sent stays bounded to 8x received bytes.
+    let mut hostile = Vec::new();
+    extend_subscribe_buf(&mut hostile, &chunk, None);
+    extend_subscribe_buf(&mut hostile, &chunk, Some(4 * 1024 * 1024 * 1024));
+    assert_eq!(hostile.capacity(), 32 * 1024 * 8);
+}
+
+#[tokio::test]
+async fn mount_subscribe_kv_events_accepts_explicit_identity_encoding_on_shared_route() {
+    use axum::http::StatusCode;
+    use tonic::codegen::Service as _;
+
+    use crate::{engine_link::EngineLink, load_report::Sample};
+
+    struct DummyState(Shared);
+    impl WireState for DummyState {
+        fn shared(&self) -> &Shared {
+            &self.0
+        }
+    }
+    impl RankLoads for DummyState {
+        fn rank_load_with_status(&self, _: Option<i32>) -> Option<(EngineLoad, Sample)> {
+            None
+        }
+
+        fn engine_link(&self) -> &EngineLink {
+            &self.0.engine
+        }
+
+        fn rank_count(&self) -> usize {
+            1
+        }
+    }
+
+    let state = shared();
+    state.set_serving(true);
+    state.disable_kv_relay();
+    let state = Arc::new(DummyState(state));
+
+    let fallback = axum::Router::new().route(
+        "/vllm.grpc.engine.VllmEngine/{*rest}",
+        axum::routing::post(|req: HttpRequest| async move {
+            let bytes = axum::body::to_bytes(req.into_body(), 1024)
+                .await
+                .expect("fallback body");
+            (StatusCode::IM_A_TEAPOT, bytes)
+        }),
+    );
+    let app = mount_subscribe_kv_events(
+        Routes::from(fallback),
+        "vllm.grpc.engine.VllmEngine",
+        state,
+        "vLLM",
+    )
+    .into_axum_router();
+
+    let send = |headers: &[(&str, &str)], frame: Vec<u8>| {
+        let mut app = app.clone();
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/vllm.grpc.engine.VllmEngine/SubscribeKvEvents")
+            .header("content-type", "application/grpc");
+        for &(k, v) in headers {
+            builder = builder.header(k, v);
+        }
+        let req = builder.body(AxumBody::from(frame)).expect("request");
+        async move {
+            let Ok(()) = poll_fn(|cx| Service::<HttpRequest>::poll_ready(&mut app, cx)).await;
+            app.call(req).await.unwrap_or_else(|e| match e {})
+        }
+    };
+
+    // Uncompressed request without header and with explicit `grpc-encoding: identity` both hit
+    // the shared SubscribeKvEventsMethod (returning gRPC UNAVAILABLE = 14 from serving_engine, not
+    // fallback 418).
+    for headers in [&[][..], &[("grpc-encoding", "identity")][..]] {
+        let resp = send(headers, vec![0, 0, 0, 0, 0]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("14"),
+            "headers {headers:?} must hit the shared KvEventCodec route"
+        );
+    }
+
+    // Compressed encoding, duplicate identity+gzip headers, or compressed frame flag byte must
+    // forward to the fallback router (418).
+    for (headers, frame) in [
+        (&[("grpc-encoding", "gzip")][..], vec![0, 0, 0, 0, 0]),
+        (
+            &[("grpc-encoding", "identity"), ("grpc-encoding", "gzip")][..],
+            vec![0, 0, 0, 0, 0],
+        ),
+        (&[("grpc-encoding", "identity")][..], vec![1, 0, 0, 0, 0]),
+    ] {
+        let resp = send(headers, frame.clone()).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::IM_A_TEAPOT,
+            "headers {headers:?} must route to fallback"
+        );
+        let echoed = axum::body::to_bytes(resp.into_body(), 1024)
+            .await
+            .expect("echoed body");
+        assert_eq!(
+            echoed.as_ref(),
+            frame.as_slice(),
+            "fallback must receive the intact buffered request bytes"
+        );
+    }
+}

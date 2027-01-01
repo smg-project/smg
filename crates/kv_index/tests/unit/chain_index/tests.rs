@@ -1,6 +1,9 @@
 use super::{arena::*, slab::*, *};
 use crate::reference::{request_prefix_hashes, ReferenceIndexer};
 
+mod shared_content_tests;
+mod walk_lazy_partial_tests;
+
 pub(crate) fn content(stream: u64, position: usize) -> ContentHash {
     crate::compute_content_hash(&[stream as u32, (stream >> 32) as u32, position as u32])
 }
@@ -956,6 +959,7 @@ fn stale_table_headers_are_read_without_panicking() {
     let child_table = arena.alloc_table(MIN_TABLE_SLOTS).expect("room");
     arena.table_put(child_table, 0xabcd, 7, 1);
     let partial_table = arena.alloc_partials(MIN_TABLE_SLOTS).expect("room");
+    assert!(!is_inline_partial(partial_table));
     arena.partial_put(partial_table, 3, 5);
     let forwards_table = arena.alloc_forwards(MIN_TABLE_SLOTS).expect("room");
     arena.forwards_push(forwards_table, 4, 9, 2);
@@ -970,10 +974,12 @@ fn stale_table_headers_are_read_without_panicking() {
             arena.word(table).store(garbage, Ordering::Relaxed);
             let _ = arena.table_find(table, 0xabcd);
             let _ = arena.forwards_find(table, 4);
-            let _ = arena.partial_find(table, 3);
             let _ = arena.partial_max(table);
-            let (_, used) = arena.partials_shape(table);
-            let _ = arena.words(table + 2, used).len();
+            if !is_inline_partial(table) {
+                let _ = arena.partial_find(table, 3);
+                let (_, used) = arena.partials_shape(table);
+                let _ = arena.words(table + 2, used).len();
+            }
         }
     }
     let index = ChainIndex::with_max_workers(8);
@@ -1089,6 +1095,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 0,
             count: 2,
+            held: 0,
             conflicts: 0,
         },
         Placed {
@@ -1096,6 +1103,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 2,
             count: 6,
+            held: 0,
             conflicts: 0,
         },
     ];
@@ -1111,7 +1119,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             .run,
         suffix.run
     );
-    index.write_placements(a, &blocks, &pending, &mut ma);
+    index.write_placements(a, &blocks, &pending, &mut ma, false);
     assert_eq!(index.stats().moved_hashes, 0);
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
@@ -1261,12 +1269,25 @@ fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
     let index = ChainIndex::with_max_workers(8);
     let v = index.intern_worker("v").expect("id");
     let w = index.intern_worker("w").expect("id");
-    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
-    let chain: Vec<ContentHash> = (0..4).map(|p| content(33, p)).collect();
+    let p = index.intern_worker("p").expect("id");
+    let (mut mv, mut mw, mut mp) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..4).map(|i| content(33, i)).collect();
     let blocks = blocks_of(&chain);
     index.apply_stored(v, &blocks, None, &mut mv).expect("v");
     index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    // Occupy the inline slot so an unmerged partial step would promote to a table and bump version.
+    index
+        .apply_stored(p, &blocks[..2], None, &mut mp)
+        .expect("p");
+    let run_id = mv.get(blocks[0].seq_hash).expect("mapped").run;
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
     let before = index.stats();
+    let before_version = run.version.load(Ordering::Relaxed);
     assert_eq!(before.arena_free_bytes, 0);
     let hashes: Vec<SequenceHash> = blocks.iter().map(|block| block.seq_hash).collect();
     index.apply_removed(w, &hashes, &mut mw);
@@ -1274,8 +1295,10 @@ fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
     assert_eq!(after.arena_bytes, before.arena_bytes);
     assert_eq!(after.arena_free_bytes, 0);
     assert_eq!(after.splits_by_hole, 0);
+    assert_eq!(run.version.load(Ordering::Relaxed), before_version);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
     assert_eq!(index.worker_block_count(w), 0);
-    assert_eq!(scores(&index, &chain), vec![(v, 4)]);
+    assert_eq!(scores(&index, &chain), vec![(v, 4), (p, 2)]);
 }
 
 /// `is_empty` follows the blocks: false from the first store, true again once every block
@@ -2202,9 +2225,16 @@ fn a_child_insert_planned_before_a_split_gives_up() {
 
 #[test]
 fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
+    // Alone it stands in the run's header, beside another one in a table.
+    follow_a_prefix_holder_past_the_cut(1);
+    follow_a_prefix_holder_past_the_cut(2);
+}
+
+fn follow_a_prefix_holder_past_the_cut(holders: usize) {
     let index = ChainIndex::with_max_workers(8);
     let first = index.intern_worker("first").expect("id");
     let leaver = index.intern_worker("leaver").expect("id");
+    let other = index.intern_worker("other").expect("id");
     let (mut first_map, mut leaver_map) = (ChainBlockMap::default(), ChainBlockMap::default());
     let run: Vec<ContentHash> = (0..10).map(|p| content(1, p)).collect();
     let blocks = blocks_of(&run);
@@ -2216,10 +2246,18 @@ fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
     index
         .apply_stored(leaver, &blocks_of(&left), None, &mut leaver_map)
         .expect("leaver");
-    let told = vec![(first, 4), (leaver, 10)];
+    let mut told = vec![(first, 4), (leaver, 10)];
+    if holders == 2 {
+        index
+            .apply_stored(other, &blocks[..2], None, &mut ChainBlockMap::default())
+            .expect("other");
+        told.push((other, 2));
+    }
     assert_eq!(scores(&index, &left), told);
     let cut = first_map.get(blocks[0].seq_hash).expect("mapped").run;
     let cut = index.slab.run(cut);
+    let inline = is_inline_partial(cut.partials.load(Ordering::Relaxed));
+    assert_eq!(inline, holders == 1);
     cut.begin_update();
     cut.len.store(4, Ordering::Relaxed);
     cut.end_update();
@@ -3353,6 +3391,52 @@ fn a_chunk_made_at_the_ceiling_never_makes_a_further_block() {
 }
 
 #[test]
+fn leading_coverage_words_are_read_at_once_as_one_by_one() {
+    let slots = [0, 1, RUN_CHUNK as u32 - 1];
+    for (laid, held) in [
+        (1, 1),
+        (1, MAX_WORDS),
+        (3, 3),
+        (3, MAX_WORDS),
+        (MAX_WORDS, MAX_WORDS),
+    ] {
+        let slab = RunSlab::new(MAX_WORDS);
+        slab.live_words.store(laid, Ordering::Release);
+        for slot in slots {
+            for index in 0..held as u32 {
+                set(slab.coverage(slot), index * 64 + slot % 7 + index);
+            }
+        }
+        assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(held.max(laid)));
+        for (slot, len) in slots
+            .into_iter()
+            .flat_map(|slot| (0..=MAX_WORDS).map(move |len| (slot, len)))
+        {
+            let coverage = slab.coverage(slot);
+            let mut expected = [!0u64; MAX_WORDS];
+            let mut read = expected;
+            for (index, word) in expected[..len].iter_mut().enumerate() {
+                *word = coverage.word(index);
+                assert_eq!(*word != 0, index < held);
+            }
+            coverage.read_into(&mut read[..len]);
+            assert_eq!(read, expected, "{laid} of {held} words, {len} read");
+
+            let before: [u64; MAX_WORDS] = std::array::from_fn(|index| 1 << (63 - index));
+            let mut both = before;
+            coverage.or_into(&mut both[..len]);
+            let expected: [u64; MAX_WORDS] = std::array::from_fn(|index| {
+                before[index] | if index < len { expected[index] } else { 0 }
+            });
+            assert_eq!(both, expected, "{laid} of {held} words, {len} added");
+            coverage.or_into(&mut both[..len]);
+            assert_eq!(both, expected, "{laid} of {held} words, {len} added again");
+        }
+        assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(held.max(laid)));
+    }
+}
+
+#[test]
 fn a_worker_past_the_first_block_of_a_chunk_reads_and_writes_right() {
     let slab = RunSlab::new(MAX_WORDS);
     slab.live_words.store(1, Ordering::Release);
@@ -3491,27 +3575,101 @@ fn a_prefix_store_with_no_room_for_its_entry_is_declined_and_counted() {
     let index = ChainIndex::with_max_workers(8);
     let a = index.intern_worker("a").expect("id");
     let b = index.intern_worker("b").expect("id");
-    let mut maps = [ChainBlockMap::default(), ChainBlockMap::default()];
+    let c = index.intern_worker("c").expect("id");
+    let mut maps = [
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    ];
     let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
     let blocks = blocks_of(&chain);
     index
         .apply_stored(a, &blocks, None, &mut maps[0])
         .expect("store");
     index
+        .apply_stored(b, &blocks[..4], None, &mut maps[1])
+        .expect("first prefix fits inline");
+    index
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
     assert!(matches!(
-        index.apply_stored(b, &blocks[..4], None, &mut maps[1]),
+        index.apply_stored(c, &blocks[..3], None, &mut maps[2]),
         Err(ApplyError::ArenaCapReached { placed: 0 })
     ));
     assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
-    assert_eq!(index.worker_block_count(b), 0);
-    assert_eq!(scores(&index, &chain[..4]), vec![(a, 4)]);
+    assert_eq!(index.worker_block_count(c), 0);
+    assert_eq!(index.worker_block_count(b), 4);
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4)]);
 }
 
 #[test]
 fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store b");
+    let tail_a: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(a, &tail_a, &mut map_a);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let tail_b: Vec<SequenceHash> = blocks[6..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(b, &tail_b, &mut map_b);
+    assert_eq!(index.worker_block_count(b), 0);
+    assert!(map_b.is_empty());
+    assert_eq!(index.worker_block_count(a), 5);
+    assert_eq!(scores(&index, &chain), vec![(a, 5)]);
+}
+
+#[test]
+fn a_lone_prefix_store_succeeds_without_arena_words_at_the_end_of_the_arena() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let version_before = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    index
+        .apply_stored(b, &blocks[..4], None, &mut map_b)
+        .expect("first prefix needs no arena words");
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    assert_eq!(
+        run.version.load(Ordering::Relaxed) - version_before,
+        2,
+        "one seqlock step publishes the inline partial"
+    );
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 0);
+    assert_eq!(index.worker_block_count(b), 4);
+    let stats = index.stats();
+    assert_eq!(stats.partial_entries, 1);
+    assert_eq!(stats.max_partials, 1);
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4)]);
+}
+
+#[test]
+fn a_first_tail_eviction_keeps_the_prefix_at_the_end_of_the_arena() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
@@ -3520,15 +3678,420 @@ fn a_tail_eviction_with_no_room_for_its_entry_forgets_the_worker() {
     index
         .apply_stored(w, &blocks, None, &mut map)
         .expect("store");
+    let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
+    let version_before = index.slab.run(run_id).version.load(Ordering::Relaxed);
     index
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
     let tail: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w, &tail, &mut map);
-    assert_eq!(index.worker_block_count(w), 0);
-    assert_eq!(scores(&index, &chain), vec![]);
-    assert!(map.is_empty());
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    assert_eq!(
+        run.version.load(Ordering::Relaxed) - version_before,
+        2,
+        "tail eviction stays inside one nested seqlock step"
+    );
+    assert_eq!(index.worker_block_count(w), 5);
+    assert_eq!(index.entry_count(), 5);
+    assert_eq!(scores(&index, &chain), vec![(w, 5)]);
+    assert_eq!(index.stats().partial_entries, 1);
+
+    let rest: Vec<SequenceHash> = blocks[..5].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &rest, &mut map);
+    assert!(index.is_empty());
+    assert_eq!(index.stats().runs_live, 0);
+    assert!(index.arena.free_partials.iter().all(|q| q.is_empty()));
+}
+
+#[test]
+fn a_second_tail_eviction_promotes_the_inline_partial_inside_one_version_step() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    index
+        .apply_stored(b, &blocks, None, &mut map_b)
+        .expect("store b");
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let tail_a: Vec<SequenceHash> = blocks[5..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(a, &tail_a, &mut map_a);
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    let version_before = run.version.load(Ordering::Relaxed);
+    let tail_b: Vec<SequenceHash> = blocks[6..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(b, &tail_b, &mut map_b);
+    let partials = run.partials.load(Ordering::Relaxed);
+    assert_ne!(partials, NONE);
+    assert!(!is_inline_partial(partials));
+    assert_eq!(
+        run.version.load(Ordering::Relaxed) - version_before,
+        2,
+        "full-to-partial promotion stays inside the enclosing version step"
+    );
+    assert_eq!(index.stats().partial_entries, 2);
+    assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 6)]);
+
+    // Shrinking an existing table entry updates in place without splitting or bumping version.
+    let version_table = run.version.load(Ordering::Relaxed);
+    let more_b: Vec<SequenceHash> = blocks[4..6].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(b, &more_b, &mut map_b);
+    assert_eq!(run.partials.load(Ordering::Relaxed), partials);
+    assert_eq!(run.version.load(Ordering::Relaxed), version_table);
+    assert_eq!(index.stats().runs_live, 1);
+    assert_eq!(index.stats().splits_by_hole, 0);
+    assert_eq!(index.entry_count(), 5);
+    assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 4)]);
+}
+
+#[test]
+fn inline_partial_lifecycle_encoding_split_and_walk_invariants() {
+    for &(worker, cutoff) in &[
+        (0u32, 1u32),
+        (1, 7),
+        (63, 4096),
+        (1023, 1),
+        (1023, 815_558),
+        (517, WORD_CHUNK as u32 - 3),
+    ] {
+        let raw = encode_inline_partial(worker, cutoff);
+        assert!(is_inline_partial(raw));
+        assert_ne!(raw, NONE);
+        assert_eq!(decode_inline_partial(raw), (worker, cutoff));
+    }
+    assert!(!is_inline_partial(NONE));
+
+    let index = ChainIndex::with_max_workers(1024);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let c = index.intern_worker("c").expect("id");
+    let (mut map_a, mut map_b, mut map_c) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..12).map(|p| content(91, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("store a");
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let used_before = index.arena.used();
+    let free_before = index.arena.free_words();
+
+    index
+        .apply_stored(b, &blocks[..3], None, &mut map_b)
+        .expect("lone prefix");
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(index.arena.free_words(), free_before);
+    assert_eq!(index.arena.partial_cutoff(NONE, b), None);
+    let (run, writer, coverage) = index.slab.run_writer_and_coverage(run_id);
+    let (window, _) = run.snapshot_full(writer);
+    assert_eq!(index.held_in(coverage, &window, a), 12);
+    assert_eq!(index.held_in(coverage, &window, b), 3);
+    assert_eq!(index.held_in(coverage, &window, c), 0);
+    let raw = run.partials.load(Ordering::Relaxed);
+    assert_eq!(index.arena.partial_cutoff(raw, b), Some(3));
+    assert_eq!(index.arena.partial_cutoff(raw, c), None);
+    assert_eq!(index.arena.partial_max(raw), 3);
+    assert_eq!(index.arena.partial_live(raw), 1);
+    assert_eq!(index.arena.partial_entries(raw), vec![(b, 3)]);
+    assert_eq!(index.find_matches(&chain, true).scores.len(), 2);
+
+    let v0 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .apply_stored(b, &blocks[..3], None, &mut map_b)
+        .expect("noop restore");
+    assert_eq!(index.slab.run(run_id).version.load(Ordering::Relaxed), v0);
+
+    index
+        .apply_stored(b, &blocks[3..7], Some(blocks[2].seq_hash), &mut map_b)
+        .expect("grow inline prefix");
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v0,
+        2
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 12), (b, 7)]);
+
+    let v1 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index.apply_removed(b, &[blocks[5].seq_hash, blocks[6].seq_hash], &mut map_b);
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v1,
+        2
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 12), (b, 5)]);
+
+    let v2 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .apply_stored(b, &blocks[5..], Some(blocks[4].seq_hash), &mut map_b)
+        .expect("promote inline to full");
+    assert_eq!(index.arena.used(), used_before);
+    assert_eq!(
+        index.slab.run(run_id).partials.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v2,
+        2
+    );
+
+    index.apply_removed(b, &[blocks[11].seq_hash, blocks[10].seq_hash], &mut map_b);
+    let words_before_second = index.arena.used();
+    let v3 = index.slab.run(run_id).version.load(Ordering::Relaxed);
+    index
+        .apply_stored(c, &blocks[..4], None, &mut map_c)
+        .expect("second prefix allocates table");
+    assert_eq!(
+        index.arena.used() - words_before_second,
+        4,
+        "second prefix allocates a 2-slot (4-word) table"
+    );
+    assert_eq!(
+        index.slab.run(run_id).version.load(Ordering::Relaxed) - v3,
+        2,
+        "the promoted table is published inside one version step"
+    );
+    assert!(!is_inline_partial(
+        index.slab.run(run_id).partials.load(Ordering::Relaxed)
+    ));
+    let (table_window, _) = run.snapshot_full(writer);
+    assert_eq!(index.held_in(coverage, &table_window, b), 10);
+    assert_eq!(index.held_in(coverage, &table_window, c), 4);
+    let mut kept = Vec::new();
+    let within = [u64::MAX; MAX_WORDS];
+    index.deepest_into(&chain, |h| h.0, &within, 3, |_| 0, &mut kept);
+    kept.sort_unstable();
+    assert_eq!(kept, vec![(a, 12), (b, 10), (c, 4)]);
+
+    let words_before_split = index.arena.used();
+    index.apply_removed(a, &[blocks[5].seq_hash], &mut map_a);
+    let suffix_id = index
+        .resolve(map_b.get(blocks[6].seq_hash).expect("suffix"))
+        .expect("resolved")
+        .0
+        .run;
+    let suffix_raw = index.slab.run(suffix_id).partials.load(Ordering::Relaxed);
+    assert!(is_inline_partial(suffix_raw));
+    assert_eq!(decode_inline_partial(suffix_raw), (b, 4));
+    assert!(index.arena.used() > words_before_split);
+    assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 10), (c, 4)]);
+
+    let arena = &index.arena;
+    assert_eq!(arena.partials_from(&[]), Some(NONE));
+    let u = arena.used();
+    let one = arena.partials_from(&[(b, 4)]).expect("inline");
+    assert!(is_inline_partial(one));
+    assert_eq!(arena.used(), u);
+    let free_before_one = arena.free_words();
+    arena.free_partials(one);
+    assert_eq!(
+        arena.free_words(),
+        free_before_one,
+        "an inline word owns no table to free"
+    );
+    let two = arena.partials_from(&[(b, 4), (c, 3)]).expect("table");
+    assert!(!is_inline_partial(two));
+    assert_eq!(arena.partial_live(two), 2);
+    let free_before_two = arena.free_words();
+    arena.free_partials(two);
+    assert_eq!(arena.free_words(), free_before_two + 6);
+
+    let big = arena.alloc_partials(MAX_PARTIAL * 2).expect("big table");
+    for w in 0..(MAX_PARTIAL as u32 + 5) {
+        assert!(arena.partial_put(big, w % MAX_PARTIAL as u32, 1));
+    }
+    let mut buf = [0u64; MAX_PARTIAL];
+    assert_eq!(arena.read_partial_table(big, &mut buf), MAX_PARTIAL);
+    arena.free_partials(big);
+}
+
+#[test]
+fn alloc_partials_aligns_after_odd_array_bumps_and_across_chunk_bounds() {
+    let arena = WordArena::new();
+    let a1 = arena
+        .alloc_array((1..9u32).map(u64::from), 8)
+        .expect("first 9-word array");
+    assert_eq!(a1, 2);
+    assert_eq!(arena.used(), 10);
+    let a2 = arena
+        .alloc_array((101..109u32).map(u64::from), 8)
+        .expect("second 9-word array");
+    assert_eq!(a2, 11);
+    assert_eq!(arena.used(), 19);
+
+    let t2 = arena.alloc_partials(2).expect("aligned 2-slot table");
+    assert_eq!(t2, 20);
+    assert!(!is_inline_partial(t2));
+    assert_eq!(arena.used(), 24);
+    assert_eq!(arena.word(18).load(Ordering::Relaxed), 108);
+
+    let t4 = arena.alloc_partials(4).expect("already-even 4-slot table");
+    assert_eq!(t4, 24);
+    assert!(!is_inline_partial(t4));
+    assert_eq!(arena.used(), 30);
+
+    arena.next.store((WORD_CHUNK - 5) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some((WORD_CHUNK - 4) as u32));
+    assert_eq!(arena.used(), WORD_CHUNK as u64);
+
+    arena.next.store((WORD_CHUNK - 3) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some(WORD_CHUNK as u32));
+    assert_eq!(arena.used(), (WORD_CHUNK + 4) as u64);
+
+    arena.next.store((WORD_CHUNK - 1) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some(WORD_CHUNK as u32));
+    assert_eq!(arena.used(), (WORD_CHUNK + 4) as u64);
+
+    let end = WORD_DIR * WORD_CHUNK;
+    arena.next.store((end - 3) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), None);
+    assert_eq!(arena.used(), (end - 3) as u64);
+
+    arena.next.store((end - 1) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), None);
+    assert_eq!(arena.used(), (end - 1) as u64);
+
+    arena.next.store((end - 5) as u64, Ordering::Relaxed);
+    assert_eq!(arena.bump_even(4), Some((end - 4) as u32));
+    assert_eq!(arena.used(), end as u64);
+
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let c = index.intern_worker("c").expect("id");
+    let (mut map_a, mut map_b, mut map_c) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain1: Vec<ContentHash> = (0..6).map(|p| content(201, p)).collect();
+    let chain2: Vec<ContentHash> = (0..6).map(|p| content(202, p)).collect();
+    let blocks1 = blocks_of(&chain1);
+    let blocks2 = blocks_of(&chain2);
+    index
+        .apply_stored(a, &blocks1, None, &mut map_a)
+        .expect("store chain1");
+    index
+        .apply_stored(a, &blocks2, None, &mut map_a)
+        .expect("store chain2");
+    assert_eq!(index.arena.used() & 1, 1);
+
+    index
+        .apply_stored(b, &blocks2[..3], None, &mut map_b)
+        .expect("inline partial");
+    let odd_before = index.arena.used();
+    index
+        .apply_stored(c, &blocks2[..4], None, &mut map_c)
+        .expect("table partial after odd bump");
+    let run_id = map_a.get(blocks2[0].seq_hash).expect("mapped").run;
+    let table = index.slab.run(run_id).partials.load(Ordering::Relaxed);
+    assert_eq!(table as u64, odd_before + 1);
+    assert!(!is_inline_partial(table));
+    assert_eq!(scores(&index, &chain2), vec![(a, 6), (b, 3), (c, 4)]);
+    assert_eq!(scores(&index, &chain1), vec![(a, 6)]);
+
+    index.apply_cleared(b, &mut map_b);
+    index.apply_cleared(c, &mut map_c);
+    assert_eq!(
+        index.slab.run(run_id).partials.load(Ordering::Relaxed),
+        NONE
+    );
+    assert_eq!(index.stats().partial_entries, 0);
+}
+
+#[test]
+fn inline_cutoff_update_wraps_low_seqlock_without_bumping_generation() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let c = index.intern_worker("c").expect("id");
+    let (mut map_a, mut map_b, mut map_c) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(303, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("warm run id");
+    index.apply_cleared(a, &mut map_a);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("reincarnate run");
+    index
+        .apply_stored(b, &blocks[..3], None, &mut map_b)
+        .expect("inline prefix");
+
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let run = index.slab.run(run_id);
+    let generation = run.generation();
+    assert_eq!(generation, 1);
+
+    run.version.store(
+        (u64::from(generation) << 32) | 0xffff_fffe,
+        Ordering::Relaxed,
+    );
+    index
+        .apply_stored(b, &blocks[3..6], Some(blocks[2].seq_hash), &mut map_b)
+        .expect("grow inline cutoff across low wrap");
+    assert_eq!(run.generation(), generation);
+    assert_eq!(
+        run.version.load(Ordering::Relaxed),
+        u64::from(generation) << 32
+    );
+    assert_eq!(
+        decode_inline_partial(run.partials.load(Ordering::Relaxed)),
+        (b, 6)
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 6)]);
+
+    index
+        .apply_stored(c, &blocks, None, &mut map_c)
+        .expect("root store reaches wrapped run");
+    assert_eq!(map_c.get(blocks[0].seq_hash).expect("mapped").run, run_id);
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 6), (c, 8)]);
+
+    run.version.store(
+        (u64::from(generation) << 32) | 0xffff_fffe,
+        Ordering::Relaxed,
+    );
+    index.apply_removed(b, &[blocks[4].seq_hash, blocks[5].seq_hash], &mut map_b);
+    assert_eq!(run.generation(), generation);
+    assert_eq!(
+        run.version.load(Ordering::Relaxed),
+        u64::from(generation) << 32
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4), (c, 8)]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a version step opened inside another")]
+fn nested_begin_update_panics_in_debug() {
+    let run = Run::blank();
+    run.begin_update();
+    run.begin_update();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "`None` drops an inline word only")]
+fn drop_partial_none_rejects_table_in_debug() {
+    let index = ChainIndex::with_max_workers(8);
+    let table = index.arena.alloc_partials(MIN_TABLE_SLOTS).expect("table");
+    let run = Run::blank();
+    run.partials.store(table, Ordering::Relaxed);
+    index.drop_partial(&run, table, None);
 }
 
 #[test]
@@ -4092,10 +4655,10 @@ fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
     assert_eq!(index.worker_block_count(a), 12);
     assert!(!index.apply_removals(
         a,
-        vec![BlockRef {
+        vec![packed(BlockRef {
             run: GONE,
             offset: 0
-        }]
+        })]
     ));
     assert_eq!(index.worker_block_count(a), 12);
 
@@ -4124,44 +4687,31 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut work = Vec::new();
-    let mut freed = FreedRuns::Empty;
-    let mut wrong_gen_offsets = vec![0];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        Some(live_gen.wrapping_add(1)),
-        &mut wrong_gen_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(index.worker_block_count(holder), 6);
-
-    let mut bystander_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        bystander,
-        run_id,
-        None,
-        &mut bystander_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(bystander_offsets, vec![3, 1]);
+    let named = [1, 3].map(|offset| {
+        packed(BlockRef {
+            run: run_id,
+            offset,
+        })
+    });
+    let not_removed = |worker: u32, generation: u32| {
+        let removal = Removal {
+            run: run_id,
+            generation,
+            base: 0,
+            blocks: &named,
+        };
+        let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
+        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed));
+        assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty());
+    };
+    not_removed(holder, live_gen.wrapping_add(1));
+    not_removed(bystander, live_gen);
     assert_eq!(index.worker_block_count(holder), 6);
 
     let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(holder, &all, &mut map);
     assert!(index.slab.writer(run_id).meta.lock().dead);
-    let mut dead_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        None,
-        &mut dead_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(dead_offsets, vec![3, 1]);
+    not_removed(holder, index.slab.run(run_id).generation());
 }
 
 #[test]
@@ -4244,7 +4794,7 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
 }
 
 #[test]
-fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
+fn lock_free_store_plan_reuses_held_state_and_counts_landing_mismatches() {
     let index = ChainIndex::with_max_workers(8);
     let mut reference = ReferenceIndexer::new();
     let a = index.intern_worker("a").expect("a");
@@ -4291,11 +4841,11 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
                 a,
                 run_id,
                 run,
-                writer,
                 coverage,
                 &mut meta,
                 0,
                 &blocks,
+                Some(index.match_run(&blocks, &window, 0)),
                 0,
                 &mut pending,
             ),
@@ -4318,7 +4868,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
     reference
         .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash))
         .expect("ref b diverge at held");
-    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(index.stats().landing_mismatches, 1);
     assert_eq!(scores(&index, &chain), vec![(a, 4), (b, 2), (c, 3)]);
     assert_eq!(
         scores(&index, &[chain[0], chain[1], content(75, 2)]),
@@ -4359,7 +4909,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
     reference
         .apply_stored(b, &skip_impostor, None)
         .expect("ref b skip impostor");
-    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(index.stats().landing_mismatches, 2);
     assert_eq!(scores(&index, &chain2), vec![(a, 4), (b, 1), (c, 3)]);
     assert_eq!(
         scores(&index, &[chain2[0], content(79, 1)]),
@@ -5381,12 +5931,13 @@ fn moved_hash_into_a_kept_place_split_after_placement_is_not_evicted() {
         offset: 0,
         start: 0,
         count: 2,
+        held: 2,
         conflicts: 2,
     }];
     index.apply_removed(v, &[b.seq_hash], &mut mv);
     let (t, _) = index.resolve(s).expect("forwarded again");
     assert_ne!(t.run, s.run);
-    index.write_placements(w, &[c, e], &pending, &mut mw);
+    index.write_placements(w, &[c, e], &pending, &mut mw, false);
     assert_eq!(index.stats().moved_hashes, 1);
     assert_eq!(scores(&index, &[x, x, x, x]), vec![(w, 4)]);
     assert_eq!(index.worker_block_count(w), 4);
@@ -5482,6 +6033,120 @@ fn concurrent_lookup_sees_worker_promoted_from_partial_to_full() {
     });
     assert!(saw_promoted);
     assert!(no_version_bumps > 0);
+}
+
+/// No other prefix holder: the entry stands in the run's header, not in a table.
+#[test]
+fn concurrent_lookups_see_a_lone_holder_move_between_a_prefix_and_the_run() {
+    use std::sync::atomic::AtomicBool;
+
+    const OVERLAPS: usize = 300_000;
+
+    struct Gone<'a>(&'a AtomicBool);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(8);
+    let full = index.intern_worker("full").expect("full");
+    let mover = index.intern_worker("mover").expect("mover");
+    let chain: Vec<ContentHash> = (0..4).map(|p| content(77, p)).collect();
+    let blocks = blocks_of(&chain);
+    let tail = [blocks[2].seq_hash, blocks[3].seq_hash];
+    let (mut full_map, mut map) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index
+        .apply_stored(full, &blocks, None, &mut full_map)
+        .expect("full");
+    index
+        .apply_stored(mover, &blocks[..2], None, &mut map)
+        .expect("prefix");
+    let run_id = full_map.get(blocks[0].seq_hash).expect("mapped").run;
+    let partials = &index.slab.run(run_id).partials;
+
+    assert_eq!(scores(&index, &chain), vec![(full, 4), (mover, 2)]);
+    index
+        .apply_stored(mover, &blocks[2..], Some(blocks[1].seq_hash), &mut map)
+        .expect("whole run");
+    assert_eq!(scores(&index, &chain), vec![(full, 4), (mover, 4)]);
+    index.apply_removed(mover, &tail, &mut map);
+
+    // Odd while the mover is on its way to the whole run.
+    let step = AtomicUsize::new(0);
+    let gone = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Built before spawning so a panic while starting a reader still stops earlier ones.
+        let mover_gone = Gone(&gone);
+        let readers = [(); 2].map(|()| {
+            let (index, chain, step, gone) = (&index, &chain, &step, &gone);
+            scope.spawn(move || {
+                let (mut seen, mut overlaps) = ([0usize; 5], 0usize);
+                let mut bad = None;
+                while overlaps < OVERLAPS && !gone.load(Ordering::Relaxed) {
+                    let before = step.load(Ordering::Acquire);
+                    let (mut full_hits, mut full_depth) = (0usize, 0u32);
+                    let (mut mover_hits, mut mover_depth) = (0usize, 0u32);
+                    let mut stray = false;
+                    index.score_into(
+                        chain,
+                        |hash| hash.0,
+                        false,
+                        |worker, depth| {
+                            if worker == mover {
+                                mover_hits += 1;
+                                mover_depth = depth;
+                            } else if worker == full {
+                                full_hits += 1;
+                                full_depth = depth;
+                            } else {
+                                stray = true;
+                            }
+                        },
+                    );
+                    fence(Ordering::Acquire);
+                    let after = step.load(Ordering::Acquire);
+                    if stray
+                        || full_hits != 1
+                        || full_depth != 4
+                        || mover_hits != 1
+                        || (mover_depth != 2 && mover_depth != 4)
+                    {
+                        bad = Some((mover_hits, mover_depth, full_hits, full_depth, stray));
+                        gone.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    seen[mover_depth as usize] += 1;
+                    // Wait until both states appeared so a stalled writer cannot end the loop early.
+                    if seen[2] > 0 && seen[4] > 0 && (before % 2 == 1 || before != after) {
+                        overlaps += 1;
+                    }
+                }
+                (bad, overlaps)
+            })
+        });
+        while readers.iter().any(|reader| !reader.is_finished()) {
+            assert!(is_inline_partial(partials.load(Ordering::Relaxed)));
+            step.fetch_add(1, Ordering::AcqRel);
+            index
+                .apply_stored(mover, &blocks[2..], Some(blocks[1].seq_hash), &mut map)
+                .expect("whole run");
+            step.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(partials.load(Ordering::Relaxed), NONE);
+            index.apply_removed(mover, &tail, &mut map);
+        }
+        drop(mover_gone);
+        let results = readers.map(|reader| reader.join().expect("reader"));
+        for (bad, _) in results {
+            assert_eq!(
+                bad, None,
+                "bad lookup (mover_hits, mover_depth, full_hits, full_depth, stray)"
+            );
+        }
+        for (_, overlaps) in results {
+            assert_eq!(overlaps, OVERLAPS);
+        }
+    });
 }
 
 fn root_occupancy(index: &ChainIndex) -> [u32; ROOT_NONEMPTY_WORDS] {
@@ -5991,7 +6656,7 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
         let meta = slot.writer.0.meta.lock();
         let mut pending = PendingRuns::Empty;
         let before_alloc = index.stats().runs_allocated;
-        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, &mut pending) else {
+        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, None, &mut pending) else {
             panic!("existing inline child");
         };
         assert_eq!(found, Some((run1, 1)));
@@ -6205,6 +6870,8 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 
 mod arena_and_slab_invariants;
 mod internal_invariants;
+mod removal_and_hop_tests;
+mod second_names_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {
@@ -6604,3 +7271,5 @@ fn plan_child_does_not_touch_slab_before_confirm_on_recycled_table() {
         Plan::Lock
     ));
 }
+
+mod link_child_compaction_tests;

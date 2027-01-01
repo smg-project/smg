@@ -171,12 +171,18 @@ fn partial_table_growth_at_power_of_two_needed_doubles_once() {
     let mut next_worker = 1usize;
     let mut live_partials: Vec<(u32, ChainBlockMap)> = Vec::new();
 
+    let before_first = index.stats().arena_bytes;
     let first = index.intern_worker("w1").unwrap();
     next_worker += 1;
     let mut first_map = ChainBlockMap::default();
     index
         .apply_stored(first, prefix, None, &mut first_map)
         .unwrap();
+    assert_eq!(
+        index.stats().arena_bytes,
+        before_first,
+        "a lone partial holder stays inline without allocating a table"
+    );
     live_partials.push((first, first_map));
 
     for (current_slots, next_slots) in [(2usize, 4usize), (4, 8), (8, 16)] {
@@ -503,7 +509,7 @@ fn mid_run_split_sizes_suffix_partial_table_with_exact_double_headroom() {
     let split_fixed_bytes = table_bytes(2) + table_bytes(4);
 
     for (n, expected_slots, extra_partials) in [
-        (1usize, 2usize, 0usize),
+        (1usize, 0usize, 0usize),
         (2, 4, 0),
         (4, 8, 0),
         (5, 16, 4),
@@ -533,9 +539,14 @@ fn mid_run_split_sizes_suffix_partial_table_with_exact_double_headroom() {
         assert_eq!(after.splits_by_hole, 1);
         assert_eq!(after.runs_live, 2);
         assert_eq!(after.partial_entries, n);
+        let suffix_partial_bytes = if expected_slots == 0 {
+            0
+        } else {
+            partial_table_bytes(expected_slots)
+        };
         assert_eq!(
             after.arena_bytes - before_split,
-            split_fixed_bytes + partial_table_bytes(expected_slots),
+            split_fixed_bytes + suffix_partial_bytes,
             "split carrying {n} partial holders must size suffix table to {expected_slots} slots"
         );
 

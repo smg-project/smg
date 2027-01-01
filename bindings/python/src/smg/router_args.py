@@ -826,18 +826,16 @@ class RouterArgs:
     webrtc_bind_addr: str | None = None
     # WebRTC: the STUN server (host:port; "none" disables it)
     webrtc_stun_server: str | None = None
-    # Worker overload protection is on by default; False switches both
-    # thresholds off (--disable-worker-overload-protection)
-    worker_overload_protection: bool = True
+    # None = not stated (on for classic/pairs, off for GC plain); True = both on; False = both off
+    worker_overload_protection: bool | None = None
     # Refuse with a 503 when every worker a request could use is overloaded,
     # instead of routing it to the least-loaded one (or, for a cache-aware
     # prefill pool of a prefill/decode pair or a regular request that
     # consistent_hashing places by its routing key, by its policy)
     worker_overload_shed: bool = False
-    # Absolute per-worker overload thresholds (token usage, waiting requests), as
-    # the Rust CLI defaults them; None switches one signal off
-    worker_overload_token_usage: float | None = 0.8
-    worker_overload_waiting_requests: int | None = 8
+    # Per-worker overload thresholds (... = not stated; None disables that signal)
+    worker_overload_token_usage: float | None | object = ...
+    worker_overload_waiting_requests: int | None | object = ...
     worker_ports_annotation: str = "smg.ai/worker-ports"
     # Liveness: seconds without any contact from a worker whose KV-event
     # stream pushes load records before it is vetoed as unreachable (0 = off)
@@ -1431,7 +1429,7 @@ class RouterArgs:
         routing_group.add_argument(
             f"--{prefix}worker-overload-waiting-requests",
             type=int,
-            default=RouterArgs.worker_overload_waiting_requests,
+            default=argparse.SUPPRESS,
             help=(
                 "Queued-request count AT OR ABOVE which a worker is considered"
                 " overloaded and left out of routing while another worker is"
@@ -1445,18 +1443,19 @@ class RouterArgs:
                 " The signal is the queued (waiting)"
                 " request count, summed across DP ranks. Must be >= 1: the"
                 " comparison is inclusive, so 0 would veto every worker"
-                " unconditionally. Defaults to 8."
+                " unconditionally. Defaults to 8 (unset on --grand-central on plain workers)."
             ),
         )
         routing_group.add_argument(
             f"--{prefix}worker-overload-token-usage",
             type=float,
-            default=RouterArgs.worker_overload_token_usage,
+            default=argparse.SUPPRESS,
             help=(
                 "KV-cache token usage AT OR ABOVE which a worker is considered"
                 " overloaded and left out of routing while another worker is"
                 " under the thresholds (see --worker-overload-waiting-requests)."
-                " Defaults to 0.8. This signal is mean KV-cache token usage"
+                " Defaults to 0.8 (unset on --grand-central on plain workers)."
+                " This signal is mean KV-cache token usage"
                 " across DP ranks, the same one"
                 " --balance-token-usage-threshold reads, applied as an absolute"
                 " per-worker CEILING rather than a fleet-relative spread. Backend"
@@ -1470,12 +1469,11 @@ class RouterArgs:
         routing_group.add_argument(
             f"--{prefix}worker-overload-protection",
             action="store_true",
-            default=None,
+            default=argparse.SUPPRESS,
             help=(
-                "Worker overload protection is on by default (8 waiting requests,"
-                " 0.8 KV usage); this flag keeps it on and is accepted so older"
-                " command lines still parse. --disable-worker-overload-protection"
-                " switches both thresholds off."
+                "Enable both worker overload thresholds (8 waiting requests,"
+                " 0.8 KV usage). Under --grand-central on, plain workers omit"
+                " both unless set. --disable-worker-overload-protection turns both off."
             ),
         )
         routing_group.add_argument(
@@ -1548,7 +1546,9 @@ class RouterArgs:
                 " a worker becomes routable, until its index has grown by"
                 " --worker-warmup-blocks blocks, one cache miss in"
                 " 1/--worker-warmup-share is routed to it so it builds a cache"
-                " instead of idling. 0 disables. Defaults to 60."
+                " instead of idling. 0 disables. Defaults to 60 (off by default"
+                " under --grand-central on unless a --worker-warmup-* flag is set"
+                " to a positive value other than its default)."
             ),
         )
         routing_group.add_argument(
@@ -1577,7 +1577,9 @@ class RouterArgs:
                 "A worker whose index holds less than this share of the fleet's"
                 " median (or nothing) is thin and receives the warm-up slice until"
                 " it has grown by --worker-warmup-blocks, whatever emptied it. A"
-                " finite value from 0.0 to 1.0; 0 keeps the age rule alone. Defaults to 0.5."
+                " finite value from 0.0 to 1.0; 0 disables thin-cache warming and"
+                " keeps the age rule. Under --grand-central on, 0 by itself does"
+                " not turn warm-up on. Defaults to 0.5."
             ),
         )
         routing_group.add_argument(
@@ -1737,8 +1739,8 @@ class RouterArgs:
                 "Most bytes the router may hold for a request it buffers only"
                 " to keep it retryable. Requests the router must parse buffer"
                 " regardless (bounded by max-payload-size); other eligible"
-                " requests buffer up to this many bytes when router retries"
-                " are enabled and otherwise stream to the worker verbatim,"
+                " requests buffer up to this many bytes under router retries"
+                " or a shadow and otherwise stream to the worker verbatim,"
                 " forfeiting router-level retries; a streamed request reaches"
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
@@ -2676,10 +2678,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.max_concurrent_requests,
             help=(
-                "Maximum standing concurrent requests; each admission permit"
-                " is held for the full response, including streaming bodies."
-                " -1 (default) derives the bound from the host (1024 per"
-                " available core, at least 4096); 0 disables it."
+                "Standing concurrent requests; permits last through streaming"
+                " responses. -1 (default) bounds single-model standalone fleets"
+                " to 90%% of healthy servers' max_running_requests per gateway"
+                " (unstated peers take the reporting mean; fallback 1024/core,"
+                " min 4096, when none reports, multi-model, labeled pools,"
+                " holding spec, or controller); 0 disables it."
             ),
         )
         rate_limit_group.add_argument(
@@ -3605,7 +3609,7 @@ class RouterArgs:
             default=[],
             help=(
                 "Mesh listeners of other members to join, as ip:port (a hostname is"
-                " refused), separate values or one comma-separated list"
+                " looked up), separate values or one comma-separated list"
             ),
         )
         mesh_group.add_argument(

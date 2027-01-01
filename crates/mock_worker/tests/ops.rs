@@ -396,6 +396,17 @@ async fn tokenizer_bundle_excludes_unrelated_files_and_weights() -> anyhow::Resu
     std::fs::write(dir.path().join("chat_template.jinja"), "{{ messages }}")?;
     std::fs::write(dir.path().join("custom.tiktoken"), "a 0\n")?;
     std::fs::write(dir.path().join("sp.model"), "model")?;
+    std::fs::create_dir(dir.path().join("tokenizer-compat"))?;
+    std::fs::write(
+        dir.path()
+            .join("tokenizer-compat")
+            .join("chat_template.jinja"),
+        "compat:{{ messages }}",
+    )?;
+    std::fs::write(
+        dir.path().join("tokenizer-compat").join("tokenizer.json"),
+        "{}",
+    )?;
     std::fs::write(dir.path().join("model.safetensors"), "weights")?;
     std::fs::write(dir.path().join("README.md"), "docs")?;
     for i in 0..50 {
@@ -417,10 +428,16 @@ async fn tokenizer_bundle_excludes_unrelated_files_and_weights() -> anyhow::Resu
         "chat_template.jinja",
         "custom.tiktoken",
         "sp.model",
+        "tokenizer-compat/chat_template.jinja",
     ] {
         assert!(extracted.path().join(included).is_file(), "{included}");
     }
-    for excluded in ["model.safetensors", "README.md", "extra_00.bin"] {
+    for excluded in [
+        "model.safetensors",
+        "README.md",
+        "extra_00.bin",
+        "tokenizer-compat/tokenizer.json",
+    ] {
         assert!(!extracted.path().join(excluded).exists(), "{excluded}");
     }
 

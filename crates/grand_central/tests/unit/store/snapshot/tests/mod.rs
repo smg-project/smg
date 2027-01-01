@@ -4,6 +4,7 @@ use crate::{
     store::{GatewayId, MemoryStore, WorkerFacts},
 };
 
+mod left_models;
 #[cfg(feature = "controller")]
 mod members;
 mod veto_reader;

@@ -78,6 +78,7 @@ Over any other it refuses the field as not in this build.
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
+| `finding_share` | It counts worker load on every route (as in `counting_worker_load`), hands in its load feed (`set_loads`, publishing at least every 25 s), and runs the engine's task. | No field. Estimates share from own in-flight over reported running and waiting, warning after 30 s under 60% (gaps over 25 s reset timers); ignored beside `stating_hosts` or copies. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `labels` on a binding. |
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
@@ -93,12 +94,12 @@ Each call takes the catalog by value, and a catalog can say more than one, as in
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
-When deciding in its own process, it says `counting_worker_load` and `naming_peers`; under a controller address it says `asking_controller` instead.
+When deciding in its own process, it says `counting_worker_load` and `naming_peers`, and `sending_copies` where its HTTP router serves single workers; under a controller address it says `asking_controller` instead.
 
-The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
+The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests`, `sending_copies` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
 For a custom `refusal` block on a rate limit, scheduler or `has-capacity` filter, the controller sends the block on `Decision.refusal`.
-Neither the gateway nor the service sends copies yet: each clears `sending_copies` from any catalog it is handed.
+A gateway that sends no copies clears `sending_copies` from a catalog it is handed.
 The service holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.
@@ -644,7 +645,7 @@ It reads its parameters there, and it can ask two things more.
 
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.
 
-- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^31.
+- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^30.
   `unsized_requests` counts the sends that stated none, and the stage chooses their price.
 
 - `estimated_tokens` is one price: the text bytes the host stated for each such send, over four, summed.

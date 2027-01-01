@@ -128,7 +128,7 @@ pub(super) fn named_arguments_calls(
             )
         })
         .collect();
-    Some(count.triggered(vec![open.to_string()], tags))
+    Some(count.triggered_calls(vec![open.to_string()], tags, false))
 }
 
 fn list(tools: &[&Tool], count: Count<'_>) -> Grammar {
@@ -191,7 +191,7 @@ pub(super) fn list_tag(markers: &CallMarkers<'_>, tools: &[&Tool], count: Count<
     } else {
         (list(tools, inside), markers.call_close)
     };
-    count.triggered(
+    count.one_block().triggered(
         vec![markers.call_open.to_string()],
         vec![Tag::new(markers.call_open, content, close)],
     )

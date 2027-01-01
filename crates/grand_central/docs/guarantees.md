@@ -191,8 +191,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
-  A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 3 or 4 in range.
+  A gateway that speaks protocol 2 or earlier alone is refused: upgrade it before its controller.
 
 - For the count of gateways that a controller's frames state, either order of an upgrade is safe.
   A gateway older than the field reads past it.
@@ -511,8 +511,8 @@ Two rules keep one lease standing for one request.
   No gateway could use them.
 
 - **A request asked again.**
-  A gateway whose stream ended sends each unanswered request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
-  The controller ends the lease of the earlier ask at once, where it still waits for a dispatch, and decides the request anew.
+  After a stream ends, a gateway resends each unanswered request other than a `DecideRequest.mirror` copy with `DecideRequest.again` ([`contracts`](../contracts)).
+  The controller ends any waiting lease and decides anew; a copy keeps no retry marker and ends no lease.
 
 What a gateway must hold to:
 
@@ -694,6 +694,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
   Where neither is so, a pair's lease stays.
 
+- Behind pages with `resume`, the controller also drops each ticket it holds of that gateway ahead of releasing unlisted sides.
+
+- A single listed `chosen` is a copy's lease (`DecideRequest.mirror`), and one listed otherwise a live lease.
+  A lease the controller holds or remembers as the other kind is not restored.
+
+- Where such a lease was dispatched it is released as expired, and where it waits it is left to its five seconds.
+  The controller warns once for the `Hello`, naming the gateway and how many it so released.
+
 - On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
@@ -737,7 +745,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Where the controller remembers that decode as ended, the page restores nothing.
 
 - An id listed as a single's lease and as a pair's side ends the stream with `INVALID_ARGUMENT` at the last page.
-  So does a pair whose two sides state two kinds.
+  So does an id listed as a single both `chosen` and not, and a pair whose two sides state two kinds.
 
 - A page states no canary, and no revision of a prefill worker's row.
   So a pair that the controller neither holds nor remembers takes no second decode.
@@ -745,7 +753,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 **What a restored lease carries.**
 
-- Its id, its worker and rank, its request's id, its session key and the tokens its request stated.
+- Its id, its worker and rank, its request's id, its session key (none for a copy) and the tokens its request stated.
 
 - Each side of a pair carries its own worker and rank, session key and tokens, and the stages hear each side's words.
 
@@ -803,6 +811,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A side whose dispatch the gateway reported is listed as dispatched, on the worker that report named.
   Any other is listed as waiting, on the first target of its pick.
+
+- A copy's (`DecideRequest.mirror`) lease is listed as a `chosen` single with no session key, writes no pin, and stays listed while an unread end awaits replay.
 
 - A pair's decode that its first decision named and no call issued is listed as chosen, on the first decode that decision named.
   It is stated under its prefill's lease and no session key: the link holds no lease of that side.
@@ -1093,6 +1103,12 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - A file that moves at several looks in a row counts as one that cannot be read, until it rests.
   A file that passed and is unchanged keeps 0 when a later read of it fails.
+
+- A path that cannot be looked up, as on a stale network mount, counts as a file that cannot be read, until a look finds it.
+  What was known of the file stands meanwhile: the same file found again is no change, a missing one is.
+
+- A file that a volume mounted anew shows under another device number counts as a change.
+  So does an empty mount point, which has no file.
 
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
   A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.

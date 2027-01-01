@@ -4099,7 +4099,7 @@ mod conversation_body_refusals {
     #[tokio::test]
     async fn the_posting_routes_refuse_a_malformed_body_in_the_envelope() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
-            port: 18131,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,

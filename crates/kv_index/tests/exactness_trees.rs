@@ -1,15 +1,15 @@
 //! Reference exactness tests for `StringTree` and `TokenTree` (flat model: no nodes, page keys,
 //! clocks, or locks).
 //! Above-budget eviction asserts size falls, no entry or tenant is added, and per-tenant eviction
-//! removes no other tenant, then adopts the tree's listing; eviction choice (clock-driven) and
-//! ending size against `max_size` are not asserted.
-//! One test per tree (process-wide clocks). Env: `KV_INDEX_TREE_CALLS` (1000),
+//! removes no other tenant, then adopts the tree's listing; ending size against `max_size` is not
+//! asserted, and eviction choice (clock-driven) only in `use_order`.
+//! One such test per tree (process-wide clocks). Env: `KV_INDEX_TREE_CALLS` (1000),
 //! `KV_INDEX_TREE_SEEDS` (3), `KV_INDEX_EXACTNESS_SEED` (base seed).
 //! Also pins `ModelTrees` and `ReferenceIndexer` public-API invariants.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use kv_index::{
@@ -91,8 +91,14 @@ impl Reference {
     }
 
     fn matched(&self, text: &[u32]) -> (usize, BTreeSet<String>) {
-        let reach = self.reach(text);
-        (reach, self.tenants_at(&text[..reach]))
+        let on_the_way = self.entries.iter().filter_map(|(path, tenants)| {
+            let units = common_units(path, text) / self.unit * self.unit;
+            let is_held = units > self.above(path).len() && !tenants.is_empty();
+            is_held.then(|| (units, tenants.clone()))
+        });
+        on_the_way
+            .max_by_key(|(units, _)| *units)
+            .unwrap_or_default()
     }
 
     /// `StringTree::prefix_match_tenant`: needs `tenant` on the entry and all non-root ancestors.
@@ -685,8 +691,15 @@ fn run_seeds(label: &str, tree: impl Fn() -> Production, inside_a_character: boo
     );
 }
 
+/// Held by every test that moves the clock of the string trees: one of them depends on its parity.
+fn string_clock() -> MutexGuard<'static, ()> {
+    static CLOCK: Mutex<()> = Mutex::new(());
+    CLOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[test]
 fn the_string_tree_answers_as_the_reference_at_every_call() {
+    let _clock = string_clock();
     run_seeds("string tree", || Production::Text(StringTree::new()), true);
 }
 
@@ -783,4 +796,461 @@ fn reference_indexer_worker_block_count_tracks_stores_removals_and_clears() {
 
     reference.remove_worker(3);
     assert_eq!(reference.worker_block_count(3), 0);
+}
+
+/// Which uses of two leaves eviction keeps apart. A later use is newer than an earlier use of
+/// another leaf if either of them inserts, or if an insert or an eviction pass ran between them;
+/// "later" means begun after the other returned. Two hits with neither between are not in it.
+#[expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
+mod use_order {
+    use std::{
+        cell::Cell,
+        ptr,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    use kv_index::{MatchResult, RadixTree, StringTree, TenantId, TokenTree};
+
+    use super::string_clock;
+
+    /// Not today: a match that inserts nothing for its leaf's owner refreshes the leaf only if it
+    /// draws a multiple of 8 from the clock that all requests share. With one other draw before
+    /// each, all of a leaf's matches can draw odd epochs, and it goes first however often it matches.
+    const STRING_MATCHES_KEEP_THE_ORDER: bool = false;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Insert(usize),
+        Hit(usize),
+        Lookup(usize),
+        Match(usize),
+        InsertElsewhere,
+        HitElsewhere,
+        MissElsewhere,
+        EvictElsewhere,
+        EvictNothing,
+    }
+    use Step::{
+        EvictElsewhere, EvictNothing, Hit, HitElsewhere, Insert, InsertElsewhere, Lookup, Match,
+        MissElsewhere,
+    };
+
+    const STEPS: [Step; 11] = [
+        Insert(0),
+        Insert(1),
+        Hit(0),
+        Hit(1),
+        Lookup(0),
+        Lookup(1),
+        Match(0),
+        Match(1),
+        InsertElsewhere,
+        EvictElsewhere,
+        EvictNothing,
+    ];
+
+    /// How many sequences of up to four `STEPS` the order decides, without matches and with them.
+    /// The trees keep more than it asks, so nothing else shows a case `ordered` loses or gains.
+    const DECIDED: [usize; 2] = [10_805, 11_929];
+
+    /// The requests held in turn, and how many of the 1,000 rounds of each it decides, likewise.
+    const HELD: [Step; 4] = [Hit(0), Hit(1), HitElsewhere, MissElsewhere];
+    const DECIDED_BESIDE: [[usize; 4]; 2] = [[348, 330, 669, 669], [384, 356, 739, 739]];
+
+    type Nested = (Step, Option<Step>);
+
+    /// Requests for the third leaf, and a step inside another; and whether the order decides.
+    const REQUESTS: [(&[Nested], bool); 5] = [
+        (
+            &[
+                (Hit(1), None),
+                (MissElsewhere, None),
+                (Hit(0), None),
+                (HitElsewhere, None),
+            ],
+            true,
+        ),
+        (
+            &[
+                (MissElsewhere, None),
+                (Hit(1), None),
+                (HitElsewhere, None),
+                (Hit(0), None),
+            ],
+            false,
+        ),
+        (&[(Hit(1), None), (MissElsewhere, Some(Hit(0)))], false),
+        (&[(MissElsewhere, Some(Hit(1))), (Hit(0), None)], false),
+        (&[(Hit(0), Some(Insert(1)))], false),
+    ];
+
+    impl Step {
+        fn uses(self, leaf: usize) -> bool {
+            matches!(self, Insert(used) | Hit(used) | Lookup(used) | Match(used) if used == leaf)
+        }
+
+        fn separates(self) -> bool {
+            matches!(
+                self,
+                Insert(_) | InsertElsewhere | MissElsewhere | EvictElsewhere | EvictNothing
+            )
+        }
+    }
+
+    /// A finished step, with the ticks at which it began and returned.
+    #[derive(Debug)]
+    struct Done {
+        step: Step,
+        began: u64,
+        returned: u64,
+    }
+
+    /// Whether the order puts `newer` after `older`, by the log alone.
+    fn ordered(log: &[Done], older: usize, newer: usize, matches_count: bool) -> bool {
+        let after = |step: &Done| {
+            let mut uses = log.iter().filter(|done| done.step.uses(older));
+            uses.all(|used| ptr::eq(used, step) || used.returned < step.began)
+        };
+        log.iter()
+            .filter(|last| last.step.uses(newer))
+            .filter(|last| matches_count || !matches!(last.step, Match(_)))
+            .any(|last| {
+                log.iter()
+                    .filter(|mid| mid.step.separates())
+                    .any(|mid| after(mid) && (ptr::eq(mid, last) || mid.returned < last.began))
+            })
+    }
+
+    /// The leaf that the order puts last, if it decides.
+    fn last_used(log: &[Done], matches_count: bool) -> Option<usize> {
+        (0..2).find(|&leaf| ordered(log, 1 - leaf, leaf, matches_count))
+    }
+
+    /// What the trait of both trees leaves out.
+    trait Uses: RadixTree<Key: Sync> {
+        const MATCHES_KEEP_THE_ORDER: bool;
+
+        /// A fused request, a hit on the whole key or a miss, that calls `inside` before its insert.
+        fn fused(&self, key: &Self::Key, tenant: &str, hit: bool, inside: &dyn Fn());
+        fn lookup(&self, key: &Self::Key, tenant: &str);
+        fn evict_to(&self, size: usize);
+        fn size(&self) -> usize;
+    }
+
+    impl Uses for StringTree {
+        const MATCHES_KEEP_THE_ORDER: bool = STRING_MATCHES_KEEP_THE_ORDER;
+
+        fn fused(&self, key: &str, tenant: &str, hit: bool, inside: &dyn Fn()) {
+            self.match_and_insert_with(key, |found| {
+                let whole = found.input_char_count;
+                assert_eq!(found.matched_char_count, if hit { whole } else { 0 });
+                inside();
+                Some(tenant)
+            });
+        }
+
+        fn lookup(&self, key: &str, tenant: &str) {
+            assert_eq!(self.prefix_match_tenant(key, tenant), key);
+        }
+
+        fn evict_to(&self, size: usize) {
+            self.evict_tenant_by_size(size);
+        }
+
+        fn size(&self) -> usize {
+            self.total_char_size()
+        }
+    }
+
+    impl Uses for TokenTree {
+        const MATCHES_KEEP_THE_ORDER: bool = true;
+
+        fn fused(&self, key: &[u32], tenant: &str, hit: bool, inside: &dyn Fn()) {
+            self.match_and_insert_with(key, |found| {
+                let whole = found.input_token_count;
+                assert_eq!(found.matched_token_count, if hit { whole } else { 0 });
+                inside();
+                Some(tenant)
+            });
+        }
+
+        fn lookup(&self, key: &[u32], _tenant: &str) {
+            assert_eq!(self.prefix_match_legacy(key).0, key);
+        }
+
+        fn evict_to(&self, size: usize) {
+            self.evict_tenant_by_size(size);
+        }
+
+        fn size(&self) -> usize {
+            self.total_token_size()
+        }
+    }
+
+    /// A tree that holds spare leaves of `other`, the oldest, and then leaves 0 and 1 of `owner`.
+    struct World<'a, T: Uses> {
+        tree: T,
+        leaves: [&'a T::Key; 2],
+        elsewhere: &'a T::Key,
+        ticks: AtomicU64,
+    }
+
+    impl<'a, T: Uses> World<'a, T> {
+        fn new(
+            tree: T,
+            spare: &[&T::Key],
+            [zero, one, elsewhere]: [&'a T::Key; 3],
+        ) -> (Self, Vec<Done>) {
+            for key in spare {
+                tree.insert(key, "other");
+            }
+            let world = Self {
+                tree,
+                leaves: [zero, one],
+                elsewhere,
+                ticks: AtomicU64::new(0),
+            };
+            let log = vec![world.run(Insert(0)), world.run(Insert(1))];
+            (world, log)
+        }
+
+        fn run(&self, step: Step) -> Done {
+            self.run_with(step, &|| {})
+        }
+
+        fn run_with(&self, step: Step, inside: &dyn Fn()) -> Done {
+            let tick = || self.ticks.fetch_add(1, Ordering::SeqCst);
+            let (tree, began) = (&self.tree, tick());
+            match step {
+                Insert(leaf) => tree.insert(self.leaves[leaf], "owner"),
+                Hit(leaf) => tree.fused(self.leaves[leaf], "owner", true, inside),
+                Lookup(leaf) => tree.lookup(self.leaves[leaf], "owner"),
+                Match(leaf) => {
+                    let found = tree.prefix_match_with_counts(self.leaves[leaf]);
+                    assert_eq!(found.matched_count(), found.input_count());
+                }
+                InsertElsewhere => tree.insert(self.elsewhere, "other"),
+                HitElsewhere => tree.fused(self.elsewhere, "other", true, inside),
+                MissElsewhere => tree.fused(self.elsewhere, "other", false, inside),
+                EvictElsewhere => tree.evict_to(tree.size() - 1),
+                EvictNothing => tree.evict_to(usize::MAX),
+            }
+            Done {
+                step,
+                began,
+                returned: tick(),
+            }
+        }
+
+        /// Evicts one of the two leaves; true if the order holds with matches too.
+        fn check(self, log: &[Done]) -> bool {
+            let owner = TenantId::from("owner");
+            self.tree.evict(&owner, self.tree.tenant_size(&owner) / 2);
+            let left = self
+                .leaves
+                .map(|key| self.tree.prefix_match(key).as_ref() == Some(&owner));
+            assert_ne!(left[0], left[1], "one leaf goes: {log:?}");
+            let stays = |matches_count| last_used(log, matches_count).is_none_or(|leaf| left[leaf]);
+            assert!(
+                stays(T::MATCHES_KEEP_THE_ORDER),
+                "the leaf used last went: {log:?}"
+            );
+            stays(true)
+        }
+    }
+
+    /// `REQUESTS`, and every sequence of up to four `STEPS`, on one thread.
+    fn check_every_short_sequence<T: Uses>(
+        tree: impl Fn() -> T,
+        spare: &[&T::Key],
+        keys: [&T::Key; 3],
+    ) {
+        for (steps, decided) in REQUESTS {
+            let (world, mut log) = World::new(tree(), spare, keys);
+            for &(step, inner) in steps {
+                let within = Cell::new(None);
+                let done = world.run_with(step, &|| within.set(inner.map(|step| world.run(step))));
+                log.extend(within.take());
+                log.push(done);
+            }
+            let decides = last_used(&log, T::MATCHES_KEEP_THE_ORDER).is_some();
+            assert_eq!(decides, decided, "{log:?}");
+            world.check(&log);
+        }
+        let (mut decided, mut matches_keep_it) = (0, true);
+        for length in 0..=4 {
+            for code in 0..STEPS.len().pow(length) {
+                let (world, mut log) = World::new(tree(), spare, keys);
+                let digits = (0..length).map(|place| code / STEPS.len().pow(place) % STEPS.len());
+                log.extend(digits.map(|digit| {
+                    let size = world.tree.size();
+                    let done = world.run(STEPS[digit]);
+                    let shrank = world.tree.size() < size;
+                    assert_eq!(shrank, done.step == EvictElsewhere, "{done:?}");
+                    done
+                }));
+                decided += usize::from(last_used(&log, T::MATCHES_KEEP_THE_ORDER).is_some());
+                matches_keep_it &= world.check(&log);
+            }
+        }
+        assert_eq!(decided, DECIDED[usize::from(T::MATCHES_KEEP_THE_ORDER)]);
+        assert_eq!(
+            matches_keep_it,
+            T::MATCHES_KEEP_THE_ORDER,
+            "do matches keep the order?"
+        );
+    }
+
+    /// One thread stops inside a fused request, a hit or a miss, while another takes three steps, and
+    /// goes on beside two more.
+    fn check_uses_beside_a_held_request<T: Uses>(
+        tree: impl Fn() -> T,
+        spare: &[&T::Key],
+        keys: [&T::Key; 3],
+    ) {
+        let mut decided = [0; HELD.len()];
+        for round in 0..4_000 {
+            let (world, mut log) = World::new(tree(), spare, keys);
+            let fused = HELD[round % HELD.len()];
+            if fused == HitElsewhere {
+                log.push(world.run(InsertElsewhere));
+            }
+            let (entered, inside) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let held = thread::scope(|scope| {
+                let world = &world;
+                let held = scope.spawn(move || {
+                    world.run_with(fused, &|| {
+                        let _ = entered.send(());
+                        // Nothing is ever sent: this returns when the other thread drops its sender.
+                        let _ = released.recv();
+                    })
+                });
+                inside
+                    .recv()
+                    .expect("the held request never reached its insert");
+                let mut release = Some(release);
+                for place in 0..5 {
+                    if place == 3 {
+                        drop(release.take());
+                    }
+                    let pick = round / HELD.len() * 7_919 / STEPS.len().pow(place) % STEPS.len();
+                    log.push(world.run(STEPS[pick]));
+                }
+                let held = held.join().expect("the held request panicked");
+                let third = &log[log.len() - 3];
+                assert!(
+                    third.returned < held.returned,
+                    "round {round}, hold too short: {log:?}"
+                );
+                held
+            });
+            // What the order decides if the request returns last, it decides whenever it returns.
+            log.push(Done {
+                returned: u64::MAX,
+                ..held
+            });
+            decided[round % HELD.len()] +=
+                usize::from(last_used(&log, T::MATCHES_KEEP_THE_ORDER).is_some());
+            log.pop();
+            log.push(held);
+            world.check(&log);
+        }
+        assert_eq!(
+            decided,
+            DECIDED_BESIDE[usize::from(T::MATCHES_KEEP_THE_ORDER)]
+        );
+    }
+
+    const SPARE: [&str; 6] = [
+        "1-spare", "2-spare", "3-spare", "4-spare", "5-spare", "6-spare",
+    ];
+    const TEXTS: [&str; 3] = ["alpha", "bravo", "elsewhere"];
+
+    fn with_pages(check: impl FnOnce(&[&[u32]], [&[u32]; 3])) {
+        let pages: Vec<Vec<u32>> = (0..9)
+            .map(|page| (page * 16..(page + 1) * 16).collect())
+            .collect();
+        let pages: Vec<&[u32]> = pages.iter().map(Vec::as_slice).collect();
+        check(&pages[3..], [pages[0], pages[1], pages[2]]);
+    }
+
+    #[test]
+    fn string_tree_eviction_keeps_the_order_of_every_short_sequence() {
+        let _clock = string_clock();
+        check_every_short_sequence(StringTree::new, &SPARE, TEXTS);
+    }
+
+    #[test]
+    fn token_tree_eviction_keeps_the_order_of_every_short_sequence() {
+        with_pages(|spare, keys| {
+            check_every_short_sequence(TokenTree::new, spare, keys);
+        });
+    }
+
+    #[test]
+    fn string_tree_eviction_keeps_the_order_beside_a_held_request() {
+        let _clock = string_clock();
+        check_uses_beside_a_held_request(StringTree::new, &SPARE, TEXTS);
+    }
+
+    #[test]
+    fn token_tree_eviction_keeps_the_order_beside_a_held_request() {
+        with_pages(|spare, keys| {
+            check_uses_beside_a_held_request(TokenTree::new, spare, keys);
+        });
+    }
+
+    type Call = fn(&StringTree);
+
+    #[test]
+    fn string_tree_matches_beside_inserts_from_both_clock_parities() {
+        let _clock = string_clock();
+        let calls: [(&str, Call); 5] = [
+            ("match_prefix_with_counts", |tree| {
+                tree.insert_text("elsewhere", "other");
+                tree.match_prefix_with_counts("alpha");
+            }),
+            ("prefix_match_legacy", |tree| {
+                tree.insert_text("elsewhere", "other");
+                tree.prefix_match_legacy("alpha");
+            }),
+            ("RadixTree::prefix_match", |tree| {
+                tree.insert_text("elsewhere", "other");
+                tree.prefix_match("alpha");
+            }),
+            ("match_and_insert_with, none selected", |tree| {
+                tree.insert_text("elsewhere", "other");
+                tree.match_and_insert_with("alpha", |_| None);
+            }),
+            ("match_and_insert, another owner", |tree| {
+                tree.match_and_insert("alpha", "other");
+            }),
+        ];
+        for (call, one_insert_and_one_match) in calls {
+            let kept = (0..2).filter(|&shift| {
+                let tree = StringTree::new();
+                tree.insert_text("alpha", "owner");
+                tree.insert_text("bravo", "owner");
+                for _ in 0..shift {
+                    tree.insert_text("elsewhere", "other");
+                }
+                for _ in 0..64 {
+                    one_insert_and_one_match(&tree);
+                }
+                let owner = TenantId::from("owner");
+                tree.evict_by_tenant(&owner, tree.tenant_char_size(&owner) / 2);
+                // A lookup would draw an epoch and undo the shift.
+                tree.iter_entries().any(|(path, tenants)| {
+                    path == "alpha" && tenants.iter().any(|(id, _)| *id == owner)
+                })
+            });
+            let expected = 1 + usize::from(STRING_MATCHES_KEEP_THE_ORDER);
+            assert_eq!(kept.count(), expected, "{call}");
+        }
+    }
 }

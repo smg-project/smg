@@ -13,6 +13,8 @@ const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
+#[cfg(feature = "controller")]
+use crate::engine::CacheIndexes;
 use crate::{
     document::spec::AppliedSpec,
     engine::view::WorkerId,
@@ -416,12 +418,16 @@ pub struct StoreSnapshot {
     origin: Instant,
     #[cfg(feature = "controller")]
     members: Arc<FxHashSet<WorkerId>>,
+    #[cfg(feature = "controller")]
+    pub(crate) members_epoch: u64,
     vetoes: Arc<[GatewayRun]>,
     spec: Arc<Applied>,
     /// The served decider reads this with the world, before following the pointer to the
     /// generation.
     #[cfg(feature = "controller")]
     samples_decisions: bool,
+    #[cfg(feature = "controller")]
+    copies: Option<Arc<StoreSnapshot>>,
 }
 
 impl std::fmt::Debug for StoreSnapshot {
@@ -429,6 +435,9 @@ impl std::fmt::Debug for StoreSnapshot {
         f.debug_struct("StoreSnapshot").finish_non_exhaustive()
     }
 }
+
+#[cfg(all(test, feature = "controller"))]
+thread_local!(pub(crate) static LISTS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 impl StoreSnapshot {
     /// A reader that saw a generation never sees a lower one; the engine is lent under a borrow of
@@ -455,6 +464,19 @@ impl StoreSnapshot {
         self.samples_decisions
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_world(&self) -> Option<&StoreSnapshot> {
+        self.copies.as_deref()
+    }
+
+    pub(crate) fn each_world(&self, mut f: impl FnMut(&StoreSnapshot)) {
+        f(self);
+        #[cfg(feature = "controller")]
+        if let Some(copies) = self.copies_world() {
+            f(copies);
+        }
+    }
+
     /// `at` in the store's clock: microseconds since the store's origin.
     pub fn micros(&self, at: Instant) -> u64 {
         micros(self.origin, at)
@@ -464,6 +486,8 @@ impl StoreSnapshot {
     /// ([`MemoryStore::lists`](crate::store::MemoryStore::lists)).
     #[cfg(feature = "controller")]
     pub(crate) fn lists(&self, id: WorkerId) -> bool {
+        #[cfg(test)]
+        LISTS_LOOKUPS.with(|n| n.set(n.get() + 1));
         self.members.contains(&id)
     }
 
@@ -481,26 +505,30 @@ impl StoreSnapshot {
     }
 }
 
+fn cardless_model(facts: &WorkerFacts) -> &str {
+    facts
+        .labels
+        .get("model_id")
+        .map_or(UNKNOWN_MODEL_ID, String::as_str)
+}
+
 /// Moves the left model names out of `old`, which its writer must not read again.
 pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
-    let left = |model: &mut String| moved || !new.models.contains(model);
+    let new_cardless = new.models.is_empty().then(|| cardless_model(new));
+    let kept_in_new = |model: &str| match new_cardless {
+        Some(new_m) => new_m == model,
+        None => new.models.iter().any(|m| m == model),
+    };
     if old.models.is_empty() {
-        let old_m = old
-            .labels
-            .get("model_id")
-            .map_or(UNKNOWN_MODEL_ID, String::as_str);
-        let new_m = new
-            .labels
-            .get("model_id")
-            .map_or(UNKNOWN_MODEL_ID, String::as_str);
-        let same =
-            new.models.iter().any(|m| m == old_m) || (new.models.is_empty() && new_m == old_m);
-        return (!moved && same)
+        let old_m = cardless_model(old);
+        return (!moved && kept_in_new(old_m))
             .then(Vec::new)
             .unwrap_or_else(|| vec![old_m.to_owned()]);
     }
-    old.models.extract_if(.., left).collect()
+    old.models
+        .extract_if(.., |model| moved || !kept_in_new(model))
+        .collect()
 }
 
 /// The store shows each world a write hands back under this same lock, so worlds reach the deciders
@@ -509,6 +537,8 @@ pub(super) struct Writer {
     origin: Instant,
     #[cfg(feature = "controller")]
     members: Arc<FxHashSet<WorkerId>>,
+    #[cfg(feature = "controller")]
+    members_epoch: u64,
     /// Replaced worlds a reader still held ([`Self::replaced`]), so a decider's drop frees
     /// nothing; a publication frees each once no reader holds it.
     worlds: Vec<Arc<StoreSnapshot>>,
@@ -519,6 +549,8 @@ pub(super) struct Writer {
     /// The generation before the standing one, kept one apply longer: the publication letting
     /// go of its last world frees no stage; the next apply does ([`Self::apply`]).
     retired: Option<Arc<Applied>>,
+    #[cfg(feature = "controller")]
+    copy_indexes: Option<Arc<dyn CacheIndexes>>,
 }
 
 impl Writer {
@@ -527,24 +559,44 @@ impl Writer {
             origin,
             #[cfg(feature = "controller")]
             members: Arc::default(),
+            #[cfg(feature = "controller")]
+            members_epoch: 0,
             worlds: Vec::new(),
             publications: 0,
             vetoes: Arc::default(),
             runs: Arc::default(),
             spec: Arc::new(Applied::unbound(origin)),
             retired: None,
+            #[cfg(feature = "controller")]
+            copy_indexes: None,
         }
     }
 
     pub(super) fn world(&self) -> Arc<StoreSnapshot> {
+        #[cfg(feature = "controller")]
+        let copies = self.spec.copies().map(|spec| {
+            Arc::new(StoreSnapshot {
+                origin: self.origin,
+                members: Arc::clone(&self.members),
+                members_epoch: self.members_epoch,
+                vetoes: Arc::clone(&self.runs),
+                spec: Arc::clone(spec),
+                samples_decisions: false,
+                copies: None,
+            })
+        });
         Arc::new(StoreSnapshot {
             origin: self.origin,
             #[cfg(feature = "controller")]
             members: Arc::clone(&self.members),
+            #[cfg(feature = "controller")]
+            members_epoch: self.members_epoch,
             vetoes: Arc::clone(&self.runs),
             spec: Arc::clone(&self.spec),
             #[cfg(feature = "controller")]
             samples_decisions: self.spec.engine().explain_sample() != 0,
+            #[cfg(feature = "controller")]
+            copies,
         })
     }
 
@@ -563,9 +615,20 @@ impl Writer {
         &mut self,
         spec: AppliedSpec,
     ) -> Result<(Arc<StoreSnapshot>, Option<Arc<Applied>>), StaleGeneration> {
+        #[cfg(feature = "controller")]
+        let next = Arc::new(self.spec.next(spec, self.copy_indexes.as_ref())?);
+        #[cfg(not(feature = "controller"))]
         let next = Arc::new(self.spec.next(spec)?);
         let before = self.retired.replace(mem::replace(&mut self.spec, next));
         Ok((self.publish(), before))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn set_copy_indexes(&mut self, indexes: Arc<dyn CacheIndexes>) {
+        if let Some(copies) = self.spec.copies() {
+            copies.front().affinity().set_indexes(Arc::clone(&indexes));
+        }
+        self.copy_indexes = Some(indexes);
     }
 
     #[cfg(feature = "controller")]
@@ -575,6 +638,7 @@ impl Writer {
             return false;
         }
         Arc::make_mut(&mut self.members).insert(id);
+        self.members_epoch += 1;
         true
     }
 
@@ -584,6 +648,7 @@ impl Writer {
         #[cfg(feature = "controller")]
         if self.members.contains(&id) {
             Arc::make_mut(&mut self.members).remove(&id);
+            self.members_epoch += 1;
             moved = true;
         }
         if let Some(vetoes) = self.vetoes.without(id, at) {
@@ -629,6 +694,7 @@ impl Writer {
             let mut members = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
             members.extend(ids);
             self.members = Arc::new(members);
+            self.members_epoch += 1;
         }
         self.publish()
     }

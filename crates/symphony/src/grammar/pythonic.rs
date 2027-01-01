@@ -7,7 +7,10 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions, Required},
+    schema::{
+        alternatives, is_closed_empty_root, joined, keyword, shape, takes_alternatives,
+        Definitions, Required,
+    },
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -22,7 +25,7 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let (open, between, close) = framing(dialect.framing);
-    count.triggered(
+    count.one_block().triggered(
         vec![markers.call_open.to_string()],
         vec![Tag::new(
             format!("{}{open}", markers.call_open),
@@ -152,7 +155,13 @@ fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
 }
 
 fn arguments(parameters: &Value, values: Values) -> Grammar {
-    pairs(parameters, values, Keys::Keyword).unwrap_or_else(any_arguments)
+    pairs(parameters, values, Keys::Keyword).unwrap_or_else(|| {
+        if is_closed_empty_root(parameters, Definitions::of(parameters)) {
+            Grammar::ConstString(String::new())
+        } else {
+            any_arguments()
+        }
+    })
 }
 
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
@@ -305,13 +314,13 @@ fn quoted_string(quote: char) -> Grammar {
     ))
 }
 
+/// A JSON string as a regex rather than `json_schema`: xgrammar's built-in string rule looks ahead
+/// for a JSON delimiter and refuses tokens that join the closing quote to `)` (such as `")`).
+/// Written as runs of plain characters between escapes, which keeps xgrammar's token mask fast.
 fn json_string() -> Grammar {
-    Grammar::JsonSchema {
-        schema: Arc::new(json!({"type": "string"})),
-        style: None,
-        excludes: Vec::new(),
-        whitespace: Whitespace::Free,
-    }
+    Grammar::Regex(
+        r#""[^"\\\x00-\x1f]*(\\(["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*""#.to_string(),
+    )
 }
 
 fn any_value() -> Grammar {
@@ -467,7 +476,33 @@ mod tests {
     }
 
     fn json_string_json() -> Value {
-        value!({"type": "json_schema", "json_schema": {"type": "string"}})
+        value!({"type": "regex", "pattern": r#""[^"\\\x00-\x1f]*(\\(["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*""#})
+    }
+
+    #[test]
+    fn olmo3_string_regex_matches_rfc8259_json_strings_only() {
+        let val = json_string().to_json();
+        let pat = val["pattern"].as_str().expect("regex");
+        let re = regex::Regex::new(&format!(r"\A(?:{pat})\z")).expect("re");
+        for s in [r#""""#, "\"日🚀\x7f\"", r#""\"\\\/\b\f\n\r\t\u00aB\uFf00""#] {
+            assert!(re.is_match(s), "{s:?}");
+        }
+        for s in [
+            "\"\n\"",
+            "\"\x00\"",
+            "\"\x1f\"",
+            "\"\\a\"",
+            "\"\\u123g\"",
+            "'x'",
+            "\"a\"b\"",
+            "\"abc",
+            "\"abc\\\"",
+            "\"\\n\"b\"",
+            "\"\\n\\a\"",
+            "\"\\n\x1f\"",
+        ] {
+            assert!(!re.is_match(s), "{s:?}");
+        }
     }
 
     #[test]
@@ -529,6 +564,7 @@ mod tests {
                     "end": "</function_calls>",
                 }],
                 "at_least_one": true,
+                "stop_after_first": true,
             }})
         );
     }

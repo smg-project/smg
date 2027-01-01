@@ -595,11 +595,10 @@ fn run_loop(
         let began = Instant::now();
         let held = elector.is_holder();
         let ticked = elector.tick_with_readiness(began, ready, |term, take, synced| {
-            let started = taken(store, term, synced);
-            if started {
-                let _ = log.inspect(|log| log.note_take(term, None, false, take.clone()));
-            }
-            started
+            let run = || taken(store, term, synced);
+            log.map_or_else(run, |log| {
+                log.restoring_as(Some(&(take.clone(), term)), run)
+            })
         });
         // Before naming a holder, count our own term and every record read, even
         // if the step later failed. A restored file or replaced Lease can lose history.
@@ -822,13 +821,15 @@ enum Streak {
 /// this term or higher.
 pub(crate) fn taken(store: &MemoryStore, term: u64, synced: bool) -> bool {
     store.lead_taken(term, synced);
-    store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
+    store.with_snapshot(|w| {
+        w.each_world(|w| w.front().lead_taken(term << LeaseId::MINTED_UNDER));
+    });
     store.set_term(term);
     store.followed().is_none()
 }
 
 fn lead_left(store: &MemoryStore, term: u64) {
-    store.with_snapshot(|world| world.front().lead_left(term));
+    store.with_snapshot(|w| w.each_world(|w| w.front().lead_left(term)));
 }
 
 fn report(

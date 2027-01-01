@@ -2,13 +2,13 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use engine_zmq_adapter::{
     fold_tokenizer_eos_backstop, kv_transfer_rejection_params, stops::take_vllm_string_stops,
-    validate_cache_salt, VllmGenerateStream, ZmqEngineClient,
+    validate_cache_salt, FrontendFinish, VllmGenerateStream, ZmqEngineClient,
 };
 use smg_grpc_client::vllm_proto as vllm;
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::{encoder_cache, media::process_media_refs, State};
+use super::{encoder_cache, media::process_media_refs, trace::RequestTrace, State};
 use crate::{
     choice::{Plain, Shape, StopMatched},
     load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
@@ -79,6 +79,22 @@ fn python_bool(value: bool) -> &'static str {
         "True"
     } else {
         "False"
+    }
+}
+
+fn queued_tokens(
+    req: &vllm::GenerateRequest,
+    has_flag: bool,
+    prompt: u32,
+    model: &super::VllmModelInfo,
+) -> u32 {
+    if has_flag
+        && engine_zmq_adapter::may_pull_remote_prefill(&model.kv_connector, &model.kv_role)
+        && engine_zmq_adapter::allows_remote_prefill(req)
+    {
+        prompt.min(model.pd_local_tail.max(1))
+    } else {
+        prompt
     }
 }
 
@@ -274,10 +290,15 @@ async fn submit(
         }
         _ => 0,
     };
+    let queued = queued_tokens(&req, owed.is_some(), prompt_tokens, &state.model);
     let (max_tokens, n) = req
         .sampling_params
         .as_ref()
         .map_or((None, 1), |params| (params.max_tokens, params.n));
+    let trace = state
+        .trace
+        .get()
+        .map(|trace| trace.request(&request_id, arrival, trace_headers.as_ref()));
     let subs = match client
         .generate_vllm_streams_with_media(req, processed_media, trace_headers)
         .await
@@ -297,10 +318,7 @@ async fn submit(
         .map_or(0, |sub| {
             state.shared.engine.rank_for_engine(sub.engine_id())
         });
-    state
-        .shared
-        .loads
-        .submitted(rank, &request_id, prompt_tokens);
+    state.shared.loads.submitted(rank, &request_id, queued);
     let loads = PendingGuard::new(Arc::clone(state), &request_id);
     let metrics = state.shared.metrics.request(
         arrival,
@@ -329,6 +347,8 @@ async fn submit(
                 VllmShape {
                     media_identity: media_identity.clone(),
                     ec_producer_side,
+                    trace: trace.clone(),
+                    first_output: None,
                 },
             ),
             decoder,
@@ -343,12 +363,34 @@ async fn submit(
 struct VllmShape {
     media_identity: Option<Arc<vllm::MediaIdentity>>,
     ec_producer_side: bool,
+    trace: Option<Arc<RequestTrace>>,
+    first_output: Option<Instant>,
 }
 
 impl Shape for VllmShape {
     type Engine = VllmGenerateStream;
     type State = State;
     type Response = vllm::GenerateResponse;
+
+    fn record_output(&mut self, engine: &mut VllmGenerateStream, item: &vllm::GenerateResponse) {
+        use vllm::generate_response::Response::{Chunk, Complete};
+        let Some(request) = &self.trace else {
+            return;
+        };
+        if matches!(&item.response, Some(Chunk(c)) if !c.token_ids.is_empty()) {
+            self.first_output.get_or_insert_with(Instant::now);
+        }
+        // A final chunk already has the totals. Its parked Complete can arrive a poll later.
+        let (prompt, completion) = match &item.response {
+            Some(Chunk(c)) if engine.has_parked_complete() => {
+                (c.prompt_tokens, c.completion_tokens)
+            }
+            Some(Complete(c)) => (c.prompt_tokens, c.completion_tokens),
+            _ => return,
+        };
+        request.finish(engine.timing(), self.first_output, prompt, completion);
+        self.trace = None;
+    }
 
     #[inline(always)]
     fn convert(

@@ -198,7 +198,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         Ok(receiver)
     }
 
-    fn handed(&mut self, request_id: &str, attempt: u64) {
+    fn handed(&mut self, request_id: &str, attempt: u64, prompt_tokens: Option<u64>) {
         let Some(entry) = self.requests.get_mut(request_id) else {
             return;
         };
@@ -206,13 +206,24 @@ impl<O: EngineOutput> RequestRegistry<O> {
             return;
         }
         entry.handed = true;
+        if let Some(tokens) = prompt_tokens {
+            entry.prompt_tokens = tokens;
+        }
         if entry.progress.started {
             return;
         }
         let prompt_tokens = entry.prompt_tokens;
         self.prefill_pending = self.prefill_pending.saturating_add(prompt_tokens);
         let allowance = self.prefill_allowance(prompt_tokens);
-        self.work_end = deadline(self.work_end.max(Instant::now()), allowance);
+        if !allowance.is_zero() {
+            let now = Instant::now();
+            if let Some(since) = self.in_flight_since.filter(|_| now > self.work_end) {
+                self.unanswered_before = self
+                    .unanswered_before
+                    .saturating_add(now.saturating_duration_since(since.max(self.work_end)));
+            }
+            self.work_end = deadline(self.work_end.max(now), allowance);
+        }
     }
 
     fn prefilled(&mut self, entry: &mut InFlight<O>) {
@@ -999,6 +1010,7 @@ struct ClientInner<P: EngineProtocol> {
     writing_since: Mutex<Option<Instant>>,
     refused: AtomicUsize,
     engines: Vec<ConnectedEngine>,
+    admitted_load_keys: Option<HashSet<u32>>,
     engine_layouts: Vec<P::Layout>,
     registry: Mutex<RequestRegistry<P::Output>>,
     routing: Mutex<RoutingState>,
@@ -1853,6 +1865,10 @@ impl<P: EngineProtocol> Client<P> {
     /// Build a client over a connected transport, spawning the input writer, the output loop and
     /// the dispatcher.
     pub fn new(transport: ConnectedTransport) -> Self {
+        Self::build(transport, None)
+    }
+
+    fn build(transport: ConnectedTransport, admitted_load_keys: Option<HashSet<u32>>) -> Self {
         let ConnectedTransport {
             engines,
             input_send,
@@ -1900,6 +1916,7 @@ impl<P: EngineProtocol> Client<P> {
             writing_since: Mutex::new(None),
             refused: AtomicUsize::new(0),
             engines,
+            admitted_load_keys,
             engine_layouts,
             registry: Mutex::new(RequestRegistry::default()),
             routing: Mutex::new(RoutingState::default()),
@@ -2281,7 +2298,27 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            false,
+            SHARED,
+            at_send,
+            |req, layout, _| P::encode_add(req, layout),
+        )
+        .await
+    }
+
+    /// [`submit_with_aux_at_send`](Self::submit_with_aux_at_send) charging `prefill_tokens` for
+    /// the selected engine (`None` uses [`EngineProtocol::prompt_tokens`]) to
+    /// [`Self::prefill_pending_tokens`] and the silence-death prefill allowance.
+    pub async fn submit_with_prefill_tokens(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        prefill_tokens: impl FnOnce(&EngineId) -> Option<u64>,
+        at_send: AtSend<'_>,
+    ) -> Result<RequestStream<P>> {
+        self.submit_encoded(
+            request,
+            extra_aux_frames,
+            (false, prefill_tokens),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2298,7 +2335,7 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            owned_queue,
+            (owned_queue, |_| None),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2309,7 +2346,7 @@ impl<P: EngineProtocol> Client<P> {
         &self,
         mut request: P::Request,
         extra_aux_frames: Vec<Bytes>,
-        owned_queue: bool,
+        (owned_queue, prefill_tokens): (bool, impl FnOnce(&EngineId) -> Option<u64>),
         at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
@@ -2398,6 +2435,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             armed: true,
         };
+        let prefill = prefill_tokens(&guard.engine_id);
         self.inner.loads_moved();
         let (payload, mut aux_frames) = match encode(
             &request,
@@ -2431,7 +2469,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner
             .registry
             .lock()
-            .handed(&guard.request_id, attempt);
+            .handed(&guard.request_id, attempt, prefill);
         self.inner.loads_moved();
 
         if !owned_queue {
@@ -2522,6 +2560,12 @@ impl<P: EngineProtocol> Client<P> {
 }
 
 impl Client<TokenSpeedProtocol> {
+    /// As [`Self::new`], storing load, KV-transfer and cache-hit reports (and waking
+    /// [`Self::load_updates`]) only for `keys`; request cleanup still follows the engine index.
+    pub fn with_load_keys(transport: ConnectedTransport, keys: HashSet<u32>) -> Self {
+        Self::build(transport, Some(keys))
+    }
+
     /// Submit a generation tagged with `session_id` as its cache owner.
     pub async fn submit_with_cache_session(
         &self,
@@ -2540,7 +2584,7 @@ impl Client<TokenSpeedProtocol> {
         session_id: &str,
         at_send: AtSend<'_>,
     ) -> Result<TokenSpeedStream> {
-        self.submit_encoded(request, Vec::new(), false, at_send, |req, _, engine| {
+        self.submit_encoded(request, Vec::new(), SHARED, at_send, |req, _, engine| {
             if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
                 return Err(Error::UnsupportedField {
                     context: "the connected TokenSpeed engine's declared request layout",
@@ -2680,6 +2724,7 @@ fn far_future() -> Instant {
 pub const ENGINE_PREFILL_TOKENS_PER_SEC: u64 = 2_000;
 
 const DRAIN_REWAKES_PER_PROMPT: u8 = 3;
+const SHARED: (bool, fn(&EngineId) -> Option<u64>) = (false, |_| None);
 
 const ENGINE_INPUT_DEATH_TIMEOUT: Duration = ENGINE_SILENCE_DEATH_TIMEOUT;
 
@@ -2734,8 +2779,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .engines
             .iter()
             .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+        let keys = inner.admitted_load_keys.as_ref();
+        let admitted = keys.map_or(held, |k| k.contains(&batch.engine_index));
         if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
-            if held {
+            if admitted {
                 let mut routing = inner.routing.lock();
                 if routing.closed {
                     drop(routing);
@@ -2774,7 +2821,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             } else {
                 trace!(
                     engine_index = batch.engine_index,
-                    "report for an index no engine holds; dropping"
+                    "report for an unadmitted engine index; dropping"
                 );
             }
         }
@@ -2827,7 +2874,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
-        if held && raw_counts.is_some() {
+        if admitted && raw_counts.is_some() {
             inner.load_changed.send_replace(());
         }
         inner.loads_moved();

@@ -415,6 +415,9 @@ struct Walks {
     walk: usize,
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
+    in_window_reads: [usize; Walks::COUNT],
+    in_window_longs: [usize; Walks::COUNT],
+    in_window_edges: [usize; Walks::COUNT],
     split_reads: [usize; Walks::COUNT],
     split_hits: [usize; Walks::COUNT],
     split_longs: [usize; Walks::COUNT],
@@ -432,6 +435,8 @@ thread_local! {
     static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
     static CASED_ASCII_UNITS: Cell<usize> = const { Cell::new(0) };
     static CASED_GENERAL_UNITS: Cell<usize> = const { Cell::new(0) };
+    static MERGED_FAST_SERIAL_CALLS: Cell<usize> = const { Cell::new(0) };
+    static UNITS_MATERIALIZED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -448,6 +453,9 @@ impl Walks {
         walk: Self::NONE,
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
+        in_window_reads: [0; Self::COUNT],
+        in_window_longs: [0; Self::COUNT],
+        in_window_edges: [0; Self::COUNT],
         split_reads: [0; Self::COUNT],
         split_hits: [0; Self::COUNT],
         split_longs: [0; Self::COUNT],
@@ -488,6 +496,21 @@ impl Walks {
 
     fn count_folded_read() {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    fn count_in_window_read() {
+        Self::update(|walks| {
+            walks.folded_reads[walks.walk] += 1;
+            walks.in_window_reads[walks.walk] += 1;
+        });
+    }
+
+    fn count_in_window_long() {
+        Self::update(|walks| walks.in_window_longs[walks.walk] += 1);
+    }
+
+    fn count_in_window_edge() {
+        Self::update(|walks| walks.in_window_edges[walks.walk] += 1);
     }
 
     fn count_split_arm(arm: WindowKey) {
@@ -3299,7 +3322,116 @@ impl NativeEncoder {
         parallel: bool,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
+        if !parallel {
+            if let Some(merged) = &self.merged_fast {
+                debug_assert_eq!(self.normalizer, Normalizer::None);
+                debug_assert!(self.chars.is_none());
+                return self.encode_units_merged_fast(model, merged, text, add_special_tokens);
+            }
+        }
         self.encode_units(model, text, parallel, true, add_special_tokens, true)
+    }
+
+    #[inline(always)]
+    fn enter_serial_read_back(&self, bytes: usize, cache: &mut PieceCache) -> Option<Inside<'_>> {
+        let (guard, others) = (bytes >= READ_BACK_MIN_BYTES).then(|| {
+            let others = self.inside.fetch_add(1, Ordering::Relaxed);
+            (Inside(&self.inside), others)
+        })?;
+        if others >= self.processors {
+            if cache.reads_back(Instant::now(), bytes) {
+                cache.packed.read_through();
+            }
+        } else {
+            // A long text run with a processor to spare: the next gap is not measured across it.
+            cache.last_long = None;
+        }
+        Some(guard)
+    }
+
+    /// Kept out of line so the handover's `Units` buffer stays off the streamed loop's frame.
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn encode_serial_merged_handover(
+        &self,
+        model: Option<&ModelWrapper>,
+        rest: &str,
+        skip: usize,
+        words: bool,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        // `FastAdded::next_match` ruled out every token start in `..skip`.
+        let mut tail = Units::new();
+        self.push_two_set_from(rest, skip, false, &mut tail);
+        self.encode_serial(model, tail.as_slice(), words, false, mapped, ids, cache)
+    }
+
+    #[inline(never)]
+    fn encode_units_merged_fast(
+        &self,
+        model: Option<&ModelWrapper>,
+        merged: &MergedFast,
+        text: &str,
+        framed: bool,
+    ) -> Result<Vec<u32>, Fallback> {
+        #[cfg(test)]
+        MERGED_FAST_SERIAL_CALLS.with(|n| n.set(n.get() + 1));
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let (before, after): (&[u32], &[u32]) = if framed {
+            (&self.frame.before, &self.frame.after)
+        } else {
+            (&[], &[])
+        };
+        let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
+        ids.extend_from_slice(before);
+        let mut cache = self.piece_cache_for_text(text.len());
+        let _inside = self.enter_serial_read_back(text.len(), &mut cache);
+        self.encode_serial_merged_fast(model, merged, text, words, &mut ids, &mut cache)?;
+        ids.extend_from_slice(after);
+        Ok(ids)
+    }
+
+    #[inline(always)]
+    fn encode_serial_merged_fast(
+        &self,
+        model: Option<&ModelWrapper>,
+        merged: &MergedFast,
+        text: &str,
+        words: bool,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let mut mapped = String::new();
+        let mut state = FastState::default();
+        let mut cursor = 0usize;
+        while let Some((range, index)) = merged.fast.next_match(text, &mut state) {
+            if range.start > cursor {
+                let unit = Segment::Text(&text[cursor..range.start]);
+                self.encode_unit(model, &unit, false, words, &mut mapped, ids, cache)?;
+            }
+            ids.push(merged.ids[index]);
+            cursor = range.end;
+        }
+        if state.handed_over && cursor < text.len() {
+            return self.encode_serial_merged_handover(
+                model,
+                &text[cursor..],
+                state.at - cursor,
+                words,
+                &mut mapped,
+                ids,
+                cache,
+            );
+        }
+        if cursor < text.len() {
+            let unit = Segment::Text(&text[cursor..]);
+            self.encode_unit(model, &unit, false, words, &mut mapped, ids, cache)?;
+        }
+        self.answer_rest(ids, cache);
+        Ok(())
     }
 
     fn encode_units(
@@ -3318,6 +3450,8 @@ impl NativeEncoder {
             Some(gaps) => self.units_of(gaps, parallel, added),
             None => self.units(text, parallel, added),
         };
+        #[cfg(test)]
+        UNITS_MATERIALIZED.with(|n| n.set(n.get() + 1));
         let units = units.as_slice();
         let (before, after): (&[u32], &[u32]) = if framed {
             (&self.frame.before, &self.frame.after)
@@ -3420,20 +3554,7 @@ impl NativeEncoder {
         let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
         ids.extend_from_slice(before);
         let mut cache = self.piece_cache_for_text(text.len());
-        let inside = (text.len() >= READ_BACK_MIN_BYTES).then(|| {
-            let others = self.inside.fetch_add(1, Ordering::Relaxed);
-            (Inside(&self.inside), others)
-        });
-        match &inside {
-            Some((_, others)) if *others >= self.processors => {
-                if cache.reads_back(Instant::now(), text.len()) {
-                    cache.packed.read_through();
-                }
-            }
-            // A long text run with a processor to spare: the next gap is not measured across it.
-            Some(_) => cache.last_long = None,
-            None => {}
-        }
+        let _inside = self.enter_serial_read_back(text.len(), &mut cache);
         let mut mapped = String::new();
         self.encode_serial(
             model,
@@ -4505,9 +4626,75 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         if CASED {
-            self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
+            self.tokenize_piece_in_place_cased(model, text, piece, mapped, ids, cache)
         } else {
             self.tokenize_piece_at_folded(model, text, piece, mapped, ids, cache)
+        }
+    }
+
+    #[inline(always)]
+    fn tokenize_piece_in_place_cased(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let bytes = text.as_bytes();
+        match ShortPieceKey::in_window(bytes, piece.start, piece.end) {
+            Some(key) => match cache.packed.lookup_inline_slot(key, ids) {
+                Ok(()) => Ok(()),
+                Err(short_pieces::InlineMiss::Vacant(vacancy))
+                    if self.seeded(vacancy, ids, cache) =>
+                {
+                    Ok(())
+                }
+                Err(miss) => {
+                    self.tokenize_cased_miss(model, text, piece, Some(miss), mapped, ids, cache)
+                }
+            },
+            None if piece.len() > SHORT_PIECE_MAX_BYTES => {
+                #[cfg(test)]
+                Walks::count_in_window_long();
+                self.tokenize_piece_slow(model, &bytes[piece], None, mapped, ids, cache)
+            }
+            None => {
+                #[cfg(test)]
+                Walks::count_in_window_edge();
+                self.tokenize_cased_miss(model, text, piece, None, mapped, ids, cache)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn tokenize_cased_miss(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        miss: Option<short_pieces::InlineMiss>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        match miss {
+            Some(short_pieces::InlineMiss::Spill(slot)) => {
+                cache.packed.append_spill_at(slot, ids);
+                Ok(())
+            }
+            Some(short_pieces::InlineMiss::Vacant(vacancy)) => self.tokenize_piece_slow(
+                model,
+                &text.as_bytes()[piece],
+                Some(vacancy),
+                mapped,
+                ids,
+                cache,
+            ),
+            None => self.tokenize_piece_at(model, text, piece, mapped, ids, cache),
         }
     }
 

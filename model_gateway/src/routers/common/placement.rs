@@ -70,8 +70,9 @@ use crate::{
     },
     policies::{
         as_consistent_hashing, policy_filters_unavailable_workers,
-        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
-        PolicyRegistry, SelectWorkerInfo, UnderController,
+        policy_misses_only_on_availability, policy_reads_hash_ring, ArmedSlot, LoadBalancingPolicy,
+        NamedList, PolicyRegistry, SelectWorkerInfo, SinglePoolHold, SinglePoolHolds,
+        UnderController,
     },
     routers::{
         common::{
@@ -79,9 +80,11 @@ use crate::{
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::PdPairIndex,
+            pair_index::{LastList, PdPairIndex},
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
+            place_request::{
+                attempt_number, named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER,
+            },
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -155,12 +158,26 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    /// The route's 0-based attempt. Ignored while `tried` is empty so a retry that tried nobody
+    /// stays a first ask; `None` and `Some(0)` both fall back to counting `tried`.
+    pub attempt: Option<u32>,
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
-    pub one_decode_room: bool,
+    pub one_decode_room: OneDecodeRoom,
+}
+
+/// The pairs on which a request can wait for a decode room: it takes one there, and no check behind
+/// the pick can refuse the pair's workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OneDecodeRoom {
+    #[default]
+    Never,
+    /// Several samples: the pairs whose dispatch does not split them.
+    Sequential,
+    Always,
 }
 
 #[derive(Default)]
@@ -908,6 +925,33 @@ fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
     Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
+pub(crate) struct ArmedPoolHold<'a>(&'a RequestHold, &'a Arc<SinglePoolHolds>, Option<ArmedSlot>);
+
+impl Drop for ArmedPoolHold<'_> {
+    fn drop(&mut self) {
+        if let Some(armed) = self.2.take() {
+            if self.0.waits() {
+                self.0.keep_pool_hold(self.1.keep(armed));
+            } else {
+                self.1.release(armed);
+            }
+        }
+    }
+}
+
+/// Armed ahead of a routing snapshot read so an upkeep pass whose snapshot lost the originating
+/// pool still finds this ask in [`SinglePoolHolds`] and withholds conflicting `Phase::Single` pools.
+pub(crate) fn arm_pool_hold<'a>(
+    hold: Option<&'a RequestHold>,
+    policies: &'a PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+) -> Option<ArmedPoolHold<'a>> {
+    let hold = hold.filter(|h| !h.has_pool_hold())?;
+    let holds = policies.single_pool_holds();
+    Some(ArmedPoolHold(hold, holds, Some(holds.arm(model_id, pool)?)))
+}
+
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -923,6 +967,7 @@ fn single_by_engine<const COUNTED: bool>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
+    let _pool_hold = arm_pool_hold(inputs.hold, policies, model_id, pool);
     let snapshot = registry.get_routing_snapshot(model_id);
     single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
@@ -971,6 +1016,32 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
     let ring = ring.lent();
     placed_by_engine::<COUNTED>(
         engine, policies, model_id, snapshot, pool, ring, wire, &inputs, stated, answer,
+    )
+}
+
+/// Asks `engine` for a request's copy: it writes none of the series of the live placements.
+/// `None` routes over `RoutingPool::HttpRegular`; `Some(wire)` routes over
+/// `RoutingPool::GrpcPipelineRegular` and filters only on `(wire.runtime, wire.connection)`: a
+/// caller whose wire sets `requires_media_refs` must pass the media-ref filter in
+/// `inputs.candidate_filter`.
+pub(crate) fn with_copy_request<R>(
+    engine: &'static InProcess,
+    list: &ModelWorkerSnapshot,
+    policies: &PolicyRegistry,
+    (model_id, wire): (&str, Option<WireConstraint>),
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    ask: impl FnOnce(&PlaceRequest<'_>) -> R,
+) -> R {
+    let pool = if wire.is_some() {
+        RoutingPool::GrpcPipelineRegular
+    } else {
+        RoutingPool::HttpRegular
+    };
+    let ring = ModelRing::of(engine, policies, model_id, list, &[Phase::Single]);
+    let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
+    with_single_request::<false, _>(
+        engine, model_id, list, pool, ring, wire, inputs, stated, ask, no_id,
     )
 }
 
@@ -2499,12 +2570,23 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
+    pool_hold: OnceLock<SinglePoolHold>,
     /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
     /// `Link::session` that queued this request while candidates stood.
     wait: AtomicU64,
 }
 
 impl RequestHold {
+    fn has_pool_hold(&self) -> bool {
+        self.held.get().is_some_and(|h| h.pool_hold.get().is_some())
+    }
+
+    fn keep_pool_hold(&self, guard: SinglePoolHold) {
+        if let Some(held) = self.held.get().filter(|h| h.hold.waits()) {
+            let _ = held.pool_hold.set(guard);
+        }
+    }
+
     #[inline]
     pub(crate) fn stated(&self) -> Option<Ticket> {
         self.held.get()?.hold.stated()
@@ -3001,8 +3083,8 @@ struct PoolState {
 struct RoleState {
     role: &'static str,
     workers: usize,
-    healthy: usize,
-    available: usize,
+    healthy: Option<usize>,
+    available: Option<usize>,
 }
 
 impl PoolState {
@@ -3012,11 +3094,16 @@ impl PoolState {
                 .iter()
                 .map(|(role, pool)| {
                     let workers = snapshot.pool(*pool);
+                    let summary = snapshot.routing().pool_summary(*pool);
+                    let kept =
+                        summary.and_then(|kept| kept.try_snapshot()?.healthy_and_available());
+                    let nobody = workers.is_empty().then_some((0, 0));
+                    let (healthy, available) = kept.or(nobody).unzip();
                     RoleState {
                         role,
                         workers: workers.len(),
-                        healthy: workers.iter().filter(|w| w.is_healthy()).count(),
-                        available: workers.iter().filter(|w| w.is_available()).count(),
+                        healthy,
+                        available,
                     }
                 })
                 .collect(),
@@ -3027,21 +3114,24 @@ impl PoolState {
         self.roles.iter().map(|role| role.workers).sum()
     }
 
-    fn available(&self) -> usize {
+    fn available(&self) -> Option<usize> {
         self.roles.iter().map(|role| role.available).sum()
     }
 }
 
 impl fmt::Display for PoolState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A count that only a read of each worker would tell is written as not known.
+        let text = |count: Option<usize>| count.map_or_else(|| "?".to_owned(), |n| n.to_string());
         for (i, role) in self.roles.iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
+            let (healthy, available) = (text(role.healthy), text(role.available));
             write!(
                 f,
-                "{} {}/{} available ({} healthy)",
-                role.role, role.available, role.workers, role.healthy
+                "{} {available}/{} available ({healthy} healthy)",
+                role.role, role.workers
             )?;
         }
         Ok(())
@@ -3061,13 +3151,15 @@ fn relaxed_pair(
     if !overload::all_vetoed(failed_pool) || (shedding && overload::all_overloaded(failed_pool)) {
         return None;
     }
-    let eligible = |w: &Arc<dyn Worker>| {
-        w.is_healthy()
-            && w.circuit_breaker_can_execute()
+    let eligible = |w: &Arc<dyn Worker>, takes: &dyn Fn(_) -> bool| {
+        let state = overload::live_routing_state(w.as_ref());
+        state.healthy
+            && state.can_execute
             && WireConstraint::admits(wire, w.as_ref())
             && inputs
                 .candidate_filter
                 .is_none_or(|accepts| accepts(w.as_ref()))
+            && takes(state)
     };
     let mut rng = rand::rng();
     let mut search = |routable: &dyn Fn(&Arc<dyn Worker>) -> bool| {
@@ -3101,12 +3193,12 @@ fn relaxed_pair(
         best
     };
     let overloaded_first = (!shedding)
-        .then(|| search(&|w| eligible(w) && w.stall_reason().is_none()))
+        .then(|| search(&|w| eligible(w, &|state| !state.stalled)))
         .flatten();
     let ((prefill, decode), branch) = match overloaded_first {
         Some(pair) => (pair, BRANCH_ALL_OVERLOADED_FALLBACK),
         None => (
-            search(&|w| eligible(w) && !(shedding && w.is_overloaded()))?,
+            search(&|w| eligible(w, &|state| !(shedding && state.overloaded)))?,
             BRANCH_ALL_STALLED_FALLBACK,
         ),
     };
@@ -3162,8 +3254,8 @@ pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
     tried.iter().any(|engine| engine == worker.base_url())
 }
 
-/// The list counts the engines the request tried, which a placement reads as its retry number (a
-/// pair's, half of it rounded up).
+/// The list counts the engines the request tried, which a placement reads as its retry number
+/// where the route states no `attempt` (a pair's, half of it rounded up).
 pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
     if !tried.iter().any(|noted| noted == engine) {
         tried.push(engine.to_string());
@@ -3470,10 +3562,11 @@ fn unpairable(
 }
 
 struct PairGates<'a> {
+    retained: Option<[u32; 2]>,
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
-    one_decode_room: bool,
+    one_decode_room: OneDecodeRoom,
 }
 
 impl fmt::Debug for PairGates<'_> {
@@ -3491,12 +3584,18 @@ impl PairAdmission for PairGates<'_> {
         let Some(capacity) = self.capacity else {
             return true;
         };
+        if self.retained.is_some_and(|[p, _]| p as usize != prefill) {
+            return true;
+        }
         self.prefills
             .get(prefill)
             .is_some_and(|worker| capacity.has_capacity(worker))
     }
 
     fn has_room(&self, decode: usize) -> bool {
+        if self.retained.is_some_and(|[_, d]| d as usize != decode) {
+            return true;
+        }
         self.decodes
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
@@ -3516,9 +3615,11 @@ impl PairAdmission for PairGates<'_> {
             return false;
         };
         let runtime = prefill.metadata().spec.runtime_type;
-        self.one_decode_room
-            && !pd_admission::admission_wait().is_zero()
-            && PdProtocol::for_runtime(runtime).is_some()
+        PdProtocol::for_runtime(runtime).is_some_and(|protocol| match self.one_decode_room {
+            OneDecodeRoom::Never => false,
+            OneDecodeRoom::Sequential => !protocol.dispatch.splits_samples(),
+            OneDecodeRoom::Always => true,
+        }) && !pd_admission::admission_wait().is_zero()
             && decode.metadata().spec.runtime_type == runtime
             && pd_admission::admission_window(decode.as_ref()).is_some_and(|window| window >= 1)
             && !is_moriio_worker(prefill.as_ref())
@@ -3562,8 +3663,25 @@ impl PairAdmission for ClaimedGates<'_> {
     }
 }
 
+/// Exclude every rank of each refused encoder without scanning the serving pool.
+fn tried_encode_positions(snap: &ModelWorkerSnapshot, tried: &[String]) -> Vec<u32> {
+    let Some(idx) = snap.routing().pool_member_index(RoutingPool::GrpcEncode) else {
+        return Vec::new();
+    };
+    let pool = snap.pool(RoutingPool::GrpcEncode);
+    let mut out: Vec<u32> = tried
+        .iter()
+        .flat_map(|u| snap.routing().ranks_at(RoutingPool::GrpcEncode, u))
+        .filter_map(|w| idx.position_of(pool, w)?.try_into().ok())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct EncodeAsk<'a> {
+    pub retained: Option<[u32; 2]>,
     pub generation: &'a ModelWorkerSnapshot,
     pub columns: &'a EncodeColumns,
     pub items: EncodeItems<'a>,
@@ -3603,7 +3721,10 @@ fn with_pair_request<'e, R>(
     use std::cell::Cell;
 
     let ([prefill, decode], classes) = pairs.lent();
+    let encode = encode.map(Into::into);
+    let retained = encode.and_then(|e| e.retained);
     let gates = PairGates {
+        retained,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
@@ -3618,21 +3739,24 @@ fn with_pair_request<'e, R>(
         None => &gates,
     };
     let lists = PairLists::of(prefill, decode, classes, admission);
-    let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
-    let (prefills, decodes) = pairs.wire.pools();
-    tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
-    tried_ids(
-        pairs.generation(),
-        decodes,
-        inputs.tried,
-        &mut decodes_tried,
-    );
-    tried.append(&mut decodes_tried);
+    let mut tried = TriedIds::new();
+    if retained.is_some() {
+        use smg_grand_central::engine::WorkerId;
+        // Settlement still needs the tried engine if it left during backoff.
+        tried.extend(inputs.tried.iter().map(|url| WorkerId::from_address(url)));
+    } else {
+        let mut side = TriedIds::new();
+        let (prefills, decodes) = pairs.wire.pools();
+        tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
+        tried_ids(pairs.generation(), decodes, inputs.tried, &mut side);
+        tried.append(&mut side);
+    }
     let ring;
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
     let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
+    let excluded;
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3647,7 +3771,6 @@ fn with_pair_request<'e, R>(
             )
         }
         Some(encode) => {
-            let encode: EncodeAsk<'_> = encode.into();
             let sides = [Phase::Encode, Phase::Prefill, Phase::Decode];
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             let mut lists = EncodeLists::of(
@@ -3657,8 +3780,19 @@ fn with_pair_request<'e, R>(
                 &encode.columns.prefill_classes,
             );
             lists.prepared_input = encode.columns.prepared_input;
+            if let Some([p, d]) = &retained {
+                lists.pair.prefill_places = Some(std::slice::from_ref(p));
+                lists.pair.decode_places = Some(std::slice::from_ref(d));
+                excluded = tried_encode_positions(encode.generation, inputs.tried);
+                lists.encoders_stalled = &excluded;
+                lists.encoders_held = &excluded;
+            }
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
+            if retained.is_some() {
+                request.pair_already_targeted = true;
+                request.admits = None;
+            }
             request.encode = Some(encode.items);
             request.media = encode.media;
             request.demands.references = encode.references;
@@ -3673,7 +3807,14 @@ fn with_pair_request<'e, R>(
     if inputs.paid_admission.is_some() {
         request.paid_admission = Some(&paid);
     }
-    request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    let targeted = request.pair_already_targeted;
+    request.attempt = attempt_number(&inputs, || {
+        if targeted {
+            inputs.tried.len()
+        } else {
+            inputs.tried.len().div_ceil(2)
+        }
+    });
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
@@ -4420,8 +4561,13 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
-    let can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
-        pairs.partners[i].iter().any(|d| partner_open(d, runtime))
+    // Two caches: one prefill can ask for its own runtime and then for any.
+    let mut any_open = [LastList::new(), LastList::new()];
+    let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
+        let partners = &pairs.partners[i];
+        any_open[usize::from(runtime.is_some())].get_or_ask(partners, runtime, || {
+            partners.iter().any(|d| partner_open(d, runtime))
+        })
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
         let admitted = admitted_pool(&pairs.prefill, wire, inputs);

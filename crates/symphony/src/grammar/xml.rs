@@ -8,10 +8,12 @@ use serde_json::Value;
 
 use super::{
     schema::{
-        has_local_reference, keyword, kind, sent_bytes, shape, string_enum, Definitions, Required,
+        has_local_reference, is_closed_empty, is_closed_empty_root, keyword, kind, sent_bytes,
+        shape, string_enum, Definitions, Required,
     },
     words, CallMarkers, Count, Grammar, Tag,
 };
+use crate::tagged::value::Kind;
 
 /// The words the assembler reads as a boolean.
 const BOOLEAN_WORDS: [&str; 4] = ["true", "false", "True", "False"];
@@ -132,22 +134,20 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Option<Grammar> {
     let block = markers.block.as_ref()?;
-    let writer = Writer {
-        separator,
-        exits: &markers.call_exits,
-    };
     let invokes = tools
         .iter()
         .map(|tool| {
-            writer.invoke(
-                markers,
-                &tool.function.name,
-                tool.function.parameters_schema(),
-            )
+            let parameters = tool.function.parameters_schema();
+            Writer {
+                separator,
+                exits: &markers.call_exits,
+                root: parameters,
+            }
+            .invoke(markers, &tool.function.name, parameters)
         })
         .collect();
     let invokes = count.separated(invokes);
-    let block = count.triggered(
+    let block = count.one_block().triggered(
         vec![block.open.to_string()],
         vec![Tag::new(
             format!("{}\n", block.open),
@@ -169,6 +169,7 @@ pub(super) fn calls(
 struct Writer<'a> {
     separator: &'a str,
     exits: &'a [&'a str],
+    root: &'a Value,
 }
 
 impl Writer<'_> {
@@ -203,7 +204,17 @@ impl Writer<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_text(close);
+            return if depth == DEPTH && is_closed_empty_root(schema, definitions) {
+                Grammar::ConstString(String::new())
+            } else if depth < DEPTH && is_closed_empty(schema, definitions) {
+                Grammar::ConstString(if Kind::of(self.root, schema) == Some(Kind::Object) {
+                    String::new()
+                } else {
+                    "{}".to_string()
+                })
+            } else {
+                self.any_text(close)
+            };
         };
         if !budget.has_an_element() {
             // What the loop below would write for the whole object, before any property of it
@@ -475,6 +486,7 @@ mod tests {
                     "end": format!("{SEP}</tool_call>"),
                 }],
                 "at_least_one": true,
+                "stop_after_first": true,
             }))]}})
         );
     }
@@ -614,6 +626,7 @@ mod tests {
         assert_eq!(triggered["type"], "triggered_tags");
         assert_eq!(triggered["triggers"], value!(["<tool_call>"]));
         assert_eq!(triggered["at_least_one"], true);
+        assert_eq!(triggered["stop_after_first"], true);
         let open = formats::minimax_m3()
             .grammar(&tools, true, true)
             .expect("a grammar")
@@ -636,12 +649,17 @@ mod tests {
         assert_eq!(either["format"]["elements"][0], thought_first());
         let either_block = &either["format"]["elements"][1]["elements"][1];
         assert_eq!(either_block["at_least_one"], false);
+        assert!(either_block.get("stop_after_first").is_none());
         assert_eq!(
             either_block["tags"][0]["content"]["at_least_one"], true,
             "a block holds at least one invoke"
         );
         let mut same = block;
         same["elements"][1]["at_least_one"] = Value::Bool(false);
+        same["elements"][1]
+            .as_object_mut()
+            .expect("triggered_tags")
+            .remove("stop_after_first");
         assert_eq!(either["format"]["elements"][1], same);
     }
 

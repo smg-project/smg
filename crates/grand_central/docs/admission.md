@@ -127,8 +127,8 @@ The spec can name the priority header and its values, and a tenant can have a pr
   An unmarked request can also enter that band through its tenant's priority.
 
 - A queue that takes priority 0 holds unmarked requests at the default too, as a top queue with no `priority` does.
-  A caller can leave the hold by stating a priority above the highest queue priority, if its tenant's cap allows it.
-  With no written cap, the highest band is the priority table's default.
+  A caller can leave the hold by stating a priority above the highest queue priority, unless a tenant's cap lowers it.
+  With no written cap, every value in `view.priority.values` reaches its own band.
 
 Two places for the class were weighed:
 
@@ -498,6 +498,7 @@ Under `first-fit` and `best-fit`, a ticket also passes over a worker that a sepa
 
 - **A worker that a pool takes later comes without those sends.**
   A pool takes a worker at the next request of its admission that this engine decides.
+  Where the host hands its lists, it takes one at the next check at the latest.
   That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
 
 - **The load limit reads that worker low by each such send.**
@@ -590,7 +591,10 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 
 - **The rule of a turn.**
   Each pool that counts sends reserves one place for the ticket until placement.
-  Only limits that count sends decide how many workers have room for a turn.
+  Limits that count sends decide how many workers have room for a turn.
+  For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
+  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -706,7 +710,8 @@ The periodic check also runs once a second, and every 100 ms while a request wai
 So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
 A worker that is lost while a request waits is counted out within 100 ms too.
 The early check reads the workers of the lists that stand.
-Behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
+Where the host hands its lists (`ModelLists::pools_of`), it first joins the host's next ones, so behind a pushed spec or a dropped list it reads their workers.
+Where the host hands none, behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
 `InProcess::run` and `Gateways::run` make this early check.
 A host that calls `DecisionEngine::sweep` on its own timer gets none: its timer's period is its bound.
 
@@ -717,7 +722,8 @@ Every overload check and restate reads the tally less them, and the first read o
 An arrival checks a flag for its model and band.
 With the gateway count known, an open flag lets it pass without a lock or a write.
 Each pool counts the ticket turns out against the workers with capacity.
-For `first-fit` and `best-fit`, the size check locks the list of workers in each required pool whose limits count sends, one pool at a time.
+For `first-fit` and `best-fit`, a pool whose only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric reads its maintained fit summary without locking when clean and locks only to drain dirty slots.
+Oversized parts under `share` below 1 and other pools whose limits count sends lock the list of workers, one pool at a time.
 
 ### What a load limit is not
 
@@ -803,7 +809,13 @@ This section is a host's own process.
 
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
-  The pool then counts no worker.
+  A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
+  It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
+  An SMG gateway deciding for itself in single-router regular or multi-router (IGW) mode hands a canonical model's regular single list when one regular wire serves it alone.
+  The model must have no provider worker, no HTTP prefill worker, and no held HTTP prefill token count.
+  Pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers hand none yet.
+
+- **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
   Only the check once a second looks for that: neither the early check nor another model's new list adds such a turn.
   Such a turn books no capacity, so its request can go over the load limit.
@@ -817,11 +829,12 @@ This section is a host's own process.
   One that waits on a ticket is shed so at its turn: its pair's load limits give that turn, or its longest wait ends it.
 
 - **A load limit of the `single`, `prefill` or `decode` role says nothing between two worker lists.**
-  It writes no warning and shows no row of its gauges until a request brings the next list.
+  It writes no warning and shows no row of its gauges until the next list comes: from the host, or with a request.
 
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
-  Those count no worker until a request asks a list of the model.
+  Where the host hands its lists, the next check takes them, and every ticket waits on.
+  Else those count no worker until a request asks a list of the model.
   One ticket's turn at a time comes so: its request has the list asked, and the others wait.
   The check once a second gives it, even where no worker is ready.
   That request is not held again, so it is refused if no worker is ready when it asks.
@@ -922,7 +935,7 @@ Decision 57 gave the block these three parts.
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a queue under it writes `preemptible: before_first_byte` or `always`. | No |
 | No counterpart. | `preemptible`: how far a put-out reaches into the queue's own placed requests. | `never`, `before_first_byte` or `always`. | `never` |
-| `tenant_policies`, and the default class bound | `tenants.ID.max_priority` caps the request's band. | A signed band, with up to 65,536 named ids plus `"*"`. | The cap under `"*"`, else `view.priority.default` |
+| `tenant_policies`, and the default class bound | `tenants.ID.max_priority` caps the request's band. | A signed band, with up to 65,536 named ids plus `"*"`. | The cap under `"*"`, else no cap |
 
 | Word | What the engine keeps | What a request pays | What a controller does for a fleet |
 |---|---|---|---|
@@ -1015,6 +1028,12 @@ Decision 57 gave the block these three parts.
 
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
+
+- **A starved ticket** that stands first in its order may put a request out too.
+  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  So where a worker has capacity under its whole ceiling, it puts nobody out.
+  Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
+  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
 
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
@@ -1178,7 +1197,7 @@ The queues below give three bands numbers of the priority scheduler's defaults, 
 The queue at 99 holds priorities 1 through 99, since the next queue states 0.
 The priority scheduler's reserves, a quarter for the class at 100 and a tenth for the class at 0, stand as the percent of the queues under each: 75, 75 and 65.
 The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and each queue the words whose default it takes.
-A request reaches the first queue only under a cap of 100 or more, such as `tenants: { "*": { max_priority: 100 } }`.
+A request reaches the first queue when its tenant has no cap below 100, or under a cap such as `tenants: { "*": { max_priority: 100 } }`.
 
 ```yaml
     scheduler:
@@ -1497,7 +1516,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
 | The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
 | A host's word that it holds requests | `DecideRequest.holds_requests` carries it. A host that holds requests says so at each ask. | Used as it is. A controller issues a ticket to an ask that says so, and to no other. |
-| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. A controller issues no ticket over a session of 2. Over 3 each ask says whether its host holds. |
+| A protocol number | 3 and 4. A controller speaks its own and the one before it. | Used as it is. Over both versions each ask says whether its host holds. |
 
 - The cap's shed crosses the wire by its name.
   The client's door keeps `admission` among the names it reads, as it keeps `binding`.
@@ -1822,7 +1841,7 @@ A flag passes three steps, each in a release of its own:
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | A load limit of the `prefill` role on `candidate.in_flight`, and a queue of its admission's scheduler. | Hold requests that arrive at the same instant to the cap: each is checked before any of them is placed. Count the requests in flight under a controller's address: `candidate.in_flight` is refused there. | Step 1 is taken beside `--policy-spec`, under a controller too: the start refuses the three flags there. Under a controller with no `--policy-spec` they stay. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay until a load limit of the `decode` role counts the requests in flight. |
-| 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints each active threshold as a load limit. |
+| 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints both thresholds on pairs (and non-IGW HTTP PD token counts), and on plain workers only thresholds stated via overload flags (or both with `--worker-overload-protection`). |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
 - **Three clocks, one behind the other.**

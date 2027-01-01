@@ -37,7 +37,9 @@ control calls named after them (`pause_generation`,
 none) as the call's argument, on every rank the worker drives. The answer
 keeps the route's shape: `{"success", "message"}` with 200 when every rank
 succeeded, 400 with the failing ranks' words otherwise. GET routes and routes
-below one path segment have no call. Discovery reports such a worker with
+below one path segment have no call. `sleep` with a query `level` has no call
+either (answered `no_control_endpoint`, HTTP 422) because a control call
+carries no query. Discovery reports such a worker with
 `control_url: null` and `engine_control_calls: true`; a label, when set, wins.
 An engine whose handshake declares no control reply (its wire carries generate
 and abort only) is reported with `engine_control_calls: false` once connected,
@@ -76,3 +78,9 @@ sends `{}`, and so must direct `fanout` calls (a bodyless POST returns 400).
 `fanout` raises `FanoutError` (with `.result.failed`) unless `allow_partial=True`.
 Keep the client connected for the whole call: the gateway cancels outstanding
 engine calls when the caller disconnects.
+
+## Metrics
+
+- `smg_rl_control_calls_total{op,result}` and `smg_rl_control_call_duration_seconds{op}`: per-worker RL control calls.
+- `smg_rl_fanout_total{result}` and `smg_rl_fanout_duration_seconds`: RL fan-out requests.
+- `smg_rl_cache_cleanup_failures_total`: gateway or remote controller prefix-cache cleanup failures after dispatched cache-clearing RL calls (`flush_cache`, `update_weights_*`, `release_memory_occupation`, `sleep`, and `reset_prefix_cache`, including timed-out, failed-after-connect, or cancelled in-flight calls; logged as warnings naming the affected workers while keeping the engine's RL response verbatim).

@@ -42,10 +42,7 @@ fn refused(change: impl FnOnce(&mut Value)) -> String {
 fn a_shadow_is_taken_where_its_host_sends_the_copies() {
     let document = document(|_| {});
     let shadow = document.bindings[1].shadow.as_ref().expect("the shadow");
-    assert_eq!(
-        shadow.percent, 100,
-        "each request, where no share is written"
-    );
+    assert_eq!(shadow.percent, None, "each request is copied");
     AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
 
     let silent = StageRegistry::builtin().holding_labels();
@@ -164,8 +161,29 @@ fn a_shadows_own_fields_are_read_by_their_place() {
         );
     }
     assert_eq!(
-        shadow("labels", json!([])),
-        "bindings[1].shadow.labels = [] is not a list of one label or more"
+        refused(|document| document["bindings"][1]["shadow"] = json!({})),
+        "bindings[1].shadow.percent = null is not a share from 1 to 100: a `shadow` with no \
+         `labels` writes this, or `live_workers` where its binding has none either"
+    );
+    let live_workers = |shadow: Value| {
+        refused(move |document| {
+            document["bindings"][1]["labels"] = json!([]);
+            document["bindings"][1]["shadow"] = shadow;
+        })
+    };
+    assert_eq!(
+        live_workers(json!({ "live_workers": 0 })),
+        "bindings[1].shadow.live_workers = 0 is not 1 or more"
+    );
+    assert_eq!(
+        live_workers(json!({ "live_workers": 1, "percent": 10 })),
+        "bindings[1].shadow.live_workers = 1 is not written alone: a `shadow` has a `percent` or \
+         `live_workers`"
+    );
+    assert_eq!(
+        refused(|document| document["bindings"][1]["shadow"] = json!({ "live_workers": 1 })),
+        "bindings[1].shadow.live_workers: a `shadow` with `live_workers` on a binding with \
+         `labels` is not in this build"
     );
     assert_eq!(
         shadow("labels", json!(["lane=trial", "lane=next"])),
@@ -180,6 +198,25 @@ fn a_shadows_own_fields_are_read_by_their_place() {
         "bindings[1].shadow.labels = [\"lane=live\", \"lane=trial\"] is not a list that a worker \
          can carry whole: it has one value of a key"
     );
+}
+
+#[test]
+fn a_shadow_with_no_labels_stands_on_a_binding_with_none() {
+    let document = document(|document| {
+        document["bindings"][0]["labels"] = json!([]);
+        document["bindings"][1]["labels"] = json!([]);
+        document["bindings"][1]["shadow"] = json!({ "percent": 10 });
+    });
+    AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
+    let mut whole = document.clone();
+    let shadow = whole.bindings[1].shadow.as_mut().expect("a shadow");
+    (shadow.percent, shadow.live_workers) = (None, Some(2));
+    AppliedSpec::validate_in(&whole, &sending(), &[]).expect("the document validates");
+    let same = whole.for_copies().map(|own| own.digest());
+    assert_eq!(same, document.for_copies().map(|own| own.digest()));
+    let copies = document.for_copies().expect("a binding has a shadow");
+    assert!(copies.bindings.len() == 1 && copies.bindings[0].labels.is_empty());
+    AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
 }
 
 #[test]
@@ -209,6 +246,51 @@ fn the_document_for_the_copies_holds_no_live_binding_and_no_admission() {
     assert!(plain.for_copies().is_none());
 }
 
+#[test]
+fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
+    let sticky = |document: &mut Value| {
+        document["view"]["routing_key"] = json!({ "sources": [{ "header": "x-team" }] });
+        document["sessions"] = json!({ "sticky": { "assignment": "random" } });
+        document["bindings"][1]["sessions"] = json!("sticky");
+    };
+    let digest = |edit: fn(&mut Value)| {
+        let document = document(|document| {
+            sticky(document);
+            edit(document);
+        });
+        AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
+        let copies = document.for_copies().expect("a binding has a shadow");
+        AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
+        copies.digest().expect("a digest")
+    };
+    let first = digest(|_| {});
+    let kept: [fn(&mut Value); 5] = [
+        |document| document["bindings"][1]["shadow"]["percent"] = json!(1),
+        |document| document["profiles"]["next"] = json!({ "pick": "random" }),
+        |document| document["sessions"]["other"] = json!({ "assignment": "random" }),
+        |document| document["tenants"]["second"] = json!({}),
+        |document| {
+            let live = document["bindings"][0].clone();
+            document["profiles"]["third"] = json!({ "pick": "random" });
+            document["bindings"].as_array_mut().unwrap().insert(0, live);
+            document["bindings"][0]["match"]["model"] = json!("tiny-*");
+            document["bindings"][0]["profile"] = json!("third");
+        },
+    ];
+    for (at, edit) in kept.into_iter().enumerate() {
+        assert_eq!(digest(edit), first, "edit {at}");
+    }
+    let read: [fn(&mut Value); 4] = [
+        |document| document["bindings"][1]["shadow"]["labels"] = json!(["lane=trial", "zone=b"]),
+        |document| document["profiles"]["live"] = json!({ "pick": "round-robin" }),
+        |document| document["sessions"]["sticky"]["assignment"] = json!("min_load"),
+        |document| document["bindings"][1]["match"] = json!({ "model": "large-*" }),
+    ];
+    for (at, edit) in read.into_iter().enumerate() {
+        assert_ne!(digest(edit), first, "edit {at}");
+    }
+}
+
 /// The first binding's profile and the second's each state a time of a send that a load limit of
 /// their admission alone reads.
 fn timed(document: &mut Value) {
@@ -228,7 +310,7 @@ fn a_time_of_a_send_that_only_an_admission_read_stands_in_the_document_for_the_c
     let document = document(timed);
     AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
     let copies = document.for_copies().expect("a binding has a shadow");
-    assert_eq!(copies.profiles, document.profiles);
+    assert_eq!(copies.profiles["live"], document.profiles["live"]);
     AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
 }
 

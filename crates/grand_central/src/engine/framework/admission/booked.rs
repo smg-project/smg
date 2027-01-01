@@ -23,9 +23,11 @@ use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},
     member_among, reaches,
+    sizing::SlotLoads,
+    under,
     worker::one,
-    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, PoolRoom,
+    Senders, Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -200,24 +202,29 @@ impl LoadLimits {
         stands
     }
 
-    /// Like [`Self::book`] without adding a turn for the caller: checks `turns_out`, then
-    /// `unbooking_closed`, then `free`, in the same `SeqCst` order as `book`.
+    /// Like [`Self::book`] without adding a turn: checks `turns_out`, `unbooking_closed`, then
+    /// `free` in the same `SeqCst` order as `book`, then `usable` and any exact fit summary for
+    /// non-starved sized turns.
     #[inline(never)]
-    pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
+    pub(crate) fn turn_stands(&self, part: Part, pools: u8, level: usize, sized: bool) -> bool {
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
+        let sized_on = pools & enforced;
+        let check_usable = sized && self.checks_usable();
         self.pools.iter().enumerate().all(|(pool, room)| {
             let bit = 1 << pool;
             if enforced & bit == 0 {
                 return true;
             }
-            let others = room
-                .turns_out
-                .load(SeqCst)
-                .saturating_sub(u32::from(on & bit != 0));
+            let own = on & bit != 0;
+            let others = room.turns_out.load(SeqCst).saturating_sub(u32::from(own));
             !self.unbooking_closed()
                 && i64::from(room.free.get(level).map_or(0, |free| free.load(SeqCst)))
                     > i64::from(others)
+                && (!check_usable || !own || usable_exceeds(room, level, others))
+                && (!sized
+                    || sized_on & bit == 0
+                    || self.exact_summary_fits(pool, level, part).unwrap_or(true))
         })
     }
 
@@ -403,7 +410,7 @@ impl LoadLimits {
     ) -> bool {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
-        rules.all(|(rule, stated)| {
+        let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool {
                 return true;
             }
@@ -429,7 +436,11 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
-        })
+        });
+        if self.closed_by_panic(load, pool) {
+            return false;
+        }
+        takes
     }
 
     #[cold]
@@ -471,7 +482,7 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
+        let members = self.sizing(rule.pool)?.members(Some((self, rule.pool)));
         let mut whole = f64::INFINITY;
         let mut best: Option<(f64, f64, f64, f64)> = None;
         let mut keep = |s: f64, q: f64, m: f64| {
@@ -509,6 +520,9 @@ impl LoadLimits {
                 continue;
             }
             let ((used, _), added) = rule.live(member, turn, held, stated);
+            if self.closed_by_panic(member, rule.pool) {
+                continue;
+            }
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
@@ -540,6 +554,12 @@ impl LoadLimits {
             return Measure::FULL;
         }
         let enforced = self.enforced_queue_pools();
+        if self.checks_usable()
+            && (0..self.pools.len())
+                .any(|pool| enforced & (1 << pool) != 0 && !self.usable_beyond_turns(pool, level))
+        {
+            return Measure::FULL;
+        }
         let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
             enforced & (1 << rule.pool) != 0
                 && !self.counts_nothing(rule)
@@ -553,22 +573,103 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
+        // Read before (a pick adds its part then ends its turn) and after (a scan panic may close one).
+        let usable = |pool| self.usable_beyond_turns(pool, part.level());
+        let asked = (part.level(), part.whole());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| usable(pool) && self.taken_on(pool, asked, true) && usable(pool))
+    }
+
+    #[inline(always)]
+    fn checks_usable(&self) -> bool {
+        self.request_rules != 0 && !self.hears_no_report()
+    }
+
+    /// A turn out may take any usable worker, and none that a request limit refuses.
+    fn usable_beyond_turns(&self, pool: usize, level: usize) -> bool {
+        if !self.checks_usable() {
+            return true;
+        }
+        let room = &self.pools[pool];
+        let out = room.turns_out.load(SeqCst);
+        usable_exceeds(room, level, out)
+    }
+
+    pub(super) fn eval_exact_slot(&self, pool: usize, load: &WorkerLoad) -> Option<SlotLoads> {
+        let at = self.exact_rule[pool]?;
+        let (rule, stated) = (&self.rules[at], load.stated.get(at)?);
+        let levels = self.hold.entries.levels();
+        loop {
+            let (turn, over) = (load.restating.load(SeqCst), load.over.load(SeqCst));
+            if turn & 1 != 0 {
+                if load.leave_to_restate(turn) {
+                    return None;
+                }
+                continue;
+            }
+            let (held, cap) = stated.read();
+            let (held, added) = rule.live(load, turn, held, stated);
+            if load.restating.load(SeqCst) != turn {
+                continue;
+            }
+            let (word, sum) = (over & self.queue_rules, held.0 + added);
+            let live = match (cap.is_infinite(), sum.is_finite()) {
+                (true, _) => f64::NEG_INFINITY,
+                (false, true) => sum,
+                (false, false) => f64::INFINITY,
+            };
+            return Some(std::array::from_fn(|l| {
+                if l < levels && has_room(word, l) {
+                    live
+                } else {
+                    f64::INFINITY
+                }
+            }));
+        }
+    }
+
+    fn exact_summary_fits(&self, pool: usize, level: usize, part: Part) -> Option<bool> {
+        let (rule, sizing) = (&self.rules[self.exact_rule[pool]?], self.sizing(pool)?);
+        let asked = rule.added(self.counted(pool, part));
+        let within = fits(asked, rule.bound, 0.0);
+        if !within && self.hold.share < 1.0 {
+            return None;
+        }
+        let min_load = sizing.min_load(level, self, pool);
+        let marks = rule.marks(&self.hold.entries, level, rule.bound);
+        Some(if within {
+            fits(min_load + asked, marks.0, 0.0)
+        } else {
+            fits(min_load, marks.1, 0.0) && under(min_load, marks.0, 0.0)
+        })
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
+        if rejudge {
+            if let Some(fits) = self.exact_summary_fits(pool, asked.0, asked.1) {
+                return fits;
+            }
+        }
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
         sizing
-            .members()
+            .members(Some((self, pool)))
             .iter()
             .any(|member| self.takes(member, pool, asked, rejudge, plain))
     }
+}
+
+#[inline(always)]
+fn usable_exceeds(room: &PoolRoom, level: usize, turns: u32) -> bool {
+    i64::from(
+        room.usable
+            .get(level)
+            .map_or(0, |usable| usable.load(SeqCst)),
+    ) > i64::from(turns)
 }
 
 impl Booked for Part {

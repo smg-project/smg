@@ -31,7 +31,8 @@ use super::{
         rows_of, streamed, streamed_chat, with_rows, worker_of,
     },
     tests::{
-        router_holding_model_a_to_gold, streamed_request, streaming_router, two_counting_workers,
+        router_holding_model_a_to_gold, streamed_request, streaming_router_with_registry,
+        two_counting_workers,
     },
     *,
 };
@@ -58,7 +59,8 @@ use crate::{
 };
 
 fn unplaced(workers: Vec<BasicWorker>, shedding: bool) -> Router {
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     router.worker_registry.set_overload_shed(shedding);
     router
@@ -358,7 +360,11 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
         let silver = pool_member(&second, "ml/silver")
             .label("tier", "silver")
             .build();
-        let mut router = streaming_router(policy.clone(), 1024 * 1024, vec![gold, silver]);
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            1024 * 1024,
+            vec![gold, silver],
+        );
         router.retry_config.max_retries = 1;
         let router = Arc::new(router);
         let registry = &router.worker_registry;
@@ -901,10 +907,7 @@ async fn a_streamed_chat_whose_worker_edits_the_body_goes_back_unshed() {
     overload_all(&router);
     // The path was decided before the worker edited the body, as for a
     // worker that joined while the request was placed.
-    let unedited = BodyFacts {
-        aliased: false,
-        mutates: false,
-    };
+    let unedited = BodyFacts { mutates: false };
     let generation = router.worker_registry.global_generation();
     assert_eq!(generation.body_facts(|_| Some(unedited)), Some(unedited));
     let route = "/v1/chat/completions";
@@ -939,7 +942,7 @@ async fn a_streamed_chat_is_sent_on_to_an_overloaded_worker_where_the_gateway_do
 #[tokio::test]
 async fn an_igw_gateway_over_regular_http_workers_refuses_an_overloaded_open_body_unread() {
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RoutingMode},
         routers::gateway::Gateway,
         server::ServerConfig,
@@ -960,7 +963,7 @@ async fn an_igw_gateway_over_regular_http_workers_refuses_an_overloaded_open_bod
     let registry = Arc::new(WorkerRegistry::new());
     let worker = Arc::new(worker_of("http://127.0.0.1:9", "m"));
     registry.register(worker).expect("register http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let document = shedding_policy(PolicyConfig::RoundRobin);
     let queued = vec![(
         "http://127.0.0.1:9".to_owned(),
@@ -1155,7 +1158,7 @@ async fn a_streamed_chat_whose_selected_worker_is_external_returns_to_typed_disp
 #[tokio::test]
 async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_priority_arrival() {
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RoutingMode},
         routers::{common::placement::hold::until, gateway::Gateway},
         server::ServerConfig,
@@ -1178,7 +1181,7 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
     registry
         .register(Arc::new(worker_of(&url, "m")))
         .expect("register http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let document: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -1278,7 +1281,7 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
 #[tokio::test]
 async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_charging() {
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RoutingMode},
         routers::gateway::Gateway,
         server::ServerConfig,
@@ -1307,7 +1310,7 @@ async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_cha
         .models(vec![ModelCard::new("m")])
         .build();
     registry.register(Arc::new(external)).expect("register");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let document: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -1377,7 +1380,7 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
     use tokio_stream::wrappers::ReceiverStream;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RoutingMode},
         middleware::HttpMetricsLayer,
         observability::inflight_tracker::InFlightRequestTracker,
@@ -1440,7 +1443,7 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
     registry
         .register(Arc::new(worker_of(&url, "m")))
         .expect("register http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let document: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,

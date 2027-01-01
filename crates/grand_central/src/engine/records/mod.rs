@@ -47,7 +47,7 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -209,6 +209,19 @@ thread_local! {
     static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
 }
 
+macro_rules! with_unread {
+    ($live:expr, ($engine:expr, $pool:expr, $workers:expr), $facts:expr, $draw:literal, |$f:ident| $body:expr) => {
+        if let Some(loads) = $live.unread_loads($pool) {
+            $live
+                .with_unread_cold::<$draw, _>(($engine, $pool, $workers), loads, $facts, |$f| $body)
+        } else {
+            let $f = $facts;
+            $body
+        }
+    };
+}
+pub(crate) use with_unread;
+
 impl<'a> Live<'a> {
     pub(crate) fn decode_kv(
         &self,
@@ -237,7 +250,54 @@ impl<'a> Live<'a> {
             covered: loads.all_decodes_measured(),
             mean_active_tokens,
             pool_rows,
+            unread: None,
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn unread_loads(&self, pool: &PoolRecords) -> Option<&'a Arc<LoadSnapshot>> {
+        self.loads.filter(|l| pool.regular && l.has_unread())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn with_unread_cold<const DRAW: bool, R>(
+        &self,
+        (engine, pool, workers): (&Engine, &PoolRecords, &[Arc<dyn Worker>]),
+        loads: &Arc<LoadSnapshot>,
+        facts: &mut RequestFacts<'_>,
+        run: impl FnOnce(&mut RequestFacts<'_>) -> R,
+    ) -> R {
+        use super::view::UnreadView;
+        let needed = !workers.is_empty() && engine.needs_for_phase(Phase::Single).loads;
+        if !needed || !loads.has_unread_for_model(facts.model) {
+            return run(facts);
+        }
+        let held = pool.reported.load();
+        let hit = held.as_deref().filter(|r| r.is_of(loads));
+        let made = (!DRAW && hit.is_none())
+            .then(|| pool.convert(workers, loads, self, &held))
+            .flatten();
+        let (unread, covered) = match hit.or(made.as_deref()) {
+            Some(r) if r.unread.is_empty() => return run(facts),
+            Some(r) => (UnreadView::Joined(&r.unread), r.unread_covered),
+            None if pool.states.is_empty() => return run(facts),
+            None => {
+                let raw = UnreadView::Drawn(loads.unread_table(), &pool.states, workers);
+                (raw, false)
+            }
+        };
+        let view = DecodeKv {
+            covered,
+            unread: Some(unread),
+            ..Default::default()
+        };
+        let mut copy = RequestFacts {
+            decode_kv: Some(&view),
+            ..*facts
+        };
+        let _loan = engine.lend_on(facts, &copy);
+        run(&mut copy)
     }
 
     #[must_use]
@@ -364,6 +424,15 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn now_micros(&self) -> u64 {
         self.now_micros
+    }
+
+    /// States the decision's clock, and whether its snapshot may hold an estimate.
+    #[inline(always)]
+    pub(crate) fn date(&self, facts: &mut RequestFacts<'_>) {
+        facts.now_micros = self.now_micros;
+        facts.estimates = self
+            .loads
+            .is_some_and(|loads| loads.has_placeholder_waiting());
     }
 
     #[inline(never)]
@@ -700,6 +769,8 @@ struct Reported {
     since_micros: u64,
     rows: Box<[Candidate]>,
     all: bool,
+    unread: Box<[Option<(u32, u8)>]>,
+    unread_covered: bool,
     cells: SignalCells,
     /// The number these rows are known by ([`serial`]): what a thread's
     /// rows name them by where they were copied from them ([`Standing`]).
@@ -1720,6 +1791,10 @@ impl PoolRecords {
         }
         let mut all = true;
         let scored_table = loads.scored_rows();
+        let check_unread = self.regular && loads.has_unread() && !self.states.is_empty();
+        let unread_table = loads.unread_table();
+        let mut unread = vec![None; usize::from(check_unread) * self.fixed.len()];
+        let (mut any_unread, mut unread_covered) = (false, check_unread);
         let rows = self
             .fixed
             .iter()
@@ -1735,6 +1810,12 @@ impl PoolRecords {
                     _ => loads.scored_row_for(worker.as_ref()),
                 };
                 if let Some(scored) = scored {
+                    if check_unread {
+                        let hit = unread_table.get(self.states[at].load_key(), worker.as_ref());
+                        unread[at] = hit;
+                        any_unread |= hit.is_some();
+                        unread_covered &= hit.is_some();
+                    }
                     if let Some(sampled_at_micros) =
                         live.clock.micros_from_anchor(scored.oldest_packed)
                     {
@@ -1752,11 +1833,14 @@ impl PoolRecords {
         if !self.signals.is_empty() {
             self.write_cells(workers, loads, live.clock, &mut cells);
         }
+        unread.truncate(usize::from(any_unread) * unread.len());
         let converted = Arc::new(Reported {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
             all,
+            unread: unread.into_boxed_slice(),
+            unread_covered: any_unread && unread_covered,
             cells,
             serial: serial(),
         });

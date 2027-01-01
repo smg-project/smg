@@ -5,6 +5,7 @@ use std::{
 };
 
 use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
+use llm_tokenizer::factory::names_a_path;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -82,12 +83,17 @@ pub fn validate_mesh_listener_port(
 }
 
 fn names_a_local_path(source: &str) -> bool {
-    source.starts_with('/')
-        || source.starts_with("./")
-        || source.starts_with("../")
-        || source.starts_with('~')
-        || source.matches('/').count() > 1
-        || Path::new(source).exists()
+    names_a_path(source) || Path::new(source).exists()
+}
+
+/// The startup tokenizer source, when it is a local path that this host does not have: validation
+/// leaves such a path to the gRPC workers.
+pub(crate) fn tokenizer_source_on_workers_alone(config: &RouterConfig) -> Option<&str> {
+    let source = config.tokenizer_path.as_deref();
+    let source = source.or(config.model_path.as_deref())?;
+    let missing = Path::new(source).try_exists().is_ok_and(|found| !found);
+    let theirs = missing && names_a_path(source) && a_grpc_worker_may_register(config);
+    theirs.then_some(source)
 }
 
 /// The connection mode reflects startup URLs alone; IGW may accept a `grpc://` URL via `POST
@@ -316,6 +322,27 @@ pub fn parse_bind_host(host: &str) -> Result<IpAddr, String> {
 /// The socket address of `host`, parsed by [`parse_bind_host`], and `port`.
 pub fn bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     parse_bind_host(host).map(|ip| SocketAddr::new(ip, port))
+}
+
+/// Whether a `--mesh-peer-urls` entry is a `host:port` that a resolver takes; any other has to be
+/// an `ip:port`. A host whose last label is a number is an IP address.
+pub fn is_mesh_peer_name(entry: &str) -> bool {
+    let (host, port) = entry.rsplit_once(':').unwrap_or_default();
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let is_label = |label: &str| {
+        let taken = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+        (1..=63).contains(&label.len()) && label.bytes().all(taken)
+    };
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let hexadecimal = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+    port.parse::<u16>().is_ok_and(|port| port != 0)
+        && host.len() <= 253
+        && host.split('.').all(is_label)
+        && !hexadecimal
+        && !last.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub(crate) fn parse_listen_ip(value: &str) -> Result<IpAddr, String> {
@@ -2077,7 +2104,14 @@ impl ConfigValidator {
             worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
             worker_overload_shed client_identity
         );
-        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        let mut stated: Vec<&str> = stated.into_iter().flatten().collect();
+        let (ws, us) = config.worker_overload_stated;
+        if ws && config.worker_overload_waiting_requests == stock.worker_overload_waiting_requests {
+            stated.push("worker_overload_waiting_requests");
+        }
+        if us && config.worker_overload_token_usage == stock.worker_overload_token_usage {
+            stated.push("worker_overload_token_usage");
+        }
         (!stated.is_empty()).then(|| {
             format!(
                 "under grand_central_address (--grand-central-address) these settings reach no \

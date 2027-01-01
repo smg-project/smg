@@ -138,6 +138,16 @@ fn watched(watcher: &Watcher<Members>) -> Held {
     plain(watcher.objects().all_rows(watcher.store()))
 }
 
+impl Watcher<Members> {
+    pub(crate) fn asks(&mut self) -> proto::WatchWorkersRequest {
+        self.request()
+    }
+
+    pub(crate) fn follows(&mut self, told: &proto::WorkerEvent) -> Result<(), WatchPositionLost> {
+        self.take(told, Instant::now())
+    }
+}
+
 fn over(store: Arc<MemoryStore>) -> Watcher<Members> {
     let objects = Objects::new(Arc::new(WorkerRegistry::new()));
     Watcher::new(store, Arc::new(objects))
@@ -459,6 +469,90 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
     );
     assert_eq!(watcher.at(), None);
     assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
+}
+
+#[test]
+fn a_watch_error_clears_the_kept_writer_and_resets_resume_to_a_fresh_snapshot() {
+    let mut told = Told::new();
+    told.store.upsert(facts("grpc://10.0.0.1:8000", 1));
+    told.store.upsert(facts("grpc://10.0.0.2:8000", 1));
+    let now = Instant::now();
+    let mut watcher = over(Arc::new(MemoryStore::new()));
+
+    // A stream dropped after an intermediate signed page must resume from a fresh snapshot.
+    let mut first_page = told.pages(1).remove(0);
+    first_page.acquired_at_micros = 11;
+    first_page.acquired_by = "leader-a".to_owned();
+    assert_eq!(watcher.take(&first_page, now), Ok(()));
+    assert_eq!(watcher.writer, (0, String::new()));
+    let dropped = watcher.request();
+    assert_eq!(
+        (
+            dropped.resume_seq,
+            dropped.resume_term,
+            dropped.resume_acquired_at_micros,
+            dropped.resume_acquired_by.as_str(),
+        ),
+        (0, 0, 0, "")
+    );
+
+    // Completing a signed snapshot keeps the writer.
+    let mut whole = told.pages(8).remove(0);
+    whole.acquired_at_micros = 11;
+    whole.acquired_by = "leader-a".to_owned();
+    assert_eq!(watcher.take(&whole, now), Ok(()));
+    let resumed = watcher.request();
+    assert_eq!(
+        (
+            resumed.resume_seq,
+            resumed.resume_term,
+            resumed.resume_acquired_at_micros,
+            resumed.resume_acquired_by.as_str(),
+        ),
+        (told.seq, TERM, 11, "leader-a")
+    );
+
+    // An unstamped tail event clears the previous take rather than reusing it on a later event.
+    let added = told.store.upsert(facts("grpc://10.0.0.3:8000", 1));
+    let unstamped = told.event(added, None);
+    assert_eq!(watcher.take(&unstamped, now), Ok(()));
+    let compat = watcher.request();
+    assert_eq!(
+        (
+            compat.resume_seq,
+            compat.resume_term,
+            compat.resume_acquired_at_micros,
+            compat.resume_acquired_by.as_str(),
+        ),
+        (told.seq, TERM, 0, "")
+    );
+
+    // A signed tail event records its take, and a subsequent error clears it immediately.
+    let added2 = told.store.upsert(facts("grpc://10.0.0.4:8000", 1));
+    let mut signed = told.event(added2, None);
+    signed.acquired_at_micros = 22;
+    signed.acquired_by = "leader-b".to_owned();
+    assert_eq!(watcher.take(&signed, now), Ok(()));
+    assert_eq!(watcher.writer, (22, "leader-b".to_owned()));
+    let mut bad_order = whole.clone();
+    bad_order.acquired_at_micros = 33;
+    bad_order.acquired_by = "leader-c".to_owned();
+    assert_eq!(watcher.take(&bad_order, now), Err(WatchPositionLost::Order));
+    assert_eq!(
+        watcher.writer,
+        (0, String::new()),
+        "lay must clear the kept writer immediately on error"
+    );
+    let reset = watcher.request();
+    assert_eq!(
+        (
+            reset.resume_seq,
+            reset.resume_term,
+            reset.resume_acquired_at_micros,
+            reset.resume_acquired_by.as_str(),
+        ),
+        (0, 0, 0, "")
+    );
 }
 
 #[test]

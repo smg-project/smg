@@ -3,6 +3,9 @@
 //! This module provides functionality to apply chat templates to messages,
 //! similar to HuggingFace transformers' apply_chat_template method.
 
+mod guard_break;
+mod lower;
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -91,6 +94,21 @@ pub enum ThinkingKeyName {
 pub const REASONING_EFFORT_ON_VALUES: &[&str] = &["high"];
 /// `reasoning_effort` values that switch it off.
 pub const REASONING_EFFORT_OFF_VALUES: &[&str] = &["no_think"];
+
+const QWEN4_EFFORT_ON_VALUES: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const QWEN4_EFFORT_OFF_VALUES: &[&str] = &["none", "off"];
+
+/// Maps a standard or Qwen4 `reasoning_effort` word to Qwen4's native level.
+fn map_qwen4_effort(word: &str) -> Option<&'static str> {
+    match word {
+        "none" | "off" => Some("off"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" | "ultra" => Some("xhigh"),
+        _ => None,
+    }
+}
 
 impl ThinkingKeyName {
     /// The template kwarg name this toggle uses.
@@ -956,6 +974,9 @@ struct RenderedKey {
     thinking_mode_words: bool,
 }
 
+/// `(source, emit_split_rewrote)` from load-time lowering.
+type LoweredTemplate = (String, bool);
+
 /// What a template's text says before it is compiled: the answers a
 /// [`ChatTemplateState`] keeps per template.
 #[derive(Default)]
@@ -975,8 +996,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
-    /// Pre-lowered template source from the single detection AST parse, when rewritten.
-    lowered: Option<String>,
+    /// Pre-lowered template source `(source, emit_split_rewrote)` from the single detection parse.
+    lowered: Option<LoweredTemplate>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -1021,7 +1042,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
-    Option<String>,
+    Option<LoweredTemplate>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -1046,7 +1067,10 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
-    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
+    let lowered = match emit_split::split_emit_concats_from_nodes(&template, &nodes).0 {
+        Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
+        None => lower::lower_from_ast(&template, &ast).map(|s| (s, false)),
+    };
     (
         content_format,
         think_in_prefill,
@@ -1078,7 +1102,7 @@ pub struct ChatTemplateParams<'a> {
     pub now: Option<DateTime<FixedOffset>>,
     /// Leave the final message open for the model to continue, as
     /// transformers' `continue_final_message` does: the conversation is
-    /// rendered with that message and cut right after its text. Not
+    /// rendered with that message and cut after its text or relocated calls. Not
     /// compatible with `add_generation_prompt`. Where the template cannot
     /// continue the message, its text follows the generation prompt instead
     /// (`ChatTemplateOutput::continued_final_message` says which happened),
@@ -4041,7 +4065,11 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
-    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    let plain = plain_generation_blocks(&template);
+    let lowered = match emit_split::split_emit_concats(&plain) {
+        Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
+        None => lower::lower_template(&plain).map(|s| (s, false)),
+    };
     build_environment_with_lowered(template, lowered)
 }
 
@@ -4049,7 +4077,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 /// the original template if compiling the rewritten source fails.
 fn build_environment_with_lowered(
     template: String,
-    lowered: Option<String>,
+    lowered: Option<LoweredTemplate>,
 ) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
@@ -4069,13 +4097,14 @@ fn build_environment_with_lowered(
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    let (compiled, was_lowered) = match lowered {
-        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
-            Ok(()) => (Ok(()), true),
+    let (compiled, register_emit_split) = match lowered {
+        Some((rewritten, emit_split)) => match env.add_template_owned("chat".to_owned(), rewritten)
+        {
+            Ok(()) => (Ok(()), emit_split),
             Err(error) => {
                 tracing::debug!(
                     error = %error,
-                    "emit_split rewrite did not compile; using the template as written"
+                    "load-time template lowering did not compile; using the template as written"
                 );
                 (env.add_template_owned("chat".to_owned(), template), false)
             }
@@ -4091,7 +4120,7 @@ fn build_environment_with_lowered(
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
-    if was_lowered {
+    if register_emit_split {
         use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
@@ -5436,22 +5465,27 @@ pub(crate) fn python_isspace(c: char) -> bool {
 /// there. Either way only the final message carries the marker.
 fn continuation_marker(messages: &[JsonValue], params: &ChatTemplateParams) -> Cow<'static, str> {
     let words = CONTINUE_FINAL_MESSAGE_TAG.trim_end();
-    fn longest_run(text: &str, words: &str, longest: &mut Option<usize>) {
-        for (at, _) in text.match_indices(words) {
-            let run = text[at + words.len()..]
-                .bytes()
-                .take_while(|&b| b == b'_')
+    let finder = memchr::memmem::Finder::new(words.as_bytes());
+    fn longest_run(text: &str, finder: &memchr::memmem::Finder<'_>, longest: &mut Option<usize>) {
+        let needle_len = finder.needle().len();
+        if text.len() < needle_len {
+            return;
+        }
+        for at in finder.find_iter(text.as_bytes()) {
+            let run = text.as_bytes()[at + needle_len..]
+                .iter()
+                .take_while(|&&b| b == b'_')
                 .count();
             *longest = Some(longest.map_or(run, |n| n.max(run)));
         }
     }
-    fn walk(value: &JsonValue, words: &str, longest: &mut Option<usize>) {
+    fn walk(value: &JsonValue, finder: &memchr::memmem::Finder<'_>, longest: &mut Option<usize>) {
         match value {
-            JsonValue::String(text) => longest_run(text, words, longest),
-            JsonValue::Array(items) => items.iter().for_each(|item| walk(item, words, longest)),
+            JsonValue::String(text) => longest_run(text, finder, longest),
+            JsonValue::Array(items) => items.iter().for_each(|item| walk(item, finder, longest)),
             JsonValue::Object(fields) => fields.iter().for_each(|(key, item)| {
-                longest_run(key, words, longest);
-                walk(item, words, longest);
+                longest_run(key, finder, longest);
+                walk(item, finder, longest);
             }),
             _ => {}
         }
@@ -5462,11 +5496,11 @@ fn continuation_marker(messages: &[JsonValue], params: &ChatTemplateParams) -> C
         .chain(params.tools.into_iter().flatten())
         .chain(params.documents.into_iter().flatten())
     {
-        walk(value, words, &mut longest);
+        walk(value, &finder, &mut longest);
     }
     for (key, value) in params.template_kwargs.into_iter().flatten() {
-        longest_run(key, words, &mut longest);
-        walk(value, words, &mut longest);
+        longest_run(key, &finder, &mut longest);
+        walk(value, &finder, &mut longest);
     }
     match longest {
         Some(n) => Cow::Owned(format!("{words}{} ", "_".repeat(n + 1))),
@@ -5545,6 +5579,22 @@ fn cut_at_final_message(
     Ok(rendered)
 }
 
+/// Whether cutting `out` at its last `marker` keeps `text`: `probe` renders the same
+/// conversation with `sentinel` between `text` and `marker` (`tags = (marker, sentinel)`),
+/// and must equal `out` with `sentinel` right after `text` (whitespace aside) and `marker` behind.
+fn probe_relocated(out: &str, probe: &str, text: &str, tags: (&str, &str), marked: bool) -> bool {
+    let (tag, sentinel) = (tags.0.trim_end(), tags.1);
+    let Some(at) = probe.rfind(sentinel) else {
+        return false;
+    };
+    let (end, after) = (at + sentinel.len(), &probe[at + sentinel.len()..]);
+    let mid = out
+        .strip_prefix(probe[..at].trim_end_matches(python_isspace))
+        .and_then(|r| r.strip_suffix(after));
+    mid.is_some_and(|m| after.contains(tag) && m.chars().all(python_isspace))
+        && cut_at_final_message(probe[..end].to_string(), text, sentinel, marked).is_ok()
+}
+
 /// Render with the final message left open, following transformers'
 /// `continue_final_message`: mark the end of the message's text, render the
 /// whole conversation without a generation prompt, and cut at the marker.
@@ -5552,7 +5602,7 @@ fn cut_at_final_message(
 /// Where transformers raises instead (no text to continue, the template
 /// fails on the message, or the text never reaches the prompt, as with a
 /// template that renders no assistant turns), or would cut anywhere but
-/// right after the final message's text, the message is left out and
+/// after the final text (or its relocated calls), the message is left out and
 /// its text appended after the generation prompt, which is how every
 /// continued message rendered before. Speech-recognition prompts rely on
 /// this: their forced-language prefill follows a generation prompt the
@@ -5605,14 +5655,46 @@ pub(crate) fn continue_final_message(
                 .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
             let mut tagged = last.clone();
             tag_final_message(&mut tagged, &marker)?;
+            let calls = last.get("tool_calls").and_then(JsonValue::as_array);
+            let has_calls = calls.is_some_and(|c| !c.is_empty());
             let params = ChatTemplateParams {
                 continue_final_message: false,
+                now: params.now.or_else(|| has_calls.then(render_instant)),
                 ..params
             };
             let mut tagged_messages = head.to_vec();
             tagged_messages.push(tagged);
-            let rendered = render(&tagged_messages, params)?;
-            cut_at_final_message(rendered, text, &marker, marked)
+            let rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            if !has_calls {
+                return cut_at_final_message(rendered, text, &marker, marked);
+            }
+            cut_at_final_message(rendered.clone(), text, &marker, marked).or_else(|err| {
+                if !rendered.contains(marker.trim_end()) {
+                    return Err(err);
+                }
+                // Case filters leave digits alone, and digits never spell the marker, so a
+                // template that splits at the marker keeps the sentinel.
+                const BASE: &str = "91730462";
+                let mut pad = 0;
+                for s in [rendered.as_str(), text] {
+                    for (i, _) in s.match_indices(BASE) {
+                        let tail = &s[i + BASE.len()..];
+                        pad = pad.max(tail.bytes().take_while(|&b| b == b'0').count() + 1);
+                    }
+                }
+                let sent = format!("{BASE}{}", "0".repeat(pad));
+                tagged_messages[head.len()] = last.clone();
+                tag_final_message(&mut tagged_messages[head.len()], &format!("{sent}{marker}"))?;
+                let probe = render(&tagged_messages, params)
+                    .inspect_err(|e| tracing::debug!(%e, "continuation probe failed"));
+                let ok = probe
+                    .is_ok_and(|p| probe_relocated(&rendered, &p, text, (&marker, &sent), marked));
+                if !ok {
+                    return Err(err);
+                }
+                // `probe_relocated` already verified the final text precedes the relocated marker.
+                cut_at_final_message(rendered, "", &marker, marked)
+            })
         })();
         match continued {
             Ok(prompt) => return Ok((prompt, true)),
@@ -5780,29 +5862,79 @@ pub(crate) enum WideOwnedMessage {
     Hashed,
 }
 
-/// Compact JSON object preserving insertion order without hashing.
-struct OwnedMap(Box<[(Value, Value)]>);
-
-impl OwnedMap {
-    fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
-        if map.len() > OWNED_MAP_LINEAR_MAX {
-            return Value::from_serialize(map);
-        }
-        let mut entries = Vec::with_capacity(map.len());
-        for (k, v) in map {
-            entries.push((Value::from(k.as_str()), json_to_value(v)));
-        }
-        Value::from_object(Self(entries.into_boxed_slice()))
+/// Keys of 4..=16 bytes compare as fixed 4- and 8-byte windows: inline loads, no `bcmp` call.
+#[inline(always)]
+fn str_eq_short(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a.len();
+    if b.len() != n {
+        return false;
+    }
+    match n {
+        0 => true,
+        1..=3 => a == b,
+        4 => a[..4] == b[..4],
+        5..=7 => a[..4] == b[..4] && a[n - 4..n] == b[n - 4..n],
+        8 => a[..8] == b[..8],
+        9..=16 => a[..8] == b[..8] && a[n - 8..n] == b[n - 8..n],
+        _ => a == b,
     }
 }
 
-impl std::fmt::Debug for OwnedMap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut map = f.debug_map();
-        for (k, v) in &self.0 {
-            map.entry(k, v);
+/// Compact JSON object preserving insertion order without hashing; 2-key maps
+/// store entries inline inside the `Arc` without a second heap allocation.
+struct OwnedMap<S = Box<[(Value, Value)]>>(S);
+
+impl OwnedMap {
+    fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
+        let len = map.len();
+        if len > OWNED_MAP_LINEAR_MAX {
+            return Value::from_serialize(map);
         }
-        map.finish()
+        if len == 0 {
+            return Value::from_object(OwnedMap(Box::default()));
+        }
+        if len == 2 {
+            let mut iter = map.iter();
+            if let (Some((k0, v0)), Some((k1, v1))) = (iter.next(), iter.next()) {
+                return Value::from_object(OwnedMap([
+                    (Value::from(k0.as_str()), json_to_value(v0)),
+                    (Value::from(k1.as_str()), json_to_value(v1)),
+                ]));
+            }
+        }
+        let mut entries = Vec::with_capacity(len);
+        for (k, v) in map {
+            entries.push((Value::from(k.as_str()), json_to_value(v)));
+        }
+        Value::from_object(OwnedMap(entries.into_boxed_slice()))
+    }
+}
+
+fn debug_owned_map_entries(
+    entries: &[(Value, Value)],
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    let mut map = f.debug_map();
+    for (k, v) in entries {
+        map.entry(k, v);
+    }
+    map.finish()
+}
+
+#[inline(always)]
+fn lookup_owned_map(entries: &[(Value, Value)], key: &str) -> Option<Value> {
+    for (k, v) in entries {
+        if k.as_str().is_some_and(|s| str_eq_short(s, key)) {
+            return Some(v.clone());
+        }
+    }
+    None
+}
+
+impl<S: AsRef<[(Value, Value)]>> std::fmt::Debug for OwnedMap<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        debug_owned_map_entries(self.0.as_ref(), f)
     }
 }
 
@@ -5827,19 +5959,17 @@ fn dispatch_map_get(
     }
 }
 
-impl Object for OwnedMap {
+impl<S: AsRef<[(Value, Value)]> + Send + Sync + 'static> Object for OwnedMap<S> {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
 
     fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
-        self.0
-            .iter()
-            .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.clone()))
+        lookup_owned_map(self.0.as_ref(), key)
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        self.get_value_by_str(key.as_str()?)
+        lookup_owned_map(self.0.as_ref(), key.as_str()?)
     }
 
     fn call_method(
@@ -5855,7 +5985,11 @@ impl Object for OwnedMap {
                     let () = minijinja::value::from_args(args)?;
                 }
                 Ok(Value::make_object_iterable(Arc::clone(self), |m| {
-                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
+                    Box::new(
+                        m.0.as_ref()
+                            .iter()
+                            .map(|(k, v)| Value::from([k.clone(), v.clone()])),
+                    )
                 }))
             }
             _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
@@ -5864,12 +5998,12 @@ impl Object for OwnedMap {
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
         self.mapped_rev_key_value_enumerator(|this| {
-            Box::new(this.0.iter().map(|(k, v)| (k.clone(), v.clone())))
+            Box::new(this.0.as_ref().iter().map(|(k, v)| (k.clone(), v.clone())))
         })
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        Some(self.0.len())
+        Some(self.0.as_ref().len())
     }
 }
 
@@ -6593,6 +6727,8 @@ pub struct ChatTemplateState {
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
     /// its renders show.
     thinking_mode_words: bool,
+    /// Whether this template matches Qwen4's `enable_thinking` and effort contract.
+    qwen4_efforts: bool,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
     /// Whether the generation prompt opens a `<think>` block it does not
@@ -6611,6 +6747,8 @@ pub struct ChatTemplateState {
     /// Whether the template writes a history tool call's `arguments` as the
     /// text the request sent (see [`Self::raw_tool_call_arguments`]).
     raw_tool_call_arguments: bool,
+    /// Refuses several calls in one message (`[absent, empty, nonempty]` tools; [`Self::refuses_several_calls`]).
+    one_call_a_message: [bool; 3],
     /// The `tool_use` template of a configuration that names its templates
     /// (see [`ConfigChatTemplates`]), rendered in place of the default one
     /// when the request declares tools, as the engine's chat utils render.
@@ -6641,8 +6779,8 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
-    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
-    /// every observable of a loaded template other than render speed equals the unlowered build.
+    /// Unlowered source kept when load-time lowering rewrote `env`; all post-load analyses read
+    /// this so every observable of a loaded template other than render speed equals the unlowered build.
     original_source: Option<String>,
 }
 
@@ -6691,11 +6829,13 @@ impl ChatTemplateState {
             thinking_key_name,
             enable_thinking_alias: false,
             thinking_mode_words: false,
+            qwen4_efforts: false,
             think_in_prefill,
             prefill_opens_think_block,
             developer_role_supported,
             root_role_supported,
             raw_tool_call_arguments: false,
+            one_call_a_message: [false; 3],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -6723,7 +6863,9 @@ impl ChatTemplateState {
     /// `state`, the default template, paired with a configuration's
     /// `tool_use` one (see [`Self::from_config`]).
     fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
-        if let Some(tool_use) = tool_use {
+        if let Some(mut tool_use) = tool_use {
+            state.qwen4_efforts = false;
+            tool_use.qwen4_efforts = false;
             // A request is prepared (its thinking switch) and its answer read
             // (the prefill's think block) by the default template's answers
             // before the template is chosen; a pair that disagrees on them is
@@ -6771,8 +6913,8 @@ impl ChatTemplateState {
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
     /// toggle, its key, whether `enable_thinking` is that key's alias and a
-    /// `thinking_mode` word decides ahead of it, the prefill's think block)
-    /// and on how a history tool call's arguments are
+    /// `thinking_mode` word decides ahead of it, Qwen4 effort words, the
+    /// prefill's think block) and on how a history tool call's arguments are
     /// written: those answers are read from the default template before the
     /// request's template is chosen, so a processor template that disagrees
     /// would render a prompt the parser is not set up for. Such a template,
@@ -6799,7 +6941,9 @@ impl ChatTemplateState {
             if let Some(template) = templates.tool_use {
                 let tool_use = Self::new(Some(template))?;
                 let default = match processor.map(|template| Self::new(Some(template))) {
-                    Some(Ok(processor)) if tool_use.prepares_thinking_as(&processor) => processor,
+                    Some(Ok(processor)) if tool_use.prepares_thinking_as(&processor, false) => {
+                        processor
+                    }
                     Some(Ok(processor)) => {
                         tracing::warn!(
                             tool_use_thinking_toggle = ?tool_use.thinking_toggle,
@@ -6847,8 +6991,9 @@ impl ChatTemplateState {
         let mut state = Self::from_config(templates)?;
         if let Some(template) = processor {
             match Self::new(Some(template)) {
-                Ok(processor) if state.prepares_thinking_as(&processor) => {
-                    state.processor = Some(Box::new(processor));
+                Ok(mut p) if state.prepares_thinking_as(&p, state.tool_use.is_none()) => {
+                    p.qwen4_efforts &= state.tool_use.is_none();
+                    state.processor = Some(Box::new(p));
                 }
                 Ok(processor) => tracing::warn!(
                     default_thinking_toggle = ?state.thinking_toggle,
@@ -6859,6 +7004,8 @@ impl ChatTemplateState {
                     processor_enable_thinking_alias = processor.enable_thinking_alias,
                     default_thinking_mode_words = state.thinking_mode_words,
                     processor_thinking_mode_words = processor.thinking_mode_words,
+                    default_qwen4_efforts = state.qwen4_efforts,
+                    processor_qwen4_efforts = processor.qwen4_efforts,
                     default_think_in_prefill = state.think_in_prefill,
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -6882,7 +7029,7 @@ impl ChatTemplateState {
     /// Whether `other` prepares a request's thinking, reads its answer and
     /// writes a history tool call's arguments as this template does (see
     /// [`Self::from_checkpoint`]).
-    fn prepares_thinking_as(&self, other: &Self) -> bool {
+    fn prepares_thinking_as(&self, other: &Self, check_qwen4: bool) -> bool {
         other.thinking_toggle == self.thinking_toggle
             && other.thinking_key_name == self.thinking_key_name
             // The gateway reads `enable_thinking` as the switch's alias, and a
@@ -6890,6 +7037,7 @@ impl ChatTemplateState {
             // answers.
             && other.enable_thinking_alias == self.enable_thinking_alias
             && other.thinking_mode_words == self.thinking_mode_words
+            && (!check_qwen4 || other.qwen4_efforts == self.qwen4_efforts)
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
             // The answer the gateway reads: a named pair's comes from its
@@ -6910,11 +7058,13 @@ impl ChatTemplateState {
             thinking_key_name: None,
             enable_thinking_alias: false,
             thinking_mode_words: false,
+            qwen4_efforts: false,
             think_in_prefill: false,
             prefill_opens_think_block: false,
             developer_role_supported: true,
             root_role_supported: true,
             raw_tool_call_arguments: false,
+            one_call_a_message: [false; 3],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -7160,6 +7310,21 @@ impl ChatTemplateState {
             });
         }
 
+        let mut params = params;
+        let mapped_kwargs = params
+            .template_kwargs
+            .filter(|_| self.qwen4_efforts)
+            .and_then(|k| k.get("reasoning_effort")?.as_str())
+            .and_then(|sent| map_qwen4_effort(sent).filter(|&mapped| mapped != sent))
+            .map(|effort| {
+                let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
+                kwargs.insert("reasoning_effort".into(), effort.into());
+                kwargs
+            });
+        if let Some(kwargs) = mapped_kwargs.as_ref() {
+            params.template_kwargs = Some(kwargs);
+        }
+
         // Apply the thinking preference under the template's own toggle key
         // (`enable_thinking` vs `thinking`, per detection): the switch the
         // kwargs set as the gateway's parser arming reads them (an alias, a
@@ -7203,8 +7368,8 @@ impl ChatTemplateState {
         )
     }
 
-    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
-    /// sees the original template and all observables other than render speed stay unchanged.
+    /// Returns the unlowered source when load-time lowering rewrote `env`, so every post-load
+    /// analysis sees the original template and all observables other than render speed stay unchanged.
     fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
         self.original_source
             .as_deref()
@@ -7521,11 +7686,13 @@ impl ChatTemplateState {
             thinking_key_name: self.thinking_key_name,
             enable_thinking_alias: self.enable_thinking_alias,
             thinking_mode_words: self.thinking_mode_words,
+            qwen4_efforts: self.qwen4_efforts,
             think_in_prefill: self.think_in_prefill,
             prefill_opens_think_block: self.prefill_opens_think_block,
             developer_role_supported: self.developer_role_supported,
             root_role_supported: self.root_role_supported,
             raw_tool_call_arguments: self.raw_tool_call_arguments,
+            one_call_a_message: self.one_call_a_message,
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -7971,6 +8138,9 @@ impl ChatTemplateState {
 
     /// `reasoning_effort` values that turn thinking on for this template.
     pub fn native_reasoning_effort_values(&self) -> &'static [&'static str] {
+        if self.qwen4_efforts {
+            return QWEN4_EFFORT_ON_VALUES;
+        }
         match self.thinking_key_name {
             Some(ThinkingKeyName::ReasoningEffort) => REASONING_EFFORT_ON_VALUES,
             _ => &[],
@@ -7979,6 +8149,9 @@ impl ChatTemplateState {
 
     /// `reasoning_effort` values that turn thinking off for this template.
     pub fn native_reasoning_effort_off_values(&self) -> &'static [&'static str] {
+        if self.qwen4_efforts {
+            return QWEN4_EFFORT_OFF_VALUES;
+        }
         match self.thinking_key_name {
             Some(ThinkingKeyName::ReasoningEffort) => REASONING_EFFORT_OFF_VALUES,
             _ => &[],
@@ -8062,6 +8235,50 @@ impl ChatTemplateState {
             self.apply(&messages, ChatTemplateParams::default()).is_ok()
         };
         renders(serde_json::json!("{\"probe\": 1}")) && !renders(serde_json::json!({"probe": 1}))
+    }
+
+    /// Whether the template selected for `tools` takes one call a message.
+    pub(crate) fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let slot = tools.map_or(0, |n| 1 + usize::from(n > 0));
+        self.template_for_tools(tools.is_some()).one_call_a_message[slot]
+    }
+
+    /// Whether two calls render as two messages and fail as one with a refusal, for absent, empty,
+    /// and nonempty tool declarations.
+    fn refuses_several_calls(&self) -> [bool; 3] {
+        if self.env.is_none() {
+            return [false; 3];
+        }
+        let args = if self.raw_tool_call_arguments {
+            serde_json::json!("{\"probe\": 1}")
+        } else {
+            serde_json::json!({"probe": 1})
+        };
+        let (a, b) = ("callprob1", "callprob2"); // Mistral takes 9-char ids.
+        let tools = [a, b].map(|n| {
+            serde_json::json!({"type": "function", "function": {"name": n, "description": "probe",
+                "parameters": {"type": "object", "properties": {"probe": {"type": "integer"}}}}})
+        });
+        let user = serde_json::json!({"role": "user", "content": "probe"});
+        let call = |id| serde_json::json!({"id": id, "type": "function", "function": {"name": id, "arguments": args}});
+        let tool = |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "probe"});
+        let turn = |calls: &[serde_json::Value]| serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls});
+        let one = |id| turn(&[call(id)]);
+        let split = [user.clone(), one(a), tool(a), one(b), tool(b)];
+        // Probing `&grouped[..3]` (one result) rules out templates that only forbid adjacent tools.
+        let grouped = [user, turn(&[call(a), call(b)]), tool(a), tool(b)];
+        let run = |m, tools| {
+            let params = ChatTemplateParams {
+                tools,
+                ..Default::default()
+            };
+            self.apply(m, params)
+        };
+        [None, Some(&[][..]), Some(tools.as_slice())].map(|t| {
+            run(&split, t).is_ok()
+                && run(&grouped, t).is_err_and(|e| TemplateRefusal::is(&e))
+                && run(&grouped[..3], t).is_err_and(|e| TemplateRefusal::is(&e))
+        })
     }
 
     /// Decide the thinking switch's default by the template's behaviour, not
@@ -8201,17 +8418,72 @@ impl ChatTemplateState {
         })
     }
 
+    /// Probes whether `enable_thinking` and Qwen4's native efforts match its contract.
+    fn uses_qwen4_efforts(&self) -> bool {
+        const ENABLE: &str = "enable_thinking";
+        const EFFORT: &str = "reasoning_effort";
+        if self.env.is_none()
+            || self.thinking_toggle != ThinkingToggle::DefaultOn
+            || self.thinking_key_name != Some(ThinkingKeyName::EnableThinking)
+            || !self.reads(EFFORT)
+        {
+            return false;
+        }
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        let now = render_instant();
+        let render = |kwargs: &[(&str, JsonValue)]| {
+            let map: HashMap<_, _> = kwargs
+                .iter()
+                .map(|(k, v)| ((*k).into(), v.clone()))
+                .collect();
+            self.apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&map),
+                    now: Some(now),
+                    ..Default::default()
+                },
+            )
+        };
+        let (Ok(off), Ok(low), Ok(high), Ok(xhigh)) = (
+            render(&[(EFFORT, "off".into())]),
+            render(&[(EFFORT, "low".into())]),
+            render(&[(EFFORT, "high".into())]),
+            render(&[(EFFORT, "xhigh".into())]),
+        ) else {
+            return false;
+        };
+        let native = [&off, &low, &high, &xhigh];
+        let same = |kv: &[(&str, JsonValue)], want: &str| render(kv).is_ok_and(|out| out == want);
+        let refused = |kv: &[(&str, JsonValue)]| render(kv).is_err_and(|e| TemplateRefusal::is(&e));
+        (0..4).all(|i| (i + 1..4).all(|j| native[i] != native[j]))
+            && same(&[(ENABLE, false.into())], &off)
+            && same(&[(ENABLE, true.into())], &high)
+            && same(&[(ENABLE, true.into()), (EFFORT, "low".into())], &low)
+            && same(&[(ENABLE, true.into()), (EFFORT, "xhigh".into())], &xhigh)
+            && refused(&[(ENABLE, true.into()), (EFFORT, "off".into())])
+            && ["low", "high", "xhigh"]
+                .into_iter()
+                .all(|e| refused(&[(ENABLE, false.into()), (EFFORT, e.into())]))
+            && ["none", "minimal", "medium", "max", "ultra"]
+                .into_iter()
+                .all(|e| refused(&[(EFFORT, e.into())]))
+    }
+
     /// The answers read from the template's behaviour once its environment
-    /// is in place: how it writes a history tool call's arguments, the
-    /// thinking switch's key and its default where its renders say them
+    /// is in place: tool-call arguments, one call a message ([`Self::refuses_several_calls`]),
+    /// the thinking switch's key and its default where its renders say them
     /// (`boolean_toggle`: the default of the boolean switch the text names,
     /// see [`Self::rendered_thinking_key`]), and whether the prefill opens a
     /// `<think>` block the source walk missed (see
     /// [`Self::rendered_prefill_opens_think_block`]).
     fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
+        self.one_call_a_message = self.refuses_several_calls();
         self.enable_thinking_alias = false;
         self.thinking_mode_words = false;
+        self.qwen4_efforts = false;
         if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
             self.thinking_key_name = Some(rendered.key);
             if let Some(toggle) = rendered.toggle {
@@ -8226,6 +8498,7 @@ impl ChatTemplateState {
         if !self.prefill_opens_think_block {
             self.prefill_opens_think_block = self.rendered_prefill_opens_think_block();
         }
+        self.qwen4_efforts = self.uses_qwen4_efforts();
     }
 
     /// Whether one bare user turn's prompt, as the template renders it with

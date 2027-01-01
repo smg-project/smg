@@ -89,6 +89,43 @@ impl StreamBundle {
         reader.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+
+    /// SHA-256 over the name and the bytes of each file, in name order: equal for two archives of
+    /// the same files, where [`Self::sha256`] changes with the time they were packed at.
+    pub fn content_sha256(&self) -> io::Result<String> {
+        let reader = BufReader::new(self.open_reader()?);
+        let mut archive = validate_zip_archive(reader).map_err(io::Error::other)?;
+        Self::hash_archive(&mut archive, MAX_UNCOMPRESSED_SIZE)
+    }
+
+    fn hash_archive<R: Read + Seek>(archive: &mut ZipArchive<R>, limit: u64) -> io::Result<String> {
+        let mut files = Vec::with_capacity(archive.len());
+        let mut buffer = vec![0; SPOOL_MEMORY_THRESHOLD];
+        let mut remaining = limit;
+        for index in 0..archive.len() {
+            let file = archive.by_index(index)?;
+            let name = file.name()?.into_owned();
+            let mut bytes = Sha256::new();
+            let mut limited = file.take(remaining.saturating_add(1));
+            loop {
+                let read = limited.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                spend_budget(&mut remaining, read as u64, limit).map_err(io::Error::other)?;
+                bytes.update(&buffer[..read]);
+            }
+            files.push((name, bytes.finalize()));
+        }
+        files.sort_unstable();
+        let mut all = Sha256::new();
+        for (name, bytes) in files {
+            all.update((name.len() as u64).to_le_bytes());
+            all.update(name);
+            all.update(bytes);
+        }
+        Ok(hex_lower(&all.finalize()))
+    }
 }
 
 struct LockedSpool<'a>(MutexGuard<'a, SpooledTempFile>);
@@ -337,6 +374,13 @@ fn checked_add_uncompressed_size(total: u64, entry_size: u64) -> Result<u64, Str
         .ok_or_else(|| "Zip archive total uncompressed size overflowed u64".to_string())
 }
 
+fn spend_budget(remaining: &mut u64, n: u64, limit: u64) -> Result<(), String> {
+    *remaining = remaining
+        .checked_sub(n)
+        .ok_or_else(|| format!("Zip archive uncompressed size exceeded {limit} bytes"))?;
+    Ok(())
+}
+
 pub fn validate_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, String> {
     let mut archive =
         ZipArchive::new(reader).map_err(|e| format!("Failed to open zip archive: {e}"))?;
@@ -357,13 +401,16 @@ pub fn validate_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, 
         let path = entry
             .name()
             .map_err(|e| format!("Failed to read the name of zip entry {i}: {e}"))?;
+        if entry.is_symlink() {
+            return Err(format!("Zip archive contains symlink entry: {path}"));
+        }
         let has_traversal = Path::new(&*path).components().any(|component| {
             matches!(
                 component,
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         });
-        if has_traversal {
+        if has_traversal || entry.enclosed_name().is_none() {
             return Err(format!("Zip archive contains unsafe path: {path}"));
         }
         total_uncompressed = checked_add_uncompressed_size(total_uncompressed, entry.size())?;
@@ -378,15 +425,44 @@ pub fn validate_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, 
     Ok(archive)
 }
 
+fn extract_archive(
+    archive: &mut ZipArchive<impl Read + Seek>,
+    dest: &Path,
+    limit: u64,
+) -> Result<(), String> {
+    let fail = |e: io::Error| format!("archive extraction failed: {e}");
+    let mut remaining = limit;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| fail(io::Error::other(e)))?;
+        if entry.is_symlink() {
+            return Err(format!("archive extraction rejected symlink at entry {i}"));
+        }
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("archive extraction rejected unsafe path at entry {i}"))?;
+        let out_path = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(fail)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(fail)?;
+        }
+        let mut out = std::fs::File::create(&out_path).map_err(fail)?;
+        let copied =
+            io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out).map_err(fail)?;
+        spend_budget(&mut remaining, copied, limit)?;
+    }
+    Ok(())
+}
+
 pub fn extract_bundle_to_tempdir(bundle: &StreamBundle) -> Result<ExtractedArchiveDir, String> {
     let reader = bundle
         .open_reader()
         .map_err(|e| format!("failed to read stream bundle: {e}"))?;
     let mut archive = validate_zip_archive(BufReader::new(reader))?;
     let dir = tempfile::tempdir().map_err(|e| format!("failed to create temp dir: {e}"))?;
-    archive
-        .extract(dir.path())
-        .map_err(|e| format!("archive extraction failed: {e}"))?;
+    extract_archive(&mut archive, dir.path(), MAX_UNCOMPRESSED_SIZE)?;
 
     Ok(ExtractedArchiveDir { temp_dir: dir })
 }
@@ -1040,6 +1116,39 @@ mod tests {
     }
 
     #[test]
+    fn the_content_digest_reads_the_files_and_not_the_packing() {
+        let packed = |year: u16, method, files: &[(&str, &str)]| {
+            let time = zip::DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap();
+            let options = SimpleFileOptions::default()
+                .last_modified_time(time)
+                .compression_method(method);
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, bytes) in files {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(bytes.as_bytes()).unwrap();
+            }
+            make_bundle(writer.finish().unwrap().into_inner(), String::new())
+        };
+        let (stored, deflated) = (CompressionMethod::Stored, CompressionMethod::Deflated);
+        let digest = |bundle: StreamBundle| bundle.content_sha256().unwrap();
+        let first = packed(2020, stored, &[("a", "one"), ("b", "two")]);
+        let again = packed(2021, deflated, &[("b", "two"), ("a", "one")]);
+        assert_ne!(first.computed_sha256, again.computed_sha256);
+        let first = digest(first);
+        assert_eq!(first, digest(again));
+        for other in [
+            [("a", "one"), ("b", "2")],
+            [("a", "one"), ("c", "two")],
+            [("a", "two"), ("b", "one")],
+        ] {
+            assert_ne!(first, digest(packed(2020, stored, &other)));
+        }
+        assert!(make_bundle(vec![0; 8], String::new())
+            .content_sha256()
+            .is_err());
+    }
+
+    #[test]
     fn extract_bundle_extracts_files() {
         let zip_bytes = build_test_zip(1, b"hello");
         let sha256 = hex_lower(&Sha256::digest(&zip_bytes));
@@ -1050,5 +1159,198 @@ mod tests {
         let content = fs::read(file_path).unwrap();
         assert_eq!(content, b"hello");
         extracted.cleanup().unwrap();
+    }
+
+    fn patch_zip_uncompressed_size(zip_bytes: &mut [u8], declared: u32) {
+        let le = declared.to_le_bytes();
+        let mut local_patched = 0usize;
+        let mut central_patched = 0usize;
+        for i in 0..zip_bytes.len().saturating_sub(28) {
+            if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+                zip_bytes[i + 22..i + 26].copy_from_slice(&le);
+                local_patched += 1;
+            } else if &zip_bytes[i..i + 4] == b"PK\x01\x02" {
+                zip_bytes[i + 24..i + 28].copy_from_slice(&le);
+                central_patched += 1;
+            }
+        }
+        assert!(local_patched > 0 && local_patched == central_patched);
+    }
+
+    #[test]
+    fn validate_and_extract_reject_symlink_entries() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .add_symlink("escape.txt", "/etc/passwd", SimpleFileOptions::default())
+            .unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+
+        let err = validate_zip_archive(Cursor::new(zip_bytes.clone())).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        let bundle = make_bundle(zip_bytes, String::new());
+        let err = bundle
+            .content_sha256()
+            .expect_err("content_sha256 must reject symlink");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err}"
+        );
+
+        let err = extract_bundle_to_tempdir(&bundle)
+            .err()
+            .expect("must reject symlink");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw_symlink = ZipArchive::new(Cursor::new(bundle.read_bytes().unwrap())).unwrap();
+        let err = extract_archive(&mut raw_symlink, dir.path(), 1_024).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        let mut bad = ZipWriter::new(Cursor::new(Vec::new()));
+        bad.start_file("../escape.txt", SimpleFileOptions::default())
+            .unwrap();
+        bad.write_all(b"x").unwrap();
+        let mut raw_bad = ZipArchive::new(Cursor::new(bad.finish().unwrap().into_inner())).unwrap();
+        let err = extract_archive(&mut raw_bad, dir.path(), 1_024).unwrap_err();
+        assert!(err.contains("unsafe path"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_rejects_absolute_and_nul_paths_and_allows_exact_entry_cap() {
+        for bad_path in ["/etc/passwd", "dir/../escape.txt", "bad\0name.txt"] {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer
+                .start_file(bad_path, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+            let zip_bytes = writer.finish().unwrap().into_inner();
+            let err = validate_zip_archive(Cursor::new(zip_bytes)).unwrap_err();
+            assert!(
+                err.contains("unsafe path"),
+                "expected unsafe path for {bad_path:?}, got: {err}"
+            );
+        }
+
+        let at_entry_cap = build_test_zip(MAX_ZIP_ENTRIES, b"x");
+        assert_eq!(
+            validate_zip_archive(Cursor::new(at_entry_cap))
+                .unwrap()
+                .len(),
+            MAX_ZIP_ENTRIES
+        );
+    }
+
+    #[test]
+    fn decompressed_byte_cap_enforced_across_single_multi_and_lying_header_archives() {
+        let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("big.txt", deflate).unwrap();
+        writer.write_all(&[b'A'; 200]).unwrap();
+        let single_zip = writer.finish().unwrap().into_inner();
+
+        let mut single_archive = ZipArchive::new(Cursor::new(single_zip.clone())).unwrap();
+        let err = StreamBundle::hash_archive(&mut single_archive, 100).unwrap_err();
+        assert!(
+            err.to_string().contains("uncompressed size exceeded"),
+            "unexpected error: {err}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut single_archive = ZipArchive::new(Cursor::new(single_zip.clone())).unwrap();
+        let err = extract_archive(&mut single_archive, dir.path(), 100).unwrap_err();
+        assert!(
+            err.contains("uncompressed size exceeded"),
+            "unexpected error: {err}"
+        );
+
+        let mut lying_zip = single_zip;
+        patch_zip_uncompressed_size(&mut lying_zip, 10);
+        assert_eq!(
+            validate_zip_archive(Cursor::new(lying_zip.clone()))
+                .unwrap()
+                .len(),
+            1
+        );
+        let lying_bundle = make_bundle(lying_zip, String::new());
+        assert!(lying_bundle.content_sha256().is_err());
+        assert!(extract_bundle_to_tempdir(&lying_bundle).is_err());
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("part-a.txt", deflate).unwrap();
+        writer.write_all(&[b'B'; 60]).unwrap();
+        writer.start_file("part-b.txt", deflate).unwrap();
+        writer.write_all(&[b'C'; 60]).unwrap();
+        let multi_zip = writer.finish().unwrap().into_inner();
+
+        let mut multi_archive = ZipArchive::new(Cursor::new(multi_zip.clone())).unwrap();
+        let err = StreamBundle::hash_archive(&mut multi_archive, 100).unwrap_err();
+        assert!(
+            err.to_string().contains("uncompressed size exceeded"),
+            "unexpected error: {err}"
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut multi_archive = ZipArchive::new(Cursor::new(multi_zip)).unwrap();
+        let err = extract_archive(&mut multi_archive, dir2.path(), 100).unwrap_err();
+        assert!(
+            err.contains("uncompressed size exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn valid_nested_bundle_respects_exact_cap_and_extracts_dirs_and_files() {
+        let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.add_directory("nested/", deflate).unwrap();
+        writer.add_directory("empty_dir/", deflate).unwrap();
+        writer.start_file("nested/a.txt", deflate).unwrap();
+        writer.write_all(&[b'x'; 40]).unwrap();
+        writer.start_file("deep/sub/b.json", deflate).unwrap();
+        writer.write_all(&[b'y'; 60]).unwrap();
+        writer.start_file("empty.txt", deflate).unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+
+        assert_eq!(
+            validate_zip_archive(Cursor::new(zip_bytes.clone()))
+                .unwrap()
+                .len(),
+            5
+        );
+
+        let bundle = make_bundle(zip_bytes.clone(), String::new());
+        let mut exact_archive = ZipArchive::new(Cursor::new(zip_bytes.clone())).unwrap();
+        let digest_at_cap = StreamBundle::hash_archive(&mut exact_archive, 100).unwrap();
+        assert_eq!(digest_at_cap, bundle.content_sha256().unwrap());
+        let mut tight_archive = ZipArchive::new(Cursor::new(zip_bytes.clone())).unwrap();
+        assert!(StreamBundle::hash_archive(&mut tight_archive, 99).is_err());
+
+        let extracted = extract_bundle_to_tempdir(&bundle).unwrap();
+        assert!(extracted.path().join("nested").is_dir());
+        assert!(extracted.path().join("empty_dir").is_dir());
+        assert_eq!(
+            fs::read(extracted.path().join("nested/a.txt")).unwrap(),
+            vec![b'x'; 40]
+        );
+        assert_eq!(
+            fs::read(extracted.path().join("deep/sub/b.json")).unwrap(),
+            vec![b'y'; 60]
+        );
+        assert_eq!(
+            fs::read(extracted.path().join("empty.txt")).unwrap(),
+            Vec::<u8>::new()
+        );
+        extracted.cleanup().unwrap();
+
+        let exact_dir = tempfile::tempdir().unwrap();
+        let mut exact_archive = ZipArchive::new(Cursor::new(zip_bytes.clone())).unwrap();
+        extract_archive(&mut exact_archive, exact_dir.path(), 100).unwrap();
+        assert_eq!(
+            fs::read(exact_dir.path().join("deep/sub/b.json")).unwrap(),
+            vec![b'y'; 60]
+        );
+        let tight_dir = tempfile::tempdir().unwrap();
+        let mut tight_archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        assert!(extract_archive(&mut tight_archive, tight_dir.path(), 99).is_err());
     }
 }

@@ -2,12 +2,19 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
+use super::{keep_left, vetoes, with_buffers, with_unread, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
+
+type Ctx<'a> = (
+    &'a Engine,
+    &'a PoolRecords,
+    &'a [Arc<dyn Worker>],
+    &'a Live<'a>,
+);
 
 /// Ask it only of a list of two rows or more with no engine's ranks, every worker of which
 /// stands: there no row is refused, so the draw's pick is [`decide`]'s.
@@ -17,6 +24,17 @@ pub(crate) fn pick_drawn(
     profile: AloneProfile,
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+) -> Option<Target> {
+    with_unread!(live, (engine, pool, workers), facts, true, |f| {
+        pick_drawn_in((engine, pool, workers, live), profile, f)
+    })
+}
+
+#[inline(always)]
+fn pick_drawn_in(
+    (engine, pool, workers, live): Ctx<'_>,
+    profile: AloneProfile,
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -61,6 +79,18 @@ pub(crate) fn pick_drawn_ruled(
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
+    takes: &impl Fn(&dyn Worker) -> bool,
+) -> Option<Target> {
+    with_unread!(live, (engine, pool, workers), facts, true, |f| {
+        pick_drawn_ruled_in((engine, pool, workers, live), profile, f, takes)
+    })
+}
+
+#[inline(always)]
+fn pick_drawn_ruled_in(
+    (engine, pool, workers, live): Ctx<'_>,
+    profile: AloneProfile,
+    facts: &RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -431,8 +461,18 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    facts.now_micros = live.now_micros;
-    let facts = &*facts;
+    live.date(facts);
+    with_unread!(live, (engine, pool, workers), facts, false, |f| {
+        decide_in::<ASKED, RETRY, AGAIN>((engine, pool, workers, live), f, cx)
+    })
+}
+
+#[inline(always)]
+fn decide_in<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
+    (engine, pool, workers, live): Ctx<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     // The closure takes its captures by value; a borrow of `cx` would be the address of this body's
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
@@ -499,12 +539,14 @@ pub(crate) fn decide_by_canary(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    facts.now_micros = live.now_micros;
-    if cx.stalled.is_empty() {
-        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
-    } else {
-        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
-    }
+    live.date(facts);
+    with_unread!(live, (engine, pool, workers), facts, false, |f| {
+        if cx.stalled.is_empty() {
+            by_canary_as::<false>(engine, pool, workers, live, f, cx)
+        } else {
+            by_canary_under_a_veto(engine, pool, workers, live, f, cx)
+        }
+    })
 }
 
 #[cold]

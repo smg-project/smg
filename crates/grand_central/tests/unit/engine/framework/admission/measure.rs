@@ -1298,6 +1298,70 @@ fn hear_no_report_before_restate_keeps_takes_and_preemption_open() {
 }
 
 #[test]
+fn a_mixed_rules_request_terms_stop_no_put_out_where_no_report_is_heard() {
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::{
+            decision::Target,
+            framework::admission::{booked::Key, put_out::Carried, tests::look::putting_out},
+        },
+    };
+
+    let bands = [(0, i32::MAX), (i32::MIN, -1)];
+    let entries = bands.map(|bands| BandTerms {
+        bands,
+        queue_order: QueueOrder::BestFit,
+        ..BandTerms::default()
+    });
+    let hold = Hold {
+        entries: BandEntries::of(entries).putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..putting_out()
+    };
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mixed = LoadLimitRule {
+        index: 1,
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..load_limit(
+            &[
+                (CostTerm::Load(LoadField::Running), 10.0),
+                (CostTerm::SentRequests, 1.0),
+            ],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room = room_holding(hold, |_| vec![sends, mixed], 1);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(&room, &[(0, 8)], start), start);
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let limits = &room.load_limits;
+    assert!(room
+        .admitted
+        .record(Key::Seed(1), limits, of(1), FIRST, &target));
+    let listed =
+        room.admitted
+            .list_placed(limits, (of(1), FIRST, -50), &target, Carried::default());
+    assert!(listed.is_some());
+    assert_eq!(limits.put_out(0, Some((of(50), FIRST))), None);
+
+    room.admitted.hear_no_report();
+    assert_eq!(limits.put_out(0, Some((of(50), FIRST))), Some(-50));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(limits.fits(of(50), FIRST), "the arrival takes that room");
+}
+
+#[test]
 fn plain_report_only_rule_without_request_metric_stays_out_of_sized_queue() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
@@ -1381,4 +1445,37 @@ fn measure_stays_unbounded_where_a_usable_worker_states_no_window() {
     room.admitted
         .staffed(&room.load_limits, 0, list, None, &room.clock, start);
     assert_eq!(room.load_limits.measure(0), Measure::NONE);
+}
+
+#[test]
+fn measure_is_full_when_usable_workers_do_not_exceed_turns_out() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let req_rule = report_only_request_rule(1, 50);
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, req_rule], 2);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(&room, &[(0, 10), (1, 0)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &report_running(&room, &[(0, 8), (1, 0)], t1),
+        &room.clock,
+        t1,
+    );
+    assert!(
+        !room.load_limits.measure(0).full(),
+        "one usable worker, zero turns out"
+    );
+    assert!(room.load_limits.book(of(1), FIRST));
+    assert_eq!(
+        room.load_limits.measure(0),
+        Measure::FULL,
+        "usable (1) <= turns_out (1) must short-circuit measure to FULL even with free=2"
+    );
+    room.admitted.hear_no_report();
+    assert!(
+        !room.load_limits.measure(0).full(),
+        "hears_no_report bypasses usable_beyond_turns in measure"
+    );
+    room.load_limits.unbook(FIRST);
 }

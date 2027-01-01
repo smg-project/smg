@@ -124,9 +124,9 @@ or new child).
   and published with a release store, so a new chain takes no lock on the root.
 - **Retry on split:** a walk whose plan is invalidated by a concurrent split gives up and restarts
   from the parent block.
-- **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
-  first differing position on mismatch; the content hash at landing is checked, and a store failing
-  it falls back to placing by content, block by block.
+- **Matching by content:** a store shares a run's blocks up to the first whose content hash differs
+  and continues in a child run from there, whatever engine hashes the blocks carry. A wrong content
+  under a known engine hash therefore changes only its sender's scores.
 - **Lock-free recycling and size classes:** dead run headers, reference-counted hash arrays (shared
   across runs left by a split), and child tables return to lock-free free lists. Run IDs carry a
   generation so stale pointers to reused IDs are recognized. Hash arrays use size classes a quarter
@@ -513,11 +513,13 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 
 ### Warm-up, overload protection, and selection layer
 
-- **Warm-up slice:** a worker that just became routable, or whose index is thin against the fleet's
+- **Warm-up slice (classic default; opt-in under `--grand-central on`):** a worker that just became routable, or whose index is thin against the fleet's
   (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic (plus one cache hit in
   `--worker-warmup-divert-every` while thin) until its index grows, keeping an empty index from
   starving while other workers hold prompts.
-- **Protection by default:** worker overload protection is on as steering. A worker at or above
+- **Protection by default:** classic routing and prefill/decode pairs have overload steering by
+  default (8 waiting requests, 0.8 KV usage); plain workers under `--grand-central on` omit both
+  unless `--worker-overload-protection` or a threshold flag is given. A worker at or above
   `--worker-overload-waiting-requests` or `--worker-overload-token-usage` is skipped while another
   worker is under them; a fleet uniformly over them routes to its least-loaded worker. Shedding
   stays opt-in (`--worker-overload-shed`).
@@ -542,15 +544,15 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `--worker-stall-secs` | `2` | Seconds without any contact (load poll, probe, KV event, response) after which a connection failure on the KV stream or load poll sets an `unreachable` veto |
 | `--worker-wedge-secs` | `3` | Duration holding requests with a growing queue and no tokens produced before a `wedged` veto |
 | `--worker-stale-secs` | `15` | Seconds without any contact from a worker whose KV stream pushes load records before an `unreachable` veto (`0` disables) |
-| `--worker-warmup-secs` | `60` | Warm-up window after a worker becomes routable |
+| `--worker-warmup-secs` | `60` (off under GC unless set to a positive off-default value) | Warm-up window after a worker becomes routable |
 | `--worker-warmup-share` | `0.25` | Share of cache-miss traffic directed to warming or thin workers |
 | `--worker-warmup-blocks` | `1024` | Block growth threshold to exit warm-up |
 | `--worker-warmup-thin-ratio` | `0.5` | Index size ratio vs. fleet below which a worker receives the warm-up slice |
 | `--worker-warmup-divert-every` | `8` | One cache hit in this many is diverted to a thin worker (`0` disables) |
-| `--worker-overload-protection` | `on` | Enable overload steering by default |
+| `--worker-overload-protection` | `on` (unset on GC plain) | Enable overload steering on both thresholds |
 | `--disable-worker-overload-protection` | `off` | Disable worker overload protection |
-| `--worker-overload-waiting-requests` | `8` | Waiting-request threshold for overload steering |
-| `--worker-overload-token-usage` | `0.8` | Token-usage threshold for overload steering |
+| `--worker-overload-waiting-requests` | `8` (unset on GC plain) | Waiting-request threshold for overload steering |
+| `--worker-overload-token-usage` | `0.8` (unset on GC plain) | Token-usage threshold for overload steering |
 | `--worker-overload-shed` | `off` | Opt-in shedding on overload (also subjects a cache-aware PD prefill pool and keyed `consistent_hashing` requests to overload thresholds) |
 | `--selection-policy` | `cache-aware-default` | Cost-function selection policy (`model_gateway/src/policies/cost/`) |
 | `--selection-accounting-ttl-ms` | `0` | Dispatch-booking TTL; `> 0` enables completion reporting and per-poll in-flight reconciliation |
@@ -582,7 +584,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_arena_chunk_bytes` | Whole `8 MiB` chunks held from the allocator (retained once taken) |
 | `smg_kv_index_slab_bytes` | Bytes `RunSlab` holds from the allocator |
 | `smg_kv_index_moved_hashes` | Cumulative stores that moved a held engine hash to another place in `ChainIndex` |
-| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block |
+| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block (can overcount when a concurrent walk restarts) |
 | `smg_kv_index_cap_refusals` | Stores declined because a run's child table or hash array would outgrow an arena chunk, or the arena or run slab is at its end |
 
 #### Event stream and liveness
@@ -601,7 +603,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks and replayed batches) |
 | `smg_kv_event_degraded_ranks` | Ranks currently marked degraded after an unreplayed gap |
 | `smg_kv_event_subscriptions_total` | Total KV-event stream subscriptions |
-| `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`) |
+| `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`); not a transport cooldown, which `smg_worker_state` counts as `unreachable` |
 | `smg_worker_stall_transitions_total` | Times a liveness veto was set on a worker |
 | `smg_worker_overload_fallback_total` | Requests routed via overload fallback when all candidates exceed thresholds |
 

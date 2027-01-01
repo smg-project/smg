@@ -692,7 +692,7 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_worker_state",
-        "Routing state of a worker: 1 on the series of its current state and reason, 0 on a series it left; state is available or excluded, reason the first fact of the routing decision that excludes the worker (pending, not_ready, failed, draining: its status; overloaded: the load monitor's veto; unreachable, wedged: the liveness veto; circuit_open: its breaker) or none while it is available"
+        "Routing state of a worker: 1 on the series of its current state and reason, 0 on a series it left; state is available or excluded, reason the first fact of the routing decision that excludes the worker (pending, not_ready, failed, draining: its status; overloaded: the load monitor's veto; unreachable, wedged: the liveness veto, or for unreachable a transport cooldown; circuit_open: its breaker) or none while it is available"
     );
     describe_counter!(
         "smg_worker_stall_transitions_total",
@@ -917,6 +917,15 @@ impl Metrics {
                 )
             },
         );
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn reset_worker_routing_keys_active_plain(worker_url: &str) {
+        gauge!(
+            "smg_worker_routing_keys_active",
+            "worker" => worker_url.to_owned()
+        )
+        .set(0.0);
     }
 
     /// Flip the liveness veto gauge for a worker; count the transition when the veto is set.
@@ -1711,9 +1720,18 @@ impl Metrics {
     }
 
     /// Drops the series labelled `worker_url`, whose registration was removed, and its later
-    /// writes until the address registers again or no handle holds `worker`.
+    /// writes until the address registers again or no handle holds `worker`; also retires
+    /// `worker`'s routing-key gauge (resetting it to zero on a plain recorder when previously
+    /// published) until that handle is registered again.
     pub fn remove_worker_metrics(worker_url: &str, worker: Weak<dyn Worker>) {
-        if let Some(store) = series::installed() {
+        let store = series::installed();
+        #[cfg(feature = "runtime")]
+        if let Some(live) = worker.upgrade() {
+            if let Some(state) = live.runtime_state() {
+                state.retire_routing_key_metrics(store.is_none());
+            }
+        }
+        if let Some(store) = store {
             store.retire(worker_url, worker);
         }
         handles::worker_set_changed();

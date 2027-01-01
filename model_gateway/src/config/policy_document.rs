@@ -84,7 +84,7 @@ impl RouterConfig {
             Ok(settings) => Some(settings),
             Err(unread) => {
                 warn!(
-                    "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
+                    "Grand Central: the spec built from the routing settings takes no priority cap: the priority scheduler's settings were not read: {unread}"
                 );
                 None
             }
@@ -106,7 +106,7 @@ impl RouterConfig {
             entry.max_priority = Some(class.band());
             entry
         };
-        if settings.default_max_class != Class::Default {
+        if settings.default_max_class != Class::Default || !settings.tenant_policies.is_empty() {
             let every_other = cap(settings.default_max_class);
             document.tenants.insert("*".to_owned(), every_other);
         }
@@ -244,6 +244,14 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
+        // The HTTP router for single workers, alone or beside others, sends the copies of a `shadow`.
+        let alone = matches!(self.mode, RoutingMode::Regular { .. });
+        let http = self.enable_igw || alone && self.connection_mode == ConnectionMode::Http;
+        let stages = if http && self.grand_central_address.is_none() {
+            stages.sending_copies()
+        } else {
+            stages
+        };
         // Own process: every route holds a worker load guard for the life of each request, so the
         // table counts worker load and asks no controller.
         let stages = if self.grand_central_address.is_none() {
@@ -295,6 +303,19 @@ impl RouterConfig {
         spec: &AppliedSpec,
     ) -> Vec<String> {
         if self.policy_spec.is_none() {
+            if !self.worker_overload_shed || self.grand_central_address.is_some() {
+                return Vec::new();
+            }
+            if let Some((_, role)) = spec.overload_without_load_limits(document).first() {
+                let remedy = if self.worker_overload_protection {
+                    "pass --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                } else {
+                    "remove --disable-worker-overload-protection before enabling --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                };
+                return vec![format!(
+                    "--worker-overload-shed has no overload limit for {role} workers; {remedy}"
+                )];
+            }
             return Vec::new();
         }
         let mut warnings = Vec::new();
@@ -526,6 +547,7 @@ impl RouterConfig {
             worker_overload_protection: self.worker_overload_protection,
             worker_overload_waiting_requests: self.worker_overload_waiting_requests,
             worker_overload_token_usage: self.worker_overload_token_usage,
+            worker_overload_stated: self.worker_overload_stated,
             worker_overload_shed: self.worker_overload_shed,
         }
     }

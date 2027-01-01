@@ -304,6 +304,9 @@ fn is_likely_sentencepiece(buffer: &[u8]) -> bool {
     false
 }
 
+/// The compatibility chat template in a checkpoint's directory, read where it has no other.
+pub const TOKENIZER_COMPAT_CHAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
+
 /// `chat_template.jinja` outranks the config's `chat_template`, as in transformers;
 /// `chat_template.json` is the processor's legacy file and serves only a config without one.
 pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
@@ -334,6 +337,11 @@ pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
                 }
             }
         }
+    }
+
+    let compat_jinja_path = dir.join(TOKENIZER_COMPAT_CHAT_TEMPLATE);
+    if compat_jinja_path.is_file() {
+        return compat_jinja_path.to_str().map(|s| s.to_string());
     }
 
     None
@@ -821,8 +829,8 @@ fn is_local_tokenizer(name: &str) -> Result<bool> {
     Ok(exists)
 }
 
-/// The Python binding's loader holds the same rule.
-fn names_a_path(name: &str) -> bool {
+/// Whether a tokenizer source has the form of a local path, which is never looked up on the Hub.
+pub fn names_a_path(name: &str) -> bool {
     starts_as_a_path(name) || name.matches('/').count() > 1
 }
 
@@ -1252,6 +1260,42 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn discovery_falls_back_to_tokenizer_compat_jinja() {
+        use crate::chat_template::ChatTemplateParams;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("tiktoken.model"), "YQ== 0\n").unwrap();
+        std::fs::write(path.join("tokenizer_config.json"), "{}").unwrap();
+        std::fs::create_dir(path.join("tokenizer-compat")).unwrap();
+        std::fs::write(
+            path.join("tokenizer-compat").join("chat_template.jinja"),
+            "compat:{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let loaded = create_tokenizer(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            loaded
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "compat:hi"
+        );
+        std::fs::write(
+            path.join("chat_template.jinja"),
+            "root:{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        let root_wins = create_tokenizer(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            root_wins
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "root:hi"
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::MutexGuard;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uuid::Uuid;
 
 pub use self::{
@@ -39,6 +39,7 @@ use crate::{
         endpoint::Endpoint,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
+    labels::shadow_set,
     metrics::writers::Metrics,
     metrics_labels,
     model_card::ModelCard,
@@ -52,7 +53,7 @@ use crate::{
 mod alias_claims;
 pub mod event;
 mod pool;
-mod snapshot;
+pub(crate) mod snapshot;
 #[cfg(feature = "workflow")]
 mod zmq_ranks;
 
@@ -213,6 +214,17 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self: Sized,
     {
         Self::of_model(model_id, self.members())
+    }
+
+    /// Rebuild for [`WorkerRegistry::refresh_models`] over unchanged members whose cards changed,
+    /// under the model index guard (same rules as [`Self::of`]: no blocking lock, no registry
+    /// calls). Keep only spec-derived facts and rebuild anything read from cards; return `None` to
+    /// fall back to [`Self::of_model`], which staged refreshes always use.
+    fn refreshed_model(&self, _model_id: &str) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
     }
 
     /// Return `None` to fall back to [`Self::again`]; runs under the fleet publication guard: take
@@ -741,6 +753,12 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) origin: Option<WorkerOrigin>,
 }
 
+type ExternalUrls = [Arc<Vec<Arc<str>>>; UNREGISTERED_PROV];
+type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
+
+/// Sets of shadow workers by their names.
+pub type ShadowSets<G> = FxHashMap<Arc<str>, Arc<G>>;
+
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
@@ -760,6 +778,7 @@ pub struct WorkerRegistry<G> {
     has_pending_ready_promotions: AtomicU8,
     global_routing_update: parking_lot::Mutex<FleetUpdate>,
     global_routing_snapshot: ArcSwap<G>,
+    shadow_sets: ArcSwap<FxHashMap<String, Arc<ShadowSets<G>>>>,
     empty_generation: Arc<G>,
 
     /// Lock order: `global_routing_update` precedes an entry of this map, which precedes
@@ -792,6 +811,9 @@ pub struct WorkerRegistry<G> {
     /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
 
+    healthy_external_urls: ArcSwap<ExternalUrls>,
+    external_urls_update: parking_lot::Mutex<PublishedExternalUrls>,
+
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
     retry_overrides_allowing: AtomicUsize,
@@ -807,6 +829,8 @@ pub struct WorkerRegistry<G> {
     event_tx: broadcast::Sender<WorkerEvent>,
 
     monitor_event_tx: broadcast::Sender<MonitorEvent>,
+
+    refreshes: watch::Sender<u64>,
 
     connect_signal_tx: mpsc::UnboundedSender<WorkerSignal>,
 
@@ -850,6 +874,7 @@ impl<G: Generation> WorkerRegistry<G> {
             has_pending_ready_promotions: AtomicU8::new(PROMOTIONS_NONE),
             global_routing_update: parking_lot::Mutex::default(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
+            shadow_sets: ArcSwap::default(),
             empty_generation,
             model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             #[cfg(any(test, feature = "test-util"))]
@@ -868,6 +893,8 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            healthy_external_urls: ArcSwap::default(),
+            external_urls_update: parking_lot::Mutex::default(),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -884,6 +911,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // exceed realistic worker counts.
             event_tx: broadcast::Sender::new(1024),
             monitor_event_tx: broadcast::Sender::new(1024),
+            refreshes: watch::channel(0).0,
             connect_signal_tx,
             connect_signal_rx: parking_lot::Mutex::new(Some(connect_signal_rx)),
             connect_signal_home: Notify::new(),
@@ -934,6 +962,10 @@ impl<G: Generation> WorkerRegistry<G> {
 
     pub(crate) fn subscribe_monitor_events(&self) -> broadcast::Receiver<MonitorEvent> {
         self.monitor_event_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_model_refreshes(&self) -> watch::Receiver<u64> {
+        self.refreshes.subscribe()
     }
 
     /// A sender through which a worker signals the manager's loop, such as when its backend
@@ -1232,6 +1264,58 @@ impl<G: Generation> WorkerRegistry<G> {
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
 
+    /// URLs of the healthy external workers that reach a provider of `scope` (the worker's own
+    /// provider, its URL's, or the one all its declared models share): one shared list for each
+    /// kind of provider in `scope`. Reads no worker.
+    pub fn healthy_external_urls(
+        &self,
+        scope: ExternalReadinessScope,
+    ) -> impl Iterator<Item = Arc<Vec<Arc<str>>>> {
+        let urls = self.healthy_external_urls.load_full();
+        let mask = scope.1 | ((scope.1 >> UNREGISTERED_PROV) & 1);
+        (0..UNREGISTERED_PROV)
+            .filter(move |p| mask & (1 << p) != 0)
+            .map(move |p| Arc::clone(&urls[p]))
+    }
+
+    /// Lists the published fleet's external workers anew and indexes them by URL for readiness
+    /// updates, under the lock that the publication took before the swap.
+    fn list_external_urls(&self, mut published: MutexGuard<'_, PublishedExternalUrls>) {
+        published.clear();
+        let mut urls = ExternalUrls::default();
+        for worker in self.global_generation().members().iter() {
+            let spec = &worker.metadata().spec;
+            if spec.runtime_type == RuntimeType::External {
+                let reached = spec.reached_provider();
+                let slot = prov_slot(reached.as_ref().or_else(|| worker.registered_provider()));
+                let url: Arc<str> = worker.url().into();
+                published.insert(Arc::clone(&url), (Arc::downgrade(worker), slot));
+                if worker.is_healthy() {
+                    Arc::make_mut(&mut urls[slot]).push(url);
+                }
+            }
+        }
+        self.healthy_external_urls.store(Arc::new(urls));
+    }
+
+    /// Updates `url` in its published provider slot from the published worker's status now.
+    fn update_external_url(&self, url: &str) {
+        let published = self.external_urls_update.lock();
+        if let Some((key, (worker, slot))) = published.get_key_value(url) {
+            if let Some(worker) = worker.upgrade() {
+                let mut urls = ExternalUrls::clone(&self.healthy_external_urls.load());
+                let listed = Arc::make_mut(&mut urls[*slot]);
+                listed.retain(|listed_url| &**listed_url != url);
+                if worker.is_healthy() {
+                    listed.push(Arc::clone(key));
+                }
+                self.healthy_external_urls.store(Arc::new(urls));
+                drop(published);
+                drop(worker);
+            }
+        }
+    }
+
     /// Every status write to a registered worker goes through here, or the external readiness
     /// token misses a `Ready` edge.
     fn set_worker_status(
@@ -1240,10 +1324,10 @@ impl<G: Generation> WorkerRegistry<G> {
         predecessor: Option<&dyn Worker>,
         new_status: WorkerStatus,
     ) {
-        let _guard = ((worker.status() == WorkerStatus::Ready)
+        let guard = ((worker.status() == WorkerStatus::Ready)
             != (new_status == WorkerStatus::Ready))
             .then(|| {
-                let (mut touched, mut len) = ([0u16; 32], 0usize);
+                let (mut touched, mut len) = ([0u16; 48], 0usize);
                 for w in [Some(worker), predecessor].into_iter().flatten() {
                     if w.metadata().spec.runtime_type != RuntimeType::External {
                         continue;
@@ -1253,10 +1337,12 @@ impl<G: Generation> WorkerRegistry<G> {
                         cm_slot(*w.connection_mode()),
                         prov_slot(w.default_provider()),
                     );
+                    let registered = w.registered_provider();
+                    let registered = registered.map_or(UNREGISTERED_PROV, |p| prov_slot(Some(p)));
                     for wi in [wt, ANY_WT] {
                         for ci in [cm, ANY_CM] {
                             for ri in 0..=usize::from(w.is_realtime_capable()) {
-                                for pi in [prov, ANY_PROV] {
+                                for pi in [prov, registered, ANY_PROV] {
                                     let idx = readiness_slot(wi, ci, ri, pi);
                                     if !touched[..len].contains(&(idx as u16)) {
                                         touched[len] = idx as u16;
@@ -1272,6 +1358,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
         worker.set_status(new_status);
+        // The token's guard ends here, ahead of the list's update, which can wait for a publication.
+        let touched = guard.is_some_and(|guard| guard.2 > 0);
+        if touched {
+            self.update_external_url(worker.url());
+        }
     }
 
     /// Whether `worker` is still the live registered instance at its URL (`Arc::ptr_eq`).
@@ -1413,12 +1504,16 @@ impl<G: Generation> WorkerRegistry<G> {
         aliases
     }
 
-    /// Return all workers of a given type as an immutable shared slice.
+    /// Return all workers of a given type as an immutable shared slice, without shadow workers.
     pub fn get_by_type(&self, worker_type: WorkerType) -> Arc<[Arc<dyn Worker>]> {
         let workers: Vec<Arc<dyn Worker>> = self
             .type_workers
             .get(&worker_type)
-            .map(|ids| ids.iter().filter_map(|id| self.get(id)).collect())
+            .map(|ids| {
+                let workers = ids.iter().filter_map(|id| self.get(id));
+                let live = workers.filter(|w| shadow_set(w.as_ref()).is_none());
+                live.collect()
+            })
             .unwrap_or_default();
         Arc::from(workers.into_boxed_slice())
     }
@@ -2382,7 +2477,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
     /// before the call.
-    fn transition_under_lock<T, F>(
+    pub(crate) fn transition_under_lock<T, F>(
         &self,
         worker_id: &WorkerId,
         expected_revision: Option<u64>,
@@ -2704,8 +2799,9 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn published_again(model_id: &str, entry: &mut Arc<G>) -> Arc<G> {
-        let members = Arc::clone(entry.members());
-        std::mem::replace(entry, Self::model_value(model_id, members))
+        let next = entry.refreshed_model(model_id).map(Arc::new);
+        let next = next.unwrap_or_else(|| Self::model_value(model_id, Arc::clone(entry.members())));
+        std::mem::replace(entry, next)
     }
 
     fn indexed_under(&self, worker: &Arc<dyn Worker>) -> Vec<String> {
@@ -3129,6 +3225,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
+        if let Some(state) = worker.runtime_state() {
+            state.reactivate_routing_key_metrics();
+        }
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         drop(edge);
         self.forget_emptied_overload_counts(empty);
@@ -3495,6 +3594,7 @@ impl<G: Generation> WorkerRegistry<G> {
     fn finish_atomic_batch(&self) {
         let mut update = self.global_routing_update.lock();
         update.atomic_batch = false;
+        let cards_refreshed = update.cards_changed;
         let will_publish_fleet = update.changed || update.cards_changed;
         let previous = self.flush_pending_model_indexes(&mut update, will_publish_fleet);
 
@@ -3520,6 +3620,7 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             self.flush_promotions_and_events(update, previous_fleet, previous);
         }
+        self.notify_model_refresh(cards_refreshed);
 
         self.run_pending_sampling_checks(sampling_workers);
     }
@@ -3840,11 +3941,13 @@ impl<G: Generation> WorkerRegistry<G> {
         let members = if update.changed {
             self.workers
                 .iter()
+                .filter(|entry| shadow_set(entry.value().as_ref()).is_none())
                 .map(|entry| Arc::clone(entry.value()))
                 .collect()
         } else {
             Arc::clone(self.global_routing_snapshot.load().members())
         };
+        self.publish_shadow_sets();
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
@@ -3854,7 +3957,15 @@ impl<G: Generation> WorkerRegistry<G> {
             Some(generation) => generation,
             None => G::of(members),
         };
+        // Held from before the swap through the listing, so that no readiness update lists a URL
+        // by the outgoing fleet's entry after the swap.
+        let published = update.changed.then(|| self.external_urls_update.lock());
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        #[cfg(test)]
+        generation_tests::run_after_fleet_swap_hook();
+        if let Some(published) = published {
+            self.list_external_urls(published);
+        }
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
@@ -3868,7 +3979,48 @@ impl<G: Generation> WorkerRegistry<G> {
         previous
     }
 
+    fn publish_shadow_sets(&self) {
+        let mut sets = BTreeMap::<(String, Arc<str>), Vec<Arc<dyn Worker>>>::new();
+        for entry in self.workers.iter() {
+            let worker = entry.value();
+            // No set has an empty name, so a worker with one gets nothing.
+            let name = shadow_set(worker.as_ref()).filter(|name| !name.is_empty());
+            let Some(name) = name else { continue };
+            for model in worker_model_ids(worker) {
+                let members = sets.entry((model, Arc::from(name))).or_default();
+                members.push(Arc::clone(worker));
+            }
+        }
+        let mut published = FxHashMap::<_, ShadowSets<G>>::default();
+        for ((model, name), members) in sets {
+            let members = Self::model_value(&model, members.into());
+            published.entry(model).or_default().insert(name, members);
+        }
+        let published = published.into_iter();
+        let published = published.map(|(model, sets)| (model, Arc::new(sets)));
+        self.shadow_sets.store(Arc::new(published.collect()));
+    }
+
+    /// The sets of shadow workers that serve `model_id`, or `None` where it has none.
+    pub fn shadow_sets(&self, model_id: &str) -> Option<Arc<ShadowSets<G>>> {
+        self.shadow_sets.load().get(model_id).cloned()
+    }
+
+    /// Whether a shadow worker stands at `base_url`, as itself or as one of its ranks.
+    pub fn has_shadow_at(&self, base_url: &str) -> bool {
+        let sets = self.shadow_sets.load();
+        let mut sets = sets.values().flat_map(|sets| sets.values());
+        sets.any(|set| set.members().iter().any(|w| w.base_url() == base_url))
+    }
+
+    fn notify_model_refresh(&self, refreshed: bool) {
+        if refreshed {
+            self.refreshes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+        let cards_refreshed = update.cards_changed;
         let previous_models = self.flush_pending_model_indexes(&mut update, true);
         let previous = self.publish_global_snapshot(&mut update);
         let sampling_workers = std::mem::take(&mut update.pending_sampling_checks);
@@ -3876,6 +4028,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(update);
             drop(previous);
             drop(previous_models);
+            self.notify_model_refresh(cards_refreshed);
             self.run_pending_sampling_checks(sampling_workers);
             return;
         }
@@ -3890,6 +4043,7 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             self.flush_promotions_and_events(update, Some(previous), previous_models);
         }
+        self.notify_model_refresh(cards_refreshed);
         self.run_pending_sampling_checks(sampling_workers);
     }
 
@@ -4420,8 +4574,9 @@ const NAMED_PROVIDERS: [ProviderType; 4] = [
     ProviderType::Gemini,
 ];
 const CUSTOM_PROV: usize = NAMED_PROVIDERS.len() + 1;
-const ANY_PROV: usize = CUSTOM_PROV + 1;
-const ALL_PROVIDERS_MASK: u8 = (1 << ANY_PROV) - 1;
+const UNREGISTERED_PROV: usize = CUSTOM_PROV + 1;
+const ANY_PROV: usize = UNREGISTERED_PROV + 1;
+const ALL_PROVIDERS_MASK: u8 = (1 << UNREGISTERED_PROV) - 1;
 const READINESS_SLOTS: usize = (ANY_WT + 1) * (ANY_CM + 1) * RT_SLOTS * (ANY_PROV + 1);
 
 const fn readiness_slot(wt: usize, cm: usize, rt: usize, prov: usize) -> usize {
@@ -4453,6 +4608,11 @@ impl ExternalReadinessScope {
             providers,
         )
     }
+
+    /// The same scope with "no provider" read as [`Worker::registered_provider`] has it.
+    pub fn by_registered_provider(self) -> Self {
+        Self(self.0, (self.1 & !1) | ((self.1 & 1) << UNREGISTERED_PROV))
+    }
 }
 
 const fn wt_slot(wt: WorkerType) -> usize {
@@ -4483,7 +4643,7 @@ const fn prov_slot(provider: Option<&ProviderType>) -> usize {
     }
 }
 
-struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 32], usize);
+struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 48], usize);
 
 impl Drop for ReadinessTransitionGuard<'_> {
     fn drop(&mut self) {
@@ -4869,7 +5029,8 @@ mod overload_edge {
     use rustc_hash::{FxHashMap, FxHashSet};
 
     use super::{
-        worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId, WorkerRegistry,
+        shadow_set, worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId,
+        WorkerRegistry,
     };
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
@@ -4893,7 +5054,7 @@ mod overload_edge {
             overloaded: bool,
         ) -> Vec<String> {
             let before = edge.counted.remove(worker.url()).unwrap_or_default();
-            let after = if overloaded {
+            let after = if overloaded && shadow_set(worker.as_ref()).is_none() {
                 worker_model_ids(worker).into_iter().collect()
             } else {
                 FxHashSet::default()

@@ -275,6 +275,46 @@ impl Clone for NodeTenants {
     }
 }
 
+/// [`NodeTenants::tenants_of_hit`] for many: the walks have no registers left for its loops.
+#[inline(never)]
+fn holders_of_hit(
+    map: &HashMap<TenantKey, AtomicU64, TenantHashBuilder>,
+    named: &mut TenantKey,
+) -> Vec<TenantId> {
+    let before = named.clone();
+    let mut listed = [&before; MATCHED_TENANTS_CAP];
+    for (slot, key) in listed.iter_mut().zip(map.keys()) {
+        *slot = key;
+    }
+    let listed = &listed[..map.len().min(MATCHED_TENANTS_CAP)];
+    if !listed.contains(&&before) && !map.contains_key(&before) {
+        named.clone_from(listed[0]);
+    }
+    listed.iter().map(|key| Arc::clone(key)).collect()
+}
+
+/// Held read guard on [`NodeTenants`] for inspecting multiple path nodes at one instant.
+pub(super) struct TenantsReadGuard<'a>(RwLockReadGuard<'a, TenantEntries>);
+
+impl TenantsReadGuard<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(*self.0, TenantEntries::Inline(None))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tenants_of_hit(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        match &*self.0 {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                vec![Arc::clone(&entry.key)]
+            }
+            TenantEntries::Many(map) => holders_of_hit(map, named),
+        }
+    }
+}
+
 impl NodeTenants {
     pub(super) fn new() -> Self {
         Self {
@@ -312,11 +352,18 @@ impl NodeTenants {
     }
 
     /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
+    /// False only if `key` is not here at first. Else, by when the lock goes, its stamp is `epoch`
+    /// or a newer one: a removal that takes it after that wins.
     #[inline(always)]
-    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+    pub(super) fn restamp_drawn(
+        &self,
+        key: &TenantKey,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) -> bool {
         let entries = self.entries.read();
         let Some(stamp) = entries.get(key) else {
-            return;
+            return false;
         };
         let seen = stamp.load(Ordering::Relaxed);
         #[cfg(test)]
@@ -326,15 +373,31 @@ impl NodeTenants {
                 .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
+            return true;
+        }
+        self.restamp_contended(entries, key, seen, epoch, next);
+        true
+    }
+
+    /// A stamp that moved after it was `seen` may still be an old one: the lock goes only where a
+    /// newer one stands.
+    #[cold]
+    #[inline(never)]
+    fn restamp_contended(
+        &self,
+        entries: RwLockReadGuard<'_, TenantEntries>,
+        key: &TenantKey,
+        seen: u64,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) {
+        let raised = |stamp: &AtomicU64| stamp.fetch_max(epoch, Ordering::Relaxed) <= epoch;
+        if seen <= epoch && entries.get(key).is_some_and(raised) {
             return;
         }
         drop(entries);
-        self.restamp_contended(key, epoch, next);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+        #[cfg(test)]
+        tests::touch_order_tests::before_second_look();
         let mut drawn = Some(epoch);
         self.restamp(key, || drawn.take().unwrap_or_else(&next));
     }
@@ -451,16 +514,53 @@ impl NodeTenants {
         *self.entries.write() = TenantEntries::Inline(None);
     }
 
-    #[inline]
-    pub(super) fn matched_tenants(&self) -> Vec<TenantId> {
+    pub(super) fn read_guard(&self) -> TenantsReadGuard<'_> {
+        TenantsReadGuard(self.entries.read())
+    }
+
+    /// The tenants a hit lists and, by `named`, the one it names, as of one moment: `named` changes
+    /// where it does not hold the node and another tenant does. Empty where nobody is left.
+    #[inline(always)]
+    pub(super) fn tenants_of_hit(&self, named: &mut TenantKey) -> Vec<TenantId> {
         match &*self.entries.read() {
             TenantEntries::Inline(None) => Vec::new(),
-            TenantEntries::Inline(Some(entry)) => vec![Arc::clone(&entry.key)],
-            TenantEntries::Many(map) => map
-                .keys()
-                .take(MATCHED_TENANTS_CAP)
-                .map(|key| Arc::clone(key))
-                .collect(),
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                vec![Arc::clone(&entry.key)]
+            }
+            TenantEntries::Many(map) => holders_of_hit(map, named),
+        }
+    }
+
+    /// Like [`Self::tenants_of_hit`], writing holder keys into a stack buffer with no heap
+    /// allocation or `Arc` clones. Returns the number of keys written (`0` when unowned).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn capture_hit_keys(
+        &self,
+        named: &mut TenantKey,
+        out: &mut [Option<TenantKey>; MATCHED_TENANTS_CAP],
+    ) -> usize {
+        match &*self.entries.read() {
+            TenantEntries::Inline(None) => 0,
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                out[0] = Some(entry.key.clone());
+                1
+            }
+            TenantEntries::Many(map) => {
+                let mut len = 0;
+                for key in map.keys().take(MATCHED_TENANTS_CAP) {
+                    out[len] = Some(key.clone());
+                    len += 1;
+                }
+                if !map.contains_key(named) {
+                    if let Some(first) = out[0].as_ref() {
+                        named.clone_from(first);
+                    }
+                }
+                len
+            }
         }
     }
 
@@ -475,8 +575,9 @@ impl NodeTenants {
         Some(key.clone())
     }
 
-    /// Snapshots all entries while holding the read guard and drops the lock before returning,
-    /// keeping `NodeTenants` a strict leaf lock so callers may probe children or size maps freely.
+    /// Snapshots all entries while holding the read guard and drops the lock before returning, so
+    /// callers may probe children or size maps freely. Only fallback path snapshots hold multiple
+    /// `NodeTenants` read guards via [`Self::read_guard`], strictly root-down after edge guards.
     pub(super) fn iter(&self) -> TenantsIter {
         let snapshot = |key: &TenantKey, stamp: &AtomicU64| TenantEntry {
             key: key.clone(),
@@ -936,6 +1037,9 @@ pub trait MatchResult {
 /// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
 
+/// Optimistic retry attempts before a hit falls back to its final pass.
+pub(super) const MAX_HIT_RETRIES: usize = 64;
+
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
-mod tests;
+pub(super) mod tests;

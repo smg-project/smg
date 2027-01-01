@@ -265,7 +265,11 @@ impl<'l> Parameters<'l> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any(layout, values, limited);
+            return if schema::is_closed_empty_root(parameters, Definitions::of(parameters)) {
+                Some(text(""))
+            } else {
+                self.any(layout, values, limited)
+            };
         };
         let required: Vec<&str> = parameters
             .get("required")
@@ -383,7 +387,12 @@ impl Values {
             Some(("string", value)) => value,
             Some(("boolean", _)) => words(&["true", "false"], &["True", "False"]),
             Some(("null", _)) => words(&["null"], &["None"]),
-            Some(("object" | "array", value)) => match self.spellings.nested {
+            Some(("object", value)) => match self.spellings.nested {
+                Nested::Json => value,
+                Nested::Text if schema::is_closed_empty(property, definitions) => text("{}"),
+                Nested::Text => self.text(),
+            },
+            Some(("array", value)) => match self.spellings.nested {
                 Nested::Json => value,
                 Nested::Text => self.text(),
             },
@@ -729,6 +738,30 @@ mod tests {
             !other.contains("json_schema"),
             "an object written as text: {other}"
         );
+        let closed_nested = tool(
+            "empty",
+            value!({"type": "object", "properties": {
+                "e": {"type": "object", "properties": {}, "additionalProperties": false},
+                "a": {"type": "object", "additionalProperties": false},
+                "o": {"type": "object", "properties": {"k": {"type": "integer"}}, "additionalProperties": false},
+            }}),
+        );
+        let nested = payload(&format, &[closed_nested], options(true, false)).expect("a tag");
+        let slots = nested["format"]["elements"][0]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("three slots");
+        assert!(
+            slots[0].to_string().contains("\"value\":\"{}\""),
+            "{slots:?}"
+        );
+        assert!(
+            slots[1].to_string().contains("\"value\":\"{}\""),
+            "{slots:?}"
+        );
+        assert!(
+            !slots[2].to_string().contains("\"value\":\"{}\""),
+            "{slots:?}"
+        );
     }
 
     fn numbered_in_a_block() -> Format {
@@ -817,17 +850,14 @@ mod tests {
             got,
             value!({"format": {
                 "type": "triggered_tags",
-                "triggers": ["<b", "</t>"],
-                "tags": [
-                    {"type": "tag", "begin": "<b", "content": one, "end": "</b>"},
-                    {"type": "tag", "begin": "</t><b", "content": one, "end": "</b>"},
-                ],
+                "triggers": ["<b"],
+                "tags": [{"type": "tag", "begin": "<b", "content": one, "end": "</b>"}],
                 "at_least_one": true,
                 "stop_after_first": true,
             }})
         );
         let many = payload(&format, &[lookup()], options(true, false)).expect("a tag");
-        let blocks = &many["format"]["elements"][1];
+        let blocks = &many["format"];
         assert_eq!(
             blocks["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [call(&lookup())]}})
@@ -847,7 +877,7 @@ mod tests {
             options(true, false),
         )
         .expect("a tag");
-        let blocks = &got["format"]["elements"][1];
+        let blocks = &got["format"];
         assert_eq!(blocks["type"], "tags_with_separator");
         let calls = &blocks["tags"][0]["content"]["content"]["elements"];
         assert_eq!(calls[0]["elements"][0]["value"], "@lookup\n<cf.lookup:");

@@ -35,13 +35,13 @@ pub mod mistral_v15;
 mod segment;
 pub(crate) use segment::{join_segments, PromptSegment};
 
-/// Number of coalesced Kimi K3 static tags carrying piecewise seam tables (`1..=37`).
-pub(crate) const SEAM_TAG_COUNT: usize = 37;
-/// Total sealed Kimi K3 static tags and control/close tokens cached per tokenizer (`1..=53`).
-pub(crate) const STATIC_TAG_COUNT: usize = 53;
+/// Number of coalesced Kimi K3 static tags carrying piecewise seam tables (`1..=47`).
+pub(crate) const SEAM_TAG_COUNT: usize = 47;
+/// Total sealed Kimi K3 static tags and control tokens cached per tokenizer (`1..=54`).
+pub(crate) const STATIC_TAG_COUNT: usize = 54;
 
-/// Sealed static Kimi K3 tags and control/close tokens paired with their 1-based tag IDs
-/// (`1..=SEAM_TAG_COUNT` pieced; `38..=STATIC_TAG_COUNT` unsplit). Constructors are
+/// Sealed static Kimi K3 tags and control tokens paired with their 1-based tag IDs
+/// (`1..=SEAM_TAG_COUNT` pieced; `48..=STATIC_TAG_COUNT` unsplit). Constructors are
 /// private so no caller can forge a tag ID with non-canonical text.
 pub(crate) mod k3_tags {
     use super::{kimi_k3_xtml as k3, SEAM_TAG_COUNT, STATIC_TAG_COUNT};
@@ -52,10 +52,27 @@ pub(crate) mod k3_tags {
     pub(crate) type StaticTag = SealedTag<false>;
     pub(crate) type StaticControlTag = SealedTag<true>;
 
-    impl StaticTag {
+    const fn check_piece(bytes: &[u8], start: usize, end: usize, ctrl: bool) {
+        const OPEN: &[u8] = k3::OPEN_TOKEN.as_bytes();
+        const CLOSE: &[u8] = k3::CLOSE_TOKEN.as_bytes();
+        const SEP: &[u8] = k3::SEP_TOKEN.as_bytes();
+        const EOM: &[u8] = k3::END_OF_MSG_TOKEN.as_bytes();
+        let piece = bytes.split_at(end).0.split_at(start).1;
+        if matches!(piece, OPEN | CLOSE | SEP | EOM) {
+            assert!(ctrl, "control marker inside non-control static tag");
+            return;
+        }
+        let mut i = 0;
+        while i < piece.len() {
+            assert!(piece[i] != b'<' && piece[i] != b'>', "unisolated marker");
+            i += 1;
+        }
+    }
+
+    impl<const CTRL: bool> SealedTag<CTRL> {
         /// Builds a pieced static tag after verifying at compile time that `tag_id`
-        /// indexes `expected` in `STATIC_SEAM_TABLES` and that every offset is
-        /// strictly increasing, inside `text`, and on a UTF-8 character boundary.
+        /// indexes `expected` in `STATIC_SEAM_TABLES`, every offset is strictly
+        /// increasing on a UTF-8 boundary, and every control marker is isolated.
         const fn pieced(text: &'static str, tag_id: u8, expected: &'static [u8]) -> Self {
             assert!(tag_id >= 1 && (tag_id as usize) <= SEAM_TAG_COUNT);
             let (row, bytes) = (STATIC_SEAM_TABLES[(tag_id - 1) as usize], text.as_bytes());
@@ -65,14 +82,14 @@ pub(crate) mod k3_tags {
                 let end = expected[i] as usize;
                 assert!(row[i] == expected[i] && end > prev && end < bytes.len());
                 assert!((bytes[end] & 0xC0) != 0x80);
+                check_piece(bytes, prev, end, CTRL);
                 prev = end;
                 i += 1;
             }
+            check_piece(bytes, prev, bytes.len(), CTRL);
             Self(text, tag_id)
         }
-    }
 
-    impl<const CTRL: bool> SealedTag<CTRL> {
         const fn unsplit(text: &'static str, tag_id: u8) -> Self {
             assert!(!text.is_empty());
             assert!((tag_id as usize) > SEAM_TAG_COUNT && (tag_id as usize) <= STATIC_TAG_COUNT);
@@ -94,12 +111,20 @@ pub(crate) mod k3_tags {
     }
 
     macro_rules! k3_message_tags {
-        ($( $name:ident = ($id:literal, $text:literal, $seams:expr) ),* $(,)?) => {
+        ($( $name:ident $(: $ty:ident)? = ($id:literal, $text:literal, $seams:expr) ),* $(,)?) => {
             pub(super) const STATIC_SEAM_TABLES: &[&[u8]] = &[ $( $seams ),* ];
-            $( pub(crate) const $name: StaticTag = StaticTag::pieced($text, $id, $seams); )*
+            $( k3_message_tags!(@def $name $(: $ty)? = ($id, $text, $seams)); )*
             const PIECED_IDS: &[u8] = &[ $( $id ),* ];
             #[cfg(test)]
-            pub(super) const PIECED_TAGS: &[StaticTag] = &[ $( $name ),* ];
+            pub(super) fn pieced_tag_segments() -> Vec<super::PromptSegment> {
+                vec![ $( super::PromptSegment::from_static_tag($name) ),* ]
+            }
+        };
+        (@def $name:ident : ctrl = ($id:literal, $text:literal, $seams:expr)) => {
+            pub(crate) const $name: StaticControlTag = StaticControlTag::pieced($text, $id, $seams);
+        };
+        (@def $name:ident = ($id:literal, $text:literal, $seams:expr)) => {
+            pub(crate) const $name: StaticTag = StaticTag::pieced($text, $id, $seams);
         };
     }
 
@@ -115,16 +140,34 @@ pub(crate) mod k3_tags {
     }
 
     k3_message_tags! {
-        ROLE_USER_PLAIN = (1, "message role=\"user\"", &[7, 12, 14, 18]),
-        ROLE_SYSTEM_PLAIN = (2, "message role=\"system\"", &[7, 12, 14, 20]),
-        ROLE_ASSISTANT_PLAIN = (3, "message role=\"assistant\"", &[7, 12, 14, 23]),
+        ROLE_USER_PLAIN: ctrl = (
+            1, "<|open|>message role=\"user\"<|sep|>", &[8, 15, 20, 22, 26, 27]
+        ),
+        ROLE_SYSTEM_PLAIN: ctrl = (
+            2, "<|open|>message role=\"system\"<|sep|>", &[8, 15, 20, 22, 28, 29]
+        ),
+        ROLE_ASSISTANT_PLAIN: ctrl = (
+            3, "<|open|>message role=\"assistant\"<|sep|>", &[8, 15, 20, 22, 31, 32]
+        ),
         ROLE_USER_NAME = (4, "message role=\"user\" name=\"", &[7, 12, 14, 18, 19, 24]),
         ROLE_SYSTEM_NAME = (5, "message role=\"system\" name=\"", &[7, 12, 14, 20, 21, 26]),
         ROLE_ASSISTANT_NAME = (6, "message role=\"assistant\" name=\"", &[7, 12, 14, 23, 24, 29]),
-        SYS_TOOL_DECLARE = (7, "message role=\"system\" type=\"tool-declare\"", &[7, 12, 14, 20, 21, 26, 28, 40]),
-        SYS_THINKING_EFFORT = (8, "message role=\"system\" type=\"thinking-effort\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
-        SYS_TOOL_CHOICE = (9, "message role=\"system\" type=\"tool-choice\"", &[7, 12, 14, 20, 21, 26, 28, 39]),
-        SYS_RESPONSE_FORMAT = (10, "message role=\"system\" type=\"response-format\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
+        SYS_TOOL_DECLARE: ctrl = (
+            7, "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|>",
+            &[8, 15, 20, 22, 28, 29, 34, 36, 48, 49]
+        ),
+        SYS_THINKING_EFFORT: ctrl = (
+            8, "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>",
+            &[8, 15, 20, 22, 28, 29, 34, 36, 51, 52]
+        ),
+        SYS_TOOL_CHOICE: ctrl = (
+            9, "<|open|>message role=\"system\" type=\"tool-choice\"<|sep|>",
+            &[8, 15, 20, 22, 28, 29, 34, 36, 47, 48]
+        ),
+        SYS_RESPONSE_FORMAT: ctrl = (
+            10, "<|open|>message role=\"system\" type=\"response-format\"<|sep|>",
+            &[8, 15, 20, 22, 28, 29, 34, 36, 51, 52]
+        ),
         TYPE_BOOLEAN = (11, "\" type=\"boolean\"", &[1, 6, 8, 15]),
         TYPE_NULL = (12, "\" type=\"null\"", &[1, 6, 8, 12]),
         TYPE_NUMBER = (13, "\" type=\"number\"", &[1, 6, 8, 14]),
@@ -151,7 +194,19 @@ pub(crate) mod k3_tags {
         TOOL_OPEN_HEAD = (34, "message role=\"tool\" tool=\"", &[7, 12, 14, 18, 19, 24]),
         CALL_OPEN_HEAD = (35, "call tool=\"", &[4, 9]),
         ARG_OPEN_HEAD = (36, "argument key=\"", &[8, 12]),
-        JSON_OBJECT_TAG = (37, "json type=\"object\"", &[4, 9, 11, 17]),
+        JSON_OBJECT_TAG: ctrl = (
+            37, "<|open|>json type=\"object\"<|sep|>", &[8, 12, 17, 19, 25, 26]
+        ),
+        OPEN_THINK: ctrl = (38, "<|open|>think<|sep|>", &[8, 13]),
+        OPEN_RESPONSE: ctrl = (39, "<|open|>response<|sep|>", &[8, 16]),
+        OPEN_TOOLS: ctrl = (40, "<|open|>tools<|sep|>", &[8, 13]),
+        CLOSE_THINK: ctrl = (41, "<|close|>think<|sep|>", &[9, 14]),
+        CLOSE_RESPONSE: ctrl = (42, "<|close|>response<|sep|>", &[9, 17]),
+        CLOSE_TOOLS: ctrl = (43, "<|close|>tools<|sep|>", &[9, 14]),
+        CLOSE_JSON: ctrl = (44, "<|close|>json<|sep|>", &[9, 13]),
+        CLOSE_CALL: ctrl = (45, "<|close|>call<|sep|>", &[9, 13]),
+        CLOSE_ARGUMENT: ctrl = (46, "<|close|>argument<|sep|>", &[9, 17]),
+        CLOSE_MESSAGE_EOM: ctrl = (47, "<|close|>message<|sep|><|end_of_msg|>", &[9, 16, 23]),
     }
 
     pub(super) const STATIC_INDEX_TAILS: [StaticTag; 16] = [
@@ -160,22 +215,13 @@ pub(crate) mod k3_tags {
     ];
 
     k3_unsplit_tags! {
-        THINK: StaticTag = (38, "think"),
-        RESPONSE: StaticTag = (39, "response"),
-        TOOLS: StaticTag = (40, "tools"),
-        MESSAGE: StaticTag = (41, "message"),
-        QUOTE: StaticTag = (42, "\""),
-        JSON: StaticTag = (43, "json"),
-        CALL: StaticTag = (44, "call"),
-        ARGUMENT: StaticTag = (45, "argument"),
-        TRUE_VAL: StaticTag = (46, "true"),
-        FALSE_VAL: StaticTag = (47, "false"),
-        NULL_VAL: StaticTag = (48, "null"),
-        OPEN: StaticControlTag = (49, k3::OPEN_TOKEN),
-        CLOSE: StaticControlTag = (50, k3::CLOSE_TOKEN),
-        SEP: StaticControlTag = (51, k3::SEP_TOKEN),
-        END_OF_MSG: StaticControlTag = (52, k3::END_OF_MSG_TOKEN),
-        MEDIA_ANCHOR: StaticControlTag = (53, k3::MEDIA_ANCHOR),
+        QUOTE: StaticTag = (48, "\""),
+        TRUE_VAL: StaticTag = (49, "true"),
+        FALSE_VAL: StaticTag = (50, "false"),
+        NULL_VAL: StaticTag = (51, "null"),
+        OPEN: StaticControlTag = (52, k3::OPEN_TOKEN),
+        SEP: StaticControlTag = (53, k3::SEP_TOKEN),
+        MEDIA_ANCHOR: StaticControlTag = (54, k3::MEDIA_ANCHOR),
     }
 
     const _: () = {
@@ -305,6 +351,12 @@ impl TemplateAnswers<'_> {
         self.profile
             .and_then(|profile| profile.content_format)
             .unwrap_or_else(|| self.template.content_format_for_tools(has_tools))
+    }
+
+    pub(crate) fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        self.profile.is_none()
+            && self.template.python_chat_renderer().is_none()
+            && self.template.one_call_a_message(tools)
     }
 
     pub(crate) fn thinking_toggle(&self) -> ThinkingToggle {
@@ -552,12 +604,7 @@ pub(crate) mod tests {
 
     pub(crate) fn all_static_tag_segments() -> [PromptSegment; STATIC_TAG_COUNT] {
         let mut out = Vec::with_capacity(STATIC_TAG_COUNT);
-        out.extend(
-            k3_tags::PIECED_TAGS
-                .iter()
-                .copied()
-                .map(PromptSegment::from_static_tag),
-        );
+        out.extend(k3_tags::pieced_tag_segments());
         out.extend(k3_tags::unsplit_tag_segments());
         out.try_into().unwrap()
     }

@@ -126,6 +126,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "decode_ring_positions",
                 "held_tokens",
                 "decode_kv",
+                "estimates",
             ],
             wire_only: &["prompt_text"],
             wire: &[
@@ -542,6 +543,8 @@ const RESUME_FIELDS: &[(&str, &[ResumeField])] = &[
             ("resume_seq", 2, Type::Uint64),
             ("with_needs", 3, Type::Bool),
             ("resume_term", 4, Type::Uint64),
+            ("resume_acquired_at_micros", 5, Type::Uint64),
+            ("resume_acquired_by", 6, Type::String),
         ],
     ),
     (
@@ -550,6 +553,8 @@ const RESUME_FIELDS: &[(&str, &[ResumeField])] = &[
             ("seq", 1, Type::Uint64),
             ("membership_epoch", 2, Type::Uint64),
             ("term", 11, Type::Uint64),
+            ("acquired_at_micros", 13, Type::Uint64),
+            ("acquired_by", 14, Type::String),
         ],
     ),
     ("SnapshotRequired", &[("oldest_seq", 1, Type::Uint64)]),
@@ -655,6 +660,50 @@ fn the_canary_ring_positions_field_is_pinned() {
         false,
     );
     assert_eq!(found, [pinned], "the canary ring positions field moved");
+}
+
+#[test]
+fn the_mirror_field_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let request = message(controller, "DecideRequest").expect("the request is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(request)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "mirror")
+        .collect();
+    let pinned = ("mirror".to_owned(), 16, Type::Bool, false, false);
+    assert_eq!(found, [pinned], "the mirror field moved");
+}
+
+#[test]
+fn the_tried_engines_field_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let request = message(controller, "DecideRequest").expect("the request is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(request)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "tried_engines")
+        .collect();
+    let pinned = ("tried_engines".to_owned(), 15, Type::Fixed64, true, false);
+    assert_eq!(found, [pinned], "the tried_engines field moved");
+    let welcome = message(controller, "Welcome").expect("the welcome is a message");
+    let flag: Vec<(String, i32, Type, bool, bool)> = fields(welcome)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "supports_tried_engines")
+        .collect();
+    assert_eq!(
+        flag,
+        [(
+            "supports_tried_engines".to_owned(),
+            15,
+            Type::Bool,
+            false,
+            false
+        )],
+        "the supports_tried_engines field moved"
+    );
 }
 
 /// `gateways` is optional: absent means the controller states no count, a stated 0 means it holds
@@ -777,6 +826,7 @@ fn the_demands_fields_are_pinned() {
         ("references_unless_stripped", 11, Type::Enum),
         ("media_hints", 12, Type::Bool),
         ("media_detail", 13, Type::Bool),
+        ("native_realtime", 14, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

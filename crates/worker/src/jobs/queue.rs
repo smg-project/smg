@@ -106,7 +106,8 @@ pub struct JobQueue<H: JobHost> {
     next_waiter_id: AtomicU64,
     kept: Arc<DashMap<String, Kept<H::Job>>>,
     cancelled_before_start: Arc<DashSet<WorkerId>>,
-    mark_holders: DashMap<WorkerId, usize>,
+    /// How many `DELETE`s hold each mark, and whether one that took it back was accepted.
+    mark_holders: DashMap<WorkerId, (usize, bool)>,
 }
 
 /// Counts one registration in flight for its URL until dropped with its unused claim or the job's
@@ -152,8 +153,8 @@ struct StatusMaps {
 
 struct Queued<H: JobHost> {
     job: H::Job,
-    waiter: Option<u64>,
     held: HeldCount<H>,
+    waiter: Option<WaiterSlot>,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -200,8 +201,8 @@ mod slots {
     /// The waiters for a job's outcome, by job key.
     pub type Outcomes = Arc<DashMap<String, Waiter>>;
 
-    /// Removes the caller's own waiter when the caller leaves [`JobQueue::submit_and_wait`] by any
-    /// path.
+    /// Removes a waiter when its caller leaves [`JobQueue::submit_and_wait`] or its queued job
+    /// ends without delivering an outcome.
     pub struct WaiterSlot {
         pub outcomes: Outcomes,
         pub key: String,
@@ -474,7 +475,7 @@ impl<H: JobHost> JobQueue<H> {
         let own_id = self.host().and_then(|host| host.mark_id(&job));
         let own = own_id.map(|id| (job.clone(), id));
         // Declared before the guard, so in a dropped wait the claim frees the URL after the id that
-        // a retry would adopt is given back. A refusal frees it first: the queue takes no retry.
+        // the job held is given back. A refusal frees it first: the queue takes no retry.
         let submission = pin!(self.submit_inner(job, true, None));
         let mut unsent = Unsent { queue: self, own };
         submission.await?;
@@ -783,7 +784,12 @@ impl<H: JobHost> JobQueue<H> {
         };
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
-        permit.send(Queued { job, waiter, held });
+        let waiter = waiter.map(|id| WaiterSlot {
+            outcomes: Arc::clone(&self.outcomes),
+            key: worker_url.clone(),
+            id,
+        });
+        permit.send(Queued { job, held, waiter });
 
         let (queue_depth, available_permits) = self.get_load_info();
         debug!(
@@ -862,30 +868,37 @@ impl<H: JobHost> JobQueue<H> {
         // A mark its job or the job's end took leaves its count behind.
         self.mark_holders.retain(|held, _| marks.contains(held));
         // The set changes under the count's lock, here and in a take-back.
-        let mut count = self.mark_holders.entry(id.clone()).or_insert(0);
-        *count = if marks.insert(id.clone()) {
-            1
+        let mut holders = self.mark_holders.entry(id.clone()).or_default();
+        *holders = if marks.insert(id.clone()) {
+            (1, false)
         } else {
-            *count + 1
+            (holders.0 + 1, holders.1)
         };
     }
 
     /// Takes back the mark one `DELETE` set for this id.
     pub fn clear_cancel_mark(&self, id: &WorkerId) {
-        self.take_back_cancel_mark(id);
+        self.take_back_cancel_mark(id, false);
     }
 
     /// As [`Self::clear_cancel_mark`]; `false` when the job, or the job's end, had taken the mark.
-    pub fn take_back_cancel_mark(&self, id: &WorkerId) -> bool {
-        let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) else {
+    /// If one holder was `accepted`, the last takes the failure kept under the id with the mark.
+    pub fn take_back_cancel_mark(&self, id: &WorkerId, accepted: bool) -> bool {
+        let Entry::Occupied(mut holders) = self.mark_holders.entry(id.clone()) else {
             return false;
         };
-        *count.get_mut() -= 1;
-        if *count.get() > 0 {
+        let (count, one_accepted) = holders.get_mut();
+        *count -= 1;
+        *one_accepted |= accepted;
+        if *count > 0 {
             return self.cancelled_before_start.contains(id);
         }
-        let stood = self.cancelled_before_start.remove(id).is_some();
-        count.remove();
+        let stood = if *one_accepted {
+            Self::end_mark(&self.status_map, &self.cancelled_before_start, id)
+        } else {
+            self.cancelled_before_start.remove(id).is_some()
+        };
+        holders.remove();
         stood
     }
 
@@ -902,11 +915,9 @@ impl<H: JobHost> JobQueue<H> {
             status_map,
             active_registrations,
         } = maps;
-        let Queued {
-            job,
-            waiter,
-            mut held,
-        } = queued;
+        // Bind `waiter` first so unwind drops `held` before waking `submit_and_wait`.
+        let waiter = queued.waiter;
+        let (job, mut held) = (queued.job, queued.held);
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
         let start = std::time::Instant::now();
@@ -967,7 +978,13 @@ impl<H: JobHost> JobQueue<H> {
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
-                Self::deliver_outcome(&outcomes, &worker_url, waiter, result);
+                Self::deliver_outcome(
+                    &outcomes,
+                    &worker_url,
+                    waiter.as_ref().map(|slot| slot.id),
+                    result,
+                );
+                drop(waiter);
                 Self::run_kept(
                     &worker_url,
                     &host,
@@ -984,7 +1001,12 @@ impl<H: JobHost> JobQueue<H> {
                 let entry = status_map.entry(worker_url.clone());
                 held.count = None;
                 entry.insert(JobStatus::failed(job_type, &worker_url, error_msg.clone()));
-                Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
+                Self::deliver_outcome(
+                    &outcomes,
+                    &worker_url,
+                    waiter.as_ref().map(|slot| slot.id),
+                    Err(error_msg),
+                );
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",
                     H::NAME,
@@ -1017,10 +1039,16 @@ impl<H: JobHost> JobQueue<H> {
 
     /// A mark still set was set after the job's reads by a `DELETE` told it ended the registration,
     /// so the failure kept under the id goes with it.
-    fn end_mark(status_map: &DashMap<String, JobStatus>, marks: &DashSet<WorkerId>, id: &WorkerId) {
-        if marks.remove(id).is_some() {
+    fn end_mark(
+        status_map: &DashMap<String, JobStatus>,
+        marks: &DashSet<WorkerId>,
+        id: &WorkerId,
+    ) -> bool {
+        let stood = marks.remove(id).is_some();
+        if stood {
             status_map.remove(id.as_str());
         }
+        stood
     }
 
     fn record_job_completion(

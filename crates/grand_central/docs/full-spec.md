@@ -58,8 +58,7 @@ view:
       interactive: 100
       default: 0
       bulk: -100
-    default: 0                     # the priority where neither the header nor the tenant states one;
-                                   # also the cap where neither the tenant's entry nor "*" writes a max_priority
+    default: 0                     # the priority where neither the header nor the tenant states one
 
   routing_key:                     # where a request's routing key is read from; one definition for the spec
     sources:                       # required in routing_key; read in order, and the first with a value is the key
@@ -228,10 +227,10 @@ admissions:                        # at most 16
 # ====================================================================================================
 tenants:                           # at most 65,536 ids; a tenant that a binding, a canary or a rate limit names is listed here
   "*":                             # every tenant, for a key that its own entry does not write, and a request of no tenant
-    priority:                      # the tenant's own priority, for a request whose header states none
-    max_priority:                  # the cap: a request is raised only as far as this, and may always state less
-                                   # each of the two is the first written of three: the tenant's own entry, the entry "*",
-                                   # the default under view.priority
+    priority:                      # the tenant's own priority, for a request whose header states none;
+                                   # first written of the tenant's entry, "*", and view.priority.default
+    max_priority:                  # the cap: a request is raised only as far as this, and may always state less;
+                                   # the tenant's own entry, or "*" where absent; with neither written, no cap
   team-a: {}                       # example; the rate limit above names this tenant, so it is listed; an entry may write no key
 
 # ====================================================================================================
@@ -271,9 +270,10 @@ bindings:                          # read in order, and the first match wins; de
     override: locked               # allowed | locked: may a request name the profile that decides it
     compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
 
-    shadow:                        # the workers that get a copy of the binding's requests; no gateway sends copies yet
-      labels: []                   # a worker must carry every label to get the copies; each listed in view.labels
-      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100
+    shadow:                        # the workers that get a copy of the binding's requests, on a host that sends copies
+      labels: []                   # a worker must carry every label to get the copies; each listed in view.labels; unset = each set of workers with the label smg.ai/shadow
+      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100; without labels this or live_workers
+      live_workers:                # copy every request of this many live workers, in place of percent; 1 or more
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name

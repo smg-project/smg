@@ -510,7 +510,7 @@ fn kv_transfer_params_prefer_json_then_the_legacy_pair() {
 fn out_of_vocab_token_ids_are_refused() {
     const VOCAB: u32 = 1000;
     let check = |req: &vllm::GenerateRequest| {
-        validate_token_ids(req, &[], VocabBounds::new(VOCAB, None), None)
+        validate_token_ids(req, &[], VocabBounds::new(VOCAB, None), None, false)
     };
     let ok = tokenized_req(vllm::SamplingParams {
         stop_token_ids: vec![0, 999],
@@ -609,7 +609,7 @@ fn image_req(
 fn an_out_of_vocab_id_passes_at_an_image_position_only() {
     let check_within = |mut req: vllm::GenerateRequest, bounds| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
-        validate_token_ids(&req, &media.embed_positions, bounds, None)
+        validate_token_ids(&req, &media.embed_positions, bounds, None, false)
             .map(|()| media.embed_positions)
     };
     let check = |req| check_within(req, VocabBounds::new(1000, Some(1000)));
@@ -657,7 +657,8 @@ fn an_out_of_vocab_id_passes_at_an_image_position_only() {
             &req,
             &media.embed_positions,
             VocabBounds::new(1000, None),
-            None
+            None,
+            false
         ),
         Err("Token id 1000 is out of vocabulary".to_string())
     );
@@ -730,7 +731,8 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
     let check_on = |mut req: vllm::GenerateRequest, tail: Option<usize>| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
         let tail = tail.and_then(NonZeroUsize::new);
-        validate_token_ids(&req, &media.embed_positions, bounds, tail)
+        let remote_prefill = consumes_remote_prefill(&req);
+        validate_token_ids(&req, &media.embed_positions, bounds, tail, remote_prefill)
     };
     let check = |req| check_on(req, Some(1));
     let decode = |sampling: vllm::SamplingParams, params: Option<&str>| {
@@ -771,6 +773,16 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
 
     assert_eq!(
         check_on(decode(vllm::SamplingParams::default(), DECODE), None),
+        refused
+    );
+    assert_eq!(
+        validate_token_ids(
+            &decode(vllm::SamplingParams::default(), DECODE),
+            &[],
+            bounds,
+            Some(NonZeroUsize::MIN),
+            false
+        ),
         refused
     );
 
@@ -816,6 +828,7 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
         }
         req
     };
+    assert!(!consumes_remote_prefill(&scored(vec![1000, 5, 6])));
     assert_eq!(check(scored(vec![1000, 5, 6])), refused);
     assert_eq!(check(with_prompt(vec![1000, 5, 6])), Ok(()));
 
@@ -824,9 +837,22 @@ fn a_pd_decode_side_is_held_to_the_outer_bound() {
         Some(r#"{"do_remote_prefill": false}"#),
         Some(r#"{"do_remote_prefill": "true"}"#),
     ] {
+        assert!(!consumes_remote_prefill(&decode(
+            vllm::SamplingParams::default(),
+            params
+        )));
         assert_eq!(
             check(decode(vllm::SamplingParams::default(), params)),
             refused,
+            "{params:?}"
+        );
+    }
+    for params in [
+        Some("[true]"),
+        Some(r#"{"do_remote_prefill": true, "bad":"#),
+    ] {
+        assert!(
+            !consumes_remote_prefill(&decode(vllm::SamplingParams::default(), params)),
             "{params:?}"
         );
     }
@@ -859,11 +885,13 @@ fn a_legacy_host_port_pair_alone_is_no_handoff() {
     assert!(pulls);
     let check = |mut req: vllm::GenerateRequest| {
         let media = translate_media(&mut req, ModelDtype::BFloat16).expect("translated");
+        let remote_prefill = consumes_remote_prefill(&req);
         validate_token_ids(
             &req,
             &media.embed_positions,
             VocabBounds::new(1000, Some(1500)),
             pulls.then_some(NonZeroUsize::MIN),
+            remote_prefill,
         )
     };
     let legacy = |input_ids: Vec<u32>, sampling: vllm::SamplingParams| {
@@ -920,11 +948,22 @@ fn only_a_consumer_of_a_pulling_connector_honours_the_claim() {
             pulls_on_do_remote_prefill(connector, role),
             "{connector} {role}"
         );
+        assert!(
+            may_pull_remote_prefill(connector, role),
+            "{connector} {role}"
+        );
+    }
+    for (connector, role) in [
+        ("MultiConnector", "kv_consumer"),
+        ("MultiConnector", "kv_both"),
+    ] {
+        assert!(!pulls_on_do_remote_prefill(connector, role));
+        assert!(may_pull_remote_prefill(connector, role));
     }
     for (connector, role) in [
         ("NixlConnector", "kv_producer"),
+        ("MultiConnector", "kv_producer"),
         ("MooncakeConnector", ""),
-        ("MultiConnector", "kv_both"),
         ("LMCacheConnectorV1", "kv_both"),
         ("OffloadingConnector", "kv_both"),
         ("SomeOtherConnector", "kv_consumer"),
@@ -933,6 +972,10 @@ fn only_a_consumer_of_a_pulling_connector_honours_the_claim() {
     ] {
         assert!(
             !pulls_on_do_remote_prefill(connector, role),
+            "{connector:?} {role:?}"
+        );
+        assert!(
+            !may_pull_remote_prefill(connector, role),
             "{connector:?} {role:?}"
         );
     }
@@ -2024,11 +2067,8 @@ async fn the_engines_validation_error_fails_the_request_as_the_callers_error() {
 }
 
 #[tokio::test]
-async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
-    use engine_zmq_client::protocol::vllm::{
-        output::{EngineCoreEvent, EngineCoreEventType},
-        stats::PrefillStats,
-    };
+async fn engine_timing_survives_prefill_sample_filtering_and_preemption() {
+    use engine_zmq_client::protocol::vllm::{output::EngineCoreEvent, stats::PrefillStats};
     let (client, _engine, _dir) = connected_pair(RuntimeType::Vllm).await;
     for (index, (scheduled, preempted, finish, expected)) in [
         (true, false, None, Some((2, 10.0, 12.0))),
@@ -2057,18 +2097,14 @@ async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
         };
         let mut streams = client.generate_vllm_streams(request).await.unwrap();
         let stream = &mut streams[0];
-        let mut events = vec![];
+        let event = |r#type, timestamp| EngineCoreEvent { r#type, timestamp };
+        let mut events = vec![event(EngineCoreEventType::Queued, 9.0)];
         if scheduled {
-            events.push(EngineCoreEvent {
-                r#type: EngineCoreEventType::Scheduled,
-                timestamp: 10.0,
-            });
+            events.push(event(EngineCoreEventType::Scheduled, 10.0));
         }
         if preempted {
-            events.push(EngineCoreEvent {
-                r#type: EngineCoreEventType::Preempted,
-                timestamp: 11.0,
-            });
+            events.push(event(EngineCoreEventType::Preempted, 11.0));
+            events.push(event(EngineCoreEventType::Scheduled, 11.5));
         }
         let response = stream.map_output(EngineCoreOutput {
             events: Some(events),
@@ -2080,7 +2116,6 @@ async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
                 num_computed_tokens: 2,
                 ..Default::default()
             }),
-            new_token_ids: vec![10],
             ..Default::default()
         });
         assert_eq!(
@@ -2089,17 +2124,33 @@ async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
         );
         assert_eq!(stream.take_prefill_sample(), expected);
         assert_eq!(stream.take_prefill_sample(), None);
+        assert_eq!(stream.timing().queued, Some(9.0));
+        assert_eq!(stream.timing().scheduled, scheduled.then_some(10.0));
+        assert_eq!(stream.timing().first_token, None);
         if finish.is_some() {
             continue;
         }
+        // A missing timestamp on the first token stays missing even after the next batch.
+        let first = scheduled.then_some(12.5);
+        stream
+            .map_output(EngineCoreOutput {
+                batch_timestamp: first,
+                new_token_ids: vec![10],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stream.timing().last_token, first);
         stream
             .map_output(EngineCoreOutput {
                 batch_timestamp: Some(13.0),
                 new_token_ids: vec![11],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(stream.take_prefill_sample(), None);
+        assert_eq!(stream.timing().first_token, first);
+        assert_eq!(stream.timing().last_token, Some(13.0));
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
 
 use smg_worker::identity::basic::Worker;
 
-use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords, Singly};
+use super::{with_buffers, with_unread, Buffers, DecisionClock, Live, PoolRecords, Singly};
 use crate::{
     engine::{
         decision::{Decision, ShadowKind},
@@ -31,12 +31,14 @@ pub(crate) fn decide(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
-    facts.now_micros = live.now_micros;
-    if cx.stalled.is_empty() && !shadow.1.shown() {
-        decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
-    } else {
-        decide_apart(engine, pool, workers, live, facts, cx, shadow)
-    }
+    live.date(facts);
+    with_unread!(live, (engine, pool, workers), facts, false, |f| {
+        if cx.stalled.is_empty() && !shadow.1.shown() {
+            decide_as::<false, false>(engine, pool, workers, live, f, cx, shadow)
+        } else {
+            decide_apart(engine, pool, workers, live, f, cx, shadow)
+        }
+    })
 }
 
 pub(crate) fn decide_by_request(
@@ -48,9 +50,11 @@ pub(crate) fn decide_by_request(
     cx: &Constraints<'_>,
     lends: Lends<'_>,
 ) -> (Decision, Shadow) {
-    facts.now_micros = live.now_micros;
+    live.date(facts);
     let unfound = (u32::MAX, ShadowRows::Apart, lends);
-    decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
+    with_unread!(live, (engine, pool, workers), facts, false, |f| {
+        decide_as::<true, true>(engine, pool, workers, live, f, cx, unfound)
+    })
 }
 
 #[cold]

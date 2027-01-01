@@ -8,7 +8,7 @@ use axum::{
     Json,
 };
 use futures::{stream, StreamExt};
-use openai_protocol::rl::{RlCallOutcome, RlFailedCall, RlFanoutResponse};
+use openai_protocol::rl::{RlFailedCall, RlFanoutResponse};
 use serde::Deserialize;
 use tracing::info;
 
@@ -16,9 +16,9 @@ use crate::{
     discovery::{collapse, merged_labels},
     error::RlError,
     metrics::record_fanout,
-    proxy::{call_worker_matching, ProxyRequest},
+    proxy::{call_worker_matching, flushes_cache, ProxyRequest},
     selector::Selector,
-    state::RlState,
+    state::{FlushCollector, RlState},
     view::{RlWorkerInfo, RlWorkerView},
 };
 
@@ -62,24 +62,26 @@ pub async fn run_fanout_with_selector(
     selector: Option<&Selector>,
 ) -> RlFanoutResponse {
     let total = targets.len();
-    let outcomes: Vec<(RlWorkerInfo, Result<RlCallOutcome, RlError>)> = stream::iter(targets)
-        .map(|w| async move {
-            let r = call_worker_matching(state, &w, req, selector).await;
-            (w, r)
+    let collector = flushes_cache(req).then(|| FlushCollector::new(state));
+    let mut outcomes = stream::iter(targets)
+        .map(|w| {
+            let collector = collector.as_ref();
+            async move {
+                let r = call_worker_matching(state, &w, req, selector, collector).await;
+                (w, r)
+            }
         })
-        .buffer_unordered(state.config.fanout_concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(state.config.fanout_concurrency.max(1));
 
     let mut report = RlFanoutResponse {
         total,
         ..RlFanoutResponse::default()
     };
-    for (w, r) in outcomes {
+    while let Some((w, r)) = outcomes.next().await {
         match r {
             Ok(o) if o.is_success() => {
                 report.succeeded += 1;
-                report.results.insert(w.id.clone(), o);
+                report.results.insert(w.id, o);
             }
             Ok(o) => {
                 report.failed.push(RlFailedCall {
@@ -109,6 +111,10 @@ pub async fn run_fanout_with_selector(
                 });
             }
         }
+    }
+    drop(outcomes);
+    if let Some(collector) = collector {
+        collector.finish().await;
     }
     report.failed.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     report

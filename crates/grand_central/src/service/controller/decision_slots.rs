@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, Overlap, OverlapSource, NO_STAGE},
+        decision::{shed, Decision, Overlap, OverlapSource, ShedReason, BINDING, NO_STAGE},
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
@@ -521,6 +521,10 @@ impl Reads {
         self.counts.record_busy(reason);
         wire::busy(id, self.lead.known_term(), reason)
     }
+
+    fn busy_uncounted(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
+        wire::busy(id, self.lead.known_term(), reason)
+    }
 }
 
 pub(crate) struct Job {
@@ -613,7 +617,8 @@ impl Shard {
     }
 
     fn submit(&self, job: Job, clock: &Clock) -> Option<(Refused, Job)> {
-        let admitted = self.backlog.try_admit(job.request.again(), || {
+        let retry = job.request.again() && !job.request.is_mirror();
+        let admitted = self.backlog.try_admit(retry, || {
             job.request
                 .budget()
                 .saturating_sub(clock().saturating_duration_since(job.received))
@@ -685,6 +690,8 @@ impl DecisionSlots {
                     name: u8::try_from(index).ok().map(DecisionSlot::new),
                     backlog: Arc::clone(&backlog),
                     service_ns: None,
+                    mirror_part: Part::default(),
+                    mirror_faulted: false,
                 };
                 watched(index, &told, move || decider.run(&jobs))
                     .map(|_running| Shard::new(queue, backlog))
@@ -783,6 +790,8 @@ struct Deciding {
     name: Option<DecisionSlot>,
     backlog: Arc<ShardBacklog>,
     service_ns: Option<u64>,
+    mirror_part: Part,
+    mirror_faulted: bool,
 }
 
 impl Drop for Deciding {
@@ -947,6 +956,7 @@ impl Deciding {
         let refusal = in_process::take_asked_refusal();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
+        let mirror = request.is_mirror();
         let mut overlap = Overlap::NONE;
         let mut selection = None;
         let answer = match decided {
@@ -978,9 +988,14 @@ impl Deciding {
             }
             Ok(Err(reason)) => {
                 if caught {
-                    self.fault_said();
+                    self.fault_said(mirror);
                 }
-                wire::Decided::Frame(self.reads.busy(request.into_id(), reason))
+                let frame = if mirror {
+                    self.reads.busy_uncounted(request.into_id(), reason)
+                } else {
+                    self.reads.busy(request.into_id(), reason)
+                };
+                wire::Decided::Frame(frame)
             }
             Err(payload) => {
                 // A payload's own drop can panic and would unwind this thread with the request
@@ -989,10 +1004,20 @@ impl Deciding {
                 // The next decision reads nothing of this one: the lists and places stay where the
                 // fault found them, and are dropped whole.
                 self.frames = FrameBuffers::default();
-                self.fault_said();
-                wire::Decided::Frame(self.reads.busy(request.into_id(), Reason::Unspecified))
+                self.fault_said(mirror);
+                let frame = if mirror {
+                    self.reads
+                        .busy_uncounted(request.into_id(), Reason::Unspecified)
+                } else {
+                    self.reads.busy(request.into_id(), Reason::Unspecified)
+                };
+                wire::Decided::Frame(frame)
             }
         };
+        if mirror {
+            self.mirror_faulted = faulted;
+            return answer;
+        }
         self.faulted = faulted;
         let outcome = match &answer {
             wire::Decided::Decision { .. } => 0,
@@ -1010,12 +1035,18 @@ impl Deciding {
         answer
     }
 
-    fn fault_said(&self) {
-        self.reads.counts.record_fault();
+    fn fault_said(&self, mirror: bool) {
+        let streaked = if mirror {
+            self.mirror_faulted
+        } else {
+            self.reads.counts.record_fault();
+            self.faulted
+        };
         filing::faulted();
-        if !self.faulted {
+        if !streaked {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
+                mirror,
                 "a decision panicked: its request is answered Busy with no reason, and so is each one that panics after it until one does not"
             );
         }
@@ -1037,10 +1068,12 @@ impl Deciding {
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
         if request.says_more() {
             if request.has_text() {
-                counts.texts.fetch_add(1, Ordering::Relaxed);
+                if !request.is_mirror() {
+                    counts.texts.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(Reason::Unspecified);
             }
-            if request.again() {
+            if request.again() && !request.is_mirror() {
                 // Beside a lease's decode side the word reaches that side alone: a search by the
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
@@ -1097,6 +1130,9 @@ impl Deciding {
             at_work.apply();
         }
         let (term, taken) = judged?;
+        if request.is_mirror() {
+            return self.decide_mirror(term, taken, last_read);
+        }
         let entry = match request.phase() {
             Phase::Single => Entry::Single,
             Phase::Prefill => Entry::Prefill,
@@ -1241,6 +1277,84 @@ impl Deciding {
             }
         }
         Ok(answered)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decide_mirror(
+        &mut self,
+        term: u64,
+        taken: DecisionCall<'_, Checked>,
+        last_read: &mut Instant,
+    ) -> Answered {
+        let r = &self.reads;
+        let taken = taken.placed(self.working.as_ref());
+        let (store, objects, loads) = (&r.store, &r.objects, self.loads.newest());
+        let (frames, own, caught) = (&mut self.frames, &self.mirror_part, &mut self.caught);
+        store.deciding(|world| {
+            if world.spec().digest().is_none() {
+                return Err(Reason::Unspecified);
+            }
+            let copies = world
+                .copies_world()
+                .filter(|_| world.spec().copied_under(taken.request.model()).is_some());
+            let engine = match copies {
+                Some(c) => {
+                    let d = frame_decision::decide(store, c, objects, &taken, frames, loads, own);
+                    made(d, caught).map(|(decision, booked)| {
+                        let f = filing::issue(store, c, objects, &taken, term, &decision, booked);
+                        (decision, f)
+                    })
+                }
+                None => {
+                    let (seed, gen_id) = (taken.request.seed(), world.spec().generation());
+                    Ok((
+                        shed(ShedReason::PolicyDeclined, BINDING, seed, gen_id),
+                        Ok(None),
+                    ))
+                }
+            };
+            *last_read = (r.clock)();
+            let (handed, since) = (*last_read, taken.since(*last_read));
+            let (decision, filed) = engine?;
+            let left = DISPATCH_TTL.saturating_sub(since);
+            let spent = matches!(filed, Ok(Some(_))) && left < wire::Leased::LEAST;
+            let failed = if r.lead.leading(handed) != Some(term) {
+                Some((Reason::NotLeader, ReleaseReason::Abandoned))
+            } else if taken.outlasted(since) || spent {
+                Some((Reason::BudgetGoneOnArrival, ReleaseReason::LateDecision))
+            } else {
+                None
+            };
+            if let Some((busy, ended)) = failed {
+                if let Ok(Some(lease)) = filed {
+                    store.give_up(world, taken.gateway, lease.id, ended);
+                }
+                return Err(busy);
+            }
+            let (beside, due) = (wire::Beside::Alone, taken.due());
+            match filed {
+                Ok(None) if over_no_worker(&decision) && store.list_unproven(taken.now) => {
+                    Err(Reason::Unspecified)
+                }
+                Ok(None) => Ok((term, decision, None)),
+                Ok(Some(lease)) => Ok((
+                    term,
+                    decision,
+                    Some(wire::Leased {
+                        lease,
+                        beside,
+                        left,
+                        due,
+                    }),
+                )),
+                Err(LeaseRefused::Unminted { lease, store }) if lease == store => {
+                    Err(Reason::Unspecified)
+                }
+                Err(LeaseRefused::NoMember) => Err(Reason::Unspecified),
+                Err(_) => Err(Reason::NotLeader),
+            }
+        })
     }
 }
 

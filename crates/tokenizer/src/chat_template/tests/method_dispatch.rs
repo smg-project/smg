@@ -476,3 +476,185 @@ fn non_dispatched_and_unknown_methods_match_raw_pycompat() {
         assert_eq!(ea.to_string(), eb.to_string(), "{bad}");
     }
 }
+
+#[test]
+fn owned_map_inline_and_boxed_lookup_order_prefix_and_duplicates() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<Value>(), 24);
+        assert_eq!(size_of::<OwnedMap>(), 16);
+        assert_eq!(size_of::<OwnedMap<[(Value, Value); 2]>>(), 96);
+    }
+    assert_eq!(OWNED_MAP_LINEAR_MAX, 16);
+
+    // 1. Representation boundary, hit/miss on every slot, and insertion order for 0..=4, 16, 17.
+    let tmpl = "{{ m | tojson }}|{{ m.items() | list | tojson }}|\
+                {% for k in m %}{{ k }}={{ m[k] }},{% endfor %}|\
+                {{ m.get('absent', 'miss') }}|{{ m.absent | default('miss') }}";
+    let mut env = Environment::new();
+    env.add_template("t", tmpl).unwrap();
+    env.set_unknown_method_callback(python_method_callback);
+    let t = env.get_template("t").unwrap();
+
+    for n in [0usize, 1, 2, 3, 4, 16, 17] {
+        let mut raw = serde_json::Map::new();
+        for i in 0..n {
+            // Reverse alphabetical keys so insertion order differs from sorted order.
+            raw.insert(format!("z{:02}_k", 99 - i), json!(format!("val_{i}")));
+        }
+        let jv = JsonValue::Object(raw);
+        let mapped = json_to_value(&jv);
+        let ref_val = Value::from_serialize(&jv);
+        assert_eq!(
+            mapped
+                .downcast_object_ref::<OwnedMap<[(Value, Value); 2]>>()
+                .is_some(),
+            n == 2,
+            "n={n}: only 2-key maps must use inline OwnedMap"
+        );
+        assert_eq!(
+            mapped.downcast_object_ref::<OwnedMap>().is_some(),
+            n <= 16 && n != 2,
+            "n={n}: boxed OwnedMap boundary"
+        );
+        for i in 0..n {
+            let k = format!("z{:02}_k", 99 - i);
+            let want = format!("val_{i}");
+            assert_eq!(
+                mapped.get_attr(&k).unwrap().as_str(),
+                Some(want.as_str()),
+                "n={n} attr {k}"
+            );
+            assert_eq!(
+                mapped.get_item(&Value::from(k.as_str())).unwrap().as_str(),
+                Some(want.as_str()),
+                "n={n} item {k}"
+            );
+        }
+        assert!(mapped.get_attr("absent").unwrap().is_undefined());
+        assert_eq!(
+            t.render(minijinja::context!(m => mapped.clone())).unwrap(),
+            t.render(minijinja::context!(m => ref_val.clone())).unwrap(),
+            "n={n}: rendered order and items must match Value::from_serialize"
+        );
+        assert_eq!(format!("{mapped:?}"), format!("{ref_val:?}"), "n={n} Debug");
+    }
+
+    // 2. Flip every byte position 0..len across lengths 0..=17, 25, 40, plus prefixes,
+    // empty keys, embedded NULs, and non-ASCII keys on both 2-key inline and 3-key boxed maps.
+    for len in (0usize..=17).chain([25, 40]) {
+        let key: String = (0..len).map(|p| (b'a' + (p % 26) as u8) as char).collect();
+        let other = format!("Z_{len}");
+        let third = format!("W_{len}");
+        let maps = [
+            (
+                true,
+                json_to_value(&json!({ key.clone(): "hit", other.clone(): "o" })),
+            ),
+            (
+                false,
+                json_to_value(&json!({
+                    other.clone(): "o",
+                    key.clone(): "hit",
+                    third: "w",
+                })),
+            ),
+        ];
+        for (expect_inline, m) in maps {
+            assert_eq!(
+                m.downcast_object_ref::<OwnedMap<[(Value, Value); 2]>>()
+                    .is_some(),
+                expect_inline,
+                "len={len} inline={expect_inline}"
+            );
+            assert_eq!(
+                m.downcast_object_ref::<OwnedMap>().is_some(),
+                !expect_inline,
+                "len={len} boxed={}",
+                !expect_inline
+            );
+            assert_eq!(m.get_attr(&key).unwrap().as_str(), Some("hit"));
+            assert_eq!(
+                m.get_item(&Value::from(key.as_str())).unwrap().as_str(),
+                Some("hit")
+            );
+            assert_eq!(m.get_attr(&other).unwrap().as_str(), Some("o"));
+            for pos in 0..len {
+                let mut flipped = key.as_bytes().to_vec();
+                flipped[pos] = if flipped[pos] == b'z' {
+                    b'a'
+                } else {
+                    flipped[pos] + 1
+                };
+                let bad = std::str::from_utf8(&flipped).unwrap();
+                assert!(
+                    m.get_attr(bad).unwrap().is_undefined(),
+                    "len={len} pos={pos} inline={expect_inline}: flipped attr {bad:?} must miss"
+                );
+                assert!(
+                    m.get_item(&Value::from(bad)).unwrap().is_undefined(),
+                    "len={len} pos={pos} inline={expect_inline}: flipped item {bad:?} must miss"
+                );
+            }
+            if len > 0 {
+                let pref = &key[..len - 1];
+                assert!(m.get_attr(pref).unwrap().is_undefined());
+                assert!(m.get_item(&Value::from(pref)).unwrap().is_undefined());
+            }
+            let ext = format!("{key}q");
+            assert!(m.get_attr(&ext).unwrap().is_undefined());
+            assert!(m
+                .get_item(&Value::from(ext.as_str()))
+                .unwrap()
+                .is_undefined());
+        }
+    }
+    for (expect_inline, jv) in [
+        (true, json!({"a\0b": "nul", "x": 1})),
+        (false, json!({"x": 1, "a\0b": "nul", "y": 2})),
+    ] {
+        let m = json_to_value(&jv);
+        assert_eq!(
+            m.downcast_object_ref::<OwnedMap<[(Value, Value); 2]>>()
+                .is_some(),
+            expect_inline
+        );
+        assert_eq!(m.get_attr("a\0b").unwrap().as_str(), Some("nul"));
+        for miss in ["a", "a\0", "a\0c", "b\0b", "a\x01b", "a\0b\0"] {
+            assert!(m.get_attr(miss).unwrap().is_undefined());
+            assert!(m.get_item(&Value::from(miss)).unwrap().is_undefined());
+        }
+    }
+    for jv in [
+        json!({"": "empty", "a": "nonempty"}),
+        json!({"键": 1, "clé": 2, "🚀_k": [null, true, -7, 42u64, 1.5, {"d2": {"d3": "v"}}]}),
+    ] {
+        let mapped = json_to_value(&jv);
+        let ref_val = Value::from_serialize(&jv);
+        assert_eq!(
+            t.render(minijinja::context!(m => mapped)).unwrap(),
+            t.render(minijinja::context!(m => ref_val)).unwrap(),
+        );
+    }
+
+    // 3. Duplicate keys in raw JSON must match serde_json + Value::from_serialize (last wins).
+    let dup_num: JsonValue = serde_json::from_str(r#"{"a":1,"b":2,"a":3}"#).unwrap();
+    let mapped_num = json_to_value(&dup_num);
+    assert_eq!(mapped_num.get_attr("a").unwrap().as_i64(), Some(3));
+    assert_eq!(mapped_num.get_attr("b").unwrap().as_i64(), Some(2));
+    assert_eq!(
+        t.render(minijinja::context!(m => mapped_num)).unwrap(),
+        t.render(minijinja::context!(m => Value::from_serialize(&dup_num)))
+            .unwrap(),
+    );
+    let dup_part: JsonValue =
+        serde_json::from_str(r#"{"type":"image","type":"text","text":"ok"}"#).unwrap();
+    let mapped_part = json_to_value(&dup_part);
+    assert_eq!(mapped_part.get_attr("type").unwrap().as_str(), Some("text"));
+    assert_eq!(mapped_part.get_attr("text").unwrap().as_str(), Some("ok"));
+    assert_eq!(
+        t.render(minijinja::context!(m => mapped_part)).unwrap(),
+        t.render(minijinja::context!(m => Value::from_serialize(&dup_part)))
+            .unwrap(),
+    );
+}

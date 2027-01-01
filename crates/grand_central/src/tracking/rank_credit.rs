@@ -1,11 +1,9 @@
 //! The credit of the sends to one rank since its last report.
 
-#[cfg(feature = "in-process")]
-use std::sync::atomic::fence;
 use std::{
     cell::Cell,
     collections::VecDeque,
-    sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{fence, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -49,14 +47,15 @@ pub(crate) struct RankCredit {
     lanes: [DispatchLane; DISPATCH_LANES],
 }
 
-/// The top bit marks an estimate, so either size is held under 2^31 (a larger one as the largest
-/// under it).
+/// The top bit marks an estimate and the next one a send counted ahead of its dispatch, so either
+/// size is held under 2^30 (a larger one as the largest under it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SendSize(u32);
 
 impl SendSize {
     const ESTIMATE: u32 = 1 << 31;
-    const MOST: u32 = Self::ESTIMATE - 1;
+    const EARLY: u32 = 1 << 30;
+    const MOST: u32 = Self::EARLY - 1;
 
     /// One of no tokens stated no size: it is held as an estimate of none.
     pub(crate) const fn stated(tokens: u32) -> Self {
@@ -87,6 +86,25 @@ impl SendSize {
         }
     }
 
+    /// The worker cannot hold such a send yet, so no estimate of its queue does.
+    pub(crate) const fn early(self) -> Self {
+        Self(self.0 | Self::EARLY)
+    }
+
+    const fn is_early(self) -> bool {
+        self.0 & Self::EARLY != 0
+    }
+
+    /// Of `tokens`, as sized and as early as this one.
+    pub(crate) const fn cut_to(self, tokens: u32) -> Self {
+        let tokens = if tokens & !Self::MOST != 0 {
+            Self::MOST
+        } else {
+            tokens
+        };
+        Self(self.0 & !Self::MOST | tokens)
+    }
+
     const fn is_unsized(self) -> bool {
         self.0 & Self::ESTIMATE != 0
     }
@@ -95,7 +113,7 @@ impl SendSize {
         if self.is_unsized() {
             0
         } else {
-            self.0
+            self.read()
         }
     }
 
@@ -152,10 +170,10 @@ impl Dispatches {
 }
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
+/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..8: ended sends ([`Ended`]), what the
 /// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
 /// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
-/// delay (`RankCredit::told_delay`) and generation. A send/end reads `copied` after `copy_told`.
+/// delay (`RankCredit::told_delay`), generation, and unread cache; `copied` follows `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -205,6 +223,7 @@ struct Fold {
     estimates: u64,
     sends: u32,
     unsized_sends: u16,
+    early: bool,
 }
 
 impl Fold {
@@ -220,6 +239,7 @@ impl Fold {
         self.unsized_sends = self
             .unsized_sends
             .wrapping_add(u16::from(size.is_unsized()));
+        self.early |= size.is_early();
     }
 }
 
@@ -290,7 +310,7 @@ pub(crate) struct SentCredit {
 pub struct DispatchCounts {
     pub requests: u32,
     /// The sends' prompt tokens, summed: each one's stated count or, where it stated none, its
-    /// text's bytes over four, each held under 2^31.
+    /// text's bytes over four, each held under 2^30.
     pub tokens: u64,
 }
 
@@ -438,6 +458,7 @@ impl RankCredit {
         held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
         folds: &mut Folds,
     ) {
+        self.invalidate_unread();
         let singles: usize = held_lanes.iter().map(|lane| lane.len()).sum();
         let mut singles = singles as u64;
         let (mut past, mut room) = (folds.past(singles), folds.room());
@@ -591,7 +612,10 @@ impl RankCredit {
         self.counts_behind(&held)
     }
 
-    #[cfg(feature = "in-process")]
+    /// [`Self::counts_through`] `rel`, how many of its tokens an estimate of `cap` tokens that
+    /// arrived at `hi` holds too, and where it can hold any, the sends of no stated size. Where no
+    /// held send is as old as `hi`, the counts are read with no lock and the rest is 0; else the
+    /// three are one state of the row, read under every lane's lock.
     #[cold]
     #[inline(never)]
     pub(crate) fn counts_reconciling_single(
@@ -599,13 +623,11 @@ impl RankCredit {
         rel: u64,
         hi: u64,
         cap: u64,
-    ) -> (DispatchCounts, u64) {
-        if self.reaches(rel) {
-            self.release_through(rel);
-        }
-        let held = self.held_word();
-        if held.0 == 0 {
-            return (DispatchCounts::default(), 0);
+        counts_early: bool,
+    ) -> (DispatchCounts, u64, u16) {
+        let counts = self.counts_through(rel);
+        if self.release_from.load(Ordering::Acquire) > hi {
+            return (counts, 0, 0);
         }
         let mut held_lanes = self.lock_lanes();
         if self.release_from.load(Ordering::Acquire) <= rel {
@@ -613,15 +635,17 @@ impl RankCredit {
             self.release_held(&mut held_lanes, rel);
         }
         let counts = self.counts_behind(&self.held_word());
+        let unsized_sends = self.unsized_held.load(Ordering::Relaxed);
         if counts.tokens == 0 {
-            return (counts, 0);
+            return (counts, 0, unsized_sends);
         }
+        let holds = |at_micros: u64, early: bool| at_micros <= hi && (counts_early || !early);
         let (mut eligible, mut all_folds_eligible) = (0u64, true);
         if !self.folds_idle() {
             let folds = self.folds.lock();
             for fold in [folds.first, folds.second] {
                 if fold.stands() {
-                    if fold.newest_micros <= hi {
+                    if holds(fold.newest_micros, fold.early) {
                         eligible =
                             eligible.saturating_add(fold.tokens.saturating_add(fold.estimates));
                     } else {
@@ -630,11 +654,10 @@ impl RankCredit {
                 }
             }
         }
-        let all_lanes_eligible = held_lanes
-            .iter()
-            .all(|lane| lane.newest().is_none_or(|at| at <= hi));
+        let mut sends = held_lanes.iter().flat_map(|lane| &lane.0);
+        let all_lanes_eligible = sends.all(|&(at, size)| holds(at, size.is_early()));
         if all_folds_eligible && all_lanes_eligible {
-            return (counts, counts.tokens.min(cap));
+            return (counts, counts.tokens.min(cap), unsized_sends);
         }
         if eligible < cap {
             'lanes: for lane in &held_lanes {
@@ -642,14 +665,98 @@ impl RankCredit {
                     if at_micros > hi {
                         break;
                     }
-                    eligible = eligible.saturating_add(u64::from(size.read()));
+                    if holds(at_micros, size.is_early()) {
+                        eligible = eligible.saturating_add(u64::from(size.read()));
+                    }
                     if eligible >= cap {
                         break 'lanes;
                     }
                 }
             }
         }
-        (counts, eligible.min(cap).min(counts.tokens))
+        let shared = eligible.min(cap).min(counts.tokens);
+        (counts, shared, unsized_sends)
+    }
+
+    #[inline(always)]
+    fn invalidate_unread(&self) {
+        let seq = &self.lanes[7].ended.since;
+        let s = seq.load(Ordering::Relaxed);
+        if s & 2 != 0 {
+            seq.store((s & !7).wrapping_add(8), Ordering::Release);
+        }
+    }
+
+    /// Held sends after `rel` and the `(tokens, unsized)` subset at or before `hi`.
+    /// Lane 7's spare words cache `(hi, prev)` under a seqlock so steady-state reads take no lock.
+    /// Whatever takes a held send out of the lanes or folds calls `invalidate_unread` first, under
+    /// every lane's lock. A send held after the cache fills counts above `prev`, whatever its date.
+    pub(crate) fn partition_unread(
+        &self,
+        rel: u64,
+        hi: u64,
+        early: bool,
+    ) -> (SentCredit, u64, u32) {
+        let sent = self.sent_through(rel);
+        if sent.requests == 0 || self.release_from.load(Ordering::Acquire) > hi {
+            return (sent, 0, 0);
+        }
+        let cache = &self.lanes[7].ended;
+        let s1 = cache.since.load(Ordering::Acquire);
+        if s1 & 7 == 2 | (u64::from(early) << 2) {
+            let cached_hi = cache.sends[0].load(Ordering::Relaxed) as u64;
+            let packed = cache.sends[1].load(Ordering::Relaxed) as u64;
+            fence(Ordering::Acquire);
+            if cache.since.load(Ordering::Relaxed) == s1 && cached_hi == hi {
+                let u = ((packed & REQUEST_MASK) as u32).min(sent.unsized_requests);
+                return (sent, (packed >> REQUEST_BITS).min(sent.tokens), u);
+            }
+        }
+        self.partition_unread_locked(rel, hi, early)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn partition_unread_locked(&self, rel: u64, hi: u64, early: bool) -> (SentCredit, u64, u32) {
+        let mut held_lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= rel {
+            self.released_through().fetch_max(rel, Ordering::SeqCst);
+            self.release_held(&mut held_lanes, rel);
+        }
+        let sent = self.sent_behind(&self.held_word());
+        if sent.requests == 0 || self.release_from.load(Ordering::Relaxed) > hi {
+            return (sent, 0, 0);
+        }
+        let (mut t, mut u) = (0u64, 0u32);
+        if !self.folds_idle() {
+            let folds = self.folds.lock();
+            for f in [folds.first, folds.second] {
+                if f.stands() && f.newest_micros <= hi && (early || !f.early) {
+                    t += f.tokens;
+                    u += u32::from(f.unsized_sends);
+                }
+            }
+        }
+        for l in &held_lanes {
+            for &(_, sz) in l.0.iter().take_while(|&&(at, _)| at <= hi) {
+                if early || !sz.is_early() {
+                    t += u64::from(sz.tokens());
+                    u += u32::from(sz.is_unsized());
+                }
+            }
+        }
+        if t >> (u64::BITS - REQUEST_BITS) == 0 && u <= REQUEST_MASK as u32 {
+            let cache = &self.lanes[7].ended;
+            let next = (cache.since.load(Ordering::Relaxed) & !7).wrapping_add(8);
+            cache.since.store(next | 1, Ordering::Relaxed);
+            fence(Ordering::Release);
+            let packed = ((t << REQUEST_BITS) | u64::from(u)) as i64;
+            cache.sends[0].store(hi as i64, Ordering::Relaxed);
+            cache.sends[1].store(packed, Ordering::Relaxed);
+            let done = next | 2 | (u64::from(early) << 2);
+            cache.since.store(done, Ordering::Release);
+        }
+        (sent, t.min(sent.tokens), u.min(sent.unsized_requests))
     }
 
     #[inline(always)]
@@ -1131,6 +1238,7 @@ impl RankCredit {
         held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
         sampled_at_micros: u64,
     ) {
+        self.invalidate_unread();
         // A release through a newer instant starts the row's ended sends anew, ahead of its own
         // steps ([`Self::start_ended`]).
         if sampled_at_micros > self.ended().since.load(Ordering::Relaxed) {
@@ -1230,3 +1338,7 @@ type RankKey = (WorkerId, u16);
 #[cfg(test)]
 #[path = "../../tests/unit/tracking/rank_credit/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/tracking/rank_credit/send_size_tests.rs"]
+mod send_size_tests;

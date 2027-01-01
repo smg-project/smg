@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use kv_index::{
-    compute_content_hash, request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash,
-    ReferenceIndexer, ShardedChainIndex, StoredBlock,
+    compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
+    ContentHash, ReferenceIndexer, ShardedChainIndex, StoredBlock,
 };
 
 mod common;
@@ -363,4 +363,65 @@ fn the_suffix_of_a_diverging_store_goes_with_its_last_holder() {
     case.remove(1, &diverged[6..]);
     assert_eq!(case.index.stats().runs_live, 0);
     assert!(case.index.is_empty());
+}
+
+#[test]
+fn a_store_under_a_name_whose_run_went_to_another_chain_scores_nothing_there() {
+    for keep_anchor in [false, true] {
+        let index = ChainIndex::new();
+        let w0 = index.intern_worker("w0").expect("worker 0");
+        let w1 = index.intern_worker("w1").expect("worker 1");
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+        if keep_anchor {
+            let anchor = blocks_of(&chain_contents(49, 1));
+            index
+                .apply_stored(w0, &anchor, None, &mut m0)
+                .expect("w0 anchor");
+        }
+        let first = blocks_of(&chain_contents(50, 1))[0];
+        let second = StoredBlock {
+            seq_hash: blocks_of(&chain_contents(51, 1))[0].seq_hash,
+            content_hash: first.content_hash,
+        };
+        for name in [first, second] {
+            index
+                .apply_stored(w0, &[name], None, &mut m0)
+                .expect("w0 stores one block under two names");
+        }
+        index.apply_removed(w0, &[first.seq_hash], &mut m0);
+        let freed = index.stats();
+        let other = chain_contents(52, 2);
+        index
+            .apply_stored(w1, &blocks_of(&other), None, &mut m1)
+            .expect("w1 stores another chain");
+        let reused = index.stats();
+        assert_eq!(
+            (freed.runs_free, reused.runs_free),
+            (1, 0),
+            "the id is taken"
+        );
+        assert_eq!(freed.runs_allocated, reused.runs_allocated);
+
+        let diverged = extended_contents(&other[..1], 53, 1);
+        let blocks = blocks_of(&diverged);
+        let stored = index.apply_stored(w0, &blocks[1..], Some(second.seq_hash), &mut m0);
+        if keep_anchor {
+            assert!(
+                matches!(stored, Err(ApplyError::ParentBlockNotFound)),
+                "{stored:?}"
+            );
+        } else {
+            assert!(
+                matches!(stored, Err(ApplyError::WorkerNotTracked)),
+                "{stored:?}"
+            );
+        }
+        index
+            .apply_stored(w0, &blocks[..1], None, &mut m0)
+            .expect("w0 stores the head of that chain");
+        assert_eq!(
+            scores_of(&index, &diverged),
+            BTreeMap::from([(w0, 1), (w1, 1)])
+        );
+    }
 }

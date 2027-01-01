@@ -17,6 +17,10 @@ use smg_worker::{
         liveness,
     },
     identity::{basic::Worker, builder::BasicWorkerBuilder},
+    kv_events::{
+        port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+        KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+    },
     labels::SUPPORTS_VISION_LABEL,
     runtime::StallReason,
     worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
@@ -60,6 +64,8 @@ struct Seen {
     /// Every subscription request, in order.
     subscribes: Mutex<Vec<common::SubscribeKvEventsRequest>>,
     sub_replies: Mutex<VecDeque<Vec<Result<common::KvEventBatch, Status>>>>,
+    /// What the next subscription streams, for as long as its sender lives.
+    open_stream: Mutex<Option<mpsc::Receiver<Result<common::KvEventBatch, Status>>>>,
 }
 
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,6 +135,7 @@ impl Engine {
                     .map_err(|_| Status::internal("the stream's reader is gone"))?;
             }
         }
+        let rx = lock(&self.seen.open_stream).take().unwrap_or(rx);
         lock(&self.seen.subscribes).push(asked);
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -212,15 +219,79 @@ async fn each_runtime_connects_to_its_own_family() {
 
 #[tokio::test]
 async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
+    use std::net::{TcpListener, TcpStream};
+
+    use rustls::{crypto::ring, ClientConfig, RootCertStore};
+    use smg_grpc_client::GrpcTlsConfig;
+    use smg_worker::worker::{EngineConnectError, EngineDial};
+
     let (url, seen) = engines(READY).await;
+    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    let plain = engine_port::GrpcConnector;
+    let tls = engine_port::GrpcConnector::with_tls(GrpcTlsConfig::from_client_config(tls_cfg));
+    let dial = EngineDial::default();
     for runtime in [
         RuntimeType::Unspecified,
         RuntimeType::Generic,
         RuntimeType::External,
     ] {
-        let refused = engine_port::connect(&url, runtime).await.err();
-        assert_eq!(refused, Some(format!("Unknown runtime type: {runtime}")));
+        let expected = EngineConnectError::NotDialed(format!("Unknown runtime type: {runtime}"));
+        assert_eq!(
+            engine_port::connect(&url, runtime).await.err(),
+            Some(expected.clone())
+        );
+        for (name, connector) in [
+            ("plain", &plain as &dyn EngineConnector),
+            ("tls", &tls as &dyn EngineConnector),
+        ] {
+            let err = connector
+                .connect_grpc_with(&url, runtime, &dial)
+                .await
+                .err()
+                .expect("unsupported runtime");
+            assert_eq!(err, expected, "{name} {runtime}");
+        }
     }
+    let grpcs = url.replacen("http://", "grpcs://", 1);
+    assert!(grpcs.starts_with("grpcs://"), "{grpcs}");
+    let no_tls = plain
+        .connect_grpc_with(&grpcs, RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("grpcs without TLS settings");
+    assert!(
+        matches!(no_tls, EngineConnectError::NotDialed(_)),
+        "{no_tls:?}"
+    );
+    let schemeless = plain
+        .connect_grpc_with("worker:8080", RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("schemeless origin");
+    assert!(
+        matches!(schemeless, EngineConnectError::NotDialed(_)),
+        "{schemeless:?}"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dead_addr = listener.local_addr().expect("addr");
+    let _held = (
+        TcpStream::connect(dead_addr).expect("connect"),
+        listener.accept().expect("accept"),
+    );
+    drop(listener);
+    let failed = plain
+        .connect_grpc_with(&format!("grpc://{dead_addr}"), RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("dead port");
+    assert!(
+        matches!(failed, EngineConnectError::Failed(_)),
+        "{failed:?}"
+    );
     assert!(lock(&seen.calls).is_empty());
 }
 
@@ -1141,6 +1212,151 @@ async fn primary_driver_drop_arms_unreachable_without_kv_errors_and_primary_reco
         "primary reconnect lifting Unreachable must reset the circuit breaker"
     );
     let _ = restarted.stop().await;
+}
+
+/// Load records reach no sink of the host.
+struct NoIndex;
+
+impl KvEventSink for NoIndex {
+    type Batch = common::KvEventBatch;
+    type Id = ();
+
+    fn admit(&self, (): (), _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+        BatchOutcome::Applied
+    }
+
+    fn reconnected(&self, (): ()) {}
+
+    fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+    fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+        None
+    }
+
+    fn removed(&self, (): ()) {}
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+
+    fn set_block_size(&self, _: &str, _: u32) {}
+}
+
+impl KvEventHost for NoIndex {
+    type Sink = Self;
+    type Ticket = ();
+
+    fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+    fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self>> {
+        None
+    }
+}
+
+/// Forwards each connection to `engine`; the handles end them one by one, in the order they came.
+#[expect(
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "a relay for one test; it ends with the test's runtime"
+)]
+async fn relay_to(engine: SocketAddr) -> (String, Arc<Mutex<Vec<tokio::task::AbortHandle>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!("grpc://{}", listener.local_addr().expect("bound address"));
+    let links = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&links);
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let link = tokio::spawn(async move {
+                if let Ok(mut far) = tokio::net::TcpStream::connect(engine).await {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                }
+            });
+            lock(&held).push(link.abort_handle());
+        }
+    });
+    (url, links)
+}
+
+#[tokio::test]
+async fn an_engines_answer_fails_every_rank_and_a_closed_connection_its_own_rank_alone() {
+    for closed in [false, true] {
+        let server = RunningEngine::start(None).await;
+        let (url, links) = relay_to(server.addr).await;
+        let ranks = [0, 1].map(|rank| -> Arc<dyn Worker> {
+            let builder = BasicWorkerBuilder::<NoConnector>::new(url.as_str())
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .engine_connector(Arc::new(engine_port::GrpcConnector))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                });
+            Arc::new(builder.dp_config(rank, 2).build())
+        });
+        for rank in &ranks {
+            let conn = rank
+                .engine_connection()
+                .await
+                .expect("connect")
+                .expect("grpc");
+            assert!(conn.health_answer().await.expect("health").healthy);
+        }
+        assert_eq!(lock(&links).len(), 2, "a connection for each rank");
+
+        let (keep, open) = mpsc::channel(1);
+        if closed {
+            *lock(&server.seen.open_stream) = Some(open);
+        } else {
+            let dead = || vec![Err(Status::unavailable("engine is not alive"))];
+            lock(&server.seen.sub_replies).extend([dead(), dead(), dead(), dead()]);
+        }
+        let collector = KvEventCollector::new(Arc::new(NoIndex));
+        for rank in &ranks {
+            collector
+                .on_worker_added(rank, SubscriptionKind::Loads)
+                .await;
+        }
+        let errors = || -> u64 {
+            let totals = ranks.each_ref().map(|rank| {
+                let runtime = rank.runtime_state().expect("runtime");
+                runtime
+                    .kv_event_totals()
+                    .map_or(0, |t| t.stream_errors.iter().sum())
+            });
+            totals.iter().sum()
+        };
+        if closed {
+            // A record that the gateway has read proves that its end of the stream is open.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let record = common::KvEventBatch {
+                dp_rank: Some(1),
+                load: Some(common::EngineLoad {
+                    load_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            keep.send(Ok(record)).await.expect("the stream's reader");
+            let runtime = ranks[1].runtime_state().expect("runtime");
+            let read = || runtime.contact_age() > runtime.latest_contact_age();
+            assert!(wait_for(Duration::from_secs(5), read).await);
+            lock(&links)[0].abort();
+        }
+        assert!(
+            wait_for(Duration::from_secs(5), || errors() > 0).await,
+            "closed={closed}: the stream failed"
+        );
+        let failed = ranks.each_ref().map(|rank| {
+            let runtime = rank.runtime_state().expect("runtime");
+            runtime.transport_failure_pending()
+        });
+        assert_eq!(failed, [true, !closed], "closed={closed}");
+        collector.stop().await;
+        drop(keep);
+        let _ = server.stop().await;
+    }
 }
 
 #[tokio::test]

@@ -35,7 +35,6 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load
@@ -51,12 +50,11 @@ Each scorer has one task:
 | Scorer | What it does here |
 |---|---|
 | `prefix-affinity` | Favors the holders with the longest match. |
-| `warmup-slice` | Sends a share of the requests that no worker has cached to new workers, or to workers whose cache is small. |
-| `kv-pressure` | Sets limits on KV usage that the two stages above obey; written with no settings, the limits are off. |
+| `kv-pressure` | Sets limits on KV usage that `prefix-affinity` (and an explicit `warmup-slice`) obey; bare, the limits are off. |
 | `least-load` | Orders the workers by their estimated wait. |
 
 With a sample of 16, the picker `best` scores a random sample of the pool rather than every worker, once the pool has more than 32 [worker rows](worker-rows.md).
-A holder of the prompt's head joins the sample, and so does a warming worker: a new one, or one whose cache is small.
+A holder of the prompt's head joins the sample, and so does a warming worker when `warmup-slice` is listed.
 [`best` with a sample](stages.md#best-with-a-sample) has the rules.
 
 ### Where `prefix-affinity` learns what a worker has cached
@@ -324,7 +322,7 @@ Two workers can read from each other when their engines state the same cache ide
 TokenSpeed engines do when they run the same model, weights and KV layout.
 A pair's prefill can read from a decode worker, the only worker that caches the replies it wrote.
 The workers of an `InferencePool` read from each other alone.
-So do the workers of each side of a [`shadow`](policy-spec.md#a-shadow).
+So do the workers of each side of a [`shadow`](policy-spec.md#a-shadow), and of each set that `smg.ai/shadow` names.
 
 The gateway finds a holder by the workers' cache events.
 So a worker that takes part streams its events even under a profile that reads none.

@@ -140,8 +140,8 @@ pub(crate) fn scratch_capacity() -> usize {
 pub(crate) fn with_packed<T>(ids: &[u32], read: impl FnOnce(&[u8]) -> T) -> T {
     PACKED.with(|packed| {
         let mut packed = packed.borrow_mut();
-        pack_ids(ids, &mut packed);
-        let out = read(&packed);
+        let written = pack_ids(ids, &mut packed);
+        let out = read(&packed[..written]);
         if packed.capacity() > SCRATCH_CAP {
             *packed = Vec::new();
         }
@@ -159,21 +159,20 @@ fn string_field_len(tag: u32, value: &str) -> usize {
 
 const PAIRED_FROM: usize = 8;
 
-fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
+fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) -> usize {
     let narrow = if ids.len() < PAIRED_FROM {
         pack_narrow::<false>(ids, packed)
     } else {
         pack_narrow::<true>(ids, packed)
     };
-    if narrow {
-        return;
+    if let Some(written) = narrow {
+        return written;
     }
     let len: usize = ids
         .iter()
         .map(|&id| encoded_len_varint(u64::from(id)))
         .sum();
-    packed.clear();
-    packed.resize(len, 0);
+    packed.resize(packed.len().max(len), 0);
     let mut at = 0;
     for &id in ids {
         let mut value = id;
@@ -186,19 +185,19 @@ fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
         at += 1;
     }
     debug_assert_eq!(at, len);
+    len
 }
 
-/// Return `false` without changing `packed` if any id needs more than three bytes.
+/// Return `None` without changing `packed` if any id needs more than three bytes.
 /// The spare byte lets the last four-byte write fit even when every id needs three.
 #[inline]
-fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
+fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> Option<usize> {
     if ids.iter().fold(0, |all, &id| all | id) >= 1 << 21 {
-        return false;
+        return None;
     }
     let room = ids.len() * 3 + 1;
-    packed.clear();
-    packed.resize(room, 0);
-    let mut out = packed.as_mut_slice();
+    packed.resize(packed.len().max(room), 0);
+    let mut out = &mut packed[..room];
     let word_of = |id: u32| {
         let width = 1 + usize::from(id >= 1 << 7) + usize::from(id >= 1 << 14);
         let spread = id + (id & !0x7f);
@@ -225,8 +224,7 @@ fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
         out = &mut std::mem::take(&mut out)[width..];
     }
     let spare = out.len();
-    packed.truncate(room - spare);
-    true
+    Some(room - spare)
 }
 
 /// The caller must strip `text` and `ids` from `message` and supply their wire tags.
@@ -269,11 +267,12 @@ fn encode_prompt_request<R: Message, P: Message, B: ReserveBuf>(
     let prompt_rest = prompt.message.encoded_len();
     PACKED.with(|packed| {
         let mut packed = packed.borrow_mut();
-        pack_ids(prompt.ids, &mut packed);
-        let ids_field = if packed.is_empty() {
+        let written = pack_ids(prompt.ids, &mut packed);
+        let packed_ids = &packed[..written];
+        let ids_field = if packed_ids.is_empty() {
             0
         } else {
-            key_len(prompt.ids_tag) + encoded_len_varint(packed.len() as u64) + packed.len()
+            key_len(prompt.ids_tag) + encoded_len_varint(written as u64) + written
         };
         let prompt_len = text_field + ids_field + prompt_rest;
         let prompt_field = key_len(PROMPT_TAG) + encoded_len_varint(prompt_len as u64) + prompt_len;
@@ -283,9 +282,9 @@ fn encode_prompt_request<R: Message, P: Message, B: ReserveBuf>(
         encode_varint(prompt_len as u64, buf);
         if prompt.text_tag < prompt.ids_tag {
             put_string(prompt.text_tag, prompt.text, buf);
-            put_ids(prompt.ids_tag, &packed, buf);
+            put_ids(prompt.ids_tag, packed_ids, buf);
         } else {
-            put_ids(prompt.ids_tag, &packed, buf);
+            put_ids(prompt.ids_tag, packed_ids, buf);
             put_string(prompt.text_tag, prompt.text, buf);
         }
         if packed.capacity() > SCRATCH_CAP {
@@ -807,8 +806,8 @@ mod tests {
         let mut packed = Vec::new();
         let mut bytes = 0;
         for _ in 0..loops {
-            pack_ids(std::hint::black_box(&ids), &mut packed);
-            bytes += std::hint::black_box(&packed).len();
+            let written = pack_ids(std::hint::black_box(&ids), &mut packed);
+            bytes += std::hint::black_box(&packed[..written]).len();
         }
         let len: usize = ids
             .iter()
@@ -1442,3 +1441,6 @@ mod tests {
         .expect("the cap pins hold");
     }
 }
+
+#[cfg(test)]
+mod packed_scratch_tests;

@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, PoisonError,
+    },
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -37,7 +40,7 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use smg_external_router::spec_for_provider;
-use smg_grand_central::engine::{LentList, Phase};
+use smg_grand_central::engine::{LentList, ModelLists, Phase};
 use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
@@ -45,7 +48,7 @@ use crate::{
     app_context::AppContext,
     config::{HistoryBackend, RoutingMode},
     middleware::TenantRequestMeta,
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, SinglePoolHolds},
     routers::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
@@ -110,6 +113,8 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
     },
 ];
 
+const HTTP_PD_FAMILY: usize = 2;
+const GRPC_REGULAR_FAMILY: usize = 3;
 const HTTP_REGULAR_FAMILY: usize = 4;
 
 /// `router` is `None` while the id names a router that is not mounted.
@@ -122,6 +127,8 @@ pub struct Gateway {
     worker_registry: Arc<WorkerRegistry>,
     routers: ArcSwap<HashMap<RouterId, Arc<dyn RouterTrait>>>,
     family_routers: ArcSwap<[Option<Arc<dyn RouterTrait>>; ROUTER_FAMILIES.len()]>,
+    /// Bit `i` is set once `ROUTER_FAMILIES[i]` has registered.
+    mounted_families: Arc<AtomicU8>,
     default_router: ArcSwapOption<DefaultRouter>,
     /// Serializes `register_router` and `set_default_router`: interleaved, they could leave the
     /// default without a mounted router. Requests never take it.
@@ -141,6 +148,7 @@ impl Gateway {
             worker_registry,
             routers: ArcSwap::from_pointee(HashMap::new()),
             family_routers: ArcSwap::from_pointee(std::array::from_fn(|_| None)),
+            mounted_families: Arc::new(AtomicU8::new(0)),
             default_router: ArcSwapOption::empty(),
             mounts: Mutex::new(()),
             enable_igw: false,
@@ -153,6 +161,7 @@ impl Gateway {
     /// for routing keys and placement.
     pub fn with_policies(mut self, policies: Arc<PolicyRegistry>) -> Self {
         self.policies = Some(policies);
+        self.sync_single_pool_holds();
         self
     }
 
@@ -223,6 +232,7 @@ impl Gateway {
         if gateway.router_count() == 0 {
             return Err("No routers could be initialized".to_string());
         }
+        gateway.hand_lists();
         Ok(gateway)
     }
 
@@ -273,6 +283,9 @@ impl Gateway {
                 next[index] = Some(Arc::clone(&router));
                 next
             });
+            self.mounted_families
+                .fetch_or(1 << index, Ordering::Release);
+            self.sync_single_pool_holds();
         }
 
         match &*self.default_router.load() {
@@ -298,6 +311,34 @@ impl Gateway {
 
     pub fn router_count(&self) -> usize {
         self.routers.load().len()
+    }
+
+    fn sync_single_pool_holds(&self) {
+        if let Some(policies) = self.policies.as_deref() {
+            let mounted = self.mounted_families.load(Ordering::Acquire);
+            let regular = mounted & ((1 << HTTP_REGULAR_FAMILY) | (1 << GRPC_REGULAR_FAMILY));
+            let single = regular | (mounted & (1 << HTTP_PD_FAMILY));
+            policies
+                .single_pool_holds()
+                .set_enabled(regular != 0 && single.count_ones() >= 2);
+        }
+    }
+
+    pub(crate) fn hand_lists(&self) {
+        self.sync_single_pool_holds();
+        if let Some(engine) = self.policies.as_deref().and_then(|p| p.engine()) {
+            engine.set_lists(self.single_lists());
+        }
+    }
+
+    pub(crate) fn single_lists(&self) -> Arc<dyn ModelLists> {
+        Arc::new(SingleLists(
+            Arc::clone(&self.worker_registry),
+            Arc::clone(&self.mounted_families),
+            self.policies
+                .as_deref()
+                .map(|p| Arc::clone(p.single_pool_holds())),
+        ))
     }
 
     fn family_weights(
@@ -1637,6 +1678,55 @@ impl std::fmt::Debug for Gateway {
             .field("enable_igw", &self.enable_igw)
             .field("workers_count", &self.worker_registry.get_all().len())
             .finish()
+    }
+}
+
+#[derive(Debug)]
+struct SingleLists(
+    Arc<WorkerRegistry>,
+    Arc<AtomicU8>,
+    Option<Arc<SinglePoolHolds>>,
+);
+
+impl ModelLists for SingleLists {
+    // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
+    fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
+
+    fn hands_pools(&self) -> bool {
+        let mounted = self.1.load(Ordering::Acquire);
+        let has = |family: usize| mounted & (1 << family) != 0;
+        has(HTTP_REGULAR_FAMILY) || has(GRPC_REGULAR_FAMILY)
+    }
+
+    fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
+        let mounted = self.1.load(Ordering::Acquire);
+        let has = |family: usize| mounted & (1 << family) != 0;
+        if !has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY) {
+            return;
+        }
+        let snapshot = self.0.get_canonical_routing_snapshot(model);
+        if snapshot.is_empty() || !snapshot.pool(RoutingPool::External).is_empty() {
+            return;
+        }
+        if has(HTTP_PD_FAMILY) && !snapshot.pool(RoutingPool::HttpPrefill).is_empty() {
+            return;
+        }
+        let http = has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();
+        let grpc =
+            has(GRPC_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty();
+        let pool = match (http, grpc) {
+            (true, false) => RoutingPool::HttpRegular,
+            (false, true) => RoutingPool::GrpcPipelineRegular,
+            _ => return,
+        };
+        if self
+            .2
+            .as_ref()
+            .is_some_and(|holds| holds.has_other(model, pool))
+        {
+            return;
+        }
+        hand(Phase::Single, &[snapshot.lent(pool)]);
     }
 }
 

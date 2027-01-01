@@ -84,6 +84,18 @@ pub(crate) fn holding_engine(
     engine_under(registry, &holding_spec(wait_ms, pair))
 }
 
+/// A registry whose engine places by the document the gateway writes for `settings`.
+pub(crate) fn placing_by(settings: &RouterConfig, registry: &WorkerRegistry) -> PolicyRegistry {
+    let policies = PolicyRegistry::for_engine(
+        settings.policy.clone(),
+        settings.routing_key_override.clone(),
+    );
+    let document = settings.unreported().policy_document();
+    let document = document.expect("the settings' document");
+    tests::lending_engine_on(&policies, &document, registry);
+    policies
+}
+
 pub(crate) fn engine_under(
     registry: &Arc<WorkerRegistry>,
     document: &PolicySpec,
@@ -662,6 +674,21 @@ async fn a_request_read_before_a_reload_counts_against_the_star() {
     );
     assert!(hold.waits(), "the request takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut to the star's cap is counted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitted_tenants_lets_interactive_and_system_pass_unheld_above_band_zero() {
+    let mut spec = holding_spec(60_000, false);
+    spec.tenants.clear();
+    let (registry, policies) = single_under(&spec);
+    let _first = ask(&registry, &policies, None).expect("the load limit has room");
+    for class in ["interactive", "system"] {
+        let hold = RequestHold::default();
+        let placed = ask_in_class(&registry, &policies, "", class, Some(&hold));
+        assert!(placed.is_ok(), "{class} stays above band 0 without tenants");
+        assert!(!hold.waits(), "{class} takes no ticket");
+    }
+    assert_eq!(cuts(&policies), 0, "no priority cut when tenants omitted");
 }
 
 fn ask_pair_as(

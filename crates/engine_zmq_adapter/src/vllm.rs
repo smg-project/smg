@@ -11,6 +11,7 @@ use engine_zmq_client::{
     codec::{decode_value, dtype::ModelDtype, OpaqueValue},
     connector::EngineCoreStream,
     protocol::vllm::{
+        kv_transfer_json_has_remote_prefill,
         logprobs::TokenLogprob,
         multimodal::MmFeatures,
         output::{
@@ -81,6 +82,15 @@ fn shape_prompt_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::To
     top
 }
 
+/// Per-choice timestamps in seconds on EngineCore's monotonic clock.
+#[derive(Debug, Default)]
+pub struct VllmEngineTiming {
+    pub queued: Option<f64>,
+    pub scheduled: Option<f64>,
+    pub first_token: Option<f64>,
+    pub last_token: Option<f64>,
+}
+
 /// Streaming generate output for one vLLM EngineCore sub-request: chunks, then a complete, as
 /// vLLM-proto `GenerateResponse`s tagged with this sub's choice `index`.
 pub struct VllmGenerateStream {
@@ -94,7 +104,7 @@ pub struct VllmGenerateStream {
     /// Held back when the finish tick also carried new tokens: streaming frontends decode
     /// text/logprobs from chunks only, so the tick's delta goes out as a `Chunk` first.
     pending: Option<vllm::GenerateResponse>,
-    scheduled_at: Option<f64>,
+    timing: VllmEngineTiming,
     prefill_sample: Option<(u32, f64, f64)>,
     prefill_sampled: bool,
     prefill_preempted: bool,
@@ -121,7 +131,7 @@ impl VllmGenerateStream {
             first_prompt_token,
             input_logprobs_emitted: false,
             pending: None,
-            scheduled_at: None,
+            timing: VllmEngineTiming::default(),
             prefill_sample: None,
             prefill_sampled: false,
             prefill_preempted: false,
@@ -131,6 +141,11 @@ impl VllmGenerateStream {
     /// Initial queueing is excluded; preempted requests have no reliable interval.
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         self.prefill_sample.take()
+    }
+
+    /// The choice's timing, including the most recent engine output.
+    pub fn timing(&self) -> &VllmEngineTiming {
+        &self.timing
     }
 
     /// The choice `index` stamped on this stream's responses.
@@ -233,11 +248,11 @@ impl MappedGenerateStream for VllmGenerateStream {
     ) -> Result<vllm::GenerateResponse, tonic::Status> {
         for event in output.events.iter().flatten() {
             match event.r#type {
-                EngineCoreEventType::Scheduled if self.scheduled_at.is_none() => {
-                    self.scheduled_at = Some(event.timestamp);
+                EngineCoreEventType::Queued => self.timing.queued = Some(event.timestamp),
+                EngineCoreEventType::Scheduled => {
+                    self.timing.scheduled.get_or_insert(event.timestamp);
                 }
                 EngineCoreEventType::Preempted => self.prefill_preempted = true,
-                _ => {}
             }
         }
         if !self.prefill_sampled {
@@ -250,7 +265,8 @@ impl MappedGenerateStream for VllmGenerateStream {
                     )
                 {
                     self.prefill_sample = self
-                        .scheduled_at
+                        .timing
+                        .scheduled
                         .zip(output.batch_timestamp)
                         .map(|(start, end)| (stats.num_computed_tokens, start, end));
                 }
@@ -263,6 +279,13 @@ impl MappedGenerateStream for VllmGenerateStream {
             state.cached_tokens = stats.num_cached_tokens;
         }
         let token_ids = output.new_token_ids;
+        if !token_ids.is_empty() {
+            // A missing first timestamp must not be replaced by a later token's time.
+            if state.completion_tokens == 0 {
+                self.timing.first_token = output.batch_timestamp;
+            }
+            self.timing.last_token = output.batch_timestamp;
+        }
         state.completion_tokens += token_ids.len() as u32;
         state.output_ids.extend(token_ids.iter().copied());
 
@@ -890,16 +913,22 @@ pub(crate) fn kv_transfer_params(
     Ok(None)
 }
 
+/// Whether `req`'s sampling parameters can reuse pulled remote-prefill KV (`n <= 1` and no
+/// `prompt_logprobs`).
+pub fn allows_remote_prefill(req: &vllm::GenerateRequest) -> bool {
+    !req.sampling_params
+        .as_ref()
+        .is_some_and(|sp| sp.n > 1 || sp.prompt_logprobs.is_some())
+}
+
 /// The legacy typed host/port pair alone is no claim: vLLM's PD connectors pull only on
-/// `do_remote_prefill`, so an engine handed the pair alone computes the prompt itself.
-pub(crate) fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
-    if req.sampling_params.as_ref().map_or(1, |sp| sp.n) > 1 {
-        return false;
-    }
-    matches!(
-        kv_transfer_params(req),
-        Ok(Some(params)) if params.get("do_remote_prefill") == Some(&serde_json::Value::Bool(true))
-    )
+/// `do_remote_prefill`, and `n > 1` or `prompt_logprobs` computes the full prompt locally.
+pub fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
+    allows_remote_prefill(req)
+        && req
+            .kv_transfer_params_json
+            .as_deref()
+            .is_some_and(kv_transfer_json_has_remote_prefill)
 }
 
 const DO_REMOTE_PREFILL_CONNECTORS: [&str; 3] =
@@ -908,6 +937,12 @@ const DO_REMOTE_PREFILL_CONNECTORS: [&str; 3] =
 pub(crate) fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
     matches!(kv_role, "kv_consumer" | "kv_both")
         && DO_REMOTE_PREFILL_CONNECTORS.contains(&kv_connector)
+}
+
+/// Whether an engine can pull on `do_remote_prefill` (includes `MultiConnector` wrappers).
+pub fn may_pull_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
+    pulls_on_do_remote_prefill(kv_connector, kv_role)
+        || (kv_connector == "MultiConnector" && matches!(kv_role, "kv_consumer" | "kv_both"))
 }
 
 pub(crate) fn ec_transfer_params(
@@ -1210,11 +1245,13 @@ impl VocabBounds {
 
 /// The engine indexes the embedding table and logits with these ids, so one out-of-range id is a
 /// CUDA illegal-address fault that takes down every DP rank of the engine.
+/// `handoff_tail` loosens bounds only when `remote_prefill` ([`consumes_remote_prefill`]) holds.
 pub(crate) fn validate_token_ids(
     req: &vllm::GenerateRequest,
     embed_positions: &[Range<usize>],
     bounds: VocabBounds,
     handoff_tail: Option<NonZeroUsize>,
+    remote_prefill: bool,
 ) -> Result<(), String> {
     let sampling = req.sampling_params.as_ref();
     if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &req.input {
@@ -1222,7 +1259,7 @@ pub(crate) fn validate_token_ids(
         let scores_prompt = sampling.is_some_and(|sp| sp.prompt_logprobs.is_some());
         // A pulled prefix takes no embedding row; with `prompt_logprobs` vLLM skips the prefix
         // cache and computes the whole prompt locally, so the ordinary bounds hold.
-        let tail = handoff_tail.filter(|_| !scores_prompt && consumes_remote_prefill(req));
+        let tail = handoff_tail.filter(|_| remote_prefill && !scores_prompt);
         let text_bound = if tail.is_some() {
             bounds.outer
         } else {

@@ -506,6 +506,52 @@ fn a_fetch_failure_in_the_connectors_words_is_read_without_the_trailer() {
     assert_eq!(decode.breaker_status(), Some(400));
 }
 
+#[tokio::test]
+async fn only_a_connection_that_failed_is_a_connection_failure() {
+    use std::time::Duration;
+
+    use smg_grpc_client::RequestDeadline;
+    use smg_worker::worker::GrpcPolicyRefusal;
+
+    use crate::routers::grpc::testing::{call_ended, call_refused, PeerEnd};
+
+    let deadline = RequestDeadline::after(Duration::from_secs(1));
+    let mut unsent = tonic::Status::unavailable("refused before the send");
+    unsent.set_source(std::sync::Arc::new(GrpcPolicyRefusal("a local policy")));
+    let mut zmq_lost = tonic::Status::unavailable("engine core dead");
+    zmq_lost.set_source(std::sync::Arc::new(engine_zmq_adapter::EngineLost));
+    assert!(zmq_lost.is_no_answer());
+    let zmq_full = tonic::Status::unavailable("engine input queue full");
+    assert!(!zmq_full.is_no_answer());
+    let reset = call_ended(PeerEnd::ResetsTheStream).await;
+    let goaway = call_ended(PeerEnd::RefusesByGoaway).await;
+    assert!(is_transport_failure(&reset), "{reset:?}");
+    assert!(is_transport_failure(&goaway), "{goaway:?}");
+    for (status, cause) in [
+        (call_ended(PeerEnd::Dies).await, Some("connection lost")),
+        (call_refused().await, Some("connect failed")),
+        (
+            smg_grpc_client::keep_alive_timeout_status(),
+            Some("keep-alive timeout"),
+        ),
+        (zmq_lost, Some("engine lost")),
+        (zmq_full, None),
+        (reset, None),
+        (goaway, None),
+        (unsent, None),
+        (deadline.status(), None),
+        (
+            tonic::Status::cancelled("the engine's server stopped"),
+            None,
+        ),
+        (tonic::Status::unavailable("Connection refused"), None),
+        (tonic::Status::unknown("transport error"), None),
+        (tonic::Status::internal("the engine failed"), None),
+    ] {
+        assert_eq!(status.connection_failure(), cause, "{status:?}");
+    }
+}
+
 #[test]
 fn an_engines_failure_text_is_logged_at_debug_only() {
     use crate::{

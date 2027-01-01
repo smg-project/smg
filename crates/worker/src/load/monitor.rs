@@ -122,6 +122,7 @@ use crate::{
         metadata::http_route_url,
         running_window::{StatedWindow, WindowAccumulator},
     },
+    labels::shadow_set,
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
@@ -187,13 +188,53 @@ impl RankLoads {
         }
     }
 
-    fn is_of(&self, worker: &dyn Worker) -> bool {
+    fn is_laid_by(&self, worker: &dyn Worker) -> bool {
         std::ptr::addr_eq(self.layer.as_ptr(), std::ptr::from_ref(worker))
+    }
+
+    fn is_of(&self, worker: &dyn Worker) -> bool {
+        self.is_laid_by(worker)
             || self.runtime.as_ref().is_some_and(|laid| {
                 worker
                     .runtime_state()
                     .is_some_and(|runtime| std::ptr::eq(laid.as_ptr(), Arc::as_ptr(&runtime)))
             })
+    }
+
+    fn matches_removal(
+        &self,
+        worker: &dyn Worker,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) -> bool {
+        self.is_of(worker)
+            && (self.is_laid_by(worker)
+                || !self.layer.upgrade().is_some_and(|owner| is_current(&owner)))
+    }
+
+    fn select_and_increment(
+        &mut self,
+        worker: &dyn Worker,
+        increment: isize,
+        width: Option<usize>,
+    ) -> Option<isize> {
+        let (&dp_rank, _) = self
+            .loads
+            .iter()
+            .filter(|(rank, _)| {
+                width.is_none_or(|width| usize::try_from(**rank).is_ok_and(|r| r < width))
+                    && worker
+                        .dp_rank()
+                        .is_none_or(|pinned| **rank == pinned as isize)
+            })
+            .min_by_key(|&(rank, load)| (*load, *rank))?;
+        if let Some(v) = self.loads.get_mut(&dp_rank) {
+            *v += increment;
+        }
+        Some(dp_rank)
+    }
+
+    fn remove_rank(&mut self, rank: isize) {
+        self.loads.remove(&rank);
     }
 }
 
@@ -211,14 +252,25 @@ impl WorkerLoadManager {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update_dp_loads(&self, loads: Vec<PolledRankLoads<'_>>) {
+        self.update_dp_loads_if(loads, |_| true);
+    }
+
+    pub(crate) fn update_dp_loads_if(
+        &self,
+        loads: Vec<PolledRankLoads<'_>>,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
         debug!(
             "WorkerLoadManager update_dp_loads map:{:?}",
             MaskedLoads(&loads)
         );
         let mut cached = self.dp_cached_loads.write();
         for (worker, loads) in loads {
-            cached.insert(worker.url().to_string(), RankLoads::laid_by(worker, loads));
+            if is_current(worker) {
+                cached.insert(worker.url().to_string(), RankLoads::laid_by(worker, loads));
+            }
         }
     }
 
@@ -241,29 +293,26 @@ impl WorkerLoadManager {
         width: Option<usize>,
     ) -> Option<isize> {
         let mut cached = self.dp_cached_loads.write();
-        let loads = &mut cached
+        cached
             .get_mut(worker.url())
             .filter(|laid| laid.is_of(worker))?
-            .loads;
-        let (&dp_rank, _) = loads
-            .iter()
-            .filter(|(rank, _)| {
-                width.is_none_or(|width| usize::try_from(**rank).is_ok_and(|r| r < width))
-                    && worker
-                        .dp_rank()
-                        .is_none_or(|pinned| **rank == pinned as isize)
-            })
-            .min_by_key(|&(rank, load)| (*load, *rank))?;
-        if let Some(v) = loads.get_mut(&dp_rank) {
-            *v += increment;
-        }
-        Some(dp_rank)
+            .select_and_increment(worker, increment, width)
     }
 
-    pub(crate) fn remove_workers(&self, urls: &[String]) {
+    pub(crate) fn remove_workers_for(
+        &self,
+        workers: &[&Arc<dyn Worker>],
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
         let mut cached = self.dp_cached_loads.write();
-        for url in urls {
-            cached.remove(url);
+        for worker in workers {
+            let url = worker.url();
+            if cached
+                .get(url)
+                .is_some_and(|laid| laid.matches_removal(worker.as_ref(), &is_current))
+            {
+                cached.remove(url);
+            }
         }
     }
 
@@ -272,12 +321,37 @@ impl WorkerLoadManager {
         self.dp_cached_loads.write().remove(url);
     }
 
-    fn remove_rank(&self, url: &str, rank: usize) {
+    pub(crate) fn remove_worker_for(
+        &self,
+        worker: &dyn Worker,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
+        let url = worker.url();
+        let mut cached = self.dp_cached_loads.write();
+        if cached
+            .get(url)
+            .is_some_and(|laid| laid.matches_removal(worker, &is_current))
+        {
+            cached.remove(url);
+        }
+    }
+
+    pub(crate) fn remove_rank_for(
+        &self,
+        worker: &dyn Worker,
+        rank: usize,
+        is_current: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) {
         let Ok(rank) = isize::try_from(rank) else {
             return;
         };
-        if let Some(laid) = self.dp_cached_loads.write().get_mut(url) {
-            laid.loads.remove(&rank);
+        if let Some(laid) = self
+            .dp_cached_loads
+            .write()
+            .get_mut(worker.url())
+            .filter(|laid| laid.matches_removal(worker, &is_current))
+        {
+            laid.remove_rank(rank);
         }
     }
 
@@ -1581,6 +1655,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut fresh = record.snapshot();
         fresh.dp_rank = dp_rank;
         fresh.sampled_at = Some(sampled_at);
+        if !alone {
+            fresh.prefill_pending_tokens = None;
+        }
         let dropped = record.values_sent().saturating_sub(fresh.values.len());
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
@@ -1606,7 +1683,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     || self
                         .classic
                         .as_ref()
-                        .is_some_and(|c| c.newer_receipt(url, dp_rank, stamp)) =>
+                        .is_some_and(|c| c.newer_receipt(worker, dp_rank, stamp)) =>
             {
                 return;
             }
@@ -1645,7 +1722,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     };
                     if file.restart_at(next, dp_rank, reset_width) {
                         if let Some(classic) = &self.classic {
-                            classic.retain_receipts(url, &file.report, ranks.unwrap_or(0));
+                            classic.retain_receipts(worker, &file.report, ranks.unwrap_or(0));
                         }
                     }
                 }
@@ -1795,9 +1872,11 @@ impl<G: Generation> WorkerMonitor<G> {
         else {
             return PollMode::Poll;
         };
-        if self.classic.as_ref().is_some_and(|c| {
-            c.missing_receipt(worker.url(), &file.report, file.rank_set().unwrap_or(0))
-        }) {
+        if self
+            .classic
+            .as_ref()
+            .is_some_and(|c| c.missing_receipt(worker, &file.report, file.rank_set().unwrap_or(0)))
+        {
             return PollMode::Fallback;
         }
         let advertised = file.advertised_pushed_dp_ranks();
@@ -1824,10 +1903,10 @@ impl<G: Generation> WorkerMonitor<G> {
             .is_some_and(|classic| classic.has_receipt(url, rank))
     }
 
-    fn receipts_since(&self, url: &str, since: PollStamp) -> u64 {
+    fn receipts_since(&self, worker: &Arc<dyn Worker>, since: PollStamp) -> u64 {
         self.classic
             .as_ref()
-            .map_or(0, |c| c.receipts_since(url, since))
+            .map_or(0, |c| c.receipts_since(worker, since))
     }
 
     fn note_polled_width(
@@ -1961,8 +2040,13 @@ impl<G: Generation> WorkerMonitor<G> {
     ) -> MergedPoll {
         let mut local = PolledRanks::default();
         if let Some(classic) = &self.classic {
-            let url = file.pusher.url();
-            classic.merge(url, load, Some(&file.report), (version, asked), &mut local);
+            classic.merge(
+                &file.pusher,
+                load,
+                Some(&file.report),
+                (version, asked),
+                &mut local,
+            );
         }
         let width = PolledWidth::of(&file.pusher, load, (version, asked));
         let stale_version = file.samples.iter().any(|sample| {
@@ -2101,7 +2185,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if !stale_version {
-            let newer = self.receipts_since(file.pusher.url(), (version, asked));
+            let newer = self.receipts_since(&file.pusher, (version, asked));
             file.restore_polled(
                 load,
                 ((version, asked), received),
@@ -2114,7 +2198,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let report = &mut file.report;
         if departed || authoritative {
             if let Some(classic) = &self.classic {
-                classic.retain_receipts(file.pusher.url(), report, keep);
+                classic.retain_receipts(&file.pusher, report, keep);
             }
         }
         if pushed > 0 {
@@ -2256,7 +2340,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 let file = reports.get(worker.url()).filter(|f| f.pushed_by(worker));
                 if let (Some(file), Some(load)) = (file, response.as_ref()) {
-                    let newer = self.receipts_since(worker.url(), (answer.version, answer.asked));
+                    let newer = self.receipts_since(worker, (answer.version, answer.asked));
                     if file.overrules(load, (answer.version, answer.asked), newer) {
                         return false;
                     }
@@ -2750,7 +2834,7 @@ impl<G: Generation> WorkerMonitor<G> {
         for mut task in ending {
             ended(&mut task).await;
         }
-        for worker in self.worker_registry.global_generation().members().iter() {
+        for worker in self.worker_registry.get_all() {
             if let Some(state) = worker.runtime_state() {
                 state.forget_load_records();
             }
@@ -3643,7 +3727,7 @@ fn polled_engines(polled: &[Arc<dyn Worker>]) -> Vec<Vec<Arc<dyn Worker>>> {
     let mut engines: Vec<Vec<Arc<dyn Worker>>> = Vec::with_capacity(polled.len());
     let mut by_address: HashMap<&str, usize> = HashMap::new();
     for worker in polled {
-        if worker.dp_rank().is_some() {
+        if engine_of(worker.as_ref()).0 {
             if let Some(&engine) = by_address.get(worker.base_url()) {
                 engines[engine].push(Arc::clone(worker));
                 continue;
@@ -3764,7 +3848,10 @@ pub(super) const KEPT_REPORT_LIFE: Duration =
     Duration::from_secs(10 * LOAD_POLL_DEADLINE.as_secs());
 
 fn sweep_liveness_once<G: Generation>(registry: &WorkerRegistry<G>) {
-    for worker in registry.global_generation().members().iter() {
+    let fleet = registry.global_generation();
+    let mut shadows = registry.get_all();
+    shadows.retain(|worker| shadow_set(worker.as_ref()).is_some());
+    for worker in fleet.members().iter().chain(&shadows) {
         registry.with_current_worker(worker, || liveness::sweep(worker));
     }
 }
@@ -3960,11 +4047,11 @@ impl Drop for FetchClaims {
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
 /// address of a data-parallel engine for each of its rank workers, and a
-/// worker's own URL otherwise.
+/// worker's own URL otherwise. A gRPC rank is asked alone, over the connection it holds.
 fn engine_of(worker: &dyn Worker) -> (bool, &str) {
     match worker.dp_rank() {
-        Some(_) => (true, worker.base_url()),
-        None => (false, worker.url()),
+        Some(_) if *worker.connection_mode() != ConnectionMode::Grpc => (true, worker.base_url()),
+        _ => (false, worker.url()),
     }
 }
 
@@ -4133,16 +4220,16 @@ async fn poll_group<G: Generation>(
     // A retired handle still in `model_index` mid-replace shares its runtime with its successor, so
     // poll only current, Ready workers.
     let listed = || -> Vec<Arc<dyn Worker>> {
-        monitor
-            .worker_registry
-            .get_workers_filtered(
-                Some(&group_key.model_id),
-                Some(group_key.worker_type),
-                Some(group_key.connection_mode),
-                None,
-                false,
-            )
-            .into_iter()
+        let (registry, model) = (&monitor.worker_registry, &group_key.model_id);
+        let (kind, wire) = (group_key.worker_type, group_key.connection_mode);
+        let live = registry.get_workers_filtered(Some(model), Some(kind), Some(wire), None, false);
+        // The model's shadow workers are in no list of it, and their copies are placed by load too.
+        let sets = registry.shadow_sets(model);
+        let sets = sets.iter().flat_map(|sets| sets.values());
+        let shadows = sets.flat_map(|set| set.members().to_vec());
+        let shadows = shadows.filter(|w| *w.worker_type() == kind && *w.connection_mode() == wire);
+        live.into_iter()
+            .chain(shadows)
             .filter(|w| {
                 monitor.load_state.is_current_incarnation(w) && monitor.sink.polls(w.as_ref())
             })
@@ -5080,8 +5167,11 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("an HTTP worker connects no engine".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+            use crate::worker::EngineConnectError;
+            Err(EngineConnectError::not_dialed(
+                "an HTTP worker connects no engine",
+            ))
         }
 
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -5622,7 +5712,7 @@ mod native_loads_tests {
                 &self,
                 _base_url: &str,
                 _runtime: RuntimeType,
-            ) -> Result<Arc<dyn EngineConnection>, String> {
+            ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
                 if !self.connect_delay.is_zero() {
                     tokio::time::sleep(self.connect_delay).await;
                 }
@@ -5794,7 +5884,7 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             std::future::pending().await
         }
 
@@ -6030,7 +6120,7 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             let _in_flight = InFlight(self);
             std::future::pending().await
         }
@@ -6316,6 +6406,33 @@ mod native_loads_tests {
         fn polls(&self, worker: &dyn Worker) -> bool {
             worker.url() != self.0
         }
+    }
+
+    #[tokio::test]
+    async fn a_shadow_worker_is_asked_for_its_load_as_a_live_one_is() {
+        let live = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+        let shadow = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
+        registry.register(gauge_worker(&live.url)).unwrap();
+        let labelled = BasicWorkerBuilder::new(&shadow.url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("a"))
+            .label(crate::labels::SHADOW_LABEL, "new")
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            });
+        registry.register(Arc::new(labelled.build())).unwrap();
+        let key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        let loads = monitor.load_state.snapshot();
+        assert!(loads.get(&live.url).is_some() && loads.get(&shadow.url).is_some());
     }
 
     #[tokio::test]
@@ -12879,7 +12996,7 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
         }
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

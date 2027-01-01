@@ -15,17 +15,19 @@ use smg_grand_central::{
 use smg_worker::test_support::{no_health_check, RefusedAddress};
 
 use super::{
-    tests::{plain_worker, streamed_request, streaming_router},
+    tests::{plain_worker, streamed_request, streaming_router_with_registry},
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
-    routers::{common::placement::tests::engine_on, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::placement::tests::{engine_on, engine_registry},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
 #[derive(Clone, Copy, Debug)]
-enum Path {
+pub(super) enum Path {
     Typed,
     Streamed,
     Transcription,
@@ -35,7 +37,7 @@ enum Path {
     clippy::disallowed_methods,
     reason = "the worker serves for the length of the test"
 )]
-async fn answering_worker() -> String {
+pub(super) async fn answering_worker() -> String {
     let app =
         axum::Router::new().fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -49,7 +51,8 @@ async fn answering_worker() -> String {
 }
 
 fn under_no_session(worker: BasicWorker) -> (Router, LinkKeeper, RefusedAddress) {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let policies = &router.policy_registry;
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     engine_on(policies, AppliedSpec::validate(&document).expect("valid"));
@@ -71,7 +74,7 @@ fn counted(router: &Router) -> u64 {
     count.map_or(0, |count| count.parse().expect("a count"))
 }
 
-async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
+pub(super) async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
     match path {
         Path::Typed => {
             let tenant = TenantRequestMeta::new(TenantKey::new("tenant"));

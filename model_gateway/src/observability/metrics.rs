@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Duration,
 };
 
@@ -11,17 +11,19 @@ use llm_tokenizer::{
     cache::{cache_activity_stats, CacheActivityStats},
     decode_activity_stats, encode_fallbacks, encode_path_loads,
 };
-use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+use metrics::{
+    counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram, Label,
+};
 use metrics_exporter_prometheus::{
     DistributionBuilder, Matcher, PrometheusBuilder, PrometheusHandle,
 };
 use metrics_util::parse_quantiles;
 use parking_lot::Mutex;
-use smg_external_router::metrics::Metrics as RouterMetrics;
 pub use smg_external_router::metrics::{
     bool_to_static_str, error_reason_from_status, intern_model_label, intern_tool_label,
     metrics_labels, STREAMING_FALSE, STREAMING_TRUE,
 };
+use smg_external_router::metrics::{BoundedLabels, Metrics as RouterMetrics};
 use smg_grand_central::engine::{
     DecisionEngine, InProcess, ShadowKind, ShadowSide, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
@@ -34,6 +36,7 @@ use smg_worker::metrics::{
         KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
+use tracing::debug;
 
 use crate::{
     config::{ConfigError, ConfigResult},
@@ -641,6 +644,10 @@ pub(crate) fn init_metrics() {
         "smg_admission_inflight",
         "Requests currently holding an admission token"
     );
+    describe_gauge!(
+        "smg_admission_inflight_limit",
+        "Current maximum standing concurrent requests allowed at admission (0 when disabled; omitted under the priority scheduler)"
+    );
 
     describe_counter!(
         "smg_router_requests_total",
@@ -916,6 +923,14 @@ pub(crate) fn init_metrics() {
          the profile is asked beside (single, prefill, decode, decode-again) and by kind \
          (agreed, other-target, other-outcome, skipped); a decision that panicked is not counted"
     );
+    describe_counter!(
+        "smg_mirror_dropped_total",
+        "Copies of a `shadow` that were not sent, ended early, or skipped as oversized, by the \
+         binding's place from 0 and by reason"
+    );
+    describe_counter!("smg_mirror_answers_total", "Copied answers by side");
+    describe_histogram!("smg_mirror_first_token_seconds", "Copied first-token time");
+    describe_histogram!("smg_mirror_duration_seconds", "Copied generation time");
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
         "smg_cache_aware_match_ratio",
@@ -1290,6 +1305,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS.to_vec(),
         ),
         (
+            Matcher::Full("smg_mirror_first_token_seconds".into()),
+            TIME_TO_FIRST_TOKEN_BUCKETS.to_vec(),
+        ),
+        (
             canary_matcher,
             super::runtime_metrics::EVENT_LOOP_DELAY_BUCKETS.to_vec(),
         ),
@@ -1341,6 +1360,9 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
+    /// The ID on the answer's log line: over gRPC the one of its `grpc_execute` span, over HTTP the
+    /// request's own. `None` writes no line, as for a gRPC stream that ended without its token counts.
+    pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
@@ -1350,6 +1372,7 @@ pub struct StreamingMetricsParams<'a> {
     /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
     pub dispatch_wait_after_body: Option<Duration>,
     pub generation_duration: Duration,
+    /// `None` where it is not known. Then an `output_tokens` of 0 is left out too.
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: u64,
@@ -1597,6 +1620,11 @@ impl Metrics {
             || gauge!("smg_admission_inflight"),
             |inflight| inflight.decrement(1.0),
         );
+    }
+
+    /// Export the current standing-concurrency admission bound (`0` when disabled).
+    pub fn set_admission_inflight_limit(limit: usize) {
+        gauge!("smg_admission_inflight_limit").set(limit as f64);
     }
 
     /// Record one multimodal tensor sent over `path` ("inline"|"shm"|"remote") for `runtime`.
@@ -1885,6 +1913,7 @@ impl Metrics {
     /// a collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
+            request_id,
             router_type,
             backend_type,
             model_id,
@@ -1898,13 +1927,29 @@ impl Metrics {
             output_tokens,
             selection,
         } = params;
+        if let Some(request_id) = request_id {
+            debug!(
+                target: "smg::generation",
+                request_id,
+                model = model_id,
+                endpoint,
+                ttft_us = ttft.map(|ttft| ttft.as_micros() as u64),
+                duration_us = generation_duration.as_micros() as u64,
+                input_tokens,
+                cached_tokens,
+                output_tokens = (input_tokens.is_some() || output_tokens > 0).then_some(output_tokens),
+                "generation finished"
+            );
+        }
         if let (Some(class), Some(ttft)) = (selection, ttft) {
             Self::record_selection_first_token(model_id, class, ttft);
         }
 
         let tpot = ttft.and_then(|ttft| {
-            (output_tokens > 1)
-                .then(|| generation_duration.saturating_sub(ttft) / (output_tokens as u32 - 1))
+            let later_tokens = u32::try_from(output_tokens).ok()?.checked_sub(1)?;
+            generation_duration
+                .saturating_sub(ttft)
+                .checked_div(later_tokens)
         });
 
         let model = || intern_model_label(model_id);
@@ -2216,6 +2261,39 @@ impl Metrics {
     pub(crate) fn policy_spec_applied() {
         // Relaxed: the count orders no other memory, and a late reader only drops later.
         handles::SPECS_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn copied_labels((binding, set): (u32, &str)) -> Vec<Label> {
+        static SETS: LazyLock<BoundedLabels> = LazyLock::new(|| BoundedLabels::new(1024));
+        let binding = Label::new("binding", binding.min(15).to_string());
+        let set = (!set.is_empty()).then(|| Label::new("set", SETS.intern(set)));
+        std::iter::once(binding).chain(set).collect()
+    }
+
+    pub(crate) fn record_copy_dropped(of: (u32, &str), reason: &'static str) {
+        let mut labels = Self::copied_labels(of);
+        labels.push(Label::new("reason", reason));
+        counter!("smg_mirror_dropped_total", labels).increment(1);
+    }
+
+    pub(crate) fn record_mirror_answer(
+        model_id: &str,
+        of: (u32, &str),
+        side: &'static str,
+        (outcome, times): (&'static str, Option<(Option<Duration>, Duration)>),
+    ) {
+        let mut labels = vec![Label::new("model", intern_model_label(model_id))];
+        labels.extend(Self::copied_labels(of));
+        labels.push(Label::new("side", side));
+        let mut answers = labels.clone();
+        answers.push(Label::new("outcome", outcome));
+        counter!("smg_mirror_answers_total", answers).increment(1);
+        let Some((ttft, whole)) = times else { return };
+        let h = |n| histogram!(n, labels.clone());
+        h("smg_mirror_duration_seconds").record(whole.as_secs_f64());
+        if let Some(ttft) = ttft {
+            h("smg_mirror_first_token_seconds").record(ttft.as_secs_f64());
+        }
     }
 
     pub fn record_worker_error(

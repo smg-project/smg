@@ -2,11 +2,11 @@
 #![expect(clippy::print_stderr, reason = "integration tests: diagnostic output")]
 
 use std::{
-    io::Read,
-    net::{SocketAddr, TcpListener, TcpStream},
-    process::{Child, Command, ExitStatus, Stdio},
+    io::ErrorKind,
+    net::{SocketAddr, TcpStream},
+    process::{Command, ExitStatus},
     sync::{Mutex, MutexGuard, PoisonError},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -33,19 +33,10 @@ fn binary() -> String {
 
 const DECODE_MS: &str = "20";
 
-/// The tests run one at a time: each hands free ports to its own process,
-/// and two of them picking at once could pick the same port.
+/// The tests run one at a time: each hands free ports to its own process and
+/// checks tight drain-timing bounds, so keeping them serial avoids
+/// intra-process port collisions and CPU contention during drains.
 static SERIAL: Mutex<()> = Mutex::new(());
-
-fn free_ports() -> anyhow::Result<(u16, u16)> {
-    let first = TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
-    let second = TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
-    let port = |listener: &TcpListener| listener.local_addr().map(|addr| addr.port());
-    Ok((
-        port(&first).context("listener address")?,
-        port(&second).context("listener address")?,
-    ))
-}
 
 fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -53,8 +44,7 @@ fn addr(port: u16) -> SocketAddr {
 
 struct Mock {
     _serial: MutexGuard<'static, ()>,
-    child: Child,
-    stdout: JoinHandle<String>,
+    child: common::MockChild,
     grpc_port: u16,
     http_port: u16,
 }
@@ -62,58 +52,58 @@ struct Mock {
 impl Mock {
     fn start(extra: &[&str]) -> anyhow::Result<Self> {
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let (grpc_port, http_port) = free_ports()?;
-        let mut child = Command::new(binary())
-            .args(["--grpc-base-port", &grpc_port.to_string()])
-            .args(["--grpc-count", "1"])
-            .args(["--http-base-port", &http_port.to_string()])
-            .args(["--http-count", "1"])
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("spawn the mock worker")?;
-        let mut out = child.stdout.take().context("piped stdout")?;
-        let stdout = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = out.read_to_string(&mut text);
-            text
-        });
-        let mock = Self {
+        let (child, [grpc_port, http_port]) = common::start_mock_on_ports(
+            &binary(),
+            common::MAX_BIND_ATTEMPTS,
+            Duration::from_secs(20),
+            common::free_ports,
+            |&[g, h]| {
+                [
+                    "--grpc-base-port",
+                    &g.to_string(),
+                    "--grpc-count",
+                    "1",
+                    "--http-base-port",
+                    &h.to_string(),
+                    "--http-count",
+                    "1",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_string)
+                .collect()
+            },
+            |&[g, h]| {
+                TcpStream::connect_timeout(&addr(g), Duration::from_millis(200)).is_ok()
+                    && common::http_ok_sync(h, "/health")
+            },
+        )?;
+        Ok(Self {
             _serial: serial,
             child,
-            stdout,
             grpc_port,
             http_port,
-        };
-        for port in [grpc_port, http_port] {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)).is_err() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the mock worker did not listen on port {port} within 20 s"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-        Ok(mock)
+        })
     }
 
-    fn signal(&self, signal: &str) -> anyhow::Result<Instant> {
+    /// Stamp before and after `kill`: the mock starts its drain timer when the signal arrives,
+    /// between the two, so lower bounds measure from `before` and upper bounds from `after`.
+    fn signal(&self, signal: &str) -> anyhow::Result<(Instant, Instant)> {
+        let before = Instant::now();
         let status = Command::new("kill")
             .arg(format!("-{signal}"))
             .arg(self.child.id().to_string())
             .status()
             .context("run kill")?;
+        let after = Instant::now();
         assert!(status.success(), "kill -{signal} failed: {status}");
-        Ok(Instant::now())
+        Ok((before, after))
     }
 
     /// The wait blocks the calling thread, so a test with a client open on tokio uses the
     /// multi-thread flavor: the server closes a connection only after the client answers the
     /// graceful-shutdown PING, or the drain runs to the deadline.
-    fn exit(mut self, limit: Duration) -> anyhow::Result<(ExitStatus, Instant, String)> {
+    fn exit(self, limit: Duration) -> anyhow::Result<(ExitStatus, Instant, String)> {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             assert_eq!(
                 runtime.runtime_flavor(),
@@ -122,39 +112,31 @@ impl Mock {
                  runs on the multi-thread flavor so its client stays served"
             );
         }
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(status) = self.child.try_wait().context("try_wait")? {
-                let exited = Instant::now();
-                let log = self
-                    .stdout
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("the stdout reader panicked"))?;
-                return Ok((status, exited, log));
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                let log = self
-                    .stdout
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("the stdout reader panicked"))?;
-                anyhow::bail!("the mock worker did not exit within {limit:?}; log:\n{log}");
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        self.child.wait_exit(limit)
     }
 }
 
 fn assert_refuses_connections(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)).is_err() {
-            return;
-        }
+        let last = match TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
+            Ok(_) => "accepted".to_string(),
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::ConnectionReset
+                    ),
+                    "unexpected error probing port {port}: {e}"
+                );
+                e.to_string()
+            }
+        };
         assert!(
             Instant::now() < deadline,
-            "port {port} still accepted connections 3 s after the signal"
+            "port {port} did not return ConnectionRefused within 3 s after the signal \
+             (last probe: {last})"
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -205,7 +187,7 @@ async fn drain_generate(
 #[test]
 fn sigterm_with_nothing_in_flight_exits_zero_at_once() {
     let mock = Mock::start(&[]).expect("the mock worker starts");
-    let sent = mock.signal("TERM").expect("the signal is sent");
+    let (_, sent) = mock.signal("TERM").expect("the signal is sent");
     let (status, exited, log) = mock
         .exit(Duration::from_secs(10))
         .expect("the mock worker exits");
@@ -225,7 +207,7 @@ fn sigterm_with_nothing_in_flight_exits_zero_at_once() {
 #[test]
 fn sigint_is_handled_the_same_way() {
     let mock = Mock::start(&[]).expect("the mock worker starts");
-    let sent = mock.signal("INT").expect("the signal is sent");
+    let (_, sent) = mock.signal("INT").expect("the signal is sent");
     let (status, exited, log) = mock
         .exit(Duration::from_secs(10))
         .expect("the mock worker exits");
@@ -245,13 +227,14 @@ fn sigint_is_handled_the_same_way() {
 async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
     let mock = Mock::start(&["--engine", "realistic", "--decode-base-ms", DECODE_MS])
         .expect("the mock worker starts");
+    let tokens = 100u32;
 
     let client =
         TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{}", mock.grpc_port))
             .await
             .expect("connect to the gRPC worker");
     let mut grpc = client
-        .generate(generate_request("in-flight", 40))
+        .generate(generate_request("in-flight", tokens))
         .await
         .expect("generate");
     let first = grpc.next().await.expect("a first frame").expect("ok");
@@ -268,7 +251,7 @@ async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
             "model": "mock-model",
             "messages": [{"role": "user", "content": "hello"}],
             "stream": true,
-            "max_tokens": 40,
+            "max_tokens": tokens,
         }))
         .send()
         .await
@@ -279,7 +262,7 @@ async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
         String::from_utf8_lossy(&sse.next().await.expect("a first SSE chunk").expect("ok"))
             .into_owned();
 
-    let sent = mock.signal("TERM").expect("the signal is sent");
+    let (_, sent) = mock.signal("TERM").expect("the signal is sent");
     assert_refuses_connections(mock.grpc_port);
     assert_refuses_connections(mock.http_port);
 
@@ -300,7 +283,7 @@ async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
     );
     assert!(delivered.complete, "the gRPC stream ended with Complete");
     assert_eq!(
-        delivered.chunks, 40,
+        delivered.chunks, tokens as usize,
         "every token of the gRPC stream arrived"
     );
     while let Some(chunk) = sse.next().await {
@@ -348,15 +331,16 @@ async fn the_drain_deadline_bounds_the_exit() {
         .expect("generate");
     grpc.next().await.expect("a first frame").expect("ok");
 
-    let sent = mock.signal("TERM").expect("the signal is sent");
+    let (before, after) = mock.signal("TERM").expect("the signal is sent");
     let (status, exited, log) = mock
         .exit(Duration::from_secs(10))
         .expect("the mock worker exits");
     assert_eq!(status.code(), Some(0), "exit code; log:\n{log}");
-    let took = exited - sent;
+    let took_lo = exited - before;
+    let took_hi = exited - after;
     assert!(
-        took >= Duration::from_millis(500) && took < Duration::from_secs(4),
-        "the exit comes at the deadline: {took:?}"
+        took_lo >= Duration::from_millis(500) && took_hi < Duration::from_secs(4),
+        "the exit comes at the deadline: before={took_lo:?}, after={took_hi:?}"
     );
     assert!(
         log.contains("drain deadline of 0.5 s reached with 1 request(s) still in flight"),
@@ -395,7 +379,7 @@ async fn sigterm_ends_a_kv_event_subscription_held_open() {
         .expect("a first batch within 5 s");
     assert!(first.is_some(), "a subscription that ends by itself");
 
-    let sent = mock.signal("TERM").expect("the signal is sent");
+    let (_, sent) = mock.signal("TERM").expect("the signal is sent");
     let ended = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(batch) = events.next().await {
             if batch.is_err() {
@@ -435,17 +419,18 @@ async fn a_second_signal_during_the_drain_exits_at_once() {
         .expect("generate");
     grpc.next().await.expect("a first frame").expect("ok");
 
-    let first = mock.signal("TERM").expect("the signal is sent");
-    thread::sleep(Duration::from_millis(300));
     mock.signal("TERM").expect("the signal is sent");
+    // A refused port shows the first signal was taken, so the second cannot coalesce with it.
+    assert_refuses_connections(mock.grpc_port);
+    let (_, second) = mock.signal("TERM").expect("the signal is sent");
     let (status, exited, log) = mock
         .exit(Duration::from_secs(10))
         .expect("the mock worker exits");
     assert_eq!(status.code(), Some(0), "exit code; log:\n{log}");
     assert!(
-        exited - first < Duration::from_secs(2),
+        exited - second < Duration::from_secs(2),
         "the second signal cuts the drain short: {:?}",
-        exited - first
+        exited - second
     );
     assert!(
         log.contains("SIGTERM during the drain: exiting now with 1 request(s) in flight"),
@@ -522,7 +507,7 @@ async fn sigterm_puts_the_last_batch_of_a_drained_zmq_request_on_the_socket() {
     .await
     .expect("the rank reports one request running and one waiting within 8 s");
 
-    let sent = mock.signal("TERM").expect("the signal is sent");
+    let (_, sent) = mock.signal("TERM").expect("the signal is sent");
     // A refused port shows the drain's count was logged, before the abort below reaches the rank.
     assert_refuses_connections(mock.grpc_port);
     drop(abandoned);

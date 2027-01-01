@@ -1,11 +1,10 @@
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     observability::metrics::test_support::render_with_recorder,
     policies::PolicyRegistry,
     routers::common::{
         place_request::callers::limiting_tokens_on,
-        placement::tests::{heard_request, Heard},
+        placement::tests::{engine_registry, heard_request, placing, Heard},
     },
 };
 
@@ -713,7 +712,7 @@ fn last_heard(heard: &Heard) -> String {
 }
 
 fn limiting_tokens() -> PolicyRegistry {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     limiting_tokens_on(&policies);
     policies
 }
@@ -894,7 +893,7 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
 
 #[test]
 fn a_heard_end_under_no_limit_of_tokens_states_none() {
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
     let route = CHAT_COMPLETIONS_ROUTE;
 
@@ -954,7 +953,7 @@ fn a_count_past_the_room_of_a_requests_end_saturates() {
 #[test]
 fn a_route_asks_its_end_before_it_builds_a_reading() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let (_heard, guard, end) = heard_request();
     let empty = RequestEnd::default();
 
@@ -1523,7 +1522,7 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
 #[test]
 fn a_generate_stream_states_its_tokens_on_a_heard_end() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let empty = RequestEnd::default();
     let observer = |end: &RequestEnd, policies: &PolicyRegistry| {
         let (callers, cached) = (policies.callers(), CachedPart::Stated);
@@ -1570,10 +1569,9 @@ const NULL_STREAM: [&str; 4] = [
 ];
 
 fn keeping(route: &'static str) -> StreamUsageObserver {
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let empty = RequestEnd::default();
-    let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
-    StreamUsageObserver::for_stream(None, route, &empty, callers, cached, true)
+    let callers = Callers::default();
+    StreamUsageObserver::for_stream(None, route, &empty, &callers, CachedPart::Stated, true)
         .expect("an asked stream is scanned whoever reads")
 }
 
@@ -1749,7 +1747,7 @@ fn an_event_over_the_scans_bound_goes_on_unread() {
 #[test]
 fn an_observer_of_an_unasked_stream_answers_each_chunk_as_it_came() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let empty = RequestEnd::default();
     let (route, cached) = (CHAT_COMPLETIONS_ROUTE, CachedPart::Stated);
     let callers = unlimited.callers();
@@ -1777,7 +1775,7 @@ fn an_observer_of_an_unasked_stream_answers_each_chunk_as_it_came() {
 #[test]
 fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
         assert!(asks_frame(route, limited.callers()), "{route}");
         assert!(!asks_frame(route, unlimited.callers()), "{route}");

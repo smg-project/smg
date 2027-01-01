@@ -216,6 +216,10 @@ impl SessionPlace {
         self.superseded.told.load(Ordering::Acquire)
     }
 
+    pub(crate) fn session(&self) -> u64 {
+        self.session
+    }
+
     pub(crate) fn grace(&self) -> Duration {
         self.gateways.grace()
     }
@@ -581,8 +585,8 @@ impl Gateways {
         let let_go = gone.len();
         self.end(gone);
         self.restate(&mut table, now);
-        if std::mem::take(&mut table.moved) {
-            self.passes.send_modify(|passes| *passes += 1);
+        let moved = std::mem::take(&mut table.moved);
+        if moved {
             if let Some(hosts) = NonZeroU32::new(self.stated()) {
                 self.store
                     .with_snapshot(|world| world.front().set_hosts(hosts));
@@ -601,6 +605,10 @@ impl Gateways {
                         .is_some()
                 });
             }
+        }
+        // Behind the sizes: a session that runs at this wake finds those of the same pass due.
+        if moved {
+            self.passes.send_modify(|passes| *passes += 1);
         }
         for (model, spec, recorded) in self.unlike_block_sizes() {
             warn!(
@@ -681,7 +689,8 @@ impl Gateways {
                     let due = self.store.deciding(|world| {
                         world.applied().sweep(now);
                         let trees = self.trees.as_ref()?;
-                        trees.due(world.spec(), now)
+                        let copies = world.copies_world().map(crate::store::StoreSnapshot::spec);
+                        trees.due_all(world.spec(), copies, now, || world.front().still_in_force())
                     });
                     if let Some(pass) = due {
                         drop(tokio::task::spawn_blocking(move || pass.run()));
@@ -924,7 +933,7 @@ impl Gateways {
         if term.is_none() && closed && last > table.left {
             table.left = last;
             self.store
-                .with_snapshot(|world| world.front().lead_left(last));
+                .with_snapshot(|w| w.each_world(|w| w.front().lead_left(last)));
         }
         term
     }

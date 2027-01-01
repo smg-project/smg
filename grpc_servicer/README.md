@@ -424,10 +424,11 @@ vLLM before 0.32. A cache record or count of a shape it does not expect is
 skipped without a log, rather than failing the step. The first unknown tier
 name, or split that is no map or has a key that is no name, is logged once. The
 family needs the engine's statistics, so it is absent under
-`--disable-log-stats`. It counts at admission and leaves out a preempted
-request's re-admission, as vLLM does, so it need not match
-`smg_servicer_prompt_tokens_cached_total`, which counts at each request's first
-output. Each scrape adds what the engine reported since the one before.
+`--disable-log-stats`, unless `--otlp-traces-endpoint` keeps them on. It counts
+at admission and leaves out a preempted request's re-admission, as vLLM does,
+so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
+each request's first output. Each scrape adds what the engine reported since
+the one before.
 
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
@@ -971,8 +972,9 @@ token.
 The Rust servicer's launcher also advertises the vocabulary of structural-tag
 nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabulary`,
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
-beside the engine predates the `optional`, `plus`, `star` and `token` nodes
-(0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
+beside the engine predates 0.1.34 (0.1.33 added `optional`, `plus`, `star` and
+`token`, and 0.1.34 is the first release that also accepts an unlimited element
+before the end of a sequence) under `xgrammar` or `auto`, read off
 the distribution's metadata at start-up without importing it;
 `xgrammar-0.2.7` from that release on; absent for one in between, for another
 backend, and for a vLLM engine without a tokenizer or with a diffusion model.
@@ -980,7 +982,8 @@ The deprecated Python servicer does not pin xgrammar under `auto`, so it reports
 `xgrammar-0.2.7` under `xgrammar` alone. Under `constrained_decoding:
 requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
 only to a worker that reports `xgrammar-0.2.7`. It spells an `older` worker's
-structural tags without `optional`, `plus` and `star`, the same language,
+structural tags without `optional`, `plus`, `star` or words after an unlimited
+element,
 instead of a compile-time refusal per request; a `token` node stays as
 derived, so a table that writes single-token markers still meets the older
 compiler's refusal.
@@ -1158,15 +1161,15 @@ so `SubscribeKvEvents` relays the events a cache-aware router routes by and
 workers that share a host do not collide; an explicit configuration is kept as
 given, its endpoint and off included, and `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0`
 leaves the publisher off. An encode worker (`--disaggregation-mode encode`) has
-no KV cache and is left as given. A hybrid model (Gated DeltaNet, Mamba or KDA
-layers) keeps its recurrent state in State groups of TokenSpeed's cache. An
-engine whose KV events name their cache group (`KVEvent.BlockStored` carries
-`group_idx`) publishes such a model's history chain beside its checkpoints and
-is served. An engine whose events carry no group publishes a boundary only
-while every group holds it, so the model's history chain would never reach the
-router: for a model whose layer labels the engine's own cache recipes map to a
-State group, the servicer leaves the publisher off and logs why once
-(`KV event publishing left off: ...`); `--kv-events-config` turns it on anyway.
+no KV cache and is left as given. TokenSpeed's KV-event publisher requires a
+continuous full-history cache group (matching `validate_kv_events_cache_groups`):
+State-only, SWA-only, and State + SWA layouts leave the publisher off on every
+engine. Hybrid Full + State models (such as Gated DeltaNet or Mamba with
+full-attention layers) get KV events by default when `tokenspeed_engine.scheduler`
+is installed (or when an older scheduler's `KVEvent.BlockStored` carries
+`group_idx`); older engines without either keep Full + State off and log why
+once (`KV event publishing left off: ...`); `--kv-events-config` turns it on
+anyway.
 
 This is the process `ts serve` spawns for its gRPC worker; `--servicer-impl`
 is this package's flag (listed first by `--help`, ahead of TokenSpeed's own
@@ -1207,8 +1210,9 @@ TokenSpeed's ZMQ KV-event publisher, which the servicer turns on by itself, on
 this path as on the Python one, when the launcher is given no
 `--kv-events-config`, at a port found free on the host rather than
 TokenSpeed's fixed default (an explicit one is kept as given, its endpoint
-included; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the publisher off; a
-hybrid model's State groups leave it off, as above).
+included; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the publisher off;
+layouts without a full-history cache group, or Full + State on older engines,
+leave it off, as above).
 Tuning:
 `SMG_TOKENSPEED_SERVICER_HANDSHAKE_PORT` (default: a
 free port), `SMG_TOKENSPEED_SERVICER_DRAIN_SECS` (default 30: the most a shutdown signal
@@ -1294,12 +1298,13 @@ under `xgrammar`; with no key
 it judges nothing ahead of the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
-(`older`) when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or a backend not yet resolved, and
+(`older`) when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence),
+under `xgrammar` or a backend not yet resolved, and
 `xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
-worker's structural tags without `optional`, `plus` and
-`star` (a `token` node stays as derived).
+worker's structural tags without `optional`, `plus`, `star` or words after an
+unlimited element (a `token` node stays as derived).
 
 Both TokenSpeed servicers also report the engine's constrained-decoding policy,
 when it declares one, as `GetServerInfo.constrained_decoding` (a field of its
@@ -1436,57 +1441,32 @@ under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
-(`older`) when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or an unresolved backend, and
+(`older`) when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence),
+under `xgrammar` or an unresolved backend, and
 `xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
-worker's structural tags without `optional`, `plus` and `star` (a
-`token` node stays as derived).
+worker's structural tags without `optional`, `plus`, `star` or words after an
+unlimited element (a `token` node stays as derived).
 
 #### Start settings for SGLang
 
-For a hybrid model on SGLang behind SMG, three engine start settings help keep cache hits high and avoid long pauses during generation:
+When the operator leaves them unstated, the SGLang servicer sets these engine start defaults and logs one line per chosen setting:
 
-```bash
-python -m smg_grpc_servicer.sglang --model-path MODEL \
-    --enable-hierarchical-cache --hicache-ratio 2 \
-    --prefill-decode-interval 2 \
-    --mamba-radix-cache-strategy extra_buffer_lazy
-```
+- `--prefill-decode-interval 2` on aggregated generation launches (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit values, including `0`, and SGLang's own model-specific intervals are kept).
+- `--mamba-radix-cache-strategy extra_buffer_lazy` on aggregated launches of hybrid models where SGLang resolves `extra_buffer` with overlap enabled and `--pp-size 1` (reserves fewer recurrent-state slots per request, raising `max_running_requests`).
+- `--max-running-requests` capped at SGLang's resolved decode CUDA-graph batch ceiling (`cuda_graph_config.decode.max_bs * attn_dp_width`) on aggregated launches with radix cache on and on disaggregated decode launches, when decode CUDA graphs are enabled and `--pp-size 1`, so a server neither runs nor states more places than its fast path can serve (smaller KV-cache bounds still apply, as do state-cache bounds when radix cache is on, and an explicit `--max-running-requests` or `--cuda-graph-max-bs-decode` is respected). Disaggregated decode includes default decode, where SGLang disables radix cache and sizes the recurrent-state pool from this cap; it excludes state-free decode radix launches and, when radix cache is off, non-compressed hybrid sliding-window models unless `--disable-hybrid-swa-memory` is set.
 
-- **`--enable-hierarchical-cache --hicache-ratio 2`** keeps cached prefixes and states in host memory as well as GPU memory so prefixes stay warm longer.
-  Grand Central's prefix index tracks blocks stored there too.
-  It needs host memory equal to twice each server's GPU KV-cache room (about 70 GB per server in the runs below) and adds about a minute to startup.
-  Reserve that memory on the pod: an explicit `--hicache-ratio` turns off SGLang's fitting of the host pool to the pod's memory limit, so a smaller pod can fail at startup.
-  Without `--hicache-ratio`, SGLang starts from the same ratio of 2 and lowers it until the host pool fits.
-- **`--prefill-decode-interval 2`** runs two decode steps between prefill chunks, so long prompts do not pause running answers for seconds.
-  The cost is time to first token: while answers are running, each next prefill chunk waits two decode steps, so a long prompt starts answering later.
-- **`--mamba-radix-cache-strategy extra_buffer_lazy`** reserves fewer recurrent-state slots per request, raising concurrent running requests (124 instead of 99 per server in the runs below).
-  Check `max_running_requests` in SGLang's startup log for your model.
+Pass an explicit flag to override any of these settings, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off. On a multi-node launch, set it the same way on every pod and run the same servicer build on every pod: follower pods apply these defaults too, and ranks that disagree on them can hang.
 
-Set the gateway's `--max-concurrent-requests` to about 90 % of `max_running_requests * servers / gateways`.
-The default scales with gateway CPU cores rather than GPU slots.
-Do not add a Grand Central admission's `load_limits` with a `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: a load limit bounds each server, so a held request goes on when any server has room, and the profile's `not-overloaded` filter keeps a full server out of the pick even when it holds the prefix.
-The gateway's own admission queue (`--queue-size`) bounds the gateway as a whole, so when a request goes on, cache-aware routing can still pick the server holding its prefix.
+Two things remain for the operator to configure:
 
-To check the setup, read `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway.
-`smg_admission_queue_depth` stays 0 except during bursts; sustained nonzero values mean the bound is limiting throughput.
-For tokens restored from host memory, start SGLang with `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
+- **Host-memory cache (`--enable-hierarchical-cache`)**: left opt-in because SGLang's host-memory auto-sizing still fails at startup when pod memory headroom after its 10 GiB reserve is exhausted or cgroup limits cannot be read, and pinning host memory adds about a minute to startup. When the pod reserves host memory, pass `--enable-hierarchical-cache` (leave `--hicache-ratio` unset so SGLang scales down from 2 to fit the pod, or pass `--hicache-ratio 2` when the pod reserves twice each server's GPU KV-cache room, about 70 GB per server in the runs below). Grand Central's prefix index tracks host-tier blocks too.
+- **Gateway admission bound (`--max-concurrent-requests`)**: when unset (`-1`), standalone single-model gateways automatically derive this 90 % bound from healthy servers' reported `max_running_requests` divided across gateways and export it as `smg_admission_inflight_limit` (multi-model, labeled-pool and controller-following fleets keep the host-derived fallback of 1024 per available core, at least 4096; an explicit value pins one bound that every pool and model shares). Do not use a Grand Central admission `load_limits` rule with `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: per-server limits let held requests drain onto any server with room while `not-overloaded` excludes a full server that holds the prefix. The gateway's `--queue-size` holds requests globally so cache-aware routing still picks the server holding the prefix.
 
-Measured on December 29, 2026 on single-GPU servers running one hybrid model (Qwen4-35B-A3B, FP8) with SGLang 1.0.1 behind the Rust servicer.
-In both measurements, the gateways' `--max-concurrent-requests` bounds together came to 90 % of the servers' summed `max_running_requests`.
-An answer counted as *in time* (not *missed*) when its first token arrived within 1 second or three times the prompt's time to first token on an idle server, whichever was longer.
-It also had to average at most 50 ms per output token with no pause over 1.5 seconds.
-With all three settings together:
+To verify the setup, check `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway (0 except during bursts). For host-cache hits, pass `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
 
-- Chats beside long documents (32 servers, two gateways, 4 requests a second per server, two pairs of runs): 76 to 79 % of answers finished in time without them, and 96 to 97 % with them.
-- Mixed chat, coding, and agent traffic (two fleets of 64 servers, two gateways, one run per fleet): sustained rate at 1 % missed answers or less moved from 4.3 to 5.1 requests a second per server, and the 99th-percentile mid-answer pause fell from 1.3–1.9 s to 0.24–0.27 s.
-
-When a setting does not help:
-
-- `--mamba-radix-cache-strategy extra_buffer_lazy` is for hybrid models with recurrent states and does not apply to plain transformer models.
-- When host memory is tight, leave `--hicache-ratio` unset so SGLang fits the pool to the pod, lower `--hicache-ratio`, or skip `--enable-hierarchical-cache`.
-- Only all three settings together were measured, on one model and SGLang 1.0.1; other models, traffic mixes, SGLang versions, or engines may behave differently.
+Measured on real single-GPU servers running Qwen4-35B-A3B FP8 with SGLang 1.0.1 behind the Rust servicer (with all three settings and the 90 % gateway bound): chats beside long documents rose from 76–79 % to 96–97 % of answers in time; mixed chat, coding, and agent traffic rose from 4.3 to 5.1 requests/s per server with 99th-percentile mid-answer pauses falling from 1.3–1.9 s to 0.24–0.27 s. Only all three settings together were measured, on one hybrid model and SGLang 1.0.1; plain transformer models, other traffic mixes, or other SGLang versions may behave differently.
 
 #### Preloaded LoRA adapters
 
@@ -1909,12 +1889,14 @@ exposes (see the vLLM section above), with `wire="trtllm"`.
 Its launcher also advertises the vocabulary of structural-tag nodes the
 engine's guided-decoding backend takes
 (`GetServerInfo.structural_tag_vocabulary`, the `structural_tag_vocabulary`
-label): `older` when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
-them) under `guided_decoding_backend: xgrammar`, read off the distribution's
+label): `older` when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence)
+under `guided_decoding_backend: xgrammar`, read off the distribution's
 metadata at start-up; `xgrammar-0.2.7` from that release on; absent otherwise. A router
 spells an `older` worker's
-structural tags without `optional`, `plus` and `star` (a `token` node stays as
+structural tags without `optional`, `plus`, `star` or words after an unlimited
+element (a `token` node stays as
 derived). The engine's own servicer does not report the field.
 
 The Rust servicer also says where the engine starts a request's grammar on a

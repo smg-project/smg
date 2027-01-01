@@ -154,6 +154,30 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
 }
 
 #[test]
+fn a_starved_first_ticket_asks_unless_a_lower_one_has_starved_too() {
+    let entry = |bands, starvation_threshold_ms| BandTerms {
+        bands,
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 100,
+    };
+    let entries = || BandEntries::of([entry((-100, -11), 700), entry((-10, -1), 500)]);
+    let looks: [(u64, &[bool]); 4] = [(499, &[false]), (500, &[true]), (699, &[true]), (700, &[])];
+    for (waited, aged) in looks {
+        let spec = full(entries());
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        let first = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+        let later = now + Duration::from_millis(waited);
+        tickets.sought(first, spec.pool(), -10, later);
+        assert_eq!(*spec.pool().aged.borrow(), aged, "after {waited} ms");
+        assert_eq!(seekers(&spec), vec![-10; aged.len()]);
+    }
+}
+
+#[test]
 fn a_ticket_filed_so_tells_its_room_of_its_turns_take_up() {
     let spec = full(BandEntries::NONE);
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -436,8 +460,8 @@ fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
         }
         fn measure(&self, band: i32) -> Measure {
             self.pool.measure(band)
@@ -469,7 +493,7 @@ fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
             let n = self.calls.get() + 1;
             self.calls.set(n);
             if n == 1 {
@@ -585,8 +609,8 @@ async fn seek_all_skips_second_order_head_expiring_during_first_seek() {
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
         }
         fn measure(&self, band: i32) -> Measure {
             self.pool.measure(band)
@@ -618,7 +642,7 @@ async fn seek_all_skips_second_order_head_expiring_during_first_seek() {
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
             self.calls.set(self.calls.get() + 1);
             if let Some(tx) = self.hit_tx.borrow_mut().take() {
                 let _ = tx.send(());
@@ -860,8 +884,8 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
         }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
@@ -896,8 +920,8 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
-            let res = self.pool.put_out_checked(part, pools, band, scan_open);
+        fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan: bool) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band, scan);
             if !matches!(res, PutOut::Deferred) {
                 (self.on_put_out)(self.model);
             }
@@ -1171,8 +1195,8 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
         }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
@@ -1207,8 +1231,8 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
-            let res = self.pool.put_out_checked(part, pools, band, scan_open);
+        fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan: bool) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band, scan);
             if !matches!(res, PutOut::Deferred) {
                 (self.on_put_out)(self.model);
             }
@@ -1346,5 +1370,190 @@ fn stale_turn_requeue_runs_deferred_preemption_seek() {
         seekers(&spec),
         [-10],
         "requeuing stale low-band turn must run deferred preemption seek for waiting head"
+    );
+}
+
+#[test]
+fn stale_all_overflow_enqueues_observable_deferred_seek_only_once() {
+    use std::collections::HashMap;
+
+    use rustc_hash::FxHashSet;
+
+    struct CountRoom<'a> {
+        pool: &'a Pool,
+        calls: Option<&'a Cell<usize>>,
+    }
+
+    impl Room for CountRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan: bool) -> PutOut {
+            if let Some(calls) = self.calls {
+                calls.set(calls.get() + 1);
+                return PutOut::OffPath;
+            }
+            self.pool.put_out_checked(part, pools, band, scan)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+        fn needs_unobservable_refresh(&self) -> bool {
+            self.calls.is_none()
+        }
+    }
+
+    struct OverflowSpec {
+        obs: Pool,
+        obs_calls: Cell<usize>,
+        unobs: HashMap<String, Pool>,
+    }
+
+    impl Rooms for OverflowSpec {
+        type Room<'a>
+            = CountRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            if admission != ADMISSION {
+                return None;
+            }
+            if model == MODEL {
+                return Some(CountRoom {
+                    pool: &self.obs,
+                    calls: Some(&self.obs_calls),
+                });
+            }
+            self.unobs
+                .get(model)
+                .map(|pool| CountRoom { pool, calls: None })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+
+        fn needs_unobservable_refresh(&self, room: &Self::Room<'_>) -> bool {
+            room.calls.is_none()
+        }
+
+        fn refresh_unobservable(&self, _: &Self::Room<'_>) {}
+
+        fn refresh_stale_unobservable(&self, seen: &mut FxHashSet<u64>) {
+            for pool in self.unobs.values() {
+                seen.insert(pool.number());
+            }
+        }
+    }
+
+    let make_pool = || Pool {
+        terms: Terms {
+            queue_size: 256,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let count = OWED_ORDERS_CAP + 1;
+    let mut unobs = HashMap::with_capacity(count);
+    for idx in 0..count {
+        unobs.insert(format!("model-unobs-{idx}"), make_pool());
+    }
+    let spec = OverflowSpec {
+        obs: make_pool(),
+        obs_calls: Cell::new(0),
+        unobs,
+    };
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    spec.obs.unbooking.set(true);
+    let obs_room = CountRoom {
+        pool: &spec.obs,
+        calls: Some(&spec.obs_calls),
+    };
+    let obs_id = held(tickets.admit(&asked(-10, 1), &obs_room, &spec, now));
+    tickets.sought(obs_id, &obs_room, -10, now);
+    spec.obs.unbooking.set(false);
+
+    for idx in 0..count {
+        let model = format!("model-unobs-{idx}");
+        let pool = &spec.unobs[&model];
+        let room = CountRoom { pool, calls: None };
+        let seed = u64::try_from(idx + 2).expect("seed fits u64");
+        let ask = Asked {
+            model: &model,
+            ..asked(-10, seed)
+        };
+        let id = held(tickets.admit(&ask, &room, &spec, now));
+        pool.free.set(1);
+        wake(&tickets, ADMISSION, &model, &room, now);
+        pool.free.set(0);
+        let ret = Asked {
+            model: &model,
+            ticket: Some(id),
+            ..asked(-10, seed)
+        };
+        assert!(matches!(
+            tickets.admit(&ret, &room, &spec, now + Duration::from_millis(5)),
+            Admitted::Held { filed: false, .. }
+        ));
+    }
+
+    spec.obs_calls.set(0);
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(10));
+    assert_eq!(
+        spec.obs_calls.get(),
+        1,
+        "stale_all overflow must enqueue observable deferred seek only once"
     );
 }

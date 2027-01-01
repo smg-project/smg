@@ -6,7 +6,10 @@ use std::{
 use axum::response::Response;
 use openai_protocol::responses::{McpAllowedTools, ResponseTool, ResponsesRequest};
 use serde_json::{json, Value};
-use smg_mcp::{BuiltinToolType, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport};
+use smg_mcp::{
+    core::orchestrator::printable_label, BuiltinToolType, McpOrchestrator, McpServerBinding,
+    McpServerConfig, McpTransport,
+};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -16,7 +19,6 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::redacted_url,
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -45,7 +47,11 @@ pub struct McpServerInput {
 }
 
 fn is_http_server_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 fn has_sse_segments(parsed: &Url) -> bool {
@@ -76,18 +82,13 @@ pub async fn connect_mcp_servers(
             .filter(|s| !s.is_empty())
         {
             if !is_http_server_url(server_url) {
-                warn!(
-                    "Ignoring MCP server_url with unsupported scheme: {}",
-                    redacted_url(server_url)
-                );
+                warn!("Ignoring an MCP server_url that does not start with http:// or https://");
                 continue;
             }
 
-            let Ok(parsed_url) = Url::parse(server_url) else {
-                warn!(
-                    "Ignoring malformed MCP server_url: {}",
-                    redacted_url(server_url)
-                );
+            let parsed = Url::parse(server_url)
+                .inspect_err(|reason| warn!("Ignoring malformed MCP server_url: {reason}"));
+            let Ok(parsed_url) = parsed else {
                 continue;
             };
 
@@ -145,7 +146,9 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to connect MCP server {}: {}", server_key, err);
+                    // A caller may put a credential in any part of the URL but its origin.
+                    let server = parsed_url.origin().ascii_serialization();
+                    warn!("Failed to connect MCP server {server}: {err}");
                 }
             }
         }
@@ -154,7 +157,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                input.label
+                printable_label(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {

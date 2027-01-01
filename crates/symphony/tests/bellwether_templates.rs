@@ -1207,7 +1207,13 @@ fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
             .collect(),
         Grammar::AnyText { excludes } => free(text, at, excludes),
         Grammar::JsonSchema { schema, .. } => json_ends(schema, text, at),
-        Grammar::Regex(_) | Grammar::Ebnf(_) => Vec::new(),
+        Grammar::Regex(pattern) => regex::Regex::new(&format!(r"\A(?:{pattern})"))
+            .ok()
+            .and_then(|regex| regex.find(&text[at..]))
+            .map(|found| at + found.end())
+            .into_iter()
+            .collect(),
+        Grammar::Ebnf(_) => Vec::new(),
         Grammar::Sequence(parts) => parts.iter().fold(vec![at], |starts, part| {
             starts
                 .iter()
@@ -1377,9 +1383,8 @@ fn accepts(grammar: &Grammar, text: &str) -> bool {
 }
 
 #[test]
-fn a_required_tag_takes_its_calls_and_no_text_after_them() {
+fn a_required_tag_takes_its_calls_then_words_and_no_call_after_them() {
     const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-    const BLOCK: &str = "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>";
     let tools = [Tool {
         tool_type: "function".to_string(),
         function: Function {
@@ -1452,12 +1457,12 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
                 "{what}: three newlines between two calls"
             );
             assert!(
-                !accepts(&required, &format!("{before}{CALL}\nDone.")),
-                "{what}: words after a call"
+                accepts(&required, &format!("{before}{CALL}\nDone.")),
+                "{what}: words after the calls"
             );
             assert!(
-                !accepts(&required, &format!("{before}{CALL}\n{BLOCK}")),
-                "{what}: call-shaped text after a call"
+                !accepts(&required, &format!("{before}{CALL}\nDone.\n{CALL}")),
+                "{what}: a call after words"
             );
             assert!(
                 accepts(&one, &format!("{before}{CALL}")),
@@ -1486,6 +1491,122 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
+#[test]
+fn an_auto_tag_keeps_a_call_inside_its_tag_with_the_thought_open() {
+    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const BAD: &str = "<tool_call>\n<function=get_weather>\n<parameter=bad>1</parameter>\n</function>\n</tool_call>";
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    for (name, format) in [
+        (
+            "qwen3_tagged_direct",
+            symphony::formats::Table::Qwen3TaggedDirect.format(),
+        ),
+        (
+            "qwen3_tagged empty after",
+            symphony::formats::Table::Qwen3Tagged
+                .format()
+                .with_thought_after(""),
+        ),
+    ] {
+        for (ro, lead) in [(true, "t</think>"), (false, "")] {
+            let auto = format.grammar(&tools, false, ro).expect("a tag");
+            assert!(
+                !accepts(&auto, &format!("{lead}{BAD}")),
+                "{name} ro={ro}: a call past the tag"
+            );
+            assert!(
+                accepts(&auto, &format!("{lead}Sure.{CALL}")),
+                "{name} ro={ro}: prose, then a call"
+            );
+            assert!(
+                accepts(&auto, &format!("{lead}Yes.")),
+                "{name} ro={ro}: a plain answer"
+            );
+        }
+    }
+    let qwen3_one = symphony::formats::Table::Qwen3
+        .format()
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: false,
+                reasoning_open: true,
+                thought_closed: false,
+                one_call: true,
+                start: GrammarStart::Unknown,
+            },
+        )
+        .expect("a tag");
+    let json_call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+    assert!(
+        !accepts(&qwen3_one, &format!("Rehearsing {json_call}")),
+        "qwen3 one_call: an early call before the separator cannot end the thought"
+    );
+    assert!(
+        accepts(&qwen3_one, &format!("Plan.</think>\n\n{json_call}")),
+        "qwen3 one_call: thought, separator, then call"
+    );
+    assert!(
+        accepts(&qwen3_one, "Plan.</think>\n\nDone."),
+        "qwen3 one_call: thought, separator, then plain answer"
+    );
+    let bad_tool =
+        "<tool_call>\n{\"name\": \"not_a_tool\", \"arguments\": {\"x\": 1}}\n</tool_call>";
+    let bad_args =
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \"not_an_object\"}\n</tool_call>";
+    let ripple = symphony::formats::Table::Ripple.format();
+    for start in [GrammarStart::Unknown, GrammarStart::Either] {
+        for one_call in [false, true] {
+            let tag = ripple
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: false,
+                        reasoning_open: true,
+                        thought_closed: false,
+                        one_call,
+                        start,
+                    },
+                )
+                .expect("a tag");
+            for lead in ["", "plan</think>\n\n"] {
+                assert!(
+                    !accepts(&tag, &format!("{lead}{bad_tool}")),
+                    "ripple {start:?} one={one_call} lead={lead:?}: undeclared tool"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{lead}{bad_args}")),
+                    "ripple {start:?} one={one_call} lead={lead:?}: off-schema args"
+                );
+                assert!(
+                    accepts(&tag, &format!("{lead}{json_call}")),
+                    "ripple {start:?} one={one_call} lead={lead:?}: valid call"
+                );
+            }
+            assert!(accepts(&tag, "plan</think>\n\nSunny."));
+            if one_call {
+                assert!(
+                    !accepts(&tag, &format!("plan</think>\n\n{json_call}\n{json_call}")),
+                    "ripple {start:?} one_call: second call must be refused"
+                );
+            }
+        }
+    }
+}
+
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1496,6 +1617,11 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
         "qwen3_tagged_direct",
         "",
         "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+    ),
+    (
+        "qwen3_tagged_direct",
+        "",
+        "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>",
     ),
     (
         "seed_oss",
@@ -1595,7 +1721,8 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
 ];
 
 #[test]
-fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
+fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_closed_calls_only_and_no_call_after_them(
+) {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
         "type": "function",
         "function": {
@@ -1636,9 +1763,11 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
                 },
             )
             .unwrap_or_else(|| panic!("{name}: no tag"));
-        let apart = if open.is_empty() { between } else { "" };
+        let one_call_per_block = open.is_empty();
+        let takes_words = one_call_per_block && name != "mistral_v13";
+        let apart = if one_call_per_block { between } else { "" };
         let one = format!("{open}{call}{close}");
-        let closed_first = !open.is_empty()
+        let closed_first = !one_call_per_block
             && format
                 .grammar_for(
                     &tools,
@@ -1657,7 +1786,16 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
                 "two calls",
             ),
             (format!("{one}{apart}{one}"), true, "two tags"),
-            (format!("{one}{apart}Done."), false, "words after a call"),
+            (
+                format!("{one}{apart}Done."),
+                takes_words,
+                "words after the calls",
+            ),
+            (
+                format!("{one}{apart}Done.{one}"),
+                false,
+                "a call after words",
+            ),
             (
                 format!("</think>{one}{one}"),
                 closed_first,
@@ -1670,6 +1808,187 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
             ),
         ] {
             if accepts(&required, &text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn qwen3_tagged_direct_takes_literal_function_close_inside_parameter_values() {
+    let tools: [Tool; 2] = [
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "meta": {"type": "object"},
+                    },
+                    "required": ["city"],
+                },
+            },
+        }))
+        .expect("a tool"),
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object"}},
+        }))
+        .expect("a tool"),
+    ];
+    let format = symphony::formats::Table::Qwen3TaggedDirect.format();
+    let current = format
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: true,
+                reasoning_open: false,
+                thought_closed: false,
+                one_call: false,
+                start: GrammarStart::FirstToken,
+            },
+        )
+        .expect("a tag");
+    let older = current.clone().in_older_vocabulary();
+    for call in [
+        "<tool_call><function=ping><parameter=patch>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=ping>\n<parameter=patch>x</function>y</parameter>\n</function>\n</tool_call>",
+        "<tool_call><function=get_weather><parameter=city>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n</function>\n</tool_call>",
+        r#"<tool_call><function=get_weather><parameter=city>x</function>y</parameter><parameter=meta>{"note":"x</function>y"}</parameter></function></tool_call>"#,
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n<parameter=meta>\n{\"note\":\"x</function>y\"}\n</parameter>\n</function>\n</tool_call>",
+    ] {
+        assert!(accepts(&current, call), "current refused {call}");
+        assert!(accepts(&older, call), "older refused {call}");
+    }
+}
+
+#[test]
+fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open() {
+    const JSON_CALL: &str = r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#;
+    const PY_CALL: &str = r#"get_weather(city="Paris")"#;
+    const PY_CALL_SINGLE: &str = "get_weather(city='Paris')";
+    const TABLES: &[(&str, &str, [&str; 3])] = &[
+        (
+            "command",
+            ", ",
+            ["<|START_ACTION|>[", JSON_CALL, "]<|END_ACTION|>"],
+        ),
+        (
+            "llama_nemotron",
+            ", ",
+            ["<TOOLCALL>[", JSON_CALL, "]</TOOLCALL>"],
+        ),
+        ("mistral", ", ", ["[TOOL_CALLS][", JSON_CALL, "]"]),
+        (
+            "minimax_m3",
+            "",
+            [
+                "<tool_call>\n",
+                "]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n",
+                "]<]minimax[>[</tool_call>",
+            ],
+        ),
+        (
+            "lfm2.5",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"],
+        ),
+        (
+            "lfm2.5_quoted",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"],
+        ),
+        (
+            "lfm2.5_single_quoted",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL_SINGLE, "]<|tool_call_end|>"],
+        ),
+        ("olmo3", "\n", ["<function_calls>", PY_CALL, "</function_calls>"]),
+    ];
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    for &(name, between, [open, call, close]) in TABLES {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let one = format!("{open}{call}{close}");
+        let two_inside = format!("{open}{call}{between}{call}{close}");
+        let with_words = format!("{one}Done.");
+        let two_blocks = format!("{one}{one}");
+        let spaced_blocks = format!("{one}\n{one}");
+        let prose = "Done.".to_string();
+
+        let required = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no required tag"));
+        for (text, taken, what) in [
+            (&one, true, "required: one call"),
+            (&two_inside, true, "required: two calls in one block"),
+            (&with_words, false, "required: words after the block"),
+            (&two_blocks, false, "required: two blocks back to back"),
+            (&spaced_blocks, false, "required: two blocks with a newline"),
+            (&prose, false, "required: words and no call"),
+        ] {
+            if accepts(&required, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+
+        let auto = format
+            .grammar_for(&tools, Options::default())
+            .unwrap_or_else(|| panic!("{name}: no auto tag"));
+        for (text, taken, what) in [
+            (&with_words, true, "auto: words after the block"),
+            (&two_blocks, true, "auto: two blocks"),
+            (&prose, true, "auto: words and no call"),
+        ] {
+            if accepts(&auto, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+
+        let auto_one = format
+            .grammar_for(
+                &tools,
+                Options {
+                    one_call: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no auto one-call tag"));
+        for (text, taken, what) in [
+            (&one, true, "auto one_call: one call"),
+            (&two_inside, false, "auto one_call: two calls"),
+            (&with_words, false, "auto one_call: words after the block"),
+            (&prose, true, "auto one_call: words and no call"),
+        ] {
+            if accepts(&auto_one, text) != taken {
                 let read = if taken { "refused" } else { "taken" };
                 wrong.push(format!("{name}: {what}: {read}"));
             }
@@ -2027,7 +2346,10 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
     .expect("a tag")
     .payload();
     let newline = json!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
-    let (shaped, tagged) = (&shaped["format"], &tagged["format"]["content"]["elements"]);
+    let (shaped, tagged) = (
+        &shaped["format"],
+        &tagged["format"]["elements"][0]["content"]["elements"],
+    );
     assert_eq!(shaped["separator"], "\n");
     assert_eq!(tagged[1], newline);
     assert_eq!(tagged[2], newline);
@@ -2217,4 +2539,232 @@ fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
             }
         }
     }
+}
+
+#[test]
+fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
+    use symphony::formats::Table as T;
+    let mk = |parameters: Option<Value>| {
+        [Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "ping".to_string(),
+                description: None,
+                parameters,
+                strict: Some(true),
+                extra: Default::default(),
+            },
+        }]
+    };
+    let closed = mk(Some(
+        json!({"type": "object", "properties": {}, "additionalProperties": false}),
+    ));
+    let absent_props = mk(Some(
+        json!({"type": "object", "additionalProperties": false}),
+    ));
+    let nullable_root = mk(Some(
+        json!({"type": "object", "additionalProperties": false, "nullable": true}),
+    ));
+    let via_ref = mk(Some(
+        json!({"$ref": "#/$defs/E", "$defs": {"E": {"type": "object", "properties": {}, "additionalProperties": false}}}),
+    ));
+    let locally_closed_ref = mk(Some(json!({
+        "$ref": "#/$defs/A",
+        "additionalProperties": false,
+        "$defs": {"A": {"type": "object", "properties": {"x": {"type": "integer"}}}},
+    })));
+    let ref_with_props = mk(Some(json!({
+        "$ref": "#/$defs/A",
+        "$defs": {"A": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"], "additionalProperties": false}},
+    })));
+    let ref_sibling_empty = mk(Some(json!({
+        "$ref": "#/$defs/A",
+        "properties": {},
+        "$defs": {"A": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"], "additionalProperties": false}},
+    })));
+    let opens = [
+        mk(None),
+        mk(Some(json!({}))),
+        mk(Some(json!({"type": "object", "properties": {}}))),
+    ];
+    let opts = Options {
+        at_least_one: true,
+        one_call: true,
+        start: GrammarStart::FirstToken,
+        ..Options::default()
+    };
+    for (table, empty, bogus) in [
+        (T::Qwen3Tagged, "<tool_call>\n<function=ping>\n</function>\n</tool_call>", "<tool_call>\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"),
+        (T::MiniCpm5, "<function name=\"ping\"></function>", "<function name=\"ping\"><param name=\"x\">1</param></function>"),
+        (T::Glm4, "<tool_call>ping\n</tool_call>", "<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>1</arg_value>\n</tool_call>"),
+        (T::KimiK3, "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>", "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"number\"<|sep|>1<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"),
+        (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>", "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<x>1]<]minimax[>[</x>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
+        (T::Gemma4, "<|tool_call>call:ping{}<tool_call|>", "<|tool_call>call:ping{x:1}<tool_call|>"),
+        (T::Olmo3, "<function_calls>ping()</function_calls>", "<function_calls>ping(x=1)</function_calls>"),
+        (T::MuseSpark, " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls>", " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"),
+        (T::DeepSeekV4_1, "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+    ] {
+        let format = table.format();
+        for strict_tools in [&closed, &absent_props, &nullable_root, &via_ref] {
+            let tag = format.grammar_for(strict_tools, opts).expect("a tag");
+            assert!(accepts(&tag, empty), "{} closed empty", table.name());
+            assert!(!accepts(&tag, bogus), "{} closed bogus", table.name());
+        }
+        let local_closed = format.grammar_for(&locally_closed_ref, opts).expect("a tag");
+        assert!(accepts(&local_closed, empty), "{} local closed", table.name());
+        if !matches!(table, T::MinimaxM3 | T::Gemma4) {
+            assert!(!accepts(&local_closed, bogus), "{} local closed bogus", table.name());
+        }
+        let via_ref_props = format.grammar_for(&ref_with_props, opts).expect("a tag");
+        assert!(accepts(&via_ref_props, bogus), "{} ref with props", table.name());
+        if matches!(table, T::MinimaxM3 | T::Gemma4) {
+            assert!(!accepts(&via_ref_props, empty), "{} ref required", table.name());
+        }
+        let via_ref_sib = format.grammar_for(&ref_sibling_empty, opts).expect("a tag");
+        assert!(accepts(&via_ref_sib, bogus), "{} ref sibling empty", table.name());
+        for open_tools in &opens {
+            let tag = format.grammar_for(open_tools, opts).expect("a tag");
+            assert!(accepts(&tag, empty) && accepts(&tag, bogus), "{} open", table.name());
+        }
+    }
+    let nested = mk(Some(json!({
+        "type": "object",
+        "properties": {
+            "c": {"type": "object", "properties": {}, "additionalProperties": false},
+            "a": {"type": "object", "additionalProperties": false},
+            "o": {"type": "object", "properties": {"k": {"type": "integer"}}, "additionalProperties": false},
+        },
+        "required": ["c"],
+    })));
+    for (table, ok, bad) in [
+        (T::Gemma4, "<|tool_call>call:ping{a:{},c:{}}<tool_call|>", "<|tool_call>call:ping{a:{x:1},c:{}}<tool_call|>"),
+        (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>]<]minimax[>[</c>]<]minimax[>[<a>]<]minimax[>[</a>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>", "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>ok]<]minimax[>[</c>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
+        (T::SeedOss, "<seed:tool_call>\n<function=ping>\n<parameter=c>{}</parameter>\n<parameter=a>{}</parameter>\n<parameter=o>{'k': 1}</parameter>\n</function>\n</seed:tool_call>", "<seed:tool_call>\n<function=ping>\n<parameter=c>{}</parameter>\n<parameter=a>{\"x\":1}</parameter>\n</function>\n</seed:tool_call>"),
+    ] {
+        let tag = table.format().grammar_for(&nested, opts).expect("a tag");
+        assert!(accepts(&tag, ok) && !accepts(&tag, bad), "{} nested", table.name());
+    }
+    let pattern_env = mk(Some(json!({
+        "type": "object",
+        "patternProperties": {"^[A-Z_]+$": {"type": "string"}},
+        "additionalProperties": false,
+    })));
+    for (table, call) in [
+        (
+            T::Olmo3,
+            "<function_calls>ping(PATH=\"/bin\")</function_calls>",
+        ),
+        (
+            T::Glm4,
+            "<tool_call>ping\n<arg_key>PATH</arg_key>\n<arg_value>/bin</arg_value>\n</tool_call>",
+        ),
+    ] {
+        let tag = table
+            .format()
+            .grammar_for(&pattern_env, opts)
+            .expect("a tag");
+        assert!(accepts(&tag, call), "{} patternProperties", table.name());
+    }
+    let nullable_nested = mk(Some(json!({
+        "type": "object",
+        "properties": {
+            "c": {"type": "object", "nullable": true, "additionalProperties": false},
+            "r": {"$ref": "#/$defs/N"},
+        },
+        "required": ["c", "r"],
+        "$defs": {"N": {"type": "object", "nullable": true, "additionalProperties": false}},
+    })));
+    let m3 = T::MinimaxM3.format();
+    let m3_null = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>null]<]minimax[>[</c>]<]minimax[>[<r>null]<]minimax[>[</r>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_tag = m3.grammar_for(&nullable_nested, opts).expect("a tag");
+    assert!(accepts(&m3_tag, m3_null), "minimax_m3 nullable nested");
+    let gemma_null = T::Gemma4
+        .format()
+        .grammar_for(&nullable_nested, opts)
+        .expect("a tag");
+    assert!(
+        accepts(&gemma_null, "<|tool_call>call:ping{c:{},r:{}}<tool_call|>")
+            && !accepts(
+                &gemma_null,
+                "<|tool_call>call:ping{c:{x:1},r:{y:2}}<tool_call|>"
+            ),
+        "gemma4 nullable nested stays closed"
+    );
+    let mut parser = Engine::new(m3, Declared::of(&nullable_nested));
+    let events = replay_after(
+        &mut parser as &mut dyn Parser,
+        "",
+        m3_null,
+        &[],
+        &EngineFinish::Stop,
+        false,
+    )
+    .expect("parse");
+    let args = adapt::chat::message(0, &events)
+        .message
+        .tool_calls
+        .expect("a tool call")[0]
+        .function
+        .arguments
+        .clone()
+        .expect("arguments");
+    assert_eq!(
+        serde_json::from_str::<Value>(&args).expect("JSON arguments"),
+        json!({"c": null, "r": null})
+    );
+    let dsml = T::DeepSeekV4_1.format();
+    let dsml_call = |params: &str| {
+        format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n{params}</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+    };
+    for schema in [
+        json!({"type": "object", "patternProperties": {"^x$": {"type": "integer"}}, "additionalProperties": false}),
+        json!({"type": "object", "patternProperties": {"^cost\\$": {"type": "integer"}, "^a.*$": {"type": "string"}}, "additionalProperties": false}),
+        json!({"type": "object", "patternProperties": {"^(?!y)": false}, "additionalProperties": false}),
+    ] {
+        let tag = dsml.grammar_for(&mk(Some(schema)), opts).expect("a tag");
+        assert!(accepts(&tag, &dsml_call("")) && accepts(&tag, &dsml_call("\n")));
+        assert!(!accepts(
+            &tag,
+            &dsml_call("<｜DSML｜ parameter name=\"y\" string=\"false\">1</｜DSML｜ parameter>\n")
+        ));
+    }
+    let mut non_strict_pat = pattern_env.clone();
+    non_strict_pat[0].function.strict = None;
+    assert!(accepts(
+        &dsml.grammar_for(&non_strict_pat, opts).expect("a tag"),
+        &dsml_call("<｜DSML｜ parameter name=\"PATH\" string=\"true\">/bin</｜DSML｜ parameter>\n")
+    ));
+    let m3_ref_untyped = mk(Some(json!({
+        "type": "object",
+        "properties": {"c": {"type": "object", "$ref": "#/$defs/E", "additionalProperties": true}},
+        "required": ["c"],
+        "$defs": {"E": {"additionalProperties": false}},
+    })));
+    let m3 = T::MinimaxM3.format();
+    let m3_braces = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>{}]<]minimax[>[</c>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_empty_el = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>]<]minimax[>[</c>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_ref_tag = m3.grammar_for(&m3_ref_untyped, opts).expect("a tag");
+    assert!(accepts(&m3_ref_tag, m3_braces) && !accepts(&m3_ref_tag, m3_empty_el));
+    let mut m3_p = Engine::new(m3, Declared::of(&m3_ref_untyped));
+    let m3_ev = replay_after(
+        &mut m3_p as &mut dyn Parser,
+        "",
+        m3_braces,
+        &[],
+        &EngineFinish::Stop,
+        false,
+    )
+    .expect("parse");
+    let m3_args = adapt::chat::message(0, &m3_ev)
+        .message
+        .tool_calls
+        .expect("call")[0]
+        .function
+        .arguments
+        .clone()
+        .expect("args");
+    assert_eq!(
+        serde_json::from_str::<Value>(&m3_args).expect("json"),
+        json!({"c": {}})
+    );
 }

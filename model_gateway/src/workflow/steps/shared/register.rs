@@ -4,10 +4,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use smg_worker::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
+    jobs::WorkerJobAsker,
+    labels::shadow_set,
     registry::WorkerId,
 };
 use tracing::debug;
@@ -40,11 +43,22 @@ pub fn registered_in<D: WorkflowData>(state: &WorkflowState<D>) -> bool {
 }
 
 /// Read from the registry, not from the step state, which a cancellation written while the step ran
-/// may not record as succeeded.
+/// may not record as succeeded. Recorded ids are pinned at `None` (matching same-id rebuilds, not
+/// fresh ids); runs without recorded ids fall back to pointer matches pinned at their revision.
 pub fn registered_entries<D: WorkerRegistrationData>(
     registry: &WorkerRegistry,
     state: &WorkflowState<D>,
-) -> HashMap<String, u64> {
+) -> HashMap<String, Option<u64>> {
+    if let Some(ids) = state.context.data.registered_ids() {
+        let ids = ids.lock();
+        if !ids.is_empty() {
+            return ids
+                .iter()
+                .filter(|id| registry.get(id).is_some())
+                .map(|id| (id.as_str().to_string(), None))
+                .collect();
+        }
+    }
     state
         .context
         .data
@@ -54,7 +68,7 @@ pub fn registered_entries<D: WorkerRegistrationData>(
         .filter_map(|worker| {
             let id = registry.get_id_by_url(worker.url())?;
             let entry = registry.get(&id)?;
-            Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), entry.revision()))
+            Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), Some(entry.revision())))
         })
         .collect()
 }
@@ -116,13 +130,24 @@ fn check_batch(
             }
             Ok(())
         }
+        WorkerRegistrationMode::Upsert => {
+            let mut live = workers.iter().filter(|w| shadow_set(w.as_ref()).is_none());
+            match live.find(|worker| registry.has_shadow_at(worker.base_url())) {
+                None => Ok(()),
+                Some(worker) => Err(step_failed(format!(
+                    "A shadow worker has the address of worker {}, which would serve clients: \
+                     remove it first",
+                    worker.redacted_url()
+                ))),
+            }
+        }
         WorkerRegistrationMode::ReplaceById { worker_id, .. } if workers.len() != 1 => {
             Err(step_failed(format!(
                 "Replacing worker {worker_id} needs exactly one worker, got {}",
                 workers.len()
             )))
         }
-        _ => Ok(()),
+        WorkerRegistrationMode::ReplaceById { .. } => Ok(()),
     }
 }
 
@@ -167,13 +192,35 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
         .collect()
 }
 
+/// Two jobs can hold one address, each under its own spelling. So no batch writes between
+/// another's check and its writes, nor between the two halves of [`let_go_unserved`].
+static WRITES: Mutex<()> = Mutex::new(());
+
+/// Makes one write to the registry, and never between a batch's check and its writes.
+pub(crate) fn between_batches<T>(write: impl FnOnce() -> T) -> T {
+    let _writes = WRITES.lock();
+    write()
+}
+
+/// Lets go of the policy of each of `models` that no worker of this node serves.
+pub(crate) fn let_go_unserved(app_context: &AppContext, models: impl IntoIterator<Item = String>) {
+    let _writes = WRITES.lock();
+    for model_id in models {
+        if !app_context.worker_registry.serves_model_locally(&model_id) {
+            app_context.policy_registry.on_model_unserved(&model_id);
+        }
+    }
+}
+
 fn write_batch(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
+    registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
 ) -> WorkflowResult<()> {
+    let _writes = WRITES.lock();
     let registry = &app_context.worker_registry;
     check_batch(
         registry,
@@ -186,6 +233,11 @@ fn write_batch(
     registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
+            if let Some(ids) = registered_ids {
+                ids.lock().push(worker_id.clone());
+            }
+            #[cfg(test)]
+            registration_hold::after_register(worker.url());
             debug!(
                 "Registered worker {} (model: {}) with ID {:?}",
                 worker.redacted_url(),
@@ -246,19 +298,18 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Read before the write: only the registry as it is now knows the replaced workers.
         let left_models = models_left(&app_context.worker_registry, workers);
 
+        let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
+            && context.data.asker() == WorkerJobAsker::Api;
         write_batch(
             &app_context,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
+            record_ids.then(|| context.data.registered_ids()).flatten(),
         )?;
 
-        for model_id in &left_models {
-            if !app_context.worker_registry.serves_model_locally(model_id) {
-                app_context.policy_registry.on_model_unserved(model_id);
-            }
-        }
+        let_go_unserved(&app_context, left_models);
 
         Ok(StepResult::Success)
     }

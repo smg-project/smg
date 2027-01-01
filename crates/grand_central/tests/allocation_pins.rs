@@ -5,8 +5,15 @@
 
 mod common;
 
+#[path = "allocation_pins/bucket_cut.rs"]
+mod bucket_cut;
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
+#[cfg(feature = "in-process")]
+#[path = "allocation_pins/peer_source.rs"]
+mod peer_source;
+#[path = "allocation_pins/warmup_slice_over_cap.rs"]
+mod warmup_slice_over_cap;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -46,6 +53,11 @@ thread_local! {
 /// Net bytes requested by this thread, excluding allocator size-class rounding.
 fn bytes_held() -> usize {
     ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
+}
+
+#[cfg(feature = "in-process")]
+fn bytes_asked() -> usize {
+    ASKED.with(Cell::get)
 }
 
 fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {
@@ -1304,13 +1316,13 @@ fn a_digest_allocates_nothing() {
 }
 
 #[test]
-fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
+fn a_fused_walk_of_one_page_allocates_nothing() {
     let tree = kv_index::TokenTree::new();
     let page = vec![7u32; tree.page_size()];
     let walk = || allocations_during(|| tree.match_and_insert_with(&page, |_| None)).1;
     // The first call interns the tenant an empty tree answers with: unmeasured.
     let _ = walk();
-    assert_eq!(walk(), 1);
+    assert_eq!(walk(), 0);
 }
 
 #[cfg(feature = "in-process")]
@@ -2245,6 +2257,7 @@ mod in_process {
 
         let settings = RoutingSettings {
             policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            worker_overload_stated: (true, true),
             ..RoutingSettings::default()
         };
         let mut document = settings.policy_document().expect("the settings' document");
@@ -2515,6 +2528,92 @@ mod in_process {
                     }
                 }
                 drop(filled);
+            }
+        }
+    }
+
+    #[test]
+    fn a_preemptible_list_as_non_pruning_and_steady_prune_allocate_nothing_extra() {
+        use serde_json::json;
+        use smg_grand_central::document::Admission;
+
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 256, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [
+                    { "priority": 0, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                    { "priority": -1, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+                ],
+            },
+        }))
+        .expect("admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let place_one = || {
+            let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&list, &cell)));
+            req.priority = -100;
+            let (placed, wait) = engine.preemptible(|| engine.place(&req));
+            (placed.expect("placed"), wait.expect("listed"))
+        };
+
+        // Warm all 16 shards of Bookings, Listings, and List so every shard has cap >= 4.
+        for _ in 0..4 {
+            let mut warm = Vec::with_capacity(128);
+            for _ in 0..128 {
+                warm.push(place_one());
+            }
+            drop(warm);
+            for _ in 0..16 {
+                drop(place_one());
+            }
+        }
+
+        // Measure non-pruning placement allocations with only 1 live entry on shard 0
+        // (total simultaneous bookings <= 2, below every shard's min non-empty map capacity).
+        let anchor = place_one();
+        for _ in 0..15 {
+            drop(place_one());
+        }
+        let (probe, baseline) = allocations_during(place_one);
+        assert!(baseline > 0);
+        drop((probe, anchor));
+
+        // Steady single-entry prune (each shard holds 1 ended entry, matching eviction steady state).
+        for _ in 0..16 {
+            drop(place_one());
+        }
+        for _ in 0..16 {
+            let (pair, allocs) = allocations_during(place_one);
+            assert_eq!(
+                allocs, baseline,
+                "single-entry list_as prune must add zero heap allocations"
+            );
+            drop(pair);
+        }
+
+        // Steady multi-entry prune (4 ended entries per shard): warm staging buffer once per shard.
+        for round in 0..2 {
+            let mut wave = Vec::with_capacity(64);
+            for _ in 0..64 {
+                wave.push(place_one());
+            }
+            drop(wave);
+            for _ in 0..16 {
+                let (pair, allocs) = allocations_during(place_one);
+                if round == 1 {
+                    assert_eq!(
+                        allocs, baseline,
+                        "steady multi-entry list_as prune must add zero heap allocations"
+                    );
+                }
+                drop(pair);
             }
         }
     }
@@ -2899,6 +2998,39 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
 #[cfg(feature = "in-process")]
 #[tokio::test]
 async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
+    let has_room = serde_json::json!({
+        "filter": [
+            "healthy",
+            {
+                "has-room": {
+                    "used": {
+                        "load.waiting_uncached_tokens": 1.0,
+                        "sent.tokens": 1.0
+                    },
+                    "capacity_per_worker": 5_000.0
+                }
+            }
+        ],
+        "score": ["least-requests"],
+        "pick": "best"
+    });
+    estimated_worker_is_picked_without_allocating(has_room, 0);
+}
+
+/// The estimated worker owes 4,000 tokens, or 8,000 where its send counts twice; its peer 6,000.
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn placeholder_least_load_after_the_first_decision_allocates_nothing() {
+    for pick in ["best", "power-of-two"] {
+        let least_load = serde_json::json!({ "score": ["least-load"], "pick": pick });
+        estimated_worker_is_picked_without_allocating(least_load, 6_000);
+    }
+}
+
+/// One worker estimates 4,000 waiting tokens 5 ms behind a send of 4,000, and its peer reports two
+/// requests and `peer_waiting` tokens.
+#[cfg(feature = "in-process")]
+fn estimated_worker_is_picked_without_allocating(profile: serde_json::Value, peer_waiting: u32) {
     use std::sync::Arc;
 
     use smg_grand_central::engine::{
@@ -2923,8 +3055,8 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
         registry.register(Arc::clone(&w)).expect("register");
         w
     };
-    let a = make("grpc://alloc-hr-a.invalid:50051");
-    let b = make("grpc://alloc-hr-b.invalid:50051");
+    let a = make("grpc://alloc-estimate-a.invalid:50051");
+    let b = make("grpc://alloc-estimate-b.invalid:50051");
     b.increment_load();
     b.increment_load();
     let workers = [Arc::clone(&a), Arc::clone(&b)];
@@ -2950,6 +3082,8 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
     };
     let idle = EngineLoad {
         dp_rank_count: Some(1),
+        waiting_requests: if peer_waiting == 0 { 0 } else { 2 },
+        waiting_uncached_tokens: Some(peer_waiting),
         ..EngineLoad::default()
     };
     monitor.apply_pushed_load(&a, 0, &estimate, t_ph);
@@ -2960,24 +3094,7 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
     let doc: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "profiles": {
-            "p": {
-                "filter": [
-                    "healthy",
-                    {
-                        "has-room": {
-                            "used": {
-                                "load.waiting_uncached_tokens": 1.0,
-                                "sent.tokens": 1.0
-                            },
-                            "capacity_per_worker": 5_000.0
-                        }
-                    }
-                ],
-                "score": ["least-requests"],
-                "pick": "best"
-            }
-        },
+        "profiles": { "p": profile },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }))
     .expect("parse");
@@ -3013,7 +3130,7 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
             .map(|t| t.position),
         Some(0)
     );
-    assert_eq!(allocs, 0, "placeholder has-room O(1) path allocated");
+    assert_eq!(allocs, 0, "an estimate over covered sends allocated");
 
     lease.issued_micros = clock.micros(t_after);
     lease.tokens = 500;
@@ -3030,5 +3147,5 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
             .map(|t| t.position),
         Some(0)
     );
-    assert_eq!(allocs_scan, 0, "placeholder has-room O(n) path allocated");
+    assert_eq!(allocs_scan, 0, "an estimate behind a later send allocated");
 }

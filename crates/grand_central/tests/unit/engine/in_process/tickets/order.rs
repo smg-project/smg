@@ -910,8 +910,8 @@ impl Room for AgedRoom {
         self.0.candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        self.0.turn_stands(pools, band)
+    fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        self.0.turn_stands(part, pools, band)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -954,7 +954,7 @@ impl Room for AgedRoom {
         self.0.ended(band, end, waited);
     }
 
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
+    fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut {
         self.0.put_out_checked(part, pools, band, scan_open)
     }
 

@@ -16,13 +16,11 @@ use parking_lot::RwLock as ParkingLotRwLock;
 use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
-#[cfg(test)]
-use super::common::MATCHED_TENANTS_CAP;
 use super::{
     common::{
         acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, NodeTenants,
         SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId, TenantKey,
-        FIRST_STAMP,
+        FIRST_STAMP, MATCHED_TENANTS_CAP, MAX_HIT_RETRIES,
     },
     RadixTree,
 };
@@ -745,6 +743,8 @@ pub struct PrefixMatchResult {
     pub tenant: TenantId,
     pub matched_token_count: usize,
     pub input_token_count: usize,
+    /// At most `MATCHED_TENANTS_CAP` tenants holding the matched prefix; if more hold it,
+    /// `tenant` may lie outside this list. Empty when nothing matched.
     pub matched_tenants: Vec<TenantId>,
 }
 
@@ -879,8 +879,23 @@ impl Node {
         Some(tenant)
     }
 
-    fn matched_tenants(&self) -> Vec<TenantId> {
-        self.tenant_last_access_time.matched_tenants()
+    #[inline(always)]
+    fn matched_tenants(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        self.tenant_last_access_time.tenants_of_hit(named)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_hit_keys(
+        &self,
+        named: &mut TenantKey,
+        out: &mut [Option<TenantKey>; MATCHED_TENANTS_CAP],
+    ) -> usize {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        self.tenant_last_access_time.capture_hit_keys(named, out)
     }
 
     #[inline(never)]
@@ -919,6 +934,8 @@ impl Node {
 
     /// For a match that ends inside this edge: no stamp, as the unused rest would share it.
     fn tenant_of_part(&self, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
         let tenant = self.get_any_tenant()?;
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -929,22 +946,33 @@ impl Node {
     /// A returned tenant is always one this call stamped, picked and stamped under the same
     /// `NodeTenants` read guard; `None` when unowned, and a match never re-attaches an evicted
     /// tenant.
+    #[inline(always)]
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        // `TenantKey` is a `&'static` pointer copy, so drop `last_tenant`'s read guard before
+        // taking `NodeTenants` to keep the shared read window minimal.
         let cached = self.last_tenant.read().clone();
-        let mut missed = false;
-        let tenant = cached
-            .filter(|tenant| self.tenant_last_access_time.touch_existing(tenant, ts))
-            .or_else(|| {
-                missed = true;
-                self.tenant_last_access_time.touch_first(ts)
-            })?;
+        if let Some(tenant) = cached {
+            if self.tenant_last_access_time.touch_existing(&tenant, ts) {
+                if track_lfu {
+                    self.hit_count.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(tenant);
+            }
+        }
+        self.touch_any_tenant_miss(ts, track_lfu)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch_any_tenant_miss(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
+        let tenant = self.tenant_last_access_time.touch_first(ts)?;
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
-        if missed || ts & 0xF == 0 {
-            if let Some(mut guard) = self.last_tenant.try_write() {
-                *guard = Some(TenantKey::clone(&tenant));
-            }
+        if let Some(mut guard) = self.last_tenant.try_write() {
+            *guard = Some(TenantKey::clone(&tenant));
         }
         Some(tenant)
     }
@@ -976,6 +1004,194 @@ struct ReplayStep {
     node: NodeRef,
     stamped: Option<TenantKey>,
     key: TokenPageKey,
+    end: usize,
+}
+
+const INLINE_PATH_CAP: usize = 2;
+const OVERFLOW_INITIAL_CAP: usize = 16;
+
+/// Stack-inline replay path for `match_and_insert_inner`: 0..=2 hops stay inline in `first` and
+/// `second` with zero heap allocations; 3+ hops spill into `overflow` starting at capacity 16
+/// (covering up to 18 hops in one allocation without reallocating).
+struct InlinePath {
+    len: usize,
+    first: Option<ReplayStep>,
+    second: Option<ReplayStep>,
+    overflow: Vec<ReplayStep>,
+}
+
+const EMPTY_PATH: InlinePath = InlinePath::new();
+
+impl InlinePath {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            first: None,
+            second: None,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> Option<&ReplayStep> {
+        match idx {
+            0 => self.first.as_ref(),
+            1 => self.second.as_ref(),
+            _ => self.overflow.get(idx - INLINE_PATH_CAP),
+        }
+    }
+
+    #[inline(always)]
+    fn last(&self) -> Option<&ReplayStep> {
+        match self.len {
+            1 => self.first.as_ref(),
+            2 => self.second.as_ref(),
+            _ => self.overflow.last(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, step: ReplayStep) {
+        match self.len {
+            0 => self.first = Some(step),
+            1 => self.second = Some(step),
+            _ => {
+                if self.overflow.len() == self.overflow.capacity() {
+                    Self::grow_overflow(&mut self.overflow);
+                }
+                self.overflow.push(step);
+            }
+        }
+        self.len += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_overflow(overflow: &mut Vec<ReplayStep>) {
+        overflow.reserve(overflow.len().max(OVERFLOW_INITIAL_CAP));
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<ReplayStep> {
+        let step = match self.len {
+            0 => return None,
+            1 => self.first.take(),
+            2 => self.second.take(),
+            _ => self.overflow.pop(),
+        };
+        self.len -= 1;
+        step
+    }
+
+    #[inline(always)]
+    fn prefix(&self, len: usize) -> PathPrefix<'_> {
+        PathPrefix { path: self, len }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PathPrefix<'a> {
+    path: &'a InlinePath,
+    len: usize,
+}
+
+impl PathPrefix<'_> {
+    const EMPTY: PathPrefix<'static> = PathPrefix {
+        path: &EMPTY_PATH,
+        len: 0,
+    };
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> Option<&ReplayStep> {
+        (idx < self.len).then(|| self.path.get(idx)).flatten()
+    }
+}
+
+struct RetryInsert<'a, 't> {
+    tokens: &'a [TokenId],
+    input_token_count: usize,
+    path_hash: Option<u64>,
+    select: &'a mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
+    credited_path: PathPrefix<'a>,
+    emptied: &'a NodeRef,
+    emptied_end: usize,
+}
+
+/// Tracks `(creation_time, edge_end)` for nodes that already received this hit's LFU count. A
+/// split copies `creation_time` and `hit_count` onto a shorter prefix (`<= edge_end`), whereas a
+/// suffix already split off before credit has a strictly larger `edge_end` and still gets counted.
+enum LfuCredited<'a> {
+    Walk1 {
+        inline: [(u64, usize); 8],
+        len: usize,
+        overflow: Vec<(u64, usize)>,
+    },
+    Retry(&'a mut HashMap<u64, usize, FxBuildHasher>),
+}
+
+impl LfuCredited<'_> {
+    fn walk1() -> Self {
+        Self::Walk1 {
+            inline: [(0, 0); 8],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, creation_time: u64, edge_end: usize) -> bool {
+        match self {
+            Self::Walk1 { .. } => false,
+            Self::Retry(map) => map.get(&creation_time).is_some_and(|&end| edge_end <= end),
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, creation_time: u64, edge_end: usize) {
+        match self {
+            Self::Walk1 {
+                inline,
+                len,
+                overflow,
+            } => match inline.get_mut(*len) {
+                Some(slot) => {
+                    *slot = (creation_time, edge_end);
+                    *len += 1;
+                }
+                None => overflow.push((creation_time, edge_end)),
+            },
+            Self::Retry(map) => {
+                map.insert(creation_time, edge_end);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn into_map(self) -> HashMap<u64, usize, FxBuildHasher> {
+        let mut map = HashMap::with_hasher(FxBuildHasher);
+        if let Self::Walk1 {
+            inline,
+            len,
+            overflow,
+        } = self
+        {
+            map.extend(inline[..len].iter().copied());
+            map.extend(overflow);
+        }
+        map
+    }
 }
 
 enum ReplayOwned {
@@ -1126,7 +1342,7 @@ impl TokenTree {
         path_hash: u64,
         stamp: Option<u64>,
     ) {
-        self.insert_tokens_stamped(tokens, tenant, Naming::UnlessNamed(path_hash), stamp);
+        self.insert_tokens_stamped(tokens, tenant, Naming::UnlessNamed(path_hash), stamp, || {});
     }
 
     /// `false` when no live node carries the hash (evicted or never held); the caller then asks a
@@ -1244,7 +1460,7 @@ impl TokenTree {
     }
 
     fn insert_tokens_hashed(&self, tokens: &[TokenId], tenant: &str, naming: Naming) {
-        self.insert_tokens_stamped(tokens, tenant, naming, None);
+        self.insert_tokens_stamped(tokens, tenant, naming, None, || {});
     }
 
     fn insert_tokens_stamped(
@@ -1253,6 +1469,7 @@ impl TokenTree {
         tenant: &str,
         naming: Naming,
         stamp: Option<u64>,
+        before_record: impl FnOnce(),
     ) {
         let page_size = self.page_size;
         let aligned_len = align_to_page(tokens.len(), page_size);
@@ -1281,6 +1498,7 @@ impl TokenTree {
             page_size,
         );
 
+        before_record();
         if let Some(end) = ends_at {
             self.record(&end, naming);
         }
@@ -1305,7 +1523,7 @@ impl TokenTree {
             ts,
             track_lfu,
             page_size,
-            &[],
+            PathPrefix::EMPTY,
             |n| self.add_tenant_tokens_ref(&tenant_id, n),
         )
         .1
@@ -1320,7 +1538,7 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
         page_size: usize,
-        replayed: &[ReplayStep],
+        replayed: PathPrefix<'_>,
     ) -> Option<ExtendGuard> {
         Self::insert_from_inner::<true>(
             ExtendGuard::unlocked(Arc::clone(&self.root)),
@@ -1355,7 +1573,7 @@ impl TokenTree {
             ts,
             track_lfu,
             page_size,
-            &[],
+            PathPrefix::EMPTY,
             credit,
         )
     }
@@ -1371,7 +1589,7 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
         page_size: usize,
-        replayed: &[ReplayStep],
+        replayed: PathPrefix<'_>,
         mut credit: impl FnMut(usize),
     ) -> (usize, Option<ExtendGuard>) {
         let mut tokens_added = 0usize;
@@ -1622,14 +1840,68 @@ impl TokenTree {
             };
         }
         let tokens = &tokens[..aligned_len];
+        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        let mut walk1 = LfuCredited::walk1();
+        if let Some(result) =
+            self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, &mut walk1)
+        {
+            return result;
+        }
+        let credited = if track_lfu {
+            walk1.into_map()
+        } else {
+            HashMap::with_hasher(FxBuildHasher)
+        };
+        self.match_prefix_retry(tokens, input_token_count, track_lfu, credited)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn match_prefix_retry(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+        track_lfu: bool,
+        mut credited: HashMap<u64, usize, FxBuildHasher>,
+    ) -> PrefixMatchResult {
+        for _ in 0..MAX_HIT_RETRIES {
+            let mut seen = LfuCredited::Retry(&mut credited);
+            if let Some(result) =
+                self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, &mut seen)
+            {
+                return result;
+            }
+            std::hint::spin_loop();
+        }
+        let mut seen = LfuCredited::Retry(&mut credited);
+        self.match_prefix_once::<true>(tokens, input_token_count, track_lfu, &mut seen)
+            .unwrap_or_else(|| PrefixMatchResult {
+                tenant: intern_tenant("empty").into(),
+                matched_token_count: 0,
+                input_token_count,
+                matched_tenants: Vec::new(),
+            })
+    }
+
+    fn match_prefix_once<const CAPTURE: bool>(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+        track_lfu: bool,
+        credited: &mut LfuCredited<'_>,
+    ) -> Option<PrefixMatchResult> {
+        let page_size = self.page_size;
         let mut matched_tokens = 0;
         let mut last_tenant: Option<TenantKey> = None;
         let mut last_match_node: Option<NodeRef> = None;
+        let mut last_partial = false;
+        let mut best_keys = [const { None }; MATCHED_TENANTS_CAP];
+        let mut best_len = 0usize;
+        let mut best_matched = 0usize;
+        let mut best_named: Option<TenantKey> = None;
+        let mut best_node: Option<(NodeRef, bool, bool)> = None;
         let mut remaining = tokens;
         let mut current = Arc::clone(&self.root);
-
-        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
         enum MatchStep {
             Done,
@@ -1670,16 +1942,40 @@ impl TokenTree {
                     if match_len == 0 {
                         MatchStep::Done
                     } else {
-                        let partial = match_len < child_tokens.len();
-                        let tenant = if partial {
-                            child.tenant_of_part(track_lfu)
+                        let edge_len = child_tokens.len();
+                        let partial = match_len < edge_len;
+                        let edge_end = matched_tokens + edge_len;
+                        let should_lfu =
+                            track_lfu && !credited.contains(child.creation_time, edge_end);
+                        let mut tenant = if partial {
+                            child.tenant_of_part(should_lfu)
                         } else {
-                            child.touch_any_tenant(next_timestamp(), track_lfu)
+                            child.touch_any_tenant(next_timestamp(), should_lfu)
                         };
 
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
+                            if should_lfu {
+                                credited.record(child.creation_time, edge_end);
+                            }
+                            if CAPTURE {
+                                if let Some(mut named) = tenant.take() {
+                                    let walked = named.clone();
+                                    let mut step_keys = [const { None }; MATCHED_TENANTS_CAP];
+                                    let count = child.capture_hit_keys(&mut named, &mut step_keys);
+                                    if count == 0 {
+                                        break 'probe MatchStep::Done;
+                                    }
+                                    best_keys = step_keys;
+                                    best_len = count;
+                                    best_matched = matched_tokens + match_len;
+                                    best_named = Some(named.clone());
+                                    best_node =
+                                        Some((Arc::clone(&child), named != walked, partial));
+                                    tenant = Some(named);
+                                }
+                            }
                             drop(child_tokens);
                             if partial {
                                 MatchStep::PartialMatch {
@@ -1711,6 +2007,7 @@ impl TokenTree {
                     if let Some(t) = tenant {
                         last_tenant = Some(t);
                         last_match_node = Some(node);
+                        last_partial = true;
                     }
                     break;
                 }
@@ -1730,14 +2027,49 @@ impl TokenTree {
             }
         }
 
-        PrefixMatchResult {
+        if CAPTURE {
+            return Some(match (best_named, best_node) {
+                (Some(named), Some((node, switched, partial))) => {
+                    if !partial && switched {
+                        node.touch_existing_tenant(&named, next_timestamp(), false);
+                    }
+                    let mut matched_tenants = Vec::with_capacity(best_len);
+                    for key in best_keys[..best_len].iter().flatten() {
+                        matched_tenants.push(TenantId::from(key.clone()));
+                    }
+                    PrefixMatchResult {
+                        tenant: named.into(),
+                        matched_token_count: best_matched,
+                        input_token_count,
+                        matched_tenants,
+                    }
+                }
+                _ => PrefixMatchResult {
+                    tenant: intern_tenant("empty").into(),
+                    matched_token_count: 0,
+                    input_token_count,
+                    matched_tenants: Vec::new(),
+                },
+            });
+        }
+
+        let mut matched_tenants = Vec::new();
+        if let (Some(node), Some(named)) = (last_match_node, &mut last_tenant) {
+            let walked = named.clone();
+            matched_tenants = node.matched_tenants(named);
+            if matched_tenants.is_empty() {
+                return None;
+            }
+            if !last_partial && *named != walked {
+                node.touch_existing_tenant(named, next_timestamp(), false);
+            }
+        }
+        Some(PrefixMatchResult {
             tenant: last_tenant.unwrap_or_else(|| intern_tenant("empty")).into(),
             matched_token_count: matched_tokens,
             input_token_count,
-            matched_tenants: last_match_node
-                .map(|node| node.matched_tenants())
-                .unwrap_or_default(),
-        }
+            matched_tenants,
+        })
     }
 
     /// Matches `tokens` and inserts them for `tenant` in one walk down the tree.
@@ -1833,11 +2165,10 @@ impl TokenTree {
 
         let mut matched_tokens = 0usize;
         let mut remaining = tokens;
-        let mut path: Vec<ReplayStep> = Vec::with_capacity(16);
-        let mut current: Option<usize> = None;
-        let mut last_full: Option<usize> = None;
-        let mut partial: Option<(NodeRef, TenantKey)> = None;
-        let mut match_frozen = false;
+        let mut path = InlinePath::new();
+        // How many steps of the path, from its start, have a tenant.
+        let mut held = 0usize;
+        let mut partial: Option<(NodeRef, TenantKey, usize)> = None;
 
         enum MatchStep {
             Stop,
@@ -1859,10 +2190,7 @@ impl TokenTree {
                 Some(page) if page_size == PAGE_SIZE => default_page_key(page),
                 _ => page_key_of(remaining, page_size),
             };
-            let current_node = match current {
-                Some(i) => &path[i].node,
-                None => &self.root,
-            };
+            let current_node = path.last().map_or(&self.root, |step| &step.node);
 
             let step = match current_node.children.get(&page_key) {
                 None => MatchStep::Stop,
@@ -1882,29 +2210,22 @@ impl TokenTree {
                         drop(child_tokens);
                         MatchStep::Stop
                     } else if match_len < child_tokens.len() {
+                        // Under the guard: a split must not come between the match and its tenant.
+                        let edge_len = child_tokens.len();
+                        let tenant = (held == path.len()).then(|| child.tenant_of_part(track_lfu));
                         drop(child_tokens);
-                        if !match_frozen {
-                            if let Some(t) = child.tenant_of_part(track_lfu) {
-                                matched_tokens += match_len;
-                                partial = Some((child, t));
-                            }
-                            match_frozen = true;
+                        if let Some(t) = tenant.flatten() {
+                            let edge_end = matched_tokens + edge_len;
+                            matched_tokens += match_len;
+                            partial = Some((child, t, edge_end));
                         }
                         MatchStep::Stop
                     } else {
-                        drop(child_tokens);
                         let mut tenant = None;
-                        if !match_frozen {
-                            match child.touch_any_tenant(ts, track_lfu) {
-                                None => {
-                                    match_frozen = true;
-                                }
-                                Some(t) => {
-                                    matched_tokens += match_len;
-                                    tenant = Some(t);
-                                }
-                            }
+                        if held == path.len() {
+                            tenant = child.touch_any_tenant(ts, track_lfu);
                         }
+                        drop(child_tokens);
                         MatchStep::Continue {
                             next: child,
                             advance: match_len,
@@ -1923,24 +2244,49 @@ impl TokenTree {
                     tenant,
                 } => {
                     if tenant.is_some() {
-                        last_full = Some(path.len());
+                        matched_tokens += advance;
+                        held = path.len() + 1;
                     }
                     path.push(ReplayStep {
                         node: next,
                         stamped: tenant,
                         key: page_key,
+                        end: matched_tokens,
                     });
                     remaining = &remaining[advance..];
-                    current = Some(path.len() - 1);
                 }
             }
         }
 
-        let (matched_key, matched_tenants) = match (&partial, last_full) {
-            (Some((node, t)), _) => (Some(TenantKey::clone(t)), node.matched_tenants()),
-            (None, Some(i)) => (path[i].stamped.clone(), path[i].node.matched_tenants()),
-            (None, None) => (None, Vec::new()),
+        let mut matched_key = None;
+        let mut matched_tenants = Vec::new();
+        let last = match &partial {
+            Some((node, t, end)) => Some((node, t, *end)),
+            None => held
+                .checked_sub(1)
+                .and_then(|i| path.get(i))
+                .and_then(|step| Some((&step.node, step.stamped.as_ref()?, step.end))),
         };
+        if let Some((node, t, emptied_end)) = last {
+            let mut named = t.clone();
+            matched_tenants = node.matched_tenants(&mut named);
+            if matched_tenants.is_empty() {
+                let mut retry = RetryInsert {
+                    tokens,
+                    input_token_count,
+                    path_hash,
+                    select,
+                    credited_path: path.prefix(held),
+                    emptied: node,
+                    emptied_end,
+                };
+                return self.retry_match_and_insert(&mut retry, before_record);
+            }
+            if partial.is_none() && named != *t {
+                node.touch_existing_tenant(&named, ts, false);
+            }
+            matched_key = Some(named);
+        }
         let tenant = match &matched_key {
             Some(k) => Arc::clone(k),
             None => intern_tenant("empty").into(),
@@ -1975,12 +2321,16 @@ impl TokenTree {
         let mut lost_edge = false;
         let mut replayed_len = 0usize;
         let mut terminal_locked = false;
-        for (i, step) in path.iter().enumerate() {
+        let mut prev_node: Option<&NodeRef> = None;
+        for i in 0..path_len {
+            let Some(step) = path.get(i) else {
+                break;
+            };
             let acquire_guard = need_terminal_guard && i + 1 == path_len;
             let mut guard = acquire_guard.then(|| ExtendRef::lock(&step.node));
             match replay_owned_step(
                 &step.node,
-                || i.checked_sub(1).map_or(&self.root, |p| &path[p].node),
+                || prev_node.unwrap_or(&self.root),
                 step.stamped.as_ref(),
                 &tenant_id,
                 ts,
@@ -2001,10 +2351,9 @@ impl TokenTree {
                 ReplayOwned::Missing => {
                     // Release child guard before locking parent's leaf guard and children shard.
                     drop(guard);
-                    let parent = i.checked_sub(1).map(|p| &path[p].node);
                     let keep = acquire_guard.then_some(&mut terminal_locked);
                     if !self.replay_attach_step(
-                        parent, &step.node, step.key, &tenant_id, ts, track_lfu, keep,
+                        prev_node, &step.node, step.key, &tenant_id, ts, track_lfu, keep,
                     ) {
                         lost_edge = true;
                         replayed_len = i;
@@ -2012,6 +2361,7 @@ impl TokenTree {
                     }
                 }
             }
+            prev_node = Some(&step.node);
         }
         if !lost_edge {
             if let Some(last) = path.pop() {
@@ -2033,7 +2383,7 @@ impl TokenTree {
                 ts,
                 track_lfu,
                 page_size,
-                &path[..replayed_len],
+                path.prefix(replayed_len),
             );
             before_record();
             if let Some(end) = ends_at {
@@ -2054,6 +2404,32 @@ impl TokenTree {
             self.record_hash(end, path_hash);
         }
 
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retry_match_and_insert<'t>(
+        &self,
+        retry: &mut RetryInsert<'_, 't>,
+        before_record: impl FnOnce(),
+    ) -> PrefixMatchResult {
+        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        let mut credited = HashMap::with_hasher(FxBuildHasher);
+        if track_lfu {
+            for i in 0..retry.credited_path.len() {
+                if let Some(step) = retry.credited_path.get(i) {
+                    credited.insert(step.node.creation_time, step.end);
+                }
+            }
+            credited.insert(retry.emptied.creation_time, retry.emptied_end);
+        }
+        let result =
+            self.match_prefix_retry(retry.tokens, retry.input_token_count, track_lfu, credited);
+        if let Some(tenant) = (retry.select)(&result) {
+            let naming = retry.path_hash.map_or(Naming::None, Naming::Newest);
+            self.insert_tokens_stamped(retry.tokens, tenant, naming, None, before_record);
+        }
         result
     }
 

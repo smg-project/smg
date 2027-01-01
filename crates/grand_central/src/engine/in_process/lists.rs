@@ -12,9 +12,9 @@ use smg_worker::{
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
-use crate::engine::view::FixedFacts;
 #[cfg(feature = "follower")]
 use crate::engine::view::WorkerId;
+use crate::engine::view::{FixedFacts, Phase};
 
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
@@ -447,6 +447,18 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// do not wait here: waiting blocks event handling and load snapshot updates. A filled cell
     /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
+
+    /// The lists that a request of `model` lends now, by its phase: one list alone, or a pair's
+    /// prefills and decodes and then its encoders. The upkeep joins those of each phase that the
+    /// document places to the load limits. Hand none where a request finds no worker: one waiting
+    /// request at a time then has a turn with nothing booked, as where none is ever handed, the
+    /// default. Return `true` in [`Self::hands_pools`], and do not wait: the task stands still.
+    fn pools_of(&self, _model: &str, _hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {}
+
+    /// Whether [`Self::pools_of`] hands pools for upkeep, leaving quiet staffed rooms to the sweep.
+    fn hands_pools(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]

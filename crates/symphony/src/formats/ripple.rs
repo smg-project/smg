@@ -22,6 +22,7 @@ pub fn ripple() -> Format {
         .calls(CallSyntax::Json)
         .opens_turn("<|im_start|>assistant")
         .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
+        .thought_close_joins_after()
 }
 
 #[cfg(test)]
@@ -140,5 +141,97 @@ mod tests {
             ripple().layout(),
             crate::formats::qwen3(CallSyntax::Json).layout()
         );
+    }
+
+    #[test]
+    fn a_call_tag_behind_the_thoughts_close_makes_its_blank_line_optional() {
+        use serde_json::json;
+
+        use crate::{
+            grammar::{GrammarStart, Options},
+            testing::{the_same_at_every_cut, weather_tools},
+        };
+        let (format, tools) = (ripple(), weather_tools());
+        let blank = json!({"type": "const_string", "value": "\n\n"});
+        let opt = json!({"type": "optional", "content": blank});
+        for (at_least_one, one_call, passed) in [
+            (false, false, &tools[..]),
+            (false, true, &tools[..]),
+            (true, false, &tools[..]),
+            (true, true, &tools[..1]),
+        ] {
+            let tag = |reasoning_open, thought_closed, start, opening| {
+                let opts = Options {
+                    at_least_one,
+                    reasoning_open,
+                    thought_closed,
+                    one_call,
+                    start,
+                };
+                let g = if opening {
+                    format.grammar_opening_the_thought(passed, opts)
+                } else {
+                    format.grammar_for(passed, opts)
+                }
+                .expect("a tag");
+                assert_eq!(g.check(), Ok(()));
+                assert_eq!(g.clone().in_older_vocabulary().check(), Ok(()));
+                g.payload()["format"].clone()
+            };
+            let calls = tag(false, false, GrammarStart::Unknown, false);
+            let gated = tag(false, false, GrammarStart::AfterReasoning, false);
+            assert_eq!(gated, json!({"type": "sequence", "elements": [opt, calls]}));
+            assert_eq!(tag(true, false, GrammarStart::AfterReasoning, false), gated);
+            for start in [GrammarStart::Unknown, GrammarStart::Either] {
+                for opening in [false, true] {
+                    let prefix = tag(true, false, start, opening);
+                    if at_least_one {
+                        let elems = prefix["elements"].as_array().expect("sequence");
+                        assert_eq!(&elems[elems.len() - 2..], &[opt.clone(), calls.clone()]);
+                    } else {
+                        assert_eq!(prefix, calls, "{start:?}");
+                    }
+                }
+            }
+            for opening in [false, true] {
+                let first = tag(true, false, GrammarStart::FirstToken, opening);
+                assert_eq!(
+                    &first["elements"].as_array().expect("seq")[1..],
+                    &[blank.clone(), calls.clone()]
+                );
+            }
+            assert_eq!(tag(false, true, GrammarStart::AfterReasoning, false), calls);
+        }
+        assert!(!format
+            .clone()
+            .without_reasoning()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .without_calls()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .without_calls_as_written()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .with_forced_call(crate::ForcedCall::Arguments)
+            .joins_thought_close_with_after());
+        let call = concat!(
+            "<tool_call>\n",
+            r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#,
+            "\n</tool_call>"
+        );
+        for sep in ["", "\n\n", "\n\n\n\n"] {
+            let said =
+                the_same_at_every_cut(run_pieces, &format!("<think>\nplan\n</think>{sep}{call}"));
+            assert_eq!(said.reasoning, "\nplan\n");
+            assert!(said.content.is_empty());
+            assert_eq!(
+                said.calls,
+                [("get_weather".into(), r#"{"city": "Paris"}"#.into())]
+            );
+        }
     }
 }
