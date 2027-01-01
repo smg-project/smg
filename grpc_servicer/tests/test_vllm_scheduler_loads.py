@@ -705,8 +705,8 @@ def test_deferred_skipped_waiting_excluded_from_runnable_waiting_and_token_estim
     per_rank = {
         # Deferred-only (e.g. NIXL pulls awaiting remote KV transfer)
         0: stats(running=4, waiting=0, usage=0.30, skipped=8),
-        # Mixed runnable + deferred
-        1: stats(running=2, waiting=3, usage=0.40, skipped=8),
+        # Mixed runnable + deferred (1 runnable slot alongside 8 deferred)
+        1: stats(running=2, waiting=1, usage=0.40, skipped=8),
         # Older vLLM without num_skipped_waiting_reqs attribute
         2: NS(num_running_reqs=1, num_waiting_reqs=2, kv_cache_usage=0.20),
         # Explicit None for num_skipped_waiting_reqs
@@ -714,13 +714,14 @@ def test_deferred_skipped_waiting_excluded_from_runnable_waiting_and_token_estim
     }
     eng = engine([NS(last_scheduler_stats_dict=per_rank)], (0, 1, 2, 3))
     trackers = LoadTracker(clock=lambda: 1000.0)
-    trackers.submitted("deferred-pull", 4000, rank=0)
-    trackers.submitted("runnable-1", 500, rank=1)
+    trackers.submitted("rank0-unstarted", 4000, rank=0)
+    trackers.submitted("older-unstarted", 4000, rank=1)
+    trackers.submitted("newer-unstarted", 500, rank=1)
 
     result = loads.build_loads_response(eng, pb.GetLoadsRequest(), trackers=trackers)
     assert [(x.dp_rank, x.num_waiting_reqs, x.num_total_reqs) for x in result.loads] == [
         (0, 0, 4),
-        (1, 3, 5),
+        (1, 1, 3),
         (2, 2, 3),
         (3, 2, 3),
     ]
@@ -728,7 +729,7 @@ def test_deferred_skipped_waiting_excluded_from_runnable_waiting_and_token_estim
 
     lookup = loads.load_record_lookup(eng, trackers=trackers)
     assert (lookup(0).waiting_requests, lookup(0).waiting_uncached_tokens) == (0, 0)
-    assert (lookup(1).waiting_requests, lookup(1).waiting_uncached_tokens) == (3, 500)
+    assert (lookup(1).waiting_requests, lookup(1).waiting_uncached_tokens) == (1, 500)
     assert lookup(2).waiting_requests == 2
     assert lookup(3).waiting_requests == 2
 

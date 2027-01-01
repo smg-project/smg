@@ -2674,10 +2674,15 @@ async fn deferred_waiting_is_excluded_from_runnable_waiting_load_per_rank() {
         .state
         .shared
         .loads
-        .submitted(1, &Arc::from("deferred-pull"), 500);
+        .submitted(1, &Arc::from("older-unstarted"), 4_000);
+    h.server
+        .state
+        .shared
+        .loads
+        .submitted(1, &Arc::from("newer-unstarted"), 500);
     for (runnable, deferred, usage, expected_queued_tokens) in [
         (0_u64, 4_u64, 0.25_f64, 0_i32),
-        (3, 4, 0.50, 500),
+        (1, 4, 0.50, 500),
         (0, 0, 0.125, 0),
     ] {
         let expected_waiting = i32::try_from(runnable).unwrap();

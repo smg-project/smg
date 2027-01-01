@@ -6655,6 +6655,9 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
 async fn deferred_waiting_excluded_from_exposed_waiting_but_blocks_false_idle_and_guides_dp() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;
 
+    let initial_idle = send_idle_kv(&mut engines[0], &client, 0.25).await;
+    assert_eq!(initial_idle.active_kv_usage, Some(0.0));
+
     let load = send_batch_and_wait_kv(
         &mut engines[0],
         &client,
@@ -6663,25 +6666,73 @@ async fn deferred_waiting_excluded_from_exposed_waiting_but_blocks_false_idle_an
             scheduler_stats: Some(SchedulerStats {
                 num_running_reqs: 0,
                 num_waiting_reqs: 0,
-                num_skipped_waiting_reqs: 4,
-                kv_cache_usage: 0.35,
+                num_skipped_waiting_reqs: 2,
+                kv_cache_usage: 0.625,
             }),
             ..Default::default()
         },
-        0.35,
+        0.625,
     )
     .await;
     assert_eq!(load.num_waiting, 0);
-    assert_eq!(load.num_skipped_waiting, 4);
+    assert_eq!(load.num_skipped_waiting, 2);
     assert_eq!(
         load.active_kv_usage, None,
-        "deferred waiting requests must not confirm rank idle"
+        "deferred waiting requests must clear confirmed idle"
     );
 
-    // An unpinned request still prefers the sibling rank with zero deferred work.
-    let _stream = unpinned_request_lands_on(&client, &mut engines[1], "unpinned").await;
+    // Rank 0 scores 2 + 2*6*(0.625 - 0.5) = 3.5; rank 1 scores 3.0, so score (not scan order) picks rank 1.
+    send_batch_and_wait_kv(
+        &mut engines[1],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 3,
+                num_waiting_reqs: 0,
+                num_skipped_waiting_reqs: 0,
+                kv_cache_usage: 0.625,
+            }),
+            ..Default::default()
+        },
+        0.625,
+    )
+    .await;
+    let mut stream = unpinned_request_lands_on(&client, &mut engines[1], "unpinned").await;
 
-    // Once deferred waiting drains, rank 0 confirms idle cleanly.
+    let finish_outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 1,
+        outputs: vec![EngineCoreOutput {
+            request_id: "unpinned".into(),
+            new_token_ids: vec![7],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            num_skipped_waiting_reqs: 4,
+            kv_cache_usage: 0.42,
+        }),
+        finished_requests: Some(std::collections::BTreeSet::from(["unpinned".to_string()])),
+        ..Default::default()
+    });
+    engines[1]
+        .send_output(vec![Bytes::from(encode_msgpack(&finish_outputs).unwrap())])
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+    let finished = client.engine_load(1).expect("rank 1 load stored");
+    assert_eq!(
+        (
+            finished.num_running,
+            finished.num_waiting,
+            finished.num_skipped_waiting,
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(finished.active_kv_usage, Some(0.0));
+
     let drained = send_idle_kv(&mut engines[0], &client, 0.31).await;
     assert_eq!(drained.num_waiting, 0);
     assert_eq!(drained.num_skipped_waiting, 0);
