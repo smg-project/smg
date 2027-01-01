@@ -4,6 +4,7 @@
 use std::{
     cell::Cell,
     cmp::Reverse,
+    mem,
     sync::{
         atomic::{
             AtomicI32, AtomicU32, AtomicU64, AtomicU8,
@@ -19,8 +20,8 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    fits, has_room, over_bit, Admitted, BandEntries, DeferredPayloads, LoadDefer, LoadLimitRule,
-    LoadLimits, Part, WorkerLoad, WAITS,
+    contained, fits, has_room, keep_first, over_bit, Admitted, BandEntries, DeferredPayloads,
+    LoadDefer, LoadLimitRule, LoadLimits, Part, WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -45,11 +46,16 @@ const HANDED: u8 = 5;
 const CUT: u8 = 6;
 const CUT_HANDED: u8 = 7;
 
+/// Replaces one poll makes before waking the caller to re-poll if still displaced.
+const MAX_POLL_RETRIES: u8 = 4;
+
 /// [`TAKEN`] and [`SENT`] must stay the two lowest words: one compare reads either
 /// ([`Mark::stands`]), and a request that sent nothing sorts ahead of one that sent a byte.
 #[derive(Debug)]
 pub(crate) struct Mark {
     word: AtomicU8,
+    /// Bumped under `waker`'s lock on every replace, so `Relaxed` is enough.
+    epoch: AtomicU32,
     waker: Mutex<Option<Waker>>,
 }
 
@@ -57,6 +63,7 @@ impl Mark {
     pub(crate) fn new() -> Self {
         Self {
             word: AtomicU8::new(TAKEN),
+            epoch: AtomicU32::new(0),
             waker: Mutex::new(None),
         }
     }
@@ -65,6 +72,7 @@ impl Mark {
     fn waking(waker: Waker) -> Self {
         Self {
             word: AtomicU8::new(TAKEN),
+            epoch: AtomicU32::new(0),
             waker: Mutex::new(Some(waker)),
         }
     }
@@ -114,22 +122,52 @@ impl Mark {
     }
 
     /// The mark is read again under the waker's lock: a put-out that took the mark before that read
-    /// is seen there, and one after it finds the waker.
+    /// is seen there, and one after it finds the waker. Clones and drops run unlocked.
     pub(crate) fn poll_put_out(&self, cx: &mut Context<'_>) -> Poll<()> {
         if self.was_put_out() {
             return Poll::Ready(());
         }
-        let mut waker = self.waker.lock();
-        if self.was_put_out() {
-            return Poll::Ready(());
+        let (mut fresh, mut mine, mut tries) = (None, None, 0u8);
+        loop {
+            let mut waker = self.waker.lock();
+            let word = self.word.load(Acquire);
+            let prev = mine.take();
+            let ready = matches!(word, PUT_OUT | HANDED | CUT | CUT_HANDED);
+            let owned = (waker.is_some() && prev == Some(self.epoch.load(Relaxed)))
+                || waker.as_ref().is_some_and(|k| k.will_wake(cx.waker()));
+            let exhausted = !ready && word <= SENT && !owned && tries >= MAX_POLL_RETRIES;
+            let old = if ready || word > SENT || owned || exhausted {
+                fresh.take()
+            } else if let Some(next) = fresh.take() {
+                tries += 1;
+                let epoch = self.epoch.fetch_add(1, Relaxed).wrapping_add(1);
+                let old = waker.replace(next);
+                mine = old.is_some().then_some(epoch);
+                old
+            } else {
+                drop(waker);
+                fresh = Some(cx.waker().clone());
+                continue;
+            };
+            drop(waker);
+            if let Some(w) = old {
+                if std::thread::panicking() {
+                    contained(|| drop(w));
+                }
+            }
+            if ready {
+                return Poll::Ready(());
+            } else if exhausted {
+                if std::thread::panicking() {
+                    contained(|| cx.waker().wake_by_ref());
+                } else {
+                    cx.waker().wake_by_ref();
+                }
+                return Poll::Pending;
+            } else if mine.is_none() {
+                return Poll::Pending;
+            }
         }
-        if !waker
-            .as_ref()
-            .is_some_and(|kept| kept.will_wake(cx.waker()))
-        {
-            *waker = Some(cx.waker().clone());
-        }
-        Poll::Pending
     }
 
     fn wake(&self) {
@@ -418,11 +456,32 @@ pub(crate) enum OfLease {
     },
 }
 
+const PRUNE_KEEP: usize = 64;
+
+/// `pruned` is always empty under the lock; only its capacity is lent to multi-entry prunes.
+#[derive(Debug, Default)]
+struct ShardListed {
+    by_class: [Vec<Arc<Listed>>; CLASSES],
+    pruned: Vec<Arc<Listed>>,
+}
+
+#[cold]
+#[inline(never)]
+fn drop_pruned(first: Arc<Listed>, rest: &mut Vec<Arc<Listed>>) {
+    let mut panic = None;
+    for entry in std::iter::once(first).chain(rest.drain(..)) {
+        keep_first(&mut panic, || drop(entry));
+    }
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct Shard {
     live: [AtomicU32; CLASSES],
-    listed: Mutex<[Vec<Arc<Listed>>; CLASSES]>,
+    listed: Mutex<ShardListed>,
 }
 
 #[derive(Debug)]
@@ -531,14 +590,36 @@ impl List {
         });
         // An arrival must see the first send's counts as soon as it can name the lease.
         sent(&listed);
+        let (mut first, mut rest) = (None, Vec::new());
         let mut classes = shard.listed.lock();
-        let of_class = classes.get_mut(class)?;
+        let ShardListed { by_class, pruned } = &mut *classes;
+        let of_class = by_class.get_mut(class)?;
         let stand = usize::try_from(live.load(Relaxed)).unwrap_or(usize::MAX);
         if of_class.len() > stand.saturating_mul(2) {
-            of_class.retain(|kept| kept.stands());
+            let mut dead = of_class.extract_if(.., |kept| !kept.stands());
+            if let Some(one) = dead.next() {
+                first = Some(one);
+                if let Some(two) = dead.next() {
+                    rest = mem::take(pruned);
+                    rest.push(two);
+                    rest.extend(dead);
+                }
+            }
         }
-        of_class.push(Arc::clone(&listed));
+        // A pruned last `Arc` drops a host `Waker` that may re-enter this shard, so drop unlocked;
+        // push and count the new listing only after, so a panicking drop strands nothing.
+        if let Some(first) = first {
+            drop(classes);
+            drop_pruned(first, &mut rest);
+            classes = shard.listed.lock();
+            if rest.capacity() <= PRUNE_KEEP && classes.pruned.capacity() < rest.capacity() {
+                mem::swap(&mut classes.pruned, &mut rest);
+            }
+        }
+        classes.by_class.get_mut(class)?.push(Arc::clone(&listed));
         live.fetch_add(1, Relaxed);
+        drop(classes);
+        drop(rest);
         Some(listed)
     }
 
@@ -621,11 +702,21 @@ impl List {
         serves: impl Fn(&Listed) -> bool,
         holds: impl FnOnce(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
+        struct Guarded(Option<(Arc<Listed>, u8)>);
+        impl Drop for Guarded {
+            fn drop(&mut self) {
+                if let Some(held) = self.0.take() {
+                    if std::thread::panicking() {
+                        contained(|| drop(held));
+                    }
+                }
+            }
+        }
         if !self.any_under(floor) {
             return None;
         }
         let mut reach = REACH;
-        let mut best: Option<(Arc<Listed>, u8)> = None;
+        let mut best = Guarded(None);
         for class in 0..self.under(floor) {
             let stands = |shard: &&Shard| {
                 let live = shard.live.get(class);
@@ -637,8 +728,9 @@ impl List {
             }
             let share = (reach / holding).max(2);
             for shard in self.shards.iter().filter(stands) {
+                let mut replaced = Guarded(None);
                 let classes = shard.listed.lock();
-                let Some(of_class) = classes.get(class) else {
+                let Some(of_class) = classes.by_class.get(class) else {
                     continue;
                 };
                 for listed in of_class.iter().rev().take(share.min(reach)) {
@@ -651,27 +743,47 @@ impl List {
                         |listed: &Listed, word: u8| (word, listed.class, Reverse(listed.turn));
                     let better =
                         |(best, read): &(Arc<Listed>, u8)| key(listed, word) < key(best, *read);
-                    if best.as_ref().is_none_or(better) {
-                        best = Some((Arc::clone(listed), word));
+                    if best.0.as_ref().is_none_or(better) {
+                        // Only a shard's first swap can hand back an earlier shard's entry (maybe
+                        // its last `Arc`); later swaps hand back clones `of_class` still holds.
+                        let prev = best.0.replace((Arc::clone(listed), word));
+                        if replaced.0.is_none() {
+                            replaced.0 = prev;
+                        }
+                    }
+                }
+                drop(classes);
+                if let Some(prev) = replaced.0.take() {
+                    let mut panic = None;
+                    keep_first(&mut panic, || drop(prev));
+                    if let Some(payload) = panic {
+                        if let Some(held) = best.0.take() {
+                            contained(|| drop(held));
+                        }
+                        std::panic::resume_unwind(payload);
                     }
                 }
                 if reach == 0 {
                     break;
                 }
             }
-            if best.as_ref().is_some_and(|(_, word)| *word == TAKEN) || reach == 0 {
+            if best.0.as_ref().is_some_and(|(_, word)| *word == TAKEN) || reach == 0 {
                 break;
             }
         }
-        let (out, word) = best.filter(|(out, _)| holds(out))?;
+        let (out, word) = best.0.as_ref()?;
+        if !holds(out) {
+            return None;
+        }
         let names = out.named.as_ref().is_none_or(|named| {
             let took = named.compare_exchange(UNNAMED, by, Relaxed, Relaxed);
             took.is_ok()
         });
-        let to = if word == TAKEN { PUT_OUT } else { CUT };
-        if !names || !out.mark.turn(word, to) {
+        let to = if *word == TAKEN { PUT_OUT } else { CUT };
+        if !names || !out.mark.turn(*word, to) {
             return None;
         }
+        let (out, _) = best.0.take()?;
         self.left(&out);
         out.wake();
         Some(out)
@@ -692,15 +804,19 @@ impl List {
         }
     }
 
-    pub(super) fn sweep(&self) {
+    pub(super) fn sweep(&self, out: &mut Vec<Arc<Listed>>) {
         for shard in &self.shards {
             let mut classes = shard.listed.lock();
-            for of_class in classes.iter_mut().filter(|of_class| !of_class.is_empty()) {
-                of_class.retain(|kept| kept.stands());
+            for of_class in classes.by_class.iter_mut().filter(|c| !c.is_empty()) {
+                out.extend(of_class.extract_if(.., |kept| !kept.stands()));
                 if of_class.is_empty() {
                     *of_class = Vec::new();
                 }
             }
+            let empty = classes.by_class.iter().all(Vec::is_empty);
+            let pruned = empty.then(|| mem::take(&mut classes.pruned));
+            drop(classes);
+            drop(pruned);
         }
     }
 
@@ -717,7 +833,7 @@ impl List {
         let mut held = (0, 0);
         for shard in &self.shards {
             let classes = shard.listed.lock();
-            for of_class in classes.iter() {
+            for of_class in &classes.by_class {
                 held.0 += of_class.len();
                 held.1 += of_class.iter().filter(|kept| kept.stands()).count();
             }
@@ -812,6 +928,7 @@ impl LoadLimits {
         let on_if = if pool == 0 && load.live_worker.is_some() {
             let live = load.in_flight();
             if live == i64::MAX {
+                let _ = self.closed_by_panic(load, pool);
                 return false;
             }
             live
@@ -1102,10 +1219,10 @@ impl LoadLimits {
         self.counts.put_out(band, by);
     }
 
-    pub(super) fn sweep_put_out(&self) {
+    pub(super) fn sweep_put_out(&self, out: &mut Vec<Arc<Listed>>, forgive: bool) {
         if let Some(list) = self.outs.as_deref() {
-            list.sweep();
-            if self.latch.load(Relaxed) & WAITS == 0 {
+            list.sweep(out);
+            if forgive && self.latch.load(Relaxed) & WAITS == 0 {
                 list.forgive();
             }
         }

@@ -32,6 +32,12 @@ router:
   #    --policy choices; values.schema.json lists them).
   policy: cache_aware
 
+  # -- Grand Central switch passed to the router (--grand-central): "" (default,
+  #    omitted so the gateway uses its default "on"), "on", or "off" (keeps the
+  #    classic routing policies for this release; quote "on"/"off" in YAML so it
+  #    stays text). Refused at render beside grandCentralAddress when set to "off".
+  grandCentral: ""
+
   # -- The address of a Grand Central controller's gateway listener, as
   #    host:port. "" (the default) leaves the router on its own. With an
   #    address the router goes under that controller: the chart passes
@@ -215,7 +221,7 @@ router:
   requestTimeoutSecs: 1800
   grpcRequestTimeoutSecs: 0    # bound on a request to a gRPC worker, from its dispatch to its last message; 0 = no bound
   maxConcurrentRequests: -1    # in-flight requests admitted before shedding with 429 or 503;
-                               # -1 = the host-derived bound (1024 per available core, at least 4096), 0 = no bound
+                               # -1 = automatic 90% of healthy single-model servers' max_running_requests shared across gateways (disabled process-wide while any bound policy spec scheduler holds; CPU-core fallback: 1024 per core, at least 4096), 0 = no bound
   queueSize: 100
   queueTimeoutSecs: 60
 

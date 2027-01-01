@@ -26,7 +26,10 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    app_context::{testing::app_context_for_tests, AppContext},
+    app_context::{
+        testing::{app_context_for_tests, classic_app_context},
+        AppContext,
+    },
     config::RouterConfig,
     routers::{
         common::{
@@ -158,12 +161,13 @@ fn step_succeeds(result: WorkflowResult<StepResult>) {
 }
 
 #[tokio::test]
-async fn a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_policy() {
+async fn classic_a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_policy() {
     use smg_worker::test_support::connected_zmq_group;
 
     use crate::workflow::steps::local::UpdatePoliciesForWorkerStep;
     let worker = connected_zmq_group("ipc:///tmp/smg-unchanged-labels", 2);
-    let host = make_app_context(std::slice::from_ref(&worker));
+    let host = classic_app_context(RouterConfig::default());
+    host.worker_registry.register(Arc::clone(&worker)).unwrap();
     let mut context = make_refresh_context(Arc::clone(&host), Arc::clone(&worker), HashMap::new());
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut context).await);
     let ranks = context.data.updated_workers.clone().unwrap();
@@ -1195,8 +1199,10 @@ async fn zmq_update_preserves_transport_state_and_the_live_client() {
         Some(handshake.as_str())
     );
     assert_eq!(new.metadata().zmq_engine_count(), Some(2));
-    assert_eq!(new.metadata().spec.overload.waiting_requests, Some(8));
-    assert_eq!(new.metadata().overload.waiting_requests, Some(8));
+    // Under Grand Central (on by default), per-worker overload thresholds are ignored in favor
+    // of admission load_limits.
+    assert_eq!(new.metadata().spec.overload.waiting_requests, None);
+    assert_eq!(new.metadata().overload.waiting_requests, None);
     assert!(
         new.connect_signal_tx.is_some(),
         "ZMQ promotion stays event-driven after an update"

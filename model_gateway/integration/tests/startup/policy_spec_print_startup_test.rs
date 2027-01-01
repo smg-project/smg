@@ -39,6 +39,25 @@ fn disabling_protection_prints_the_switch_on_every_binding_without_limits() {
 }
 
 #[test]
+fn shed_only_print_warns_on_stderr_while_keeping_stdout_yaml_only() {
+    let answer = print(&["--worker-overload-shed"]).expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0));
+    let spec: PolicySpec = serde_yaml::from_slice(&answer.stdout).expect("stdout stays pure YAML");
+    assert!(spec.admissions.is_empty());
+    let stderr = text(&answer.stderr);
+    assert!(
+        stderr.contains("WARNING: Grand Central: --worker-overload-shed"),
+        "{stderr}"
+    );
+
+    let protected = print(&["--worker-overload-shed", "--worker-overload-protection"])
+        .expect("the binary runs");
+    assert_eq!(protected.status.code(), Some(0));
+    assert!(serde_yaml::from_slice::<PolicySpec>(&protected.stdout).is_ok());
+    assert_eq!(text(&protected.stderr), "");
+}
+
+#[test]
 fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     let workers = ["http://worker-a:8000", "http://worker-b:8000"];
     let answer = print(&[
@@ -55,12 +74,10 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     let mut document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
     let preset = PolicySpec::preset("cache_aware").expect("a preset");
-    let limits: Vec<&str> = document.admissions.keys().map(String::as_str).collect();
-    assert_eq!(limits, ["worker_load_single"]);
-    document.admissions.clear();
+    assert!(document.admissions.is_empty());
     for binding in &mut document.bindings {
-        assert_eq!(binding.admission.as_deref(), Some("worker_load_single"));
-        binding.admission = None;
+        assert!(binding.admission.is_none());
+        assert!(!binding.overload.take().expect("overload switch").enabled);
     }
     assert_eq!(document, preset);
 
@@ -190,12 +207,18 @@ fn the_print_reports_a_failed_stdout_write() {
 
 #[test]
 fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
-    let answer = print(&["--dp-minimum-tokens-scheduler"]).expect("the binary runs");
+    let answer = print(&[
+        "--prefill-dp-aware",
+        "false",
+        "--dp-minimum-tokens-scheduler",
+    ])
+    .expect("the binary runs");
     assert_eq!(answer.status.code(), Some(1));
     assert_eq!(text(&answer.stdout), "");
     let stderr = text(&answer.stderr);
     assert!(
-        is_one_sentence_headed(&stderr, "dp_minimum_tokens_scheduler = true: "),
+        is_one_sentence_headed(&stderr, "dp_minimum_tokens_scheduler = true: ")
+            && stderr.contains("--grand-central off"),
         "{stderr}"
     );
 }

@@ -3,7 +3,7 @@ use smg_grand_central::document::{BindingSpec, OverloadSpec, PolicySpec};
 use super::{PolicyConfig, RouterConfig};
 use crate::{
     app_context::AppContextBuilder,
-    config::test_support::with_flag_limits,
+    config::test_support::{with_flag_limits, with_limits},
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
 };
 
@@ -81,7 +81,11 @@ fn startup_names_overload_steering_without_a_load_limit() {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(path), "{lines:?}");
     }
-    let limited = with_flag_limits(explicit);
+    let stated = RouterConfig {
+        worker_overload_stated: (true, true),
+        ..RouterConfig::default()
+    };
+    let limited = with_limits(explicit, &stated);
     assert!(warned(&supplied(limited), "states no load limit").is_empty());
 }
 
@@ -232,9 +236,27 @@ fn startup_names_a_refusal_no_load_limit_can_meet() {
         (steering, None),
         (shed_only, Some("bindings[0]")),
         (refuse_only, Some("bindings[0]")),
-        (with_flag_limits(by_block.clone()), None),
+        (
+            with_limits(
+                by_block.clone(),
+                &RouterConfig {
+                    worker_overload_stated: (true, true),
+                    ..RouterConfig::default()
+                },
+            ),
+            None,
+        ),
         (by_block, Some("bindings[0]")),
-        (with_flag_limits(by_profile.clone()), None),
+        (
+            with_limits(
+                by_profile.clone(),
+                &RouterConfig {
+                    worker_overload_stated: (true, true),
+                    ..RouterConfig::default()
+                },
+            ),
+            None,
+        ),
         (by_profile, Some("bindings[0]")),
     ] {
         let named = warned(&supplied(document), "states no load limit");
@@ -275,4 +297,61 @@ fn printing_with_protection_off_and_loading_the_print_warns_only_about_the_switc
             "{lines:?}"
         );
     }
+}
+
+#[test]
+fn generated_shed_without_limits_warns_at_startup() {
+    let shed_only = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        grand_central: true,
+        worker_overload_shed: true,
+        ..RouterConfig::default()
+    };
+    let lines = warned(&shed_only, "--worker-overload-shed");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for expected in [
+        "--worker-overload-protection",
+        "--worker-overload-waiting-requests",
+        "--worker-overload-token-usage",
+    ] {
+        assert!(lines[0].contains(expected), "{expected}: {lines:?}");
+    }
+
+    let stated = RouterConfig {
+        worker_overload_stated: (true, false),
+        ..shed_only.clone()
+    };
+    assert!(warned(&stated, "Grand Central:").is_empty());
+
+    let pure_pair = RouterConfig {
+        connection_mode: smg_worker::worker::ConnectionMode::Grpc,
+        mode: crate::config::RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        ..shed_only.clone()
+    };
+    assert!(warned(&pure_pair, "Grand Central:").is_empty());
+
+    let http_pair = RouterConfig {
+        connection_mode: smg_worker::worker::ConnectionMode::Http,
+        ..pure_pair
+    };
+    assert!(
+        warned(&http_pair, "Grand Central:").is_empty(),
+        "HTTP PD without IGW keeps defaults on its prefill token-count binding and must not warn"
+    );
+
+    let disabled_shed = RouterConfig {
+        worker_overload_protection: false,
+        ..shed_only
+    };
+    let disabled_lines = warned(&disabled_shed, "--worker-overload-shed");
+    assert_eq!(disabled_lines.len(), 1, "{disabled_lines:?}");
+    assert!(
+        disabled_lines[0].contains("--disable-worker-overload-protection"),
+        "{disabled_lines:?}"
+    );
 }

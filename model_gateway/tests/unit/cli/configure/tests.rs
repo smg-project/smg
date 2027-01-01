@@ -155,7 +155,8 @@ fn the_controllers_address_reaches_the_router_configuration() {
     assert_eq!(config.grand_central_address, None);
     assert!(!config.enable_igw);
 
-    let off = router_config(&line(&under[2..])).expect_err("the switch is off");
+    let off_line = [&["--grand-central", "off"][..], &under[2..]].concat();
+    let off = router_config(&line(&off_line)).expect_err("the switch is off");
     assert!(
         off.contains("grand_central_address") && off.contains("--grand-central on"),
         "{off}"
@@ -469,6 +470,33 @@ fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
         ConfigValidator::grand_central_address_scope_warning(&config),
         None
     );
+
+    for (extra, expected) in [
+        (
+            &["--worker-overload-waiting-requests", "8"][..],
+            &["worker_overload_waiting_requests"][..],
+        ),
+        (
+            &["--worker-overload-token-usage", "0.8"][..],
+            &["worker_overload_token_usage"][..],
+        ),
+        (
+            &["--worker-overload-protection"][..],
+            &[
+                "worker_overload_waiting_requests",
+                "worker_overload_token_usage",
+            ][..],
+        ),
+    ] {
+        let mut with_flag: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        with_flag.extend(extra.iter().map(|s| (*s).to_owned()));
+        let cfg = router_config(&with_flag).expect("valid line");
+        let warning = ConfigValidator::grand_central_address_scope_warning(&cfg)
+            .unwrap_or_else(|| panic!("expected warning for {extra:?}"));
+        for name in expected {
+            assert!(warning.contains(name), "{extra:?}: {warning}");
+        }
+    }
 }
 
 fn one_routing_part(argv: &[String], whole: &Converted) -> Result<(), String> {
@@ -660,6 +688,23 @@ fn each_corpus_item_converts_to_its_document_or_is_listed_with_its_reason() {
 }
 
 #[test]
+fn overload_flags_distinguish_stated_defaults_from_omitted() {
+    let limits_of = |extra: &[&str]| {
+        let owned: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        let doc = document(&["--policy", "round_robin"], &owned)
+            .expect("parses")
+            .expect("converts");
+        doc.admissions
+            .get("worker_load_single")
+            .map_or(0, |a| a.load_limits["single"].len())
+    };
+    assert_eq!(limits_of(&[]), 0);
+    assert_eq!(limits_of(&["--worker-overload-waiting-requests", "8"]), 1);
+    assert_eq!(limits_of(&["--worker-overload-token-usage", "0.8"]), 1);
+    assert_eq!(limits_of(&["--worker-overload-protection"]), 2);
+}
+
+#[test]
 fn each_policy_name_on_a_bare_command_line_is_its_preset() {
     for name in PRESETS {
         let line: Vec<&str> = match name {
@@ -789,13 +834,8 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("bucket-adjust-interval-secs", BUCKET, &["10"]),
     lands("balance-token-usage-threshold", &[], &["0.3"]),
     lands("overload-token-usage-threshold", &[], &["0.9"]),
-    kept(
-        "worker-overload-protection",
-        &[],
-        &[],
-        "it says the default, and is kept so that an old command line still parses",
-    ),
-    lands("disable-worker-overload-protection", &[], &[]),
+    lands("worker-overload-protection", &[], &[]),
+    lands("disable-worker-overload-protection", PAIR, &[]),
     lands("worker-overload-waiting-requests", &[], &["32"]),
     lands("worker-overload-token-usage", &[], &["0.9"]),
     lands("worker-overload-shed", &[], &[]),
@@ -841,10 +881,10 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("enable-igw", &[], &[]),
     refused(
         "dp-minimum-tokens-scheduler",
-        &[],
+        &["--prefill-dp-aware", "false"],
         "dp_minimum_tokens_scheduler",
     ),
-    lands("worker-warmup-secs", &[], &["0"]),
+    lands("worker-warmup-secs", &[], &["45"]),
     lands("worker-warmup-share", &[], &["0.5"]),
     lands("worker-warmup-blocks", &[], &["2048"]),
     lands("worker-warmup-thin-ratio", &[], &["0.25"]),
@@ -1041,13 +1081,49 @@ fn read_back(answer: &PolicySpecPrint) -> PolicySpec {
 fn the_print_propagates_a_failure_to_flush_the_document() {
     use std::io::{BufWriter, ErrorKind};
 
-    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned());
+    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned(), Vec::new());
     let mut storage = [];
     let buffered = BufWriter::with_capacity(64, storage.as_mut_slice());
     let error = answer
         .write_document(buffered)
         .expect_err("the document fits the buffer but cannot be flushed");
     assert_eq!(error.kind(), ErrorKind::WriteZero);
+}
+
+#[test]
+fn printed_shed_only_carries_overload_warning_while_keeping_document() {
+    let shed_only = printed(&[
+        "smg",
+        "launch",
+        "--worker-urls",
+        "http://worker-a:8000",
+        "--worker-overload-shed",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(shed_only.refusal(), None);
+    assert!(read_back(&shed_only).admissions.is_empty());
+    assert_eq!(shed_only.warnings().len(), 1, "{:?}", shed_only.warnings());
+    assert!(
+        shed_only.warnings()[0].contains("--worker-overload-shed"),
+        "{:?}",
+        shed_only.warnings()
+    );
+
+    let protected = printed(&[
+        "smg",
+        "launch",
+        "--worker-urls",
+        "http://worker-a:8000",
+        "--worker-overload-shed",
+        "--worker-overload-protection",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(protected.refusal(), None);
+    assert!(
+        protected.warnings().is_empty(),
+        "{:?}",
+        protected.warnings()
+    );
 }
 
 #[test]
@@ -1090,19 +1166,25 @@ fn is_one_sentence_headed(sentence: &str, head: &str) -> bool {
 
 #[test]
 fn the_print_option_says_a_refusal_in_one_sentence() {
+    let separate = printed(&[
+        "smg",
+        "--dp-minimum-tokens-scheduler",
+        "--print-policy-spec",
+    ]);
+    assert!(separate.document().is_some(), "{separate:?}");
     let ranked = printed(&[
         "smg",
+        "--prefill-dp-aware",
+        "false",
         "--dp-minimum-tokens-scheduler",
         "--print-policy-spec",
     ]);
     assert_eq!(ranked.document(), None);
     assert!(
-        ranked
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "dp_minimum_tokens_scheduler = true: "
-            )),
+        ranked.refusal().is_some_and(|sentence| {
+            is_one_sentence_headed(sentence, "dp_minimum_tokens_scheduler = true: ")
+                && sentence.contains("--grand-central off")
+        }),
         "{ranked:?}"
     );
 
@@ -1181,7 +1263,8 @@ fn the_print_refuses_a_line_that_leaves_a_family_out() {
             said.contains("the policy spec these flags mean")
                 && said.contains("single (")
                 && said.contains("a spec names eight sources of its key at most")
-                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && said.contains("a start under `--grand-central on` refuses these flags")
+                && said.contains("--grand-central off")
                 && !said.contains(". ")
         }),
         "{nine:?}"
@@ -1208,6 +1291,56 @@ fn the_print_refuses_a_line_that_leaves_a_family_out() {
         }),
         "{two_lists:?}"
     );
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let controlled = printed(&[
+            "smg",
+            "--grand-central-address",
+            "ctrl:30100",
+            "--pd-disaggregation",
+            "--policy",
+            "consistent_hashing",
+            "--prefill-policy",
+            "round_robin",
+            "--decode-policy",
+            "round_robin",
+            "--routing-key-override",
+            "--routing-key-headers",
+            "x-other",
+            "--print-policy-spec",
+        ]);
+        assert!(controlled.document().is_some(), "{controlled:?}");
+        assert!(
+            controlled.refusal().is_some_and(|said| {
+                said.contains("the policy spec these flags mean")
+                    && said.contains("epd, single (")
+                    && said.contains(
+                        "a start under a controller warns once and answers each such request 501 no_policy_plan_for_model until the controller's first spec arrives",
+                    )
+                    && !said.contains("--grand-central off")
+                    && !said.contains("refuses these flags")
+                    && !said.contains(". ")
+            }),
+            "{controlled:?}"
+        );
+
+        let off_with_controller = printed(&[
+            "smg",
+            "--grand-central",
+            "off",
+            "--grand-central-address",
+            "ctrl:30100",
+            "--print-policy-spec",
+        ]);
+        assert_eq!(off_with_controller.document(), None);
+        assert!(
+            off_with_controller.refusal().is_some_and(|said| {
+                said.contains("grand_central_address") && said.contains("set --grand-central on")
+            }),
+            "{off_with_controller:?}"
+        );
+    }
 
     let mut fits = vec!["smg"];
     fits.extend_from_slice(PAIR);
@@ -1367,7 +1500,7 @@ fn the_print_refuses_a_spec_larger_than_the_reader_takes() {
     };
     assert!(refusal.contains("131072 bytes at the most"), "{refusal}");
     assert!(
-        refusal.contains("4000 entries under `tenants`"),
+        refusal.contains("4001 entries under `tenants`"),
         "{refusal}"
     );
 }

@@ -514,6 +514,19 @@ fn read_answer_wait_ms(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverloadArg<T>(Option<Option<T>>);
+
+impl<'a, 'py, T: FromPyObject<'a, 'py>> FromPyObject<'a, 'py> for OverloadArg<T> {
+    type Error = PyErr;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is(pyo3::types::PyEllipsis::get(obj.py())) {
+            return Ok(Self(None));
+        }
+        Ok(Self(Some(obj.extract().map_err(Into::into)?)))
+    }
+}
+
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone, PartialEq)]
 struct Router {
@@ -760,10 +773,10 @@ struct Router {
     upstream_pool_idle_timeout_secs: u64,
     webrtc_bind_addr: Option<String>,
     webrtc_stun_server: Option<String>,
-    worker_overload_protection: bool,
+    worker_overload_protection: Option<bool>,
     worker_overload_shed: bool,
-    worker_overload_token_usage: Option<f64>,
-    worker_overload_waiting_requests: Option<usize>,
+    worker_overload_token_usage: OverloadArg<f64>,
+    worker_overload_waiting_requests: OverloadArg<usize>,
     worker_ports_annotation: String,
     worker_stale_secs: u64,
     worker_stall_secs: u64,
@@ -1315,10 +1328,13 @@ impl Router {
 
         let pd_pairing_mode = self.parse_pd_pairing_mode()?;
         let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+        let grand_central = self.parse_grand_central()?;
 
         Ok(config::RouterConfig::builder()
             .mode(mode)
             .policy(policy)
+            .grand_central(grand_central)
+            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .cache_boundaries(self.cache_boundaries.clone())
             .connection_mode(connection_mode)
@@ -1333,9 +1349,11 @@ impl Router {
                 self.worker_warmup_thin_ratio,
                 self.worker_warmup_divert_every,
             )
-            .worker_overload_waiting_requests(self.worker_overload_waiting_requests)
-            .worker_overload_token_usage(self.worker_overload_token_usage)
-            .worker_overload_protection(self.worker_overload_protection)
+            .overload_flags(
+                self.worker_overload_protection,
+                self.worker_overload_waiting_requests.0,
+                self.worker_overload_token_usage.0,
+            )
             .worker_overload_shed(self.worker_overload_shed)
             .tenant_header_name(&self.tenant_header_name)
             .trust_tenant_header(self.trust_tenant_header)
@@ -1351,6 +1369,9 @@ impl Router {
                     .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
                 headers: self.routing_key_headers.clone(),
             })
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
     }
 
@@ -1479,7 +1500,6 @@ impl Router {
             None
         };
 
-        let grand_central = self.parse_grand_central()?;
         let supplied_worker_urls = if self.grand_central_address.is_some() {
             self.worker_urls
                 .iter()
@@ -1609,8 +1629,6 @@ impl Router {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
-            .grand_central(grand_central)
-            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(self.grand_central_client_cert_path.as_ref())
             .maybe_grand_central_client_key_path(self.grand_central_client_key_path.as_ref())
@@ -1756,7 +1774,7 @@ impl Router {
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
-        grand_central = String::from("off"),
+        grand_central = String::from("on"),
         grand_central_address = None,
         grand_central_answer_wait_ms = 5,
         grand_central_ca_cert_path = None,
@@ -1917,10 +1935,10 @@ impl Router {
         upstream_pool_idle_timeout_secs = 3,
         webrtc_bind_addr = None,
         webrtc_stun_server = None,
-        worker_overload_protection = true,
+        worker_overload_protection = None,
         worker_overload_shed = false,
-        worker_overload_token_usage = Some(0.8),
-        worker_overload_waiting_requests = Some(8),
+        worker_overload_token_usage = OverloadArg(None),
+        worker_overload_waiting_requests = OverloadArg(None),
         worker_ports_annotation = String::from("smg.ai/worker-ports"),
         worker_stale_secs = 15,
         worker_stall_secs = 2,
@@ -2173,10 +2191,10 @@ impl Router {
         upstream_pool_idle_timeout_secs: u64,
         webrtc_bind_addr: Option<String>,
         webrtc_stun_server: Option<String>,
-        worker_overload_protection: bool,
+        worker_overload_protection: Option<bool>,
         worker_overload_shed: bool,
-        worker_overload_token_usage: Option<f64>,
-        worker_overload_waiting_requests: Option<usize>,
+        worker_overload_token_usage: OverloadArg<f64>,
+        worker_overload_waiting_requests: OverloadArg<usize>,
         worker_ports_annotation: String,
         worker_stale_secs: u64,
         worker_stall_secs: u64,

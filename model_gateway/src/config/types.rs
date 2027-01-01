@@ -353,6 +353,9 @@ pub struct RouterConfig {
     /// switches this signal off.
     #[serde(default = "default_worker_overload_token_usage")]
     pub worker_overload_token_usage: Option<f64>,
+    /// Whether `(waiting_requests, token_usage)` were explicitly stated.
+    #[serde(default, skip_serializing_if = "is_unstated")]
+    pub worker_overload_stated: (bool, bool),
     /// Refuse a request with a 503 (`worker_overload_protection_shed`,
     /// Retry-After the poll interval) when every worker it could use is
     /// overloaded, instead of steering it to the least-loaded one (or, for a
@@ -512,9 +515,11 @@ pub struct RouterConfig {
     pub storage_context_headers: HashMap<String, String>,
     #[serde(default)]
     pub tenant_resolution: TenantResolutionConfig,
-    /// Standing-concurrency cap. -1 (default) derives it from the host (1024
-    /// per available core, at least 4096); 0 disables it. Each admission
-    /// permit is held for the full response, including streaming bodies.
+    /// Standing-concurrency cap; permits last through streaming responses. -1
+    /// bounds single-model standalone fleets to 90% of healthy servers'
+    /// `max_running_requests` per gateway (unstated peers take the reporting
+    /// mean; fallback 1024/core, min 4096, when none reports, multi-model,
+    /// labeled pools, or controller; disabled process-wide while any bound scheduler holds); 0 = off.
     pub max_concurrent_requests: i32,
     pub queue_size: usize,
     /// Longest a request may wait inside the gateway: in the admission queue,
@@ -536,7 +541,7 @@ pub struct RouterConfig {
     #[serde(default)]
     pub prefill_queue_timeout_secs: Option<u64>,
     /// Sustained admission rate (requests per second), bursting up to
-    /// `max_concurrent_requests`, which keeps bounding standing concurrency.
+    /// `max_concurrent_requests`, which keeps bounding standing concurrency except under -1 beside a scheduler.
     /// Unset or 0 = no rate limit.
     pub rate_limit_tokens_per_second: Option<i32>,
     /// Most Responses API requests with `background: true` in flight at
@@ -700,8 +705,8 @@ pub struct RouterConfig {
     /// When set, wraps all storage backends with hook-based interceptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_hook_wasm_path: Option<String>,
-    /// Use Grand Central instead of the default classic policies. Written only when enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Use Grand Central instead of the classic policies.
+    #[serde(default = "default_grand_central")]
     pub grand_central: bool,
     /// Policy file in place of the routing settings. Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -985,6 +990,10 @@ fn default_role_dp_aware() -> bool {
     true
 }
 
+fn default_grand_central() -> bool {
+    true
+}
+
 fn default_worker_overload_protection() -> bool {
     true
 }
@@ -1004,6 +1013,11 @@ fn default_worker_overload_waiting_requests() -> Option<usize> {
 )]
 fn default_worker_overload_token_usage() -> Option<f64> {
     Some(DEFAULT_TOKEN_USAGE_CEILING)
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde")]
+fn is_unstated(stated: &(bool, bool)) -> bool {
+    *stated == (false, false)
 }
 
 fn default_worker_stall_secs() -> u64 {
@@ -2169,6 +2183,7 @@ impl Default for RouterConfig {
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
             worker_overload_token_usage: default_worker_overload_token_usage(),
+            worker_overload_stated: (false, false),
             worker_overload_shed: false,
             engine_metrics: false,
             multimodal_tensor_transport: None,
@@ -2259,7 +2274,7 @@ impl Default for RouterConfig {
             mcp_config: None,
             enable_wasm: false,
             storage_hook_wasm_path: None,
-            grand_central: false,
+            grand_central: default_grand_central(),
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
@@ -2499,19 +2514,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_written_where_it_is_on() {
+    fn the_switch_is_written_on_and_off() {
         let config = RouterConfig::default();
-        let form = serde_json::to_value(&config).expect("a config serializes");
-        assert!(form.get("grand_central").is_none());
-        let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
-        assert!(!restored.grand_central);
-
-        let config = RouterConfig {
-            grand_central: true,
-            ..config
-        };
+        assert!(config.grand_central);
         let form = serde_json::to_value(&config).expect("a config serializes");
         assert_eq!(form["grand_central"], true);
+        let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
+        assert!(restored.grand_central);
+
+        let config = RouterConfig {
+            grand_central: false,
+            ..config
+        };
+        let mut form = serde_json::to_value(&config).expect("a config serializes");
+        assert_eq!(form["grand_central"], false);
+        let restored: RouterConfig =
+            serde_json::from_value(form.clone()).expect("a config reads back");
+        assert!(!restored.grand_central);
+
+        // A form written before the switch existed names none and reads as the default.
+        let object = form.as_object_mut().expect("a config is an object");
+        assert!(object.remove("grand_central").is_some());
         let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
         assert!(restored.grand_central);
     }

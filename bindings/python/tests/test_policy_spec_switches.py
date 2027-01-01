@@ -119,7 +119,12 @@ def test_the_print_is_the_document_alone(printed):
 
 @pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
 def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, interval_ms):
-    router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_protection=True,
+        load_monitor_interval_ms=interval_ms,
+    )
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
     limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
@@ -127,12 +132,28 @@ def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, inte
     assert all("reopen_at_percent" not in limit for limit in limits)
 
 
+def test_printed_spec_tells_stated_thresholds_from_omitted(capfd):
+    for kwargs, expected in [
+        ({}, []),
+        ({"worker_overload_waiting_requests": 8}, ["load.queued"]),
+        ({"worker_overload_token_usage": 0.8}, ["load.active_kv_permille"]),
+        ({"worker_overload_protection": True}, ["load.queued", "load.active_kv_permille"]),
+    ]:
+        _Router(worker_urls=[], print_policy_spec=True, **kwargs).start()
+        document = yaml.safe_load(capfd.readouterr().out)
+        if not expected:
+            assert not document.get("admissions"), kwargs
+            assert document["bindings"][0]["overload"]["enabled"] is False
+        else:
+            limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
+            assert [entry["metrics"][0]["name"] for entry in limits] == expected, kwargs
+
+
 def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
     router = _Router(
         worker_urls=[],
         print_policy_spec=True,
-        worker_overload_waiting_requests=None,
-        worker_overload_token_usage=None,
+        worker_overload_protection=False,
     )
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
@@ -141,6 +162,66 @@ def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
     for binding in document["bindings"]:
         assert binding["overload"]["enabled"] is False
         assert "admission" not in binding
+
+
+def test_explicit_none_disables_individual_signal_on_pd(capfd):
+    from smg.router import Router
+    from smg.router_args import RouterArgs
+
+    pd = {
+        "worker_urls": [],
+        "pd_disaggregation": True,
+        "prefill_urls": [("http://p:8000", None)],
+        "decode_urls": ["http://d:8000"],
+        "print_policy_spec": True,
+    }
+    for kwargs, expected_metrics in [
+        ({}, ["load.queued", "load.active_kv_permille"]),
+        ({"worker_overload_waiting_requests": None}, ["load.active_kv_permille"]),
+        ({"worker_overload_token_usage": None}, ["load.queued"]),
+        (
+            {
+                "worker_overload_waiting_requests": None,
+                "worker_overload_token_usage": None,
+            },
+            [],
+        ),
+    ]:
+        _Router(**pd, **kwargs).start()
+        document = yaml.safe_load(capfd.readouterr().out)
+        if not expected_metrics:
+            assert not document.get("admissions"), kwargs
+            assert all(b["overload"]["enabled"] is False for b in document["bindings"]), kwargs
+        else:
+            limits = document["admissions"]["worker_load_pd_pair"]["load_limits"]["prefill"]
+            assert [entry["metrics"][0]["name"] for entry in limits] == expected_metrics, kwargs
+
+    Router.from_args(RouterArgs(**pd, worker_overload_waiting_requests=None)).start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    limits = document["admissions"]["worker_load_pd_pair"]["load_limits"]["prefill"]
+    assert [entry["metrics"][0]["name"] for entry in limits] == ["load.active_kv_permille"]
+
+
+def test_print_shed_only_warns_on_stderr_and_keeps_stdout_yaml_only(capfd):
+    _Router(worker_urls=[], print_policy_spec=True, worker_overload_shed=True).start()
+    captured = capfd.readouterr()
+    document = yaml.safe_load(captured.out)
+    assert not document.get("admissions")
+    assert document["bindings"][0]["overload"] == {
+        "enabled": False,
+        "shed_when_all_vetoed": True,
+    }
+    assert "WARNING: Grand Central: --worker-overload-shed" in captured.err
+
+    _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_shed=True,
+        worker_overload_protection=True,
+    ).start()
+    protected = capfd.readouterr()
+    assert yaml.safe_load(protected.out)["admissions"]["worker_load_single"]
+    assert protected.err == ""
 
 
 def test_the_print_holds_the_schedulers_default_cap():
@@ -194,10 +275,11 @@ def test_a_warning_of_a_start_is_a_warning_row_on_stderr(printed, spec):
     assert answer.returncode == 0, answer.stderr
     assert answer.stdout == passes(path, ROUND_ROBIN_ROW)
     rows = [row for row in answer.stderr.splitlines() if row.startswith("WARNING: ")]
-    assert len(rows) == 1, answer.stderr
+    assert len(rows) == 2, answer.stderr
     assert rows[0].startswith(
         "WARNING: Grand Central: the policy spec in force binds no plan for the requests"
     )
+    assert rows[1].endswith("gateway ignores bindings[0].overload.enabled")
 
 
 def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):
@@ -214,12 +296,57 @@ def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):
 
 
 def test_a_setting_no_document_says_is_one_error_row_and_a_failing_exit():
-    # The document has no rank policy, so the minimum-tokens scheduler has none.
-    answer = launcher("--dp-minimum-tokens-scheduler", "--print-policy-spec")
+    # The document has no rank policy for grouped workers, so the minimum-tokens scheduler refuses.
+    answer = launcher(
+        "--prefill-dp-aware", "false", "--dp-minimum-tokens-scheduler", "--print-policy-spec"
+    )
     assert answer.returncode == 1, answer.stderr
     assert answer.stdout == ""
     assert answer.stderr.startswith("error: dp_minimum_tokens_scheduler = true: "), answer.stderr
+    assert "--grand-central off" in answer.stderr, answer.stderr
     assert "Traceback" not in answer.stderr
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
+def test_the_print_under_a_controller_describes_the_warning_without_off():
+    answer = launcher(
+        "--grand-central-address",
+        "ctrl:30100",
+        "--enable-igw",
+        "--pd-disaggregation",
+        "--policy",
+        "consistent_hashing",
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--routing-key-override",
+        "--routing-key-headers",
+        "x-other",
+        "--print-policy-spec",
+    )
+    assert answer.returncode == 1, answer.stderr
+    assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
+    assert "a start under a controller warns once" in answer.stderr, answer.stderr
+    assert "501 no_policy_plan_for_model" in answer.stderr, answer.stderr
+    assert "until the controller's first spec arrives" in answer.stderr, answer.stderr
+    assert "--grand-central off" not in answer.stderr, answer.stderr
+    assert "refuses these flags" not in answer.stderr, answer.stderr
+
+    refused = launcher(
+        "--grand-central",
+        "off",
+        "--grand-central-address",
+        "ctrl:30100",
+        "--print-policy-spec",
+    )
+    assert refused.returncode == 1, refused.stderr
+    assert refused.stdout == "", refused.stdout
+    assert "grand_central_address" in refused.stderr, refused.stderr
+    assert "set --grand-central on" in refused.stderr, refused.stderr
 
 
 @pytest.mark.parametrize("source", ["flag", "environment"])

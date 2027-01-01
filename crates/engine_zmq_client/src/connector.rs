@@ -198,7 +198,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         Ok(receiver)
     }
 
-    fn handed(&mut self, request_id: &str, attempt: u64) {
+    fn handed(&mut self, request_id: &str, attempt: u64, prompt_tokens: Option<u64>) {
         let Some(entry) = self.requests.get_mut(request_id) else {
             return;
         };
@@ -206,13 +206,24 @@ impl<O: EngineOutput> RequestRegistry<O> {
             return;
         }
         entry.handed = true;
+        if let Some(tokens) = prompt_tokens {
+            entry.prompt_tokens = tokens;
+        }
         if entry.progress.started {
             return;
         }
         let prompt_tokens = entry.prompt_tokens;
         self.prefill_pending = self.prefill_pending.saturating_add(prompt_tokens);
         let allowance = self.prefill_allowance(prompt_tokens);
-        self.work_end = deadline(self.work_end.max(Instant::now()), allowance);
+        if !allowance.is_zero() {
+            let now = Instant::now();
+            if let Some(since) = self.in_flight_since.filter(|_| now > self.work_end) {
+                self.unanswered_before = self
+                    .unanswered_before
+                    .saturating_add(now.saturating_duration_since(since.max(self.work_end)));
+            }
+            self.work_end = deadline(self.work_end.max(now), allowance);
+        }
     }
 
     fn prefilled(&mut self, entry: &mut InFlight<O>) {
@@ -791,6 +802,7 @@ impl RankAccounting {
 fn zero_queue_counts(load: &mut EngineLoad) {
     load.num_running = 0;
     load.num_waiting = 0;
+    load.num_skipped_waiting = 0;
     load.num_resident_tokens = load.num_resident_tokens.map(|_| 0);
     load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
 }
@@ -820,6 +832,12 @@ impl RoutingState {
             load.active_kv_usage = Some(0.0);
         }
         (load, received.received_at)
+    }
+
+    fn clear_active_kv_usage(&mut self, index: u32) {
+        if let Some(ReceivedLoad { load, .. }) = self.load.get_mut(&index) {
+            load.active_kv_usage = None;
+        }
     }
 }
 
@@ -1012,6 +1030,7 @@ struct ClientInner<P: EngineProtocol> {
     next_call_id: AtomicI64,
     output_clock: Instant,
     last_output_ms: AtomicU64,
+    last_scheduler_output_ms: AtomicU64,
     last_progress_ms: AtomicU64,
     step_reports_since_ms: AtomicU64,
     steps_reported: AtomicBool,
@@ -1076,11 +1095,12 @@ impl<P: EngineProtocol> ClientInner<P> {
                     let own = index
                         .and_then(|i| ranks.get(&i))
                         .map_or(0, |rank| rank.inflight.len()) as u64;
-                    let mut score = own.max(reported.num_waiting + reported.num_running) as f64;
-                    if reported.num_waiting > 0 {
-                        score += reported.num_waiting as f64
-                            * 6.0
-                            * (reported.kv_cache_usage - 0.5).max(0.0);
+                    let waiting = reported
+                        .num_waiting
+                        .saturating_add(reported.num_skipped_waiting);
+                    let mut score = own.max(waiting.saturating_add(reported.num_running)) as f64;
+                    if waiting > 0 {
+                        score += waiting as f64 * 6.0 * (reported.kv_cache_usage - 0.5).max(0.0);
                     }
                     if best.is_none_or(|(best_score, _)| score < best_score) {
                         best = Some((score, position));
@@ -1103,10 +1123,14 @@ impl<P: EngineProtocol> ClientInner<P> {
         u64::try_from(self.output_clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Never 0, which [`Client::last_output_at`] reads as no output yet.
-    fn note_output(&self) {
-        self.last_output_ms
-            .store(self.clock_ms().max(1), Ordering::Relaxed);
+    /// Never 0, which [`Client::last_output_at`] and [`Client::last_scheduler_output_at`] read as
+    /// no output yet.
+    fn note_output(&self, scheduler: bool) {
+        let now = self.clock_ms().max(1);
+        self.last_output_ms.store(now, Ordering::Relaxed);
+        if scheduler {
+            self.last_scheduler_output_ms.store(now, Ordering::Relaxed);
+        }
     }
 
     fn loads_moved(&self) {
@@ -1254,8 +1278,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         if zero_kv && !retains_kv {
             rank.release_leases();
         }
+        let mut cleared_idle = false;
         if retains_kv {
             rank.kv_pinned_by_transfer = true;
+            cleared_idle = rank.idle == Idle::Confirmed && raw_counts.is_none();
             rank.idle = Idle::Unknown;
         }
         if handed_empty && !live_aborted && (matched_finish || raw_counts == Some((0, 0))) {
@@ -1265,6 +1291,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&engine_index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(engine_index);
         }
     }
 
@@ -1282,8 +1311,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             return AbortRecorded::None;
         };
         let mut recorded = AbortRecorded::None;
+        let mut cleared_idle = false;
         if let Some(entry) = rank.inflight.remove(request_id) {
             if let Some(progress) = progress {
+                cleared_idle = rank.idle == Idle::Confirmed;
                 recorded = rank.record_abort(request_id, entry, progress, Instant::now());
             }
         }
@@ -1296,6 +1327,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(index);
         }
         recorded
     }
@@ -1365,6 +1399,9 @@ impl<P: EngineProtocol> ClientInner<P> {
                             rank.last_idle_report = None;
                         }
                     }
+                }
+                if cleared_idle {
+                    routing.clear_active_kv_usage(index);
                 }
             }
         }
@@ -1917,6 +1954,7 @@ impl<P: EngineProtocol> Client<P> {
             next_call_id: AtomicI64::new(1),
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
+            last_scheduler_output_ms: AtomicU64::new(0),
             last_progress_ms: AtomicU64::new(0),
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
@@ -2206,6 +2244,14 @@ impl<P: EngineProtocol> Client<P> {
         (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
     }
 
+    /// When the engine last sent a scheduler output batch (a token, a completion, or a stats-only
+    /// step), to the millisecond; `None` before the first. Control-only frames (utility replies,
+    /// DP wave notices) do not advance it.
+    pub fn last_scheduler_output_at(&self) -> Option<Instant> {
+        let millis = self.inner.last_scheduler_output_ms.load(Ordering::Relaxed);
+        (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
+    }
+
     /// Whether the engine reports every scheduler step: it has sent a stats-only step, or
     /// [`Self::note_reports_steps`] was called.
     pub fn reports_steps(&self) -> bool {
@@ -2287,7 +2333,27 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            false,
+            SHARED,
+            at_send,
+            |req, layout, _| P::encode_add(req, layout),
+        )
+        .await
+    }
+
+    /// [`submit_with_aux_at_send`](Self::submit_with_aux_at_send) charging `prefill_tokens` for
+    /// the selected engine (`None` uses [`EngineProtocol::prompt_tokens`]) to
+    /// [`Self::prefill_pending_tokens`] and the silence-death prefill allowance.
+    pub async fn submit_with_prefill_tokens(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        prefill_tokens: impl FnOnce(&EngineId) -> Option<u64>,
+        at_send: AtSend<'_>,
+    ) -> Result<RequestStream<P>> {
+        self.submit_encoded(
+            request,
+            extra_aux_frames,
+            (false, prefill_tokens),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2304,7 +2370,7 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            owned_queue,
+            (owned_queue, |_| None),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2315,7 +2381,7 @@ impl<P: EngineProtocol> Client<P> {
         &self,
         mut request: P::Request,
         extra_aux_frames: Vec<Bytes>,
-        owned_queue: bool,
+        (owned_queue, prefill_tokens): (bool, impl FnOnce(&EngineId) -> Option<u64>),
         at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
@@ -2404,6 +2470,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             armed: true,
         };
+        let prefill = prefill_tokens(&guard.engine_id);
         self.inner.loads_moved();
         let (payload, mut aux_frames) = match encode(
             &request,
@@ -2437,7 +2504,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner
             .registry
             .lock()
-            .handed(&guard.request_id, attempt);
+            .handed(&guard.request_id, attempt, prefill);
         self.inner.loads_moved();
 
         if !owned_queue {
@@ -2552,7 +2619,7 @@ impl Client<TokenSpeedProtocol> {
         session_id: &str,
         at_send: AtSend<'_>,
     ) -> Result<TokenSpeedStream> {
-        self.submit_encoded(request, Vec::new(), false, at_send, |req, _, engine| {
+        self.submit_encoded(request, Vec::new(), SHARED, at_send, |req, _, engine| {
             if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
                 return Err(Error::UnsupportedField {
                     context: "the connected TokenSpeed engine's declared request layout",
@@ -2692,6 +2759,7 @@ fn far_future() -> Instant {
 pub const ENGINE_PREFILL_TOKENS_PER_SEC: u64 = 2_000;
 
 const DRAIN_REWAKES_PER_PROMPT: u8 = 3;
+const SHARED: (bool, fn(&EngineId) -> Option<u64>) = (false, |_| None);
 
 const ENGINE_INPUT_DEATH_TIMEOUT: Duration = ENGINE_SILENCE_DEATH_TIMEOUT;
 
@@ -2726,7 +2794,11 @@ impl<P: EngineProtocol> Dispatcher<P> {
     fn route_batch(&mut self, batch: EngineBatch<P::Output>, received_at: Instant) -> Instant {
         self.consecutive_decode_errors = 0;
         let inner = &self.inner;
-        inner.note_output();
+        let control_only = (batch.utility.is_some() || batch.wave.is_some())
+            && batch.outputs.is_empty()
+            && batch.finished_request_ids.is_empty()
+            && batch.load.is_none();
+        inner.note_output(!control_only);
         // An empty batch is a stats-only step report only with a load tail; without one it is the
         // engine's bare liveness signal, an output but no step report.
         if batch.outputs.is_empty() && batch.finished_request_ids.is_empty() && batch.load.is_some()
@@ -2739,7 +2811,12 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let cache_hits = batch
             .cache_hits
             .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
-        let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
+        let raw_counts = batch.load.map(|load| {
+            (
+                load.num_running,
+                load.num_waiting.saturating_add(load.num_skipped_waiting),
+            )
+        });
         // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
         // `ranks`, keeping every per-rank map bounded by connected ranks.
         let held = inner
@@ -2758,7 +2835,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
                         rank.idle_until = None;
-                        if load.num_running > 0 || load.num_waiting > 0 {
+                        if load.num_running > 0
+                            || load.num_waiting > 0
+                            || load.num_skipped_waiting > 0
+                        {
                             rank.idle = Idle::Unknown;
                             rank.last_idle_report = None;
                         }

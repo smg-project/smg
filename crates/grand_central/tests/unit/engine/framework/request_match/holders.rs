@@ -11,19 +11,19 @@ fn profiles_that_read_rows_of_their_own_are_told_their_sets() {
         sized(9, "held"),
         sized(5, "apart"),
         sized(3, "twin"),
-        sized(1, "unruled"),
+        sized(1, "warmed"),
         r#"{"match":{"model":"m"},"profile":"first"}"#.to_owned(),
     ];
     let mut spec = document(&bindings.join(","));
     let mut apart = aware();
     apart.filter.truncate(1);
-    let mut unruled = aware();
-    unruled.score.remove(0);
+    let mut warmed = aware();
+    warmed.score.insert(0, "warmup-slice".into());
     for (name, profile) in [
         ("held", aware()),
         ("apart", apart.clone()),
         ("twin", apart),
-        ("unruled", unruled),
+        ("warmed", warmed),
     ] {
         spec.profiles.insert(name.to_owned(), profile);
     }
@@ -52,13 +52,13 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         let mut apart = aware();
         assert!(apart.filter.len() > 1);
         apart.filter.truncate(1);
-        let mut unruled = aware();
-        unruled.score.remove(0);
+        let mut warmed = aware();
+        warmed.score.insert(0, "warmup-slice".into());
         for (name, profile) in [
             ("held", aware()),
             ("alike", alike),
             ("apart", apart),
-            ("unruled", unruled),
+            ("warmed", warmed),
         ] {
             document.profiles.insert(name.to_owned(), profile);
         }
@@ -78,7 +78,7 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     assert_eq!(then(r#"{"match":{"model":"m"},"profile":"alike"}"#), Ok(()));
     for (later, field) in [
         (r#"{"match":{"model":"m"},"profile":"apart"}"#, "profile"),
-        (r#"{"match":{"model":"m"},"profile":"unruled"}"#, "profile"),
+        (r#"{"match":{"model":"m"},"profile":"warmed"}"#, "profile"),
         (r#"{"match":{"model":"*"},"profile":"apart"}"#, "profile"),
         (
             r#"{"match":{"model":"m","prompt_tokens":{"min":9}},"profile":"apart"}"#,

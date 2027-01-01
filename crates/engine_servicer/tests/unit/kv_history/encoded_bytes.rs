@@ -152,7 +152,7 @@ fn a_generated_batch_is_kept_as_prost_writes_it() {
     for case in 0..20_000 {
         let batch = draws.batch();
         let kept = EncodedBatch::new(&batch);
-        assert_eq!(kept.0, batch.encode_to_vec(), "case {case}: {batch:?}");
+        assert_eq!(kept.bytes, batch.encode_to_vec(), "case {case}: {batch:?}");
         let stores = |event: &KvCacheEvent| matches!(event.data, Some(Data::Stored(_)));
         let multimodal = |key: &KvBlockExtraKey| matches!(key.key, Some(Key::Multimodal(_)));
         let seen = [
@@ -191,7 +191,7 @@ fn a_batch_of_ten_megabytes_is_kept_as_prost_writes_it() {
     };
     let kept = EncodedBatch::new(&batch);
     assert!(kept.len() > 10 << 20);
-    assert!(kept.0 == batch.encode_to_vec());
+    assert!(kept.bytes == batch.encode_to_vec());
 }
 
 /// The bytes come from the field numbers of `common.proto`, not from a run of either encoder.
@@ -199,7 +199,10 @@ fn a_batch_of_ten_megabytes_is_kept_as_prost_writes_it() {
 fn recorded_batches_keep_their_bytes() {
     let hex = |batch: &KvEventBatch| -> String {
         let kept = EncodedBatch::new(batch);
-        kept.0.iter().map(|byte| format!("{byte:02x}")).collect()
+        kept.bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     };
     let event = |event_id, data| KvCacheEvent {
         event_id,
@@ -362,8 +365,11 @@ fn tightest_put_ids_headroom_and_neighbors_match_prost() {
     };
     let hex = |batch: &KvEventBatch| -> String {
         let kept = EncodedBatch::new(batch);
-        assert_eq!(kept.0, batch.encode_to_vec(), "{batch:?}");
-        kept.0.iter().map(|byte| format!("{byte:02x}")).collect()
+        assert_eq!(kept.bytes, batch.encode_to_vec(), "{batch:?}");
+        kept.bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     };
 
     // Below 9 bytes (no ids: 6 B empty block, 8 B with 1-byte block_hash).
@@ -393,7 +399,7 @@ fn tightest_put_ids_headroom_and_neighbors_match_prost() {
     for (len, prefix) in [(121, 8), (122, 9), (124, 10), (126, 11), (128, 12)] {
         let batch = bare(0, vec![7; len]);
         let kept = EncodedBatch::new(&batch);
-        assert_eq!(kept.0, batch.encode_to_vec(), "len={len}");
+        assert_eq!(kept.bytes, batch.encode_to_vec(), "len={len}");
         assert_eq!(kept.len(), prefix + len, "len={len}");
     }
 }

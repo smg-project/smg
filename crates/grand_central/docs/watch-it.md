@@ -131,7 +131,7 @@ The series to watch first:
 | `smg_grand_central_circuit_breakers_open` | The workers whose circuit breaker on the controller is open. A filter that reads it, such as `healthy`, keeps them out of a decision. |
 
 The two spec series appear once the controller has applied its first spec.
-The controller also serves `smg_policy_faults_total`, `smg_policy_compare_decisions_total`, `smg_policy_sheds_total`, `smg_policy_session_table_full_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
+The controller also serves `smg_policy_faults_total`, `smg_policy_copies_faults_total`, `smg_policy_compare_decisions_total`, `smg_policy_sheds_total`, `smg_policy_session_table_full_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
 Only the leader checks its workers' health, so sum `smg_worker_health_checks_total` over every controller.
 [The metrics page](metrics.md#the-services-metrics) has every series of the controller, with its label values.
 

@@ -38,7 +38,7 @@ A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
 A preset writes no `tenants` entries.
-Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default` or when `--priority-scheduler-config` lists any resolvable tenant.
 With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
 A supplied spec sets its own caps independently of the scheduler's settings.
 
@@ -56,18 +56,19 @@ A scheduler file of several thousand tenants prints more than that, so such a ga
 
 `--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
 It names the omitted families and the refusal that left them out.
-A start with the same flags and `--grand-central on` warns once and answers those requests 501; under `off`, the built-in policies serve them.
+A start with the same flags under `--grand-central on` refuses to start; pass `--grand-central off` for the built-in policies.
+A gateway under a controller starts with such flags and warns once: until the controller's first spec arrives, it answers each such request 501.
 
 ## The four flags
 
 | Flag | What it does | Default |
 |---|---|---|
-| `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `off` |
+| `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `on` |
 | `--policy-spec FILE` | Runs this spec in place of the one the routing flags mean. | none |
 | `--print-policy-spec` | Prints the spec the routing flags mean, then exits. | off |
 | `--check-policy-spec` | Checks the file of `--policy-spec` as startup would, lists each profile's stages on success, then exits. | off |
 
-With `--grand-central off`, the gateway's built-in policies choose, as before.
+With `--grand-central off`, the gateway's built-in policies choose for this release.
 The start then refuses `--policy-spec`: a spec runs under `on` alone.
 
 `--print-policy-spec` needs neither `--grand-central on` nor `--host` and `--port`.
@@ -86,13 +87,18 @@ A gateway that only forwards to an outside provider (`--backend openai`, `anthro
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
 `--enable-igw` turns on IGW (Inference Gateway) mode, the gateway's mode for several models.
 
-## Turn it on with no spec
+## Run with no spec
 
-Add `--grand-central on` to your current start line, and keep your routing flags.
+Grand Central is on by default (`--grand-central on`), and your routing flags keep working.
 The gateway builds the spec those flags mean, the same one `--print-policy-spec` shows.
 Grand Central then places the gateway's requests.
 The spec states the rule of your flags' policy as a profile: its filters, its scorer and its picker.
 The worker that a request goes to is not promised to be the one that the built-in policy would choose.
+
+The built-in policies skip a worker at 8 waiting requests or 80 percent KV-cache use.
+Under Grand Central, plain workers omit both limits by default so conversations keep their cached text.
+Pass `--worker-overload-protection` to restore both limits, or state either threshold flag alone.
+Prefill/decode pairs keep both limits by default.
 
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
 A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them as a JSON object, `"labels": {"policy": "round_robin"}`.
@@ -117,7 +123,12 @@ That covers:
 - `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
 
 A supplied spec states its own load limits.
-Otherwise each threshold becomes a load limit for every role in the plan, under an admission named `worker_load_<plan>`.
+Without one, the gateway writes active thresholds under `worker_load_<plan>`:
+
+- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default;
+- for `single`, only thresholds you state (or both with `--worker-overload-protection`);
+- for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, both by default, as on pairs.
+
 `--print-policy-spec` shows these limits.
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
@@ -128,10 +139,11 @@ Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below th
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
 
-With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
+When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
+Where a pair has limits beside a bare `single` binding, as under `--enable-igw`, the switch stays on for pair roles while plain `single` workers omit controller defaults.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
-Under a controller, the gateway honors that switch for default-judged followed workers.
+Under a controller, the gateway applies the same role-scoped switch to default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
@@ -223,22 +235,27 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the five below.
+A start's warning outside that check is not printed, except for the spec warnings below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start can give five more warnings when it takes a spec, and the check prints each as one row once the spec passes.
+A start can also warn when it takes a spec, and the check prints each warning as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
 One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
 
-The third is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
+Another is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
 A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
 No row is written where a binding ahead of the `single` one takes those pairs first.
 The row names both bindings by their places, and says to write the pair's bindings first.
 
-The fourth is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+Another names any binding hidden behind an earlier unconditional binding of the same plan.
 
-The fifth names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+Another is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+
+Another names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+
+Another is for a binding or side whose scorer does not order that phase, such as [`bucket`](stages.md#bucket) outside `prefill`, where it returns `0.0`.
+Profiles reachable via `override: allowed` count too.
 
 ## Edit the file while the gateway runs
 
@@ -314,7 +331,7 @@ A request that the spec holds in a queue is refused at once: a 503 with the code
 A fleet of gateways with no controller takes a new spec one file at a time, in any order.
 Each gateway reads its own file and decides alone, so the old spec and the new one run side by side until the last file is written.
 
-To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
+To turn Grand Central off for this release, restart with `--grand-central off`.
 Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.
 
 ## Run several gateways
@@ -351,6 +368,31 @@ A gateway that stops leaves the mesh before it drains, so its peers take its par
 In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
 The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
 A gateway cut off from that API keeps its last count, so its part can be stale.
+
+### What a mesh shares of cached prompts
+
+Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.
+A request that arrives at another gateway can then go to the worker that holds its prefix.
+
+| A request | Shared |
+|---|---|
+| Routed by its text to a single worker, as an HTTP chat | Yes, where the cache index is a tree, the default |
+| Routed by token ids: a gRPC worker, `input_ids`, the routing-tokens header | Not yet. A worker that pushes cache events tells each gateway itself |
+| Placed on a prefill-decode pair | Not yet |
+
+The start says the same in one warning.
+
+- **A late gateway:** one that joins learns a model's prompts from its first repair, keeping each prompt's peer age.
+- **Workers:** a gateway drops what it hears of a worker that it does not know, that does not serve the prompt's model, or that is host-local (ZMQ or an InferencePool).
+- **`/flush_cache`:** it empties the record of the gateway that takes the call, as under classic (cross-gateway flush propagation is tracked in #15028).
+  Its peers keep theirs, so a later peer repair or send can name the flushed worker again until peers evict or flush it.
+- **Classic gateways:** one that runs the classic policies shares with one that runs Grand Central.
+  Where a worker serves several models, the two kinds share the prompts of its first model alone.
+
+**Prompts cross the mesh.**
+A gateway sends a hash of each prompt.
+A peer that lacks the text asks another gateway, whose answer carries the prompts of that model whole.
+Without `--mesh-tls-ca-cert`, `--mesh-tls-cert` and `--mesh-tls-key` they cross the network in clear text, as between classic gateways.
 
 ## What the start refuses
 

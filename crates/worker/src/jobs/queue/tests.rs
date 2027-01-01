@@ -1352,7 +1352,12 @@ async fn after_a_panic_a_removal_still_waits_for_another_counted_registration() 
     let url = Work::Other("panics").key();
     let _other = ActiveRegGuard::acquire(&queue.active_registrations, url);
     release.send(()).unwrap();
-    let count = || queue.active_registrations.get(url).map(|count| *count);
+    let count = || {
+        queue
+            .active_registrations
+            .get(url)
+            .map(|active| active.admissions.len())
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
         while count() != Some(1) {
             tokio::task::yield_now().await;
@@ -1919,7 +1924,7 @@ fn wait_for_locked_status(
 fn race_retry_while_status_locked(
     queue: &JobQueue<Script<Work>>,
     url: &str,
-    pin_count: Ref<'_, String, usize>,
+    pin_count: Ref<'_, String, ActiveKey>,
 ) {
     let lock_result = wait_for_locked_status(&queue.status_map, url, &["failed"]);
     assert!(
@@ -2236,4 +2241,320 @@ async fn retirement_when_host_dropped_drops_count_under_status_lock() {
         queue.get_status(&url).map(|s| s.status),
         Some("failed".to_string())
     );
+}
+
+#[tokio::test]
+async fn a_panicking_job_ends_submit_and_wait_and_allows_retry() {
+    let (events, mut started) = mpsc::unbounded_channel();
+    let (release, released) = oneshot::channel();
+    let registry = crate::test_support::WorkerRegistry::new();
+    let url = Work::Other("panics").key();
+    let host = Arc::new(PanicHost {
+        pinned: registry.reserve_id_for_url(url),
+        registry,
+        release: Mutex::new(Some(released)),
+        queue: OnceLock::new(),
+        panicked: AtomicBool::new(false),
+        ran: events,
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+
+    let waiting = queue.submit_and_wait(Work::Other("panics"), Duration::from_secs(60));
+    let trigger = async {
+        assert_eq!(next(&mut started).await, ("panics", true));
+        release.send(()).unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(waiting, trigger)
+    })
+    .await
+    .expect("panicking job must wake submit_and_wait before its timeout");
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "the job ended without an outcome".to_string()
+        ))
+    );
+    assert!(queue.outcomes.is_empty());
+
+    let retry = queue
+        .submit_and_wait(Work::Other("retry"), Duration::from_secs(5))
+        .await;
+    assert_eq!(retry, Ok("done".to_string()));
+    assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn a_panicking_job_after_caller_timeout_keeps_a_later_waiter() {
+    let (events, mut started) = mpsc::unbounded_channel();
+    let (release, released) = oneshot::channel();
+    let registry = crate::test_support::WorkerRegistry::new();
+    let url = Work::Removal("panics").key();
+    let host = Arc::new(PanicHost {
+        pinned: registry.reserve_id_for_url(url),
+        registry,
+        release: Mutex::new(Some(released)),
+        queue: OnceLock::new(),
+        panicked: AtomicBool::new(false),
+        ran: events,
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+
+    let first = queue.submit_and_wait(Work::Removal("panics"), Duration::from_millis(30));
+    let (first, ()) = tokio::join!(first, async {
+        assert_eq!(next(&mut started).await, ("panics", false));
+    });
+    assert!(matches!(first, Err(JobOutcomeError::TimedOut(_))));
+    assert!(queue.outcomes.is_empty());
+
+    let permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+    let second = queue.submit_and_wait(Work::Removal("second"), Duration::from_secs(5));
+    let drive = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.outcomes.get(url).map(|w| w.id) != Some(2) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second waiter registered");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !host.panicked.load(Ordering::Relaxed) || Arc::strong_count(&queue.status_map) > 2
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panicking task unwound");
+        assert_eq!(queue.outcomes.get(url).map(|w| w.id), Some(2));
+        drop(permit);
+    };
+    let (second, ()) = tokio::join!(second, drive);
+    assert_eq!(second, Ok("done".to_string()));
+    assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn closing_the_dispatcher_wakes_queued_submit_and_wait() {
+    let (events, _started) = mpsc::unbounded_channel::<Work>();
+    let (_release, hold) = oneshot::channel();
+    let host = Arc::new(Script {
+        started: events,
+        hold: Mutex::new(Some(hold)),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    let url = Work::Other("queued").key();
+    let _permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+
+    let waiting = queue.submit_and_wait(Work::Other("queued"), Duration::from_secs(60));
+    let close = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !queue.outcomes.contains_key(url) || queue.get_load_info().0 > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatcher pulled queued job");
+        queue.concurrency_limit.close();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(waiting, close)
+    })
+    .await
+    .expect("closing dispatcher must wake queued submit_and_wait");
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "the job ended without an outcome".to_string()
+        ))
+    );
+    assert!(queue.outcomes.is_empty());
+    assert!(!queue.has_registration_in_flight(url));
+}
+
+#[tokio::test]
+async fn a_dropped_host_still_delivers_its_reason_to_submit_and_wait() {
+    let (events, _started) = mpsc::unbounded_channel::<Work>();
+    let (_release, hold) = oneshot::channel();
+    let host = Arc::new(Script {
+        started: events,
+        hold: Mutex::new(Some(hold)),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    let url = Work::Other("host-dropped").key();
+    let permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+
+    let waiting = queue.submit_and_wait(Work::Other("host-dropped"), Duration::from_secs(5));
+    let drop_host = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !queue.outcomes.contains_key(url) || queue.get_load_info().0 > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatcher pulled queued job");
+        drop(host);
+        drop(permit);
+    };
+    let (outcome, ()) = tokio::join!(waiting, drop_host);
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed("Script dropped".to_string()))
+    );
+    assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn active_registration_ids_track_each_admission_independently() {
+    struct AdmissionHost {
+        seen: mpsc::UnboundedSender<(&'static str, Option<u64>)>,
+    }
+
+    #[async_trait]
+    impl JobHost for AdmissionHost {
+        type Job = Work;
+        const NAME: &'static str = "AdmissionHost";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Err("queue invokes execute_with_admission".to_string())
+        }
+
+        async fn execute_with_admission(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+            admission_id: Option<u64>,
+        ) -> Result<String, String> {
+            let (Work::Other(name) | Work::Removal(name) | Work::Told(name, _)) = *job;
+            let _ = self.seen.send((name, admission_id));
+            Ok(String::new())
+        }
+    }
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let host = Arc::new(AdmissionHost { seen: seen_tx });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    let url = "http://worker:8000";
+    assert!(queue.active_registration_ids(url).is_empty());
+
+    let first = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 1);
+    let id1 = ids[0];
+
+    let overlap = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 2);
+    let id2 = *ids.iter().find(|&&id| id != id1).expect("second admission");
+    drop(overlap);
+    assert_eq!(queue.active_registration_ids(url), [id1]);
+
+    let third = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 2);
+    let id3 = *ids.iter().find(|&&id| id != id1).expect("third admission");
+    assert_ne!(id3, id2);
+    drop(first);
+    assert_eq!(queue.active_registration_ids(url), [id3]);
+    drop(third);
+    assert!(queue.active_registration_ids(url).is_empty());
+
+    let next = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], id1);
+    assert_ne!(ids[0], id2);
+    assert_ne!(ids[0], id3);
+    drop(next);
+    assert!(queue.active_registration_ids(url).is_empty());
+
+    let key = Work::Other("post").key();
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let claimed_ids = queue.active_registration_ids(key);
+    assert_eq!(claimed_ids.len(), 1);
+    let post_id = claimed_ids[0];
+
+    queue
+        .submit_and_wait(Work::Other("startup"), Duration::from_secs(5))
+        .await
+        .expect("overlapping startup completes");
+    let (first_name, first_admission) =
+        tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("startup runs")
+            .expect("channel open");
+    assert_eq!(first_name, "startup");
+    let startup_id = first_admission.expect("startup receives its own admission id");
+    assert_ne!(
+        startup_id, post_id,
+        "overlapping submit must not inherit the idle-claimed registration's admission id"
+    );
+    assert_eq!(
+        queue.active_registration_ids(key),
+        [post_id],
+        "completing the overlapping startup must retire its own admission and keep post_id active"
+    );
+
+    queue
+        .submit_claimed(Work::Other("post"))
+        .await
+        .expect("claimed POST submit succeeds");
+    let (second_name, second_admission) =
+        tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("POST runs")
+            .expect("channel open");
+    assert_eq!(second_name, "post");
+    assert_eq!(
+        second_admission,
+        Some(post_id),
+        "submit_claimed must receive the admission id recorded by claim_if_idle"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.has_registration_in_flight(key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("registrations drain");
+    assert!(queue.active_registration_ids(key).is_empty());
 }

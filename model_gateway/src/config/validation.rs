@@ -660,7 +660,7 @@ impl ConfigValidator {
             "priority_scheduler_enabled",
             true,
             format!(
-                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place; or pass --grand-central off to keep the classic routing policies for this release"
             ),
         ))
     }
@@ -2104,7 +2104,14 @@ impl ConfigValidator {
             worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
             worker_overload_shed client_identity
         );
-        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        let mut stated: Vec<&str> = stated.into_iter().flatten().collect();
+        let (ws, us) = config.worker_overload_stated;
+        if ws && config.worker_overload_waiting_requests == stock.worker_overload_waiting_requests {
+            stated.push("worker_overload_waiting_requests");
+        }
+        if us && config.worker_overload_token_usage == stock.worker_overload_token_usage {
+            stated.push("worker_overload_token_usage");
+        }
         (!stated.is_empty()).then(|| {
             format!(
                 "under grand_central_address (--grand-central-address) these settings reach no \

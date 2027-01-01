@@ -44,8 +44,10 @@ use crate::{
     config::{validation::ConfigValidator, RouterConfig},
     engine_host::labels::Respec,
     kv_events::event_monitor::KvEventMonitor,
-    middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
-    observability::inflight_tracker::InFlightRequestTracker,
+    middleware::{
+        concurrency::AutoAdmissionBound, scheduler::SchedulerSettings, AuthConfig, TokenBucket,
+    },
+    observability::{inflight_tracker::InFlightRequestTracker, metrics::Metrics},
     policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
@@ -177,6 +179,7 @@ pub struct AppContext {
     pub router_config: RouterConfig,
     pub gateway_auth: AuthConfig,
     pub rate_limiter: Option<Arc<TokenBucket>>,
+    pub(crate) auto_bound: Option<Arc<AutoAdmissionBound>>,
     pub rate_limit_manager: Option<Arc<RateLimitManager>>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
@@ -280,12 +283,27 @@ pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize
     }
 }
 
+fn spec_holds_requests(document: &PolicySpec) -> bool {
+    document
+        .admissions
+        .iter()
+        .any(|(name, admission)| admission.holds() && document.names_admission(name))
+}
+
+fn spec_uses_labeled_pools(document: &PolicySpec) -> bool {
+    document
+        .bindings
+        .iter()
+        .any(|binding| !binding.labels.is_empty())
+}
+
 pub struct AppContextBuilder {
     client: Option<Client>,
     uses_custom_client: bool,
     default_request_timeout_secs: Option<u64>,
     router_config: Option<RouterConfig>,
     rate_limiter: Option<Arc<TokenBucket>>,
+    auto_bound: Option<Arc<AutoAdmissionBound>>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
     tokenizer_registry: Option<Arc<TokenizerRegistry>>,
     worker_registry: Option<Arc<WorkerRegistry>>,
@@ -496,6 +514,7 @@ impl AppContextBuilder {
             default_request_timeout_secs: None,
             router_config: None,
             rate_limiter: None,
+            auto_bound: None,
             rate_limit_manager: None,
             tokenizer_registry: None,
             worker_registry: None,
@@ -762,6 +781,7 @@ impl AppContextBuilder {
             client,
             router_config,
             rate_limiter: self.rate_limiter,
+            auto_bound: self.auto_bound,
             rate_limit_manager: self.rate_limit_manager,
             tokenizer_registry,
             multimodal_config_registry,
@@ -883,9 +903,10 @@ impl AppContextBuilder {
         liveness::configure_from(router_config.worker_liveness_budgets());
         // Ahead of the first work on rayon's pool: the storage hook's compile.
         crate::rayon_pool::build()?;
+        let holds = policy.as_ref().is_some_and(|(d, _)| spec_holds_requests(d));
         Ok(Self::new_with_connector(connector)
             .with_client(&router_config, request_timeout_secs)?
-            .maybe_rate_limiter(&router_config)
+            .maybe_rate_limiter(&router_config, holds)
             .maybe_rate_limit_manager(&router_config)?
             .with_tokenizer_registry()
             .with_worker_registry()
@@ -901,6 +922,7 @@ impl AppContextBuilder {
             .with_kv_event_monitor()
             .with_engine(policy, copies, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages, caps)?
+            .with_auto_bound()
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -975,14 +997,41 @@ impl AppContextBuilder {
         Ok(self)
     }
 
-    fn maybe_rate_limiter(mut self, config: &RouterConfig) -> Self {
+    fn maybe_rate_limiter(mut self, config: &RouterConfig, spec_holds: bool) -> Self {
+        let auto = config.max_concurrent_requests < 0
+            && !config.priority_scheduler_enabled
+            && config.grand_central_address.is_none();
+        let bypassed =
+            config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled && spec_holds;
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {
                 info!(
                     "Admission bound disabled (max_concurrent_requests = 0): in-flight requests are unbounded"
                 );
+                if !config.priority_scheduler_enabled {
+                    Metrics::set_admission_inflight_limit(0);
+                }
                 self.rate_limiter = None;
                 return self;
+            }
+            Some(bound) if bypassed => {
+                match config.rate_limit_tokens_per_second.filter(|&t| t > 0) {
+                    Some(rps) => info!(
+                        rps,
+                        burst = bound,
+                        "Standing admission bound disabled for all traffic while a policy spec scheduler holds requests; the rate limit still applies"
+                    ),
+                    None => info!(
+                        "Admission bound disabled for all traffic while a policy spec scheduler holds requests"
+                    ),
+                }
+                bound
+            }
+            Some(bound) if auto => {
+                info!(
+                    "Admission bound: automatic, starting at {bound} in-flight requests (90% of single-model healthy servers' max_running_requests shared across gateways when any reports; fallback: {DEFAULT_INFLIGHT_PER_CORE} per core, at least {DEFAULT_INFLIGHT_FLOOR}; --max-concurrent-requests overrides it, 0 disables it)"
+                );
+                bound
             }
             Some(bound) if config.max_concurrent_requests < 0 => {
                 info!(
@@ -997,15 +1046,29 @@ impl AppContextBuilder {
                 bound
             }
         };
+        if !config.priority_scheduler_enabled {
+            Metrics::set_admission_inflight_limit(if bypassed { 0 } else { capacity });
+        }
         // No refill unless configured: the cap bounds standing concurrency, not admission rate.
         let rate_limit_tokens = config
             .rate_limit_tokens_per_second
             .filter(|&t| t > 0)
             .unwrap_or(0);
-        self.rate_limiter = Some(Arc::new(TokenBucket::new(
-            capacity,
-            rate_limit_tokens as usize,
-        )));
+        let bucket = Arc::new(TokenBucket::new(capacity, rate_limit_tokens as usize));
+        if bypassed {
+            let _ = bucket.set_bound(capacity, Some(true));
+        }
+        if auto {
+            self.auto_bound = Some(AutoAdmissionBound::new(Arc::clone(&bucket), capacity));
+        }
+        self.rate_limiter = Some(bucket);
+        self
+    }
+
+    fn with_auto_bound(self) -> Self {
+        if let (Some(bound), Some(reg)) = (&self.auto_bound, &self.worker_registry) {
+            bound.watch_workers(Arc::clone(reg));
+        }
         self
     }
 
@@ -1022,7 +1085,8 @@ impl AppContextBuilder {
     }
 
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(PolicyRegistry::of_config(config)));
+        let p = PolicyRegistry::of_config(config).with_outer_limiter(self.rate_limiter.clone());
+        self.policy_registry = Some(Arc::new(p));
         self
     }
 
@@ -1120,7 +1184,7 @@ impl AppContextBuilder {
         let stages = stages.unwrap_or(&stock);
         let document = config
             .policy_document_in_force_over(stages, caps)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
+            .map_err(|refused| format!("Grand Central: {}", config.settings_refusal(&refused)))?;
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         let mut entries = document.index.values();
@@ -1137,8 +1201,19 @@ impl AppContextBuilder {
         }
         let left = config
             .left_out(&document, stages)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
+            .map_err(|refused| format!("Grand Central: {}", config.settings_refusal(&refused)))?;
         if !left.is_empty() {
+            if config.classic_can_start() {
+                let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+                let refusal = format!(
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}",
+                    records.join("; ")
+                );
+                return Err(format!(
+                    "Grand Central: {}",
+                    config.with_classic_way_back(refusal)
+                ));
+            }
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
         config
@@ -1173,6 +1248,12 @@ impl AppContextBuilder {
         let Some((document, spec)) = policy else {
             return Ok(self);
         };
+        if let Some(bound) = &self.auto_bound {
+            bound.set_spec(
+                spec_holds_requests(&document),
+                spec_uses_labeled_pools(&document),
+            );
+        }
         let unset = |field: &str| format!("{field} must be set before Grand Central");
         let policies = self
             .policy_registry
@@ -1267,8 +1348,8 @@ impl AppContextBuilder {
         };
         {
             use smg_grand_central::{
-                document::OverloadSwitch, service::worker_follower::WorkerFollowerSettings,
-                store::MemoryStore, worker_host::Objects,
+                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
+                worker_host::Objects,
             };
 
             let unset = |field: &str| format!("{field} must be set before the worker follower");
@@ -1305,11 +1386,7 @@ impl AppContextBuilder {
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
-            objects.state_overload_switch(
-                &store,
-                engine.spec().overload_switch() != OverloadSwitch::Off,
-                &|| false,
-            );
+            objects.state_overload_roles(&store, engine.spec().overload_roles(), &|| false);
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
             let followed_windows =
                 pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
@@ -1325,8 +1402,22 @@ impl AppContextBuilder {
             keeper.link().say_breaker_vetoes();
             policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
+            let unstated = config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled;
+            let limiter = self.rate_limiter.as_ref().filter(|_| unstated);
+            let (bypass, fallback) = (
+                limiter.map(Arc::downgrade),
+                default_max_concurrent_requests(),
+            );
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
-                policies.put_pushed(engine, &workers, document, spec)
+                let holds = spec_holds_requests(&document);
+                policies.put_pushed(engine, &workers, document, spec)?;
+                let bucket = bypass.as_ref().and_then(std::sync::Weak::upgrade);
+                if bucket.is_some_and(|b| b.set_bound(fallback, Some(holds))) {
+                    let new = if holds { 0 } else { fallback };
+                    Metrics::set_admission_inflight_limit(new);
+                    info!(new, spec_holds = holds, "Admission bound updated");
+                }
+                Ok(())
             });
             let follower = ListFollower {
                 keeper: parking_lot::Mutex::new(Some(keeper)),
@@ -1377,8 +1468,14 @@ impl AppContextBuilder {
             .clone()
             .zip(self.worker_monitor.clone());
         let runtime = tokio::runtime::Handle::current();
+        let bound = self.auto_bound.as_ref().map(Arc::downgrade);
         let put = move |document, spec| {
+            let holds = spec_holds_requests(&document);
+            let labeled_pools = spec_uses_labeled_pools(&document);
             policies.put_pushed(engine, &workers, document, spec)?;
+            if let Some(bound) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
+                bound.set_spec(holds, labeled_pools);
+            }
             if let Some((events, loads)) = streams.clone() {
                 let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
                 // No shutdown waits for it: a stream it has not moved yet ends with the process.
@@ -1644,7 +1741,7 @@ mod tests {
             ..RouterConfig::default()
         };
         let bucket = AppContextBuilder::new()
-            .maybe_rate_limiter(&config)
+            .maybe_rate_limiter(&config, false)
             .rate_limiter
             .expect("rate limiter should be enabled");
 
@@ -1664,7 +1761,7 @@ mod tests {
     #[test]
     fn unset_concurrency_cap_gets_a_host_derived_bound() {
         let bucket = AppContextBuilder::new()
-            .maybe_rate_limiter(&RouterConfig::default())
+            .maybe_rate_limiter(&RouterConfig::default(), false)
             .rate_limiter
             .expect("the unset cap must still bound in-flight requests");
         let bound = default_max_concurrent_requests();
@@ -1692,7 +1789,7 @@ mod tests {
             ..RouterConfig::default()
         };
         assert!(AppContextBuilder::new()
-            .maybe_rate_limiter(&config)
+            .maybe_rate_limiter(&config, false)
             .rate_limiter
             .is_none());
     }
@@ -1722,7 +1819,7 @@ mod tests {
     fn worker_monitor_wires_load_receiver_into_policies() {
         use crate::policies::as_cache_aware;
 
-        let config = config_with_policy(PolicyConfig::CacheAware {
+        let mut config = config_with_policy(PolicyConfig::CacheAware {
             cache_threshold: 0.5,
             balance_abs_threshold: 32,
             balance_rel_threshold: 1.1,
@@ -1741,6 +1838,7 @@ mod tests {
             balance_prefix_margin_tokens: 0,
             balance_uncached_credit: false,
         });
+        config.grand_central = false;
         let builder = AppContextBuilder::new()
             .with_client(&config, 5)
             .expect("client builds")
@@ -1808,7 +1906,8 @@ mod tests {
     fn a_cache_aware_policy_from_a_worker_label_gets_the_kv_event_monitor() {
         use crate::policies::as_cache_aware;
 
-        let config = config_with_policy(PolicyConfig::Random);
+        let mut config = config_with_policy(PolicyConfig::Random);
+        config.grand_central = false;
         let builder = AppContextBuilder::new()
             .with_policy_registry(&config)
             .with_kv_event_monitor();
@@ -2617,8 +2716,12 @@ mod tests {
             }
         ));
         let refusal = refusal.to_string();
+        assert!(
+            refusal.contains("x-smg-routing-key") && !refusal.contains("--grand-central off"),
+            "{refusal}"
+        );
         let said = format!(
-            "{}, {} ({refusal}). Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
+            "Grand Central: the policy spec these flags mean binds no plan for the requests that need these plans: {}, {} ({refusal}); pass --grand-central off to keep the classic routing policies for this release",
             PlanName::Epd.name(),
             PlanName::Single.name()
         );
@@ -2640,22 +2743,48 @@ mod tests {
             "a start with no family left out said it"
         );
 
-        let context = AppContext::from_config(unnamed, 30, None, None)
+        let controlled = RouterConfig {
+            grand_central_address: Some("ctrl:30100".to_owned()),
+            ..unnamed.clone()
+        };
+        let refused = AppContext::from_config(unnamed, 30, None, None)
             .await
-            .expect("the gateway starts");
-        let registry = &context.policy_registry;
-        assert!(registry.engine().is_some(), "the engine runs");
+            .expect_err("the start is refused when flags leave a family unbound");
+        assert_eq!(refused, said);
+
+        // Under a controller `--grand-central off` cannot start: the start warns instead.
+        let controlled_warn = left_out_line(&left_out(&controlled));
+        match AppContextBuilder::policy_in_force(&controlled, None, None) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the engine runs under a controller"),
+            Err(refused) => panic!("a gateway under a controller starts: {refused}"),
+        }
+
+        let mut supplied = RouterConfig {
+            enable_igw: true,
+            policy_spec: Some(PolicySpec::preset("round_robin").expect("a preset")),
+            ..RouterConfig::default()
+        };
+        supplied.health_check.disable_health_check = true;
+        let supplied_warn = left_out_line(&left_out(&supplied));
+        let context = AppContext::from_config(supplied, 30, None, None)
+            .await
+            .expect("a supplied spec leaving a family unbound still starts");
+        assert!(context.policy_registry.engine().is_some());
         logs.assert(|lines: &[&str]| {
             let lines: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
             match lines.as_slice() {
-                [line] if !line.contains("WARN") || !line.contains(said.as_str()) => {
-                    Err(format!("the start said it otherwise: {line}"))
+                [controller, spec]
+                    if controller.contains("WARN")
+                        && controller.contains(controlled_warn.as_str())
+                        && spec.contains("WARN")
+                        && spec.contains(supplied_warn.as_str()) =>
+                {
+                    Ok(())
                 }
-                [line] => match line.matches(refusal.as_str()).count() {
-                    1 => Ok(()),
-                    times => Err(format!("the line says the refusal {times} times: {line}")),
-                },
-                lines => Err(format!("the start said the line {} times", lines.len())),
+                other => Err(format!(
+                    "expected the controller's warning, then the supplied spec's: {other:?}"
+                )),
             }
         });
     }
@@ -2921,7 +3050,7 @@ pub(crate) mod testing {
 
     use smg_worker::connection::http_client::WorkerHttpClientCache;
 
-    use super::{AppContext, BackendConnector, WorkflowEnginesSlot};
+    use super::{AppContext, AppContextBuilder, BackendConnector, WorkflowEnginesSlot};
     use crate::{
         admin::worker_service::WorkerService,
         config::RouterConfig,
@@ -2929,13 +3058,72 @@ pub(crate) mod testing {
         observability::inflight_tracker::InFlightRequestTracker,
         policies::PolicyRegistry,
         routers::{
-            common::{openai_bridge, realtime::RealtimeRegistry, snapshot::WorkerRegistry},
+            common::{
+                openai_bridge,
+                placement::hold::placing_by,
+                realtime::RealtimeRegistry,
+                snapshot::{WorkerMonitor, WorkerRegistry},
+            },
             grpc::multimodal::MultimodalConfigRegistry,
         },
         server::http_client,
     };
 
+    /// A context whose engine places by the document of `router_config`.
     pub(crate) fn app_context_for_tests(
+        router_config: RouterConfig,
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> Arc<AppContext> {
+        let policies = placing_by(&router_config, &worker_registry)
+            .with_pd_pairing_mode(router_config.pd_pairing_mode);
+        app_context_placed_by(policies, router_config, worker_registry)
+    }
+
+    /// For a test that sets its own engine: a registry keeps its first one.
+    pub(crate) fn app_context_without_engine(
+        router_config: RouterConfig,
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> Arc<AppContext> {
+        let policies = PolicyRegistry::for_engine(
+            router_config.policy.clone(),
+            router_config.routing_key_override.clone(),
+        )
+        .with_pd_pairing_mode(router_config.pd_pairing_mode);
+        app_context_placed_by(policies, router_config, worker_registry)
+    }
+
+    /// A context with the engine started as the gateway starts it, so that a worker's label gives
+    /// its model a policy.
+    pub(crate) fn started_app_context(mut router_config: RouterConfig) -> AppContext {
+        router_config.grand_central = true;
+        let policies = PolicyRegistry::of_config(&router_config);
+        let workers = Arc::new(WorkerRegistry::new());
+        let context = app_context_placed_by(policies, router_config, Arc::clone(&workers));
+        let policies = &context.policy_registry;
+        let monitor =
+            WorkerMonitor::new(Arc::clone(&workers), Arc::clone(policies), 1, false, true);
+        AppContextBuilder::start_engine_by_hand(
+            &context.router_config,
+            None,
+            policies,
+            &workers,
+            &monitor,
+        )
+        .expect("the settings' own spec");
+        AppContext::clone(&context)
+    }
+
+    pub(crate) fn classic_app_context(router_config: RouterConfig) -> Arc<AppContext> {
+        let policies = PolicyRegistry::with_override(
+            router_config.policy.clone(),
+            router_config.routing_key_override.clone(),
+        )
+        .with_pd_pairing_mode(router_config.pd_pairing_mode);
+        app_context_placed_by(policies, router_config, Arc::new(WorkerRegistry::new()))
+    }
+
+    pub(crate) fn app_context_placed_by(
+        policies: PolicyRegistry,
         router_config: RouterConfig,
         worker_registry: Arc<WorkerRegistry>,
     ) -> Arc<AppContext> {
@@ -2950,6 +3138,7 @@ pub(crate) mod testing {
             client: http_client(),
             router_config: router_config.clone(),
             rate_limiter: Some(Arc::new(TokenBucket::new(1000, 1000))),
+            auto_bound: None,
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
             worker_follower: None,
@@ -2957,13 +3146,7 @@ pub(crate) mod testing {
             _spec_file_watch: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
-            policy_registry: Arc::new(
-                PolicyRegistry::with_override(
-                    router_config.policy.clone(),
-                    router_config.routing_key_override.clone(),
-                )
-                .with_pd_pairing_mode(router_config.pd_pairing_mode),
-            ),
+            policy_registry: Arc::new(policies),
             gateway: None,
             response_storage: Arc::new(smg_data_connector::MemoryResponseStorage::new()),
             conversation_storage: Arc::new(smg_data_connector::MemoryConversationStorage::new()),
@@ -3036,13 +3219,14 @@ pub(crate) mod testing {
                 ..HealthCheckConfig::default()
             })
             .build_unchecked();
+        let workers = Arc::new(WorkerRegistry::new());
         let context = Arc::new(
             AppContext::builder()
                 .router_config(config.clone())
                 .client(http_client())
                 .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-                .worker_registry(Arc::new(WorkerRegistry::new()))
-                .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+                .policy_registry(Arc::new(placing_by(&config, &workers)))
+                .worker_registry(workers)
                 .response_storage(Arc::new(MemoryResponseStorage::new()))
                 .conversation_storage(Arc::new(MemoryConversationStorage::new()))
                 .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))

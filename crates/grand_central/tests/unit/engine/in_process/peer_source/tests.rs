@@ -14,16 +14,22 @@ use smg_worker::{
     identity::builder::BasicWorkerBuilder,
     labels::SHADOW_LABEL,
     test_support::no_health_check,
-    worker::{WorkerStatus, WorkerType},
+    worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
 
 use super::*;
 use crate::{
     document::spec::{AppliedSpec, IndexSpec, PeerReadSpec, PolicySpec},
-    engine::{overlap::deepest_within_groups, CacheIndex, CacheIndexes, PeerGroup, PeerGroups},
+    engine::{
+        in_process::peer_groups::{Group, PeerDomain, PeerGroup},
+        overlap::deepest_within_groups,
+        CacheIndex, CacheIndexes, PeerGroups,
+    },
     stages::StageRegistry,
     tests::label_reads,
 };
+
+mod stack_bitsets;
 
 const MODEL: &str = "model-a";
 /// Each worker lists it behind `MODEL`, and the spec turns its peer reads off.
@@ -193,7 +199,13 @@ impl Bed {
     }
 
     fn built(name: &str, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
-        let mut built = <BasicWorkerBuilder>::new(address(name))
+        let mut spec = WorkerSpec::new(address(name));
+        for &(key, value) in labels {
+            if key == "spec.pairing_protocol" {
+                spec.pairing_protocol = Some(value.to_owned());
+            }
+        }
+        let mut built = <BasicWorkerBuilder>::from_spec(spec)
             .models(vec![
                 ModelCard::new(MODEL),
                 ModelCard::new(SECOND).with_alias("b"),
@@ -201,10 +213,11 @@ impl Bed {
             .health_config(no_health_check())
             .label("peer_prefix_endpoints", format!(r#"["{name}:7100"]"#))
             .label("peer_prefix_identity", "aa");
-        for (key, value) in labels {
-            built = match *key {
+        for &(key, value) in labels {
+            built = match key {
                 "role" => built.worker_type(WorkerType::Decode),
-                key => built.label(key, *value),
+                "spec.pairing_protocol" => built,
+                key => built.label(key, value),
             };
         }
         let worker = built.build();
@@ -627,21 +640,25 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
     let index = Index::default();
     let in_rack = Bed::worker(&index, &spec, &Holds("in-rack", 1, &[("rack", "one")]));
     let bare = Bed::worker(&index, &spec, &Holds("bare", 1, &[]));
-    let [plain, racked] = [None, Some(("rack".to_owned(), "one".to_owned()))].map(|domain| {
+    let [plain, racked] = [
+        PeerDomain::Default,
+        PeerDomain::Label("rack".to_owned(), "one".to_owned()),
+    ]
+    .map(|domain| {
         let (identity, inference_pool) = ("aa".into(), None);
-        PeerGroup {
+        PeerGroup(Group {
             identity,
             inference_pool,
             domain,
             side: None,
             shadow_set: None,
-        }
+        })
     });
     assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);
     let groups = spec.peer_groups(&*bare);
     assert_eq!(groups, from_ref(&plain), "it lacks the second's label");
 
-    let of = |group: &PeerGroup| index.peers.read().numbers(group).map(<[u64]>::to_vec);
+    let of = |group: &PeerGroup| index.peers.read().numbers(&group.0).map(<[u64]>::to_vec);
     assert_eq!(of(&plain), Some(vec![0b11]));
     assert_eq!(of(&racked), Some(vec![0b01]));
     document.index.insert(MODEL.into(), by(None, false));
@@ -851,4 +868,170 @@ fn a_holder_that_keeps_only_a_window_is_named_by_what_it_serves() {
     assert_eq!(bed.peer(), named("windowed:7100", 60));
     let half = &prompt()[..40 * BLOCK as usize];
     assert_eq!(bed.peer_for("reader", half), None);
+}
+
+#[test]
+fn unset_domain_label_isolates_by_pairing_protocol_and_shares_default_group() {
+    let holds = [
+        Holds("reader-a", 0, &[("pairing_protocol", "machine-a")]),
+        Holds("peer-a", 40, &[("pairing_protocol", "machine-a")]),
+        Holds("reader-b", 0, &[("pairing_protocol", "machine-b")]),
+        Holds("peer-b", 60, &[("pairing_protocol", "machine-b")]),
+        Holds("alone-c", 0, &[("pairing_protocol", "machine-c")]),
+    ];
+    let bed = Bed::new(None, &holds);
+    assert_eq!(
+        bed.peer_for("reader-a", &prompt()),
+        named("peer-a:7100", 40)
+    );
+    assert_eq!(
+        bed.peer_for("reader-b", &prompt()),
+        named("peer-b:7100", 60)
+    );
+    assert_eq!(bed.peer_for("alone-c", &prompt()), None);
+
+    let plain = Bed::new(None, &[Holds("reader", 0, &[]), Holds("holder", 40, &[])]);
+    assert_eq!(plain.peer(), named("holder:7100", 40));
+}
+
+#[test]
+fn unset_domain_label_keeps_mixed_pairing_protocol_and_unlabelled_workers_apart() {
+    let holds = [
+        Holds("reader-a", 0, &[("pairing_protocol", "machine-a")]),
+        Holds("peer-a", 60, &[("pairing_protocol", "machine-a")]),
+        Holds("bare-reader", 0, &[]),
+        Holds("bare-peer", 40, &[]),
+        Holds("blank-peer", 0, &[("pairing_protocol", "   ")]),
+        Holds(
+            "cleared-peer",
+            52,
+            &[
+                ("spec.pairing_protocol", " "),
+                ("pairing_protocol", "machine-a"),
+            ],
+        ),
+    ];
+    let bed = Bed::new(None, &holds);
+    assert_eq!(
+        bed.peer_for("reader-a", &prompt()),
+        named("peer-a:7100", 60)
+    );
+    assert_eq!(
+        bed.peer_for("bare-reader", &prompt()),
+        named("cleared-peer:7100", 52)
+    );
+    assert_eq!(
+        bed.peer_for("blank-peer", &prompt()),
+        named("cleared-peer:7100", 52),
+        "blank pairing_protocol reads in the unlabelled group, not from deeper peer-a"
+    );
+    let only_labelled_deep = Bed::new(
+        None,
+        &[
+            Holds("bare-reader", 0, &[]),
+            Holds("peer-a", 60, &[("pairing_protocol", "machine-a")]),
+        ],
+    );
+    assert_eq!(only_labelled_deep.peer_for("bare-reader", &prompt()), None);
+}
+
+#[test]
+fn explicit_domain_label_overrides_pairing_protocol() {
+    let reads = PeerReadSpec {
+        domain_label: Some("rack".to_owned()),
+        ..PeerReadSpec::default()
+    };
+    let holds = [
+        Holds(
+            "reader",
+            0,
+            &[("pairing_protocol", "machine-a"), ("rack", "one")],
+        ),
+        Holds(
+            "cross-proto",
+            40,
+            &[("pairing_protocol", "machine-b"), ("rack", "one")],
+        ),
+        Holds(
+            "other-rack",
+            60,
+            &[("pairing_protocol", "machine-a"), ("rack", "two")],
+        ),
+        Holds("no-rack", 60, &[("pairing_protocol", "machine-a")]),
+        Holds("no-rack-reader", 0, &[("pairing_protocol", "machine-a")]),
+    ];
+    let bed = Bed::new(Some(reads), &holds);
+    assert_eq!(bed.peer(), named("cross-proto:7100", 40));
+    assert_eq!(bed.peer_for("no-rack-reader", &prompt()), None);
+}
+
+#[test]
+fn spec_pairing_protocol_trims_overrides_label_and_rechecks_on_change() {
+    let holds = [
+        Holds(
+            "reader",
+            0,
+            &[
+                ("spec.pairing_protocol", "  machine-a  "),
+                ("pairing_protocol", "wrong"),
+            ],
+        ),
+        Holds("holder", 40, &[("pairing_protocol", "machine-a")]),
+        Holds("next", 34, &[("spec.pairing_protocol", "machine-a")]),
+        Holds("other", 60, &[("spec.pairing_protocol", "machine-b")]),
+    ];
+    let mut bed = Bed::new(None, &holds);
+    assert_eq!(bed.peer(), named("holder:7100", 40));
+    bed.workers.insert(
+        address("holder"),
+        Bed::built("holder", &[("pairing_protocol", "machine-b")]),
+    );
+    assert_eq!(bed.peer(), named("next:7100", 34));
+
+    let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
+    document.generation = 1;
+    let by = |key: Option<&str>| IndexSpec {
+        peer_reads: Some(PeerReadSpec {
+            domain_label: key.map(str::to_owned),
+            ..PeerReadSpec::default()
+        }),
+        ..IndexSpec::default()
+    };
+    document.index.insert(MODEL.into(), by(None));
+    document
+        .index
+        .insert(SECOND.into(), by(Some("pairing_protocol")));
+    let index = Arc::new(Index::default());
+    let engine = Bed::engine(&document, &index);
+    let spec = &engine.in_force().spec;
+    let specs_only = (0..4).map(|i| format!("spec-only-{i}")).collect::<Vec<_>>();
+    let mut workers = HashMap::new();
+    for held in [
+        Holds("reader", 0, &[("pairing_protocol", "machine-a")]),
+        Holds("labelled", 40, &[("pairing_protocol", "machine-a")]),
+    ] {
+        let worker = Bed::worker(&index, spec, &held);
+        workers.insert(worker.url().to_owned(), worker);
+    }
+    for name in &specs_only {
+        let worker = Bed::worker(
+            &index,
+            spec,
+            &Holds(name, 60, &[("spec.pairing_protocol", "machine-a")]),
+        );
+        workers.insert(worker.url().to_owned(), worker);
+    }
+    let multi = Bed {
+        engine,
+        index,
+        workers,
+    };
+    assert_eq!(
+        multi.peer_under(SECOND, "reader", &prompt()),
+        named("labelled:7100", 40)
+    );
+    assert_eq!(
+        multi.peer_under(MODEL, "reader", &prompt()).map(|(_, t)| t),
+        Some(60 * BLOCK)
+    );
 }

@@ -452,8 +452,13 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// prefills and decodes and then its encoders. The upkeep joins those of each phase that the
     /// document places to the load limits. Hand none where a request finds no worker: one waiting
     /// request at a time then has a turn with nothing booked, as where none is ever handed, the
-    /// default. As in [`Self::lists_of`], do not wait here: the engine's task stands still.
+    /// default. Return `true` in [`Self::hands_pools`], and do not wait: the task stands still.
     fn pools_of(&self, _model: &str, _hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {}
+
+    /// Whether [`Self::pools_of`] hands pools for upkeep, leaving quiet staffed rooms to the sweep.
+    fn hands_pools(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]

@@ -4,7 +4,7 @@
 )]
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -17,9 +17,24 @@ use std::{
 use bytes::Bytes;
 use engine_servicer::{
     kv_events::RankSource, FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig,
-    ReplayFrameStream, SubFrameStream, ZmqFrameTransport,
+    ReplayFrameStream, ServicerConfig, SubFrameStream, VllmInProcessHandle, VllmInProcessServicer,
+    VllmModelInfo, VllmServicerConfig, ZmqFrameTransport,
 };
-use futures::{future::BoxFuture, StreamExt};
+use engine_zmq_client::{
+    codec::OpaqueValue,
+    mock_engine::{connect_to_frontend, default_ready_response, EngineInbound},
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::output::{
+            EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        },
+    },
+    EngineId,
+};
+use futures::{
+    future::{try_join_all, BoxFuture},
+    StreamExt,
+};
 use serde_json::json;
 use smg_grpc_client::{
     common_proto as common,
@@ -828,4 +843,138 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
         .await
         .expect("server join")
         .expect("clean exit");
+}
+
+#[tokio::test]
+async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ipc = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let parallel_config: BTreeMap<String, OpaqueValue> = BTreeMap::from([
+        ("data_parallel_size".into(), 2.into()),
+        ("tensor_parallel_size".into(), 4.into()),
+        ("data_parallel_master_ip".into(), "127.0.0.1".into()),
+        (
+            "_data_parallel_master_port_list".into(),
+            [31001, 31002].into_iter().collect(),
+        ),
+    ]);
+    let config = VllmServicerConfig {
+        servicer: ServicerConfig {
+            engine_count: 2,
+            ..ServicerConfig::new("127.0.0.1:0", ipc("engine"), ipc("handshake"))
+        },
+        model: VllmModelInfo {
+            model_path: "org/inproc-smoke".to_string(),
+            is_generation: true,
+            data_parallel_size: 2,
+            ..Default::default()
+        },
+        parallel_config: parallel_config.clone(),
+        media_processor: None,
+    };
+    let sources = (0..2).map(|rank| RankSource {
+        rank,
+        endpoint: ipc(&format!("unbound-{rank}")),
+        replay_endpoint: None,
+        topic: None,
+    });
+    let mut relay = RelayConfig::from_sources(sources.collect(), "kv");
+    relay.load_tick = Duration::from_millis(20);
+    let relay = KvEventRelay::new(relay);
+    let servicer = VllmInProcessServicer::new(config, Some(relay)).expect("build servicer");
+    let handle: VllmInProcessHandle = servicer.handle();
+    assert!(!handle.engine_ready());
+
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(
+        servicer.serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async {
+            shutdown_rx.await.unwrap_or(Duration::ZERO)
+        }),
+    );
+    let handshake = ipc("handshake");
+    let engines = (0..2).map(|rank| {
+        let ready = EngineCoreReadyResponse {
+            vllm_version: "0.33.0".to_string(),
+            data_parallel_rank: rank,
+            data_parallel_size: 2,
+            ..default_ready_response()
+        };
+        connect_to_frontend(&handshake, EngineId::from_engine_index(rank), ready)
+    });
+    let engines = timed("handshakes", try_join_all(engines)).await;
+    let engines = engines.expect("handshakes");
+    for engine in &engines {
+        assert_eq!(engine.init.parallel_config, parallel_config);
+    }
+    let mut engines = engines.into_iter();
+    let (mut rank0_in, mut rank0_out) = engines.next().expect("rank 0").split();
+    let (mut rank1_in, mut rank1_out) = engines.next().expect("rank 1").split();
+    timed("engine ready", async {
+        while !handle.engine_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(handle.last_error(), None);
+
+    let client = timed("connect vllm", connect_vllm(incoming_tx.clone())).await;
+    let (health, ()) = tokio::join!(
+        timed("health check", client.health_check()),
+        timed("answer health probe", async {
+            let (rank, probe) = loop {
+                let (rank, inbound) = tokio::select! {
+                    inbound = rank0_in.recv() => (0u32, inbound),
+                    inbound = rank1_in.recv() => (1u32, inbound),
+                };
+                match inbound.expect("probe add") {
+                    EngineInbound::Add(probe) => break (rank, probe),
+                    EngineInbound::StartDpWave { .. } => continue,
+                    other => panic!("expected Add, got {other:?}"),
+                }
+            };
+            let out = if rank == 0 {
+                &mut rank0_out
+            } else {
+                &mut rank1_out
+            };
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: rank,
+                outputs: vec![EngineCoreOutput {
+                    request_id: probe.request_id.clone().into(),
+                    new_token_ids: vec![7],
+                    finish_reason: Some(EngineCoreFinishReason::Length),
+                    ..Default::default()
+                }],
+                finished_requests: Some(BTreeSet::from([probe.request_id])),
+                ..Default::default()
+            });
+            out.send_outputs(&batch).await.expect("probe output");
+        }),
+    );
+    assert!(health.expect("health check").healthy);
+    let mut stream = timed("subscribe", client.subscribe_kv_events_with_load_records(0))
+        .await
+        .expect("subscribe");
+    let ranks = timed("a heartbeat of each rank", async {
+        let mut ranks = BTreeSet::new();
+        while ranks.len() < 2 {
+            let batch = stream.message().await.expect("ok batch");
+            let batch = batch.expect("heartbeat");
+            assert!(batch.load.expect("load record").load_only);
+            ranks.insert(batch.dp_rank);
+        }
+        ranks
+    })
+    .await;
+    assert_eq!(ranks, BTreeSet::from([Some(0), Some(1)]));
+
+    drop((stream, client));
+    let _ = shutdown_tx.send(Duration::ZERO);
+    timed("servicer stop", server)
+        .await
+        .expect("join")
+        .expect("clean stop");
+    assert!(!handle.engine_ready());
 }

@@ -2,6 +2,9 @@ use std::{collections::HashSet, hash::BuildHasher};
 
 use super::{finalize, unfinalize, KeyedHash};
 
+#[path = "chunk_and_int_tests.rs"]
+mod chunk_and_int_tests;
+
 /// The inverse of an odd word modulo 2^64, by Newton's iteration.
 pub(crate) fn inverse(odd: u64) -> u64 {
     let mut inv = odd;

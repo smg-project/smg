@@ -5,8 +5,13 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
     task::{Context, Poll, Waker},
+    thread,
+    time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -75,6 +80,10 @@ impl std::fmt::Debug for Behind {
 
 impl ModelLists for Host {
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
+
+    fn hands_pools(&self) -> bool {
+        self.hands.load(Relaxed)
+    }
 
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         self.asked.fetch_add(1, Relaxed);
@@ -609,6 +618,88 @@ fn each_model_of_a_worker_keeps_its_load_limits_over_a_change_with_no_line_of_th
 }
 
 #[test]
+fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep() {
+    let mut bed = Bed::of(&singles(1));
+    bed.joins(0, WorkerType::Regular, &[MODEL]);
+    bed.joins(1, WorkerType::Regular, &[MODEL]);
+    bed.joins(2, WorkerType::Regular, &[OTHER]);
+    bed.joins(3, WorkerType::Regular, &["third"]);
+    bed.reports(&[(0, 0), (1, 0), (2, 0), (3, 0)]);
+
+    drop(bed.place_on(MODEL, None).expect("warm model A"));
+    assert_eq!(bed.workers(MODEL), [2]);
+
+    bed.leaves(1);
+    let said = logged(|| {
+        drop(bed.place_on(OTHER, None).expect("model B joins"));
+        bed.upkeep();
+    });
+    assert_eq!(said, "", "no false warning across B's join and sweep");
+    assert_eq!(
+        bed.workers(MODEL),
+        [1],
+        "quiet model A is relisted by sweep"
+    );
+    assert_eq!(bed.workers(OTHER), [1]);
+
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    bed.leaves(0);
+    drop(bed.place_on("third", None).expect("third model joins"));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (3, 3, 3),
+        "third's join leaves departed model A's room for the sweep"
+    );
+    bed.upkeep();
+    assert!(
+        bed.workers(MODEL).is_empty(),
+        "departed model A retires at the sweep"
+    );
+    assert_eq!(
+        admitted.retained_rooms(),
+        (2, 2, 2),
+        "OTHER and third remain"
+    );
+}
+
+#[test]
+fn an_unknown_model_flood_stays_bounded_with_lists_attached() {
+    let bed = Bed::of(&singles(1));
+    for at in 0..200_u64 {
+        let model = format!("unknown-model-{at}");
+        let empty = PublishedList::new(Arc::from([]));
+        let request = PlaceRequest::of(&model, WorkerLists::Single(empty.lent()));
+        let answer = bed.engine.place(&request);
+        assert!(
+            matches!(answer, Err(Unplaced::Shed { .. })),
+            "{model}: {answer:?}"
+        );
+    }
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert!(
+        admitted.retained_rooms().0 <= 1,
+        "unknown-model flood must bound retained rooms: {:?}",
+        admitted.retained_rooms()
+    );
+    bed.upkeep();
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+}
+
+#[test]
 fn a_hosts_panic_for_one_model_costs_that_models_lists_alone() {
     let mut bed = Bed::of(&singles(1));
     (0..2).for_each(|at| bed.joins(at, WorkerType::Regular, &[MODEL, OTHER]));
@@ -764,4 +855,492 @@ async fn where_a_pairs_last_decode_left_one_waiting_pair_is_told_at_each_upkeep(
         of.bed.upkeep();
         assert_eq!(waits.turned().len(), 1);
     }
+}
+
+fn staff_and_drop_gen(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry<Fleet>,
+    model: &'static str,
+    drop_worker: usize,
+) {
+    let fleet = registry.generation(model);
+    let list = &fleet.roles[0];
+    let asked = PlaceRequest {
+        model,
+        ..request(-100, 0, None, WorkerLists::Single(list.lent()))
+    };
+    drop(engine.place(&asked).expect("newly staffed model places"));
+    drop(fleet);
+    registry
+        .remove_by_url(&url(drop_worker))
+        .expect("worker stood");
+}
+
+#[tokio::test]
+async fn a_newly_staffed_model_between_snapshot_and_sweep_survives_upkeep_and_recheck() {
+    for early in [false, true] {
+        let mut bed = Bed::of(&singles(1));
+        bed.single(0);
+        bed.joins(1, WorkerType::Regular, &[OTHER]);
+        bed.joins(2, WorkerType::Regular, &[OTHER]);
+        bed.reports(&[(0, i32::from(early)), (1, 0), (2, 0)]);
+        let _waits = if early {
+            Some(bed.waits(1))
+        } else {
+            drop(bed.place(None).expect("warm MODEL"));
+            None
+        };
+        let admitted = Arc::clone(
+            bed.engine
+                .in_force()
+                .spec
+                .engine()
+                .admitted()
+                .expect("admission active"),
+        );
+        let (enter_tx, enter_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (engine, registry) = (bed.engine, Arc::clone(&bed.host.registry));
+        *bed.host.behind.0.lock() = Some(Box::new(move || {
+            enter_tx.send(()).expect("signal concurrent staffer");
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("concurrent staffer finished");
+        }));
+        thread::scope(|scope| {
+            let staffer = scope.spawn(move || {
+                enter_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("entered pools_of");
+                staff_and_drop_gen(engine, &registry, OTHER, 2);
+                done_tx.send(()).expect("ack concurrent staff");
+            });
+            if early {
+                bed.engine.recheck();
+            } else {
+                bed.upkeep();
+            }
+            staffer.join().expect("staffer thread");
+        });
+        assert_eq!(bed.engine.upkeep_faults(), 0, "early: {early}");
+        assert!(bed.host.behind.0.lock().is_none(), "early: {early}");
+        assert_eq!(
+            admitted.retained_rooms(),
+            (2, 2, 2),
+            "early: {early}: newly staffed model must survive sweep"
+        );
+        let said = logged(|| bed.upkeep());
+        assert_eq!(bed.engine.upkeep_faults(), 0, "early: {early}");
+        assert_eq!(said, "", "early: {early}: no false stale warning");
+        assert_eq!(
+            bed.workers(OTHER),
+            [1],
+            "early: {early}: surviving worker relisted on next upkeep"
+        );
+        assert_eq!(admitted.retained_rooms(), (2, 2, 2), "early: {early}");
+    }
+}
+
+#[test]
+fn an_unstaffed_room_or_second_admission_staffed_after_pools_of_survives_sweep() {
+    let mut bed = Bed::of(&singles(1));
+    bed.reports(&[(1, 0), (2, 0)]);
+    assert!(matches!(
+        bed.place_on(OTHER, None),
+        Err(Unplaced::Shed { .. })
+    ));
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    let (engine, registry) = (bed.engine, Arc::clone(&bed.host.registry));
+    *bed.host.behind.0.lock() = Some(Box::new(move || {
+        registry
+            .register(worker(1, WorkerType::Regular, &[OTHER]))
+            .expect("w1");
+        registry
+            .register(worker(2, WorkerType::Regular, &[OTHER]))
+            .expect("w2");
+        staff_and_drop_gen(engine, &registry, OTHER, 2);
+    }));
+    bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert!(bed.host.behind.0.lock().is_none());
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "unstaffed room newly staffed after pools_of must survive sweep"
+    );
+    let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(said, "");
+    assert_eq!(bed.workers(OTHER), [1]);
+
+    let mut pair_bed = Bed::of(&pairs_and_singles());
+    pair_bed.single(0);
+    pair_bed.reports(&[(0, 0), (1, 0), (2, 0), (3, 0)]);
+    drop(pair_bed.place(None).expect("warm single room"));
+    let pair_admitted = Arc::clone(
+        pair_bed
+            .engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert_eq!(pair_admitted.retained_rooms(), (1, 1, 1));
+    let (engine, registry) = (pair_bed.engine, Arc::clone(&pair_bed.host.registry));
+    *pair_bed.host.behind.0.lock() = Some(Box::new(move || {
+        registry
+            .register(worker(1, WorkerType::Prefill, &[MODEL]))
+            .expect("p1");
+        registry
+            .register(worker(2, WorkerType::Decode, &[MODEL]))
+            .expect("d2");
+        registry
+            .register(worker(3, WorkerType::Decode, &[MODEL]))
+            .expect("d3");
+        let fleet = registry.generation(MODEL);
+        let [_, prefills, decodes, _] = &fleet.roles;
+        let all: Vec<u32> = (0..decodes.workers().len() as u32).collect();
+        let partners = prefills.workers().iter().map(|_| &all[..]);
+        let classes = PartnerClasses::number(all.len(), partners);
+        let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Open);
+        let asked = request(-100, 0, None, WorkerLists::Pair(pair));
+        drop(engine.place(&asked).expect("pd room staffed"));
+        drop(fleet);
+        registry.remove_by_url(&url(3)).expect("d3 leaves");
+    }));
+    pair_bed.upkeep();
+    assert_eq!(pair_bed.engine.upkeep_faults(), 0);
+    assert!(pair_bed.host.behind.0.lock().is_none());
+    assert_eq!(
+        pair_admitted.retained_rooms(),
+        (2, 2, 2),
+        "second admission newly staffed for known model must survive sweep"
+    );
+    let said = logged(|| pair_bed.upkeep());
+    assert_eq!(pair_bed.engine.upkeep_faults(), 0);
+    assert_eq!(said, "");
+    assert_eq!(pair_bed.workers(MODEL), [1, 1, 1]);
+}
+
+#[test]
+fn a_newly_staffed_model_unstaffed_before_sweep_retires_cleanly() {
+    let mut bed = Bed::of(&singles(1));
+    bed.single(0);
+    bed.joins(1, WorkerType::Regular, &[OTHER]);
+    bed.reports(&[(0, 0), (1, 0)]);
+    drop(bed.place(None).expect("warm MODEL"));
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let observed = Arc::new(Mutex::new(None));
+    let (engine, registry, adm_hook, obs_hook) = (
+        bed.engine,
+        Arc::clone(&bed.host.registry),
+        Arc::clone(&admitted),
+        Arc::clone(&observed),
+    );
+    *bed.host.behind.0.lock() = Some(Box::new(move || {
+        staff_and_drop_gen(engine, &registry, OTHER, 1);
+        let after_staff = adm_hook.retained_rooms();
+        let empty = PublishedList::new(Arc::from([]));
+        let asked = PlaceRequest {
+            model: OTHER,
+            ..request(-100, 0, None, WorkerLists::Single(empty.lent()))
+        };
+        let shed = matches!(engine.place(&asked), Err(Unplaced::Shed { .. }));
+        drop(empty);
+        let after_empty = adm_hook.retained_rooms();
+        *obs_hook.lock() = Some((after_staff, shed, after_empty));
+    }));
+    bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(
+        observed.lock().take(),
+        Some(((2, 2, 2), true, (2, 2, 2))),
+        "hook must staff OTHER then unstaff it with an empty list before sweep"
+    );
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "explicit empty-list unstaffing retires on the same sweep"
+    );
+    assert!(bed.workers(OTHER).is_empty());
+
+    bed.joins(2, WorkerType::Regular, &[OTHER]);
+    bed.reports(&[(2, 0)]);
+    let (engine, registry) = (bed.engine, Arc::clone(&bed.host.registry));
+    *bed.host.behind.0.lock() = Some(Box::new(move || {
+        staff_and_drop_gen(engine, &registry, OTHER, 2);
+    }));
+    let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert!(bed.host.behind.0.lock().is_none());
+    assert_eq!(said, "");
+    assert_eq!(
+        admitted.retained_rooms(),
+        (2, 2, 2),
+        "dropped sole worker survives one sweep until pools_of checks it"
+    );
+    let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(said, "");
+    assert_eq!(
+        admitted.retained_rooms(),
+        (1, 1, 1),
+        "departed model retires cleanly on the next sweep"
+    );
+    assert!(bed.workers(OTHER).is_empty());
+
+    bed.leaves(0);
+    let unknown_obs = Arc::new(Mutex::new(None));
+    let (engine, adm_hook, obs_hook) =
+        (bed.engine, Arc::clone(&admitted), Arc::clone(&unknown_obs));
+    *bed.host.behind.0.lock() = Some(Box::new(move || {
+        let empty = PublishedList::new(Arc::from([]));
+        let asked = PlaceRequest::of("unknown-mid-sweep", WorkerLists::Single(empty.lent()));
+        let shed = matches!(engine.place(&asked), Err(Unplaced::Shed { .. }));
+        drop(empty);
+        let rooms = adm_hook.retained_rooms();
+        let present = adm_hook.published_room(0, "unknown-mid-sweep").is_some();
+        *obs_hook.lock() = Some((shed, rooms, present));
+    }));
+    bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(
+        unknown_obs.lock().take(),
+        Some((true, (2, 2, 2), true)),
+        "unknown-mid-sweep room must exist before sweep retires it"
+    );
+    assert_eq!(
+        admitted.retained_rooms(),
+        (0, 0, 0),
+        "departed asked model and mid-sweep unstaffed model both retire immediately"
+    );
+}
+
+#[tokio::test]
+async fn a_newly_staffed_model_after_reload_survives_sweep() {
+    let mut bed = Bed::of(&singles(1));
+    bed.single(0);
+    bed.joins(1, WorkerType::Regular, &[OTHER]);
+    bed.joins(2, WorkerType::Regular, &[OTHER]);
+    bed.reports(&[(0, 1), (1, 0), (2, 0)]);
+    let mut waits = bed.waits(1);
+    bed.engine.apply(validated(&singles(2))).expect("reload");
+    bed.host.registry.publish_again();
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let (engine, registry) = (bed.engine, Arc::clone(&bed.host.registry));
+    *bed.host.behind.0.lock() = Some(Box::new(move || {
+        staff_and_drop_gen(engine, &registry, OTHER, 2);
+    }));
+    bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert!(bed.host.behind.0.lock().is_none());
+    assert_eq!(waits.turned(), []);
+    assert_eq!(
+        admitted.retained_rooms(),
+        (2, 2, 2),
+        "newly staffed model after reload must survive sweep"
+    );
+    let said = logged(|| bed.upkeep());
+    assert_eq!(bed.engine.upkeep_faults(), 0);
+    assert_eq!(said, "");
+    assert_eq!(bed.workers(OTHER), [1]);
+
+    let mut bed2 = Bed::of(&singles(1));
+    bed2.single(0);
+    bed2.reports(&[(0, 1), (1, 0), (2, 0)]);
+    let Err(Unplaced::Held(ticket)) = bed2.place(None) else {
+        panic!("worker 0 is full");
+    };
+    bed2.leaves(0);
+    bed2.engine.apply(validated(&singles(2))).expect("reload");
+    let admitted2 = Arc::clone(
+        bed2.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let (engine, registry) = (bed2.engine, Arc::clone(&bed2.host.registry));
+    *bed2.host.behind.0.lock() = Some(Box::new(move || {
+        engine.give_up(ticket, ReleaseReason::Abandoned);
+        registry
+            .register(worker(1, WorkerType::Regular, &[MODEL]))
+            .expect("w1");
+        registry
+            .register(worker(2, WorkerType::Regular, &[MODEL]))
+            .expect("w2");
+        staff_and_drop_gen(engine, &registry, MODEL, 2);
+    }));
+    bed2.upkeep();
+    assert_eq!(bed2.engine.upkeep_faults(), 0);
+    assert!(bed2.host.behind.0.lock().is_none());
+    assert_eq!(
+        admitted2.retained_rooms(),
+        (1, 1, 1),
+        "reloaded unstaffed room newly staffed after pools_of must survive sweep"
+    );
+    let said = logged(|| bed2.upkeep());
+    assert_eq!(bed2.engine.upkeep_faults(), 0);
+    assert_eq!(said, "");
+    assert_eq!(bed2.workers(MODEL), [1]);
+}
+
+#[test]
+fn hands_pools_controls_sweep_deferral_for_newly_staffed_models() {
+    for (before, after, survives) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        let mut bed = Bed::of(&singles(1));
+        bed.single(0);
+        bed.joins(1, WorkerType::Regular, &[OTHER]);
+        bed.joins(2, WorkerType::Regular, &[OTHER]);
+        bed.reports(&[(0, 0), (1, 0), (2, 0)]);
+        drop(bed.place(None).expect("warm MODEL"));
+        bed.host.hands.store(before, Relaxed);
+        let admitted = Arc::clone(
+            bed.engine
+                .in_force()
+                .spec
+                .engine()
+                .admitted()
+                .expect("admission active"),
+        );
+        let before_sweep = Arc::new(Mutex::new(None));
+        let (engine, host, adm_hook, obs_hook) = (
+            bed.engine,
+            Arc::clone(&bed.host),
+            Arc::clone(&admitted),
+            Arc::clone(&before_sweep),
+        );
+        *bed.host.behind.0.lock() = Some(Box::new(move || {
+            host.hands.store(after, Relaxed);
+            staff_and_drop_gen(engine, &host.registry, OTHER, 2);
+            *obs_hook.lock() = Some(adm_hook.retained_rooms());
+        }));
+        bed.upkeep();
+        assert_eq!(
+            bed.engine.upkeep_faults(),
+            0,
+            "hands_pools {before} -> {after}"
+        );
+        assert_eq!(
+            before_sweep.lock().take(),
+            Some((2, 2, 2)),
+            "hands_pools {before} -> {after}: hook must staff OTHER before sweep"
+        );
+        let expected = 1 + usize::from(survives);
+        assert_eq!(
+            admitted.retained_rooms(),
+            (expected, expected, expected),
+            "hands_pools {before} -> {after}"
+        );
+        if survives {
+            bed.upkeep();
+            assert_eq!(
+                bed.engine.upkeep_faults(),
+                0,
+                "hands_pools {before} -> {after}"
+            );
+            assert_eq!(bed.workers(OTHER), [1], "hands_pools {before} -> {after}");
+        }
+    }
+
+    let mut bed = Bed::of(&singles(1));
+    bed.joins(0, WorkerType::Regular, &["keep"]);
+    bed.single(1);
+    bed.joins(2, WorkerType::Regular, &[OTHER]);
+    bed.joins(3, WorkerType::Regular, &[OTHER]);
+    bed.reports(&[(0, 0), (1, 0), (2, 0), (3, 0)]);
+    drop(bed.place_on("keep", None).expect("warm keep"));
+    drop(bed.place(None).expect("warm MODEL"));
+    bed.leaves(1);
+    *bed.host.panics_for.lock() = Some(MODEL);
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let (engine, registry) = (bed.engine, Arc::clone(&bed.host.registry));
+    *bed.host.behind.0.lock() = Some(Box::new(move || {
+        staff_and_drop_gen(engine, &registry, OTHER, 3);
+    }));
+    let faults_before = bed.engine.upkeep_faults();
+    bed.upkeep();
+    assert_eq!(bed.engine.upkeep_faults(), faults_before + 1);
+    assert!(bed.host.behind.0.lock().is_none());
+    assert_eq!(
+        admitted.retained_rooms(),
+        (2, 2, 2),
+        "panicking model retires while concurrently staffed model survives"
+    );
+    *bed.host.panics_for.lock() = None;
+    bed.upkeep();
+    assert_eq!(bed.workers(OTHER), [1]);
+    assert!(bed.workers(MODEL).is_empty());
+
+    #[derive(Debug)]
+    struct PanickingHands(Arc<AtomicBool>);
+
+    impl ModelLists for PanickingHands {
+        fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
+
+        fn hands_pools(&self) -> bool {
+            assert!(!self.0.load(Relaxed), "host hands_pools fault");
+            false
+        }
+    }
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let panic_engine = hosted(&singles(1));
+    panic_engine.set_lists(Arc::new(PanickingHands(Arc::clone(&armed))));
+    let list = PublishedList::new(Arc::from([worker(0, WorkerType::Regular, &[MODEL])]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    drop(panic_engine.place(&req).expect("places before hands panic"));
+    drop(list);
+    let panic_admitted = Arc::clone(
+        panic_engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    armed.store(true, Relaxed);
+    let before = panic_engine.upkeep_faults();
+    panic_engine.sweep(Instant::now());
+    assert_eq!(
+        panic_engine.upkeep_faults(),
+        before + 1,
+        "panicking hands_pools is caught once per sweep"
+    );
+    assert_eq!(panic_admitted.retained_rooms(), (0, 0, 0));
 }

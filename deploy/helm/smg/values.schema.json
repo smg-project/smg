@@ -32,6 +32,11 @@
             "bucket"
           ]
         },
+        "grandCentral": {
+          "type": ["string", "null"],
+          "enum": ["", "on", "off", null],
+          "description": "Grand Central routing switch (--grand-central): empty leaves the gateway default (on), \"on\" enables Grand Central explicitly, and \"off\" keeps the classic routing policies for this release. Refused beside grandCentralAddress when set to \"off\"."
+        },
         "grandCentralAddress": {
           "type": ["string", "null"],
           "description": "The address of a Grand Central controller's gateway listener, as host:port (--grand-central-address, passed with --grand-central on). Empty leaves the router on its own. The gateway refuses it beside worker URLs, a discovery provider or the mesh."
@@ -53,7 +58,7 @@
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "maxConcurrentRequests": {
           "type": "integer",
-          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 derives the bound from the host (1024 per available core, at least 4096); 0 lifts the bound; a positive value is the bound."
+          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 automatically bounds single-model standalone fleets to 90% of healthy servers' reported max_running_requests shared across gateways (estimating servers that state no window from the reporting mean, falling back to 1024 per available core, at least 4096, when no healthy server reports a window, multiple models are served, bindings select labeled pools, or under a remote controller, and disabling the bound process-wide while any bound policy spec scheduler holds requests); 0 lifts the bound; a positive value is the bound."
         },
         "replicas": { "type": "integer", "minimum": 1 },
         "progressDeadlineSeconds": { "type": "integer", "minimum": 1 },

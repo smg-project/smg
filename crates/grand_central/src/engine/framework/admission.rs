@@ -638,6 +638,7 @@ pub(crate) struct LoadLimits {
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
     pools: [PoolRoom; POOLS],
+    exact_rule: [Option<usize>; POOLS],
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
@@ -711,9 +712,27 @@ impl LoadLimits {
             }
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
-            if hold.entries.sizes_tickets() {
-                let slot = &mut pools[rule.pool].sizing;
-                slot.get_or_insert_with(Sizing::new);
+        }
+        let mut exact_rule = [None; POOLS];
+        if hold.entries.sizes_tickets() {
+            for (pool, slot) in pools.iter_mut().enumerate() {
+                if queue_pools & (1 << pool) == 0 {
+                    continue;
+                }
+                let mut pr = rules.iter().enumerate().filter(|(_, r)| r.pool == pool);
+                exact_rule[pool] = pr
+                    .next()
+                    .filter(|(_, r)| {
+                        pr.next().is_none()
+                            && r.reads_sends()
+                            && !r.reads_request()
+                            && r.terms.in_flight == 0.0
+                            && r.capacity.is_none()
+                            && r.bound.is_finite()
+                    })
+                    .map(|(i, _)| i);
+                let levels = exact_rule[pool].map_or(0, |_| hold.entries.levels());
+                slot.sizing = Some(Sizing::with_summary(levels));
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -731,6 +750,7 @@ impl LoadLimits {
             bands,
             rules: Arc::clone(rules),
             pools,
+            exact_rule,
             filtered_pools,
             local_pools,
             queue_pools,
@@ -786,11 +806,27 @@ impl LoadLimits {
         false
     }
 
+    /// Bit 0 flags unwind recovery (rejudge observable members); bits 63..1 hold the generation.
+    const STALE_OBSERVABLE: u64 = 1;
+
     pub(crate) fn mark_unobservable_stale(&self) {
+        self.bump_unobservable_stale(true);
+    }
+
+    pub(crate) fn defer_unbook(&self, pools: u8, unbook: bool) {
+        let held = self.begin_unbook_hold();
+        unbook.then(|| self.unbook_quiet(pools));
+        if held {
+            self.bump_unobservable_stale(false);
+            let _ = self.end_unbook_hold_quiet();
+        }
+    }
+
+    fn bump_unobservable_stale(&self, observable: bool) {
         let mut cur = self.unobservable_stale.load(SeqCst);
         loop {
-            let next = cur.wrapping_add(1);
-            let next = if next == 0 { 1 } else { next };
+            let gen = (cur & !Self::STALE_OBSERVABLE).wrapping_add(2);
+            let next = gen.max(2) | (cur & Self::STALE_OBSERVABLE) | u64::from(observable);
             match self
                 .unobservable_stale
                 .compare_exchange_weak(cur, next, SeqCst, SeqCst)
@@ -819,8 +855,15 @@ impl LoadLimits {
             .is_ok()
         {
             self.latched();
-            self.owe();
-            return true;
+            let latch = self.latch.load(SeqCst);
+            let every = self.hold.entries.every_level();
+            let seeks = expected & Self::STALE_OBSERVABLE != 0
+                && self.hold.entries.puts_out()
+                && latch & WAITS != 0;
+            if latch & every != every || seeks {
+                self.owe();
+                return true;
+            }
         }
         false
     }
@@ -1096,6 +1139,10 @@ impl LoadLimits {
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
+    fn was_staffed(&self) -> bool {
+        self.members.iter().any(|c| c.load(Relaxed) & !UNLISTED > 1)
+    }
+
     #[cfg(feature = "controller")]
     pub(super) fn remember_offer(&self) {
         self.remembered_offers.fetch_add((1_u64 << 32) | 1, SeqCst);
@@ -1204,8 +1251,8 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
-    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    /// Leaf lock held across each judgment of marks and room, taken after a booking shard, `kept`,
+    /// sizing, or preemption shard. Reentrant: `Held::restate` holds it across `Since::restated`.
     judging: ReentrantMutex<()>,
 }
 
@@ -2083,6 +2130,7 @@ impl Held {
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            sized_pool.then(|| since.mark_sizing_dirty());
             let at = report
                 .filter(|(r, _)| r.row.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
@@ -2314,7 +2362,7 @@ impl Held {
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
-                sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
+                sizing.refresh_slot_in(since.sizing_slot.load(Acquire), load, (load_limits, pool));
             }
             if (cleared
                 || gained
@@ -2344,6 +2392,7 @@ impl Held {
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.mark(NOT_READY);
+            m.since.mark_sizing_dirty();
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
@@ -2750,14 +2799,15 @@ pub(super) struct RetiredRoom {
     retired_log: Option<(Arc<str>, Box<[edges::Said]>)>,
 }
 
-/// Retired workers and rooms, pending staffing wakes, and caught panic payloads deferred past
-/// `kept` so wakes run before drops.
+/// Retired workers and rooms, swept put-out listings, pending staffing wakes, and caught panic
+/// payloads deferred past `kept` so wakes run before drops.
 #[derive(Default)]
 pub(crate) struct DeferredDrops {
     pub(crate) workers: Vec<Arc<dyn Worker>>,
     pub(crate) reopened: bool,
     pub(super) payloads: DeferredPayloads,
     pub(super) rooms: Vec<RetiredRoom>,
+    pub(super) listings: Vec<Arc<put_out::Listed>>,
     /// The first panic of these drops, raised behind the last of them.
     panic: Option<Box<dyn Any + Send>>,
 }
@@ -2785,7 +2835,7 @@ fn keep_first(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
 type WholeDrops<'a> = (
     &'a mut Vec<Arc<dyn Worker>>,
     &'a mut bool,
-    &'a mut Vec<RetiredRoom>,
+    (&'a mut Vec<RetiredRoom>, &'a mut Vec<Arc<put_out::Listed>>),
     &'a mut Vec<Option<Workers>>,
 );
 
@@ -2819,6 +2869,9 @@ impl DeferredDrops {
         self.workers
             .drain(..)
             .for_each(|w| keep_first(first, || drop(w)));
+        self.listings
+            .drain(..)
+            .for_each(|l| keep_first(first, || drop(l)));
         for RetiredRoom { room, retired_log } in self.rooms.drain(..) {
             if let Some((model, mut said)) = retired_log {
                 keep_first(first, || room.say_retired(&mut said, &room.name, &model));
@@ -2841,6 +2894,7 @@ impl Drop for DeferredDrops {
         if !self.workers.is_empty()
             || !self.payloads.payloads.is_empty()
             || !self.rooms.is_empty()
+            || !self.listings.is_empty()
             || self.panic.is_some()
         {
             self.drain_drop();
@@ -2964,16 +3018,25 @@ pub(crate) type JoinList<'a> = (
 
 pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
 
+enum RetireStaffed<'a> {
+    All,
+    Keep,
+    Asked(&'a FxHashSet<u64>),
+}
+
 enum Update<'a> {
     Join(
         Option<&'a Arc<LoadSnapshot>>,
         &'a mut Option<Box<dyn Any + Send>>,
+        /// `true` while a host hands pool lists: upkeep asks it only for models whose room stands,
+        /// so the join leaves a room that had a worker to the sweep.
+        bool,
     ),
     Publication,
     /// A named value aged out: restate those workers alone.
     Refresh,
-    /// `true` for the early check.
-    Sweep(bool),
+    /// `true` for the early check; `Some` holds staffed room numbers snapshotted before `pools_of`.
+    Sweep(bool, Option<&'a FxHashSet<u64>>),
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -3548,10 +3611,19 @@ impl Admitted {
         (0..self.admissions.len()).any(|admission| self.schedules(admission))
     }
 
-    /// The models that requests asked load limits of.
-    pub(crate) fn models(&self) -> FxHashSet<Arc<str>> {
+    /// The models that requests asked load limits of, and when `staffed` is `true`, the room
+    /// numbers already staffed at this snapshot.
+    pub(crate) fn models(&self, staffed: bool) -> (FxHashSet<Arc<str>>, FxHashSet<u64>) {
         let kept = self.kept.lock();
-        kept.known.iter().map(|of| Arc::clone(&of.model)).collect()
+        let mut models = FxHashSet::default();
+        let mut rooms = FxHashSet::default();
+        for of in &kept.known {
+            models.insert(Arc::clone(&of.model));
+            if staffed && of.load_limits.was_staffed() {
+                rooms.insert(of.load_limits.number());
+            }
+        }
+        (models, rooms)
     }
 
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
@@ -3657,7 +3729,7 @@ impl Admitted {
         load_limits: &Arc<LoadLimits>,
         pools: &[Option<PoolJoin<'_>>],
         loads: Option<&Arc<LoadSnapshot>>,
-        (clock, now): (&DecisionClock, Instant),
+        (clock, now, defer_staffed): (&DecisionClock, Instant, bool),
         deferred: &mut DeferredDrops,
         (mut should_join, mut commit): (impl FnMut(usize) -> bool, impl FnMut(usize)),
     ) -> (bool, u64) {
@@ -3666,6 +3738,7 @@ impl Admitted {
             reopened,
             payloads,
             rooms,
+            listings,
             panic,
         } = deferred;
         let mut defer = LoadDefer::enter(payloads);
@@ -3706,11 +3779,11 @@ impl Admitted {
             }
         }
         let woke = if joined != 0 {
-            let update = Update::Join(loads, &mut restate_panic);
+            let update = Update::Join(loads, &mut restate_panic, defer_staffed);
             let woke = self.restated(
                 &mut kept,
                 update,
-                Some((workers, reopened, rooms, &mut lists.0)),
+                Some((workers, reopened, (rooms, listings), &mut lists.0)),
                 defer.sink(),
                 clock,
                 now,
@@ -3849,7 +3922,7 @@ impl Admitted {
                 reopened |= since.recheck_unobservable();
             }
         }
-        if stale_gen != 0 {
+        if stale_gen & LoadLimits::STALE_OBSERVABLE != 0 {
             let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
             for held in kept.workers.values() {
                 for m in held.of.iter().filter(stale) {
@@ -3861,6 +3934,18 @@ impl Admitted {
             reopened = true;
         }
         reopened
+    }
+
+    pub(crate) fn recheck_stale_unobservable(&self, refreshed: &mut FxHashSet<u64>) {
+        let keep = |k: &Known| {
+            (k.load_limits.unobservable_stale_gen() != 0).then(|| Arc::clone(&k.load_limits))
+        };
+        let stale: Vec<_> = self.kept.lock().known.iter().filter_map(keep).collect();
+        for limits in stale {
+            refreshed
+                .insert(limits.number())
+                .then(|| self.recheck_unobservable_in_flight(&limits));
+        }
     }
 
     pub(crate) fn reported(
@@ -3887,16 +3972,19 @@ impl Admitted {
         faults
     }
 
-    /// Once a second, refresh health and list membership. Sweep ended eviction entries after
-    /// restating, even for lists nobody visits. The early check calls [`Self::swept_as`].
+    #[cfg(test)]
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
-        self.swept_as(false, clock, now)
+        self.swept_as(false, None, clock, now)
     }
 
+    /// Refresh health and list membership and sweep ended eviction entries after restating.
     /// `early` leaves to the upkeep the turn that asks a pool's next list, with nothing booked.
+    /// `asked` holds rooms [`Self::models`] found staffed ahead of `pools_of`: rooms outside it
+    /// wait one sweep (`Some(&empty)` keeps every staffed room), while `None` retires them all.
     pub(crate) fn swept_as(
         &self,
         early: bool,
+        asked: Option<&FxHashSet<u64>>,
         clock: &DecisionClock,
         now: Instant,
     ) -> (DeferredDrops, u64) {
@@ -3907,6 +3995,7 @@ impl Admitted {
                 reopened,
                 payloads,
                 rooms,
+                listings,
                 panic,
             } = &mut deferred;
             let mut defer = LoadDefer::enter(payloads);
@@ -3914,8 +4003,8 @@ impl Admitted {
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
-                Update::Sweep(early),
-                Some((workers, reopened, rooms, &mut lists.0)),
+                Update::Sweep(early, asked),
+                Some((workers, reopened, (rooms, listings), &mut lists.0)),
                 defer.sink(),
                 clock,
                 now,
@@ -4064,13 +4153,21 @@ impl Admitted {
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
-        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
-        let upkeep = matches!(update, Update::Sweep(false));
+        debug_assert_eq!(
+            whole,
+            matches!(update, Update::Join(..) | Update::Sweep(..))
+        );
+        let upkeep = matches!(update, Update::Sweep(false, _));
+        let retire_staffed = match update {
+            Update::Join(.., true) => RetireStaffed::Keep,
+            Update::Sweep(_, Some(asked)) => RetireStaffed::Asked(asked),
+            _ => RetireStaffed::All,
+        };
         let (given, published, is_sweep, mut first_panic) = match update {
-            Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
+            Update::Join(loads, panic, _) => (loads, latest, false, Some(panic)),
             Update::Publication => (None, latest, false, None),
             Update::Refresh => (None, None, false, None),
-            Update::Sweep(_) => (None, None, true, None),
+            Update::Sweep(..) => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _, deferred_lists)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -4367,9 +4464,9 @@ impl Admitted {
                 reopened = true;
             }
         }
-        if is_sweep {
+        if let Some((_, _, (_, listings), _)) = deferred.as_mut().filter(|_| is_sweep) {
             for entry in &*known {
-                entry.load_limits.sweep_put_out();
+                entry.load_limits.sweep_put_out(listings, true);
             }
         }
         if scoped_latch && !forced {
@@ -4384,8 +4481,8 @@ impl Admitted {
             self.latched(known, payloads);
         }
         *latch_all = false;
-        if let Some((_, _, deferred_rooms, _)) = deferred.as_mut() {
-            self.retire_quiescent(known, known_by_number, deferred_rooms);
+        if let Some((_, _, (rooms, listings), _)) = deferred.as_mut() {
+            self.retire_quiescent(known, known_by_number, rooms, listings, retire_staffed);
         }
         self.valid_through.store(through, Release);
         for key in cleared {
@@ -4407,13 +4504,27 @@ impl Admitted {
         known: &mut Vec<Known>,
         known_by_number: &mut FxHashMap<u64, usize>,
         deferred_rooms: &mut Vec<RetiredRoom>,
+        deferred_listings: &mut Vec<Arc<put_out::Listed>>,
+        retire_staffed: RetireStaffed<'_>,
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
-            if entry.lists.iter().all(Vec::is_empty)
-                && Arc::strong_count(&entry.load_limits) == 2
-                && entry.load_limits.is_quiescent()
+            if !entry.lists.iter().all(Vec::is_empty)
+                || Arc::strong_count(&entry.load_limits) != 2
+                || !entry.load_limits.is_quiescent()
             {
+                continue;
+            }
+            let defer = match retire_staffed {
+                RetireStaffed::All => false,
+                RetireStaffed::Keep => true,
+                RetireStaffed::Asked(asked) => !asked.contains(&entry.load_limits.number()),
+            };
+            if defer && entry.load_limits.was_staffed() {
+                // Kept for the next sweep. A join runs none (a sweep drained it above), so drain
+                // ended listings now: their wakers drop with the deferred drops, outside `kept`.
+                entry.load_limits.sweep_put_out(deferred_listings, false);
+            } else {
                 candidates.push(idx);
             }
         }

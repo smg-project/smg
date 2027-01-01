@@ -24,7 +24,7 @@ use crate::{
             ShadowRows, Stood, CANARIES, SHADOWS,
         },
         sticky_sessions::SessionVerdict,
-        view::fingerprint,
+        view::{fingerprint, Phase},
     },
     names::{numbered, ProfileCollapses},
     stages::Lifecycle,
@@ -198,6 +198,41 @@ impl InForce {
         );
     }
 
+    fn warn_of_unordering_scorers(spec: &AppliedSpec) {
+        let profiles = spec.engine().profiles();
+        let mut bucket = Vec::new();
+        let mut other = Vec::new();
+        for hit in spec.unordering_scorers() {
+            let Some(profile) = profiles.get(usize::from(hit.profile)) else {
+                continue;
+            };
+            let (at, side, profile) = (hit.binding, hit.phase.name(), profile.name.as_str());
+            let tag = if hit.by_override { ", override" } else { "" };
+            if hit.scorer == "bucket" && hit.phase != Phase::Prefill {
+                bucket.push(format!("{at} ({side}{tag}, profile {profile})"));
+            } else {
+                let scorer = hit.scorer;
+                other.push(format!(
+                    "{at} ({side}{tag}, profile {profile}, scorer {scorer})"
+                ));
+            }
+        }
+        if !bucket.is_empty() {
+            warn!(
+                generation = spec.generation(),
+                bindings = %bucket.join(", "),
+                "a non-prefill binding or side can run a `bucket` scorer, which only scores `prefill` and returns `0.0` for every worker outside `prefill` (degrading to random routing when it is the sole scorer under `best`)"
+            );
+        }
+        if !other.is_empty() {
+            warn!(
+                generation = spec.generation(),
+                bindings = %other.join(", "),
+                "a binding or side can run a scorer whose `orders_at` is false for that phase, so it returns an equal score for every worker on that side (degrading to random routing when it is the sole scorer under `best`)"
+            );
+        }
+    }
+
     fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
         let unclaimed: Vec<String> = spec
             .engine()
@@ -352,7 +387,7 @@ impl InForce {
             picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
-            reads_loads: needs.loads || needs.signal_cells,
+            reads_loads: engine.reads_decision_loads() || needs.signal_cells,
             any_shadow,
             pair_beside: match (held_bands, admits, any_shadow) {
                 (Some(_), _, _) => PairBeside::Holds,
@@ -730,6 +765,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_unordering_scorers(spec);
         InForce::warn_of_pairs_behind_singles(spec);
         InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);

@@ -28,6 +28,7 @@ fn flags_spec(shed: bool) -> PolicySpec {
     let config = RouterConfig {
         grand_central: true,
         policy: PolicyConfig::RoundRobin,
+        worker_overload_stated: (true, true),
         worker_overload_shed: shed,
         ..RouterConfig::default()
     };
@@ -185,6 +186,43 @@ async fn a_worker_the_engine_holds_no_record_of_is_served_under_the_shed_flag() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn unstated_default_single_leaves_busy_worker_in_pick() {
+    use smg_worker::load::state::LoadSnapshot;
+    use tokio::sync::watch;
+
+    let config = RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    };
+    let document = config.policy_document_in_force().expect("default spec");
+    assert!(document.admissions.is_empty());
+    let registry = Arc::new(pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]));
+    let loads = vec![
+        ("http://w:1".into(), one_rank_load_reqs_only(12, 0.9, 100.0)),
+        ("http://w:2".into(), one_rank_load_reqs_only(0, 0.1, 100.0)),
+    ];
+    let (_feed, rx) = watch::channel(LoadSnapshot::from_loads_for_test(loads));
+    let spec = config
+        .hosted_policy(&document, &config.stage_table(None))
+        .expect("valid default spec");
+    let members = Arc::clone(&registry);
+    let data = WorkerData::of(members, Some(rx), None);
+    let (engine, task) = InProcess::start(spec, data);
+    let mut task = Box::pin(task);
+    assert!(futures::poll!(&mut task).is_pending());
+    let policies = engine_registry();
+    policies.set_engine(engine);
+    let mut picks = placed(&registry, &policies, 4);
+    picks.sort();
+    picks.dedup();
+    assert_eq!(picks, ["http://w:1", "http://w:2"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_flag_excludes_at_the_threshold_and_reopens_at_ninety_percent() {
     let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(false));
     let engine = policies.engine().expect("the gateway's engine");
@@ -247,7 +285,7 @@ async fn each_flag_excludes_at_the_threshold_and_reopens_at_ninety_percent() {
     .await;
     feed.publish(&reports(&[("http://w:1", 19), ("http://w:2", 0)]));
     until("w:1 report at 19 read", || {
-        usage(engine) == [(2, 19.0, 40.0), (2, 200.0, 1600.0)]
+        usage(engine) == [(2, 19.0, 40.0)]
     })
     .await;
     assert_eq!(

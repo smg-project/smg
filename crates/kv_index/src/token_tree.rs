@@ -769,11 +769,16 @@ fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(not(test))]
+type LastTenantLock<T> = ParkingLotRwLock<T>;
+#[cfg(test)]
+use tests::LastTenantLock;
+
 struct Node {
     tokens: ParkingLotRwLock<TokenSpan>,
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
     tenant_last_access_time: NodeTenants,
-    last_tenant: ParkingLotRwLock<Option<TenantKey>>,
+    last_tenant: LastTenantLock<Option<TenantKey>>,
     parent: ParkingLotRwLock<Weak<Node>>,
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
     parent_ptr: AtomicUsize,
@@ -820,7 +825,7 @@ impl Node {
             tokens: ParkingLotRwLock::new(TokenSpan::from_slice(tokens.as_ref())),
             children: new_children_map(),
             tenant_last_access_time: new_tenant_map(),
-            last_tenant: ParkingLotRwLock::new(None),
+            last_tenant: LastTenantLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
             parent_ptr: AtomicUsize::new(0),
             page_key: ParkingLotRwLock::new(None),
@@ -840,7 +845,7 @@ impl Node {
                 ROOT_SHARD_COUNT,
             ),
             tenant_last_access_time: NodeTenants::new(),
-            last_tenant: ParkingLotRwLock::new(None),
+            last_tenant: LastTenantLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
             parent_ptr: AtomicUsize::new(0),
             page_key: ParkingLotRwLock::new(None),
@@ -950,21 +955,29 @@ impl Node {
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
         #[cfg(test)]
         tests::on_hit_gap(self);
+        // `TenantKey` is a `&'static` pointer copy, so drop `last_tenant`'s read guard before
+        // taking `NodeTenants` to keep the shared read window minimal.
         let cached = self.last_tenant.read().clone();
-        let mut missed = false;
-        let tenant = cached
-            .filter(|tenant| self.tenant_last_access_time.touch_existing(tenant, ts))
-            .or_else(|| {
-                missed = true;
-                self.tenant_last_access_time.touch_first(ts)
-            })?;
+        if let Some(tenant) = cached {
+            if self.tenant_last_access_time.touch_existing(&tenant, ts) {
+                if track_lfu {
+                    self.hit_count.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(tenant);
+            }
+        }
+        self.touch_any_tenant_miss(ts, track_lfu)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch_any_tenant_miss(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
+        let tenant = self.tenant_last_access_time.touch_first(ts)?;
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
-        if missed || ts & 0xF == 0 {
-            if let Some(mut guard) = self.last_tenant.try_write() {
-                *guard = Some(TenantKey::clone(&tenant));
-            }
+        if let Some(mut guard) = self.last_tenant.try_write() {
+            *guard = Some(TenantKey::clone(&tenant));
         }
         Some(tenant)
     }
@@ -999,12 +1012,123 @@ struct ReplayStep {
     end: usize,
 }
 
+const INLINE_PATH_CAP: usize = 2;
+const OVERFLOW_INITIAL_CAP: usize = 16;
+
+/// Stack-inline replay path for `match_and_insert_inner`: 0..=2 hops stay inline in `first` and
+/// `second` with zero heap allocations; 3+ hops spill into `overflow` starting at capacity 16
+/// (covering up to 18 hops in one allocation without reallocating).
+struct InlinePath {
+    len: usize,
+    first: Option<ReplayStep>,
+    second: Option<ReplayStep>,
+    overflow: Vec<ReplayStep>,
+}
+
+const EMPTY_PATH: InlinePath = InlinePath::new();
+
+impl InlinePath {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            first: None,
+            second: None,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> Option<&ReplayStep> {
+        match idx {
+            0 => self.first.as_ref(),
+            1 => self.second.as_ref(),
+            _ => self.overflow.get(idx - INLINE_PATH_CAP),
+        }
+    }
+
+    #[inline(always)]
+    fn last(&self) -> Option<&ReplayStep> {
+        match self.len {
+            1 => self.first.as_ref(),
+            2 => self.second.as_ref(),
+            _ => self.overflow.last(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, step: ReplayStep) {
+        match self.len {
+            0 => self.first = Some(step),
+            1 => self.second = Some(step),
+            _ => {
+                if self.overflow.len() == self.overflow.capacity() {
+                    Self::grow_overflow(&mut self.overflow);
+                }
+                self.overflow.push(step);
+            }
+        }
+        self.len += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_overflow(overflow: &mut Vec<ReplayStep>) {
+        overflow.reserve(overflow.len().max(OVERFLOW_INITIAL_CAP));
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<ReplayStep> {
+        let step = match self.len {
+            0 => return None,
+            1 => self.first.take(),
+            2 => self.second.take(),
+            _ => self.overflow.pop(),
+        };
+        self.len -= 1;
+        step
+    }
+
+    #[inline(always)]
+    fn prefix(&self, len: usize) -> PathPrefix<'_> {
+        PathPrefix { path: self, len }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PathPrefix<'a> {
+    path: &'a InlinePath,
+    len: usize,
+}
+
+impl PathPrefix<'_> {
+    const EMPTY: PathPrefix<'static> = PathPrefix {
+        path: &EMPTY_PATH,
+        len: 0,
+    };
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> Option<&ReplayStep> {
+        (idx < self.len).then(|| self.path.get(idx)).flatten()
+    }
+}
+
 struct RetryInsert<'a, 't> {
     tokens: &'a [TokenId],
     input_token_count: usize,
     path_hash: Option<u64>,
     select: &'a mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
-    credited_path: &'a [ReplayStep],
+    credited_path: PathPrefix<'a>,
     emptied: &'a NodeRef,
     emptied_end: usize,
 }
@@ -1404,7 +1528,7 @@ impl TokenTree {
             ts,
             track_lfu,
             page_size,
-            &[],
+            PathPrefix::EMPTY,
             |n| self.add_tenant_tokens_ref(&tenant_id, n),
         )
         .1
@@ -1419,7 +1543,7 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
         page_size: usize,
-        replayed: &[ReplayStep],
+        replayed: PathPrefix<'_>,
     ) -> Option<ExtendGuard> {
         Self::insert_from_inner::<true>(
             ExtendGuard::unlocked(Arc::clone(&self.root)),
@@ -1454,7 +1578,7 @@ impl TokenTree {
             ts,
             track_lfu,
             page_size,
-            &[],
+            PathPrefix::EMPTY,
             credit,
         )
     }
@@ -1470,7 +1594,7 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
         page_size: usize,
-        replayed: &[ReplayStep],
+        replayed: PathPrefix<'_>,
         mut credit: impl FnMut(usize),
     ) -> (usize, Option<ExtendGuard>) {
         let mut tokens_added = 0usize;
@@ -1679,7 +1803,7 @@ impl TokenTree {
             tokens: ParkingLotRwLock::new(prefix_tokens),
             children: new_children_map(),
             tenant_last_access_time: tenant_map,
-            last_tenant: ParkingLotRwLock::new(last_tenant),
+            last_tenant: LastTenantLock::new(last_tenant),
             parent: ParkingLotRwLock::new(Arc::downgrade(current)),
             parent_ptr: AtomicUsize::new(Arc::as_ptr(current) as usize),
             page_key: ParkingLotRwLock::new(Some(page_key)),
@@ -2046,8 +2170,7 @@ impl TokenTree {
 
         let mut matched_tokens = 0usize;
         let mut remaining = tokens;
-        let mut path: Vec<ReplayStep> = Vec::with_capacity(12);
-        let mut current: Option<usize> = None;
+        let mut path = InlinePath::new();
         // How many steps of the path, from its start, have a tenant.
         let mut held = 0usize;
         let mut partial: Option<(NodeRef, TenantKey, usize)> = None;
@@ -2072,10 +2195,7 @@ impl TokenTree {
                 Some(page) if page_size == PAGE_SIZE => default_page_key(page),
                 _ => page_key_of(remaining, page_size),
             };
-            let current_node = match current {
-                Some(i) => &path[i].node,
-                None => &self.root,
-            };
+            let current_node = path.last().map_or(&self.root, |step| &step.node);
 
             let step = match current_node.children.get(&page_key) {
                 None => MatchStep::Stop,
@@ -2139,7 +2259,6 @@ impl TokenTree {
                         end: matched_tokens,
                     });
                     remaining = &remaining[advance..];
-                    current = Some(path.len() - 1);
                 }
             }
         }
@@ -2148,8 +2267,9 @@ impl TokenTree {
         let mut matched_tenants = Vec::new();
         let last = match &partial {
             Some((node, t, end)) => Some((node, t, *end)),
-            None => path[..held]
-                .last()
+            None => held
+                .checked_sub(1)
+                .and_then(|i| path.get(i))
                 .and_then(|step| Some((&step.node, step.stamped.as_ref()?, step.end))),
         };
         if let Some((node, t, emptied_end)) = last {
@@ -2161,7 +2281,7 @@ impl TokenTree {
                     input_token_count,
                     path_hash,
                     select,
-                    credited_path: &path[..held],
+                    credited_path: path.prefix(held),
                     emptied: node,
                     emptied_end,
                 };
@@ -2206,12 +2326,16 @@ impl TokenTree {
         let mut lost_edge = false;
         let mut replayed_len = 0usize;
         let mut terminal_locked = false;
-        for (i, step) in path.iter().enumerate() {
+        let mut prev_node: Option<&NodeRef> = None;
+        for i in 0..path_len {
+            let Some(step) = path.get(i) else {
+                break;
+            };
             let acquire_guard = need_terminal_guard && i + 1 == path_len;
             let mut guard = acquire_guard.then(|| ExtendRef::lock(&step.node));
             match replay_owned_step(
                 &step.node,
-                || i.checked_sub(1).map_or(&self.root, |p| &path[p].node),
+                || prev_node.unwrap_or(&self.root),
                 step.stamped.as_ref(),
                 &tenant_id,
                 ts,
@@ -2232,10 +2356,9 @@ impl TokenTree {
                 ReplayOwned::Missing => {
                     // Release child guard before locking parent's leaf guard and children shard.
                     drop(guard);
-                    let parent = i.checked_sub(1).map(|p| &path[p].node);
                     let keep = acquire_guard.then_some(&mut terminal_locked);
                     if !self.replay_attach_step(
-                        parent, &step.node, step.key, &tenant_id, ts, track_lfu, keep,
+                        prev_node, &step.node, step.key, &tenant_id, ts, track_lfu, keep,
                     ) {
                         lost_edge = true;
                         replayed_len = i;
@@ -2243,6 +2366,7 @@ impl TokenTree {
                     }
                 }
             }
+            prev_node = Some(&step.node);
         }
         if !lost_edge {
             if let Some(last) = path.pop() {
@@ -2264,7 +2388,7 @@ impl TokenTree {
                 ts,
                 track_lfu,
                 page_size,
-                &path[..replayed_len],
+                path.prefix(replayed_len),
             );
             before_record();
             if let Some(end) = ends_at {
@@ -2298,8 +2422,10 @@ impl TokenTree {
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
         let mut credited = HashMap::with_hasher(FxBuildHasher);
         if track_lfu {
-            for step in retry.credited_path {
-                credited.insert(step.node.creation_time, step.end);
+            for i in 0..retry.credited_path.len() {
+                if let Some(step) = retry.credited_path.get(i) {
+                    credited.insert(step.node.creation_time, step.end);
+                }
             }
             credited.insert(retry.emptied.creation_time, retry.emptied_end);
         }

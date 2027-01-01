@@ -196,7 +196,8 @@ The priority scheduler is the gateway's own, set by its flags; this page's plain
 
 A queue takes a request by its priority after the [tenant's cap](policy-spec.md#tenants).
 The policy spec can name its own priority header and values, and a tenant can have a priority of its own.
-With the default table and no written cap, a caller can mark work down to `bulk`, while `interactive` and `system` both reach band 0.
+With the default table and no written cap, every value from `bulk` (-100) to `system` (200) reaches its band.
+Write `max_priority` under `tenants` to cap callers at a lower band.
 
 A queue holds its own `priority` and every lower number above the next queue's priority.
 The lowest queue holds every number below its own.
@@ -250,9 +251,9 @@ bindings:
     admission: batch
 ```
 
-The cap of 100 lets callers reach the `interactive` queue.
+The cap of 100 keeps callers at or below band 100, capping higher bands such as `system` into the first queue.
 When the workers are busy, an unmarked gateway request waits in the middle queue at 0 and a `system` request in the first at 100.
-With a cap of 200 for its tenant, a `system` request would pass all three queues.
+With a cap of 200 or no cap for its tenant, a `system` request would pass all three queues.
 
 The example leaves out the scheduler's `size`, the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
 It leaves out each queue's `starvation_threshold_ms` and `limit_percent` too, so no queue ages and each reads every load limit whole.
@@ -290,6 +291,7 @@ This admission holds band 0 too, and gives the bands below 0 a longer wait and a
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
+tenants: { "*": { max_priority: 0 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -319,9 +321,10 @@ bindings:
     admission: batch
 ```
 
-A request of a band below 0, such as `bulk`, waits ten minutes at most there, and the hold keeps 100 of them at most.
-Here an unmarked gateway request is in band 0 and waits at most a minute, the first queue's `timeout_ms`.
-This spec writes no `max_priority`, so requests marked `interactive` or `system` also reach band 0 and may wait in the first queue.
+A request of a band below 0, such as `bulk`, waits up to ten minutes and the hold keeps at most 100.
+An unmarked gateway request is in band 0 and waits up to a minute, the first queue's `timeout_ms`.
+The `"*"` cap of 0 cuts `interactive` and `system` to band 0 so they wait in the first queue.
+Without that cap, callers sending those headers would stand above both queues and skip the hold.
 The scheduler's `size`, 500, bounds both queues together.
 
 This example leaves out the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
@@ -410,7 +413,7 @@ bindings:
     admission: batch
 ```
 
-The cap of 100 lets an `interactive` request reach band 100 in the queue that can put a lower band out.
+The cap of 100 keeps callers at or below band 100, so higher bands such as `system` also enter the queue that can put a lower band out.
 
 | Field | Here | What it does |
 |---|---|---|
@@ -533,7 +536,7 @@ A failed HTTP poll preserves the previous report.
 A successful response omitting a virtual worker's rank withdraws its report.
 Until the rank reports again, it adds no measured capacity, treats absent report metrics as zero, and still enforces local sends.
 Only a limit that also counts sends can hold a request.
-No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
+No request of another band is held, and default `--max-concurrent-requests -1` disables that outer bound beside a `scheduler` (an explicit positive bound still counts each held request).
 
 ## A prefill-decode pair
 
@@ -632,16 +635,15 @@ They work with a hold like this:
 | The gateway's mechanism | With a hold |
 |---|---|
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
-| The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
+| The request queue, `--queue-size` and `--queue-timeout-secs` | Bypassed under default `--max-concurrent-requests -1` unless `--rate-limit-tokens-per-second` is set; otherwise stays ahead of the hold, excluding ticket wait time from its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
 | The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
-A gateway alone refuses a spec whose schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
-That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
-Under a controller a scheduler's cap counts for all the gateways, so no gateway refuses a spec by it.
-Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
-It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
+Under default `--max-concurrent-requests -1`, the gateway disables its outer concurrency bound process-wide while any bound `scheduler` holds requests.
+With an explicit positive `--max-concurrent-requests`, a gateway alone refuses a spec whose schedulers' caps reach that bound.
+Under a controller a scheduler's cap is fleet-wide, so no gateway refuses a spec by it.
+With an explicit positive bound there, each gateway keeps fewer held requests than that limit, refusing the next with 429 `policy_hold_full` and `Retry-After: 1`.
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.

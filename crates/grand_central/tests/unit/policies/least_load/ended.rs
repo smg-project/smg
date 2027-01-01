@@ -143,6 +143,7 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
         pages: &pages,
         mean_active_tokens: 0,
         pool_rows: 0,
+        unread: None,
         covered: false,
     };
     let facts = RequestFacts {
@@ -212,6 +213,7 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
         pages: &kv_pages,
         mean_active_tokens: 0,
         pool_rows: 2,
+        unread: None,
         covered: true,
     };
     let measured_facts = RequestFacts {

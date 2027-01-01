@@ -78,12 +78,15 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("round-robin", None),
             ("passthrough", None),
             ("least-load", Some("plain")),
+            ("least-load-unread", Some("least-load")),
             ("bucket", Some("plain")),
             ("pair-bucket", None),
             ("prefix-hash", None),
             ("manual", None),
             ("cache-aware", None),
             ("cache-aware-held", None),
+            ("cache-aware-text", None),
+            ("cache-aware-text-shared", None),
             ("cache-aware-no-holder", None),
             ("pick-random", None),
             ("pick-round-robin", Some("pick-random")),
@@ -241,6 +244,34 @@ fn sessions_ruled_cell_covers_ruled_sticky_pin_hits() {
             "20000",
             "--entry",
             "place_keyed_ruled",
+            "--upkeep-thread",
+            "0",
+        ]
+    );
+}
+
+#[test]
+fn least_load_unread_cell_covers_stating_fleet_unread_prompt_pricing() {
+    let table = Table::current().expect("the current table");
+    let cell = table
+        .cell("least-load-unread")
+        .expect("the least-load-unread cell");
+    assert_eq!(cell.set, CellSet::PullRequest);
+    assert_eq!(cell.control.as_deref(), Some("least-load"));
+    assert_eq!(cell.program, "in_process");
+    assert_eq!(
+        cell.line(64, 20_000),
+        [
+            "--cell",
+            "least_load_unread",
+            "--workers",
+            "64",
+            "--callers",
+            "1",
+            "--decisions",
+            "20000",
+            "--entry",
+            "place",
             "--upkeep-thread",
             "0",
         ]
@@ -432,7 +463,15 @@ fn a_cell_whose_callers_prepare_their_prompts_prepares_the_longer_runs_in_both_r
         );
         prepared.push(cell.name.as_str());
     }
-    assert_eq!(prepared, ["cache-aware", "cache-aware-held"]);
+    assert_eq!(
+        prepared,
+        [
+            "cache-aware",
+            "cache-aware-held",
+            "cache-aware-text",
+            "cache-aware-text-shared"
+        ]
+    );
 }
 
 #[test]

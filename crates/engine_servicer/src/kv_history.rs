@@ -9,7 +9,7 @@ use prost::{
     Message,
 };
 use smg_grpc_client::common_proto::{
-    kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
+    kv_cache_event, EngineLoad, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
 use tracing::error;
 
@@ -19,10 +19,18 @@ enum Entry {
 }
 
 const ENTRY_OVERHEAD: usize = 96;
+const _: () = assert!(ENTRY_OVERHEAD >= size_of::<Entry>());
 
-/// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
+/// A relayed batch as the window keeps it: encoded once, shared by history and live subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedBatch(Bytes);
+pub struct EncodedBatch {
+    pub(crate) bytes: Bytes,
+    pub(crate) dp_rank: Option<i32>,
+    pub(crate) sequence: u64,
+    pub(crate) replayed: bool,
+    /// Length of fields 1..=7; both encoders write fields 8..=10 last.
+    prefix_len: usize,
+}
 
 impl EncodedBatch {
     /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
@@ -32,28 +40,55 @@ impl EncodedBatch {
         } else {
             batch.encode_to_vec()
         };
-        Self(Bytes::from(bytes))
+        let b = batch;
+        let tail = tail_len(b.load.as_ref(), b.publisher_incarnation, b.replayed).1;
+        Self {
+            prefix_len: bytes.len() - tail,
+            bytes: Bytes::from(bytes),
+            dp_rank: b.dp_rank,
+            sequence: b.sequence_number,
+            replayed: b.replayed,
+        }
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
-    /// The batch. `None` for bytes that do not decode: this module encoded them itself, so that
-    /// is a defect, logged; the stream passes the slot over as it passes a hole.
-    pub(crate) fn decode(&self) -> Option<KvEventBatch> {
-        match KvEventBatch::decode(self.0.as_ref()) {
+    /// Shared encoded fields 1..=7 without per-stream tail fields (8..=10).
+    pub(crate) fn wire_bytes(self) -> Bytes {
+        let mut bytes = self.bytes;
+        bytes.truncate(self.prefix_len);
+        bytes
+    }
+
+    /// Decodes `bytes` into a `KvEventBatch`, logging and returning `None` on corruption.
+    pub(crate) fn decode_bytes(bytes: &[u8]) -> Option<KvEventBatch> {
+        match KvEventBatch::decode(bytes) {
             Ok(batch) => Some(batch),
             Err(error) => {
                 error!(
                     %error,
-                    bytes = self.0.len(),
+                    bytes = bytes.len(),
                     "a KV-event batch kept by the history does not decode"
                 );
                 None
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn decode(&self) -> Option<KvEventBatch> {
+        Self::decode_bytes(self.bytes.as_ref())
+    }
+}
+
+pub(crate) fn tail_len(load: Option<&EngineLoad>, inc: u64, rep: bool) -> (Option<usize>, usize) {
+    let load_len = load.map(Message::encoded_len);
+    let total = load_len.map_or(0, |n| key_len(8) + encoded_len_varint(n as u64) + n)
+        + usize::from(inc != 0) * (key_len(9) + encoded_len_varint(inc))
+        + usize::from(rep) * (key_len(10) + encoded_len_varint(1));
+    (load_len, total)
 }
 
 fn has_blocks(batch: &KvEventBatch) -> bool {
@@ -347,13 +382,16 @@ impl History {
         self.append(seq, Entry::Lost, ENTRY_OVERHEAD);
     }
 
-    /// Only the newest `max_batches` can stay, so a run longer than that starts the window over at
-    /// the slots that would have survived.
+    /// Only the newest surviving slots can stay, so a run longer than that starts the window over
+    /// at the slots that would have survived.
     pub(crate) fn push_lost_range(&mut self, from: u64, to: u64) {
         if to < from {
             return;
         }
-        let max_span = (self.max_batches - 1) as u64;
+        let cap = self
+            .max_batches
+            .min((self.max_bytes / ENTRY_OVERHEAD).max(1));
+        let max_span = (cap - 1) as u64;
         let start = if to - from > max_span {
             self.clear();
             to - max_span
@@ -373,17 +411,20 @@ impl History {
         } else {
             self.first = seq;
         }
+        // Evict before pushing so a full window reuses existing ring slots instead of doubling
+        // `self.entries` capacity right before popping.
+        self.evict_for(bytes);
         if matches!(entry, Entry::Lost) {
             self.holes += 1;
         }
         self.entries.push_back(entry);
         self.bytes += bytes;
-        self.evict();
     }
 
-    fn evict(&mut self) {
-        while self.entries.len() > self.max_batches
-            || (self.bytes > self.max_bytes && self.entries.len() > 1)
+    fn evict_for(&mut self, incoming_bytes: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_batches
+                || self.bytes.saturating_add(incoming_bytes) > self.max_bytes)
         {
             let Some(entry) = self.entries.pop_front() else {
                 break;

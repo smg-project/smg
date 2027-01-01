@@ -1416,6 +1416,13 @@ pub fn build_apps(
         app_state.context.worker_registry.clone(),
         app_state.context.rate_limiter.clone(),
     );
+    let rc = &app_state.context.router_config;
+    if rc.priority_scheduler_enabled
+        && matches!(admission_mode, middleware::scheduler::AdmissionMode::Legacy)
+    {
+        let limit = effective_max_concurrent_requests(rc.max_concurrent_requests).unwrap_or(0);
+        metrics::Metrics::set_admission_inflight_limit(limit);
+    }
 
     // Invariant: a request parked at admission keeps its body unread; bodies are collected only at
     // handler extraction, after a permit is granted.
@@ -2049,21 +2056,33 @@ async fn start_discovery(
     }
 
     let engine = app_context.policy_registry.engine();
-    let watch = engine.and_then(|_| app_context.router_config.router_watch());
+    let bound = app_context.auto_bound.clone();
+    let tell = (engine.is_some() || bound.is_some()).then_some(move |hosts| {
+        if let Some(engine) = engine {
+            engine.set_hosts(hosts);
+        }
+        if let Some(bound) = &bound {
+            bound.set_gateways(hosts);
+        }
+    });
+    let watch = tell
+        .as_ref()
+        .filter(|_| source == CountSource::Pods)
+        .and_then(|_| app_context.router_config.router_watch());
     let members = mesh_feed.as_ref().map(|feed| feed.members.clone());
     let handed = watch_handed(mesh_discovery_config, watch, members);
     let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
-    if let Some(((state, feed), engine)) = mesh.zip(engine) {
-        let count = GatewayCount::new("the mesh", move |hosts| engine.set_hosts(hosts));
+    if let Some(((state, feed), tell)) = mesh.zip(tell.clone()) {
+        let count = GatewayCount::new("the mesh", tell);
         let handle = count_by_mesh(count, state, feed.self_name, feed.sought, feed.changes);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
     }
     if let Some((mesh_discovery_config, members)) = handed {
-        let pods = engine.filter(|_| source == CountSource::Pods);
-        let hosts = pods.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
-            let count = GatewayCount::new("Kubernetes", move |hosts| engine.set_hosts(hosts));
+        let pods = tell.filter(|_| source == CountSource::Pods);
+        let hosts = pods.map(|tell| -> Box<dyn Fn(NonZeroU32) + Send> {
+            let count = GatewayCount::new("Kubernetes", tell);
             Box::new(move |hosts| count.counted(hosts))
         });
         match (mesh_discovery_config.is_enabled(), members, mesh_port) {
@@ -2403,6 +2422,7 @@ fn serve_listeners(
     data_mode: ListenerServeMode,
     admin_mode: ListenerServeMode,
     router_config: &RouterConfig,
+    bypassed: bool,
 ) -> Result<(Serving, Serving), Box<dyn std::error::Error>> {
     let BoundListeners {
         addr,
@@ -2437,12 +2457,11 @@ fn serve_listeners(
         );
     }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
-    if let Some(admission_limit) =
-        admission_limit.filter(|limit| max_connections > 0 && max_connections < *limit)
-    {
+    if max_connections > 0 && (bypassed || admission_limit.is_some_and(|l| max_connections < l)) {
         warn!(
             max_connections,
-            admission_limit,
+            admission_limit = (!bypassed).then_some(admission_limit).flatten(),
+            scheduler_bypass = bypassed,
             "The connection limit is below the admission limit: clients on HTTP/1, one request \
              per connection, are refused at the listener (a closed connection, no response) \
              before admission can queue or answer them"
@@ -3229,12 +3248,14 @@ async fn startup_with_inner(
         .await
     });
 
+    let limiter = &app_context.rate_limiter;
     let (data_serving, admin_serving) = serve_listeners(
         listeners,
         apps,
         data_mode,
         admin_mode,
         &config.router_config,
+        limiter.as_ref().is_some_and(|b| b.is_bypassed()),
     )?;
     let (server_result, admin_result) = serve_until_drained(
         data_serving,
@@ -6206,7 +6227,15 @@ mod tests {
 
     #[test]
     fn the_start_says_once_which_engine_decides_and_by_which_spec() {
-        let classic = RouterConfig::default();
+        let default = RouterConfig::default();
+        assert_eq!(
+            start_line_engine(&default),
+            Some("Grand Central decides in process, by the policy spec that the routing settings mean".to_owned())
+        );
+        let classic = RouterConfig {
+            grand_central: false,
+            ..default
+        };
         assert_eq!(start_line_policy(&classic), format!("{:?}", classic.policy));
         assert_eq!(start_line_engine(&classic), None);
         let a_providers = RouterConfig {

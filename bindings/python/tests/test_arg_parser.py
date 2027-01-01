@@ -26,6 +26,13 @@ class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
 
     @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_cli_help_formats_without_percent_error(self, use_prefix):
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        rendered = parser.format_help()
+        assert "90% of" in " ".join(rendered.split())
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
     def test_role_engine_counts_and_hidden_legacy_flags(self, use_prefix):
         prefix = "--router-" if use_prefix else "--"
         parser = argparse.ArgumentParser()
@@ -878,8 +885,8 @@ class TestParseRouterArgs:
         assert router_args.worker_overload_token_usage == pytest.approx(0.9)
 
         defaults = parse_router_args([])
-        assert defaults.worker_overload_waiting_requests == 8
-        assert defaults.worker_overload_token_usage == pytest.approx(0.8)
+        assert defaults.worker_overload_waiting_requests is ...
+        assert defaults.worker_overload_token_usage is ...
 
     def test_prefixed_worker_overload_args(self):
         """The --router-prefixed aliases reach the same fields."""
@@ -913,7 +920,7 @@ class TestParseRouterArgs:
         assert router_args.disable_load_monitoring is True
 
         defaults = parse_router_args([])
-        assert defaults.worker_overload_protection is True
+        assert defaults.worker_overload_protection is None
         assert defaults.disable_load_monitoring is False
 
         disabled = parse_router_args(["--disable-worker-overload-protection"])
@@ -2911,7 +2918,7 @@ class TestPdPairingMode:
 class TestGrandCentral:
     def test_the_switch_and_document_have_defaults(self):
         for args in (RouterArgs(), parse_router_args([])):
-            assert args.grand_central == "off"
+            assert args.grand_central == "on"
             assert args.policy_spec is None
 
     @pytest.mark.parametrize("value", ["on", "off"])

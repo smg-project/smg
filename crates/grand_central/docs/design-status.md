@@ -209,9 +209,9 @@ The record writer and its tests are 3,354 more.
   a controller's served decision holds an encode request's frame by the same count (section 10.1);
   the engine's start takes no worker lists yet: a host hands them beside it (`InProcess::set_lists`)
 
-- The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
+- The gateway as a host: section 9, on by default (`--grand-central on`, with `off` kept for one release): single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;
-  in single-router regular mode it hands the engine its regular single lists by model for the load limits, and no pair, encoder, multi-router (IGW, whether from `--enable-igw`, service discovery or `--grand-central-address` outside providers and native SGLang EPD) or warm-up list yet (section 8.1's step 4);
+  in single-router regular mode and multi-router (IGW) mode it hands the engine an unambiguous model's regular single list by model for the load limits, and no pair, encoder or warm-up list yet (section 8.1's step 4);
   on the gRPC encode stage two parts are planned: the gateway's whole rule at the first ask of a request that names its worker, and the class rule's read of a decode, which ends the stage's second ask (section 9)
 
 - The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), and the reference client's link lists both;

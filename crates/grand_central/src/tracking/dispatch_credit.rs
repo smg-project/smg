@@ -439,9 +439,10 @@ impl DispatchCredit {
         word: &dyn Fn(&Self, &RankCredit) -> u64,
     ) {
         let (teller, copied) = told;
-        let heirs = self.heirs.get().map(|heirs| heirs.lock());
+        let root = self.follows.get().map_or(self, Arc::as_ref);
+        let heirs = root.heirs.get().map(|heirs| heirs.lock());
         for (at, made, heir) in heirs.iter().flat_map(|heirs| heirs.iter()) {
-            let missed = std::ptr::eq(at.as_ptr(), self) && teller < *made && *made <= copied;
+            let missed = std::ptr::eq(at.as_ptr(), root) && teller < *made && *made <= copied;
             if let Some(heir) = heir.upgrade().filter(|_| missed) {
                 if let Some(row) = heir.credits.row_told(rank, listed) {
                     word(&heir, &row);
@@ -509,7 +510,10 @@ impl DispatchCredit {
         let max = at.map_or(u64::MAX, |at| at.saturating_sub(self.report_delay_micros));
         let tally = self.credits().tally.load();
         let (mut reqs, mut toks, mut saw) = (0.0, 0.0, false);
-        for rank in first..first.saturating_add(ranks) {
+        for offset in 0..ranks {
+            let Some(rank) = first.checked_add(offset) else {
+                break;
+            };
             if let Some(row) = tally.get(&(id, rank)) {
                 let (r, t) = row.flying_live(max)?;
                 (reqs, toks, saw) = (reqs + f64::from(r), toks + t as f64, true);
@@ -624,7 +628,7 @@ impl DispatchCreditPass<'_> {
         let (Some(load), Some(since)) = (&mut row.load, since.filter(|_| counts_both)) else {
             return self.counts(row);
         };
-        let observed_at = sampled_at + u64::from(load.lone_estimate_lead_ms) * 1_000;
+        let observed_at = sampled_at.saturating_add(u64::from(load.lone_estimate_lead_ms) * 1_000);
         let (mut counts, shared, _) = since.counts_reconciling_single(
             self.through(sampled_at),
             self.through(observed_at),

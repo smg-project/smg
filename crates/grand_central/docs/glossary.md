@@ -31,7 +31,7 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| `--grand-central on` | The gateway flag that lets Grand Central choose the workers, in place of the built-in policies. | |
+| `--grand-central on\|off` | The gateway flag that chooses Grand Central (`on`, the default) or the built-in policies (`off`, kept for this release). | |
 | `--policy-spec` | The gateway flag that names a policy spec file to run, in place of the spec that the routing flags, such as `--policy`, amount to. | |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. | |
 | explain | Keeping a sample of picks and sheds to read later. Under `explain.sample: N`, each deciding thread keeps every Nth, so a larger N keeps fewer. Zero, the default, keeps none. | |
@@ -58,7 +58,7 @@ Every word here is one the crate's own pages use.
 | release | The report that a picked request was given up; it ends the request's lease too. | |
 | draining | The state of a worker that a drain has marked as leaving: it gets no new request. A removal drains the worker, waits its drain window, then removes it. | A worker's drain rate, a number of its load report that `least-load` reads; a gateway's own drain at its shutdown. |
 | KV cache | A worker's cache, kept in token blocks. The cache stages favor a worker whose cache holds a request's prefix, and each worker reports how full its cache is. | |
-| overload | A worker's state once it reaches a load limit of its role, by default 8 queued requests or 0.8 KV-cache use. A standalone controller reads the registration's thresholds. | *Overloaded* under a load limit, an admission's own word. |
+| overload | A worker's state once it reaches a load limit of its role (8 queued requests and 0.8 KV use by default on pairs; none on plain workers until asked). | *Overloaded* under a load limit, an admission's own word. |
 | liveness doubt | The liveness check's doubt that a worker still answers. The pages also call it a liveness veto. | |
 | fallback | Running the filters again when they left no worker: first without the overload check, then without the liveness check too. | A plugin's fallback stage, which answers when the plugin declines or fails. |
 | load report | The numbers a worker reports of its load, such as its running and queued requests and its KV use; they are polled from the worker, or pushed by it. | |

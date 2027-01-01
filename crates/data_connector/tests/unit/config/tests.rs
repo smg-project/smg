@@ -337,6 +337,40 @@ fn redis_retention_zero_fails() {
 }
 
 #[test]
+fn redis_retention_days_upper_bound_rejects_overflow_and_redis_ms_wrap() {
+    assert_eq!(SECONDS_PER_DAY, 86_400);
+    assert_eq!(MAX_RETENTION_DAYS, 53_375_995_583);
+    let make = |retention_days| RedisConfig {
+        url: "redis://localhost:6379/0".to_string(),
+        pool_max: 16,
+        op_timeout_secs: 5,
+        retention_days,
+        schema: None,
+    };
+    assert!(make(Some(1)).validate_bounds().is_ok());
+    assert!(make(Some(MAX_RETENTION_DAYS)).validate_bounds().is_ok());
+    assert!(make(Some(MAX_RETENTION_DAYS)).validate().is_ok());
+    assert!(make(None).validate_bounds().is_ok());
+
+    for too_large in [
+        MAX_RETENTION_DAYS + 1,
+        (i64::MAX as u64) / SECONDS_PER_DAY,
+        (i64::MAX as u64) / SECONDS_PER_DAY + 1,
+        u64::MAX / SECONDS_PER_DAY + 1,
+        u64::MAX,
+    ] {
+        let err = make(Some(too_large))
+            .validate_bounds()
+            .expect_err(&format!("retention_days={too_large} should fail"));
+        assert!(
+            err.contains("retention_days must be at most"),
+            "unexpected error message for {too_large}: {err}"
+        );
+        assert!(make(Some(too_large)).validate().is_err());
+    }
+}
+
+#[test]
 fn history_backend_default_is_memory() {
     assert_eq!(HistoryBackend::default(), HistoryBackend::Memory);
 }
