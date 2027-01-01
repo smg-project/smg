@@ -1541,3 +1541,196 @@ fn sends_behind_an_estimate_alone_are_read_without_the_lanes_locks() {
     row.record(100, SendSize::stated(1_000));
     assert_eq!(read(), (4_000, 1_000, 1), "one as the estimate came");
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn partition_unread_splits_prev_and_curr_lock_free_after_hi_and_across_folds_and_early() {
+    let split = |row: &RankCredit, rel, hi, early| {
+        let (s, pt, pu) = row.partition_unread(rel, hi, early);
+        (s.requests, pt, pu, s.tokens - pt, s.unsized_requests - pu)
+    };
+    let empty = RankCredit::default();
+    assert_eq!(split(&empty, 80, 100, false), (0, 0, 0, 0, 0));
+
+    let row = RankCredit::default();
+    let locked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&locked);
+    on_next_lock_lanes_pause(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    row.record(101, SendSize::stated(3_000));
+    row.record(102, SendSize::estimated(500));
+    assert_eq!(split(&row, 80, 100, false), (2, 0, 0, 3_000, 1));
+    assert_eq!(locked.load(Ordering::Relaxed), 0);
+
+    row.record(80, SendSize::stated(999));
+    row.record(95, SendSize::stated(2_000));
+    row.record(100, SendSize::estimated(400));
+    row.record(98, SendSize::stated(700).early());
+    assert_eq!(split(&row, 80, 100, false), (5, 2_000, 1, 3_700, 1));
+    assert_eq!(split(&row, 80, 100, true), (5, 2_700, 1, 3_000, 1));
+    assert_eq!(split(&row, 0, 0, false), (5, 0, 0, 5_700, 2));
+
+    let folded = RankCredit::default();
+    for _ in 0..9_000 {
+        folded.record(95, SendSize::stated(10_000));
+    }
+    folded.record(105, SendSize::stated(500));
+    folded.record(106, SendSize::estimated(100));
+    assert_eq!(
+        split(&folded, 80, 100, false),
+        (9_002, 90_000_000, 0, 500, 1)
+    );
+
+    let raced = Arc::new(RankCredit::default());
+    raced.record(95, SendSize::stated(4_000));
+    let raced_hook = Arc::clone(&raced);
+    on_next_lock_lanes_pause(move || {
+        raced_hook.record(70, SendSize::stated(1_000));
+    });
+    assert_eq!(split(&raced, 80, 100, false), (1, 4_000, 0, 0, 0));
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn partition_unread_caches_prev_lock_free_until_release_or_window_change() {
+    let split = |row: &RankCredit, rel, hi, early| {
+        let (s, pt, pu) = row.partition_unread(rel, hi, early);
+        (s.requests, pt, pu, s.tokens - pt, s.unsized_requests - pu)
+    };
+    let row = RankCredit::default();
+    row.record(95, SendSize::stated(2_000));
+    row.record(98, SendSize::stated(700).early());
+    row.record(99, SendSize::estimated(400));
+    row.record(105, SendSize::stated(1_000));
+
+    assert_eq!(split(&row, 80, 100, false), (4, 2_000, 1, 1_700, 0));
+
+    // Post-window sends and steady-state re-reads must hit the cache with zero lane locks.
+    row.record(110, SendSize::stated(4_000));
+    row.record(111, SendSize::estimated(300));
+    let locked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&locked);
+    on_next_lock_lanes_pause(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(split(&row, 80, 100, false), (6, 2_000, 1, 5_700, 1));
+    assert_eq!(
+        locked.load(Ordering::Relaxed),
+        0,
+        "second read of the same (rel, hi) must take no lane lock"
+    );
+    BEFORE_LOCK_LANES.with(|slot| slot.set(None));
+
+    // Switching counts_early recomputes, then subsequent reads hit lock-free.
+    assert_eq!(split(&row, 80, 100, true), (6, 2_700, 1, 5_000, 1));
+    let seen = Arc::clone(&locked);
+    on_next_lock_lanes_pause(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(split(&row, 80, 100, true), (6, 2_700, 1, 5_000, 1));
+    assert_eq!(locked.load(Ordering::Relaxed), 0);
+    BEFORE_LOCK_LANES.with(|slot| slot.set(None));
+
+    // Advancing rel past 95 with the same hi=100 invalidates the cached prev, then re-caches.
+    assert_eq!(split(&row, 96, 100, false), (5, 0, 1, 5_700, 1));
+    let seen = Arc::clone(&locked);
+    on_next_lock_lanes_pause(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(split(&row, 96, 100, false), (5, 0, 1, 5_700, 1));
+    assert_eq!(locked.load(Ordering::Relaxed), 0);
+    BEFORE_LOCK_LANES.with(|slot| slot.set(None));
+
+    // Advancing hi recomputes once and caches the wider window.
+    assert_eq!(split(&row, 96, 110, false), (5, 5_000, 1, 700, 1));
+    let seen = Arc::clone(&locked);
+    on_next_lock_lanes_pause(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(split(&row, 96, 110, false), (5, 5_000, 1, 700, 1));
+    assert_eq!(locked.load(Ordering::Relaxed), 0);
+    BEFORE_LOCK_LANES.with(|slot| slot.set(None));
+
+    // Settle invalidates cached prev when a send inside hi folds with a newer send past hi.
+    // Use rel = 0 (< READ_CALLED_FOR) so release_held does not run and settle_held alone invalidates.
+    let folding = RankCredit::default();
+    folding.record(95, SendSize::stated(10));
+    for _ in 0..RANK_CREDIT_KEPT - 1 {
+        folding.record(105, SendSize::stated(5));
+    }
+    assert_eq!(
+        split(&folding, 0, 100, false),
+        (
+            RANK_CREDIT_KEPT as u32,
+            10,
+            0,
+            (RANK_CREDIT_KEPT - 1) * 5,
+            0
+        )
+    );
+    folding.record(105, SendSize::stated(5));
+    folding.settle_for_test();
+    assert_eq!(
+        split(&folding, 0, 100, false),
+        (
+            RANK_CREDIT_KEPT as u32 + 1,
+            0,
+            0,
+            RANK_CREDIT_KEPT * 5 + 10,
+            0
+        )
+    );
+
+    // Concurrent alternating windows over fixed sends catch torn seqlock (hi, prev) pairings.
+    let fixed = Arc::new(RankCredit::default());
+    fixed.record(95, SendSize::stated(10));
+    fixed.record(105, SendSize::stated(10));
+    fixed.record(105, SendSize::estimated(50));
+    std::thread::scope(|scope| {
+        for t in 0..4u64 {
+            let row = Arc::clone(&fixed);
+            scope.spawn(move || {
+                for step in 0..2_000u64 {
+                    let hi = if (step + t).is_multiple_of(2) {
+                        100
+                    } else {
+                        110
+                    };
+                    let (sent, pt, pu) = row.partition_unread(80, hi, false);
+                    assert_eq!(
+                        (sent.requests, sent.tokens, sent.unsized_requests),
+                        (3, 20, 1)
+                    );
+                    assert_eq!((pt, pu), if hi == 100 { (10, 0) } else { (20, 1) });
+                }
+            });
+        }
+    });
+
+    // Concurrent writers (record + release) and readers make progress without panic or deadlock.
+    let shared = Arc::new(RankCredit::default());
+    std::thread::scope(|scope| {
+        for t in 0..4u64 {
+            let s = Arc::clone(&shared);
+            scope.spawn(move || {
+                take_lane(t as usize);
+                for step in 1..=500u64 {
+                    s.record(100 + step, SendSize::stated(10));
+                    if step % 25 == 0 {
+                        let _ = s.partition_unread(80 + step, 100 + step, false);
+                    }
+                }
+            });
+        }
+        for _ in 0..2 {
+            let s = Arc::clone(&shared);
+            scope.spawn(move || {
+                for step in 1..=500u64 {
+                    let (sent, pt, pu) = s.partition_unread(80 + step / 2, 100 + step / 2, false);
+                    assert!(pt <= sent.tokens && pt.is_multiple_of(10) && pu == 0);
+                }
+            });
+        }
+    });
+}

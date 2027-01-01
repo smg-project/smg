@@ -1,0 +1,30 @@
+shows: Under a least-load profile a gateway passes a gRPC worker that still reads another gateway's long prompt, though its report states no more running or waiting requests than its peer's.
+
+not_under:
+  - file: not-under-the-queue-alone.yaml
+    why: By the queue's tokens and its own requests the workers look alike, and the burst spreads over both.
+
+gateways: [g1, g2]
+
+workers:
+  - name: reads
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --prefill-tps, "2000"]
+  - name: free
+    wire: grpc
+    args: [--engine, realistic]
+
+script:
+  # 20,000 tokens at 2,000 a second: the prompt is read for ten seconds.
+  - send: { as: long, via: g1, headers: { x-pin: reads }, prompt_tokens: 20000, open: true }
+  - state_load: { worker: reads, load: { num_running_reqs: 3, num_waiting_reqs: 0, token_usage: 0 } }
+  - state_load: { worker: free, load: { num_running_reqs: 3, num_waiting_reqs: 0, token_usage: 0 } }
+  - until:
+      report_read: { of: g2, worker: reads, running: 3 }
+  - until:
+      report_read: { of: g2, worker: free, running: 3 }
+  - send: { as: burst, via: g2, count: 8, at_once: true, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+
+expect:
+  - answers: { of: burst, status: 200, worker: { free: 8 } }
+  - received: { reads: 1, free: 8 }
