@@ -1244,10 +1244,48 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   (in its server args on the gRPC wires, in `/server_info` on the HTTP wire).
   On HTTP `POST /generate`, that completion uses the native shape (`text: ""`,
   `output_ids: []`, `meta_info`, followed by `[DONE]` when streamed) rather
-  than an OpenAI chat object (known limits: no first sampled token or `length`
-  finish, no `meta_info.input_token_logprobs` under `return_logprob`, no KV
-  transfer parameters, and under an armed `finish=error` a bare `error` string
-  as `meta_info.finish_reason`, where SGLang writes a `{"type": ...}` object).
+  than an OpenAI chat object. When a `/generate` request sets
+  `return_logprob: true` (canned, realistic, or scripted, streamed or not, text,
+  media `messages`, or flat `input_ids`), a prefill or regular (no-role) worker
+  populates `meta_info.input_token_logprobs` on every frame in SGLang v0.5.21's
+  `[logprob_or_null, token_id, text_or_null]` shape over the request's prompt
+  tokens (`prompt_len`, the token count the mock derived from the request):
+  the first entry of the returned slice carries `null` log-probability,
+  subsequent entries use the mock's fixed `-0.1`, text is `null` unless
+  `return_text_in_logprobs: true` (where words align to their own tokens and
+  tokens without a word such as flat `input_ids` or media tokens carry the
+  placeholder `"x"`), and `logprob_start_len` bounds and entry counts follow
+  `prompt_len` rather than the reported `prompt_tokens` (omitted, `null`, `-1`,
+  or equal to `prompt_len` yields `[]`, `0 <= k < prompt_len` yields
+  `prompt_len - k` entries from token `k`, and a non-integer or
+  `k > prompt_len` returns HTTP 400 before any frame, fault hook, or script
+  entry while still counting in `requests` and `/admin/received` like the other
+  HTTP 400s). A canned `/generate` answer with `return_logprob: true` also
+  reports `prompt_len` as `meta_info.prompt_tokens` (without `return_logprob`,
+  canned answers keep `prompt_tokens: 1` and `input_token_logprobs: null`); a
+  scripted answer that overrides `prompt_tokens` changes only the reported count
+  and not `prompt_len`. A decode worker emits `[]` on every frame so non-streamed
+  PD logprob merges receive two arrays; when `return_logprob` is absent or
+  `false`, answers are unchanged. Known limits on HTTP `/generate`: no first
+  sampled token or `length` finish on prefill, no KV transfer parameters, on a
+  streamed request through the gateway's HTTP PD router the prefill worker
+  answers in SSE (as SGLang does) while the gateway's merge parses the prefill
+  response only as a single JSON body (`pd_router.rs:1326-1327, 2532-2543`), so
+  the merged stream carries only the decode worker's `[]`,
+  `logprob_start_len` HTTP 400 responses use the mock's error object and answer
+  HTTP 400 on streams rather than SGLang's error body or SSE abort frame +
+  `[DONE]` (SGLang `http_server.py:613-668, 2143-2147`,
+  `tokenizer_manager.py:1800-1806`), `token_ids_logprob` (which alters SGLang's
+  default `logprob_start_len` rule at `scheduler.py:3048`) and
+  `output_token_logprobs` are not populated, a request whose `input_ids` is a
+  batch of id lists gets no `input_token_logprobs` and no `logprob_start_len`
+  check here (SGLang v0.5.21 answers each item of a batch with its own list at
+  `io_struct.py:611-618, 772-777` and `tokenizer_manager.py:1959-2099`, and
+  refuses an array that mixes ids and lists with HTTP 400 at `io_struct.py:182`
+  and `http_server.py:613-668`, whereas the mock treats any nested array as a
+  batch pending separate batch support), and under an armed `finish=error` a
+  bare `error` string appears as `meta_info.finish_reason`, where SGLang writes
+  a `{"type": ...}` object.
   With `--bootstrap-base-port <port>`, worker `i` also binds `port + i`,
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
@@ -1506,7 +1544,9 @@ null` and running `completion_tokens` (never exceeding the final count), then a
 last frame with `output_ids: []` when the text frames carried the ids or all of
 the answer's `output_ids` otherwise (so a streamed client gets every id the
 buffered body returns, once), `finish_reason`, final counts, `e2e_latency` and
-any `matched_stop`, then `[DONE]`, with no usage chunk and no logprob keys, and
+any `matched_stop`, then `[DONE]`, with no usage chunk and no output logprob
+keys (`meta_info.input_token_logprobs` follows `return_logprob` as on canned
+and realistic `/generate`), and
 top-level `index` plus `meta_info.id` `<id>-<index>` when streaming several
 choices; on `/v1/messages`
 the pieces are
