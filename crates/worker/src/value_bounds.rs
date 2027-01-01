@@ -7,7 +7,7 @@ use serde::{
     Deserializer,
 };
 #[cfg(feature = "proto")]
-pub(crate) use smg_worker_types::value_bounds::{stands, MAX_VALUES};
+pub(crate) use smg_worker_core::value_bounds::{stands, MAX_VALUES};
 
 #[cfg(feature = "runtime")]
 use crate::worker::SchedulerLoadSnapshot;

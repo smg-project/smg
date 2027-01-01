@@ -104,7 +104,7 @@ fn modules_in_the_library(library: &str) -> Facts {
             for feature in features.filter_map(|rest| rest.split('"').next()) {
                 facts.insert(format!("`{module}` needs `{feature}`"));
             }
-        } else if let Some(rest) = line.strip_prefix("pub use smg_worker_types::") {
+        } else if let Some(rest) = line.strip_prefix("pub use smg_worker_core::") {
             let mut stmt = rest.to_owned();
             while !stmt.contains(';') {
                 let Some(next) = lines.next() else {
@@ -220,7 +220,7 @@ fn a_feature_one_side_alone_names_is_reported_on_that_side() {
 fn a_module_one_side_alone_names_is_reported_on_that_side() {
     let library = "\
 #[doc(inline)]
-pub use smg_worker_types::{
+pub use smg_worker_core::{
     models, UNKNOWN_MODEL_ID,
 };
 pub mod worker;

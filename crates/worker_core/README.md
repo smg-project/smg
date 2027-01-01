@@ -1,10 +1,10 @@
-# smg-worker-types
+# smg-worker-core
 
 Pure worker wire types, settings, and label primitives shared across the SMG workspace without the worker runtime.
 
 ## Why this crate exists
 
-`smg-worker` builds both the worker wire types and the runtime (registry, health manager, load monitor, gRPC/ZMQ connectors, and `proto/common.proto` codegen). Crates that only read or write worker wire types (`openai-protocol`, `smg-external-router`) depend on `smg-worker-types` directly so their builds do not wait on `smg-worker`'s build script, protobuf compilation, or runtime feature unification.
+`smg-worker` builds both the worker wire types and the runtime (registry, health manager, load monitor, gRPC/ZMQ connectors, and `proto/common.proto` codegen). Crates that only read or write worker wire types (`openai-protocol`, `smg-external-router`) depend on `smg-worker-core` directly so their builds do not wait on `smg-worker`'s build script, protobuf compilation, or runtime feature unification.
 
 `smg-worker` depends on this crate and re-exports every public module and type at its original path, so existing `smg_worker::*` imports keep working unchanged.
 

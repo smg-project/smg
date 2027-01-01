@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 #[doc(inline)]
-pub use smg_worker_types::settings::*;
+pub use smg_worker_core::settings::*;
 
 #[cfg(feature = "runtime")]
 use crate::health::circuit_breaker::CircuitBreakerConfig;

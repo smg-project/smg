@@ -27,7 +27,7 @@ on:
     branches: [ main ]
     paths:
       - crates/protocols/**
-      - crates/worker_types/**
+      - crates/worker_core/**
       - crates/worker/**
       - crates/tokenizer/**
       - crates/symphony/**
@@ -53,7 +53,7 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - crates/protocols/**
-      - crates/worker_types/**
+      - crates/worker_core/**
       - crates/worker/**
       - crates/tokenizer/**
       - crates/symphony/**

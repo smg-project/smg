@@ -1,7 +1,7 @@
 //! Labels of a worker's spec, and the flat map an engine's answer becomes.
 
 #[doc(inline)]
-pub use smg_worker_types::labels::*;
+pub use smg_worker_core::labels::*;
 
 #[cfg(feature = "runtime")]
 use crate::{

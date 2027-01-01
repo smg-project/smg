@@ -1,4 +1,4 @@
-//! `smg-worker-types`: pure worker wire types, settings, and label primitives.
+//! `smg-worker-core`: pure worker wire types, settings, and label primitives.
 //!
 //! Holds the data definitions shared across protocol, router, and worker crates without pulling
 //! in the worker runtime, protobuf codegen, or engine connectors. `smg-worker` re-exports every

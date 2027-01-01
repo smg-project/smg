@@ -1,5 +1,5 @@
 #[doc(inline)]
-pub use smg_worker_types::kv_events::port::*;
+pub use smg_worker_core::kv_events::port::*;
 #[cfg(feature = "runtime")]
 use tokio::sync::watch;
 

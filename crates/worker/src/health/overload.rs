@@ -2,7 +2,7 @@
 //! routing state.
 
 #[doc(inline)]
-pub use smg_worker_types::health::overload::*;
+pub use smg_worker_core::health::overload::*;
 #[cfg(feature = "runtime")]
 use tracing::info;
 

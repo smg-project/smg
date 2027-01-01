@@ -27,8 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crate: smg-worker-types
-            path: crates/worker_types
+          - crate: smg-worker-core
+            path: crates/worker_core
           - crate: wfaas
             path: crates/workflow
           - crate: kv-index

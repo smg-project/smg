@@ -1,5 +1,5 @@
 [workspace]
-members = ["model_gateway", "model_gateway/test_harness", "model_gateway/integration", "model_gateway/benches", "crates/protocols", "crates/worker_types", "crates/worker", "crates/service_discovery", "crates/response_template", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
+members = ["model_gateway", "model_gateway/test_harness", "model_gateway/integration", "model_gateway/benches", "crates/protocols", "crates/worker_core", "crates/worker", "crates/service_discovery", "crates/response_template", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
     "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/grand_central_perf", "crates/gateway_e2e", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
 resolver = "2"
 
@@ -10,7 +10,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 # Internal workspace crates
 openai-protocol = { version = "5.0.0", path = "crates/protocols" }
-smg-worker-types = { version = "0.1.0", path = "crates/worker_types" }
+smg-worker-core = { version = "0.1.0", path = "crates/worker_core" }
 smg-worker = { version = "0.4.0", path = "crates/worker" }
 smg-service-discovery = { version = "0.4.0", path = "crates/service_discovery" }
 smg-mm-rdma = { version = "0.1.3", path = "crates/mm_rdma" }

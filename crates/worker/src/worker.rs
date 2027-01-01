@@ -1,13 +1,13 @@
 //! Canonical worker types and identity.
 //!
-//! Pure wire types are defined in [`smg_worker_types::worker`] and re-exported here alongside the
+//! Pure wire types are defined in [`smg_worker_core::worker`] and re-exported here alongside the
 //! engine transport dial types (`EngineDial`, `GrpcSendPolicy`, `EngineConnectError`).
 
 use std::sync::Arc;
 
-use smg_worker_types::identity::key_check::{header_rejects, REDACTED_API_KEY};
+use smg_worker_core::identity::key_check::{header_rejects, REDACTED_API_KEY};
 #[doc(inline)]
-pub use smg_worker_types::worker::*;
+pub use smg_worker_core::worker::*;
 
 /// A retained channel must still have permission to send when it is ready.
 pub trait GrpcSendPolicy: Send + Sync {

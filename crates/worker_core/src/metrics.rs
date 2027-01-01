@@ -419,7 +419,7 @@ pub mod handles {
             assert_eq!(used, [70, 70, 71, 70, 71]);
         }
 
-        /// Run `cargo test -p smg-worker-types --features metrics one_model_lookup`.
+        /// Run `cargo test -p smg-worker-core --features metrics one_model_lookup`.
         #[test]
         fn one_model_lookup_requires_equal_length_and_matching_bytes() {
             for len in 0..=70 {

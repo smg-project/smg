@@ -2,7 +2,7 @@
 //! decode form one pipeline.
 
 #[doc(inline)]
-pub use smg_worker_types::pd::prepared_input::*;
+pub use smg_worker_core::pd::prepared_input::*;
 
 #[cfg(feature = "runtime")]
 use crate::{identity::basic::Worker, settings::PdPairingMode, worker::WorkerType};

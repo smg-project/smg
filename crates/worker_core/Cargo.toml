@@ -1,5 +1,5 @@
 [package]
-name = "smg-worker-types"
+name = "smg-worker-core"
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
@@ -14,7 +14,7 @@ categories = ["data-structures"]
 exclude = ["tests/default_layer.rs"]
 
 [lib]
-name = "smg_worker_types"
+name = "smg_worker_core"
 
 [features]
 default = []

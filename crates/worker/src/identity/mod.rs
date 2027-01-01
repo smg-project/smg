@@ -3,7 +3,7 @@ pub mod basic;
 #[cfg(feature = "runtime")]
 pub mod builder;
 #[doc(inline)]
-pub use smg_worker_types::identity::{endpoint, sampling_defaults};
+pub use smg_worker_core::identity::{endpoint, sampling_defaults};
 #[cfg(feature = "runtime")]
 pub mod error;
 #[cfg(feature = "runtime")]

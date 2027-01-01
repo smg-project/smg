@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 #[doc(inline)]
-pub use smg_worker_types::inference_pool::*;
+pub use smg_worker_core::inference_pool::*;
 
 #[cfg(feature = "runtime")]
 use crate::{

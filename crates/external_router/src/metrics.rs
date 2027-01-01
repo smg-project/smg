@@ -3,7 +3,7 @@ use std::{borrow::Cow, sync::Arc, time::Duration};
 use http::StatusCode;
 use metrics::{counter, histogram};
 use once_cell::sync::Lazy;
-pub use smg_worker_types::metrics::{intern_model_label, BoundedLabels};
+pub use smg_worker_core::metrics::{intern_model_label, BoundedLabels};
 
 const MAX_TOOL_LABELS: usize = 1024;
 
@@ -26,8 +26,8 @@ pub const fn bool_to_static_str(b: bool) -> &'static str {
 }
 
 pub mod metrics_labels {
-    pub use smg_worker_types::metrics_labels::{CB_FAILURE, CB_SUCCESS, MODEL_OTHER};
-    use smg_worker_types::worker::{ConnectionMode, WorkerType};
+    pub use smg_worker_core::metrics_labels::{CB_FAILURE, CB_SUCCESS, MODEL_OTHER};
+    use smg_worker_core::worker::{ConnectionMode, WorkerType};
 
     pub const ROUTER_OPENAI: &str = "openai";
     pub const ROUTER_HTTP: &str = "http";
@@ -217,7 +217,7 @@ pub mod handles {
 
     use metrics::{Counter, Histogram};
     use rustc_hash::FxHashMap;
-    pub use smg_worker_types::metrics::handles::{
+    pub use smg_worker_core::metrics::handles::{
         force_on_this_thread, is_sentinel, keep_handles, kept, nested, recorder_installed,
         with_handle, with_model_handle, ByLabels, MAX_KEPT_PER_MAP,
     };

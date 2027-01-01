@@ -2,7 +2,7 @@
 //! model card a worker serves, and the entry a card becomes in a model listing.
 
 #[doc(inline)]
-pub use smg_worker_types::{
+pub use smg_worker_core::{
     metrics_labels, model_card, model_type, models, realtime, UNKNOWN_MODEL_ID,
 };
 

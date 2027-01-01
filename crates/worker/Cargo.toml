@@ -22,10 +22,10 @@ name = "smg_worker"
 [features]
 default = []
 # The HTTP responses of the worker's admin types.
-axum = ["dep:axum", "smg-worker-types/axum"]
+axum = ["dep:axum", "smg-worker-core/axum"]
 # The mechanism the worker's metric writers share with a host's: the bounded
 # label set, the model labels' one set and the handles a record keeps.
-metrics = ["smg-worker-types/metrics"]
+metrics = ["smg-worker-core/metrics"]
 # The messages every engine's gRPC service shares, generated from
 # `proto/common.proto` into the module `common_proto`. The build then runs
 # `protoc`.
@@ -101,7 +101,7 @@ rustc-hash = { version = "2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde = { workspace = true, features = ["derive", "rc"], optional = true }
 serde_json = { workspace = true, features = ["preserve_order"], optional = true }
-smg-worker-types.workspace = true
+smg-worker-core.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tonic = { workspace = true, optional = true }
@@ -121,7 +121,7 @@ http.workspace = true
 openssl = "0.10.81"
 schemars.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-smg-worker-types = { workspace = true, features = ["test-util"] }
+smg-worker-core = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # The test support's scripted engine, in a test build that asks no `test-util`.

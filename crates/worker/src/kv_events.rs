@@ -1,7 +1,7 @@
 //! The KV cache events a worker's engine pushes, on their way to a host's sink.
 
 #[doc(inline)]
-pub use smg_worker_types::kv_events::FLOW_CONTROL_LAG;
+pub use smg_worker_core::kv_events::FLOW_CONTROL_LAG;
 
 #[cfg(feature = "runtime")]
 pub mod apply;

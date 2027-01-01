@@ -1085,7 +1085,7 @@ jobs:
               - '.config/nextest.toml'
               - 'crates/tokenizer/**'
               - 'crates/protocols/**'
-              - 'crates/worker_types/**'
+              - 'crates/worker_core/**'
             rust-multimodal:
               - *rust-infra
               - '.config/nextest.toml'
@@ -1096,7 +1096,7 @@ jobs:
               - 'crates/symphony/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
-              - 'crates/worker_types/**'
+              - 'crates/worker_core/**'
             rust-agentic:
               - *rust-infra
               - 'crates/data_connector/**'
@@ -1109,7 +1109,7 @@ jobs:
             rust-protocols:
               - *rust-infra
               - 'crates/protocols/**'
-              - 'crates/worker_types/**'
+              - 'crates/worker_core/**'
               - 'crates/worker/**'
               - 'crates/kv_index/**'
               - 'crates/workflow/**'
@@ -1143,7 +1143,7 @@ jobs:
               # Central's list of presets, which it reads from this file.
               - 'crates/grand_central/src/names.rs'
               - 'crates/protocols/**'
-              - 'crates/worker_types/**'
+              - 'crates/worker_core/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
               - 'crates/tokenizer/**'
@@ -1165,7 +1165,7 @@ jobs:
               - 'crates/engine_zmq_adapter/**'
               - 'crates/mock_worker/**'
               - 'crates/protocols/**'
-              - 'crates/worker_types/**'
+              - 'crates/worker_core/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
               - 'crates/tokenizer/**'

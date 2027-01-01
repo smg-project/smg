@@ -4794,7 +4794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "smg-worker-types",
+ "smg-worker-core",
  "tikv-jemallocator",
  "tokio",
  "tracing",
@@ -7421,7 +7421,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smg-mcp",
- "smg-worker-types",
+ "smg-worker-core",
  "str0m",
  "thiserror 2.0.21",
  "tokio",
@@ -7940,7 +7940,7 @@ dependencies = [
  "schemars 1.2.2",
  "serde",
  "serde_json",
- "smg-worker-types",
+ "smg-worker-core",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -7955,7 +7955,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "smg-worker-types"
+name = "smg-worker-core"
 version = "0.1.0"
 dependencies = [
  "axum",

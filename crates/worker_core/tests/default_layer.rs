@@ -6,7 +6,7 @@ use std::{
 
 use serde_json::{json, Value};
 
-const THIS_CRATE: &str = "smg-worker-types";
+const THIS_CRATE: &str = "smg-worker-core";
 const PROTOCOL_CRATE: &str = "openai-protocol";
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
@@ -103,7 +103,7 @@ fn chain_from(
 ) -> Outcome<Option<Vec<String>>> {
     let this = members
         .get(THIS_CRATE)
-        .ok_or("the workspace has no smg-worker-types")?;
+        .ok_or("the workspace has no smg-worker-core")?;
     if !members.contains_key(PROTOCOL_CRATE) {
         return Err("the workspace has no openai-protocol".into());
     }
@@ -148,7 +148,7 @@ fn the_default_feature_set_is_empty_and_its_layer_is_six_crates() -> Outcome<()>
     assert_eq!(this_package(&metadata)?["features"]["default"], json!([]));
     let mut layer = members(&metadata)?
         .remove(THIS_CRATE)
-        .ok_or("the workspace has no smg-worker-types")?
+        .ok_or("the workspace has no smg-worker-core")?
         .default_layer;
     layer.sort();
     assert_eq!(

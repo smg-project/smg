@@ -164,16 +164,16 @@ impl DecodingLabels {
 }
 
 #[cfg(feature = "workflow")]
-pub(crate) use smg_worker_types::identity::key_check::KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS;
-pub(crate) use smg_worker_types::identity::key_check::{
+pub(crate) use smg_worker_core::identity::key_check::KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS;
+pub(crate) use smg_worker_core::identity::key_check::{
     check_grpc_tls_match, check_worker_key_with_tls, WorkerKeyCheck, UNSENT_KEY,
 };
 #[doc(inline)]
-pub use smg_worker_types::identity::key_check::{
+pub use smg_worker_core::identity::key_check::{
     check_worker_key, KEYED_GRPC_NEEDS_EXPLICIT_URL, KEYED_GRPC_NEEDS_TLS,
 };
 #[cfg(any(feature = "workflow", test))]
-pub(crate) use smg_worker_types::identity::key_check::{
+pub(crate) use smg_worker_core::identity::key_check::{
     KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_TLS_DOWNGRADE,
 };
 
