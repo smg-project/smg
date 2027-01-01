@@ -586,7 +586,7 @@ It builds the protocol and the clients, and no part of the controller.
 
 **The stock gateway.**
 
-- `--grand-central` takes `on` or `off`, and its default is `off`.
+- `--grand-central` takes `on` or `off`, and its default is `on`.
 
 - `--grand-central-address` takes one `HOST:PORT` or a comma-separated list for [several replicas](run-as-a-service.md#6-run-more-than-one-controller) and has no default.
 
