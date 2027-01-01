@@ -3,8 +3,8 @@ use mock_worker::{engine::Engine, kv_zmq::Wire};
 use super::harness::{on_both_wires, Bed, Setup};
 
 /// Clears the engine's cache and serves two prompts, whose blocks are then all there is anywhere.
-/// Known gap: standalone gateway `RankState::admit` (`recovery.rs:109-147`) still retains
-/// `degraded = true` after an in-order clear, unlike Grand Central (`#14630`, `kv_cursor.rs:77`).
+/// Known gap: the in-order arm of the gateway's `RankState::admit` leaves `degraded` set after a
+/// clear, where Grand Central's `RankCursor::admit_clear` lifts it.
 async fn assert_a_clear_repairs(bed: &mut Bed) {
     bed.engine.reset();
     bed.serve(2).await;

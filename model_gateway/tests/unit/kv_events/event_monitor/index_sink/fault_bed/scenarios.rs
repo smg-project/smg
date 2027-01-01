@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use super::{
-    super::connection_reset::TestHost,
+    super::{connection_reset::TestHost, series_value},
     harness::{answer, engine_params, prompt, BLOCK, LIMIT, TOPIC},
     transport_faults::{
         assert_clears_on_heal, assert_goes_stale, indexed, long_query, on, score, watch_liveness,
@@ -456,6 +456,21 @@ async fn policy_rides_out(cut: impl Fn(&Line), outage: Duration) {
             monitor.on_worker_added(worker, kind).await;
         }
         index_catches_up(site, &monitor).await;
+        let metrics = Arc::clone(&site.metrics);
+        let loads_batches = |disposition: &str| {
+            series_value(
+                &metrics,
+                "smg_kv_event_batches_total",
+                &["grpc://loads:9000", disposition],
+            )
+            .unwrap_or(0.0)
+        };
+        until("the load-only worker's first record", || {
+            loads_batches("load_only") >= 1.0
+        })
+        .await;
+        let loads_before = loads_batches("load_only");
+        assert_eq!(loads_batches("not_indexed"), 0.0);
 
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,
@@ -497,6 +512,8 @@ async fn policy_rides_out(cut: impl Fn(&Line), outage: Duration) {
             assert_clears_on_heal(&events),
             assert_clears_on_heal(&loads)
         );
+        assert!(loads_batches("load_only") > loads_before);
+        assert_eq!(loads_batches("not_indexed"), 0.0);
         index_catches_up(site, &monitor).await;
         site.assert_index(&monitor.get_indexer("events").expect("an index"));
         assert_eq!(by_events.pick(&policy, 17), 0);
@@ -526,7 +543,7 @@ async fn every_routing_index_rides_out_a_silent_stream() {
     policy_rides_out(silence, Duration::from_secs(30)).await;
 }
 
-/// Waits on the real clock until `done`.
+/// Waits until `done`.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let waited = async {
         while !done() {
@@ -538,6 +555,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// One answer of `rank` for `tokens`, through the servicer.
 async fn generate(client: &VllmEngineClient, rank: i32, id: String, tokens: Vec<u32>) {
+    let prompt_tokens = u32::try_from(tokens.len()).expect("a prompt length");
     let request = GenerateRequest {
         request_id: id,
         input: Some(Input::Tokenized(TokenizedInput {
@@ -553,12 +571,18 @@ async fn generate(client: &VllmEngineClient, rank: i32, id: String, tokens: Vec<
         ..GenerateRequest::default()
     };
     let mut answer = client.generate(request).await.expect("an answer");
-    let mut complete = false;
+    let mut complete = None;
     while let Some(part) = answer.next().await {
         let part = part.expect("a part of the answer").response;
-        complete |= matches!(part, Some(generate_response::Response::Complete(_)));
+        if let Some(generate_response::Response::Complete(done)) = part {
+            complete = Some(done);
+        }
     }
-    assert!(complete, "the answer ends with its last token");
+    let complete = complete.expect("the answer ends with its last token");
+    assert_eq!(complete.finish_reason, "length");
+    assert_eq!(complete.prompt_tokens, prompt_tokens);
+    assert_eq!(complete.completion_tokens, 1);
+    answer.mark_completed();
 }
 
 #[tokio::test]

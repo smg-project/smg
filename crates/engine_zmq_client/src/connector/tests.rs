@@ -284,6 +284,105 @@ async fn last_output_at_follows_the_engines_batches_and_not_the_dispatches() {
 }
 
 #[tokio::test]
+async fn control_only_frames_do_not_advance_last_scheduler_output_at() {
+    let (client, mut engine, _ns) = connect().await;
+    let engine_id = engines_id(&client, 0);
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "nothing received yet"
+    );
+
+    let (ok_reply, ()) = tokio::join!(
+        client.call_utility(&engine_id, "get_supported_tasks", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(
+                    0,
+                    call.call_id,
+                    Ok(OpaqueValue::Array(vec![OpaqueValue::from("embed")])),
+                )
+                .await
+                .unwrap();
+        }
+    );
+    assert!(ok_reply.is_ok());
+    assert!(
+        client.last_output_at().is_some(),
+        "last_output_at still tracks any decoded frame"
+    );
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "a utility reply is not a scheduler output"
+    );
+
+    let (err_reply, ()) = tokio::join!(
+        client.call_utility(&engine_id, "get_supported_tasks", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(0, call.call_id, Err("runner wedged".to_string()))
+                .await
+                .unwrap();
+        }
+    );
+    assert!(err_reply.is_err());
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "a failed utility reply is not a scheduler output"
+    );
+
+    engine
+        .send_output(wave_control(0, DpControlMessage::WaveComplete(1)))
+        .await
+        .unwrap();
+    // Follow the wave notice with a utility round-trip to flush the dispatcher's output queue.
+    let (flushed, ()) = tokio::join!(
+        client.call_utility(&engine_id, "is_sleeping", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(0, call.call_id, Ok(OpaqueValue::from(false)))
+                .await
+                .unwrap();
+        }
+    );
+    assert!(flushed.is_ok());
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "a DP wave control notice is not a scheduler output"
+    );
+
+    let stats_only = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&stats_only).unwrap())])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while client.last_scheduler_output_at().is_none() {
+        assert!(Instant::now() < deadline, "scheduler step never arrived");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn an_outputs_less_batch_without_a_load_tail_is_an_output_and_no_step_report() {
     use crate::protocol::sglang::{output::BatchTokenIDSlimOutput, SglangProtocol};
     let (client, mut engine, _ns) = connect_wire::<SglangProtocol>().await;
@@ -6769,6 +6868,99 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
         "reader must validate the intermediate writer generation before writer finishes"
     );
     assert!(validated > 0);
+}
+
+#[tokio::test]
+async fn deferred_waiting_excluded_from_exposed_waiting_but_blocks_false_idle_and_guides_dp() {
+    let (client, mut engines, _ns) = connect_ranks(2, false).await;
+
+    let initial_idle = send_idle_kv(&mut engines[0], &client, 0.25).await;
+    assert_eq!(initial_idle.active_kv_usage, Some(0.0));
+
+    let load = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                num_skipped_waiting_reqs: 2,
+                kv_cache_usage: 0.625,
+            }),
+            ..Default::default()
+        },
+        0.625,
+    )
+    .await;
+    assert_eq!(load.num_waiting, 0);
+    assert_eq!(load.num_skipped_waiting, 2);
+    assert!(
+        client.inner.routing.lock().ranks[&0].idle == Idle::Unknown,
+        "deferred waiting requests must clear confirmed idle"
+    );
+    assert_eq!(
+        load.active_kv_usage,
+        Some(0.625),
+        "deferred waiting requests must clear confirmed idle and preserve measured active KV"
+    );
+
+    // Rank 0 scores 2 + 2*6*(0.625 - 0.5) = 3.5; rank 1 scores 3.0, so score (not scan order) picks rank 1.
+    send_batch_and_wait_kv(
+        &mut engines[1],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 3,
+                num_waiting_reqs: 0,
+                num_skipped_waiting_reqs: 0,
+                kv_cache_usage: 0.625,
+            }),
+            ..Default::default()
+        },
+        0.625,
+    )
+    .await;
+    let mut stream = unpinned_request_lands_on(&client, &mut engines[1], "unpinned").await;
+
+    let finish_outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 1,
+        outputs: vec![EngineCoreOutput {
+            request_id: "unpinned".into(),
+            new_token_ids: vec![7],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            num_skipped_waiting_reqs: 4,
+            kv_cache_usage: 0.42,
+        }),
+        finished_requests: Some(std::collections::BTreeSet::from(["unpinned".to_string()])),
+        ..Default::default()
+    });
+    engines[1]
+        .send_output(vec![Bytes::from(encode_msgpack(&finish_outputs).unwrap())])
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+    let finished = client.engine_load(1).expect("rank 1 load stored");
+    assert_eq!(
+        (
+            finished.num_running,
+            finished.num_waiting,
+            finished.num_skipped_waiting,
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(finished.active_kv_usage, Some(0.0));
+
+    let drained = send_idle_kv(&mut engines[0], &client, 0.31).await;
+    assert_eq!(drained.num_waiting, 0);
+    assert_eq!(drained.num_skipped_waiting, 0);
+    assert_eq!(drained.active_kv_usage, Some(0.0));
 }
 
 #[tokio::test]

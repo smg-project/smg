@@ -16,7 +16,7 @@ use engine_servicer::{
     FrameMessage, KvEventRelay, LoadSource, RelayConfig, ReplayFrameStream, SubFrameStream,
     ZmqFrameTransport,
 };
-use futures::{future::BoxFuture, Stream, StreamExt};
+use futures::{future::BoxFuture, stream, Stream, StreamExt};
 use kv_index::{compute_request_content_hashes, request_prefix_hashes};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use mock_worker::{
@@ -52,7 +52,7 @@ use tokio::{
     io::DuplexStream,
     sync::{mpsc, oneshot, watch, Notify},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
@@ -262,7 +262,59 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 /// Holds the relay weakly: a relay that is dropped ends the streams it serves.
 struct RelayService {
     relay: Weak<KvEventRelay>,
+    ranks: u32,
+    closed: watch::Receiver<bool>,
+    cadence: (Duration, Duration),
     snapshot_cuts: Arc<AtomicUsize>,
+}
+
+/// Streams sequence-zero load records and idle heartbeats until the relay stops.
+fn load_records(
+    relay: Weak<KvEventRelay>,
+    ranks: u32,
+    closed: watch::Receiver<bool>,
+    (interval, backoff): (Duration, Duration),
+) -> BoxStream<common::KvEventBatch> {
+    let state = (relay, closed, 0_u32, 0_u64, 0_u32);
+    Box::pin(stream::unfold(
+        state,
+        move |(relay, mut closed, mut rank, mut sample, mut beats)| async move {
+            if rank == 0 && beats > 0 {
+                let wait = if beats > 2 { backoff } else { interval };
+                tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|done| *done) => return None,
+                    () = sleep(wait) => {}
+                }
+            }
+            if ranks == 0 || *closed.borrow() || relay.upgrade().is_none() {
+                return None;
+            }
+            sample += 1;
+            let dp_rank = i32::try_from(rank).expect("a rank");
+            let batch = common::KvEventBatch {
+                sequence_number: 0,
+                timestamp: 0.0,
+                events: Vec::new(),
+                dp_rank: Some(dp_rank),
+                snapshot: None,
+                load: Some(common::EngineLoad {
+                    dp_rank_count: Some(ranks),
+                    load_only: true,
+                    sample,
+                    ..Default::default()
+                }),
+                publisher_incarnation: 0,
+                replayed: false,
+            };
+            rank += 1;
+            if rank == ranks {
+                rank = 0;
+                beats = beats.saturating_add(1);
+            }
+            Some((Ok(batch), (relay, closed, rank, sample, beats)))
+        },
+    ))
 }
 
 /// Ends the stream after the first chunk of a snapshot, as long as there are `cuts` left.
@@ -302,7 +354,17 @@ impl VllmEngine for RelayService {
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
         let relay = self.relay.upgrade();
         let relay = relay.ok_or_else(|| Status::unavailable("the relay is gone"))?;
-        let stream = relay.subscribe(request.into_inner())?;
+        let request = request.into_inner();
+        if request.loads_only {
+            let stream = load_records(
+                Arc::downgrade(&relay),
+                self.ranks,
+                self.closed.clone(),
+                self.cadence,
+            );
+            return Ok(Response::new(stream));
+        }
+        let stream = relay.subscribe(request)?;
         let cuts = Arc::clone(&self.snapshot_cuts);
         Ok(Response::new(cut_snapshot(stream, cuts)))
     }
@@ -435,6 +497,7 @@ pub(super) struct RelayServer {
     pub(super) relay: Arc<KvEventRelay>,
     /// How many snapshots from now on the server ends after their first chunk.
     pub(super) snapshot_cuts: Arc<AtomicUsize>,
+    closed: watch::Sender<bool>,
     shutdown: oneshot::Sender<()>,
     served: JoinSet<Result<(), tonic::transport::Error>>,
 }
@@ -461,16 +524,21 @@ impl RelayServer {
         address: &Address,
     ) -> Self {
         let ranks = u32::try_from(config.sources.len()).expect("a rank count");
+        let cadence = (config.heartbeat_interval, config.heartbeat_backoff);
         let relay = KvEventRelay::with_transport(config, live_batches, transport);
         assert!(relay.set_load_source(Arc::new(IdleLoads(ranks))));
         relay.start();
 
         let (listener, incoming) = mpsc::unbounded_channel();
         *address.0.lock() = Some(listener);
+        let (closed, closed_rx) = watch::channel(false);
         let (shutdown, stopping) = oneshot::channel::<()>();
         let snapshot_cuts = Arc::<AtomicUsize>::default();
         let service = VllmEngineServer::new(RelayService {
             relay: Arc::downgrade(&relay),
+            ranks,
+            closed: closed_rx,
+            cadence,
             snapshot_cuts: Arc::clone(&snapshot_cuts),
         });
         let mut served = JoinSet::new();
@@ -484,6 +552,7 @@ impl RelayServer {
         Self {
             relay,
             snapshot_cuts,
+            closed,
             shutdown,
             served,
         }
@@ -491,6 +560,7 @@ impl RelayServer {
 
     async fn stop(mut self, address: &Address) {
         *address.0.lock() = None;
+        self.closed.send_replace(true);
         drop(self.relay);
         let _ = self.shutdown.send(());
         let ended = timeout(LIMIT, self.served.join_next()).await;

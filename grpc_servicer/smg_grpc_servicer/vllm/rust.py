@@ -1203,6 +1203,13 @@ def launch_engine_cores(
     engine_args = AsyncEngineArgs.from_cli_args(ns)
     vllm_config = _headless_config(engine_args) if config is None else config
     view = EngineConfigView(vllm_config)
+    collect_stats = bool(view.collect_stats(not getattr(engine_args, "disable_log_stats", False)))
+    if not collect_stats:
+        logger.warning(
+            "--disable-log-stats disables vLLM engine scheduler stats: GetLoads and "
+            "SubscribeKvEvents will omit running/waiting/KV load reports, step-reporting "
+            "wedge detection is off, and prefill_throughput falls back to servicer PrefillProbe"
+        )
     parallel = view.parallel
     if parallel.node_rank_within_dp > 0 or parallel.data_parallel_backend == "ray":
         logger.info(
@@ -1240,7 +1247,7 @@ def launch_engine_cores(
         local_client=False,
         handshake_address=get_tcp_uri(launch.master_ip, launch.rpc_port),
         executor_class=Executor.get_class(vllm_config),
-        **{stats_keyword: view.collect_stats(not engine_args.disable_log_stats)},
+        **{stats_keyword: collect_stats},
     )
     # The engine's own request-drain budget bounds the shutdown when one is
     # configured; otherwise the manager's best-effort grace applies.

@@ -34,13 +34,17 @@ use smg_worker::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+    sync::Notify,
     task::JoinSet,
     time::{sleep, timeout, Instant},
 };
 use tonic::Status;
 
 use super::{
-    super::{connection_reset::TestHost, series_value},
+    super::{
+        connection_reset::{wait_for, TestHost},
+        series_value,
+    },
     harness::{answer, engine_params, prompt, Address, FrameHub, RelayServer, BLOCK, LIMIT, TOPIC},
 };
 use crate::{kv_events::index_backend::KvIndex, routers::grpc::backend_client::BasicWorkerBuilder};
@@ -74,6 +78,7 @@ struct LineState {
 pub(super) struct Line {
     state: Mutex<LineState>,
     dials: AtomicUsize,
+    dialed: Notify,
 }
 
 impl Line {
@@ -95,7 +100,7 @@ impl Line {
         read(&state)
     }
 
-    /// Nothing passes either way and no dial is answered, but no side is told.
+    /// Holds reads, writes, and dials until healed; the server sees EOF only if the client drops.
     pub(super) fn partition(&self) {
         self.change(|state| {
             state.requests_held = true;
@@ -126,6 +131,7 @@ impl Line {
 
     async fn dial(self: Arc<Self>, address: Address) -> io::Result<LineIo> {
         self.dials.fetch_add(1, Ordering::Relaxed);
+        self.dialed.notify_waiters();
         let resets = poll_fn(|cx| {
             self.watch(cx, |state| {
                 if state.requests_held {
@@ -349,7 +355,7 @@ pub(super) struct Site {
     hubs: Arc<RankHubs>,
     address: Address,
     relay: RelayServer,
-    metrics: Arc<PrometheusHandle>,
+    pub(super) metrics: Arc<PrometheusHandle>,
 }
 
 impl Site {
@@ -483,13 +489,12 @@ impl Site {
 
     /// Waits until the gateway has applied every rank's last batch.
     pub(super) async fn settle(&self, gateway: &Gateway) {
-        let incarnation = self.relay.relay.incarnation();
         for (rank, sequence) in (0..).zip(self.ranks.iter().map(Rank::last_sequence)) {
             let what = format!("{} at sequence {sequence} of rank {rank}", gateway.url);
             let there = |host: &TestHost| {
                 host.cursor(rank).is_some_and(|cursor| {
                     cursor.applied == sequence
-                        && cursor.publisher_incarnation == incarnation
+                        && cursor.publisher_incarnation == self.relay.relay.incarnation()
                         && !cursor.replay_pending
                 })
             };
@@ -632,8 +637,8 @@ pub(super) async fn assert_clears_on_heal(worker: &Arc<dyn Worker>) {
     );
 }
 
-/// Runs `script` on a new site whose ranks have evicted and a gateway that equals them, and then
-/// checks that the worker's removal frees every block.
+/// Runs `script` on a new site whose ranks have each served twelve prompts and a gateway that
+/// equals them, and then checks that the worker's removal frees every block.
 pub(super) async fn on(layout: Layout, script: impl AsyncFn(&mut Site, &Gateway)) {
     let recorder = PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
@@ -658,11 +663,17 @@ async fn a_reset_connection_is_replaced_and_nothing_is_missed() {
         on(layout, async |site, gateway| {
             let before = site.lookups(gateway.index());
             let (dials, refused) = (gateway.line.dials(), site.relay_counts().out_of_range);
+            gateway.line.partition();
             gateway.line.reset();
+            wait_for(&gateway.line.dialed, LIMIT, "redial after reset", || {
+                gateway.line.dials() > dials
+            })
+            .await;
             assert_eq!(site.lookups(gateway.index()), before);
             for rank in 0..ranks {
                 site.serve(rank, 3).await;
             }
+            gateway.line.heal();
             site.settle(gateway).await;
             site.assert_exact(gateway);
             assert_eq!(gateway.line.dials(), dials + 1);

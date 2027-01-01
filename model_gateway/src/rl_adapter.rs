@@ -188,6 +188,16 @@ impl RlControlCalls for EngineConnectionControl {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure> {
+        self.call_ranks(method, body, timeout, &mut None).await
+    }
+
+    async fn call_ranks(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
+    ) -> Result<Vec<RankReply>, CallFailure> {
         let client = get_backend_client(self.worker.as_ref())
             .await
             .map_err(|e| CallFailure::Failed(format!("the engine is not connected: {e}")))?
@@ -199,7 +209,7 @@ impl RlControlCalls for EngineConnectionControl {
                 "the worker is not a direct-ZMQ worker".to_string(),
             ));
         };
-        match client.rl_control_call(method, body, timeout).await {
+        match client.rl_control_ranks(method, body, timeout, ok).await {
             Ok(replies) => Ok(replies
                 .into_iter()
                 .map(|(success, message)| RankReply { success, message })
