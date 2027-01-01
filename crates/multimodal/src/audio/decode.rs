@@ -1224,14 +1224,21 @@ fn audio_decode_backend_override() -> Option<&'static str> {
         .as_deref()
 }
 
+fn parse_audio_process_timeout(value: &str) -> Duration {
+    value
+        .parse::<f64>()
+        .ok()
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or(DEFAULT_AUDIO_PROCESS_TIMEOUT)
+}
+
 fn audio_process_timeout() -> Duration {
     *AUDIO_PROCESS_TIMEOUT.get_or_init(|| {
         std::env::var("SMG_AUDIO_PROCESS_TIMEOUT_SECS")
             .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(Duration::from_secs_f64)
-            .unwrap_or(DEFAULT_AUDIO_PROCESS_TIMEOUT)
+            .as_deref()
+            .map_or(DEFAULT_AUDIO_PROCESS_TIMEOUT, parse_audio_process_timeout)
     })
 }
 
@@ -3412,5 +3419,40 @@ mod tests {
             if expect_avx2 { calls } else { 0 },
             "AVX2 road dispatch count mismatch"
         );
+    }
+
+    #[test]
+    fn parse_audio_process_timeout_falls_back_on_overflow_and_non_positive_values() {
+        for raw in [
+            "1e30",
+            "1e308",
+            "18446744073709551616",
+            "NaN",
+            "inf",
+            "+inf",
+            "-inf",
+            "-1.0",
+            "0",
+            "0.0",
+            "-0.0",
+            "1e-12",
+            "",
+            "abc",
+        ] {
+            assert_eq!(
+                parse_audio_process_timeout(raw),
+                DEFAULT_AUDIO_PROCESS_TIMEOUT,
+                "{raw:?}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("1e-9", Duration::from_nanos(1)),
+            ("1.5", Duration::from_millis(1_500)),
+            ("30", Duration::from_secs(30)),
+            ("45.25", Duration::from_millis(45_250)),
+        ] {
+            assert_eq!(parse_audio_process_timeout(raw), expected, "{raw:?}");
+        }
     }
 }
