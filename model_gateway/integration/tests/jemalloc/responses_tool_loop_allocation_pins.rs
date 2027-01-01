@@ -1,9 +1,3 @@
-#![cfg(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-))]
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{body::to_bytes, http::StatusCode};
@@ -22,8 +16,6 @@ use smg_test_harness::{
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 use tokio::{net::TcpListener, time::timeout};
-
-smg::stock_allocator!();
 
 const MODEL: &str = "responses-tool-loop-pins-model";
 

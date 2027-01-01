@@ -279,6 +279,7 @@ pub(crate) struct ZmqConnectionMeta {
     xgrammar_before_0_2_7: bool,
     vocab_bounds: OnceLock<VocabBounds>,
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
+    remote_kv_charge_tail: OnceLock<Option<u64>>,
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
     engine_truncates_long_prompts: OnceLock<()>,
     engine_places_by_rendezvous_room: OnceLock<()>,
@@ -828,6 +829,7 @@ impl ZmqEngineClient {
                 xgrammar_before_0_2_7,
                 vocab_bounds: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
+                remote_kv_charge_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
                 engine_truncates_long_prompts: OnceLock::new(),
                 engine_places_by_rendezvous_room: OnceLock::new(),
@@ -961,9 +963,12 @@ impl ZmqEngineClient {
         self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
-    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim changing nothing:
-    /// the tail is never assumed to be one token.
+    /// Records KV-transfer pull capability and tail for prefill accounting (uncalled: 1-token
+    /// pull on `do_remote_prefill`); a zero `local_tail` leaves prompt token-id bounds unloosened.
     pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
+        let charge = crate::vllm::may_pull_remote_prefill(kv_connector, kv_role)
+            .then_some(u64::from(local_tail.max(1)));
+        let _ = self.meta.remote_kv_charge_tail.set(charge);
         let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
             return;
         };
@@ -1277,10 +1282,11 @@ impl ZmqEngineClient {
         // After the media translation: an SHM payload must be read (and so unlinked) even when the
         // request is then refused, and the translation says which positions the media fills.
         let embed_positions = std::mem::take(&mut media.embed_positions);
+        let remote_prefill = crate::vllm::consumes_remote_prefill(&req);
+        let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
         let bounds = self.vocab_bounds();
         if let Some(bounds) = bounds {
-            let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
-            validate_token_ids(&req, &embed_positions, bounds, handoff_tail)
+            validate_token_ids(&req, &embed_positions, bounds, handoff_tail, remote_prefill)
                 .map_err(tonic::Status::invalid_argument)?;
         }
         drop(embed_positions);
@@ -1290,6 +1296,15 @@ impl ZmqEngineClient {
             Some(bounds) => self.effective_eos().within_vocab(bounds.model),
             None => Cow::Borrowed(self.effective_eos()),
         };
+        let tail = self.meta.remote_kv_charge_tail.get().copied();
+        let pull_tail = tail.unwrap_or(Some(1)).filter(|_| remote_prefill);
+        let share_prefix = req
+            .sampling_params
+            .as_ref()
+            .is_none_or(|sp| sp.prompt_logprobs.is_none());
+        let multi_engine = client.engines().len() > 1;
+        let mut sibling_rank = None;
+        let mut charged_engines = Vec::new();
         let subs = fan_out_requests(req);
         let last = subs.len().saturating_sub(1);
         let mut media = Some(media);
@@ -1312,6 +1327,7 @@ impl ZmqEngineClient {
                 refuse_too_many_stop_token_ids(&sp.stop_token_ids, max)
                     .map_err(tonic::Status::invalid_argument)?;
             }
+            request.data_parallel_rank = request.data_parallel_rank.or(sibling_rank);
             request.trace_headers.clone_from(&trace_headers);
             let sampling = request.sampling_params.as_ref();
             let top_logprobs = ranked_candidate_count(sampling.and_then(|sp| sp.logprobs));
@@ -1320,12 +1336,31 @@ impl ZmqEngineClient {
             let prompt_token_ids = request.prompt_token_ids.as_deref().unwrap_or_default();
             let first_prompt_token = prompt_token_ids.first().copied();
             let prompt_tokens = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
+            let len = prompt_token_ids.len() as u64;
+            let prefill = |engine: &_| {
+                Some(if let (0, Some(tail)) = (index, pull_tail) {
+                    len.min(tail)
+                } else if index > 0
+                    && share_prefix
+                    && (!multi_engine || charged_engines.contains(engine))
+                {
+                    0
+                } else {
+                    len
+                })
+            };
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
             let stream = client
-                .submit_with_aux_at_send(request, aux_frames, &mut *at_send)
+                .submit_with_prefill_tokens(request, aux_frames, prefill, &mut *at_send)
                 .await
                 .map_err(zmq_status)?;
+            if index < last && multi_engine && share_prefix {
+                sibling_rank = sibling_rank.or_else(|| stream.engine_index());
+                if !charged_engines.contains(stream.engine_id()) {
+                    charged_engines.push(stream.engine_id().clone());
+                }
+            }
             streams.push(VllmGenerateStream::new(
                 stream,
                 index as u32,
@@ -7050,5 +7085,483 @@ mod tests {
                 other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_decode_charges_local_tail_and_keeps_true_prompt_tokens() {
+        use std::collections::BTreeSet;
+
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+        };
+        use futures::StreamExt;
+
+        let make_req =
+            |id: &str, len: usize, kv_json: Option<&str>, prompt_logprobs: Option<i32>| {
+                vllm::GenerateRequest {
+                    request_id: id.to_string(),
+                    input: Some(vllm::generate_request::Input::Tokenized(
+                        vllm::TokenizedInput {
+                            original_text: String::new(),
+                            input_ids: vec![5; len],
+                        },
+                    )),
+                    kv_transfer_params_json: kv_json.map(str::to_string),
+                    sampling_params: Some(vllm::SamplingParams {
+                        max_tokens: Some(4),
+                        prompt_logprobs,
+                        ..Default::default()
+                    }),
+                    stream: true,
+                    ..Default::default()
+                }
+            };
+        let finish_id = |id: &str| {
+            let out = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.to_string().into(),
+                    new_token_ids: vec![7],
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    ..Default::default()
+                }],
+                finished_requests: Some(BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            });
+            vec![bytes::Bytes::from(encode_msgpack(&out).unwrap())]
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let mut regular = client
+            .generate_vllm_streams(make_req("plain", 500, None, None))
+            .await
+            .expect("plain");
+        assert_eq!(next_add(&mut engine).await.request_id, "plain");
+        assert_eq!(client.prefill_pending_tokens(), 500);
+        engine.send_output(finish_id("plain")).await.unwrap();
+        while let Some(item) = regular[0].next().await {
+            item.expect("plain item");
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        const DECODE: Option<&str> = Some(r#"{"do_remote_prefill":true}"#);
+        let mut dec = client
+            .generate_vllm_streams(make_req("dec-default", 500, DECODE, None))
+            .await
+            .expect("decode");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-default");
+        assert_eq!(client.prefill_pending_tokens(), 1);
+        engine.send_output(finish_id("dec-default")).await.unwrap();
+        let mut reported = Vec::new();
+        while let Some(item) = dec[0].next().await {
+            let resp = item.expect("decode item");
+            match resp.response {
+                Some(vllm::generate_response::Response::Chunk(c)) => {
+                    reported.push(c.prompt_tokens);
+                }
+                Some(vllm::generate_response::Response::Complete(c)) => {
+                    reported.push(c.prompt_tokens);
+                }
+                _ => {}
+            }
+        }
+        assert!(!reported.is_empty());
+        assert!(
+            reported.iter().all(|&tokens| tokens == 500),
+            "true prompt_tokens must be preserved on stream responses: {reported:?}"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        client.note_kv_transfer_config("NixlConnector", "kv_consumer", 3);
+        let dec_tail = client
+            .generate_vllm_streams(make_req("dec-tail3", 500, DECODE, None))
+            .await
+            .expect("decode tail 3");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-tail3");
+        assert_eq!(client.prefill_pending_tokens(), 3);
+        drop(dec_tail);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-tail3"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let dec_short = client
+            .generate_vllm_streams(make_req("dec-short", 2, DECODE, None))
+            .await
+            .expect("decode short");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-short");
+        assert_eq!(client.prefill_pending_tokens(), 2);
+        drop(dec_short);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-short"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let scored = client
+            .generate_vllm_streams(make_req("dec-scored", 500, DECODE, Some(0)))
+            .await
+            .expect("scored decode");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-scored");
+        assert_eq!(client.prefill_pending_tokens(), 500);
+        drop(scored);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-scored"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_fan_out_charges_prompt_once_and_clears_on_output_and_cancel() {
+        use std::collections::BTreeSet;
+
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+        };
+        use futures::StreamExt;
+
+        let fan_req = |id: &str, n: u32, kv_json: Option<&str>| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            kv_transfer_params_json: kv_json.map(str::to_string),
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let step_id = |id: &str, finish: Option<EngineCoreFinishReason>| {
+            let out = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.to_string().into(),
+                    new_token_ids: vec![9],
+                    finish_reason: finish,
+                    ..Default::default()
+                }],
+                finished_requests: finish.map(|_| BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            });
+            vec![bytes::Bytes::from(encode_msgpack(&out).unwrap())]
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let mut streams = client
+            .generate_vllm_streams(fan_req("fan-a", 4, None))
+            .await
+            .expect("fan-out");
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(next_add(&mut engine).await.request_id);
+        }
+        assert_eq!(ids, ["fan-a-0", "fan-a-1", "fan-a-2", "fan-a-3"]);
+        assert_eq!(client.prefill_pending_tokens(), 400);
+
+        engine.send_output(step_id("fan-a-2", None)).await.unwrap();
+        streams[2].next().await.expect("sub 2 chunk").unwrap();
+        assert_eq!(client.prefill_pending_tokens(), 400);
+
+        engine
+            .send_output(step_id("fan-a-0", Some(EngineCoreFinishReason::Stop)))
+            .await
+            .unwrap();
+        while let Some(item) = streams[0].next().await {
+            item.expect("sub 0");
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        for (i, id) in [(1, "fan-a-1"), (2, "fan-a-2"), (3, "fan-a-3")] {
+            engine
+                .send_output(step_id(id, Some(EngineCoreFinishReason::Stop)))
+                .await
+                .unwrap();
+            while let Some(item) = streams[i].next().await {
+                item.expect("sibling");
+            }
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let cancelled = client
+            .generate_vllm_streams(fan_req("fan-b", 4, None))
+            .await
+            .expect("fan-out cancel");
+        for _ in 0..4 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(cancelled);
+        client.flush_aborts().await;
+        let mut aborted = Vec::new();
+        while aborted.len() < 4 {
+            match engine.recv().await.unwrap() {
+                EngineInbound::Abort(ids) => aborted.extend(ids),
+                other => panic!("expected abort, got {other:?}"),
+            }
+        }
+        aborted.sort();
+        assert_eq!(aborted, ["fan-b-0", "fan-b-1", "fan-b-2", "fan-b-3"]);
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let pd_fan = client
+            .generate_vllm_streams(fan_req("fan-pd", 2, Some(r#"{"do_remote_prefill":true}"#)))
+            .await
+            .expect("fan-out with do_remote_prefill");
+        for _ in 0..2 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(pd_fan);
+        client.flush_aborts().await;
+        let mut aborted = Vec::new();
+        while aborted.len() < 2 {
+            match engine.recv().await.unwrap() {
+                EngineInbound::Abort(ids) => aborted.extend(ids),
+                other => panic!("expected abort, got {other:?}"),
+            }
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let mut scored_req = fan_req("fan-scored", 4, None);
+        scored_req.sampling_params.as_mut().unwrap().prompt_logprobs = Some(0);
+        let scored_fan = client
+            .generate_vllm_streams(scored_req)
+            .await
+            .expect("scored fan-out");
+        for _ in 0..4 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 1_600);
+        drop(scored_fan);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_non_pulling_engine_charges_full_prompt_on_remote_prefill_claim() {
+        let decode_req = |id: &str| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 500],
+                },
+            )),
+            kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        for (connector, role, tail, expected) in [
+            ("", "", 0, 500),
+            ("NixlConnector", "kv_producer", 1, 500),
+            ("OffloadingConnector", "kv_both", 1, 500),
+            ("MultiConnector", "kv_consumer", 0, 1),
+            ("MultiConnector", "kv_consumer", 3, 3),
+            ("NixlConnector", "kv_consumer", 0, 1),
+        ] {
+            let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+            client.note_kv_transfer_config(connector, role, tail);
+            let streams = client
+                .generate_vllm_streams(decode_req("dec"))
+                .await
+                .expect("submit");
+            assert_eq!(next_add(&mut engine).await.request_id, "dec");
+            assert_eq!(
+                client.prefill_pending_tokens(),
+                expected,
+                "connector={connector:?} role={role:?} tail={tail}"
+            );
+            drop(streams);
+            client.flush_aborts().await;
+            assert_eq!(client.prefill_pending_tokens(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_dp_fan_out_pins_siblings_to_child_zero_rank_and_handles_opaque_ranks() {
+        let fan_req = |id: &str, n: u32| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let streams = client
+            .generate_vllm_streams(fan_req("dp-fan", 4))
+            .await
+            .expect("indexed dp fan-out");
+        let target = streams[0].engine_id().engine_index().expect("indexed rank") as usize;
+        let other = 1 - target;
+        assert!(
+            streams
+                .iter()
+                .all(|s| s.engine_id() == streams[0].engine_id()),
+            "all fan-out siblings must pin to child 0's rank"
+        );
+        for i in 0..4 {
+            assert_eq!(
+                next_add(&mut engines[target]).await.request_id,
+                format!("dp-fan-{i}")
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), engines[other].recv())
+                .await
+                .is_err(),
+            "other DP rank must receive no fan-out sibling"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(streams);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        // Opaque (unindexed) ranks cannot be pinned via `data_parallel_rank`: siblings that
+        // spread across distinct engines each charge their own prompt.
+        let dir2 = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir2.path().join(name).display());
+        let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client_res, e0_res, e1_res) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &input,
+                &output,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-0"), default_ready_response()),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-1"), default_ready_response()),
+        );
+        let client = client_res.expect("opaque dp client");
+        let (mut e0, mut e1) = (e0_res.expect("e0"), e1_res.expect("e1"));
+        let streams = client
+            .generate_vllm_streams(fan_req("opaque-fan", 4))
+            .await
+            .expect("opaque dp fan-out");
+        let ((), ()) = tokio::join!(
+            async {
+                next_add(&mut e0).await;
+                next_add(&mut e0).await;
+            },
+            async {
+                next_add(&mut e1).await;
+                next_add(&mut e1).await;
+            },
+        );
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(streams);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_scored_dp_fan_out_spreads_unpinned_preserves_pin_and_charges_each_choice() {
+        let scored_req = |id: &str, n: u32, pin: Option<i32>| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            data_parallel_rank: pin,
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                prompt_logprobs: Some(0),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let [e0, e1] = engines.as_mut_slice() else {
+            panic!("expected 2 ranks");
+        };
+
+        let unpinned = client
+            .generate_vllm_streams(scored_req("scored-spread", 2, None))
+            .await
+            .expect("unpinned scored fan-out");
+        assert_ne!(
+            unpinned[0].engine_id(),
+            unpinned[1].engine_id(),
+            "unpinned scored fan-out must spread across idle DP ranks"
+        );
+        let (a0, a1) = tokio::join!(next_add(e0), next_add(e1));
+        assert_eq!(a0.data_parallel_rank, None);
+        assert_eq!(a1.data_parallel_rank, None);
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(unpinned);
+        client.flush_aborts().await;
+        let _ = tokio::join!(e0.recv(), e1.recv());
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let pinned = client
+            .generate_vllm_streams(scored_req("scored-pin", 2, Some(1)))
+            .await
+            .expect("pinned scored fan-out");
+        assert!(
+            pinned
+                .iter()
+                .all(|s| s.engine_id().engine_index() == Some(1)),
+            "explicit caller DP pin must be preserved on scored fan-out"
+        );
+        for i in 0..2 {
+            let add = next_add(e1).await;
+            assert_eq!(add.request_id, format!("scored-pin-{i}"));
+            assert_eq!(add.data_parallel_rank, Some(1));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), e0.recv())
+                .await
+                .is_err(),
+            "unselected DP rank must receive no pinned sibling"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(pinned);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
     }
 }
