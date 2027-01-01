@@ -1079,7 +1079,7 @@ With `view.priority` unwritten, the header is `x-smg-priority` and the default i
 The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
 With no `max_priority` anywhere, every value in the table can be claimed without writing `tenants`.
 To cap all tenants at a lower ceiling, write `tenants: { "*": { max_priority: 0 } }`, and give named tenants higher caps where needed.
-A named cap binds only requests that resolve to that tenant, so also set a `"*"` cap if a caller can drop its tenant identity.
+A named cap binds only requests of that tenant, so also set a `"*"` cap at or below it if a caller can drop its tenant identity.
 
 At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
 No request can claim those numbers.
