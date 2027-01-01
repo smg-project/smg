@@ -1585,6 +1585,65 @@ def test_nested_arg_lock_interrupt_after_acquire_releases_lock(monkeypatch):
     assert start_defaults.apply_start_defaults(args_b) == {"prefill_decode_interval": 2}
 
 
+def test_nested_arg_lock_interrupt_at_acquire_return_releases_lock(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    args_a = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    args_b = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    arg_lock_code = inspect.unwrap(start_defaults._arg_lock).__code__
+    triggered = False
+    acquired_before_raise = None
+    nested_lock = None
+
+    def profile(frame, event, arg):
+        nonlocal triggered, acquired_before_raise, nested_lock
+        slot = start_defaults._ARG_LOCKS.get(id(args_b))
+        # Where a pending SIGINT lands: after the nested acquire returns, before the store.
+        if (
+            event == "c_return"
+            and not triggered
+            and frame.f_code is arg_lock_code
+            and getattr(arg, "__name__", None) == "acquire"
+            and slot is not None
+            and getattr(arg, "__self__", None) is slot.lock
+        ):
+            triggered = True
+            acquired_before_raise = frame.f_locals.get("acquired")
+            nested_lock = slot.lock
+            raise KeyboardInterrupt
+
+    def validate_a() -> None:
+        prev_profile = sys.getprofile()
+        sys.setprofile(profile)
+        try:
+            start_defaults.apply_start_defaults(args_b)
+        finally:
+            sys.setprofile(prev_profile)
+
+    args_a.validate_prefill_delay = validate_a
+
+    with pytest.raises(KeyboardInterrupt):
+        start_defaults.apply_start_defaults(args_a)
+
+    assert triggered
+    assert acquired_before_raise is False
+    assert nested_lock is not None
+    try:
+        _assert_rlock_unowned(nested_lock)
+    finally:
+        with suppress(RuntimeError):
+            nested_lock.release()
+
+    assert args_a.prefill_decode_interval is None
+    assert args_b.prefill_decode_interval is None
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+    assert start_defaults.apply_start_defaults(args_b) == {"prefill_decode_interval": 2}
+
+
 def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
