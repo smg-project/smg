@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::*;
+use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
 
 fn vec_oracle(text: &str) -> HashMap<&str, Vec<f64>> {
     let mut samples: HashMap<&str, Vec<f64>> = HashMap::new();
@@ -264,6 +265,31 @@ fn large_multi_rank_vllm_and_sglang_expositions_match_vec_oracle() {
                 .to_bits()
         );
     }
+
+    let mut sixteen_ranks = String::new();
+    for rank in 0..16 {
+        let usage = if rank < 8 { 0.6 } else { 1.0 };
+        let _ = writeln!(
+            sixteen_ranks,
+            "vllm:gpu_cache_usage_perc{{model_name=\"m\",dp_rank=\"{rank}\"}} {usage}"
+        );
+    }
+    let sixteen_oracle = vec_oracle(&sixteen_ranks);
+    let sixteen_snap = vllm(&sixteen_ranks).expect("16-rank legacy gauge present");
+    assert_eq!(
+        sixteen_snap.token_usage.to_bits(),
+        (sixteen_oracle["vllm:gpu_cache_usage_perc"]
+            .iter()
+            .sum::<f64>()
+            / 16.0)
+            .to_bits()
+    );
+    assert_eq!(sixteen_snap.token_usage.to_bits(), 0.8_f64.to_bits());
+    let thresholds = OverloadThresholds {
+        waiting_requests: None,
+        token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+    };
+    assert!(thresholds.is_overloaded(&single_rank(sixteen_snap)));
 }
 
 #[test]
