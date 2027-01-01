@@ -444,10 +444,9 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     # An encode worker runs the vision tower only: no KV cache, nothing to turn on.
     assert serve(lambda args: setattr(args, "disaggregation_mode", "encode")) == (None, None)
     assert "KV event publishing" not in caplog.text
-    # Hybrid Full + State models have a continuous full-history cache group, so
-    # the Python servicer turns KV events on by default; layouts with no
-    # full-history group (State-only or State + SWA) leave the publisher off
-    # and log why once.
+    # The Python servicer runs on legacy AsyncLLM-era engines (no
+    # tokenspeed_engine.scheduler), so Full + State hybrid models and
+    # State + SWA layouts both leave KV events off and log why once.
     monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
     monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
     monkeypatch.setitem(
@@ -462,9 +461,11 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
         hf_config=SimpleNamespace(layer_types=["linear_attention", "full_attention"])
     )
     monkeypatch.setattr(tokenspeed_rust, "_model_config", lambda args: hybrid)
-    hybrid_launched, hybrid_served = serve(lambda args: setattr(args, "model", "org/hybrid"))
-    assert hybrid_launched is not None and hybrid_launched == hybrid_served
-    assert json.loads(hybrid_launched)["enable_kv_cache_events"] is True
+    assert serve(lambda args: setattr(args, "model", "org/hybrid")) == (None, None)
+    assert (
+        "KV event publishing left off: org/hybrid keeps recurrent state in 1 of its 2 layers "
+        "(linear_attention): State groups of TokenSpeed's cache"
+    ) in caplog.text
 
     state_only = SimpleNamespace(
         hf_config=SimpleNamespace(layer_types=["linear_attention", "sliding_attention"])
@@ -474,8 +475,7 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     assert (
         "KV event publishing left off: org/state-swa has no full-history cache group "
         "(2 of its 2 layers are linear_attention, sliding_attention): TokenSpeed's "
-        "KV-event publisher requires a continuous full-history cache group (an engine "
-        "whose KV events name their cache group publishes without one); pass "
+        "KV-event publisher requires a continuous full-history cache group; pass "
         "--kv-events-config to turn the publisher on anyway"
     ) in caplog.text
 

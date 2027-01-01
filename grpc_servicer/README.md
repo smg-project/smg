@@ -1161,16 +1161,15 @@ so `SubscribeKvEvents` relays the events a cache-aware router routes by and
 workers that share a host do not collide; an explicit configuration is kept as
 given, its endpoint and off included, and `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0`
 leaves the publisher off. An encode worker (`--disaggregation-mode encode`) has
-no KV cache and is left as given. An engine whose KV events name their cache
-group (`KVEvent.BlockStored` carries `group_idx`, probed via
-`tokenspeed_engine.scheduler` with fallback to
-`tokenspeed_scheduler.tokenspeed_scheduler_ext`) serves any layout. Otherwise
-TokenSpeed requires a continuous full-history cache group (matching
-`validate_kv_events_cache_groups`): hybrid Full + State (such as Gated DeltaNet
-or Mamba with full-attention layers) and Full + SWA models get KV events by
-default, while State-only, SWA-only, and State + SWA layouts leave the publisher
-off and log why once (`KV event publishing left off: ...`); `--kv-events-config`
-turns it on anyway.
+no KV cache and is left as given. TokenSpeed's KV-event publisher requires a
+continuous full-history cache group (matching `validate_kv_events_cache_groups`):
+State-only, SWA-only, and State + SWA layouts leave the publisher off on every
+engine. Hybrid Full + State models (such as Gated DeltaNet or Mamba with
+full-attention layers) get KV events by default when `tokenspeed_engine.scheduler`
+is installed (or when an older scheduler's `KVEvent.BlockStored` carries
+`group_idx`); older engines without either keep Full + State off and log why
+once (`KV event publishing left off: ...`); `--kv-events-config` turns it on
+anyway.
 
 This is the process `ts serve` spawns for its gRPC worker; `--servicer-impl`
 is this package's flag (listed first by `--help`, ahead of TokenSpeed's own
@@ -1212,7 +1211,8 @@ this path as on the Python one, when the launcher is given no
 `--kv-events-config`, at a port found free on the host rather than
 TokenSpeed's fixed default (an explicit one is kept as given, its endpoint
 included; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the publisher off;
-layouts without a full-history cache group leave it off, as above).
+layouts without a full-history cache group, or Full + State on older engines,
+leave it off, as above).
 Tuning:
 `SMG_TOKENSPEED_SERVICER_HANDSHAKE_PORT` (default: a
 free port), `SMG_TOKENSPEED_SERVICER_DRAIN_SECS` (default 30: the most a shutdown signal

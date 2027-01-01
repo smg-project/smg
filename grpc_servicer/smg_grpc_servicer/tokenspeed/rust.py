@@ -464,9 +464,24 @@ def cache_layer_labels(model_config: Any) -> tuple[str, ...]:
     return ()
 
 
-_FULL_HISTORY_LAYER_TYPES = frozenset(
-    {"full_attention", "deepseek_sparse_attention", "indexed_attention"}
-)
+def _import_optional_module(module_name: str) -> Any | None:
+    """Import ``module_name``, returning ``None`` only when it or a parent is
+    absent; broken transitive or native imports raise with its name."""
+    try:
+        return importlib.import_module(module_name)
+    except ImportError as error:
+        parts = module_name.split(".")
+        if isinstance(error, ModuleNotFoundError) and error.name in {
+            ".".join(parts[: i + 1]) for i in range(len(parts))
+        }:
+            return None
+        raise ImportError(f"failed to import {module_name}: {error}", name=error.name) from error
+
+
+def kv_events_publish_full_history() -> bool:
+    """Whether the installed engine publishes hybrid KV events from its
+    continuous full-history cache group (marked by ``tokenspeed_engine.scheduler``)."""
+    return _import_optional_module("tokenspeed_engine.scheduler") is not None
 
 
 def kv_events_name_their_group() -> bool:
@@ -476,9 +491,8 @@ def kv_events_name_their_group() -> bool:
     Checks ``tokenspeed_engine.scheduler`` first and falls back to
     ``tokenspeed_scheduler.tokenspeed_scheduler_ext`` for older wheels."""
     for mod in ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext"):
-        try:
-            scheduler_ext = importlib.import_module(mod)
-        except ImportError:
+        scheduler_ext = _import_optional_module(mod)
+        if scheduler_ext is None:
             continue
         stored = getattr(getattr(scheduler_ext, "KVEvent", None), "BlockStored", None)
         if stored is not None:
@@ -490,34 +504,36 @@ def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str |
     """Why TokenSpeed's KV event publisher cannot serve the model this process
     loads, or ``None`` when it can.
 
-    Per-group engines (:func:`kv_events_name_their_group`) serve any layout.
-    Otherwise TokenSpeed requires a continuous full-history cache group
-    (matching ``validate_kv_events_cache_groups``): Full + State / Full + SWA
-    hybrids stay enabled; State-only, SWA-only, and State + SWA stay off."""
-    if kv_events_name_their_group():
-        return None
-    try:
-        spec = importlib.import_module("tokenspeed.runtime.layers.attention.kv_cache.recipes.spec")
-        state_types = frozenset(spec.STATE_LAYER_TYPES)
-    except (ImportError, AttributeError) as error:
-        # An engine that does not spell its cache-group vocabulary there (an
-        # older one, with no State groups, or one that moved the module), or
-        # no engine at all (the launcher's unit tests): the default is not
-        # guarded, and the log says so.
+    TokenSpeed requires a continuous full-history cache group (State-only,
+    SWA-only, and State + SWA stay off on every engine). Full + State hybrids
+    stay enabled only when the engine publishes full-history or per-group
+    events (:func:`kv_events_publish_full_history` or
+    :func:`kv_events_name_their_group`); older engines keep them off."""
+    supports_hybrid = kv_events_publish_full_history() or kv_events_name_their_group()
+    spec = _import_optional_module("tokenspeed.runtime.layers.attention.kv_cache.recipes.spec")
+    if spec is None:
         logger.info(
-            "TokenSpeed's cache-group vocabulary could not be read (%s): the KV-events default "
-            "is not guarded against layouts without a full-history cache group on this engine",
-            error,
+            "TokenSpeed's cache-group vocabulary could not be read: the KV-events default "
+            "is not guarded against layouts without a full-history cache group on this engine"
         )
         return None
+    raw_kinds = getattr(spec, "_LAYER_TYPE_ATTN_KIND", None)
+    kinds = raw_kinds if isinstance(raw_kinds, Mapping) else {}
+    raw_state = getattr(spec, "STATE_LAYER_TYPES", None)
+    state_types = frozenset(
+        raw_state if raw_state is not None else (k for k, v in kinds.items() if v == "state")
+    )
     if model_config is None:
         model_config = _model_config(server_args)
     labels = cache_layer_labels(model_config)
-    raw_kinds = getattr(spec, "_LAYER_TYPE_ATTN_KIND", None)
-    kinds = raw_kinds if isinstance(raw_kinds, Mapping) else {}
-    full_types = _FULL_HISTORY_LAYER_TYPES | {k for k, v in kinds.items() if v == "full_history"}
-    if not labels or any(label in full_types for label in labels):
+    if not labels:
         return None
+    full_types = {
+        "full_attention",
+        "deepseek_sparse_attention",
+        "indexed_attention",
+        *(k for k, v in kinds.items() if v == "full_history"),
+    }
     sliding_types = {"sliding_attention", *(k for k, v in kinds.items() if v == "sliding_window")}
     sliding_prefix = "sliding_attention_"
     non_full = [
@@ -527,13 +543,21 @@ def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str |
         or label in sliding_types
         or (label.startswith(sliding_prefix) and label.removeprefix(sliding_prefix).isdigit())
     ]
-    if not non_full:
+    if non_full and not any(label in full_types for label in labels):
+        return (
+            f"{EngineConfigView(server_args).server_args.model} has no full-history cache group "
+            f"({len(non_full)} of its {len(labels)} layers are {', '.join(sorted(set(non_full)))}): "
+            "TokenSpeed's KV-event publisher requires a continuous full-history cache group"
+        )
+    state = [label for label in labels if label in state_types]
+    if not state or supports_hybrid:
         return None
     return (
-        f"{EngineConfigView(server_args).server_args.model} has no full-history cache group "
-        f"({len(non_full)} of its {len(labels)} layers are {', '.join(sorted(set(non_full)))}): "
-        "TokenSpeed's KV-event publisher requires a continuous full-history cache group "
-        "(an engine whose KV events name their cache group publishes without one)"
+        f"{EngineConfigView(server_args).server_args.model} keeps recurrent state in "
+        f"{len(state)} of its {len(labels)} layers ({', '.join(sorted(set(state)))}): State "
+        "groups of TokenSpeed's cache, and this engine's KV-event feed publishes a boundary "
+        "only while every group holds it, so the model's history chain would never reach the "
+        "router (an engine whose KV events name their cache group publishes it)"
     )
 
 

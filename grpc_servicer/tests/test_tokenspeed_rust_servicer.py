@@ -691,32 +691,33 @@ def _model_config_of(*labels, nested=False, attribute="layer_types"):
     )
 
 
-def test_kv_event_publishing_is_on_for_any_layout_when_the_engine_publishes_per_group(
+def test_kv_event_publishing_per_group_still_requires_full_history_group(
     monkeypatch,
 ):
-    """An engine whose scheduler publishes its KV events per cache group (its
-    ``KVEvent.BlockStored`` carries ``group_idx``) serves even State-only
-    layouts without reading the model config. Current wheels expose the
-    scheduler at ``tokenspeed_engine.scheduler``; older wheels fall back to
-    ``tokenspeed_scheduler.tokenspeed_scheduler_ext``; missing modules return
-    False without raising."""
+    """Per-group events (``KVEvent.BlockStored.group_idx``) allow Full + State
+    hybrids on legacy wheels, while State-only, SWA-only, and State + SWA
+    layouts stay off on every engine (TokenSpeed rejects layouts without a
+    continuous full-history cache group regardless of ``group_idx``)."""
     _install_cache_vocabulary(monkeypatch)
+    hybrid = _model_config_of("linear_attention", "full_attention")
     state_only = _model_config_of("linear_attention", "linear_attention")
+    swa_only = _model_config_of("sliding_attention", "sliding_attention")
+    state_swa = _model_config_of("linear_attention", "sliding_attention")
 
-    def never(args):
-        raise AssertionError("the model config is not read when the engine publishes per group")
-
-    monkeypatch.setattr(rust, "_model_config", never)
     # Current TokenSpeed wheel: scheduler in tokenspeed_engine.scheduler, legacy absent.
     monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
     _install_scheduler_events(
         monkeypatch, per_group=True, module_name="tokenspeed_engine.scheduler"
     )
     assert rust.kv_events_name_their_group() is True
-    for config in (state_only, None):
+    args = FakeServerArgs()
+    assert rust.default_kv_events_config(args, environ={}, model_config=hybrid) is not None
+    assert json.loads(args.kv_events_config)["enable_kv_cache_events"] is True
+    for unsupported in (state_only, swa_only, state_swa):
         args = FakeServerArgs()
-        assert rust.default_kv_events_config(args, environ={}, model_config=config) is not None
-        assert json.loads(args.kv_events_config)["enable_kv_cache_events"] is True
+        assert rust.default_kv_events_config(args, environ={}, model_config=unsupported) is None
+        assert args.kv_events_config is None
+    assert rust.kv_events_publish_full_history() is True
 
     # tokenspeed_engine.scheduler without group_idx stops probing (does not read stale legacy wheel).
     _install_scheduler_events(
@@ -738,9 +739,13 @@ def test_kv_event_publishing_is_on_for_any_layout_when_the_engine_publishes_per_
 
     # Legacy wheel fallback when tokenspeed_engine.scheduler is absent.
     monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
+    assert rust.kv_events_publish_full_history() is False
     assert rust.kv_events_name_their_group() is True
     args = FakeServerArgs()
-    assert rust.default_kv_events_config(args, environ={}, model_config=state_only) is not None
+    assert rust.default_kv_events_config(args, environ={}, model_config=hybrid) is not None
+    for unsupported in (state_only, swa_only, state_swa):
+        args = FakeServerArgs()
+        assert rust.default_kv_events_config(args, environ={}, model_config=unsupported) is None
     _install_scheduler_events(
         monkeypatch,
         per_group=False,
@@ -753,16 +758,147 @@ def test_kv_event_publishing_is_on_for_any_layout_when_the_engine_publishes_per_
     assert rust.kv_events_name_their_group() is False
 
 
+def test_kv_event_scheduler_probe_surfaces_broken_installs_instead_of_falling_back(monkeypatch):
+    """Only missing module/parent imports fall back; a broken transitive dep or
+    native-extension load error surfaces with the scheduler module name instead
+    of silently falling through to a stale legacy wheel."""
+    _install_cache_vocabulary(monkeypatch)
+    _install_scheduler_events(
+        monkeypatch,
+        per_group=True,
+        module_name="tokenspeed_scheduler.tokenspeed_scheduler_ext",
+    )
+    real_import = rust.importlib.import_module
+    hybrid = _model_config_of("linear_attention", "full_attention")
+
+    for exc in (
+        ModuleNotFoundError(
+            "No module named 'tokenspeed_engine._host'", name="tokenspeed_engine._host"
+        ),
+        ImportError("libfoo.so: cannot open shared object file"),
+    ):
+
+        def broken_import(name, *, _exc=exc):
+            if name == "tokenspeed_engine.scheduler":
+                raise _exc
+            return real_import(name)
+
+        monkeypatch.setattr(rust.importlib, "import_module", broken_import)
+        with pytest.raises(ImportError, match=r"tokenspeed_engine\.scheduler"):
+            rust.kv_events_name_their_group()
+        with pytest.raises(ImportError, match=r"tokenspeed_engine\.scheduler"):
+            rust.kv_events_publish_full_history()
+        with pytest.raises(ImportError, match=r"tokenspeed_engine\.scheduler"):
+            rust.default_kv_events_config(FakeServerArgs(), environ={}, model_config=hybrid)
+
+
+def test_kv_event_publishing_keeps_full_state_hybrids_off_on_legacy_schedulers(monkeypatch, caplog):
+    """Older TokenSpeed schedulers (without ``tokenspeed_engine.scheduler`` and
+    without per-group ``group_idx``) cannot publish a Full + State hybrid's
+    history chain; default KV events stay off for them with the State-group
+    reason, while Pure Full and Full + SWA still turn on."""
+    _install_cache_vocabulary(monkeypatch)
+    monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
+    qwen4_layout = _model_config_of(*(["linear_attention"] * 30), *(["full_attention"] * 10))
+
+    for install_legacy in (True, False):
+        if install_legacy:
+            _install_scheduler_events(
+                monkeypatch,
+                per_group=False,
+                module_name="tokenspeed_scheduler.tokenspeed_scheduler_ext",
+            )
+        else:
+            monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
+        args = FakeServerArgs()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=rust_lifecycle.logger.name):
+            assert (
+                rust.default_kv_events_config(args, environ={}, model_config=qwen4_layout) is None
+            )
+        assert args.kv_events_config is None
+        assert (
+            "KV event publishing left off: org/m keeps recurrent state in 30 of its 40 layers "
+            "(linear_attention): State groups of TokenSpeed's cache"
+        ) in caplog.text
+        # Pure Full and Full + SWA still enable on legacy engines.
+        for ok_config in (
+            _model_config_of("full_attention", "full_attention"),
+            _model_config_of("full_attention", "sliding_attention"),
+        ):
+            args = FakeServerArgs()
+            assert (
+                rust.default_kv_events_config(args, environ={}, model_config=ok_config) is not None
+            )
+
+
+def test_kv_event_publishing_keeps_sliding_window_guard_when_state_vocabulary_is_absent(
+    monkeypatch,
+):
+    """Missing ``STATE_LAYER_TYPES`` on ``recipes.spec`` must not disable the
+    independent sliding-window guard (custom ``_LAYER_TYPE_ATTN_KIND`` entries
+    and built-in ``sliding_attention`` labels still keep SWA-only layouts off)."""
+    _install_scheduler_events(
+        monkeypatch, per_group=False, module_name="tokenspeed_engine.scheduler"
+    )
+    monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
+
+    # recipes.spec provides _LAYER_TYPE_ATTN_KIND without STATE_LAYER_TYPES.
+    _install(
+        monkeypatch,
+        "tokenspeed.runtime.layers.attention.kv_cache.recipes.spec",
+        _LAYER_TYPE_ATTN_KIND={"custom_swa": "sliding_window", "custom_state": "state"},
+    )
+    for blocked in (
+        _model_config_of("custom_swa", "custom_swa"),
+        _model_config_of("sliding_attention", "sliding_attention"),
+        _model_config_of("sliding_attention_0", "sliding_attention_1"),
+        _model_config_of("custom_state", "custom_state"),
+    ):
+        args = FakeServerArgs()
+        assert rust.default_kv_events_config(args, environ={}, model_config=blocked) is None
+        assert args.kv_events_config is None
+    for allowed in (
+        _model_config_of("full_attention", "custom_swa"),
+        _model_config_of("full_attention", "custom_state"),
+    ):
+        args = FakeServerArgs()
+        assert rust.default_kv_events_config(args, environ={}, model_config=allowed) is not None
+
+    # Empty recipes.spec (neither STATE_LAYER_TYPES nor _LAYER_TYPE_ATTN_KIND):
+    # built-in sliding_attention labels still stay guarded.
+    _install(monkeypatch, "tokenspeed.runtime.layers.attention.kv_cache.recipes.spec")
+    args = FakeServerArgs()
+    assert (
+        rust.default_kv_events_config(
+            args,
+            environ={},
+            model_config=_model_config_of("sliding_attention", "sliding_attention"),
+        )
+        is None
+    )
+    assert args.kv_events_config is None
+    args = FakeServerArgs()
+    assert (
+        rust.default_kv_events_config(
+            args, environ={}, model_config=_model_config_of("full_attention")
+        )
+        is not None
+    )
+
+
 def test_kv_event_publishing_allows_full_history_hybrids_and_guards_layouts_without_one(
     monkeypatch, caplog
 ):
-    """TokenSpeed's KV-event publisher requires a continuous Full/history cache
-    group (matching ``validate_kv_events_cache_groups``): hybrid Full + State
+    """On engines shipping ``tokenspeed_engine.scheduler``, TokenSpeed's
+    KV-event publisher requires a continuous Full/history cache group
+    (matching ``validate_kv_events_cache_groups``): hybrid Full + State
     (Qwen4 / Qwen3.5), Full + SWA, and Full + State + SWA models are enabled by
     default, while State-only, SWA-only, and State + SWA layouts stay off with
-    one info log unless the engine publishes per-group events or an explicit
-    ``--kv-events-config`` is given."""
-    monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
+    one info log unless an explicit ``--kv-events-config`` is given."""
+    _install_scheduler_events(
+        monkeypatch, per_group=False, module_name="tokenspeed_engine.scheduler"
+    )
     monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
     _install_cache_vocabulary(monkeypatch)
 
@@ -800,9 +936,8 @@ def test_kv_event_publishing_allows_full_history_hybrids_and_guards_layouts_with
     assert (
         "KV event publishing left off: org/m has no full-history cache group "
         "(3 of its 3 layers are linear_attention): TokenSpeed's KV-event publisher "
-        "requires a continuous full-history cache group (an engine whose KV events name "
-        "their cache group publishes without one); pass --kv-events-config to turn the "
-        "publisher on anyway"
+        "requires a continuous full-history cache group; pass --kv-events-config to "
+        "turn the publisher on anyway"
     ) in caplog.text
 
     for config in (
@@ -817,8 +952,8 @@ def test_kv_event_publishing_allows_full_history_hybrids_and_guards_layouts_with
         assert rust.default_kv_events_config(args, environ={}, model_config=config) is None
         assert args.kv_events_config is None
 
-    # Without a model config given (the Python servicer's entry point), the
-    # launcher's own is built: State-only stays off, hybrid Full + State turns on.
+    # Without a model config given, the launcher's own is built: State-only
+    # stays off, hybrid Full + State turns on.
     monkeypatch.setattr(rust, "_model_config", lambda args: state_only)
     args = FakeServerArgs()
     assert rust.default_kv_events_config(args, environ={}) is None and args.kv_events_config is None
@@ -865,13 +1000,6 @@ def test_kv_event_publishing_allows_full_history_hybrids_and_guards_layouts_with
     )
     assert args.kv_events_config is None
 
-    # A vocabulary module missing STATE_LAYER_TYPES (AttributeError) leaves the
-    # default unguarded without reading the model config.
-    _install(monkeypatch, "tokenspeed.runtime.layers.attention.kv_cache.recipes.spec")
-    args = FakeServerArgs()
-    assert rust.default_kv_events_config(args, environ={}) is not None
-    assert json.loads(args.kv_events_config)["enable_kv_cache_events"] is True
-
     # An engine without the vocabulary has no State/SWA recipes: the publisher
     # is on, and no model config is read for the decision.
     monkeypatch.setitem(
@@ -885,7 +1013,9 @@ def test_kv_event_publishing_allows_full_history_hybrids_and_guards_layouts_with
 def test_the_launcher_builds_the_model_config_once_for_the_default_and_the_facts(monkeypatch):
     """The Rust launcher reads the KV-events decision and the model facts off
     one ``ModelConfig``, built on first use and kept on the instance."""
-    monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
+    _install_scheduler_events(
+        monkeypatch, per_group=False, module_name="tokenspeed_engine.scheduler"
+    )
     monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
     _install_cache_vocabulary(monkeypatch)
     _stub_servicer_module(monkeypatch)
@@ -921,7 +1051,9 @@ def test_the_facts_say_why_the_default_left_the_publisher_off(monkeypatch, caplo
     the Rust servicer reads what it refuses ``SubscribeKvEvents`` with. A
     publisher that is on, or off by an explicit configuration or the opt-out,
     writes none."""
-    monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
+    _install_scheduler_events(
+        monkeypatch, per_group=False, module_name="tokenspeed_engine.scheduler"
+    )
     monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
     _install_cache_vocabulary(monkeypatch)
     _stub_servicer_module(monkeypatch)
