@@ -382,8 +382,13 @@ impl Bed {
         command
     }
 
-    pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
-        let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
+    pub async fn load_read(
+        &self,
+        client: &Client,
+        of: Option<&str>,
+        worker: &Worker,
+    ) -> Result<Option<Load>> {
+        let list = http::get_json(client, &format!("{}/workers", self.gateway(of)?)).await?;
         Ok(load_of(&list, &worker.url))
     }
 }

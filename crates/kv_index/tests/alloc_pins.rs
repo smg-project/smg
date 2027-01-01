@@ -8,7 +8,8 @@ use std::{
 };
 
 use kv_index::{
-    ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree, Tree,
+    snapshot::TreeSnapshot, ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock,
+    TokenTree, Tree,
 };
 
 const MATCHED_TENANTS_CAP: usize = 8;
@@ -928,4 +929,60 @@ fn assert_table_resizes_once_per_swing(names: &[String]) {
         (1, 1, 1, 1),
         "27->57->27 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (>=1 KiB) table alloc"
     );
+}
+
+#[test]
+fn snapshot_from_bytes_rejects_inflated_length_prefixes_without_allocating() {
+    let _alone = alone();
+
+    let huge_nodes = u64::MAX.to_le_bytes();
+    let mut huge_tenants = Vec::new();
+    huge_tenants.extend_from_slice(&1u64.to_le_bytes());
+    huge_tenants.extend_from_slice(&0u64.to_le_bytes());
+    huge_tenants.extend_from_slice(&u64::MAX.to_le_bytes());
+    huge_tenants.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut missing_child_count = Vec::new();
+    missing_child_count.extend_from_slice(&1u64.to_le_bytes());
+    missing_child_count.extend_from_slice(&4u64.to_le_bytes());
+    missing_child_count.extend_from_slice(b"abcd");
+    missing_child_count.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut missing_epoch = Vec::new();
+    missing_epoch.extend_from_slice(&1u64.to_le_bytes());
+    missing_epoch.extend_from_slice(&0u64.to_le_bytes());
+    missing_epoch.extend_from_slice(&1u64.to_le_bytes());
+    missing_epoch.extend_from_slice(&8u64.to_le_bytes());
+    missing_epoch.extend_from_slice(b"worker-1");
+
+    let mut valid_first_bad_second = Vec::new();
+    valid_first_bad_second.extend_from_slice(&2u64.to_le_bytes());
+    // Node 1: valid 256-byte edge (> 128-byte budget), 0 tenants, child_count = 0.
+    valid_first_bad_second.extend_from_slice(&256u64.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&[b'a'; 256]);
+    valid_first_bad_second.extend_from_slice(&0u64.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&0u32.to_le_bytes());
+    // Node 2: empty edge, inflated tenant count.
+    valid_first_bad_second.extend_from_slice(&0u64.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&u64::MAX.to_le_bytes());
+    valid_first_bad_second.extend_from_slice(&0u32.to_le_bytes());
+
+    for (label, bytes) in [
+        ("huge_nodes", huge_nodes.as_slice()),
+        ("huge_tenants", huge_tenants.as_slice()),
+        ("missing_child_count", missing_child_count.as_slice()),
+        ("missing_epoch", missing_epoch.as_slice()),
+        (
+            "valid_first_node_then_bad_second_node",
+            valid_first_bad_second.as_slice(),
+        ),
+    ] {
+        let (calls, allocated) = counted_bytes(|| {
+            assert!(TreeSnapshot::from_bytes(bytes).is_err());
+        });
+        assert!(
+            allocated <= 128,
+            "{label} allocated {allocated} bytes ({calls} calls) before rejecting"
+        );
+    }
 }

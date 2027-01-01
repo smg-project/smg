@@ -1,6 +1,7 @@
 #[cfg(feature = "controller")]
 mod ended;
 mod estimate;
+mod param_guards;
 
 use super::*;
 use crate::{
@@ -224,6 +225,8 @@ fn decode_work_rounds_once_above_f32_integer_precision() {
             mean_active_tokens: 0,
             #[cfg(feature = "in-process")]
             pool_rows: 2,
+            #[cfg(feature = "in-process")]
+            unread: None,
         };
         let facts = RequestFacts {
             decode_kv: Some(&view),
@@ -329,6 +332,8 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
         mean_active_tokens: 150_000,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let facts = RequestFacts {
         decode_kv: Some(&view),
@@ -422,6 +427,8 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
             mean_active_tokens: 10_000,
             #[cfg(feature = "in-process")]
             pool_rows: 1,
+            #[cfg(feature = "in-process")]
+            unread: None,
         };
         let waiter_facts = RequestFacts {
             decode_kv: Some(&waiter_view),
@@ -571,6 +578,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 0,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let cold_facts = RequestFacts {
         decode_kv: Some(&cold_view),
@@ -594,6 +603,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 200,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let short_facts = RequestFacts {
         decode_kv: Some(&short_view),
@@ -616,6 +627,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 150_000,
         #[cfg(feature = "in-process")]
         pool_rows: 3,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let mixed_coverage = [
         make_row(0, Role::Decode, 6, 3, Some(3)),
@@ -648,6 +661,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 150_000,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let covered_facts = RequestFacts {
         decode_kv: Some(&covered),
@@ -2018,6 +2033,8 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
             mean_active_tokens: 40_000,
             #[cfg(feature = "in-process")]
             pool_rows: 2,
+            #[cfg(feature = "in-process")]
+            unread: None,
         };
         let req_facts = RequestFacts {
             decode_kv: Some(&view),
@@ -2447,6 +2464,7 @@ fn scoped_walk_reprices_unaccounted_decoders_including_past_listed_limit() {
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
         pool_rows: 0,
+        unread: None,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2577,6 +2595,7 @@ fn score_front_matches_score_with_scoped_decode_denominators() {
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
         pool_rows: 0,
+        unread: None,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2745,6 +2764,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
         pool_rows: 0,
+        unread: None,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2849,4 +2869,1025 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         ll.wait_of(r1, owed, ll.default_throughput).to_bits(),
         "scoped pricing must include both sized and unsized sends exactly once"
     );
+}
+
+#[cfg(feature = "in-process")]
+mod unread_prompt_tests {
+    use std::{
+        cell::Cell,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::state::{LoadSnapshot, URL_LOOKUPS},
+        model_card::ModelCard,
+        runtime::{PoolRoutingSummary, WorkerRuntime},
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{
+            ConnectionMode, LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse,
+            WorkerStatus, WorkerType,
+        },
+    };
+
+    use super::*;
+    use crate::engine::view::{DecodeKv, UnreadView};
+
+    struct UnreadFixture {
+        registry: Arc<WorkerRegistry>,
+        monitor: Arc<WorkerMonitor>,
+        workers: Vec<Arc<dyn Worker>>,
+        states: Vec<Arc<WorkerRuntime>>,
+        tick: u64,
+    }
+
+    impl UnreadFixture {
+        fn new_for_model(model: &str, stated: &[Option<u32>], running: &[u32]) -> Self {
+            let registry = Arc::new(WorkerRegistry::new());
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::new(LoadReaders::Blind),
+                60,
+                false,
+                true,
+            ));
+            let mut workers = Vec::with_capacity(stated.len());
+            let mut states = Vec::with_capacity(stated.len());
+            for i in 0..stated.len() {
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://u{i}:50051"))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .model(ModelCard::new(model))
+                        .build(),
+                );
+                worker.set_status(WorkerStatus::Ready);
+                registry.register(Arc::clone(&worker)).expect("register");
+                states.push(worker.runtime_state().expect("runtime"));
+                workers.push(worker);
+            }
+            let mut f = Self {
+                registry,
+                monitor,
+                workers,
+                states,
+                tick: 1,
+            };
+            f.push_all(stated, running);
+            f
+        }
+
+        fn new(stated: &[Option<u32>]) -> Self {
+            Self::new_for_model("m", stated, &vec![0; stated.len()])
+        }
+
+        fn push_all(&mut self, stated: &[Option<u32>], running: &[u32]) {
+            let at = Instant::now() + Duration::from_secs(self.tick);
+            self.tick += 1;
+            for ((worker, &tokens), &run) in self.workers.iter().zip(stated).zip(running) {
+                let record = EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: run,
+                    prefill_pending_tokens: tokens,
+                    ..Default::default()
+                };
+                self.monitor.apply_pushed_load(worker, 0, &record, at);
+            }
+            self.monitor.flush_pushed_for_test();
+        }
+
+        fn snap(&self) -> Arc<LoadSnapshot> {
+            self.monitor.load_snapshot()
+        }
+
+        fn joined(&self, snap: &LoadSnapshot, reported: &[bool]) -> (Vec<Option<(u32, u8)>>, bool) {
+            let table = snap.unread_table();
+            let mut rows = Vec::with_capacity(self.workers.len());
+            let mut covered = !self.workers.is_empty();
+            for ((state, worker), &has_report) in
+                self.states.iter().zip(&self.workers).zip(reported)
+            {
+                let hit = table.get(state.load_key(), worker.as_ref());
+                if has_report {
+                    covered &= hit.is_some();
+                }
+                rows.push(hit);
+            }
+            (rows, covered)
+        }
+
+        fn view<'a>(rows: &'a [Option<(u32, u8)>], covered: bool) -> DecodeKv<'a> {
+            DecodeKv {
+                pages: &[],
+                covered,
+                mean_active_tokens: 0,
+                pool_rows: 0,
+                unread: Some(UnreadView::Joined(rows)),
+            }
+        }
+    }
+
+    fn single_pool(running: &[u32]) -> Vec<Candidate> {
+        running
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let mut c = candidate(i as u32, 0);
+                c.load = Some(report(r, 0));
+                c.load_sampled_at_micros = 1_000;
+                c
+            })
+            .collect()
+    }
+
+    fn best_of(ll: &LeastLoad, facts: &RequestFacts<'_>, pool: &[Candidate]) -> usize {
+        let mut scores = vec![0.0f32; pool.len()];
+        let kept = kept(pool.len() as u32);
+        ll.score(facts, pool, &kept, &mut scores);
+        let best = scores.iter().copied().fold(f32::MIN, f32::max);
+        scores.iter().position(|s| *s == best).expect("a best")
+    }
+
+    #[tokio::test]
+    async fn reading_worker_is_passed_and_own_sends_count_once() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let mut fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        let pool = single_pool(&[3, 3]);
+        {
+            let snap = fx.snap();
+            let (rows, covered) = fx.joined(&snap, &[true, true]);
+            let view = UnreadFixture::view(&rows, covered);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts, &pool), 1);
+            send_to(&ll, &pool[1], 2_000, 4_000);
+        }
+        fx.push_all(&[Some(5_000), Some(4_000)], &[3, 3]);
+        let snap = fx.snap();
+        let (rows, covered) = fx.joined(&snap, &[true, true]);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        assert_eq!(best_of(&ll, &facts, &pool), 1);
+    }
+
+    #[tokio::test]
+    async fn mixed_pool_prices_every_row_as_main_in_one_pass() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(20_000), Some(0), None]);
+        let snap = fx.snap();
+        let (rows, covered) = fx.joined(&snap, &[true, true, true]);
+        assert!(!covered);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let pool = single_pool(&[1, 3, 2]);
+        let kept_all = kept(3);
+        let (mut mixed, mut plain) = ([0.0f32; 3], [0.0f32; 3]);
+        ll.score(&facts, &pool, &kept_all, &mut mixed);
+        ll.score(&RequestFacts::default(), &pool, &kept_all, &mut plain);
+        assert_eq!(mixed, plain);
+
+        let mut mixed_pair = [0.0f32; 2];
+        let mut plain_pair = [0.0f32; 2];
+        let pair = [pool[0], pool[2]];
+        ll.score(&facts, &pair, &kept(2), &mut mixed_pair);
+        ll.score(&RequestFacts::default(), &pair, &kept(2), &mut plain_pair);
+        assert_eq!(mixed_pair, plain_pair);
+
+        // A pass that keeps two stating rows out of a mixed pool compares them by unread.
+        let mut stating_pair = [0.0f32; 2];
+        ll.score(&facts, &pool, &[0, 1], &mut stating_pair);
+        assert!(stating_pair[1] > stating_pair[0]);
+
+        let (mut front, mut plain_front) = ([0.0f32; 2], [0.0f32; 2]);
+        let (_, said) = ll.score_front(&facts, &pool, &kept_all, &[0, 1], &mut front);
+        let (_, plain_said) = ll.score_front(
+            &RequestFacts::default(),
+            &pool,
+            &kept_all,
+            &[0, 1],
+            &mut plain_front,
+        );
+        assert_eq!(said, ScoreFront::Unsaid);
+        assert_eq!(plain_said, ScoreFront::Unsaid);
+        assert_eq!(front, plain_front);
+
+        let homogeneous = UnreadFixture::new(&[Some(20_000), Some(0), Some(5_000)]);
+        let hsnap = homogeneous.snap();
+        let (hrows, hcovered) = homogeneous.joined(&hsnap, &[true, true, true]);
+        assert!(hcovered);
+        let hview = UnreadFixture::view(&hrows, hcovered);
+        let hfacts = RequestFacts {
+            decode_kv: Some(&hview),
+            ..RequestFacts::default()
+        };
+        let mut hfront = [0.0f32; 2];
+        let (_, hsaid) = ll.score_front(&hfacts, &pool, &kept_all, &[0, 1], &mut hfront);
+        assert_eq!(hsaid, ScoreFront::Unsaid);
+        assert!(hfront[1] > hfront[0]);
+    }
+
+    #[tokio::test]
+    async fn queue_dominates_zero_unread() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(0), Some(70_000)]);
+        let snap = fx.snap();
+        let (rows, covered) = fx.joined(&snap, &[true, true]);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut pool = single_pool(&[1, 1]);
+        pool[0].load.as_mut().unwrap().waiting_uncached_tokens = 80_000;
+        assert_eq!(best_of(&ll, &facts, &pool), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_rank_push_is_ignored_at_read_time() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(0), Some(0)]);
+        let multi_snap = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (
+                    fx.workers[0].url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 2,
+                        source: LoadReportSource::Events,
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            prefill_pending_tokens: Some(20_000),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    fx.workers[1].url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        source: LoadReportSource::Events,
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            prefill_pending_tokens: Some(0),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+            ],
+            |url| fx.workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        let (rows, covered) = fx.joined(&multi_snap, &[true, true]);
+        assert!(!covered);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let pool = single_pool(&[1, 3]);
+        let (mut got, mut plain) = ([0.0f32; 2], [0.0f32; 2]);
+        ll.score(&facts, &pool, &kept(2), &mut got);
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut plain);
+        assert_eq!(got, plain);
+    }
+
+    #[tokio::test]
+    async fn polled_only_report_and_non_single_role_fall_back_to_main() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        let snap = fx.snap();
+        let (rows, covered) = fx.joined(&snap, &[true, true]);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut decode_pool = single_pool(&[1, 3]);
+        for c in &mut decode_pool {
+            c.role = Role::Decode;
+        }
+        let (mut got, mut plain) = ([0.0f32; 2], [0.0f32; 2]);
+        ll.score(&facts, &decode_pool, &kept(2), &mut got);
+        ll.score(&RequestFacts::default(), &decode_pool, &kept(2), &mut plain);
+        assert_eq!(got, plain);
+
+        let polled_snap = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (
+                    fx.workers[0].url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        source: LoadReportSource::Poll,
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            prefill_pending_tokens: Some(20_000),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    fx.workers[1].url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        source: LoadReportSource::Poll,
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            prefill_pending_tokens: Some(0),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+            ],
+            |url| fx.workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        let (prows, pcovered) = fx.joined(&polled_snap, &[true, true]);
+        assert!(!pcovered);
+        let polled_view = UnreadFixture::view(&prows, pcovered);
+        let polled_facts = RequestFacts {
+            decode_kv: Some(&polled_view),
+            ..RequestFacts::default()
+        };
+        let pool = single_pool(&[1, 3]);
+        ll.score(&polled_facts, &pool, &kept(2), &mut got);
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut plain);
+        assert_eq!(got, plain);
+    }
+
+    #[tokio::test]
+    async fn pending_worker_before_first_report_and_u32_max_count() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(u32::MAX), Some(0), None]);
+        let snap = fx.snap();
+        let (rows, covered) = fx.joined(&snap, &[true, true, false]);
+        assert!(covered);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut pool = single_pool(&[1, 3, 0]);
+        pool[2].load = None;
+        pool[2].in_flight = 5;
+        let mut scores = [0.0f32; 3];
+        ll.score(&facts, &pool, &kept(3), &mut scores);
+        assert!(scores.iter().all(|s| s.is_finite()));
+        assert!(
+            scores[1] > scores[0],
+            "u32::MAX stating worker must score worse than idle stating peer: {scores:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn url_lookups_zero_on_stating_pass_and_silent_model_stays_isolated() {
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{self, DecisionClock, Live, PoolRecords},
+                view::{Constraints, Phase},
+            },
+        };
+
+        let fx = UnreadFixture::new_for_model("m-grpc", &[Some(20_000), Some(0)], &[1, 3]);
+        let http0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://h0:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new("m-http"))
+                .build(),
+        );
+        let http1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://h1:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new("m-http"))
+                .build(),
+        );
+        for w in [&http0, &http1] {
+            w.set_status(WorkerStatus::Ready);
+            fx.registry.register(Arc::clone(w)).expect("register http");
+        }
+        let silent_workers = vec![http0, http1];
+        let snap = fx.snap();
+        let clock = DecisionClock::new();
+        let mut doc = PolicySpec::preset("least_load").expect("preset");
+        doc.generation = 1;
+        let spec = AppliedSpec::validate(&doc).expect("valid");
+        let grpc_pool = PoolRecords::new(&fx.workers, &spec, &clock);
+        let silent_pool = PoolRecords::new(&silent_workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&snap), None);
+        let cx = Constraints::default();
+
+        let before = URL_LOOKUPS.with(Cell::get);
+        let mut facts = RequestFacts {
+            model: "m-grpc",
+            phase: Phase::Single,
+            seed: 7,
+            ..RequestFacts::default()
+        };
+        let decision = records::decide(
+            spec.engine(),
+            &grpc_pool,
+            &fx.workers,
+            &live,
+            &mut facts,
+            &cx,
+        );
+        assert_eq!(
+            decision.pick().expect("pick").targets.as_slice()[0].position,
+            1
+        );
+        let second = records::decide(
+            spec.engine(),
+            &grpc_pool,
+            &fx.workers,
+            &live,
+            &mut facts,
+            &cx,
+        );
+        assert_eq!(
+            second.pick().expect("pick").targets.as_slice()[0].position,
+            1
+        );
+        assert_eq!(grpc_pool.conversions(), 1);
+        let mut silent_facts = RequestFacts {
+            model: "m-http",
+            phase: Phase::Single,
+            ..RequestFacts::default()
+        };
+        assert!(crate::engine::records::with_unread!(
+            live,
+            (spec.engine(), &silent_pool, &silent_workers),
+            &mut silent_facts,
+            false,
+            |f| f.decode_kv.is_none()
+        ));
+        let mut fleet_facts = RequestFacts {
+            model: "",
+            phase: Phase::Single,
+            ..RequestFacts::default()
+        };
+        assert!(crate::engine::records::with_unread!(
+            live,
+            (spec.engine(), &grpc_pool, &fx.workers),
+            &mut fleet_facts,
+            false,
+            |f| f.decode_kv.is_some_and(|v| v.pages.is_empty() && v.covered)
+        ));
+        let empty_drawn = DecodeKv {
+            pages: &[],
+            covered: false,
+            mean_active_tokens: 0,
+            pool_rows: 0,
+            unread: Some(UnreadView::Drawn(snap.unread_table(), &[], &fx.workers)),
+        };
+        let empty_facts = RequestFacts {
+            decode_kv: Some(&empty_drawn),
+            ..RequestFacts::default()
+        };
+        assert_eq!(empty_facts.unread_at(&single_pool(&[1])[0]), None);
+        assert_eq!(
+            URL_LOOKUPS.with(Cell::get) - before,
+            0,
+            "stating decision, silent-model check, and empty-states draw must not touch the URL map"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_process_place_wires_power_of_two_drawn_and_drawn_ruled_and_cache_aware() {
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{self, DecisionClock, Live, PoolRecords},
+                view::{Constraints, Phase},
+                InProcess, PlaceRequest, PublishedList, WorkerLists,
+            },
+        };
+
+        let fx2 = UnreadFixture::new_for_model("m", &[Some(20_000), Some(0)], &[1, 3]);
+        let mut p2_doc = PolicySpec::preset("power_of_two").expect("power_of_two");
+        p2_doc.generation = 1;
+        let p2_spec = AppliedSpec::validate(&p2_doc).expect("valid power_of_two");
+        let engine2: &'static InProcess = Box::leak(Box::new(InProcess::new(p2_spec)));
+        engine2.set_registry(Arc::clone(&fx2.registry) as _);
+        engine2.set_loads(fx2.monitor.subscribe());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns engine upkeep and aborts it on return"
+        )]
+        let task2 = tokio::spawn(engine2.run());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let workers2: Arc<[Arc<dyn Worker>]> = Arc::from(fx2.workers.clone());
+        let summary2 = PoolRoutingSummary::from_workers(&workers2);
+        let list2 = PublishedList::with_summary(workers2, summary2);
+        let req2 = PlaceRequest::of("m", WorkerLists::Single(list2.lent()));
+        let mut picked_reading = 0usize;
+        for _ in 0..40 {
+            let placed = engine2.place(&req2).expect("placed");
+            if placed.worker.url() == fx2.workers[0].url() {
+                picked_reading += 1;
+            }
+        }
+        task2.abort();
+        assert_eq!(
+            picked_reading, 0,
+            "InProcess::place on 2-worker power_of_two must route through place_drawn with unread"
+        );
+
+        let mut stated16 = vec![Some(20_000); 8];
+        stated16.extend(std::iter::repeat_n(Some(0), 8));
+        let mut running16 = vec![1u32; 8];
+        running16.extend(std::iter::repeat_n(3u32, 8));
+        let fx16 = UnreadFixture::new_for_model("m", &stated16, &running16);
+        let mut p16_doc = PolicySpec::preset("power_of_two").expect("power_of_two");
+        p16_doc.generation = 1;
+        let p16_spec = AppliedSpec::validate(&p16_doc).expect("valid power_of_two");
+        let engine16: &'static InProcess = Box::leak(Box::new(InProcess::new(p16_spec)));
+        engine16.set_registry(Arc::clone(&fx16.registry) as _);
+        engine16.set_loads(fx16.monitor.subscribe());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns engine upkeep and aborts it on return"
+        )]
+        let task16 = tokio::spawn(engine16.run());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let workers16: Arc<[Arc<dyn Worker>]> = Arc::from(fx16.workers.clone());
+        let summary16 = PoolRoutingSummary::from_workers(&workers16);
+        let list16 = PublishedList::with_summary(workers16, summary16);
+        let admits = |_: &dyn Worker| true;
+        let req16 = PlaceRequest {
+            admits: Some(&admits),
+            ..PlaceRequest::of("m", WorkerLists::Single(list16.lent()))
+        };
+        let mut picked_free = 0usize;
+        for _ in 0..200 {
+            let placed = engine16.place(&req16).expect("placed ruled");
+            let idx = fx16
+                .workers
+                .iter()
+                .position(|w| w.url() == placed.worker.url())
+                .expect("member");
+            if idx >= 8 {
+                picked_free += 1;
+            }
+        }
+        task16.abort();
+        assert!(
+            picked_free > 120,
+            "InProcess::place on 16-worker ruled power_of_two must prefer free peers (got {picked_free}/200)"
+        );
+
+        let snap = fx2.snap();
+        let clock = DecisionClock::new();
+        let cx = Constraints::default();
+        for preset in ["least_load", "power_of_two", "cache_aware"] {
+            let mut doc = PolicySpec::preset(preset).expect("built-in preset");
+            doc.generation = 1;
+            let spec = AppliedSpec::validate(&doc).expect("valid preset");
+            let pool = PoolRecords::new(&fx2.workers, &spec, &clock);
+            let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&snap), None);
+            let mut facts = RequestFacts {
+                phase: Phase::Single,
+                seed: 7,
+                ..RequestFacts::default()
+            };
+            let decision =
+                records::decide(spec.engine(), &pool, &fx2.workers, &live, &mut facts, &cx);
+            let picked = decision.pick().expect("a pick").targets.as_slice()[0].position;
+            assert_eq!(picked, 1, "preset {preset} must pick free worker 1");
+        }
+    }
+
+    #[tokio::test]
+    async fn burst_sends_after_observe_window_add_on_top_while_prior_sends_count_once() {
+        let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
+        let mut fx = UnreadFixture::new(&[Some(20_000), Some(20_000)]);
+        let mut pool = single_pool(&[3, 3]);
+        for c in &mut pool {
+            c.load_sampled_at_micros = 100_000;
+        }
+
+        send_to(&ll, &pool[0], 120_001, 6_000);
+        {
+            let snap = fx.snap();
+            let (rows, covered) = fx.joined(&snap, &[true, true]);
+            let view = UnreadFixture::view(&rows, covered);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts, &pool), 1);
+        }
+
+        send_to(&ll, &pool[1], 120_000, 15_000);
+        {
+            let snap = fx.snap();
+            let (rows, covered) = fx.joined(&snap, &[true, true]);
+            let view = UnreadFixture::view(&rows, covered);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts, &pool), 1);
+        }
+
+        send_to(&ll, &pool[1], 125_000, 8_000);
+        {
+            let snap = fx.snap();
+            let (rows, covered) = fx.joined(&snap, &[true, true]);
+            let view = UnreadFixture::view(&rows, covered);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts, &pool), 0);
+        }
+
+        fx.push_all(&[Some(26_000), Some(28_000)], &[3, 3]);
+        for c in &mut pool {
+            c.load_sampled_at_micros = 130_000;
+        }
+        let snap = fx.snap();
+        let (rows, covered) = fx.joined(&snap, &[true, true]);
+        let view = UnreadFixture::view(&rows, covered);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        assert_eq!(best_of(&ll, &facts, &pool), 0);
+    }
+
+    #[tokio::test]
+    async fn zmq_zero_lead_early_send_report_delay_profile_mean_and_multigateway_burst() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let zmq_w = |i| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(format!("tcp://uz{i}:5555"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new("m"))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let workers = vec![zmq_w(0), zmq_w(1)];
+        let mut states = Vec::new();
+        let at = Instant::now() + Duration::from_secs(1);
+        for w in &workers {
+            registry.register(Arc::clone(w)).expect("register zmq");
+            states.push(w.runtime_state().expect("runtime"));
+            let record = EngineLoad {
+                dp_rank_count: Some(1),
+                dp_rank_mask: Some(1),
+                running_requests: 3,
+                prefill_pending_tokens: Some(20_000),
+                ..Default::default()
+            };
+            monitor.apply_pushed_load(w, 0, &record, at);
+        }
+        monitor.flush_pushed_for_test();
+        let snap = monitor.load_snapshot();
+        let zrows: Vec<_> = states
+            .iter()
+            .zip(&workers)
+            .map(|(s, w)| snap.unread_table().get(s.load_key(), w.as_ref()))
+            .collect();
+        let view = UnreadFixture::view(&zrows, true);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut pool = single_pool(&[3, 3]);
+        for c in &mut pool {
+            c.load_sampled_at_micros = 100_000;
+        }
+        let ll_zmq = LeastLoad::new(0.15, 1_024, 2_000.0);
+        send_to(&ll_zmq, &pool[0], 100_001, 4_000);
+        assert_eq!(best_of(&ll_zmq, &facts, &pool), 1);
+
+        let fx = UnreadFixture::new(&[Some(20_000), Some(20_000)]);
+        let gsnap = fx.snap();
+        let (grows, gcov) = fx.joined(&gsnap, &[true, true]);
+        let gview = UnreadFixture::view(&grows, gcov);
+        let gfacts = RequestFacts {
+            decode_kv: Some(&gview),
+            ..RequestFacts::default()
+        };
+        let ll_early = LeastLoad::new(0.15, 1_024, 2_000.0);
+        let target0 = target_of(&pool[0]);
+        let early_lease = Lease {
+            issued_micros: 110_000,
+            tokens: 4_000,
+            ..Lease::default()
+        };
+        ll_early
+            .sent
+            .dispatched(&early_lease, &target0, Side::Single, None, || true);
+        assert_eq!(best_of(&ll_early, &gfacts, &pool), 1);
+
+        let ll_delay = LeastLoad {
+            feeds: true,
+            ..LeastLoad::of_profile(
+                0.15,
+                1_024,
+                2_000.0,
+                Arc::new(DispatchCredit::new(SentSettings {
+                    ttl_ms: None,
+                    report_delay_ms: Some(50),
+                    ..SentSettings::default()
+                })),
+            )
+        };
+        send_to(&ll_delay, &pool[0], 70_001, 4_000);
+        send_to(&ll_delay, &pool[1], 70_000, 10_000);
+        assert_eq!(best_of(&ll_delay, &gfacts, &pool), 1);
+
+        let ll_big_mean = LeastLoad::new(0.15, 8_000, 2_000.0);
+        send_to(&ll_big_mean, &pool[0], 125_000, 0);
+        send_to(&ll_big_mean, &pool[1], 125_000, 4_000);
+        assert_eq!(best_of(&ll_big_mean, &gfacts, &pool), 1);
+
+        let mut fx_burst = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        let bsnap = fx_burst.snap();
+        let (brows, bcov) = fx_burst.joined(&bsnap, &[true, true]);
+        let bview = UnreadFixture::view(&brows, bcov);
+        let bfacts = RequestFacts {
+            decode_kv: Some(&bview),
+            ..RequestFacts::default()
+        };
+        let ll_burst = LeastLoad::new(0.15, 1_024, 2_000.0);
+        let mut picks = Vec::new();
+        for step in 0..6u64 {
+            let pick = best_of(&ll_burst, &bfacts, &pool);
+            picks.push(pick);
+            send_to(&ll_burst, &pool[pick], 121_000 + step * 1_000, 4_000);
+        }
+        assert_eq!(picks, vec![1, 1, 1, 1, 1, 0]);
+
+        let fx_q = UnreadFixture::new(&[Some(0), Some(0)]);
+        let qsnap = fx_q.snap();
+        let (qrows, qcov) = fx_q.joined(&qsnap, &[true, true]);
+        let qview = UnreadFixture::view(&qrows, qcov);
+        let qfacts = RequestFacts {
+            decode_kv: Some(&qview),
+            ..RequestFacts::default()
+        };
+        let mut qpool = single_pool(&[1, 1]);
+        qpool[0].load_sampled_at_micros = 100_000;
+        qpool[1].load_sampled_at_micros = 100_000;
+        qpool[0].load.as_mut().unwrap().waiting_uncached_tokens = 20_000;
+        qpool[1].load.as_mut().unwrap().waiting_uncached_tokens = 20_100;
+        let ll_q = LeastLoad::new(0.15, 1_024, 2_000.0);
+        let mut qcounts = [0usize; 2];
+        for step in 0..10u64 {
+            let pick = best_of(&ll_q, &qfacts, &qpool);
+            qcounts[pick] += 1;
+            send_to(&ll_q, &qpool[pick], 121_000 + step * 1_000, 1_000);
+        }
+        assert_eq!(qcounts, [5, 5]);
+
+        fx_burst.push_all(&[Some(u32::MAX), Some(0)], &[3, 3]);
+        let max_snap = fx_burst.snap();
+        let (mrows, mcov) = fx_burst.joined(&max_snap, &[true, true]);
+        let max_view = UnreadFixture::view(&mrows, mcov);
+        let max_facts = RequestFacts {
+            decode_kv: Some(&max_view),
+            ..RequestFacts::default()
+        };
+        send_to(&ll_burst, &pool[0], 200_000, 1_000_000);
+        let mut scores = [0.0f32; 2];
+        ll_burst.score(&max_facts, &pool, &kept(2), &mut scores);
+        assert!(scores.iter().all(|s| s.is_finite()));
+        assert!(scores[1] > scores[0]);
+    }
+
+    #[tokio::test]
+    async fn every_single_worker_entry_point_wires_unread_pricing_and_preserves_binding_loan() {
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{self, with_shadow, DecisionClock, Live, PoolRecords},
+                view::{AffinityRows, Cap, Constraints, Phase},
+            },
+        };
+
+        let fx = UnreadFixture::new_for_model("m", &[Some(20_000), Some(0)], &[1, 3]);
+        let snap = fx.snap();
+        let clock = DecisionClock::new();
+        let cx = Constraints::default();
+
+        let mut base_doc = PolicySpec::preset("least_load").expect("preset");
+        base_doc.generation = 1;
+        let base_spec = AppliedSpec::validate(&base_doc).expect("valid least_load");
+        let base_pool = PoolRecords::new(&fx.workers, &base_spec, &clock);
+        let live = Live::at(
+            base_spec.engine(),
+            &clock,
+            Instant::now(),
+            Some(&snap),
+            None,
+        );
+
+        let mut by_req_facts = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            seed: 7,
+            ..RequestFacts::default()
+        };
+        let d_req = records::decide_by_request(
+            base_spec.engine(),
+            &base_pool,
+            &fx.workers,
+            &live,
+            &mut by_req_facts,
+            &cx,
+        );
+        assert_eq!(
+            d_req.pick().expect("by_request").targets.as_slice()[0].position,
+            1
+        );
+
+        let mut retry_facts = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            seed: 7,
+            tried: &[WorkerId(999)],
+            ..RequestFacts::default()
+        };
+        let d_retry = records::decide_retried(
+            base_spec.engine(),
+            &base_pool,
+            &fx.workers,
+            &live,
+            &mut retry_facts,
+            &cx,
+        );
+        assert_eq!(
+            d_retry.pick().expect("retried").targets.as_slice()[0].position,
+            1
+        );
+
+        let mut again_facts = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            seed: 7,
+            named: Some(AffinityRows {
+                cap: Cap::ReadPast,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        let d_again = records::decide_or_again(
+            base_spec.engine(),
+            &base_pool,
+            &fx.workers,
+            &live,
+            &mut again_facts,
+            &cx,
+        );
+        assert_eq!(
+            d_again.pick().expect("or_again").targets.as_slice()[0].position,
+            1
+        );
+
+        let _loan = base_spec.engine().lend_binding(&by_req_facts, 0);
+        let orig_ptr = std::ptr::from_ref(&by_req_facts).addr();
+        let preserved = crate::engine::records::with_unread!(
+            live,
+            (base_spec.engine(), &base_pool, &fx.workers),
+            &mut by_req_facts,
+            false,
+            |copy| {
+                std::ptr::from_ref(copy).addr() != orig_ptr
+                    && base_spec.engine().lend_on(copy, &retry_facts).is_some()
+            }
+        );
+        assert!(preserved);
+        drop(_loan);
+
+        use crate::document::spec::ShadowSpec;
+
+        let mut canary_doc = PolicySpec::preset("least_load").expect("preset");
+        canary_doc.generation = 1;
+        let own = canary_doc
+            .profiles
+            .get("least_load")
+            .expect("least_load")
+            .clone();
+        canary_doc.profiles.insert("next".into(), own.clone());
+        canary_doc.bindings[0].canary =
+            Some(serde_json::from_str(r#"{"profile":"next","percent":100}"#).expect("canary"));
+        let canary_spec = AppliedSpec::validate(&canary_doc).expect("valid canary");
+        let canary_pool = PoolRecords::new(&fx.workers, &canary_spec, &clock);
+        let canary_live = Live::at(
+            canary_spec.engine(),
+            &clock,
+            Instant::now(),
+            Some(&snap),
+            None,
+        );
+        let mut canary_facts = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            seed: 7,
+            ..RequestFacts::default()
+        };
+        let d_canary = records::decide_by_canary(
+            canary_spec.engine(),
+            &canary_pool,
+            &fx.workers,
+            &canary_live,
+            &mut canary_facts,
+            &cx,
+        );
+        assert_eq!(
+            d_canary.pick().expect("canary").targets.as_slice()[0].position,
+            1
+        );
+
+        let mut shadow_doc = PolicySpec::preset("least_load").expect("preset");
+        shadow_doc.generation = 1;
+        shadow_doc.profiles.insert("next".into(), own);
+        shadow_doc.bindings[0].compare = Some(ShadowSpec::Profile("next".into()));
+        let shadow_spec = AppliedSpec::validate(&shadow_doc).expect("valid shadow");
+        let shadow_pool = PoolRecords::new(&fx.workers, &shadow_spec, &clock);
+        let shadow_live = Live::at(
+            shadow_spec.engine(),
+            &clock,
+            Instant::now(),
+            Some(&snap),
+            None,
+        );
+        let (binding, rows) = shadow_spec
+            .engine()
+            .shadow_for("m", Phase::Single)
+            .expect("shadow binding");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        let mut sh_facts = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            seed: 7,
+            ..RequestFacts::default()
+        };
+        let (d_sh, _) = with_shadow::decide(
+            shadow_spec.engine(),
+            &shadow_pool,
+            &fx.workers,
+            &shadow_live,
+            &mut sh_facts,
+            &cx,
+            (binding, rows, lends),
+        );
+        assert_eq!(
+            d_sh.pick().expect("shadow").targets.as_slice()[0].position,
+            1
+        );
+
+        let mut sh_req_facts = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            seed: 7,
+            ..RequestFacts::default()
+        };
+        let (d_sh_req, _) = with_shadow::decide_by_request(
+            shadow_spec.engine(),
+            &shadow_pool,
+            &fx.workers,
+            &shadow_live,
+            &mut sh_req_facts,
+            &cx,
+            lends,
+        );
+        assert_eq!(
+            d_sh_req
+                .pick()
+                .expect("shadow by_request")
+                .targets
+                .as_slice()[0]
+                .position,
+            1
+        );
+    }
 }

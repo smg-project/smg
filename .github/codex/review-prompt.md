@@ -12,6 +12,10 @@ describes and nothing else: no prose before or after it, no code fence.
 - `.codex-review/pr.diff`: the whole pull request, `base_sha...head_sha`.
 - `.codex-review/push.diff`: only when `incremental` is true and the previous head is known,
   the diff of this push alone.
+- Both diffs name a deleted file without its text. Judge whether anything still needs the file.
+  Its text is `git show <id>`, with the first id of the deletion's `index` line. Use those files
+  for every skill and agent instead of re-fetching a diff; any `git diff` run by you or an agent
+  must pass `--irreversible-delete` so deleted text is not loaded again.
 - The checkout is at `head_sha`. Read any file you need; `git log`, `git blame` and `grep`
   work. The sandbox is read-only and has no network, so do not try to call GitHub.
 
