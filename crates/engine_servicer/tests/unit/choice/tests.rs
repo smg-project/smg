@@ -512,6 +512,7 @@ async fn prefill_probe_disarms_on_engine_sample_and_falls_back_when_absent() {
         1,
         "engine sample disarms armed probe and empty chunk does not fire early"
     );
+    assert_eq!(loads.prefill_intervals(0), vec![(10.0, 10.5)]);
 
     let fallback_start = tokio::time::Instant::now();
     let fallback_metrics = metrics.request(Instant::now(), Some(1), 100, Some(4), 1);
