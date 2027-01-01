@@ -18,7 +18,7 @@ use smg_worker::{
         apply::{store_width, WorkerIndexCounters, WorkerIndexState},
         MemberEnroll,
     },
-    labels::uses_mamba_radix_cache,
+    labels::infers_mamba_state,
     metrics::writers::Metrics,
 };
 use tokio::sync::watch;
@@ -320,7 +320,7 @@ impl IndexSink {
             }
         };
         self.join_peers(&index, worker.as_ref());
-        let infer_state = uses_mamba_radix_cache(worker.as_ref());
+        let infer_state = infers_mamba_state(worker.as_ref());
         let mut state = WorkerStreamState::of_rank(rank);
         state.index.set_inferred_state(infer_state);
         if let Some(dp_rank) = state.rank.filter(|_| pending.is_some()) {
@@ -405,14 +405,18 @@ impl IndexSink {
         let Some(targets) = &mut state.targets else {
             return (MemberEnroll::Unavailable, None);
         };
-        let infer_state = uses_mamba_radix_cache(worker.as_ref());
+        let infer_state = infers_mamba_state(worker.as_ref());
         if let Some(existing) = targets
             .get_mut(&dp_rank)
             .filter(|e| e.worker_url == worker_url)
         {
             self.join_peers(&row.index, worker.as_ref());
-            if existing.index.blocks.is_empty() {
-                existing.index.set_inferred_state(infer_state);
+            let changed = existing.index.set_inferred_state(infer_state);
+            if changed && !infer_state && !existing.index.has_explicit_groups() {
+                existing.index.groups = None;
+                row.index.groups().remove(existing.worker_id);
+            } else if changed && infer_state && !existing.index.blocks.is_empty() {
+                row.resync_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
             }
             existing.worker = worker;
             return (MemberEnroll::Attached, None);

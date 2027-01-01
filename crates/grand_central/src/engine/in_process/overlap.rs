@@ -221,8 +221,13 @@ fn keep_within_groups(
     kept: &mut Vec<(u32, u32)>,
 ) {
     if let Some(groups) = groups {
-        let table = groups.read();
         let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
+        if groups.cap_inferred_deepest(block_hashes, cap, kept, &mut prefixes) {
+            let _ = PREFIXES.try_with(|list| list.set(prefixes));
+            keep_deepest(kept, cap, below);
+            return;
+        }
+        let table = groups.read();
         prefixes.clear();
         kept.retain_mut(|(worker, depth)| {
             let Some(view) = table.view(*worker) else {

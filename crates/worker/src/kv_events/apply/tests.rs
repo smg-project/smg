@@ -2665,3 +2665,90 @@ fn inferred_state_caps_groupless_stores_and_defers_to_explicit_cache_groups() {
     assert_eq!(grouped_view.cap(&prefixes, 4, 4).depth, 2);
     assert_eq!(grouped_view.cap(&prefixes, 2, 4).depth, 2);
 }
+
+#[test]
+fn arena_cap_truncation_suppresses_inferred_leaf_credit_until_clear() {
+    use std::cell::Cell;
+
+    struct TruncatingCapIndex {
+        inner: KvIndex,
+        limit_next: Cell<Option<usize>>,
+    }
+
+    impl BlockIndex for TruncatingCapIndex {
+        type Held = ChainBlockMap;
+
+        fn apply_stored(
+            &self,
+            worker: u32,
+            blocks: &[StoredBlock],
+            parent: Option<SequenceHash>,
+            held: &mut ChainBlockMap,
+        ) -> Result<(), ApplyError> {
+            if let Some(placed) = self.limit_next.take() {
+                if placed > 0 {
+                    self.inner
+                        .apply_stored(worker, &blocks[..placed], parent, held)?;
+                }
+                return Err(ApplyError::ArenaCapReached { placed });
+            }
+            self.inner.apply_stored(worker, blocks, parent, held)
+        }
+
+        fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+            self.inner.apply_removed(worker, hashes, held);
+        }
+
+        fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+            self.inner.apply_cleared(worker, held);
+        }
+
+        fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+            BlockIndex::groups(&self.inner, worker)
+        }
+    }
+
+    let indexer = TruncatingCapIndex {
+        inner: KvIndex::chain(),
+        limit_next: Cell::new(Some(1)),
+    };
+    let w = indexer.inner.intern_worker("http://trunc:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    wb.set_inferred_state(true);
+
+    let tokens: Vec<u32> = (1..=8).collect();
+    let prefixes = request_prefix_hashes(&compute_request_content_hashes(&tokens, 4));
+    let ev = store_event(KvBlocksStored {
+        blocks: vec![block(10, &[1, 2, 3, 4]), block(11, &[5, 6, 7, 8])],
+        ..Default::default()
+    });
+    apply_events(&[ev], w, &indexer, &mut wb);
+
+    let view = indexer.inner.groups().get(w).expect("inferred view");
+    assert_eq!(view.cap(&prefixes, 1, 4).depth, 0);
+
+    // Zero-placed refusal under an existing leaf also drops leaf credit at the parent.
+    apply_cleared(w, &indexer, &mut wb);
+    apply_events(
+        &[store_event(KvBlocksStored {
+            blocks: vec![block(20, &[1, 2, 3, 4])],
+            ..Default::default()
+        })],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.cap(&prefixes, 1, 4).depth, 1);
+    indexer.limit_next.set(Some(0));
+    apply_events(
+        &[store_event(KvBlocksStored {
+            blocks: vec![block(21, &[5, 6, 7, 8])],
+            parent_block_hash: Some(20),
+            ..Default::default()
+        })],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.cap(&prefixes, 1, 4).depth, 0);
+}

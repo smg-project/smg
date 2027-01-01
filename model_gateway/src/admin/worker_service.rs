@@ -20,7 +20,10 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
+    labels::{
+        has_control_character, validate_mamba_cache_labels, DECLARED_PROVIDER_LABEL, SHADOW_LABEL,
+        USES_MAMBA_RADIX_CACHE_LABEL,
+    },
     registry::WorkerId,
     worker::JobStatus,
     workflow::{find_workers_by_url, WorkerRemovalRequest},
@@ -67,7 +70,7 @@ const MAX_LABEL_VALUE_BYTES: usize = 4096;
 const WINDOW_LABELS: [&str; 2] = ["max_running_requests", "max_num_seqs"];
 const COUNT_LABELS: [&str; 1] = ["dp_size"];
 /// Spelled `"true"` or `"false"`; any other spelling is read as unset, silently.
-const BOOLEAN_LABELS: [&str; 2] = ["supports_vision", "realtime"];
+const BOOLEAN_LABELS: [&str; 3] = ["supports_vision", "realtime", USES_MAMBA_RADIX_CACHE_LABEL];
 
 fn bad_request(message: String) -> WorkerServiceError {
     WorkerServiceError::BadRequest { message }
@@ -317,6 +320,7 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             )));
         }
     }
+    validate_mamba_cache_labels(labels).map_err(bad_request)?;
     Ok(())
 }
 

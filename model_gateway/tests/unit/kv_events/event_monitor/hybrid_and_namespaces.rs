@@ -23,6 +23,7 @@ use smg_worker::{
 use super::super::{index_sink::RowId, IndexSink, KvEventMonitor, OpenRow};
 use crate::{
     kv_events::index_backend::KvIndex,
+    observability::cache_trace,
     policies::{
         test_support::make_workers, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy,
         SelectWorkerInfo,
@@ -1471,6 +1472,9 @@ fn open_labeled_worker(
     let mut builder = BasicWorkerBuilder::new(url);
     if let Some(value) = uses_mamba {
         builder = builder.label("uses_mamba_radix_cache", value);
+        if value == "true" {
+            builder = builder.label("mamba_path_state_cap", "1");
+        }
     }
     let worker: Arc<dyn Worker> = Arc::new(builder.build());
     let row = sink
@@ -1609,4 +1613,281 @@ fn sglang_recurrent_state_without_cache_groups_caps_to_leaves_and_branches() {
         (6, 3),
         "explicit mamba cache group still caps past its rightmost checkpoint"
     );
+}
+
+fn open_worker_with_labels(
+    sink: &Arc<IndexSink>,
+    index: &Arc<KvIndex>,
+    url: &str,
+    rank: Option<usize>,
+    labels: &[(&str, &str)],
+) -> (Arc<OpenRow>, RowId, u32) {
+    let mut builder = BasicWorkerBuilder::new(url);
+    for &(k, v) in labels {
+        builder = builder.label(k, v);
+    }
+    let worker: Arc<dyn Worker> = Arc::new(builder.build());
+    let row = sink
+        .open_with_worker(Arc::clone(index), UNKNOWN_MODEL_ID, url, rank, worker, None)
+        .expect("worker interned");
+    let (feed, id) = row.into_feed();
+    let worker_id = index.worker_id(url).expect("interned worker id");
+    (feed, id, worker_id)
+}
+
+fn overlap_after_cap(index: &KvIndex, worker: u32, tokens: &[u32], ns: Namespace) -> (u32, u32) {
+    let hashes = namespaced_request_content_hashes(tokens, BLOCK_SIZE, ns.0, ns.1);
+    let mut overlap = index.find_matches(&hashes, false);
+    let uncapped = overlap.scores.get(&worker).copied().unwrap_or(0);
+    let _ = index.cap_by_groups(&hashes, BLOCK_SIZE, &mut overlap);
+    (uncapped, overlap.scores.get(&worker).copied().unwrap_or(0))
+}
+
+#[tokio::test]
+async fn inferred_state_gates_on_per_path_cap_one_and_trace_omits_group_zero() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let full = tokens_for(6, 300);
+    let prefix = &full[..3 * BLOCK_SIZE];
+
+    for (idx, labels) in [
+        &[("uses_mamba_radix_cache", "true")][..],
+        &[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "2"),
+            ("hybrid_cache_checkpoints_level", "2"),
+            ("hybrid_cache_checkpoint_policy", "both"),
+        ][..],
+        &[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "-1"),
+            ("hybrid_cache_checkpoints_level", "3"),
+        ][..],
+        &[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "1"),
+            ("hybrid_cache_checkpoints_level", "2"),
+            ("hybrid_cache_checkpoint_policy", "prefill"),
+        ][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = format!("grpc://uncapped-{idx}:9000");
+        let (feed, id, wid) = open_worker_with_labels(&sink, &index, &url, None, labels);
+        assert_eq!(
+            admit(
+                &feed,
+                id,
+                &live_batch(
+                    1,
+                    vec![stored_in_ns(NS_BASE, None, &full, 10 + idx as i64 * 10)]
+                )
+            ),
+            BatchOutcome::Applied
+        );
+        assert!(
+            index.groups().get(wid).is_none(),
+            "case {idx} stays uncapped"
+        );
+        assert_eq!(overlap_after_cap(&index, wid, prefix, NS_BASE), (3, 3));
+    }
+
+    // Inferred cap must not report group 0 in GroupCap or cache_trace.
+    let (feed_cap, id_cap, w_cap) = open_worker_with_labels(
+        &sink,
+        &index,
+        "grpc://cap1:9000",
+        None,
+        &[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "1"),
+        ],
+    );
+    let branch_tail = tokens_for(2, 950);
+    assert_eq!(
+        admit(
+            &feed_cap,
+            id_cap,
+            &live_batch(1, vec![stored_in_ns(NS_BASE, None, &full, 500)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(
+            &feed_cap,
+            id_cap,
+            &live_batch(2, vec![stored_in_ns(NS_BASE, Some(502), &branch_tail, 600)])
+        ),
+        BatchOutcome::Applied
+    );
+    let query = &full[..5 * BLOCK_SIZE];
+    let hashes = namespaced_request_content_hashes(query, BLOCK_SIZE, None, None);
+    let mut overlap = index.find_matches(&hashes, false);
+    let caps = index.cap_by_groups(&hashes, BLOCK_SIZE, &mut overlap);
+    let cap = caps
+        .iter()
+        .find(|c| c.worker == w_cap)
+        .expect("inferred cap recorded");
+    assert_eq!(cap.group, kv_index::INFERRED_STATE_GROUP);
+
+    let rows = cache_trace::scope(true, async {
+        let workers = make_workers(&["grpc://cap1:9000"]);
+        let (policy, _) = policy_for(&index, 0);
+        let picked = policy.select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                tokens: Some(query),
+                ..Default::default()
+            },
+        );
+        cache_trace::selection("cache_aware", "test", &workers, picked);
+        cache_trace::captured_selections()
+    })
+    .await;
+    let pred = &rows[0]["prediction"];
+    assert_eq!(pred["uncapped_blocks"], 5);
+    assert!(
+        pred.get("capped_by_group").is_none(),
+        "inferred cap must not emit engine group 0: {pred}"
+    );
+}
+
+#[test]
+fn unpinned_dp_worker_isolates_inferred_topology_and_removals_per_rank() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (feed, id, wid) = open_worker_with_labels(
+        &sink,
+        &index,
+        "grpc://unpinned:9000",
+        None,
+        &[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "1"),
+        ],
+    );
+
+    let ab = tokens_for(2, 100);
+    let mut abc = ab.clone();
+    abc.extend_from_slice(&tokens_for(1, 500));
+    let mut abd = ab.clone();
+    abd.extend_from_slice(&tokens_for(1, 600));
+
+    let ranked = |seq: u64, rank: i32, events: Vec<KvCacheEvent>| KvEventBatch {
+        dp_rank: Some(rank),
+        ..live_batch(seq, events)
+    };
+    assert_eq!(
+        admit(
+            &feed,
+            id,
+            &ranked(1, 0, vec![stored_in_ns(NS_BASE, None, &abc, 10)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(
+            &feed,
+            id,
+            &ranked(
+                1,
+                1,
+                vec![
+                    stored_in_ns(NS_BASE, None, &ab, 10),
+                    stored_in_ns(NS_BASE, Some(11), &tokens_for(1, 600), 20),
+                ]
+            )
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        capped_depths(&index, wid, &ab, NS_BASE),
+        (2, 0),
+        "disjoint tails on two ranks must not infer a branch at AB"
+    );
+
+    // Removing C on rank 0 leaves rank 0 with a real leaf at B, preserved beside rank 1's D.
+    assert_eq!(
+        admit(&feed, id, &ranked(2, 0, vec![removed_event(&[12], None)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(capped_depths(&index, wid, &ab, NS_BASE), (2, 2));
+
+    // Removing B on rank 0 drops rank 0's leaf at B even while rank 1 still holds B.
+    assert_eq!(
+        admit(&feed, id, &ranked(3, 0, vec![removed_event(&[11], None)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(capped_depths(&index, wid, &ab, NS_BASE), (2, 1));
+}
+
+#[test]
+fn same_url_dp_member_replacement_updates_inferred_state_and_requests_resync() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://dp-host:9000";
+    let pending = sink.prepare_engine(engine);
+    let r0_url = "grpc://dp-host:9000#0";
+    let r1_url = "grpc://dp-host:9000#1";
+
+    let w0: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(r0_url).build());
+    let row = sink
+        .open_with_worker(
+            Arc::clone(&index),
+            UNKNOWN_MODEL_ID,
+            r0_url,
+            Some(0),
+            w0,
+            Some(pending),
+        )
+        .expect("carrier open");
+    let (feed, id) = row.into_feed();
+
+    let w1_plain: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(r1_url).build());
+    sink.enroll_member_with_worker(engine, r1_url, Some(1), w1_plain);
+    let w1_id = index.worker_id(r1_url).expect("rank 1 interned");
+
+    let full = tokens_for(4, 200);
+    let prefix = &full[..2 * BLOCK_SIZE];
+    let r1_batch = |seq: u64, events: Vec<KvCacheEvent>| KvEventBatch {
+        dp_rank: Some(1),
+        ..live_batch(seq, events)
+    };
+    assert_eq!(
+        admit(
+            &feed,
+            id,
+            &r1_batch(1, vec![stored_in_ns(NS_BASE, None, &full, 10)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.resync_requested(id), 0);
+
+    // Enabling inference on a populated same-URL replacement must request resync and apply after reset.
+    let w1_hybrid: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(r1_url)
+            .label("uses_mamba_radix_cache", "true")
+            .label("mamba_path_state_cap", "1")
+            .build(),
+    );
+    sink.enroll_member_with_worker(engine, r1_url, Some(1), w1_hybrid);
+    assert_eq!(sink.resync_requested(id), 1);
+    let _ = feed.take_resync(id);
+    assert_eq!(
+        admit(
+            &feed,
+            id,
+            &r1_batch(1, vec![stored_in_ns(NS_BASE, None, &full, 10)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(capped_depths(&index, w1_id, prefix, NS_BASE), (2, 0));
+
+    // Disabling inference on a populated same-URL replacement lifts the cap immediately without resync.
+    let w1_plain_again: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(r1_url).build());
+    sink.enroll_member_with_worker(engine, r1_url, Some(1), w1_plain_again);
+    assert_eq!(sink.resync_requested(id), 1);
+    assert!(index.groups().is_empty());
+    assert_eq!(overlap_after_cap(&index, w1_id, prefix, NS_BASE), (2, 2));
 }

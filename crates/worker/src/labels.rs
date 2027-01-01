@@ -48,15 +48,56 @@ pub fn shadow_set(worker: &dyn Worker) -> Option<&str> {
 /// kept. An absent label reads as unknown, never as a refusal.
 pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
 
-/// Whether the worker runs a recurrent-state radix cache whose KV events carry no cache group.
+/// SGLang recurrent-state radix-cache labels.
 pub const USES_MAMBA_RADIX_CACHE_LABEL: &str = "uses_mamba_radix_cache";
+pub const MAMBA_PATH_STATE_CAP_LABEL: &str = "mamba_path_state_cap";
+pub const MAMBA_MAX_STATES_PER_PATH_LABEL: &str = "mamba_max_states_per_path";
+pub const HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL: &str = "hybrid_cache_checkpoints_level";
+pub const HYBRID_CACHE_CHECKPOINT_POLICY_LABEL: &str = "hybrid_cache_checkpoint_policy";
 
+/// Whether groupless KV events on `worker` follow SGLang's one-state-per-path leaf/branch rule.
 #[cfg(feature = "runtime")]
-pub fn uses_mamba_radix_cache(worker: &dyn Worker) -> bool {
+pub fn infers_mamba_state(worker: &dyn Worker) -> bool {
     let labels = &worker.metadata().spec.labels;
-    labels
-        .get(USES_MAMBA_RADIX_CACHE_LABEL)
-        .is_some_and(|v| v == "true")
+    let get = |k: &str| labels.get(k).map(String::as_str);
+    let policy = get(HYBRID_CACHE_CHECKPOINT_POLICY_LABEL);
+    if get(USES_MAMBA_RADIX_CACHE_LABEL) != Some("true")
+        || !matches!(policy, None | Some("decode") | Some("both"))
+    {
+        return false;
+    }
+    if let Some(cap) =
+        get(MAMBA_PATH_STATE_CAP_LABEL).or_else(|| get(MAMBA_MAX_STATES_PER_PATH_LABEL))
+    {
+        return cap == "1";
+    }
+    get(HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL) == Some("2") && policy != Some("both")
+}
+
+/// Validates explicit recurrent-state cache labels; absent labels are allowed.
+pub fn validate_mamba_cache_labels(labels: &HashMap<String, String>) -> Result<(), String> {
+    for (k, v) in labels {
+        let want = match k.as_str() {
+            USES_MAMBA_RADIX_CACHE_LABEL if v != "true" && v != "false" => "\"true\" or \"false\"",
+            MAMBA_PATH_STATE_CAP_LABEL | MAMBA_MAX_STATES_PER_PATH_LABEL
+                if !v.parse::<i64>().is_ok_and(|n| n == -1 || n >= 1) =>
+            {
+                "-1 or a positive integer"
+            }
+            HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL if v != "2" && v != "3" => "\"2\" or \"3\"",
+            HYBRID_CACHE_CHECKPOINT_POLICY_LABEL
+                if !matches!(v.as_str(), "both" | "prefill" | "decode") =>
+            {
+                "\"both\", \"prefill\", or \"decode\""
+            }
+            _ => continue,
+        };
+        if has_control_character(v) {
+            return Err(format!("label '{k}' must not contain control characters"));
+        }
+        return Err(format!("label '{k}' must be {want}, not {v:?}"));
+    }
+    Ok(())
 }
 
 /// The value is comma-separated, for example `cache_salt,extra_key`; an absent label means none.

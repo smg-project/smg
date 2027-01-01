@@ -387,25 +387,51 @@ fn the_server_info_surfaces_uses_mamba_radix_cache() {
     let hybrid: ServerInfo = serde_json::from_value(serde_json::json!({
         "model_path": "Qwen/Qwen4-35B-A3B-FP8",
         "uses_mamba_radix_cache": true,
+        "mamba_path_state_cap": 1,
+        "hybrid_cache_checkpoints_level": 2,
+        "hybrid_cache_checkpoint_policy": "decode",
     }))
     .expect("deserialize hybrid ServerInfo");
+    let labels = flat_labels(&hybrid);
     assert_eq!(
-        flat_labels(&hybrid)
-            .get("uses_mamba_radix_cache")
-            .map(String::as_str),
+        labels.get("uses_mamba_radix_cache").map(String::as_str),
         Some("true")
+    );
+    assert_eq!(
+        labels.get("mamba_path_state_cap").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        labels
+            .get("hybrid_cache_checkpoints_level")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        labels
+            .get("hybrid_cache_checkpoint_policy")
+            .map(String::as_str),
+        Some("decode")
     );
 
     let plain: ServerInfo = serde_json::from_value(serde_json::json!({
         "model_path": "meta-llama/Llama-3.1-8B",
         "uses_mamba_radix_cache": false,
+        "mamba_max_states_per_path": -1,
     }))
     .expect("deserialize plain ServerInfo");
+    let plain_labels = flat_labels(&plain);
     assert_eq!(
-        flat_labels(&plain)
+        plain_labels
             .get("uses_mamba_radix_cache")
             .map(String::as_str),
         Some("false")
+    );
+    assert_eq!(
+        plain_labels
+            .get("mamba_max_states_per_path")
+            .map(String::as_str),
+        Some("-1")
     );
 }
 

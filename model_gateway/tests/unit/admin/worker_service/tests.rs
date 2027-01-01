@@ -1810,6 +1810,34 @@ fn a_set_of_shadow_workers_has_a_name() {
 }
 
 #[test]
+fn malformed_mamba_cache_labels_are_rejected_and_valid_or_absent_pass() {
+    validate_labels(&HashMap::new()).expect("absent labels pass");
+    let valid: HashMap<String, String> = [
+        ("uses_mamba_radix_cache", "true"),
+        ("mamba_path_state_cap", "1"),
+        ("mamba_max_states_per_path", "-1"),
+        ("hybrid_cache_checkpoints_level", "2"),
+        ("hybrid_cache_checkpoint_policy", "decode"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    validate_labels(&valid).expect("valid mamba labels pass");
+
+    for (key, bad) in [
+        ("uses_mamba_radix_cache", "ture"),
+        ("mamba_path_state_cap", "0"),
+        ("mamba_max_states_per_path", "abc"),
+        ("hybrid_cache_checkpoints_level", "1"),
+        ("hybrid_cache_checkpoint_policy", "all"),
+    ] {
+        let labels = HashMap::from([(key.to_string(), bad.to_string())]);
+        let err = validate_labels(&labels).expect_err("malformed mamba label must fail");
+        assert!(err.to_string().contains(key), "{key}={bad:?}: {err}");
+    }
+}
+
+#[test]
 fn list_workers_by_origin_tells_local_from_discovered() {
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, "http://local:30000", None);

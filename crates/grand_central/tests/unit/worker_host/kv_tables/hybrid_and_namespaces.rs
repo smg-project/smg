@@ -1098,6 +1098,7 @@ fn sglang_recurrent_state_worker_caps_groupless_overlaps_across_dp_ranks() {
     );
     let mut labels = BTreeMap::new();
     labels.insert("uses_mamba_radix_cache".to_owned(), "true".to_owned());
+    labels.insert("mamba_path_state_cap".to_owned(), "1".to_owned());
 
     let mut ranks = Vec::new();
     for rank in 0..2u16 {
@@ -1207,4 +1208,27 @@ fn sglang_recurrent_state_worker_caps_groupless_overlaps_across_dp_ranks() {
     );
     assert_eq!(rig.capped_overlap(ranks[0], &interior).depth, 2);
     assert_eq!(rig.capped_overlap(ranks[1], &interior).depth, 0);
+
+    #[cfg(feature = "controller")]
+    {
+        let lent = tables.lend(MODEL).expect("model index lent");
+        let (chain, groups) = lent.chain();
+        let (n0, n1) = (
+            lent.number_of(ranks[0]).expect("rank 0 number"),
+            lent.number_of(ranks[1]).expect("rank 1 number"),
+        );
+        let mut kept = Vec::new();
+        let mask = [(1u64 << n0) | (1u64 << n1)];
+        deepest_within_groups(
+            chain,
+            groups,
+            &interior,
+            BLOCK_SIZE as u32,
+            &mask,
+            1,
+            &mut |_| 0,
+            &mut kept,
+        );
+        assert_eq!(kept, vec![(n0, 2)]);
+    }
 }

@@ -194,7 +194,9 @@ pub fn apply_batch_measured<I: BlockIndex>(
             _ => {}
         }
     }
+    worker_blocks.active_rank = batch.dp_rank.unwrap_or(0);
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
+    worker_blocks.active_rank = 0;
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
     let lag = if batch.snapshot.is_some() || batch.replayed {
@@ -325,7 +327,7 @@ fn apply_stored<I: BlockIndex>(
                 blocks.len(),
                 tier,
             );
-            Some((parent_seq_hash, blocks.len()))
+            Some((parent_seq_hash, blocks.len(), false))
         }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
             worker_blocks.counters.parentless_stores += 1;
@@ -349,11 +351,11 @@ fn apply_stored<I: BlockIndex>(
                     placed,
                     tier,
                 );
-                (placed > 0).then_some((parent_seq_hash, placed))
+                (placed > 0 || parent_seq_hash.is_some()).then_some((parent_seq_hash, placed, true))
             }
         }
     };
-    if placed_after.is_some()
+    if placed_after.is_some_and(|(_, placed, _)| placed > 0)
         && worker_blocks.infer_state
         && !worker_blocks.shown.has_non_main()
         && (stored.group_idx, stored.kv_cache_spec_kind.as_deref()) == (None, None)
@@ -363,13 +365,15 @@ fn apply_stored<I: BlockIndex>(
         view.created_over(usize::from(had_blocks));
         view.set_inferred_state(true);
     }
-    if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
+    if let (Some((parent, placed, truncated)), Some(view)) = (placed_after, &worker_blocks.groups) {
         let named: Vec<(SequenceHash, ContentHash)> = blocks
             .iter()
             .take(placed)
             .map(|block| (block.seq_hash, block.content_hash))
             .collect();
-        worker_blocks.counters.group_blocks += view.main_stored(parent, &named) as u64;
+        let rank = worker_blocks.active_rank;
+        worker_blocks.counters.group_blocks +=
+            view.main_stored_for_rank(rank, tier as usize, parent, &named, truncated) as u64;
         worker_blocks.counters.group_unnamed = view.unnamed_blocks();
     }
     if blocks.capacity() > SCRATCH_CAP {
@@ -490,7 +494,12 @@ fn apply_removed<I: BlockIndex>(
 
     indexer.apply_removed(worker_id, &seq_hashes, &mut worker_blocks.blocks);
     if let Some(view) = &worker_blocks.groups {
-        view.main_removed(&seq_hashes);
+        let raw: Vec<SequenceHash> = removed
+            .block_hashes
+            .iter()
+            .map(|&h| SequenceHash::from(h))
+            .collect();
+        view.main_removed_for_rank(worker_blocks.active_rank, tier as usize, &seq_hashes, &raw);
     }
     if seq_hashes.capacity() > SCRATCH_CAP {
         seq_hashes.clear();
@@ -987,6 +996,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
     infer_state: bool,
+    active_rank: i32,
     /// 0 until a store names a width.
     block_of_record: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
@@ -1002,11 +1012,22 @@ const SCRATCH_CAP: usize = 1024;
 
 impl<H: HeldBlocks> WorkerIndexState<H> {
     /// Infer recurrent-state checkpoints from the main-lane tree while events carry no cache group.
-    pub fn set_inferred_state(&mut self, infer: bool) {
+    pub fn set_inferred_state(&mut self, infer: bool) -> bool {
+        let changed = self.infer_state != infer;
         self.infer_state = infer;
-        if let Some(view) = self.groups.as_ref().filter(|_| !infer) {
-            view.set_inferred_state(false);
+        if let Some(view) = &self.groups {
+            if !infer {
+                view.set_inferred_state(false);
+            } else if !self.shown.has_non_main() {
+                view.set_inferred_state(true);
+            }
         }
+        changed
+    }
+
+    /// Whether explicit non-main cache groups have appeared on this worker.
+    pub fn has_explicit_groups(&self) -> bool {
+        self.shown.has_non_main()
     }
 
     /// Resets the worker's copies, group view and block of record after the index dropped all its

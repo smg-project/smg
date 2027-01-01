@@ -1747,6 +1747,27 @@ async fn a_refreshed_decoding_policy_with_a_control_character_is_refused() {
 }
 
 #[tokio::test]
+async fn malformed_mamba_cache_label_update_is_refused() {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w-mamba:8000")
+            .status(WorkerStatus::Ready)
+            .label("uses_mamba_radix_cache", "true")
+            .build(),
+    );
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+    let mut ctx = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&worker),
+        labels_of(&[("uses_mamba_radix_cache", "ture")]),
+    );
+    let err = UpdateWorkerPropertiesStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("malformed mamba cache label update must fail");
+    assert!(err.to_string().contains("uses_mamba_radix_cache"), "{err}");
+}
+
+#[tokio::test]
 async fn an_external_workers_cards_are_left_as_they_are() {
     for cards in [
         vec![ModelCard::new("a")],

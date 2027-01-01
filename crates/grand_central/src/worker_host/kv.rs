@@ -28,7 +28,7 @@ use smg_worker::{
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
     },
-    labels::uses_mamba_radix_cache,
+    labels::infers_mamba_state,
     metrics::writers::Metrics,
     registry::Generation,
     runtime::WorkerRuntime,
@@ -1076,10 +1076,7 @@ where
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<Self::Sink>> {
-        let meta = (
-            worker.runtime_state(),
-            uses_mamba_radix_cache(worker.as_ref()),
-        );
+        let meta = (worker.runtime_state(), infers_mamba_state(worker.as_ref()));
         let ticket = ticket.and_then(|row| {
             self.sink
                 .begin_with_runtime(row, (model, worker.url()), meta, || {

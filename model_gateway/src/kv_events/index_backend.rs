@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, fmt, sync::Arc};
 use kv_index::{
     chain_prefix_hash, ApplyError, ChainBlockMap, ChainIndexStats, ContentHash, GroupCap,
     GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock, WorkerGroups,
-    WorkerIdExhausted,
+    WorkerIdExhausted, INFERRED_STATE_GROUP,
 };
 use smg_grand_central::engine::{overlap, CacheIndex, PeerGroups};
 use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
@@ -298,7 +298,7 @@ impl KvIndex {
                     worker,
                     uncapped: *depth,
                     capped: cap.depth,
-                    group: cap.by.unwrap_or(0),
+                    group: cap.by.unwrap_or(INFERRED_STATE_GROUP),
                 });
                 *depth = cap.depth;
             }

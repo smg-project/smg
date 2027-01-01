@@ -19,7 +19,7 @@ use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
     ContentHash, GroupCap, ModelPlacements, ModelTrees, SequenceHash, StampKind, TenantId,
-    TokenTree, Tree,
+    TokenTree, Tree, INFERRED_STATE_GROUP,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -2550,7 +2550,9 @@ impl CacheAwarePolicy {
                 .and_then(|candidate| candidate.group_cap);
             if let Some((uncapped, group)) = group_cap {
                 prediction["uncapped_blocks"] = uncapped.into();
-                prediction["capped_by_group"] = group.into();
+                if group != INFERRED_STATE_GROUP {
+                    prediction["capped_by_group"] = group.into();
+                }
             }
             cache_trace::prediction(prediction);
         }
