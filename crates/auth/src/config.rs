@@ -34,10 +34,12 @@ impl std::str::FromStr for Role {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "admin" => Ok(Role::Admin),
-            "user" => Ok(Role::User),
-            _ => Err(format!("Invalid role: {s}. Valid roles: admin, user")),
+        if s.eq_ignore_ascii_case("admin") {
+            Ok(Role::Admin)
+        } else if s.eq_ignore_ascii_case("user") {
+            Ok(Role::User)
+        } else {
+            Err(format!("Invalid role: {s}. Valid roles: admin, user"))
         }
     }
 }

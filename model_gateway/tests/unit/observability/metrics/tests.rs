@@ -592,6 +592,7 @@ fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m1",
@@ -667,6 +668,7 @@ fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
         outcome: "deepest_holder",
     };
     let answer = |ttft: Option<Duration>, selection| StreamingMetricsParams {
+        request_id: None,
         router_type: metrics_labels::ROUTER_GRPC,
         backend_type: metrics_labels::BACKEND_REGULAR,
         model_id: "m1",
@@ -716,6 +718,7 @@ fn the_dispatch_wait_renders_on_the_request_duration_edges() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m1",
@@ -763,6 +766,7 @@ fn the_dispatch_wait_after_body_renders_on_the_dispatch_wait_edges() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m1",
@@ -1256,6 +1260,7 @@ fn router_stream_families_name_the_attempt_anchor() {
     let (rendered, ()) = with_test_recorder(|| {
         init_metrics();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m",
@@ -1308,6 +1313,7 @@ fn the_dispatch_wait_help_names_its_clock_its_answers_and_its_sum_with_the_ttft(
     let (rendered, ()) = with_test_recorder(|| {
         init_metrics();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m",
@@ -1347,6 +1353,7 @@ fn the_dispatch_wait_after_body_help_names_what_it_takes_off_and_what_each_famil
     let (rendered, ()) = with_test_recorder(|| {
         init_metrics();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m",
@@ -1388,6 +1395,7 @@ fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
             ("unstamped", Some(Duration::from_millis(40)), None),
         ] {
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: None,
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: metrics_labels::BACKEND_PD,
                 model_id,
@@ -1443,6 +1451,7 @@ fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
 fn the_dispatch_wait_is_recorded_whenever_an_answer_carries_one() {
     let record = |model_id: &str, ttft: Option<Duration>, dispatch_wait: Option<Duration>| {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_PD,
             model_id,
@@ -1671,6 +1680,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
             (Some(Duration::from_millis(5)), None, 1, Some(7)),
         ] {
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: None,
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: metrics_labels::BACKEND_REGULAR,
                 model_id: "m1",
@@ -1686,6 +1696,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
             });
         }
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m2",
@@ -1764,6 +1775,7 @@ fn a_static_label_at_two_addresses_counts_into_one_series() {
             rounds += 1;
             for (endpoint, model_id) in streams {
                 Metrics::record_streaming_metrics(StreamingMetricsParams {
+                    request_id: None,
                     router_type: "grpc",
                     backend_type: "regular",
                     model_id,
@@ -1825,6 +1837,7 @@ fn the_selection_series_render_the_same_through_kept_handles() {
             [("m1", deepest, 40), ("m1", deepest, 60), ("m2", miss, 90)]
         {
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: None,
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: metrics_labels::BACKEND_REGULAR,
                 model_id,
@@ -1939,6 +1952,7 @@ fn time_per_router_record() {
     let streamed = |dispatch_wait: Option<Duration>| {
         request(STREAMING_TRUE);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: MODEL,

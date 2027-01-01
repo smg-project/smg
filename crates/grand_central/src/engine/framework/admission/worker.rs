@@ -20,8 +20,9 @@ use tracing::warn;
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, WorkerLoad,
+    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -452,6 +453,74 @@ impl LoadLimits {
         }
     }
 
+    #[inline]
+    fn mark_load(&self, load: &WorkerLoad, pool: usize, marks: u64) -> u64 {
+        let was = load.over.fetch_or(marks, SeqCst);
+        #[cfg(test)]
+        super::tests::load_panics::run_the_mark_step(load, marks);
+        self.moved_over(pool, was, was | marks);
+        was
+    }
+
+    /// Marks for finite `candidate.in_flight` rules on `pool` (skipping bits in `skip`) when
+    /// `load_panicked` is latched on a live worker; `clear` also sets mixed request rooms to `-inf`.
+    fn panicked_marks(&self, load: &WorkerLoad, pool: usize, skip: u64, clear: bool) -> u64 {
+        let w = &load.live_worker;
+        let live = w.as_ref().is_some_and(|w| w.strong_count() != 0);
+        if !load.load_panicked.load(SeqCst) || !observe_liveness(live) {
+            return 0;
+        }
+        let (every, mut marks) = (self.hold.entries.every_level(), 0);
+        for (at, (rule, stated)) in self.readings(load).enumerate() {
+            if skip & uncounted_bit(at) == 0
+                && rule.pool == pool
+                && rule.terms.in_flight != 0.0
+                && stated.read().1.is_finite()
+            {
+                marks |= every * over_bit(at, 0);
+                for slot in stated
+                    .room
+                    .as_deref()
+                    .filter(|_| clear)
+                    .into_iter()
+                    .flatten()
+                {
+                    slot.store(f64::NEG_INFINITY.to_bits(), Release);
+                }
+            }
+        }
+        marks
+    }
+
+    /// True where a latched `Worker::load` panic closed or retired `load` on `pool`.
+    #[inline(always)]
+    pub(super) fn closed_by_panic(&self, load: &WorkerLoad, pool: usize) -> bool {
+        load.live_worker.is_some()
+            && load.load_panicked.load(SeqCst)
+            && self.close_panicked_in_flight(load, pool)
+    }
+
+    /// Closes counted finite `candidate.in_flight` rules on `pool` after a panic; true refuses.
+    #[cold]
+    #[inline(never)]
+    fn close_panicked_in_flight(&self, load: &WorkerLoad, pool: usize) -> bool {
+        let _judging = load.judging.lock();
+        let over = load.over.load(SeqCst);
+        if over & RETIRED != 0 {
+            return true;
+        }
+        let marks = self.panicked_marks(load, pool, over, self.reads_request());
+        if marks == 0 {
+            return false;
+        }
+        if over & marks != marks {
+            let was = self.mark_load(load, pool, marks);
+            (marks & !was != 0).then(|| self.moved(pool, was, was | marks));
+            fence(SeqCst);
+        }
+        true
+    }
+
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
     }
@@ -845,13 +914,11 @@ impl Since {
             || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
 
-    /// Every write of a member's marks after its join is here or in [`Self::remark`], so that the
-    /// counts of [`LoadLimits::moved_over`] move with it. Answers the marks before.
+    /// Every write of a member's marks after its join goes through [`LoadLimits::mark_load`] or
+    /// [`Self::remark`], so that [`LoadLimits::moved_over`] moves with it. Answers the marks before.
     #[inline]
     pub(super) fn mark(&self, marks: u64) -> u64 {
-        let was = self.load.over.fetch_or(marks, SeqCst);
-        self.load_limits.moved_over(self.pool, was, was | marks);
-        was
+        self.load_limits.mark_load(&self.load, self.pool, marks)
     }
 
     /// Fails with the marks that stand where another write came first.
@@ -898,24 +965,7 @@ impl Since {
             }
         }
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
-        // Match read_in_flight on expired Weak (no stabilize spin) without dropping worker Arc.
-        if self.load.load_panicked.load(SeqCst)
-            && observe_liveness(
-                self.load
-                    .live_worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.strong_count() != 0),
-            )
-        {
-            for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
-                if rule.pool == self.pool
-                    && rule.terms.in_flight != 0.0
-                    && stated.read().1.is_finite()
-                {
-                    marks |= entries.every_level() * over_bit(at, 0);
-                }
-            }
-        }
+        marks |= load_limits.panicked_marks(&self.load, self.pool, 0, false);
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
@@ -1217,7 +1267,9 @@ impl Since {
         }
         // A pick that finds these bits set moves no count, so it must find the count moved too.
         let _judging = self.load.judging.lock();
+        let _turn = Turn::begin(&self.load.restating);
         let was = self.mark(UNCOUNTED | RETIRED);
+        drop(_turn);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }

@@ -495,6 +495,7 @@ fn main_group_shown<I: BlockIndex>(
     group_count: usize,
 ) {
     let signal = worker_blocks.blocks.hashes();
+    let signal_width = worker_blocks.block_of_record();
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
     worker_blocks.copies.clear();
     worker_blocks.counters.main_signal_dropped += signal.len() as u64;
@@ -502,6 +503,9 @@ fn main_group_shown<I: BlockIndex>(
     view.restarted();
     match group_count {
         1 if group_mask(group) != 0 => {
+            if let Some(width) = signal_width {
+                view.learn(group, None, width);
+            }
             view.waiting(group_mask(group), &signal);
             worker_blocks.counters.group_dropped = view.dropped_blocks();
         }

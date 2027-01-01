@@ -55,6 +55,7 @@ pub(super) fn assigned(
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: None,
     };
@@ -846,6 +847,7 @@ pub(super) fn assigned_message(
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: Span::none(),
             marked: None,
         },

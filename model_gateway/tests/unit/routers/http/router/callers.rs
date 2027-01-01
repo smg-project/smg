@@ -4,16 +4,17 @@ use smg_worker::test_support::no_health_check;
 
 use super::{
     tests::{
-        fixed_status_upstream, plain_worker, spawn_capture_stub, streamed_request, streaming_router,
+        fixed_status_upstream, plain_worker, spawn_capture_stub, streamed_request,
+        streaming_router_with_registry,
     },
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
     middleware::tenant_resolution::TakenRouteRequestMeta,
     routers::{
         common::{
             place_request::callers::{asking, callers_engine_on, Said, OWN_TENANT},
+            placement::tests::engine_registry,
             test_support::fast_retry_config,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -30,7 +31,8 @@ async fn router_over(paths: &[&str]) -> (Router, Said) {
         .worker_type(WorkerType::Regular)
         .health_config(no_health_check())
         .build();
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     router.retry_config = fast_retry_config(1);
     let said = callers_engine_on(&router.policy_registry);
     (router, said)
@@ -128,8 +130,8 @@ async fn a_transcription_is_decided_by_the_binding_its_caller_names() {
 #[tokio::test]
 async fn a_streamed_request_states_the_caller_its_tenant_resolution_left() {
     let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![plain_worker(&url)],
     );
@@ -157,7 +159,8 @@ async fn realtime_router() -> (Router, Said) {
         .label("realtime", "true")
         .health_config(no_health_check())
         .build();
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let said = callers_engine_on(&router.policy_registry);
     (router, said)
 }
@@ -276,7 +279,7 @@ mod under_controller {
         *,
     };
     use crate::{
-        app_context::worker_follower_tests::{link, until, MODEL},
+        app_context::worker_follower_tests::{link, spec_applied, until, MODEL},
         observability::cache_trace,
     };
 
@@ -364,7 +367,7 @@ mod under_controller {
             }
             let (app, router) = gateway(served.address, 3).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
+            let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", in_force).await;
 
             let rows = [
@@ -413,7 +416,7 @@ mod under_controller {
             tell(&served, &url, false);
             let (app, router) = gateway(served.address, 1).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
+            let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", in_force).await;
 
             let theirs = || async {

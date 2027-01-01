@@ -138,7 +138,7 @@ mod tests {
     };
 
     fn required_calls(payload: &serde_json::Value) -> &[serde_json::Value] {
-        payload["format"]["content"]["elements"][0]["elements"]
+        payload["format"]["elements"][0]["content"]["elements"][0]["elements"]
             .as_array()
             .expect("the calls' tags")
     }
@@ -158,8 +158,12 @@ mod tests {
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
-            payload,
-            value!({"format": {
+            payload["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "any_text", "excludes": ["<tool_call>"]}})
+        );
+        assert_eq!(
+            payload["format"]["elements"][0],
+            value!({
                 "type": "plus",
                 "content": {"type": "sequence", "elements": [{"type": "or", "elements": [
                     {
@@ -213,7 +217,7 @@ mod tests {
                         "end": "\n</tool_call>",
                     },
                 ]}, newline, newline]},
-            }})
+            })
         );
     }
 
@@ -525,7 +529,7 @@ mod tests {
                 .expect("a grammar")
                 .payload();
             assert_eq!(
-                payload["format"]["tags"][0]["content"]["style"],
+                payload["format"]["elements"][0]["tags"][0]["content"]["style"],
                 "glm_xml",
                 "{}",
                 format.name()
@@ -547,7 +551,9 @@ mod tests {
                 .grammar(&tools, true, false)
                 .expect("a grammar")
                 .payload();
-            let tags = payload["format"]["tags"].as_array().expect("the tags");
+            let tags = payload["format"]["elements"][0]["tags"]
+                .as_array()
+                .expect("the tags");
             assert!(!tags.is_empty(), "{}", format.name());
             for tag in tags {
                 assert_eq!(

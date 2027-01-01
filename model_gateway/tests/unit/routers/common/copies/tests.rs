@@ -1,13 +1,59 @@
-use super::Copies;
+use super::{watch, Arc, Copies, Duration, GrpcCopy, LiveMirror, Placed, SemaphorePermit};
 
-/// The places and the bytes that no copy holds.
+pub(crate) async fn send_grpc_with_fallback(
+    copies: &Copies,
+    placed: &Placed,
+    grpc: GrpcCopy,
+    sticky: Option<String>,
+    bytes: SemaphorePermit<'static>,
+    cut_rx: watch::Receiver<bool>,
+    fallback: Duration,
+) -> Result<(), &'static str> {
+    copies
+        .send_grpc(placed, grpc, sticky, bytes, cut_rx, fallback)
+        .await
+}
+
+/// The places and the bytes that no copy to the set that a `shadow` names by `labels` holds.
 pub(crate) fn free(copies: &Copies) -> (usize, usize) {
-    let (places, bytes) = (&copies.places, &copies.bytes);
-    (places.available_permits(), bytes.available_permits())
+    free_of(copies, "")
+}
+
+pub(crate) fn free_of(copies: &Copies, set: &str) -> (usize, usize) {
+    let set = copies.set(&Arc::from(set)).expect("a set");
+    (
+        set.places.available_permits(),
+        set.bytes.available_permits(),
+    )
 }
 
 /// Takes `places` and `bytes` as copies in flight do.
-pub(crate) fn hold(copies: &'static Copies, places: u32, bytes: u32) -> impl Sized {
-    let held = copies.places.try_acquire_many(places).expect("places");
-    (held, copies.bytes.try_acquire_many(bytes).expect("bytes"))
+pub(crate) fn hold(copies: &Copies, places: u32, bytes: u32) -> impl Sized {
+    hold_in(copies, "", places, bytes)
+}
+
+pub(crate) fn hold_in(copies: &Copies, set: &str, places: u32, bytes: u32) -> impl Sized {
+    let set = copies.set(&Arc::from(set)).expect("a set");
+    let held = set.places.try_acquire_many(places).expect("places");
+    (held, set.bytes.try_acquire_many(bytes).expect("bytes"))
+}
+
+/// The length of the prompts of `model` that `set` keeps as sent.
+pub(crate) fn copy_tree_chars(copies: &Copies, set: &str, model: &str) -> usize {
+    let set = copies.set(&Arc::from(set)).expect("a set");
+    let started = set.engine.get().and_then(Option::as_ref);
+    started
+        .and_then(|(_, trees)| trees.get())
+        .map_or(0, |trees| {
+            trees
+                .string_tree(model)
+                .get_tenant_char_count()
+                .values()
+                .sum()
+        })
+}
+
+/// Whether every pair in `live` has crossed the collected inspection cap.
+pub(crate) fn is_oversized(live: &LiveMirror) -> bool {
+    !live.0.is_empty() && live.0.iter().all(|pair| pair.state.lock().oversized)
 }

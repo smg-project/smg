@@ -207,7 +207,9 @@ The filter is soft: where no worker has room, every worker stays, and nothing is
 ## The overload check is separate
 
 `not-overloaded` removes a worker that is over a load limit of its role, in the admission its binding names.
-By default the gateway writes limits of 8 queued requests and 800 permille of active KV use.
+From flags, the gateway writes 8 queued requests and 800 permille of active KV use for pairs.
+Plain workers take no default limit; pass `--worker-overload-protection` or a threshold flag to add limits.
+
 The gateway drops worker thresholds on local registration and update.
 The standalone service still judges a worker that no load limit covers by its registration's thresholds.
 [Overload](policy-spec.md#overload) has the rules for each host.

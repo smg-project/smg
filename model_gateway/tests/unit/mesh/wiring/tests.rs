@@ -11,9 +11,14 @@ use tokio::time::sleep;
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig, policies::SelectWorkerInfo,
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    config::types::PolicyConfig,
+    policies::SelectWorkerInfo,
+    routers::{
+        common::placement::tests::engine_registry, grpc::backend_client::BasicWorkerBuilder,
+    },
 };
+
+mod shared_prefixes;
 
 fn empty_cluster_state() -> ClusterState {
     Arc::new(RwLock::new(BTreeMap::new()))
@@ -25,7 +30,7 @@ fn started(mesh: &MeshKV) -> Arc<MeshAdapters> {
         "node-a".into(),
         Arc::new(WorkerRegistry::new()),
         empty_cluster_state(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(engine_registry()),
     )
 }
 
@@ -38,7 +43,7 @@ async fn start_wires_worker_inbound_end_to_end() {
         "node-a".into(),
         registry.clone(),
         empty_cluster_state(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(engine_registry()),
     );
 
     let state = WorkerState {
@@ -63,7 +68,7 @@ async fn start_wires_worker_inbound_end_to_end() {
 }
 
 #[tokio::test]
-async fn tree_adapter_registers_and_flips_populate_flag() {
+async fn classic_tree_adapter_registers_and_flips_populate_flag() {
     let mesh = MeshKV::new("node-a".into());
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let _adapters = MeshAdapters::start(
@@ -138,7 +143,7 @@ fn cache_aware_policy_config() -> PolicyConfig {
 }
 
 #[tokio::test]
-async fn start_propagates_to_preexisting_model_policies() {
+async fn classic_start_propagates_to_preexisting_model_policies() {
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let preexisting = policy_registry.get_policy_or_default("qwen2");
     let cache_aware = as_cache_aware(preexisting.as_ref()).expect("cache_aware model policy");
@@ -163,7 +168,7 @@ async fn start_propagates_to_preexisting_model_policies() {
 }
 
 #[tokio::test]
-async fn detach_clears_populate_flag() {
+async fn classic_detach_clears_populate_flag() {
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let mesh = MeshKV::new("node-a".into());
     let _adapters = MeshAdapters::start(
@@ -185,7 +190,7 @@ async fn detach_clears_populate_flag() {
 }
 
 #[tokio::test]
-async fn producer_hook_publishes_delta_on_select_worker() {
+async fn classic_producer_hook_publishes_delta_on_select_worker() {
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let mesh = MeshKV::new("node-a".into());
     let adapters = MeshAdapters::start(
@@ -263,7 +268,7 @@ async fn producer_hook_publishes_delta_on_select_worker() {
 /// cannot distinguish "delta legitimately unknown" from "no
 /// policy on this node" and drives spurious repair traffic.
 #[tokio::test]
-async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
+async fn classic_bridge_returns_fallbacks_when_no_cache_aware_policy() {
     use crate::mesh::adapters::tree_sync::TreeRepairPage;
 
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
@@ -297,7 +302,7 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
 }
 
 #[tokio::test]
-async fn bridge_dispatches_through_default_policy() {
+async fn classic_bridge_dispatches_through_default_policy() {
     use kv_index::hash_node_path;
 
     use crate::mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage};

@@ -493,7 +493,24 @@ fn a_holder_of_the_longest_wait_within_the_loads_tie_is_named_by_the_first_ask()
 
 #[test]
 fn a_diverted_hit_is_answered_as_the_whole_pass_answers_it() {
-    let (asked_first, asked_whole) = (preset("cache_aware"), preset("cache_aware"));
+    let warmed = || {
+        use crate::document::spec::{PolicySpec, ScoreStage, WarmupSliceParams};
+        let mut doc = PolicySpec::preset("cache_aware").expect("a preset");
+        doc.profiles
+            .get_mut("cache_aware")
+            .expect("profile")
+            .score
+            .insert(
+                0,
+                ScoreStage::WarmupSlice(WarmupSliceParams {
+                    weight: 8.0,
+                    ..WarmupSliceParams::default()
+                })
+                .into(),
+            );
+        doc.validate().expect("validates")
+    };
+    let (asked_first, asked_whole) = (warmed(), warmed());
     let pool = reporting_pool(&[2, 0, 0, 0, 0, 0, 0, 0]);
     let column: Vec<AffinityFacts> = (0..8u32)
         .map(|at| AffinityFacts {

@@ -19,11 +19,11 @@ use super::fifo::Fifo;
 #[derive(Clone)]
 pub struct TokenBucket {
     inner: Arc<Mutex<TokenBucketInner>>,
-    capacity: f64,
     refill_rate: f64, // tokens per second
 }
 
 struct TokenBucketInner {
+    capacity: f64,
     tokens: f64,
     inflight: f64,
     /// Unit tests can advance Tokio's paused clock. Other builds use the system clock
@@ -105,7 +105,12 @@ impl Drop for FifoWaiterGuard<'_> {
         let mut inner = self.bucket.inner.lock();
         if inner.granted.remove(&self.id) {
             inner.inflight = (inner.inflight - self.tokens).max(0.0);
-            inner.tokens = (inner.tokens + self.tokens).min(self.bucket.capacity);
+            let cap = if self.bucket.refill_rate == 0.0 {
+                (inner.capacity - inner.inflight).max(0.0)
+            } else {
+                inner.capacity
+            };
+            inner.tokens = (inner.tokens + self.tokens).min(cap);
             self.bucket.grant_waiters_locked(&mut inner, &mut wakes);
             self.bucket.wake_front_locked(&inner, &mut wakes);
         } else if let Some(pos) = waiter_position(inner.waiters.places(), self.id) {
@@ -126,13 +131,13 @@ impl TokenBucket {
 
         Self {
             inner: Arc::new(Mutex::new(TokenBucketInner {
+                capacity,
                 tokens: capacity,
                 inflight: 0.0,
                 last_refill: Instant::now(),
                 waiters: Fifo::with_capacity(0),
                 granted: HashSet::new(),
             })),
-            capacity,
             refill_rate,
         }
     }
@@ -143,20 +148,20 @@ impl TokenBucket {
         }
         let now = Instant::now();
         let elapsed = now.duration_since(inner.last_refill).as_secs_f64();
-        inner.tokens = (inner.tokens + elapsed * self.refill_rate).min(self.capacity);
+        inner.tokens = (inner.tokens + elapsed * self.refill_rate).min(inner.capacity);
         inner.last_refill = now;
     }
 
     /// With refill, budget alone cannot enforce the concurrency bound.
-    fn admits_locked(&self, inner: &TokenBucketInner, tokens: f64) -> bool {
-        inner.tokens >= tokens && inner.inflight + tokens <= self.capacity
+    fn admits_locked(inner: &TokenBucketInner, tokens: f64) -> bool {
+        inner.tokens >= tokens && inner.inflight + tokens <= inner.capacity
     }
 
     fn grant_waiters_locked(&self, inner: &mut TokenBucketInner, wakes: &mut Wakes) {
         let mut granted_any = false;
         loop {
             match inner.waiters.front() {
-                Some((_, front)) if self.admits_locked(inner, front.tokens) => {}
+                Some((_, front)) if Self::admits_locked(inner, front.tokens) => {}
                 _ => break,
             }
             let Some((id, waiter)) = inner.waiters.pop() else {
@@ -207,7 +212,7 @@ impl TokenBucket {
             self.grant_waiters_locked(&mut inner, &mut wakes);
 
             let available = inner.tokens;
-            let remaining = if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
+            let remaining = if inner.waiters.is_empty() && Self::admits_locked(&inner, tokens) {
                 inner.tokens -= tokens;
                 inner.inflight += tokens;
                 Some(inner.tokens)
@@ -267,7 +272,7 @@ impl TokenBucket {
         let (id, notify) = {
             let mut inner = self.inner.lock();
             self.refill_locked(&mut inner);
-            if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
+            if inner.waiters.is_empty() && Self::admits_locked(&inner, tokens) {
                 inner.tokens -= tokens;
                 inner.inflight += tokens;
                 return Ok(());
@@ -308,7 +313,7 @@ impl TokenBucket {
                     Some((front_id, front))
                         if self.refill_rate > 0.0
                             && front_id == id
-                            && inner.inflight + front.tokens <= self.capacity =>
+                            && inner.inflight + front.tokens <= inner.capacity =>
                     {
                         let deficit = (front.tokens - inner.tokens).max(0.0);
                         Some(Duration::from_secs_f64(deficit / self.refill_rate))
@@ -331,6 +336,29 @@ impl TokenBucket {
         tokio::time::timeout(timeout, self.acquire(tokens)).await?
     }
 
+    /// Move the standing-concurrency bound without losing in-flight tracking; widening wakes waiters.
+    pub fn set_capacity(&self, new_capacity: usize) {
+        let next = new_capacity as f64;
+        let mut wakes = Wakes::default();
+        {
+            let mut inner = self.inner.lock();
+            self.refill_locked(&mut inner);
+            let prev = inner.capacity;
+            if next == prev {
+                return;
+            }
+            inner.capacity = next;
+            inner.tokens = if self.refill_rate == 0.0 {
+                (inner.tokens + (next - prev)).clamp(0.0, (next - inner.inflight).max(0.0))
+            } else {
+                inner.tokens.min(next)
+            };
+            self.grant_waiters_locked(&mut inner, &mut wakes);
+            self.wake_front_locked(&inner, &mut wakes);
+        }
+        wakes.notify();
+    }
+
     /// The synchronous `parking_lot` lock allows calls from `Drop`.
     pub fn return_tokens_sync(&self, tokens: f64) {
         debug_assert!(
@@ -342,7 +370,8 @@ impl TokenBucket {
             let mut inner = self.inner.lock();
             inner.inflight = (inner.inflight - tokens).max(0.0);
             if self.refill_rate == 0.0 {
-                inner.tokens = (inner.tokens + tokens).min(self.capacity);
+                let free = (inner.capacity - inner.inflight).max(0.0);
+                inner.tokens = (inner.tokens + tokens).min(free);
             }
             self.grant_waiters_locked(&mut inner, &mut wakes);
             self.wake_front_locked(&inner, &mut wakes);

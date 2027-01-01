@@ -1,6 +1,9 @@
 use super::{arena::*, slab::*, *};
 use crate::reference::{request_prefix_hashes, ReferenceIndexer};
 
+mod shared_content_tests;
+mod walk_lazy_partial_tests;
+
 pub(crate) fn content(stream: u64, position: usize) -> ContentHash {
     crate::compute_content_hash(&[stream as u32, (stream >> 32) as u32, position as u32])
 }
@@ -4609,10 +4612,10 @@ fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
     assert_eq!(index.worker_block_count(a), 12);
     assert!(!index.apply_removals(
         a,
-        vec![BlockRef {
+        vec![packed(BlockRef {
             run: GONE,
             offset: 0
-        }]
+        })]
     ));
     assert_eq!(index.worker_block_count(a), 12);
 
@@ -4641,44 +4644,31 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut work = Vec::new();
-    let mut freed = FreedRuns::Empty;
-    let mut wrong_gen_offsets = vec![0];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        Some(live_gen.wrapping_add(1)),
-        &mut wrong_gen_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(index.worker_block_count(holder), 6);
-
-    let mut bystander_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        bystander,
-        run_id,
-        None,
-        &mut bystander_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(bystander_offsets, vec![3, 1]);
+    let named = [1, 3].map(|offset| {
+        packed(BlockRef {
+            run: run_id,
+            offset,
+        })
+    });
+    let not_removed = |worker: u32, generation: u32| {
+        let removal = Removal {
+            run: run_id,
+            generation,
+            base: 0,
+            blocks: &named,
+        };
+        let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
+        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed));
+        assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty());
+    };
+    not_removed(holder, live_gen.wrapping_add(1));
+    not_removed(bystander, live_gen);
     assert_eq!(index.worker_block_count(holder), 6);
 
     let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(holder, &all, &mut map);
     assert!(index.slab.writer(run_id).meta.lock().dead);
-    let mut dead_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        None,
-        &mut dead_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(dead_offsets, vec![3, 1]);
+    not_removed(holder, index.slab.run(run_id).generation());
 }
 
 #[test]
@@ -4761,7 +4751,7 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
 }
 
 #[test]
-fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
+fn lock_free_store_plan_reuses_held_state_and_counts_landing_mismatches() {
     let index = ChainIndex::with_max_workers(8);
     let mut reference = ReferenceIndexer::new();
     let a = index.intern_worker("a").expect("a");
@@ -4808,11 +4798,11 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
                 a,
                 run_id,
                 run,
-                writer,
                 coverage,
                 &mut meta,
                 0,
                 &blocks,
+                Some(index.match_run(&blocks, &window, 0)),
                 0,
                 &mut pending,
             ),
@@ -4835,7 +4825,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
     reference
         .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash))
         .expect("ref b diverge at held");
-    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(index.stats().landing_mismatches, 1);
     assert_eq!(scores(&index, &chain), vec![(a, 4), (b, 2), (c, 3)]);
     assert_eq!(
         scores(&index, &[chain[0], chain[1], content(75, 2)]),
@@ -4876,7 +4866,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
     reference
         .apply_stored(b, &skip_impostor, None)
         .expect("ref b skip impostor");
-    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(index.stats().landing_mismatches, 2);
     assert_eq!(scores(&index, &chain2), vec![(a, 4), (b, 1), (c, 3)]);
     assert_eq!(
         scores(&index, &[chain2[0], content(79, 1)]),
@@ -6622,7 +6612,7 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
         let meta = slot.writer.0.meta.lock();
         let mut pending = PendingRuns::Empty;
         let before_alloc = index.stats().runs_allocated;
-        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, &mut pending) else {
+        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, None, &mut pending) else {
             panic!("existing inline child");
         };
         assert_eq!(found, Some((run1, 1)));
@@ -6836,6 +6826,7 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 
 mod arena_and_slab_invariants;
 mod internal_invariants;
+mod removal_and_hop_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {
@@ -7235,3 +7226,5 @@ fn plan_child_does_not_touch_slab_before_confirm_on_recycled_table() {
         Plan::Lock
     ));
 }
+
+mod link_child_compaction_tests;

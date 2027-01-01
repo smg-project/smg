@@ -13,6 +13,7 @@ pub mod multimodal;
 mod pin_yield;
 mod sglang;
 pub mod sglang_encode;
+mod sglang_grid_items;
 mod sglang_mm_hash;
 mod sglang_v41_items;
 mod sockets;
@@ -27,9 +28,10 @@ mod vllm;
 mod vllm_cache_salt;
 
 pub use client::{
-    connect_for_worker, connect_with_eos, is_own_report, kv_transfer_rejection_params, AtSend,
-    ManagedDecodeInput, ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot,
-    ZmqDialect, ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
+    connect_for_worker, connect_with_eos, is_engine_lost_status, is_own_report,
+    kv_transfer_rejection_params, AtSend, EngineLost, ManagedDecodeInput, ManagedExternalEncode,
+    ObservedRankLoad, RankLoadSample, RankLoadsSnapshot, ZmqDialect, ZmqEngineClient, ZmqModelInfo,
+    ZmqServerInfo,
 };
 pub use embed::translate_embed_request;
 pub use engine_zmq_client::{
@@ -54,6 +56,8 @@ pub use sglang_mm_hash::SglangCpuMmHasher;
 #[cfg(unix)]
 pub use sockets::knock_ipc_socket;
 pub use sockets::{is_leftover_handshake_socket, zmq_handshake_address, Handshake};
+#[cfg(feature = "test-util")]
+pub use sockets::{with_removal_observer, RemovalObserver};
 pub use stream::{FrontendFinish, ZmqGenerateStream};
 pub use structured_outputs::{
     refuse_unenforceable_constraint, ConstraintKinds, ConstraintRef,
@@ -66,6 +70,7 @@ pub use tokenspeed::{
 };
 pub use trtllm::{to_trtllm_response, TrtllmGenerateStream};
 pub use vllm::{
+    allows_remote_prefill, consumes_remote_prefill, may_pull_remote_prefill,
     structured_outputs_backend_from_config, ProcessedMedia, VllmEngineTiming, VllmGenerateStream,
 };
 pub use vllm_cache_salt::validate_cache_salt;

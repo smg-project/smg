@@ -2,6 +2,8 @@ use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler};
 
 use super::*;
 
+mod timing_guards;
+
 impl Trace {
     pub(in crate::vllm) fn capture(slot: &OnceLock<Self>) -> InMemorySpanExporter {
         let exporter = InMemorySpanExporter::default();

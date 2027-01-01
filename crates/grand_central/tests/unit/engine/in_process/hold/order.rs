@@ -892,3 +892,686 @@ async fn partial_clear_on_banded_first_fit_wakes_waiting_upper_band_ticket_immed
         .kept();
     drop((woken, small_a, small_b));
 }
+
+#[tokio::test]
+async fn returning_first_fit_and_best_fit_turns_revalidate_size_while_aged_skips_sizing() {
+    let ids = [7_u32; 150];
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    for order in ["first-fit", "best-fit"] {
+        let queues = json!([{
+            "priority": -100,
+            "size": 2,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": order,
+        }]);
+        let engine = hosted(&queued(
+            holding(stock("round_robin"), 1, load_limits.clone(), 2),
+            queues,
+        ));
+        let members = PublishedList::new(pool(1));
+        let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+        };
+        let waits = |res: Result<_, Unplaced>| match res.map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("{order}: expected held ticket, got {other:?}"),
+        };
+
+        let base = place(-100, 40, None).expect("40/100");
+        let fill = place(-100, 60, None).expect("100/100");
+        let big = waits(place(-100, 50, None));
+        drop(fill);
+        assert_eq!(engine.turn(big).await, Turn::Now);
+        let small = waits(place(-100, 20, None));
+
+        let mut bump = place(0, 30, None).expect("unqueued bump");
+        bump.sent(Side::Single);
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admitted");
+        let _ = admitted.takes_owed();
+        let again = waits(place(-100, 50, Some(big)));
+        assert_eq!(again.id, big.id, "{order}: returning turn must wait again");
+        assert_eq!(
+            held(engine).0,
+            vec![70.0],
+            "{order}: returning turn must not place past ceiling"
+        );
+        assert!(
+            !admitted.takes_owed(),
+            "{order}: refused sized return must unbook quietly"
+        );
+        assert!(
+            !engine.tickets.turned_for(small.id, MODEL, FIRST),
+            "{order}: waits_again must defer waking smaller waiter off request path"
+        );
+
+        engine.wake_tickets(Instant::now());
+        assert!(
+            engine.tickets.turned_for(small.id, MODEL, FIRST),
+            "{order}: deferred wake must turn fitting smaller waiter"
+        );
+        assert!(
+            !engine.tickets.turned_for(big.id, MODEL, FIRST),
+            "{order}: non-fitting big waiter stays queued at 70/100"
+        );
+        let small_placed = place(-100, 20, Some(small)).expect("20 fits at 70/100");
+        drop((small_placed, base));
+        engine.wake_tickets(Instant::now());
+        assert_eq!(engine.turn(big).await, Turn::Now);
+        let placed = place(-100, 50, Some(big)).expect("50 fits at 30/100");
+        assert_eq!(held(engine).0, vec![80.0]);
+        drop((placed, bump));
+
+        let full_queues = json!([{
+            "priority": -100,
+            "size": 1,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": order,
+        }]);
+        let full_engine = hosted(&queued(
+            holding(stock("round_robin"), 1, load_limits.clone(), 1),
+            full_queues,
+        ));
+        let full_members = PublishedList::new(pool(1));
+        let full_place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            full_engine.place(&PlaceRequest {
+                prompt,
+                ..request(
+                    priority,
+                    0,
+                    ticket,
+                    WorkerLists::Single(full_members.lent()),
+                )
+            })
+        };
+        let fbase = full_place(-100, 40, None).expect("40/100");
+        let ffill = full_place(-100, 60, None).expect("100/100");
+        let fbig = waits(full_place(-100, 50, None));
+        drop(ffill);
+        assert_eq!(full_engine.turn(fbig).await, Turn::Now);
+        let fsmall = waits(full_place(-100, 20, None));
+        let mut fbump = full_place(0, 30, None).expect("unqueued bump");
+        fbump.sent(Side::Single);
+        let fdoc = full_engine.in_force();
+        let fadm = fdoc.spec.engine().admitted().expect("admitted");
+        let _ = fadm.takes_owed();
+        match full_place(-100, 50, Some(fbig)).map(|_| ()) {
+            Err(Unplaced::Shed { reason, .. }) => assert_eq!(reason, ShedReason::FlowLimit),
+            other => panic!("{order}: full queue must shed returning turn, got {other:?}"),
+        }
+        assert!(
+            !fadm.takes_owed(),
+            "{order}: shed sized return must unbook quietly"
+        );
+        assert!(
+            !full_engine.tickets.turned_for(fsmall.id, MODEL, FIRST),
+            "{order}: smaller waiter must wait for deferred wake"
+        );
+        full_engine.wake_tickets(Instant::now());
+        assert!(
+            full_engine.tickets.turned_for(fsmall.id, MODEL, FIRST),
+            "{order}: deferred wake must turn smaller waiter"
+        );
+        let fplaced = full_place(-100, 20, Some(fsmall)).expect("20 fits at 70/100");
+        drop((fplaced, fbase, fbump));
+
+        let aged_queues = json!([{
+            "priority": -100,
+            "size": 2,
+            "timeout_ms": 60_000,
+            "starvation_threshold_ms": 1_000,
+            "order": order,
+        }]);
+        let aged_engine = hosted(&queued(
+            holding(stock("round_robin"), 1, load_limits.clone(), 2),
+            aged_queues,
+        ));
+        let aged_members = PublishedList::new(pool(1));
+        let aged_place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            aged_engine.place(&PlaceRequest {
+                prompt,
+                ..request(
+                    priority,
+                    0,
+                    ticket,
+                    WorkerLists::Single(aged_members.lent()),
+                )
+            })
+        };
+        let mut abase = aged_place(0, 70, None).expect("70/100");
+        abase.sent(Side::Single);
+        let afill = aged_place(-100, 30, None).expect("100/100");
+        let abig = waits(aged_place(-100, 50, None));
+        drop(afill);
+        aged_engine.sweep(Instant::now() + Duration::from_secs(2));
+        assert_eq!(aged_engine.turn(abig).await, Turn::Now);
+        let aplaced =
+            aged_place(-100, 50, Some(abig)).expect("aged returning turn must bypass size recheck");
+        drop((aplaced, abase));
+    }
+}
+
+#[tokio::test]
+async fn returning_sized_sibling_turns_place_on_other_open_worker_without_waiting() {
+    let ids = [7_u32; 100];
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([{
+        "priority": -100,
+        "size": 4,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 4),
+        queues,
+    ));
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+    let waits = |res: Result<_, Unplaced>| match res.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected held ticket, got {other:?}"),
+    };
+
+    let b0 = place(-100, 50, None).expect("w0 50/100");
+    let b1 = place(-100, 50, None).expect("w1 50/100");
+    let f0 = place(-100, 50, None).expect("w0 100/100");
+    let f1 = place(-100, 50, None).expect("w1 100/100");
+    let t1 = waits(place(-100, 50, None));
+    let t2 = waits(place(-100, 50, None));
+    drop((f0, f1));
+    assert_eq!(engine.turn(t1).await, Turn::Now);
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+
+    let p1 = place(-100, 50, Some(t1)).expect("first sibling fills one worker");
+    let p2 = place(-100, 50, Some(t2)).expect("second sibling lands on remaining open worker");
+    assert_eq!(held(engine).0, vec![200.0]);
+    drop((p1, p2, b0, b1));
+}
+
+#[tokio::test]
+async fn returning_sized_turn_summary_check_is_constant_time_on_large_pool() {
+    use crate::engine::{
+        framework::admission::sizing::tests as sizing_tests, in_process::tickets::Rooms,
+    };
+
+    const WORKERS: usize = 512;
+    let ids = [7_u32; 100];
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([{
+        "priority": -100,
+        "size": 4,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 4),
+        queues,
+    ));
+    let members = PublishedList::new(pool(WORKERS));
+    let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+
+    let mut fills: Vec<_> = (0..WORKERS)
+        .map(|_| place(-100, 100, None).expect("fill worker"))
+        .collect();
+    let Err(Unplaced::Held(turn)) = place(-100, 50, None) else {
+        panic!("512 full workers must hold 50-token request");
+    };
+    let _ = fills.pop();
+    assert_eq!(engine.turn(turn).await, Turn::Now);
+    engine.sweep(Instant::now());
+
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    assert!(sizing_tests::dirty_slots(&room, 0).is_empty());
+    let before_dirty = sizing_tests::summary_evals(&room, 0);
+
+    let mut bump = place(0, 70, None).expect("unqueued bump lands on the single open worker");
+    bump.sent(Side::Single);
+    assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), 1);
+
+    let Err(Unplaced::Held(again)) = place(-100, 50, Some(turn)) else {
+        panic!("returning 50-token turn must wait again behind 70 tokens");
+    };
+    assert_eq!(again.id, turn.id);
+    assert_eq!(
+        sizing_tests::summary_evals(&room, 0) - before_dirty,
+        1,
+        "summary check must evaluate only the 1 dirty slot out of {WORKERS}"
+    );
+
+    let _ = fills.pop();
+    engine.wake_tickets(Instant::now());
+    assert_eq!(engine.turn(turn).await, Turn::Now);
+    engine.sweep(Instant::now());
+    assert!(sizing_tests::dirty_slots(&room, 0).is_empty());
+    let before_clean = sizing_tests::summary_evals(&room, 0);
+    let placed = place(-100, 50, Some(turn)).expect("returning turn passes on clean summary");
+    assert_eq!(
+        sizing_tests::summary_evals(&room, 0),
+        before_clean,
+        "clean returning turn must read summary without evaluating any worker"
+    );
+    drop((placed, bump, fills));
+}
+
+#[tokio::test]
+async fn returning_sized_turn_exactness_fallbacks_and_edge_cases() {
+    use crate::engine::{
+        framework::admission::sizing::tests as sizing_tests, in_process::tickets::Rooms,
+    };
+
+    let ids = [7_u32; 150];
+    let queues = json!([{
+        "priority": -100,
+        "size": 4,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+
+    let non_exact = [
+        json!({ "single": [
+            { "limit": 100, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100 },
+            { "limit": 10, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 100 },
+        ]}),
+        json!({ "single": [{
+            "limit": 140,
+            "metrics": [{ "name": "sent.tokens" }, { "name": "request.prompt_tokens" }],
+            "reopen_at_percent": 100,
+        }]}),
+        json!({ "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "candidate.in_flight" }],
+            "reopen_at_percent": 100,
+        }]}),
+        json!({ "single": [{
+            "limit": "load.max_running",
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 100,
+        }]}),
+    ];
+    for (idx, limits) in non_exact.into_iter().enumerate() {
+        let doc_spec = queued(holding(stock("round_robin"), 1, limits, 4), queues.clone());
+        let engine = in_flight::counting_hosted(&doc_spec);
+        let members = PublishedList::new(pool(1));
+        let p = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..10]),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        });
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        assert_eq!(
+            sizing_tests::summary_levels(&room, 0),
+            0,
+            "non-exact case {idx} must disable exact summary"
+        );
+        assert_eq!(
+            sizing_tests::summary_evals(&room, 0),
+            0,
+            "non-exact case {idx} must not evaluate a summary"
+        );
+        drop(p);
+    }
+
+    let exact_reopen = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 50,
+        }],
+    });
+    let over_engine = hosted(&queued(
+        holding(stock("round_robin"), 1, exact_reopen, 4),
+        queues.clone(),
+    ));
+    let over_members = PublishedList::new(pool(1));
+    let over_place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        over_engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(
+                priority,
+                0,
+                ticket,
+                WorkerLists::Single(over_members.lent()),
+            )
+        })
+    };
+    let obase = over_place(-100, 40, None).expect("40/100");
+    {
+        let over_doc = over_engine.in_force();
+        let over_room = Rooms::room(&*over_doc, "batch", MODEL, FIRST).expect("over room");
+        assert!(
+            sizing_tests::summary_levels(&over_room, 0) > 0,
+            "exact single-rule pool must enable summary levels"
+        );
+    }
+    let ofill = over_place(-100, 60, None).expect("100/100");
+    let Err(Unplaced::Held(huge)) = over_place(-100, 120, None) else {
+        panic!("oversized 120-token request must wait");
+    };
+    drop(ofill);
+    assert_eq!(over_engine.turn(huge).await, Turn::Now);
+    let mut obump = over_place(0, 20, None).expect("60/100 crosses 50% reopen mark");
+    obump.sent(Side::Single);
+    let Err(Unplaced::Held(again)) = over_place(-100, 120, Some(huge)) else {
+        panic!("exact share=1.0 oversized turn must wait again above reopen mark");
+    };
+    assert_eq!(again.id, huge.id);
+    drop(obase);
+    over_engine.wake_tickets(Instant::now());
+    assert_eq!(over_engine.turn(huge).await, Turn::Now);
+    let oplaced = over_place(-100, 120, Some(huge)).expect("fits back at 20/100 <= 50");
+    drop((oplaced, obump));
+
+    let shared_reopen = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 25,
+        }],
+    });
+    let shared_doc = queued(
+        logging(stock("round_robin"), 1, shared_reopen, 0.5),
+        queues.clone(),
+    );
+    let shared_engine = log_hosted(&shared_doc);
+    let shared_members = PublishedList::new(pool(1));
+    let shared_place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        shared_engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(
+                priority,
+                0,
+                ticket,
+                WorkerLists::Single(shared_members.lent()),
+            )
+        })
+    };
+    let sfill = shared_place(-100, 60, None).expect("closes 50% share");
+    let Err(Unplaced::Held(shuge)) = shared_place(-100, 120, None) else {
+        panic!("oversized share<1.0 request must wait");
+    };
+    drop(sfill);
+    assert_eq!(shared_engine.turn(shuge).await, Turn::Now);
+    let mut sbump = shared_place(0, 30, None).expect("bump under share<1.0");
+    sbump.sent(Side::Single);
+    let splaced = shared_place(-100, 120, Some(shuge))
+        .expect("oversized share<1.0 fallback keeps main turn_stands behavior");
+    drop((splaced, sbump));
+
+    let exact_100 = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let mut_engine = hosted(&queued(
+        holding(stock("round_robin"), 1, exact_100, 4),
+        queues.clone(),
+    ));
+    let workers = pool(2);
+    let list_two = PublishedList::new(Arc::clone(&workers));
+    let w0_placed = mut_engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..70]),
+                ..Prompt::NONE
+            },
+            ..request(0, 0, None, WorkerLists::Single(list_two.lent()))
+        })
+        .expect("busy worker 70/100");
+    let busy = Arc::clone(&w0_placed.worker);
+    let idle = if Arc::ptr_eq(&busy, &workers[0]) {
+        Arc::clone(&workers[1])
+    } else {
+        Arc::clone(&workers[0])
+    };
+    let mut w0_load = w0_placed.kept();
+    w0_load.sent(Side::Single);
+    let w1_fill = mut_engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..100]),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(list_two.lent()))
+        })
+        .expect("idle worker 100/100");
+    let w0_cap = mut_engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..30]),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(list_two.lent()))
+        })
+        .expect("busy worker 100/100");
+    let Err(Unplaced::Held(turn)) = mut_engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids[..50]),
+            ..Prompt::NONE
+        },
+        ..request(-100, 0, None, WorkerLists::Single(list_two.lent()))
+    }) else {
+        panic!("both workers full");
+    };
+    drop((w1_fill, w0_cap));
+    assert_eq!(mut_engine.turn(turn).await, Turn::Now);
+
+    idle.set_status(WorkerStatus::NotReady);
+    mut_engine.sweep(Instant::now());
+    let Err(Unplaced::Held(requeued)) = mut_engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids[..50]),
+            ..Prompt::NONE
+        },
+        ..request(-100, 0, Some(turn), WorkerLists::Single(list_two.lent()))
+    }) else {
+        panic!("not-ready idle worker must leave summary at 70 so 50-token turn waits again");
+    };
+    assert_eq!(requeued.id, turn.id);
+
+    idle.set_status(WorkerStatus::Ready);
+    mut_engine.sweep(Instant::now());
+    mut_engine.wake_tickets(Instant::now());
+    assert_eq!(mut_engine.turn(turn).await, Turn::Now);
+
+    let list_one = PublishedList::new(Arc::from([busy]));
+    drop(list_two);
+    match mut_engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids[..1]),
+            ..Prompt::NONE
+        },
+        ..request(-100, 0, None, WorkerLists::Single(list_one.lent()))
+    }) {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(j)) => mut_engine.give_up(j, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected result joining list_one: {other:?}"),
+    }
+    mut_engine.sweep(Instant::now());
+    let Err(Unplaced::Held(retired)) = mut_engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids[..50]),
+            ..Prompt::NONE
+        },
+        ..request(-100, 0, Some(turn), WorkerLists::Single(list_one.lent()))
+    }) else {
+        panic!("retiring idle worker must update summary to 70 so 50-token turn waits again");
+    };
+    assert_eq!(retired.id, turn.id);
+    drop(w0_load);
+
+    let pd_limits = json!({
+        "prefill": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+        "decode": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let pd_presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let pd_engine = hosted(&queued(holding(pd_presets, 1, pd_limits, 4), queues));
+    let sides = Sides::two();
+    sides.published[0].workers()[1].set_status(WorkerStatus::NotReady);
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let place_pair = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        pd_engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(priority, 0, ticket, WorkerLists::Pair(sides.lists()))
+        })
+    };
+    let pbase = place_pair(-100, 40, None).expect("pair 40/100");
+    let pfill = place_pair(-100, 60, None).expect("pair 100/100");
+    let Err(Unplaced::Held(pturn)) = place_pair(-100, 50, None) else {
+        panic!("pair full");
+    };
+    drop(pfill);
+    assert_eq!(pd_engine.turn(pturn).await, Turn::Now);
+    let mut pbump = place_pair(0, 30, None).expect("unqueued pair bump");
+    pbump.sent(Side::Decode);
+    let Err(Unplaced::Held(pagain)) = place_pair(-100, 50, Some(pturn)) else {
+        panic!("decode at 70/100 must rehold returning 50-token pair turn");
+    };
+    assert_eq!(pagain.id, pturn.id);
+    drop((pbase, pbump));
+
+    const MID_IDS: [u32; 100] = [7_u32; 100];
+    let mid_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let mid_queues = json!([{
+        "priority": -100,
+        "size": 4,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let mid_engine = hosted(&queued(
+        holding(stock("round_robin"), 1, mid_limits, 4),
+        mid_queues,
+    ));
+    let mid_members = Arc::new(PublishedList::new(pool(1)));
+    let mid_place = |tokens: usize, ticket: Option<Ticket>| {
+        mid_engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&MID_IDS[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, ticket, WorkerLists::Single(mid_members.lent()))
+        })
+    };
+    let mbase = mid_place(40, None).expect("40/100");
+    let mfill = mid_place(60, None).expect("100/100");
+    let Err(Unplaced::Held(mturn)) = mid_place(50, None) else {
+        panic!("100/100 must hold 50-token request");
+    };
+    drop(mfill);
+    assert_eq!(mid_engine.turn(mturn).await, Turn::Now);
+    mid_engine.sweep(Instant::now());
+
+    let seen_mid = Rc::new(Cell::new(None));
+    let (captured, members_in) = (Rc::clone(&seen_mid), Arc::clone(&mid_members));
+    at_the_put_out_look(move || {
+        let res = mid_engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&MID_IDS[..50]),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, Some(mturn), WorkerLists::Single(members_in.lent()))
+        });
+        let Err(Unplaced::Held(reheld)) = res.map(|_| ()) else {
+            panic!("mid-restate returning turn must re-queue when restating turn is odd");
+        };
+        captured.set(Some(reheld.id));
+    });
+    mid_engine.sweep(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        seen_mid.get(),
+        Some(mturn.id),
+        "mid-restate look hook must re-queue the returning turn"
+    );
+    assert_eq!(
+        mid_engine.turn(mturn).await,
+        Turn::Now,
+        "restate exit must re-open and wake the mid-restate returning turn"
+    );
+    let mplaced = mid_place(50, Some(mturn)).expect("50 fits once restate finishes");
+    drop((mplaced, mbase));
+}

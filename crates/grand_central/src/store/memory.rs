@@ -17,6 +17,14 @@ use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
 use crate::engine::view::fingerprint;
+#[cfg(feature = "controller")]
+use crate::engine::{
+    explain::shadow::{ShadowCount, ShadowsRead},
+    framework::admission::Admitted,
+    in_process::RevisionChange,
+    sticky_sessions::SessionVerdict,
+    CacheIndexes,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -36,17 +44,6 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
-};
-#[cfg(feature = "controller")]
-use crate::{
-    engine::{
-        explain::shadow::{ShadowCount, ShadowsRead},
-        framework::admission::Admitted,
-        in_process::RevisionChange,
-        sticky_sessions::SessionVerdict,
-        CacheIndexes,
-    },
-    stages::Lifecycle,
 };
 
 mod blocks;
@@ -411,7 +408,7 @@ impl MemoryStore {
         };
         #[cfg(feature = "controller")]
         {
-            let revs = if self.world.load().spec().engine().keeps_loads() {
+            let revs = if self.world.load().applied().keeps_loads() {
                 workers
                     .rows
                     .iter()
@@ -805,6 +802,11 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn lend_copy_cache_indexes(&self, indexes: Arc<dyn CacheIndexes>) {
+        self.loads.lock().writer.set_copy_indexes(indexes);
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn generations(&self) -> watch::Receiver<u64> {
         self.generations.subscribe()
     }
@@ -858,7 +860,7 @@ impl MemoryStore {
             let shown = self.world.load();
             #[cfg(feature = "controller")]
             {
-                let revs = if shown.spec().engine().keeps_loads() {
+                let revs = if shown.applied().keeps_loads() {
                     workers
                         .rows
                         .iter()
@@ -1008,6 +1010,11 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn copies_faults(&self) -> EngineFaults {
+        self.world.load().applied().copies_faults()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn shadow_growth(&self, last: &mut ShadowsRead, each: impl FnMut(ShadowCount, u64)) {
         self.world.load().front().shadow_growth(last, each);
     }
@@ -1040,11 +1047,15 @@ impl MemoryStore {
         if ids.is_empty() {
             return;
         }
-        self.world.load().spec().engine().pins_forget(ids);
+        self.world
+            .load()
+            .each_world(|w| w.spec().engine().pins_forget(ids));
     }
 
     fn pins_follow(&self, old: WorkerId, new: WorkerId) {
-        self.world.load().spec().engine().pins_follow(old, new);
+        self.world
+            .load()
+            .each_world(|w| w.spec().engine().pins_follow(old, new));
     }
 
     fn pins_absence(&self) -> Duration {
@@ -2874,6 +2885,7 @@ impl Leases {
                 && self
                     .records
                     .get(key)
+                    .filter(|h| !h.record.picked.is_mirror())
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
@@ -3520,6 +3532,9 @@ impl MemoryStore {
         let key = (record.gateway, id);
         let on_file = leases.records.get(&key);
         if let Some(found) = on_file.map(|held| leases.sides(&key, held)) {
+            if found.record.picked.is_mirror() != page.record.picked.is_mirror() {
+                return Listed::Refused;
+            }
             let own_side = if found.decode.is_some() {
                 Side::Prefill
             } else {
@@ -3549,6 +3564,12 @@ impl MemoryStore {
         }
         let known = leases.remembered.get(&key, now);
         let known = known.map(|k| (k.sides, k.keyed, k.said()));
+        if known
+            .as_ref()
+            .is_some_and(|(f, _, _)| f.record.picked.is_mirror() != page.record.picked.is_mirror())
+        {
+            return Listed::Refused;
+        }
         let (mut found, keyed, said) = known.unwrap_or((page, true, UNSAID));
         let Some([own, decode]) = listed_places(&found, &page) else {
             return Listed::Refused;
@@ -3590,7 +3611,7 @@ impl MemoryStore {
         &self,
         gateway: GatewayId,
         pairs: bool,
-    ) -> Vec<(LeaseId, Option<Side>)> {
+    ) -> Vec<(LeaseId, Option<Side>, bool)> {
         let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
         let mut sides = Vec::new();
         for at in 0..self.files.len() {
@@ -3604,7 +3625,8 @@ impl MemoryStore {
                 for (key, held) in part.filter(|(key, _)| key.0 == gateway) {
                     let found = leases.sides(key, held);
                     let Some(decode) = found.decode else {
-                        sides.extend(sent(found.record.state).then_some((key.1, None)));
+                        let mirror = found.record.picked.is_mirror();
+                        sides.extend(sent(found.record.state).then_some((key.1, None, mirror)));
                         continue;
                     };
                     let live = [
@@ -3612,7 +3634,7 @@ impl MemoryStore {
                         (Side::Decode, decode.state),
                     ];
                     let live = live.into_iter().filter(|(_, state)| pairs && sent(*state));
-                    sides.extend(live.map(|(side, _)| (key.1, Some(side))));
+                    sides.extend(live.map(|(side, _)| (key.1, Some(side), false)));
                 }
             }
         }

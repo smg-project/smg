@@ -105,23 +105,23 @@ struct Named {
 /// The groups that hold a block without a name, and its turn in `Newest` (0 if none).
 struct Waiting {
     mask: u16,
-    turn: u64,
+    turn: u32,
 }
 
 /// The newest blocks that wait, by turn. One that leaves the wait leaves here too.
 #[derive(Default)]
 struct Newest {
-    turn: u64,
-    blocks: BTreeMap<u64, SequenceHash>,
+    turn: u32,
+    blocks: BTreeMap<u32, SequenceHash>,
 }
 
 impl Newest {
-    fn join(&mut self, hash: SequenceHash, mut set_turn: impl FnMut(SequenceHash, u64)) -> u64 {
+    fn join(&mut self, hash: SequenceHash, mut set_turn: impl FnMut(SequenceHash, u32)) -> u32 {
         let turn = match self.turn.checked_add(1) {
             Some(next) => next,
             None => {
                 let mut fresh = BTreeMap::new();
-                let mut n = 0u64;
+                let mut n = 0u32;
                 for (_, old) in std::mem::take(&mut self.blocks) {
                     n += 1;
                     fresh.insert(n, old);
@@ -254,7 +254,7 @@ impl Memberships {
     }
 
     #[cold]
-    fn join_late(&mut self, hash: SequenceHash) -> u64 {
+    fn join_late(&mut self, hash: SequenceHash) -> u32 {
         if self.pending.len() >= PENDING_CAP {
             if let Some(oldest) = self.newest.take_oldest() {
                 self.pending.remove(&oldest);
@@ -267,6 +267,27 @@ impl Memberships {
                 waiting.turn = turn;
             }
         })
+    }
+
+    #[cold]
+    fn merge_pending(&mut self, hash: SequenceHash, mask: u16) -> bool {
+        let Some(waiting) = self.pending.get_mut(&hash) else {
+            return false;
+        };
+        waiting.mask |= mask;
+        if waiting.turn != 0 {
+            self.newest.leave(waiting);
+            let pending = &mut self.pending;
+            let turn = self.newest.join(hash, |old, turn| {
+                if let Some(w) = pending.get_mut(&old) {
+                    w.turn = turn;
+                }
+            });
+            if let Some(w) = self.pending.get_mut(&hash) {
+                w.turn = turn;
+            }
+        }
+        true
     }
 }
 
@@ -418,18 +439,34 @@ impl WorkerGroups {
 
     /// Return `(placed, unplaced)` block counts per store and add both to each selected group.
     pub fn stored(&self, mask: u16, hashes: &[SequenceHash]) -> (usize, usize) {
+        if mask == 0 {
+            return (0, hashes.len());
+        }
         let inner = &mut *self.inner.write();
         let (mut placed, mut unplaced) = (0usize, 0usize);
-        for &hash in hashes {
-            if mask == 0 {
-                unplaced += 1;
-                continue;
+        if hashes.len() > PENDING_CAP.saturating_sub(inner.pending.len()) {
+            let mut absent = Vec::new();
+            for &hash in hashes {
+                if inner.place_mask(hash, mask) {
+                    placed += 1;
+                } else {
+                    unplaced += 1;
+                    if !inner.merge_pending(hash, mask) {
+                        absent.push(hash);
+                    }
+                }
             }
-            if inner.place_mask(hash, mask) {
-                placed += 1;
-            } else {
-                unplaced += 1;
+            for hash in absent {
                 inner.pend(hash, mask);
+            }
+        } else {
+            for &hash in hashes {
+                if inner.place_mask(hash, mask) {
+                    placed += 1;
+                } else {
+                    unplaced += 1;
+                    inner.pend(hash, mask);
+                }
             }
         }
         for group in bits(mask) {
@@ -499,6 +536,16 @@ impl WorkerGroups {
         let inner = &mut *self.inner.write();
         let mut named = std::mem::take(&mut inner.by_engine);
         let mut lingering = std::mem::take(&mut inner.lingering);
+        if named.len() + lingering.len() > PENDING_CAP.saturating_sub(inner.pending.len()) {
+            named.retain(|&hash, entry| {
+                if entry.mask == 0 {
+                    false
+                } else {
+                    !inner.merge_pending(hash, entry.mask)
+                }
+            });
+            lingering.retain(|&hash, entry| !inner.merge_pending(hash, entry.mask));
+        }
         for (hash, Named { mask, .. }) in named.drain().chain(lingering.drain()) {
             if mask != 0 {
                 inner.pend(hash, mask);
@@ -521,8 +568,20 @@ impl WorkerGroups {
         let dropped = inner.dropped;
         let room = PENDING_CAP.saturating_sub(inner.pending.len());
         inner.pending.reserve(hashes.len().min(room));
-        for &hash in hashes {
-            inner.pend(hash, mask);
+        if hashes.len() > room {
+            let mut absent = Vec::new();
+            for &hash in hashes {
+                if !inner.merge_pending(hash, mask) {
+                    absent.push(hash);
+                }
+            }
+            for hash in absent {
+                inner.pend(hash, mask);
+            }
+        } else {
+            for &hash in hashes {
+                inner.pend(hash, mask);
+            }
         }
         hashes.len() - (inner.dropped - dropped) as usize
     }

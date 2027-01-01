@@ -416,3 +416,44 @@ fn a_member_whose_value_expires_is_counted_until_reports_are_switched_off() {
     let _refreshed = admitted.refresh(&clock, late);
     assert_eq!(told(&admitted, &limits, &ids), (0, 0));
 }
+
+#[test]
+fn turn_stands_counts_usable_workers_for_sized_turns_and_honors_bypasses() {
+    let bed = Bed::sized();
+    let (all, ids) = bed.listed();
+    bed.joins(&all, &ids, 0);
+    bed.report([9, 1, 9, 9], 1);
+    assert_eq!(bed.usable(), (1, 1));
+    let limits = &bed.room.load_limits;
+    assert!(limits.book(Part::default(), FIRST));
+    assert!(limits.book(Part::default(), FIRST));
+
+    assert!(
+        !limits.turn_stands(Part::default(), FIRST, 0, true),
+        "sized turn needs usable (1) > others (1)"
+    );
+    assert!(
+        limits.turn_stands(Part::default(), FIRST, 0, false),
+        "non-sized or aged turn checks free (4) > others (1) only"
+    );
+    assert!(
+        limits.turn_stands(Part::default(), DECODES, 0, true),
+        "unbooked pool skips usable check while free (4) > turns_out (2)"
+    );
+
+    limits.unbook(FIRST);
+    assert!(
+        limits.turn_stands(Part::default(), FIRST, 0, true),
+        "sized turn stands once usable (1) > others (0)"
+    );
+
+    assert!(limits.book(Part::default(), FIRST));
+    assert!(!limits.turn_stands(Part::default(), FIRST, 0, true));
+    bed.room.admitted.hear_no_report();
+    assert!(
+        limits.turn_stands(Part::default(), FIRST, 0, true),
+        "hears_no_report bypasses usable check"
+    );
+    limits.unbook(FIRST);
+    limits.unbook(FIRST);
+}

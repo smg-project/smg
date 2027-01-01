@@ -8,7 +8,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
+    document::{AppliedSpec, DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -28,7 +28,8 @@ use crate::{
             after_answer_wait, controller_config, controller_shutdown, counted_in,
             each_side_is_shadowed, gateway_no_controller_answers, hold_controller,
             placed_without_controller, proven_from_its_first_lead, shadowed_pair, shadows_in,
-            side_shadows_in, tell_over, until_one_waits, Refusal, ANSWER_WAIT_MS, SIDES,
+            side_shadows_in, spec_applied, tell_over, until_one_waits, Refusal, ANSWER_WAIT_MS,
+            SIDES,
         },
         AppContext,
     },
@@ -321,7 +322,7 @@ async fn following(app: &AppContext, workers: usize) {
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
     until("the controller's spec in force", || {
-        engine.spec().names_target()
+        spec_applied(engine, AppliedSpec::names_target)
     })
     .await;
 }
@@ -330,7 +331,11 @@ async fn following_later(app: &AppContext, workers: usize) {
     joined(app, workers).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
+    let later = || {
+        spec_applied(engine, |spec| {
+            spec.decode_pick() == DecodePick::AfterPrefill
+        })
+    };
     until("the controller's spec in force", later).await;
 }
 
@@ -856,7 +861,7 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     joined(&app, 5).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     let long = vec![7_u32; 1024];
@@ -947,7 +952,7 @@ async fn a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding() 
     joined(&app, 5).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     let long = vec![7_u32; 1024];
@@ -1041,7 +1046,7 @@ async fn a_request_is_placed_by_the_key_of_its_own_binding(mode: WorkerSelection
     joined(&app, roles.len()).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
@@ -1169,7 +1174,7 @@ async fn a_retry_states_its_attempt_to_its_controller() {
     joined(&app, 5).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     let first = the_controller_places(&stage).await;
@@ -1416,6 +1421,7 @@ fn request_again<'a>(
         prefill_prompt_tokens: 0,
         wire,
         tried: &[],
+        attempt: None,
         ledger,
         claimed: false,
     }
@@ -1975,7 +1981,7 @@ async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelecti
         until("the workers the controller told", followed).await;
         until("the session with the controller", || stands(&app)).await;
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", taken).await;
         let (workers, policies) = (&app.worker_registry, &app.policy_registry);
         let stage =
@@ -2313,7 +2319,7 @@ async fn an_encode_request_its_controller_holds_waits_for_its_turn() {
     joined(&app, 3).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let [encoder, prefill, decode] = told.map(|worker| worker.url().to_owned());
 
@@ -2407,7 +2413,7 @@ async fn a_controllers_cache_aware_pick_is_not_counted_on_the_gateways_page() {
         .engine()
         .expect("the gateway's own engine");
     until("the controller's spec in force", || {
-        engine.spec().digest() == Some(pushed)
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
     })
     .await;
     let stage = WorkerSelectionStage::new(
@@ -2859,7 +2865,7 @@ async fn stage_at(
     let app = app.expect("the gateway starts");
     joined(&app, told).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
@@ -3413,7 +3419,7 @@ async fn a_controller_encode_decision_carries_encoder_overload_lift_beside_pair_
     joined(&app, 3).await;
     let engine = app.policy_registry.engine().expect("the gateway's engine");
     until("the controller's spec in force", || {
-        engine.spec().digest() == Some(pushed)
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
     })
     .await;
 

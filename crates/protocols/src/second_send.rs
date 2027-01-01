@@ -6,11 +6,16 @@ use crate::common::SecondSend;
 /// What is plain in the JSON that is sent, as `place: fields;`. An object is where a row of its
 /// place names each of its fields; a `type` that stands first must be there. A field alone holds a
 /// scalar or a list of them, `name=place` what is plain there, `name=any` anything, `name=off`
-/// false, `name=|a|b` one of the words. Agents send `metadata`, `edits` and `safeguard` each time.
+/// false, `name=held` an image as a `data:` URL, `name=|a|b` one of the words. Agents send
+/// `metadata`, `edits` and `safeguard` each time.
 const PLAIN: &str = "
     message: role name content=content refusal reasoning_content tool_calls=call tool_call_id;
     content: type=|text text cache_control=cache; content: type=|thinking thinking signature;
     content: type=|tool_use id name input=any cache_control=cache; cache: type=|ephemeral;
+    content: type=|image_url image_url=picture; picture: url=held detail max_long_side_pixel;
+    content: type=|image source=source cache_control=cache;
+    source: type=|base64 media_type=|image/png|image/jpeg|image/gif|image/webp data;
+    source: type=|url url=held;
     content: type=|tool_result tool_use_id content=content is_error cache_control=cache;
     call: type=|function id function=called; called: name arguments; metadata: user_id;
     tool: type=|function function=function; function: name description parameters=any strict;
@@ -41,9 +46,18 @@ fn names(own: &str, (name, value): (&String, &Value)) -> bool {
     value.is_null() || (own == name && (place == "any" || plain(place, value)))
 }
 
+fn is_data_image_url(url: &str) -> bool {
+    const PREFIX: &[u8] = b"data:image";
+    url.as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
 fn plain(place: &str, value: &Value) -> bool {
     match value {
         _ if place == "off" => *value == false,
+        // The server decodes it; any other URL it would fetch once more.
+        _ if place == "held" => value.as_str().is_some_and(is_data_image_url),
         _ if place.contains('|') => place.split('|').skip(1).any(|own| *value == own),
         Value::Array(items) => items.iter().all(|item| plain(place, item)),
         Value::Object(fields) => PLAIN.split(';').any(|row| {
@@ -60,5 +74,76 @@ pub(crate) fn judged(request: &impl Serialize) -> SecondSend {
     match serde_json::to_value(request) {
         Ok(body) if plain("request", &body) => SecondSend::Harmless,
         _ => SecondSend::Unjudged,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn data_image_held_url_is_ascii_case_insensitive() {
+        for url in [
+            "data:image/png;base64,AA==",
+            "DATA:IMAGE/png;base64,AA==",
+            "Data:Image/jpeg;base64,AA==",
+            "DATA:image/gif;base64,AA==",
+            "data:IMAGE/webp;base64,AA==",
+            "DATA:IMAGE",
+        ] {
+            assert!(plain("held", &json!(url)), "expected held for {url:?}");
+            let chat_req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [{ "type": "image_url", "image_url": { "url": url } }]
+                }]
+            });
+            assert_eq!(judged(&chat_req), SecondSend::Harmless, "chat {url:?}");
+            let messages_req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [{ "type": "image", "source": { "type": "url", "url": url } }]
+                }]
+            });
+            assert_eq!(
+                judged(&messages_req),
+                SecondSend::Harmless,
+                "messages {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_data_image_short_and_utf8_urls_stay_unjudged() {
+        for url in [
+            "",
+            "data",
+            "data:",
+            "DATA:imag",
+            "data:imag\u{e9}",
+            "dat\u{e9}:image/png;base64,AA==",
+            "\u{1F600}\u{1F600}\u{1F600}",
+            "https://example.com/a.png",
+            "HTTP://example.com/a.png",
+            "data:text/plain,hi",
+            "DATA:TEXT/PLAIN,hi",
+            "data:application/pdf;base64,AA==",
+        ] {
+            assert!(!plain("held", &json!(url)), "expected rejected for {url:?}");
+            let chat_req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [{ "type": "image_url", "image_url": { "url": url } }]
+                }]
+            });
+            assert_eq!(judged(&chat_req), SecondSend::Unjudged, "{url:?}");
+        }
+        assert!(!plain("held", &json!(123)));
+        assert!(!plain("held", &json!(true)));
     }
 }

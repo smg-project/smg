@@ -724,7 +724,10 @@ class TestPolicyDocument:
             return default + "-moved"
         if isinstance(default, (list, tuple)):
             return [*default, 1]
-        return "moved" if "str" in str(RouterArgs.__annotations__[name]) else 1
+        ann = str(RouterArgs.__annotations__[name])
+        if "bool" in ann:
+            return True
+        return "moved" if "str" in ann else 1
 
     @pytest.mark.parametrize("name", DOCUMENT_REPLACES)
     def test_the_constructor_refuses_each_setting_a_document_replaces(self, tmp_path, name):
@@ -753,6 +756,16 @@ class TestPolicyDocument:
             "A policy document replaces the routing settings, and these are set beside it: "
             "worker_overload_waiting_requests=32, worker_overload_token_usage=0.9"
         )
+        for name in ("worker_overload_waiting_requests", "worker_overload_token_usage"):
+            explicit_none = RouterArgs(grand_central="on", policy_spec=str(path), **{name: None})
+            assert explicit_none.options_a_document_replaces() == [name]
+            with pytest.raises(ValueError, match=f"these are set beside it: {name}$"):
+                _Router(
+                    worker_urls=[],
+                    grand_central="on",
+                    policy_spec=str(path),
+                    **{name: None},
+                ).start()
 
     def test_the_routing_options_at_their_defaults_stand_beside_a_document(self, policy_document):
         # The chart's line carries these six at their defaults on every render.

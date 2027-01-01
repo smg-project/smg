@@ -101,6 +101,9 @@ impl AuditLog {
     }
 
     pub fn record(&self, entry: AuditEntry) {
+        if self.max_entries == 0 {
+            return;
+        }
         let mut entries = self.entries.write();
         if entries.len() >= self.max_entries {
             entries.pop_front();
@@ -116,6 +119,9 @@ impl AuditLog {
         result: DecisionResult,
         source: DecisionSource,
     ) {
+        if self.max_entries == 0 {
+            return;
+        }
         self.record(AuditEntry::new(
             tenant_id.clone(),
             Arc::from(request_id),

@@ -89,7 +89,7 @@ fn pair_config(document: PolicySpec, scheduler: bool) -> RouterConfig {
 }
 
 fn pair_router_started(config: &RouterConfig, stages: &StageRegistry) -> (PDRouter, WorkerMonitor) {
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     let monitor = WorkerMonitor::new(
         Arc::clone(&router.worker_registry),
         Arc::clone(&router.policy_registry),
@@ -311,37 +311,23 @@ async fn a_decode_that_moved_is_sent_the_rank_of_the_row_it_moved_to() {
     assert_eq!(noted(&to_prefill), [None]);
 }
 
+fn a_pair_on(router: &PDRouter) {
+    for (url, side) in [
+        ("http://p:1", WorkerType::Prefill),
+        ("http://d:1", WorkerType::Decode),
+    ] {
+        router
+            .worker_registry
+            .register_or_replace(sequential_row(url, side, None, 1));
+    }
+}
+
 #[tokio::test]
 async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
-    let rows = |router: &PDRouter| {
-        for (url, side) in [
-            ("http://p:1", WorkerType::Prefill),
-            ("http://d:1", WorkerType::Decode),
-        ] {
-            router
-                .worker_registry
-                .register_or_replace(sequential_row(url, side, None, 1));
-        }
-    };
     let inputs = PlacementInputs::default();
-
-    let classic = create_test_pd_router();
-    rows(&classic);
-    let (_pair, guards) = classic
-        .select_pd_pair_with_admission(
-            UNKNOWN_MODEL_ID,
-            inputs,
-            None,
-            placement::Stated::nothing,
-            || None,
-        )
-        .await
-        .expect("the classic policies pick the pair");
-    assert!(!asks_decode_again(&KvConnectorMode::Nixl, &guards.decode));
-
     let stages = table_with(|| Box::new(WantsRank(Arc::default())));
     let (by_engine, _monitor) = pair_router_under(&stages, DecodePick::AfterPrefill);
-    rows(&by_engine);
+    a_pair_on(&by_engine);
     let (_pair, guards) = by_engine
         .select_pd_pair_with_admission(
             UNKNOWN_MODEL_ID,
@@ -357,6 +343,23 @@ async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
         !asks_decode_again(&KvConnectorMode::MoriIo, &guards.decode),
         "a MoRI-IO prefill was told of its decode"
     );
+}
+
+#[tokio::test]
+async fn classic_an_attempt_asks_no_decode_again() {
+    let router = classic_pd_router();
+    a_pair_on(&router);
+    let (_pair, guards) = router
+        .select_pd_pair_with_admission(
+            UNKNOWN_MODEL_ID,
+            PlacementInputs::default(),
+            None,
+            placement::Stated::nothing,
+            || None,
+        )
+        .await
+        .expect("the classic policies pick the pair");
+    assert!(!asks_decode_again(&KvConnectorMode::Nixl, &guards.decode));
 }
 
 type Said = Arc<Mutex<Vec<String>>>;
@@ -1239,4 +1242,83 @@ async fn a_fan_out_that_sends_no_prefill_is_heard_as_its_release_and_its_decode(
         assert_eq!(words, told, "{decode_pick:?}");
         assert_eq!((prefill.load(), decode.load()), (0, 0), "{decode_pick:?}");
     }
+}
+
+#[tokio::test]
+async fn sequential_http_prefill_connect_failure_keeps_uncontacted_decode_untried() {
+    use smg_worker::test_support::RefusedAddress;
+
+    use crate::config::{PolicyConfig, PowerOfTwoLoadMetric};
+
+    for use_engine in [true, false] {
+        let mut router = if use_engine {
+            least_busy_retry_router()
+        } else {
+            PDRouter {
+                policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+                    load_metric: PowerOfTwoLoadMetric::LeastRequests,
+                })),
+                ..quick_retry_router()
+            }
+        };
+        router.retry_config.max_retries = 2;
+
+        let dead_prefill = RefusedAddress::reserve();
+        let dead_decode = RefusedAddress::reserve();
+        let p1_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+        let (d0_url, d0_seen) =
+            spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+        let [p0, d0] = sequential_pair(format!("http://127.0.0.1:{}", dead_prefill.port()), d0_url);
+        let [p1, d1] = sequential_pair(p1_url, format!("http://127.0.0.1:{}", dead_decode.port()));
+        for worker in [&p0, &p1, &d0, &d1] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::clone(worker));
+        }
+        keep_busy(&router, p1.url());
+        keep_busy(&router, d1.url());
+
+        let response = chat_through(&router, false).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "use_engine={use_engine}: uncontacted D0 must stay untried after P0 connect failure"
+        );
+        assert_eq!(
+            d0_seen.lock().unwrap().len(),
+            1,
+            "use_engine={use_engine}: D0 must serve attempt 1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sequential_http_decode_connect_failure_excludes_decode() {
+    use smg_worker::test_support::RefusedAddress;
+
+    let mut router = least_busy_retry_router();
+    router.retry_config.max_retries = 2;
+
+    let dead_decode = RefusedAddress::reserve();
+    let p0_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+    let (d1_url, d1_seen) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+    let [p0, d0] = sequential_pair(p0_url, format!("http://127.0.0.1:{}", dead_decode.port()));
+    let [_, d1] = sequential_pair(p0.url().to_owned(), d1_url);
+    for worker in [&p0, &d0, &d1] {
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(worker));
+    }
+    keep_busy(&router, d1.url());
+
+    let response = chat_through(&router, false).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "failed decode connect must exclude D0 and move to D1"
+    );
+    assert_eq!(d1_seen.lock().unwrap().len(), 1);
 }

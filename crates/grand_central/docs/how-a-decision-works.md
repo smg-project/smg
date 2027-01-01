@@ -106,8 +106,10 @@ The five built-in filters:
 | `has-room` | Soft | Decode workers that cannot run one more request now, by the number they report they run at once, or workers with no room by a spec's rule. |
 | `not-tried` | Soft | Workers an earlier attempt of this request already tried. |
 
-A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
-Those are the defaults; a worker's registration can set others.
+A worker is *overloaded* when it reaches a load limit of its role.
+From flags, pairs default to 8 queued requests and 0.8 KV-cache use; plain workers have neither until an overload flag asks for them.
+A standalone controller keeps both defaults where enabled for the worker's role, and a registration can set others.
+
 While a binding steers, [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) lets a session stay on its overloaded ring owner even beside free workers.
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 

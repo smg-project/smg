@@ -1,5 +1,4 @@
-# A default band of 100. Where no tenant writes a cap, the default is the
-# cap too, so a request with no header is in band 100 and none above it.
+# A default band of 100 for requests with no listed priority header.
 # The admission counter names bands 200, 100, 0 and -100 by number.
 apiVersion: smg.policy/v1
 view:

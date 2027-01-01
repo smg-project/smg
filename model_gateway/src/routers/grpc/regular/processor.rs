@@ -315,6 +315,7 @@ impl ResponseProcessor {
             .build();
         let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: Some(&dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.backend_type,
             model_id: &dispatch.model,
@@ -411,6 +412,7 @@ impl ResponseProcessor {
         let counts = response_formatting::TokenCounts::of_generated(&result_array);
         let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: Some(&dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.backend_type,
             model_id: &dispatch.model,
@@ -467,6 +469,7 @@ impl ResponseProcessor {
         let record = || {
             let waited = context::dispatch_wait(started);
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: Some(&dispatch.request_id),
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: self.backend_type,
                 model_id: &dispatch.model,
@@ -650,6 +653,7 @@ impl ResponseProcessor {
 
         let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: Some(&dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.backend_type,
             model_id: &dispatch.model,

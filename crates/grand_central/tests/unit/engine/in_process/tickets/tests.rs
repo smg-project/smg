@@ -54,9 +54,14 @@ const PART: Part = Part {
 
 impl Turned {
     #[cfg(feature = "controller")]
+    pub(crate) fn current_wake(&self) -> Arc<Notify> {
+        self.wake()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
-        self.wake.notify_one();
+        self.wake().notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {
@@ -67,7 +72,7 @@ impl Turned {
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
         let took = self.name(lease);
         if took {
-            self.wake.notify_one();
+            self.wake().notify_one();
         }
         took
     }
@@ -290,7 +295,7 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
+    fn turn_stands(&self, _: Part, _: u8, band: Option<i32>) -> bool {
         let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         !self.unbooking.get() && f64::from(self.booked.get()) <= ceiling

@@ -765,8 +765,18 @@ impl LiveState {
         self.ranks.values().filter(|rank| !rank.is_empty()).count()
     }
 
+    #[cfg(test)]
     pub(crate) fn counts(&self) -> &StateCounts {
         &self.counts
+    }
+
+    pub(crate) fn add_counts(&self, total: &mut StateCounts) {
+        total.stored += self.counts.stored;
+        total.removed += self.counts.removed;
+        total.removed_unknown += self.counts.removed_unknown;
+        total.capped += self.counts.capped;
+        total.cleared += self.counts.cleared;
+        total.token_overflow += self.counts.token_overflow;
     }
 
     /// Live copies of `hash` on `tier` for `rank`, on the main lane.
@@ -1404,6 +1414,7 @@ fn stored_events(
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
                 && units[end].lane == units[end - 1].lane
+                && units[end].block_size == units[end - 1].block_size
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
                 end += 1;

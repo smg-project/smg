@@ -70,8 +70,9 @@ use crate::{
     },
     policies::{
         as_consistent_hashing, policy_filters_unavailable_workers,
-        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
-        PolicyRegistry, SelectWorkerInfo, UnderController,
+        policy_misses_only_on_availability, policy_reads_hash_ring, ArmedSlot, LoadBalancingPolicy,
+        NamedList, PolicyRegistry, SelectWorkerInfo, SinglePoolHold, SinglePoolHolds,
+        UnderController,
     },
     routers::{
         common::{
@@ -81,7 +82,9 @@ use crate::{
             overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
+            place_request::{
+                attempt_number, named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER,
+            },
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -155,6 +158,9 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    /// The route's 0-based attempt. Ignored while `tried` is empty so a retry that tried nobody
+    /// stays a first ask; `None` and `Some(0)` both fall back to counting `tried`.
+    pub attempt: Option<u32>,
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -919,6 +925,33 @@ fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
     Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
+pub(crate) struct ArmedPoolHold<'a>(&'a RequestHold, &'a Arc<SinglePoolHolds>, Option<ArmedSlot>);
+
+impl Drop for ArmedPoolHold<'_> {
+    fn drop(&mut self) {
+        if let Some(armed) = self.2.take() {
+            if self.0.waits() {
+                self.0.keep_pool_hold(self.1.keep(armed));
+            } else {
+                self.1.release(armed);
+            }
+        }
+    }
+}
+
+/// Armed ahead of a routing snapshot read so an upkeep pass whose snapshot lost the originating
+/// pool still finds this ask in [`SinglePoolHolds`] and withholds conflicting `Phase::Single` pools.
+pub(crate) fn arm_pool_hold<'a>(
+    hold: Option<&'a RequestHold>,
+    policies: &'a PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+) -> Option<ArmedPoolHold<'a>> {
+    let hold = hold.filter(|h| !h.has_pool_hold())?;
+    let holds = policies.single_pool_holds();
+    Some(ArmedPoolHold(hold, holds, Some(holds.arm(model_id, pool)?)))
+}
+
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -934,6 +967,7 @@ fn single_by_engine<const COUNTED: bool>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
+    let _pool_hold = arm_pool_hold(inputs.hold, policies, model_id, pool);
     let snapshot = registry.get_routing_snapshot(model_id);
     single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
@@ -986,21 +1020,28 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
 }
 
 /// Asks `engine` for a request's copy: it writes none of the series of the live placements.
+/// `None` routes over `RoutingPool::HttpRegular`; `Some(wire)` routes over
+/// `RoutingPool::GrpcPipelineRegular` and filters only on `(wire.runtime, wire.connection)`: a
+/// caller whose wire sets `requires_media_refs` must pass the media-ref filter in
+/// `inputs.candidate_filter`.
 pub(crate) fn with_copy_request<R>(
     engine: &'static InProcess,
-    registry: &WorkerRegistry,
+    list: &ModelWorkerSnapshot,
     policies: &PolicyRegistry,
-    model_id: &str,
+    (model_id, wire): (&str, Option<WireConstraint>),
     inputs: &PlacementInputs<'_>,
     stated: Stated,
     ask: impl FnOnce(&PlaceRequest<'_>) -> R,
 ) -> R {
-    let list = registry.get_routing_snapshot(model_id);
-    let pool = RoutingPool::HttpRegular;
-    let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
+    let pool = if wire.is_some() {
+        RoutingPool::GrpcPipelineRegular
+    } else {
+        RoutingPool::HttpRegular
+    };
+    let ring = ModelRing::of(engine, policies, model_id, list, &[Phase::Single]);
     let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
     with_single_request::<false, _>(
-        engine, model_id, &list, pool, ring, None, inputs, stated, ask, no_id,
+        engine, model_id, list, pool, ring, wire, inputs, stated, ask, no_id,
     )
 }
 
@@ -2529,12 +2570,23 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
+    pool_hold: OnceLock<SinglePoolHold>,
     /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
     /// `Link::session` that queued this request while candidates stood.
     wait: AtomicU64,
 }
 
 impl RequestHold {
+    fn has_pool_hold(&self) -> bool {
+        self.held.get().is_some_and(|h| h.pool_hold.get().is_some())
+    }
+
+    fn keep_pool_hold(&self, guard: SinglePoolHold) {
+        if let Some(held) = self.held.get().filter(|h| h.hold.waits()) {
+            let _ = held.pool_hold.set(guard);
+        }
+    }
+
     #[inline]
     pub(crate) fn stated(&self) -> Option<Ticket> {
         self.held.get()?.hold.stated()
@@ -3202,8 +3254,8 @@ pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
     tried.iter().any(|engine| engine == worker.base_url())
 }
 
-/// The list counts the engines the request tried, which a placement reads as its retry number (a
-/// pair's, half of it rounded up).
+/// The list counts the engines the request tried, which a placement reads as its retry number
+/// where the route states no `attempt` (a pair's, half of it rounded up).
 pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
     if !tried.iter().any(|noted| noted == engine) {
         tried.push(engine.to_string());
@@ -3755,12 +3807,14 @@ fn with_pair_request<'e, R>(
     if inputs.paid_admission.is_some() {
         request.paid_admission = Some(&paid);
     }
-    let attempts = if request.pair_already_targeted {
-        inputs.tried.len()
-    } else {
-        inputs.tried.len().div_ceil(2)
-    };
-    request.attempt = u8::try_from(attempts).unwrap_or(u8::MAX);
+    let targeted = request.pair_already_targeted;
+    request.attempt = attempt_number(&inputs, || {
+        if targeted {
+            inputs.tried.len()
+        } else {
+            inputs.tried.len().div_ceil(2)
+        }
+    });
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.

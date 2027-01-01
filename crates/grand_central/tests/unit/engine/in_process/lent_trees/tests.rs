@@ -1,11 +1,14 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use kv_index::{hash_token_head, record_in};
+use kv_index::{hash_node_path, hash_token_head, record_in, StampKind};
 use smg_worker::{
     registry::RemoteWorkerState, test_support::ready_worker, worker::WorkerStatus, UNKNOWN_MODEL_ID,
 };
@@ -27,6 +30,7 @@ pub(in crate::engine::in_process) struct Host {
     said: Mutex<Vec<String>>,
     panics: AtomicBool,
     held: Mutex<Vec<usize>>,
+    pause_sweep: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl Host {
@@ -44,6 +48,10 @@ impl TreeHost for Host {
     }
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {
+        if let Some((entered, release)) = self.pause_sweep.lock().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         assert!(
             !self.panics.load(Ordering::Relaxed),
             "a case's sweep that panics"
@@ -961,6 +969,483 @@ fn a_follow_back_from_another_block_size_finds_every_tree_with_its_prompts() {
     assert_eq!(words.total_char_size(), 8 * TEXT_NODE);
     assert_eq!(trees.stores.lock().len(), 1, "the refused page's store");
     assert_eq!(told(&trees), [(MODEL.to_owned(), Some(LentTree::Token))]);
+}
+
+fn sent_text(trees: &LentTrees, model: &str, text: &str) {
+    let lent = trees.string_tree(model);
+    lent.match_and_insert_with(text, |_| Some("http://a:1"));
+}
+
+fn taken(trees: &LentTrees) -> Vec<(String, u64)> {
+    let mut taken = Vec::new();
+    let left_out = trees.take_sent(|model, path_hash, worker| {
+        assert_eq!(&**worker, "http://a:1");
+        taken.push((model.to_owned(), path_hash));
+    });
+    assert_eq!(left_out, 0);
+    taken.sort();
+    taken
+}
+
+fn named(sent: &[(&str, &str)]) -> Vec<(String, u64)> {
+    let named = |&(model, text): &(&str, &str)| (model.to_owned(), hash_node_path(text));
+    let mut named: Vec<_> = sent.iter().map(named).collect();
+    named.sort();
+    named
+}
+
+#[test]
+fn every_string_tree_keeps_what_is_sent_from_the_first_call_on() {
+    let trees = owner(document(1_000_000, 3_600));
+    let held = trees.string_tree(MODEL);
+    sent_text(&trees, MODEL, "sent ahead of the call");
+    assert!(taken(&trees).is_empty());
+    trees.keep_sent();
+    held.match_and_insert_with("a tree made ahead of it", |_| Some("http://a:1"));
+    sent_text(&trees, "another", "a tree made behind it");
+    let sent = [
+        (MODEL, "a tree made ahead of it"),
+        ("another", "a tree made behind it"),
+    ];
+    assert_eq!(taken(&trees), named(&sent));
+    assert!(taken(&trees).is_empty(), "once");
+}
+
+#[test]
+fn a_reload_beside_a_take_ends_the_old_tree_with_it_and_the_new_one_keeps_what_is_sent() {
+    let start = document(1_000_000, 3_600);
+    let trees = owner(start.clone());
+    trees.keep_sent();
+    for text in ["first", "second"] {
+        sent_text(&trees, MODEL, text);
+    }
+    let old = Arc::downgrade(&trees.string_tree(MODEL));
+    let mut taken_beside = Vec::new();
+    trees.take_sent(|model, path_hash, _| {
+        if taken_beside.is_empty() {
+            trees.follow(sized(start.clone(), 64));
+            trees.retire();
+            sent_text(&trees, MODEL, "third");
+        }
+        taken_beside.push((model.to_owned(), path_hash));
+    });
+    taken_beside.sort();
+    assert_eq!(taken_beside, named(&[(MODEL, "first"), (MODEL, "second")]));
+    assert!(old.upgrade().is_none(), "nothing keeps the old tree");
+    assert_eq!(taken(&trees), named(&[(MODEL, "third")]));
+}
+
+#[test]
+fn a_model_whose_index_is_no_tree_has_no_dated_text_tree() {
+    let mut stated = document(1_000, 0);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    stated
+        .index
+        .insert("other".to_owned(), entry(512, u32::MAX));
+    let trees = owner(stated);
+    assert!(trees.dated_text_tree("hashed").is_none());
+    assert!(trees.stores.lock().is_empty(), "no store for hash index");
+    let _ = trees.string_tree("other");
+    trees.stores.lock()[0]
+        .trees
+        .evict_idle(Duration::from_secs(60), Instant::now());
+    let (clock, dated) = trees.dated_text_tree(MODEL).expect("a dated tree");
+    assert!(Arc::ptr_eq(&dated, &trees.string_tree(MODEL)));
+    let (other, own) = {
+        let stores = trees.stores.lock();
+        (stores[0].trees.stamp_clock(), stores[1].trees.stamp_clock())
+    };
+    assert_eq!(format!("{clock:?}"), format!("{own:?}"));
+    assert_ne!(format!("{clock:?}"), format!("{other:?}"));
+    let now = Instant::now();
+    let old = clock.stamp(StampKind::String, 60, now);
+    assert!(clock.idle_secs(StampKind::String, old, now) >= 60);
+}
+
+#[test]
+fn take_sent_and_dated_text_tree_distinguish_empty_model_from_unnamed_key() {
+    let mut stated = document(1_000, 0);
+    stated
+        .index
+        .insert(UNKNOWN_MODEL_ID.to_owned(), entry(64, u32::MAX));
+    let trees = owner(stated);
+    trees.keep_sent();
+    sent_text(&trees, "", "for-star");
+    sent_text(&trees, UNKNOWN_MODEL_ID, "for-named");
+    let star_tree = trees.string_tree("");
+    let named_tree = trees.string_tree(UNKNOWN_MODEL_ID);
+    assert!(!Arc::ptr_eq(&star_tree, &named_tree));
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        trees.take_sent(|model, hash, _| seen.push((model.to_owned(), hash))),
+        0
+    );
+    seen.sort();
+    assert_eq!(
+        seen,
+        named(&[("", "for-star"), (UNKNOWN_MODEL_ID, "for-named")])
+    );
+    for (model, hash) in &seen {
+        let (_, tree) = trees
+            .dated_text_tree(model)
+            .expect("each drained model key resolves back to a dated tree");
+        assert!(
+            tree.insert_tenant_by_hash(*hash, "w-check"),
+            "dated_text_tree({model:?}) must return the store that recorded the prompt"
+        );
+    }
+
+    let mut hash_named = document(1_000, 0);
+    hash_named
+        .index
+        .insert(UNKNOWN_MODEL_ID.to_owned(), hashed(180, 60));
+    let trees = owner(hash_named);
+    trees.keep_sent();
+    sent_text(&trees, "", "only-star");
+    let mut seen = Vec::new();
+    assert_eq!(
+        trees.take_sent(|model, hash, _| seen.push((model.to_owned(), hash))),
+        0
+    );
+    assert_eq!(seen, named(&[("", "only-star")]));
+    assert!(trees.dated_text_tree(UNKNOWN_MODEL_ID).is_none());
+    let (_, tree) = trees
+        .dated_text_tree("")
+        .expect("empty model uses `*` tree");
+    assert!(tree.insert_tenant_by_hash(seen[0].1, "w-check"));
+}
+
+#[test]
+fn a_reload_that_swaps_empty_and_unnamed_stores_inside_take_sent_keeps_new_sends_under_their_own_key(
+) {
+    let spec = |star_size: u64, named_size: u64| {
+        let mut doc = document(1_000, 0);
+        doc.index.insert("*".to_owned(), entry(star_size, u32::MAX));
+        doc.index
+            .insert(UNKNOWN_MODEL_ID.to_owned(), entry(named_size, u32::MAX));
+        doc
+    };
+
+    // Case 1: second store has only `"other"`; callback swaps sizes and creates `unknown` there.
+    let trees = owner(spec(128, 64));
+    trees.keep_sent();
+    sent_text(&trees, UNKNOWN_MODEL_ID, "before-named");
+    sent_text(&trees, "other", "before-other");
+    assert_eq!(trees.stores.lock().len(), 2);
+    let mut first = Vec::new();
+    let mut reloaded = false;
+    assert_eq!(
+        trees.take_sent(|model, hash, _| {
+            if !reloaded {
+                reloaded = true;
+                trees.follow(spec(64, 128));
+                sent_text(&trees, UNKNOWN_MODEL_ID, "after-named");
+            }
+            first.push((model.to_owned(), hash));
+        }),
+        0
+    );
+    assert_eq!(
+        trees.stores.lock().len(),
+        2,
+        "swapped send must reuse the second store rather than creating a third"
+    );
+    first.sort();
+    assert_eq!(
+        first,
+        named(&[
+            (UNKNOWN_MODEL_ID, "before-named"),
+            ("other", "before-other")
+        ])
+    );
+    let next = taken(&trees);
+    assert_eq!(next, named(&[(UNKNOWN_MODEL_ID, "after-named")]));
+    let (_, dated) = trees
+        .dated_text_tree(UNKNOWN_MODEL_ID)
+        .expect("swapped unnamed tree");
+    assert!(dated.insert_tenant_by_hash(next[0].1, "w-check"));
+
+    // Case 2: second store already has an `""` tree; callback swaps sizes and writes `unknown`.
+    let trees = owner(spec(128, 64));
+    trees.keep_sent();
+    sent_text(&trees, UNKNOWN_MODEL_ID, "p0");
+    sent_text(&trees, "", "p1");
+    let mut first = Vec::new();
+    let mut reloaded = false;
+    assert_eq!(
+        trees.take_sent(|model, hash, _| {
+            if !reloaded {
+                reloaded = true;
+                trees.follow(spec(64, 128));
+                sent_text(&trees, UNKNOWN_MODEL_ID, "p2");
+            }
+            first.push((model.to_owned(), hash));
+        }),
+        0
+    );
+    first.sort();
+    assert_eq!(first, named(&[("", "p1"), (UNKNOWN_MODEL_ID, "p0")]));
+    let next = taken(&trees);
+    assert_eq!(next, named(&[(UNKNOWN_MODEL_ID, "p2")]));
+    let (_, dated) = trees
+        .dated_text_tree(UNKNOWN_MODEL_ID)
+        .expect("swapped unnamed tree");
+    assert!(dated.insert_tenant_by_hash(next[0].1, "w-check"));
+}
+
+#[test]
+fn credit_skips_hash_and_rejected_without_creating_store_and_credits_known_hash() {
+    let mut stated = document(1_000, 0);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = owner(stated);
+    let prompt = "creditable prefix";
+    let h = hash_node_path(prompt);
+
+    assert!(trees.credit((MODEL, h), "http://w1", || false));
+    assert!(trees.credit(("hashed", h), "http://w1", || true));
+    assert!(trees.stores.lock().is_empty(), "no store created");
+
+    assert!(!trees.credit((MODEL, h), "http://w1", || true));
+    trees.keep_sent();
+    sent_text(&trees, MODEL, prompt);
+    assert_eq!(trees.take_sent(|_, _, _| {}), 0);
+    assert!(trees.credit((MODEL, h), "http://w2", || true));
+    let found = trees.string_tree(MODEL).match_prefix_with_counts(prompt);
+    assert!(found
+        .matched_tenants
+        .iter()
+        .any(|w| w.as_ref() == "http://w2"));
+}
+
+#[test]
+fn apply_repair_preserves_peer_ages_handles_missing_ages_and_allocates_no_store_on_reject() {
+    let mut stated = document(1_000, 3_600);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = owner(stated.clone());
+
+    assert_eq!(
+        trees.apply_repair("hashed", [("a", [("http://w1", Some(10))])], |_| true),
+        0
+    );
+    assert_eq!(
+        trees.apply_repair(MODEL, [("", [("http://w1", Some(10))])], |_| true),
+        0
+    );
+    assert_eq!(
+        trees.apply_repair(MODEL, [("a", [("http://w1", Some(10))])], |_| false),
+        0
+    );
+    assert!(
+        trees.stores.lock().is_empty(),
+        "rejected repairs allocate no store"
+    );
+
+    // Dated store preserves peer age for Some(idle) and applies None (v1.18 peer without idle_secs).
+    let applied = trees.apply_repair(
+        MODEL,
+        [
+            ("aged", [("http://w1", Some(540))]),
+            ("unaged", [("http://w2", None)]),
+        ],
+        |_| true,
+    );
+    assert_eq!(applied, 2);
+    let (clock, tree) = trees.dated_text_tree(MODEL).expect("dated tree");
+    let now = Instant::now();
+    let age_of = |path: &str| {
+        tree.iter_entries()
+            .find(|(p, _)| p == path)
+            .map(|(_, ts)| clock.idle_secs(StampKind::String, ts[0].1, now))
+            .expect("entry present")
+    };
+    assert!(
+        (540..=570).contains(&age_of("aged")),
+        "aged: {}",
+        age_of("aged")
+    );
+    assert!(age_of("unaged") <= 30, "unaged: {}", age_of("unaged"));
+    assert!(trees.credit((MODEL, hash_node_path("unaged")), "http://w3", || true));
+
+    // Reload mid-apply refreshes the cached store and clock cleanly.
+    let mut switched = false;
+    let applied = trees.apply_repair(
+        MODEL,
+        [
+            ("before-reload", [("http://w1", Some(120))]),
+            ("after-reload", [("http://w1", Some(240))]),
+        ],
+        |_| {
+            if switched {
+                trees.follow(sized(stated.clone(), 64));
+            } else {
+                switched = true;
+            }
+            true
+        },
+    );
+    assert_eq!(applied, 2);
+    assert_eq!(trees.stores.lock().len(), 2);
+    let (_, newer_tree) = trees.dated_text_tree(MODEL).expect("new store");
+    assert!(newer_tree.iter_entries().any(|(p, _)| p == "after-reload"));
+}
+
+#[test]
+fn apply_repair_counts_entries_not_holders() {
+    let trees = owner(document(1_000, 3_600));
+    let applied = trees.apply_repair(
+        MODEL,
+        [
+            ("shared", [("http://w1", Some(10)), ("http://w2", Some(20))]),
+            (
+                "partial",
+                [("http://w1", Some(5)), ("http://skip", Some(5))],
+            ),
+            (
+                "declined",
+                [("http://skip", Some(5)), ("http://skip", Some(5))],
+            ),
+        ],
+        |w| w != "http://skip",
+    );
+    assert_eq!(applied, 2, "count entries with at least one holder");
+    let found = trees.string_tree(MODEL).match_prefix_with_counts("shared");
+    assert_eq!(found.matched_tenants.len(), 2);
+}
+
+#[test]
+fn forget_workers_serializes_with_credit_and_apply_repair() {
+    let trees = Arc::new(owner(document(1_000, 3_600)));
+    trees.keep_sent();
+    sent_text(&trees, MODEL, "held");
+    assert_eq!(trees.take_sent(|_, _, _| {}), 0);
+    let h = hash_node_path("held");
+
+    let mut purge_thread = None;
+    let credited = trees.credit((MODEL, h), "http://w1", || {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let t = Arc::clone(&trees);
+        purge_thread = Some(thread::spawn(move || {
+            t.forget_workers(&["http://w1"]);
+            let _ = tx.send(());
+        }));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "forget_workers waits behind credit's purge lock"
+        );
+        true
+    });
+    assert!(credited);
+    purge_thread.take().expect("spawned").join().expect("join");
+    let found = trees.string_tree(MODEL).match_prefix_with_counts("held");
+    assert!(
+        !found
+            .matched_tenants
+            .iter()
+            .any(|w| w.as_ref() == "http://w1"),
+        "w1 purged after credit"
+    );
+
+    let applied = trees.apply_repair(MODEL, [("repaired", [("http://w1", Some(10))])], |_| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let t = Arc::clone(&trees);
+        purge_thread = Some(thread::spawn(move || {
+            t.forget_workers(&["http://w1"]);
+            let _ = tx.send(());
+        }));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "forget_workers waits behind apply_repair's purge lock"
+        );
+        true
+    });
+    assert_eq!(applied, 1);
+    purge_thread.take().expect("spawned").join().expect("join");
+    assert!(
+        !trees
+            .string_tree(MODEL)
+            .get_tenant_char_count()
+            .contains_key("http://w1"),
+        "w1 purged after apply_repair"
+    );
+}
+
+#[test]
+fn purge_walk_does_not_block_credit_or_apply_repair() {
+    let mut stated = document(1_000, 3_600);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = Arc::new(owner(stated));
+    trees.keep_sent();
+    sent_text(&trees, MODEL, "held");
+    assert_eq!(trees.take_sent(|_, _, _| {}), 0);
+    let _ = trees.placement_map("hashed");
+
+    let (in_tx, in_rx) = mpsc::sync_channel(1);
+    let (go_tx, go_rx) = mpsc::sync_channel(1);
+    *trees.host.pause_sweep.lock() = Some((in_tx, go_rx));
+
+    let t = Arc::clone(&trees);
+    let purge = thread::spawn(move || {
+        t.forget_the_removed(&Left {
+            addresses: vec![],
+            unheard: 1,
+        });
+    });
+    in_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("purge reached host.sweep");
+
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let t2 = Arc::clone(&trees);
+    let writer = thread::spawn(move || {
+        let _ = t2.credit((MODEL, hash_node_path("held")), "http://w2", || true);
+        let applied = t2.apply_repair(MODEL, [("fresh", [("http://w2", Some(5))])], |_| true);
+        let _ = done_tx.send(applied);
+    });
+    let result = done_rx.recv_timeout(Duration::from_secs(10));
+    let _ = go_tx.send(());
+    purge.join().expect("purge ends");
+    writer.join().expect("writer ends");
+    assert_eq!(
+        result.expect("credit and apply_repair complete while purge walks"),
+        1
+    );
+}
+
+#[test]
+fn under_follows_document_when_another_caller_won_initialization() {
+    let workers = Arc::new(WorkerRegistry::new());
+    let mut initial = document(1_000, 3_600);
+    initial.generation = 1;
+    let mut next = document(500, 600);
+    next.generation = 2;
+    next.index.insert("hashed".to_owned(), hashed(180, 60));
+
+    let cell = Arc::new(OnceLock::new());
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (c1, first) = (Arc::clone(&cell), initial);
+    let lender = thread::spawn(move || {
+        Arc::clone(c1.get_or_init(|| {
+            entered_tx.send(()).expect("entered");
+            release_rx.recv().expect("released");
+            Arc::new(owner(first))
+        }))
+    });
+    entered_rx.recv().expect("lender inside get_or_init");
+
+    let (c2, w2, d2) = (Arc::clone(&cell), Arc::clone(&workers), next);
+    let follower = thread::spawn(move || LentTrees::under(&c2, d2, true, 16, &w2));
+    thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).expect("release");
+
+    assert_eq!(
+        follower.join().expect("under").map(|d| d.generation),
+        Some(1)
+    );
+    let lent = lender.join().expect("lender");
+    assert_eq!(lent.follows(), 2);
+    assert!(lent.dated_text_tree("hashed").is_none());
 }
 
 #[test]
