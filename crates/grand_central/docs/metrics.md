@@ -265,6 +265,7 @@ This is the family an embedded gateway publishes.
 
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
+  A panic at a mirror lease's word is logged without moving `smg_grand_central_lifecycle_faults_total`.
 
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
@@ -774,10 +775,10 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - A `single`, `prefill` or `decode` load limit has no row between two worker lists.
   A worker that joins or leaves ends the pool's list, and no alert on the rows' values fires in between.
 
-- For a regular single pool, a single-router gateway deciding itself takes the next list within about a second for models without provider workers.
+- For a regular single pool, a gateway deciding itself takes the next list within about a second.
+  That holds in single-router and multi-router modes for canonical models on one regular wire without provider workers or HTTP prefills.
 
-- For pairs, encoders, multi-router (IGW) gateways and controllers, rows go until the next request.
-  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD.
+- For pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers, rows go until the next request.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.

@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
+    io,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -877,10 +878,39 @@ impl PublishedLoad {
     }
 }
 
+/// What the fault hooks set and count for the KV publisher, behind one lock: a batch's drop is
+/// decided once, and a status reads the counters of one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Armed {
+    pub pending: u32,
+    pub taken: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ControlState {
+    /// The generation and the sequence it starts at.
+    pub generation: (u64, u64),
+    pub cap: Option<usize>,
+    pub unreplayable: Armed,
+    pub replayable: Armed,
+    pub replay: Armed,
+    no_pause: bool,
+    pub group: u64,
+}
+
+pub(crate) fn locked(controls: &Mutex<ControlState>) -> MutexGuard<'_, ControlState> {
+    controls.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Uses up one armed drop, if one is left.
+pub(crate) fn take_armed(a: &mut Armed) -> bool {
+    let take = a.pending > 0;
+    (a.pending, a.taken) = (a.pending.saturating_sub(1), a.taken + u64::from(take));
+    take
+}
+
 #[derive(Default)]
 struct Faults {
-    drop_batches: AtomicU32,
-    dropped_total: AtomicU64,
     duplicate_batches: AtomicU32,
     duplicated_total: AtomicU64,
     swap_pairs: AtomicU32,
@@ -894,8 +924,7 @@ struct Faults {
     paused: AtomicBool,
     load_fail_status: AtomicU16,
     load_muted: AtomicBool,
-    generation: AtomicU64,
-    restarts: AtomicU64,
+    controls: Arc<Mutex<ControlState>>,
     restart_notice: AtomicBool,
     fail: Mutex<Option<RequestFault>>,
     failed_total: AtomicU64,
@@ -909,14 +938,14 @@ struct Faults {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ErrorCause {
+pub struct ErrorCause {
     pub code: String,
     pub message: String,
     pub retryable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RequestFault {
+pub struct RequestFault {
     /// 0 serves the request after the stall.
     pub status: u16,
     pub stall: Duration,
@@ -926,8 +955,31 @@ pub(crate) struct RequestFault {
     pub scope: FaultScope,
 }
 
+/// The fault as an engine arms it, `None` for one that would do nothing.
+pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+    check_status(f.status)?;
+    f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
+    match (f.finish_error, f.status, f.after_tokens, &f.error, f.scope) {
+        (false, 0, Some(_), ..) => Err("after_tokens needs a status to cut the stream with".into()),
+        (.., Some(e), _) if e.code.is_empty() => Err("error_code must not be empty".into()),
+        (false, 0, _, Some(_), _) => Err("error_code needs a status or finish=error".into()),
+        (false, 0, None, None, _) if f.stall.is_zero() => Ok(None),
+        (.., FaultScope::Requests(0)) => Err("count must be at least 1".into()),
+        _ => Ok(Some(f)),
+    }
+}
+
+fn invalid(why: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why.into())
+}
+
+pub(crate) fn check_status(status: u16) -> Result<(), String> {
+    let why = format!("status must be 0 or an error status (400-599), got {status}");
+    matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FaultScope {
+pub enum FaultScope {
     Open,
     Requests(u32),
     Until(Instant),
@@ -943,9 +995,11 @@ pub(crate) struct Injected {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FaultStatus {
+pub struct FaultStatus {
     pub drop_pending: u32,
+    pub drop_unreplayable_pending: u32,
     pub dropped_total: u64,
+    pub dropped_unreplayable_total: u64,
     pub duplicate_pending: u32,
     pub duplicated_total: u64,
     pub swap_pending: u32,
@@ -960,6 +1014,9 @@ pub(crate) struct FaultStatus {
     pub load_muted: bool,
     pub generation: u64,
     pub restarts: u64,
+    pub replay_page_cap: Option<usize>,
+    pub replay_drop_pending: u32,
+    pub replay_dropped_total: u64,
     pub fail: Option<RequestFault>,
     pub failed_total: u64,
     pub cut_total: u64,
@@ -970,7 +1027,7 @@ pub(crate) struct FaultStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CacheTruth {
+pub struct CacheTruth {
     pub cached_tokens: u32,
     pub cached_blocks: u32,
     pub restored_tokens: u32,
@@ -982,6 +1039,7 @@ pub(crate) struct Published {
     pub batch: Arc<common::KvEventBatch>,
     pub spans: Vec<(usize, Vec<u32>)>,
     pub dropped: bool,
+    pub unreplayable: bool,
     pub generation: u64,
     pub place: Place,
 }
@@ -1003,7 +1061,7 @@ enum EngineMsg {
         reset_running_requests: bool,
         ack: oneshot::Sender<bool>,
     },
-    RestartPublisher(oneshot::Sender<()>),
+    RestartPublisher(u64, oneshot::Sender<()>),
     #[cfg(test)]
     StopForTest,
 }
@@ -1188,7 +1246,7 @@ fn l3_match_prefix_in(keys: &[u64], local: usize, on: bool, tier: &Mutex<GlobalL
         .match_prefix(&keys[local..])
 }
 
-pub(crate) fn fleet_engines() -> Vec<Engine> {
+pub fn fleet_engines() -> Vec<Engine> {
     let list = fleet_shared();
     #[cfg(test)]
     FLEET_HANDLES_CLONED.set(FLEET_HANDLES_CLONED.get() + list.len());
@@ -1269,9 +1327,40 @@ pub struct Engine {
     shared: Arc<EngineShared>,
 }
 
+/// Retires and resumes an engine on drop so cancelled or detached work drains.
+pub(crate) struct Retire(pub(crate) Option<Engine>);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        if let Some(e) = self.0.take() {
+            e.retire_from_oracle();
+            // Held across the resume, so a `pause` cannot land between the flag and the wake.
+            let mut c = locked(e.controls());
+            c.no_pause = true;
+            e.resume();
+        }
+    }
+}
+
+static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn owner(name: &str) -> &str {
+    let ok = |(_, r): &(&str, &str)| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit());
+    name.rsplit_once(":r").filter(ok).map_or(name, |(w, _)| w)
+}
+
 pub type KvEventStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
 
 impl Engine {
+    fn sibling_group(list: &[Self], name: &str) -> Option<u64> {
+        let w = owner(name);
+        let same = (name != w).then(|| list.iter().rev().filter(|x| owner(x.name()) == w))?;
+        let top = locked(same.clone().next()?.controls()).group;
+        let mut group = same.take_while(|x| locked(x.controls()).group == top);
+        let live = group.clone().any(Self::is_live);
+        (live && !group.any(|x| x.name() == name || x.name() == w)).then_some(top)
+    }
+
     pub fn spawn(params: EngineParams) -> Engine {
         Self::spawn_named(params, String::new(), false)
     }
@@ -1292,15 +1381,26 @@ impl Engine {
             publish_tx,
             deliver_tx,
         ));
-        tokio::spawn(publish(publish_rx, kv_tx));
+        tokio::spawn(publish(publish_rx, kv_tx, Arc::downgrade(&shared)));
         tokio::spawn(deliver(deliver_rx));
         tokio::spawn(run(params, rx, shared.clone()));
         let engine = Engine { tx, shared };
         if register {
             let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+            locked(engine.controls()).group = Self::sibling_group(&list, engine.name())
+                .unwrap_or_else(|| NEXT_GROUP.fetch_add(1, Ordering::Relaxed));
             Arc::make_mut(&mut list).push(engine.clone());
         }
         engine
+    }
+
+    pub(crate) fn register_group<'a>(engines: impl IntoIterator<Item = &'a Engine>) {
+        let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+        let g = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
+        for e in engines {
+            locked(e.controls()).group = g;
+            Arc::make_mut(&mut list).push(e.clone());
+        }
     }
 
     pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
@@ -1363,6 +1463,10 @@ impl Engine {
         }
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        !self.shared.oracle_retired.load(Ordering::Acquire) && !self.tx.is_closed()
+    }
+
     pub(crate) fn clock(&self) -> Instant {
         self.shared.output_clock
     }
@@ -1401,21 +1505,23 @@ impl Engine {
             .unwrap_or(false)
     }
 
-    pub(crate) fn fault_drop(&self, batches: u32) {
-        self.shared
-            .faults
-            .drop_batches
-            .store(batches, Ordering::Relaxed);
+    pub fn fault_drop(&self, batches: u32) {
+        locked(&self.shared.faults.controls).replayable.pending = batches;
     }
 
-    pub(crate) fn fault_duplicate(&self, batches: u32) {
+    /// Omit the next `batches` KV batches from both live streams and replay buffers.
+    pub fn fault_drop_unreplayable(&self, batches: u32) {
+        locked(&self.shared.faults.controls).unreplayable.pending = batches;
+    }
+
+    pub fn fault_duplicate(&self, batches: u32) {
         self.shared
             .faults
             .duplicate_batches
             .store(batches, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_swap(&self, pairs: u32) {
+    pub fn fault_swap(&self, pairs: u32) {
         let faults = &self.shared.faults;
         faults.swap_pairs.store(pairs, Ordering::Relaxed);
         if pairs == 0 {
@@ -1427,7 +1533,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn fault_cut_streams(&self) {
+    pub fn fault_cut_streams(&self) {
         let open = self.shared.cut_streams.receiver_count();
         self.shared
             .faults
@@ -1436,25 +1542,25 @@ impl Engine {
         self.shared.cut_streams.send_modify(|cuts| *cuts += 1);
     }
 
-    pub(crate) fn fault_delay_ms(&self, ms: u64) {
+    pub fn fault_delay_ms(&self, ms: u64) {
         self.shared.faults.delay_ms.store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_admit_delay_ms(&self, ms: u64) {
+    pub fn fault_admit_delay_ms(&self, ms: u64) {
         self.shared
             .faults
             .admit_delay_ms
             .store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_cold_shape_ms(&self, ms: u64) {
+    pub fn fault_cold_shape_ms(&self, ms: u64) {
         self.shared
             .faults
             .cold_shape_ms
             .store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_load_lag_ms(&self, ms: u64) {
+    pub fn fault_load_lag_ms(&self, ms: u64) {
         let faults = &self.shared.faults;
         let ms = ms.min(MAX_LOAD_LAG_MS);
         let mut history = faults
@@ -1476,7 +1582,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn fault_load_freeze(&self, on: bool) {
+    pub fn fault_load_freeze(&self, on: bool) {
         let faults = &self.shared.faults;
         let mut standing = faults
             .load_standing
@@ -1490,7 +1596,7 @@ impl Engine {
         faults.load_frozen.store(on, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_admit_per_sec(&self, per_sec: u64) {
+    pub fn fault_admit_per_sec(&self, per_sec: u64) {
         self.shared
             .faults
             .admit_per_sec
@@ -1539,21 +1645,55 @@ impl Engine {
         Ok(finish_error)
     }
 
-    pub(crate) async fn restart_publisher(&self) {
-        let (ack, applied) = oneshot::channel();
-        if self.tx.send(EngineMsg::RestartPublisher(ack)).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), applied).await;
+    /// Restart the KV publisher at `start_seq`, clearing buffered replay batches: ZMQ numbers the
+    /// next batch `start_seq`, gRPC `start_seq.max(1)` (its 0 is the restart notice). `u64::MAX` is
+    /// ZMQ's `END_SEQ`: it is refused here, and a batch that would reach it is not published.
+    /// `Ok` means the engine applied the restart; one that timed out may still apply later. A
+    /// stopped engine or ended rank is `BrokenPipe`.
+    pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
+        if start_seq == u64::MAX {
+            return Err(invalid("start_seq u64::MAX is the end-of-replay marker"));
         }
+        let (ack, applied) = oneshot::channel();
+        // An ended rank keeps its engine, not its publisher. Not sent, `ack` drops and ends the wait.
+        if let Some(ack) = self.is_live().then_some(ack) {
+            let _ = self.tx.send(EngineMsg::RestartPublisher(start_seq, ack));
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(2), applied).await?;
+        answer.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped"))
     }
 
-    pub(crate) fn pause(&self) {
+    /// [`Self::restart_publisher_at`] sequence 0.
+    pub async fn restart_publisher(&self) -> io::Result<()> {
+        self.restart_publisher_at(0).await
+    }
+
+    pub fn pause(&self) {
+        let c = locked(&self.shared.faults.controls);
+        if c.no_pause {
+            return;
+        }
         self.shared.faults.paused.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn resume(&self) {
+    pub fn resume(&self) {
         self.shared.faults.paused.store(false, Ordering::Relaxed);
         self.shared.resume.notify_one();
         self.shared.resumed.notify_waiters();
+    }
+
+    /// Cap ZMQ replay responses to `max_batches` per page (`None` or `Some(0)` disables).
+    pub fn fault_replay_page_cap(&self, max_batches: Option<usize>) {
+        locked(&self.shared.faults.controls).cap = max_batches.filter(|cap| *cap > 0);
+    }
+
+    /// Silently drop the next `count` ZMQ replay requests without replying.
+    pub fn fault_replay_drop(&self, count: u32) {
+        locked(&self.shared.faults.controls).replay.pending = count;
+    }
+
+    pub(crate) fn controls(&self) -> &Arc<Mutex<ControlState>> {
+        &self.shared.faults.controls
     }
 
     pub(crate) async fn until_resumed(&self) {
@@ -1567,11 +1707,15 @@ impl Engine {
         }
     }
 
-    pub(crate) fn fault_load_fail(&self, status: u16) {
+    /// Answer load polls with `status` (400-599; 0 clears). Any other status is refused and leaves
+    /// the armed one.
+    pub fn fault_load_fail(&self, status: u16) -> io::Result<()> {
+        check_status(status).map_err(invalid)?;
         self.shared
             .faults
             .load_fail_status
             .store(status, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(crate) fn load_refused(&self) -> Option<u16> {
@@ -1579,7 +1723,7 @@ impl Engine {
         (status != 0).then_some(status)
     }
 
-    pub(crate) fn fault_load_mute(&self, on: bool) {
+    pub fn fault_load_mute(&self, on: bool) {
         self.shared.faults.load_muted.store(on, Ordering::Relaxed);
     }
 
@@ -1595,13 +1739,15 @@ impl Engine {
         Some(self.shared.output_clock.elapsed().saturating_sub(since))
     }
 
-    pub(crate) fn fault_fail(&self, fault: Option<RequestFault>) {
+    pub fn fault_fail(&self, fault: Option<RequestFault>) -> io::Result<()> {
+        let fault = fault.map_or(Ok(None), |fault| check_fault(fault).map_err(invalid))?;
         *self
             .shared
             .faults
             .fail
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = fault;
+        Ok(())
     }
 
     pub(crate) fn inject(&self) -> Option<Injected> {
@@ -1647,7 +1793,7 @@ impl Engine {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_status(&self) -> FaultStatus {
+    pub fn fault_status(&self) -> FaultStatus {
         let f = &self.shared.faults;
         let fail = {
             let mut armed = f.fail.lock().unwrap_or_else(|p| p.into_inner());
@@ -1662,9 +1808,12 @@ impl Engine {
             }
             armed.clone()
         };
+        let controls = *locked(&f.controls);
         FaultStatus {
-            drop_pending: f.drop_batches.load(Ordering::Relaxed),
-            dropped_total: f.dropped_total.load(Ordering::Relaxed),
+            drop_pending: controls.replayable.pending,
+            drop_unreplayable_pending: controls.unreplayable.pending,
+            dropped_total: controls.replayable.taken + controls.unreplayable.taken,
+            dropped_unreplayable_total: controls.unreplayable.taken,
             duplicate_pending: f.duplicate_batches.load(Ordering::Relaxed),
             duplicated_total: f.duplicated_total.load(Ordering::Relaxed),
             swap_pending: f.swap_pairs.load(Ordering::Relaxed),
@@ -1681,8 +1830,11 @@ impl Engine {
             paused: f.paused.load(Ordering::Relaxed),
             load_fail_status: f.load_fail_status.load(Ordering::Relaxed),
             load_muted: f.load_muted.load(Ordering::Relaxed),
-            generation: f.generation.load(Ordering::Relaxed),
-            restarts: f.restarts.load(Ordering::Relaxed),
+            generation: controls.generation.0,
+            restarts: controls.generation.0,
+            replay_page_cap: controls.cap,
+            replay_drop_pending: controls.replay.pending,
+            replay_dropped_total: controls.replay.taken,
             fail,
             failed_total: f.failed_total.load(Ordering::Relaxed),
             cut_total: f.cut_total.load(Ordering::Relaxed),
@@ -1693,7 +1845,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
+    pub fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
         let bs = self.shared.block_size.max(1);
         let keys = prompt_blocks(token_ids, bs as usize).0;
         let prompt_len = token_ids.len() as u32;
@@ -1732,7 +1884,7 @@ impl Engine {
         }))
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.shared.name
     }
 
@@ -1772,7 +1924,7 @@ impl Engine {
         standing.unwrap_or_else(|| self.load_at(Instant::now()))
     }
 
-    pub(crate) fn load_truth(&self) -> LoadSnapshot {
+    pub fn load_truth(&self) -> LoadSnapshot {
         self.load_behind(Instant::now(), Duration::ZERO)
     }
 
@@ -1845,7 +1997,7 @@ impl Engine {
             let mut items: Vec<_> = buf.range(first..).cloned().collect();
             let stored = items.len();
             let inc = self.shared.kv_incarnation.load(Ordering::Acquire);
-            // Emit seq 0 until a restarted rank publishes so resumes clear stale blocks.
+            // Emit seq 0 until a restarted rank buffers a batch so resumes clear stale blocks.
             if self.shared.faults.restart_notice.load(Ordering::Relaxed) {
                 items.push(Arc::new(common::KvEventBatch {
                     timestamp: unix_seconds(),
@@ -1855,8 +2007,8 @@ impl Engine {
                 }));
             }
             let f = &self.shared.faults;
-            let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
-            let generation = f.generation.load(Ordering::Relaxed);
+            let generation = locked(&f.controls).generation.0;
+            let unreplayed = items.is_empty() && generation > 0;
             (items, stored, generation, inc, unreplayed)
         };
         // A restart notice behind the stored batches is stamped at this call: it is no replay.
@@ -2065,8 +2217,10 @@ async fn run(
     }
 }
 
+/// The batch and its drop flags, the batch it pushed out of the replay buffer, and the buffer
+/// still locked.
 type StagedKvBatch<'a> = (
-    Option<Arc<common::KvEventBatch>>,
+    Option<(Arc<common::KvEventBatch>, bool, bool)>,
     Option<Arc<common::KvEventBatch>>,
     Option<MutexGuard<'a, VecDeque<Arc<common::KvEventBatch>>>>,
 );
@@ -2081,13 +2235,21 @@ fn stage_kv_batch(
             batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
             let batch = Arc::new(batch);
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+            // Counted under `buf`: whoever has read a replayable drop finds its batch kept.
+            let mut c = locked(&shared.faults.controls);
+            let unreplayable = take_armed(&mut c.unreplayable);
+            let dropped = unreplayable || take_armed(&mut c.replayable);
+            // Kept for replay, a batch clears the notice; unbuffered, `publish` clears on send.
+            if unreplayable || replay_capacity == 0 {
+                return (Some((batch, dropped, unreplayable)), None, Some(buf));
+            }
             shared.faults.restart_notice.store(false, Ordering::Relaxed);
             buf.push_back(Arc::clone(&batch));
             let mut evicted = None;
             while buf.len() > replay_capacity {
                 evicted = buf.pop_front();
             }
-            (Some(batch), evicted, Some(buf))
+            (Some((batch, dropped, unreplayable)), evicted, Some(buf))
         }
         None => (None, None, None),
     }
@@ -2095,24 +2257,18 @@ fn stage_kv_batch(
 
 fn release_kv_batch(
     shared: &EngineShared,
-    batch: Arc<common::KvEventBatch>,
+    (batch, dropped, unreplayable): (Arc<common::KvEventBatch>, bool, bool),
     spans: Vec<(usize, Vec<u32>)>,
 ) {
     let faults = &shared.faults;
-    let dropped = faults
-        .drop_batches
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_ok();
-    if dropped {
-        faults.dropped_total.fetch_add(1, Ordering::Relaxed);
-    }
     let release_at =
         Instant::now() + Duration::from_millis(faults.delay_ms.load(Ordering::Relaxed));
     let item = Published {
         batch,
         spans,
         dropped,
-        generation: faults.generation.load(Ordering::Relaxed),
+        unreplayable,
+        generation: locked(&faults.controls).generation.0,
         place: Place::InTurn,
     };
     release(shared, item, release_at);
@@ -2155,9 +2311,18 @@ fn release(shared: &EngineShared, item: Published, release_at: Instant) {
 async fn publish(
     mut rx: mpsc::UnboundedReceiver<(Published, Instant)>,
     kv_tx: broadcast::Sender<Published>,
+    shared: std::sync::Weak<EngineShared>,
 ) {
     while let Some((item, release_at)) = rx.recv().await {
         tokio::time::sleep_until(release_at).await;
+        if let Some(s) = (!item.dropped).then(|| shared.upgrade()).flatten() {
+            let controls = locked(&s.faults.controls);
+            if item.generation == controls.generation.0 {
+                #[cfg(test)]
+                tests::wait_publish_clear_hook(&s);
+                s.faults.restart_notice.store(false, Ordering::Release);
+            }
+        }
         let _ = kv_tx.send(item);
     }
 }
@@ -2361,8 +2526,10 @@ fn handle_msg(
             }
             let _ = ack.send(true);
         }
-        EngineMsg::RestartPublisher(ack) => {
-            state.restart_publisher();
+        // The rank ended while the restart was queued: dropping `ack` refuses it.
+        EngineMsg::RestartPublisher(..) if shared.oracle_retired.load(Ordering::Acquire) => {}
+        EngineMsg::RestartPublisher(start_seq, ack) => {
+            state.restart_publisher(start_seq);
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
             buf.clear();
             // A batch that waits for its pair belongs to the old sequence.
@@ -2371,8 +2538,8 @@ fn handle_msg(
                 .swap_held
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
-            shared.faults.generation.fetch_add(1, Ordering::Relaxed);
-            shared.faults.restarts.fetch_add(1, Ordering::Relaxed);
+            let mut controls = locked(&shared.faults.controls);
+            controls.generation = (controls.generation.0 + 1, start_seq);
             shared.faults.restart_notice.store(true, Ordering::Relaxed);
             let next = next_incarnation(shared.kv_incarnation.load(Ordering::Relaxed));
             shared.kv_incarnation.store(next, Ordering::Release);
@@ -2643,6 +2810,7 @@ struct SchedulerState {
     held_ids: KeyMap<usize>,
     pool: BlockPool,
     kv_seq: u64,
+    next_kv_seq: Option<u64>,
     kv_event_id: u64,
     gen_tp_ewma: f64,
     prefill_tp: Option<(Instant, f64)>,
@@ -2718,6 +2886,7 @@ impl SchedulerState {
             held_ids: KeyMap::default(),
             pool: BlockPool::default(),
             kv_seq: 0,
+            next_kv_seq: None,
             kv_event_id: 0,
             gen_tp_ewma: 0.0,
             prefill_tp: None,
@@ -2794,8 +2963,9 @@ impl SchedulerState {
         Some(self.build_kv_batch(kv, p))
     }
 
-    fn restart_publisher(&mut self) {
+    fn restart_publisher(&mut self, start_seq: u64) {
         self.kv_seq = 0;
+        self.next_kv_seq = Some(start_seq.max(1));
     }
 
     fn is_idle(&self) -> bool {
@@ -3477,10 +3647,11 @@ impl SchedulerState {
         kv: Vec<common::KvCacheEvent>,
         p: &EngineParams,
     ) -> Option<common::KvEventBatch> {
-        if kv.is_empty() {
+        let next = self.next_kv_seq.unwrap_or(self.kv_seq + 1);
+        if kv.is_empty() || next == u64::MAX {
             return None;
         }
-        self.kv_seq += 1;
+        (self.kv_seq, self.next_kv_seq) = (next, None);
         Some(common::KvEventBatch {
             sequence_number: self.kv_seq,
             timestamp: unix_seconds(),
@@ -4433,6 +4604,60 @@ mod tests {
     // Held by each test that registers engines with the shared tier: an arrival scans the tier
     // once for each class of them in the fleet.
     static TIER_FLEET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    type PublishClearHook = Box<dyn FnOnce() + Send>;
+
+    static PUBLISH_CLEAR_HOOKS: OnceLock<Mutex<HashMap<usize, PublishClearHook>>> = OnceLock::new();
+
+    pub(super) fn wait_publish_clear_hook(s: &Arc<EngineShared>) {
+        let key = Arc::as_ptr(s) as usize;
+        let hook = PUBLISH_CLEAR_HOOKS
+            .get()
+            .and_then(|map| map.lock().unwrap_or_else(|p| p.into_inner()).remove(&key));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    struct PublishClearGate {
+        key: usize,
+        release_tx: sync_mpsc::Sender<()>,
+    }
+
+    impl PublishClearGate {
+        fn hold(engine: &Engine) -> (Self, oneshot::Receiver<()>) {
+            let key = Arc::as_ptr(&engine.shared) as usize;
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = sync_mpsc::channel();
+            PUBLISH_CLEAR_HOOKS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    key,
+                    Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    }),
+                );
+            (Self { key, release_tx }, entered_rx)
+        }
+
+        fn release(&self) {
+            let _ = self.release_tx.send(());
+        }
+    }
+
+    impl Drop for PublishClearGate {
+        fn drop(&mut self) {
+            let _ = self.release_tx.send(());
+            if let Some(map) = PUBLISH_CLEAR_HOOKS.get() {
+                map.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&self.key);
+            }
+        }
+    }
 
     impl Engine {
         fn kv_incarnation(&self) -> u64 {
@@ -11053,7 +11278,7 @@ mod tests {
         let (r2, _rx2) = req("l3-live-r2", (980_101..980_113).collect(), 1);
         engine.submit(r1);
         engine.submit(r2);
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         engine.resume();
 
         let ev = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
@@ -11062,7 +11287,7 @@ mod tests {
             .expect("stream open");
         assert!(matches!(ev, GenEvent::Token { .. }));
         engine.pause();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let snap = engine.load();
         assert_eq!(snap.num_running_reqs, 1);
         assert_eq!(snap.num_waiting_reqs, 1);
@@ -11143,7 +11368,7 @@ mod tests {
         engine.submit(r3);
         engine.submit(r1);
         engine.submit(r2);
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         engine.resume();
 
         let mut toks = 0u32;
@@ -11157,7 +11382,7 @@ mod tests {
             }
         }
         engine.pause();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let before = engine.load();
         assert_eq!(before.num_preemptions, 1);
         assert_eq!(before.num_waiting_reqs, 1);
@@ -12914,6 +13139,158 @@ mod tests {
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drops_armed_while_a_batch_is_in_flight_are_taken_unreplayable_first() {
+        async fn wait_until(what: &str, reached: impl Fn() -> bool) {
+            let waited = tokio::time::timeout(Duration::from_secs(5), async {
+                while !reached() {
+                    tokio::task::yield_now().await;
+                }
+            });
+            assert!(waited.await.is_ok(), "not {what} in 5 s");
+        }
+
+        let engine = live();
+        engine.restart_publisher().await.expect("applied");
+        let mut published = engine.subscribe_published();
+
+        engine.pause();
+        let mut answers = vec![submit(&engine, "in-flight", vec![1; 64])];
+        wait_until("queued", || engine.in_flight() == 1).await;
+
+        // The pass keeps its batch for replay, which clears the notice, then needs this lock.
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let shared = Arc::clone(&engine.shared);
+        let holder = std::thread::spawn(move || {
+            let _held = shared.snapshot.read().expect("the snapshot");
+            let _ = locked_tx.send(());
+            let _ = release_rx.blocking_recv();
+        });
+        locked_rx.await.expect("holder acquired the snapshot lock");
+        engine.resume();
+        let notice = &engine.shared.faults.restart_notice;
+        wait_until("kept for replay", || !notice.load(Ordering::Relaxed)).await;
+        engine.fault_drop_unreplayable(1);
+        engine.fault_drop(1);
+        drop(release_tx);
+        holder.join().expect("holder thread");
+
+        let mut taken = Vec::new();
+        for request in 1..=3 {
+            if request > 1 {
+                // Sent alone, so it has a pass and a batch of its own.
+                answers.push(submit(&engine, "later", vec![request; 64]));
+            }
+            let item = tokio::time::timeout(Duration::from_secs(5), published.next())
+                .await
+                .expect("a published batch")
+                .expect("the engine lives");
+            taken.push((item.batch.sequence_number, item.dropped, item.unreplayable));
+        }
+        assert_eq!(
+            taken,
+            [(1, false, false), (2, true, true), (3, true, false)],
+            "(sequence, dropped, unreplayable)"
+        );
+        let kept = engine.shared.kv_replay.lock().expect("the replay buffer");
+        let kept: Vec<_> = kept.iter().map(|batch| batch.sequence_number).collect();
+        assert_eq!(kept, [1, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_batch_is_counted_where_it_is_kept_for_replay() {
+        const DROPS: u32 = 1_000;
+        /// Read with the buffer held: equal, so whoever has read the count finds the batches there.
+        fn counted_and_kept(engine: &Engine) -> (u64, usize) {
+            let kept = engine.shared.kv_replay.lock().expect("the replay buffer");
+            (engine.fault_status().dropped_total, kept.len())
+        }
+
+        let engine = live();
+        engine.fault_drop(DROPS);
+        let running = Arc::new(());
+        let (still_running, watched) = (Arc::downgrade(&running), engine.clone());
+        let reader = std::thread::spawn(move || {
+            let mut torn = 0;
+            while still_running.strong_count() > 0 {
+                let (counted, kept) = counted_and_kept(&watched);
+                torn += u32::from(counted != kept as u64);
+                std::thread::yield_now();
+            }
+            torn
+        });
+        for request in 0..DROPS {
+            let mut answer = submit(&engine, "dropped", vec![request; 64]);
+            drain_to_done(&mut answer).await;
+        }
+        drop(running);
+        let torn = reader.join().expect("reader thread");
+        assert_eq!(torn, 0, "reads with a drop counted and not kept");
+        assert_eq!(counted_and_kept(&engine), (1_000, 1_000));
+    }
+
+    #[test]
+    fn a_batch_takes_one_drop_the_unreplayable_ones_first() {
+        let (kv_tx, _) = broadcast::channel(1);
+        let (publish_tx, _) = mpsc::unbounded_channel();
+        let (deliver_tx, _) = mpsc::unbounded_channel();
+        let shared = EngineShared::new(
+            &EngineParams::default(),
+            String::new(),
+            kv_tx,
+            publish_tx,
+            deliver_tx,
+        );
+        *locked(&shared.faults.controls) = ControlState {
+            unreplayable: Armed {
+                pending: 2,
+                taken: 0,
+            },
+            replayable: Armed {
+                pending: 1,
+                taken: 0,
+            },
+            replay: Armed {
+                pending: 1,
+                taken: 0,
+            },
+            ..ControlState::default()
+        };
+        let taken: Vec<_> = (0..4)
+            .map(|_| {
+                let (staged, _, _) = stage_kv_batch(&shared, Some(Default::default()), 8);
+                let (_, dropped, unreplayable) = staged.expect("staged");
+                (dropped, unreplayable)
+            })
+            .collect();
+        let (unreplayable, replayable, sent) = ((true, true), (true, false), (false, false));
+        assert_eq!(taken, [unreplayable, unreplayable, replayable, sent]);
+        let left = *locked(&shared.faults.controls);
+        assert_eq!(
+            left.unreplayable,
+            Armed {
+                pending: 0,
+                taken: 2
+            }
+        );
+        assert_eq!(
+            left.replayable,
+            Armed {
+                pending: 0,
+                taken: 1
+            }
+        );
+        assert_eq!(
+            left.replay,
+            Armed {
+                pending: 1,
+                taken: 0
+            },
+            "a replay request's own"
+        );
+    }
+
     #[tokio::test]
     async fn replay_stream_marks_batches_replayed_and_live_stream_does_not() {
         let engine = live();
@@ -12951,7 +13328,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_notice_is_stamped_at_its_send_and_carries_no_replay_mark() {
         let engine = live();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let asked_at = unix_seconds();
         let mut stream = engine.subscribe_kv(0);
         let notice = next_batch(&mut stream, Duration::from_secs(5))
@@ -13125,14 +13502,16 @@ mod tests {
     async fn fail_hook_answers_the_next_n_requests_then_clears() {
         let engine = live();
         assert_eq!(engine.inject(), None, "nothing armed");
-        engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            error: None,
-            scope: FaultScope::Requests(2),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                error: None,
+                scope: FaultScope::Requests(2),
+            }))
+            .expect("armed");
         let injected = Injected {
             status: 503,
             stall: Duration::ZERO,
@@ -13161,16 +13540,198 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fail_hook_timed_scope_elapses_and_cuts_count_apart() {
+    async fn fail_hook_refuses_and_normalizes_as_the_admin_api_does() {
         let engine = live();
-        engine.fault_fail(Some(RequestFault {
-            status: 500,
-            stall: Duration::from_millis(5),
-            after_tokens: Some(3),
+        let fault = RequestFault {
+            status: 503,
+            stall: Duration::ZERO,
+            after_tokens: None,
             finish_error: false,
             error: None,
-            scope: FaultScope::Until(Instant::now() + Duration::from_millis(100)),
-        }));
+            scope: FaultScope::Requests(1),
+        };
+        engine.fault_fail(Some(fault.clone())).expect("armed");
+        for bad in [
+            RequestFault {
+                scope: FaultScope::Requests(0),
+                ..fault.clone()
+            },
+            RequestFault {
+                status: 200,
+                ..fault.clone()
+            },
+            RequestFault {
+                status: 0,
+                after_tokens: Some(2),
+                ..fault.clone()
+            },
+            RequestFault {
+                error: Some(ErrorCause {
+                    code: String::new(),
+                    message: "empty".into(),
+                    retryable: false,
+                }),
+                ..fault.clone()
+            },
+            RequestFault {
+                status: 0,
+                error: Some(ErrorCause {
+                    code: "validation_error".into(),
+                    message: "no status".into(),
+                    retryable: false,
+                }),
+                ..fault.clone()
+            },
+        ] {
+            let refused = engine.fault_fail(Some(bad.clone())).expect_err("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert_eq!(
+                engine.fault_status().fail,
+                Some(fault.clone()),
+                "still armed"
+            );
+        }
+
+        let cause = ErrorCause {
+            code: "engine_paused".into(),
+            message: "paused".into(),
+            retryable: true,
+        };
+        for (status, after_tokens, cut_after, error) in [
+            (0, None, 0, None),
+            (500, None, 0, Some(cause.clone())),
+            (0, Some(3), 3, Some(cause)),
+        ] {
+            let finish = RequestFault {
+                status,
+                after_tokens,
+                finish_error: true,
+                error: error.clone(),
+                ..fault.clone()
+            };
+            engine.fault_fail(Some(finish)).expect("armed");
+            let injected = engine.inject().expect("armed");
+            assert_eq!(injected.after_tokens, Some(cut_after));
+            assert!(injected.finish_error);
+            assert_eq!(injected.error, error);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fail_hook_that_would_do_nothing_clears_the_armed_fault() {
+        let engine = live();
+        let fault = RequestFault {
+            status: 503,
+            stall: Duration::ZERO,
+            after_tokens: None,
+            finish_error: false,
+            error: None,
+            scope: FaultScope::Open,
+        };
+        for scope in [
+            FaultScope::Open,
+            FaultScope::Requests(0),
+            FaultScope::Requests(3),
+            FaultScope::Until(Instant::now() + Duration::from_secs(60)),
+        ] {
+            engine.fault_fail(Some(fault.clone())).expect("armed");
+            assert_eq!(engine.fault_status().fail, Some(fault.clone()));
+            let no_op = RequestFault {
+                status: 0,
+                scope,
+                ..fault.clone()
+            };
+            engine.fault_fail(Some(no_op)).expect("cleared");
+            assert_eq!(engine.fault_status().fail, None, "{scope:?}");
+            assert_eq!(engine.inject(), None, "{scope:?}");
+        }
+
+        let stall = Duration::from_nanos(1);
+        let stalls = RequestFault {
+            status: 0,
+            stall,
+            ..fault
+        };
+        engine.fault_fail(Some(stalls)).expect("armed");
+        assert_eq!(engine.inject().expect("armed").stall, stall);
+    }
+
+    #[tokio::test]
+    async fn load_fail_hook_refuses_what_is_no_error_status_and_keeps_the_armed_one() {
+        let engine = live();
+        engine.fault_load_fail(503).expect("armed");
+        for bad in [1, 200, 399, 600] {
+            let refused = engine.fault_load_fail(bad).expect_err("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert_eq!(engine.fault_status().load_fail_status, 503, "{bad}");
+        }
+        assert_eq!(engine.load_refused(), Some(503));
+        engine.fault_load_fail(0).expect("cleared");
+        assert_eq!(engine.load_refused(), None);
+    }
+
+    #[tokio::test]
+    async fn spawn_named_assigns_fresh_and_sibling_groups() {
+        assert_eq!(owner("grpc:8000:r0"), "grpc:8000");
+        assert_eq!(owner("grpc:8000:r12"), "grpc:8000");
+        assert_eq!(owner("grpc:8000:r"), "grpc:8000:r");
+        assert_eq!(owner("grpc:restart-stopped"), "grpc:restart-stopped");
+        assert_eq!(owner("grpc:8000"), "grpc:8000");
+
+        let group_of = |e: &Engine| locked(e.controls()).group;
+        let dp = "grpc:eng-sibling-dp";
+        let old =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{dp}:r{r}"), false));
+        Engine::register_group(&old);
+        let old_g = group_of(&old[0]);
+        for e in &old {
+            e.retire_from_oracle();
+        }
+        let r0 = Engine::spawn_named(Default::default(), format!("{dp}:r0"), true);
+        let r1 = Engine::spawn_named(Default::default(), format!("{dp}:r1"), true);
+        let r2 = Engine::spawn_named(Default::default(), format!("{dp}:r2"), true);
+        let g = group_of(&r0);
+        assert!(g > old_g && group_of(&r1) == g && group_of(&r2) == g);
+
+        let r0_rep = Engine::spawn_named(Default::default(), format!("{dp}:r0"), true);
+        assert!(group_of(&r0_rep) > g);
+        let single = Engine::spawn_named(Default::default(), dp.into(), true);
+        assert!(group_of(&single) > group_of(&r0_rep));
+        let dp_again = Engine::spawn_named(Default::default(), format!("{dp}:r0"), true);
+        assert!(group_of(&dp_again) > group_of(&single));
+
+        let drain = "grpc:eng-drain-retired-dp";
+        let d0 = Engine::spawn_named(Default::default(), format!("{drain}:r0"), true);
+        let d_rep = Engine::spawn_named(Default::default(), format!("{drain}:r0"), true);
+        let d_rep_g = group_of(&d_rep);
+        assert!(d_rep_g > group_of(&d0));
+        d_rep.retire_from_oracle();
+        let d1 = Engine::spawn_named(Default::default(), format!("{drain}:r1"), true);
+        assert!(group_of(&d1) > d_rep_g);
+
+        let http_w = "http:eng-standalone-atomic";
+        let h1 = Engine::spawn_named(Default::default(), http_w.into(), true);
+        let h2 = Engine::spawn_named(Default::default(), http_w.into(), true);
+        assert!(group_of(&h2) > group_of(&h1));
+
+        for e in [r0, r1, r2, r0_rep, single, dp_again, d0, d1, h1, h2] {
+            e.retire_from_oracle();
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_hook_timed_scope_elapses_and_cuts_count_apart() {
+        let engine = live();
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 500,
+                stall: Duration::from_millis(5),
+                after_tokens: Some(3),
+                finish_error: false,
+                error: None,
+                scope: FaultScope::Until(Instant::now() + Duration::from_millis(100)),
+            }))
+            .expect("armed");
         let injected = engine.inject().expect("armed");
         assert_eq!(
             (injected.status, injected.stall, injected.after_tokens),
@@ -13193,17 +13754,19 @@ mod tests {
         );
         engine.cut_counter().fetch_add(1, Ordering::Relaxed);
         assert_eq!(engine.fault_status().cut_total, 1);
-        engine.fault_fail(Some(RequestFault {
-            status: 429,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            error: None,
-            scope: FaultScope::Open,
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 429,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                error: None,
+                scope: FaultScope::Open,
+            }))
+            .expect("armed");
         assert!(engine.inject().is_some());
         assert!(engine.inject().is_some());
-        engine.fault_fail(None);
+        engine.fault_fail(None).expect("armed");
         assert_eq!(engine.inject(), None, "cleared");
         assert_eq!(
             engine.fault_status().failed_total,
@@ -13449,7 +14012,7 @@ mod tests {
 
     async fn fence(engine: &Engine) {
         let n = engine.fault_status().restarts;
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("restart applied");
         assert!(engine.fault_status().restarts > n);
     }
 
@@ -14110,7 +14673,8 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
             .await
-            .expect("restart_publisher answered");
+            .expect("restart_publisher answered")
+            .expect("applied");
         sleep_ms(9).await;
         let after = engine.load();
         assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
@@ -14122,6 +14686,46 @@ mod tests {
         assert_eq!((after.num_running_reqs, after.num_waiting_reqs), (0, 0));
         assert_ne!(engine.kv_incarnation(), inc_before);
         assert_eq!(engine.fault_status().restarts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_restart_publisher_at_reports_zero_batches_until_first_batch_is_built() {
+        let (engine, before) = warm_idle(15.0, "idle-restart-at-warm", vec![6; 32], 2).await;
+        assert_eq!(before.num_kv_batches, 1);
+
+        engine.restart_publisher_at(50).await.expect("applied");
+        sleep_ms(9).await;
+        assert_eq!(engine.load().num_kv_batches, 0);
+        assert_eq!(engine.load_truth().num_kv_batches, 0);
+
+        let mut no_kv = submit_with(&engine, "no-kv-short", vec![1, 2, 3], 1);
+        assert_eq!(drain_to_done(&mut no_kv).await, (1, "length"));
+        assert_eq!(engine.load().num_kv_batches, 0);
+        assert_eq!(engine.load_truth().num_kv_batches, 0);
+
+        let mut batches = engine.subscribe_kv(0);
+        let notice = next_batch(&mut batches, Duration::from_secs(5))
+            .await
+            .expect("restart notice");
+        assert_eq!(notice.sequence_number, 0);
+
+        let mut rx1 = submit_with(&engine, "first-at-50", vec![11; 64], 1);
+        let first = next_batch(&mut batches, Duration::from_secs(5))
+            .await
+            .expect("batch at 50");
+        assert_eq!(first.sequence_number, 50);
+        assert_eq!(drain_to_done(&mut rx1).await, (1, "length"));
+        assert_eq!(engine.load().num_kv_batches, 50);
+        assert_eq!(engine.load_truth().num_kv_batches, 50);
+
+        let mut rx2 = submit_with(&engine, "second-at-51", vec![12; 64], 1);
+        let second = next_batch(&mut batches, Duration::from_secs(5))
+            .await
+            .expect("batch at 51");
+        assert_eq!(second.sequence_number, 51);
+        assert_eq!(drain_to_done(&mut rx2).await, (1, "length"));
+        assert_eq!(engine.load().num_kv_batches, 51);
+        assert_eq!(engine.load_truth().num_kv_batches, 51);
     }
 
     #[tokio::test(start_paused = true)]
@@ -14211,7 +14815,7 @@ mod tests {
             .await
             .expect("a batch");
         assert_eq!(before.sequence_number, 1);
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let _rx2 = submit(&engine, "b", vec![5; 64]);
         let after = next_batch(&mut live_stream, Duration::from_secs(5))
             .await
@@ -14230,12 +14834,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_publisher_at_refuses_the_end_marker_and_reports_a_stopped_engine() {
+        let engine = live();
+        let refused = engine.restart_publisher_at(u64::MAX).await;
+        assert_eq!(
+            refused.expect_err("reserved").kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stopped = Engine {
+            tx,
+            shared: Arc::clone(&engine.shared),
+        };
+        let (unanswered, ()) = tokio::join!(stopped.restart_publisher_at(5), async {
+            drop(rx.recv().await);
+        });
+        assert_eq!(
+            unanswered.expect_err("answer dropped").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        drop(rx);
+        for closed in [
+            stopped.restart_publisher_at(5).await,
+            stopped.restart_publisher().await,
+        ] {
+            assert_eq!(
+                closed.expect_err("channel closed").kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+        assert_eq!(engine.fault_status().generation, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_restarts_report_a_restart_the_engine_has_not_applied() {
+        let engine = live();
+        engine.fault_cold_shape_ms(6_000);
+        let _rx = submit(&engine, "cold", vec![4; 64]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        for held in [
+            engine.restart_publisher_at(50).await,
+            engine.restart_publisher().await,
+        ] {
+            assert_eq!(
+                held.expect_err("engine held").kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(engine.fault_status().generation, 0);
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            engine.fault_status().generation,
+            2,
+            "both applied after the hold"
+        );
+        engine.restart_publisher().await.expect("applied");
+        assert_eq!(engine.fault_status().generation, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_rank_applies_neither_a_queued_restart_nor_a_new_one() {
+        let engine = live();
+        engine.fault_cold_shape_ms(1_500);
+        let _rx = submit(&engine, "cold", vec![4; 64]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let asked_at = Instant::now();
+        let (queued, new) = tokio::join!(engine.restart_publisher(), async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            engine.retire_from_oracle();
+            let new = engine.restart_publisher_at(5).await;
+            assert_eq!(asked_at.elapsed(), Duration::from_millis(1), "not queued");
+            new
+        });
+        assert!(
+            asked_at.elapsed() > Duration::from_secs(1),
+            "read after the hold"
+        );
+        for refused in [queued, new] {
+            let kind = refused.expect_err("the rank has ended").kind();
+            assert_eq!(kind, io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(engine.fault_status().generation, 0);
+    }
+
+    #[tokio::test]
+    async fn a_spent_sequence_publishes_nothing_until_the_next_restart() {
+        let engine = live();
+        let mut batches = engine.subscribe_kv(0);
+        let last = u64::MAX - 1;
+        engine.restart_publisher_at(last).await.expect("applied");
+        let _rx1 = submit(&engine, "last", vec![4; 64]);
+        let batch = next_batch(&mut batches, Duration::from_secs(5)).await;
+        assert_eq!(batch.expect("the last sequence").sequence_number, last);
+        for (id, token) in [("spent-1", 5), ("spent-2", 6)] {
+            let mut rx = submit(&engine, id, vec![token; 64]);
+            assert_eq!(drain_to_done(&mut rx).await, (1, "length"));
+        }
+        assert_eq!(engine.load_truth().num_kv_batches, i64::MAX);
+
+        engine.restart_publisher_at(7).await.expect("applied");
+        let _rx2 = submit(&engine, "again", vec![7; 64]);
+        let batch = next_batch(&mut batches, Duration::from_secs(5)).await;
+        assert_eq!(batch.expect("a batch after the restart").sequence_number, 7);
+    }
+
+    #[tokio::test]
     async fn zero_replay_capacity_resume_after_restart_does_not_emit_seq_zero() {
         let engine = Engine::spawn(EngineParams {
             kv_replay_capacity: 0,
             ..EngineParams::default()
         });
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let inc_b = engine.kv_incarnation();
         let mut live_stream = engine.subscribe_kv(0);
         let notice = next_batch(&mut live_stream, Duration::from_secs(5))
@@ -14266,6 +14977,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_restart_notice_stands_until_a_batch_is_sent_or_kept_for_replay() {
+        use futures::FutureExt;
+
+        let immediate = |engine: &Engine| {
+            let mut batches = engine.subscribe_kv(0);
+            let mut at_once = Vec::new();
+            while let Some(Some(Ok(batch))) = batches.next().now_or_never() {
+                assert_eq!(batch.publisher_incarnation, engine.kv_incarnation());
+                at_once.push(batch.sequence_number);
+            }
+            at_once
+        };
+
+        type Hook = fn(&Engine);
+        let sent: Hook = |_| ();
+        let lost_live: Hook = |engine| engine.fault_drop(1);
+        let lost: Hook = |engine| engine.fault_drop_unreplayable(1);
+        let held_swap: Hook = |engine| engine.fault_swap(1);
+        for (case, kv_replay_capacity, hook, waits_swap, while_held, after_send) in [
+            ("sent and kept", 8, sent, false, &[][..], &[1][..]),
+            ("kept", 8, lost_live, false, &[], &[1]),
+            ("lost", 8, lost, false, &[], &[0]),
+            ("sent", 0, sent, false, &[], &[]),
+            (
+                "lost, with no buffer to keep it",
+                0,
+                lost_live,
+                false,
+                &[],
+                &[0],
+            ),
+            ("lost, with no buffer", 0, lost, false, &[], &[0]),
+            ("held for swap, kept", 8, held_swap, true, &[1], &[1]),
+            (
+                "held for swap, with no buffer",
+                0,
+                held_swap,
+                true,
+                &[0],
+                &[],
+            ),
+        ] {
+            let engine = Engine::spawn(EngineParams {
+                kv_replay_capacity,
+                ..EngineParams::default()
+            });
+            engine.restart_publisher().await.expect("applied");
+            let mut published = engine.subscribe_published();
+            hook(&engine);
+            let _rx = submit(&engine, "first", vec![4; 64]);
+            if waits_swap {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !engine.fault_status().swap_waiting {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("first batch held for swap");
+                assert_eq!(
+                    immediate(&engine),
+                    while_held,
+                    "{case} (while swap_waiting)"
+                );
+                engine.fault_swap(0);
+            }
+            assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
+            assert_eq!(immediate(&engine), after_send, "{case}");
+        }
+
+        let engine = Engine::spawn(EngineParams {
+            kv_replay_capacity: 0,
+            ..EngineParams::default()
+        });
+        let mut published = engine.subscribe_published();
+        engine.fault_delay_ms(60);
+        let mut rx = submit(&engine, "pre-restart", vec![7; 64]);
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("pre-restart event")
+            .expect("stream open");
+        engine.restart_publisher().await.expect("applied");
+        engine.fault_delay_ms(0);
+        assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
+        assert_eq!(
+            immediate(&engine),
+            [0],
+            "stale pre-restart broadcast must not clear the new generation's restart notice"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_stale_publish_cannot_erase_a_concurrent_restarts_notice() {
+        use futures::FutureExt;
+
+        let engine = Engine::spawn(EngineParams {
+            kv_replay_capacity: 0,
+            ..EngineParams::default()
+        });
+        let mut published = engine.subscribe_published();
+        let (gate, entered_rx) = PublishClearGate::hold(&engine);
+
+        let _rx = submit(&engine, "gen0", vec![9; 64]);
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("publish reached clear hook")
+            .expect("entered signal");
+
+        let restart_engine = engine.clone();
+        #[expect(clippy::disallowed_methods, reason = "joined before test returns")]
+        let restart = tokio::spawn(async move { restart_engine.restart_publisher().await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut held_polls = 0u32;
+            while !restart.is_finished() && held_polls < 64 {
+                if engine.shared.kv_replay.try_lock().is_err() {
+                    held_polls += 1;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("restart reached kv_replay lock or completed");
+        let finished_while_held = restart.is_finished();
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), restart)
+            .await
+            .expect("restart finishes after release")
+            .expect("restart task ok")
+            .expect("restart applied");
+        assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
+
+        let mut fresh = engine.subscribe_kv(0);
+        let mut at_once = Vec::new();
+        while let Some(Some(Ok(batch))) = fresh.next().now_or_never() {
+            assert_eq!(batch.publisher_incarnation, engine.kv_incarnation());
+            at_once.push(batch.sequence_number);
+        }
+        assert_eq!(
+            at_once,
+            [0],
+            "concurrent restart notice must not be erased by racing gen-0 publish"
+        );
+        assert!(
+            !finished_while_held,
+            "restart must wait on controls guard held across publish's conditional clear"
+        );
+    }
+
+    #[tokio::test]
     async fn delayed_pre_restart_batch_is_discarded_after_resubscribe() {
         let engine = live();
         let inc_a = engine.kv_incarnation();
@@ -14276,7 +15137,7 @@ mod tests {
             .expect("a token")
             .expect("stream open");
         assert!(matches!(token, GenEvent::Token { .. }));
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let inc_b = engine.kv_incarnation();
         assert_ne!(inc_b, inc_a);
         engine.fault_delay_ms(0);
@@ -14330,7 +15191,7 @@ mod tests {
         let (ack, applied) = oneshot::channel();
         engine
             .tx
-            .send(EngineMsg::RestartPublisher(ack))
+            .send(EngineMsg::RestartPublisher(0, ack))
             .expect("engine actor alive");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
@@ -14811,7 +15672,7 @@ mod tests {
                 }
             }
             engine.pause();
-            engine.restart_publisher().await;
+            engine.restart_publisher().await.expect("applied");
             let generated =
                 engine.load().num_resident_tokens.expect("resident") as usize - prompt.len();
             let drain_deadline = Instant::now() + Duration::from_secs(5);
@@ -14835,7 +15696,7 @@ mod tests {
             let want_cached = (held_blocks * 4) as u32;
             assert_eq!(engine.cached_tokens_for(&ext).cached_tokens, 8);
 
-            let abort_gen = engine.shared.faults.generation.load(Ordering::Relaxed);
+            let abort_gen = engine.fault_status().generation;
             if matches!(case, LockCase::Snapshot) {
                 engine.fault_duplicate(1);
             }
@@ -15059,7 +15920,7 @@ mod tests {
                     }
                 }
                 eng.pause();
-                handle.block_on(eng.restart_publisher());
+                handle.block_on(eng.restart_publisher()).expect("applied");
                 while let Ok(GenEvent::Token { token_id, .. }) = rx.try_recv() {
                     emitted.push(token_id);
                 }
@@ -17547,14 +18408,16 @@ mod tests {
             ..Default::default()
         });
 
-        engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            error: None,
-            scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                error: None,
+                scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
+            }))
+            .expect("armed");
         assert!(engine.inject().is_some());
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(engine.fault_status().fail.is_some());

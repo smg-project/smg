@@ -1,3 +1,5 @@
+use std::panic::catch_unwind;
+
 use super::*;
 
 fn reference_cut(sizes: &[u32], workers: usize, away: &[u32]) -> Vec<Range> {
@@ -40,14 +42,17 @@ fn reference_cut(sizes: &[u32], workers: usize, away: &[u32]) -> Vec<Range> {
                 lower,
                 upper: size,
             });
-            lower = size.saturating_add(1);
+            if size == u32::MAX {
+                break;
+            }
+            lower = size + 1;
         }
     }
     ranges
 }
 
 #[test]
-fn non_finite_and_sub_unit_rel_threshold_fall_back_to_default() {
+fn invalid_rel_threshold_is_rejected_and_none_uses_default() {
     for bad in [
         f32::NAN,
         f32::INFINITY,
@@ -57,24 +62,40 @@ fn non_finite_and_sub_unit_rel_threshold_fall_back_to_default() {
         0.5,
         0.999,
     ] {
-        // Default rel_threshold is 1.5: [100, 66, 80] (abs=32 -> diff 34 > 32, 100 > 99) spills;
-        // [100, 67, 80] (diff 33 > 32, 100 <= 100.5) stays on the owner.
-        let (spill_scorer, spill_pool) = booked(32, bad, &[100, 66, 80]);
-        assert_eq!(
-            led(&spill_scorer, &spill_pool, 0, SECOND),
-            Some(1),
-            "bad rel_threshold={bad} must fall back to 1.5 and spill on [100, 66, 80]"
-        );
-
-        let (hold_scorer, hold_pool) = booked(32, bad, &[100, 67, 80]);
-        assert_eq!(
-            led(&hold_scorer, &hold_pool, 0, SECOND),
-            Some(0),
-            "bad rel_threshold={bad} must fall back to 1.5 and hold on [100, 67, 80]"
+        let params = BucketParams {
+            rel_threshold: Some(bad),
+            ..BucketParams::default()
+        };
+        assert!(
+            catch_unwind(|| Bucket::new(&params)).is_err(),
+            "explicit invalid rel_threshold={bad} must be rejected, not defaulted"
         );
     }
 
-    // Boundary 1.0 is accepted (spills at [100, 67, 80], where default 1.5 would hold).
+    // `None` uses DEFAULT_REL_THRESHOLD (1.5): [100, 66, 80] spills, [100, 67, 80] holds.
+    let default_params = BucketParams {
+        abs_threshold: Some(32),
+        rel_threshold: None,
+        adjust_interval_s: Some(5),
+        ..BucketParams::default()
+    };
+    let spill_default = Bucket::new(&default_params);
+    let spill_pool = pool(3);
+    led(&spill_default, &spill_pool, 0, SECOND);
+    for (row, tokens) in [100u32, 66, 80].into_iter().enumerate() {
+        book(&spill_default, &spill_pool, row as u32, tokens, SECOND);
+    }
+    assert_eq!(led(&spill_default, &spill_pool, 0, SECOND), Some(1));
+
+    let hold_default = Bucket::new(&default_params);
+    let hold_pool = pool(3);
+    led(&hold_default, &hold_pool, 0, SECOND);
+    for (row, tokens) in [100u32, 67, 80].into_iter().enumerate() {
+        book(&hold_default, &hold_pool, row as u32, tokens, SECOND);
+    }
+    assert_eq!(led(&hold_default, &hold_pool, 0, SECOND), Some(0));
+
+    // Boundary 1.0 is accepted (spills at [100, 67, 80], where default 1.5 holds).
     let (at_one, pool_one) = booked(32, 1.0, &[100, 67, 80]);
     assert_eq!(led(&at_one, &pool_one, 0, SECOND), Some(1));
 
@@ -84,7 +105,7 @@ fn non_finite_and_sub_unit_rel_threshold_fall_back_to_default() {
 }
 
 #[test]
-fn single_pass_pool_cut_matches_reference_across_pool_sizes_and_shapes() {
+fn streaming_pool_cut_matches_reference_and_stays_disjoint() {
     let mut skewed = Vec::new();
     skewed.extend(std::iter::repeat_n(16u32, 200));
     skewed.extend(std::iter::repeat_n(64u32, 80));
@@ -92,7 +113,9 @@ fn single_pass_pool_cut_matches_reference_across_pool_sizes_and_shapes() {
     skewed.extend(std::iter::repeat_n(4096u32, 5));
 
     let uniform: Vec<u32> = (0..256u32).map(|i| (i * 17) % 128 + 1).collect();
+    // Third class (`u32::MAX / 2`) ensures the 2-worker cut depends on full 64-bit class products.
     let large: Vec<u32> = std::iter::repeat_n(u32::MAX / 4, 32)
+        .chain(std::iter::once(u32::MAX / 2))
         .chain(std::iter::repeat_n(u32::MAX, 4))
         .collect();
 
@@ -114,11 +137,9 @@ fn single_pass_pool_cut_matches_reference_across_pool_sizes_and_shapes() {
                 seat: 0,
             });
         }
-        // Empty window is a no-op.
         p.cut();
         assert!(p.ranges.is_empty());
 
-        // Exercise consecutive cuts on the same Pool to verify `classes` is cleared each cut.
         for &(label, sizes) in shapes {
             p.window.clear();
             p.total = 0;
@@ -142,6 +163,18 @@ fn single_pass_pool_cut_matches_reference_across_pool_sizes_and_shapes() {
                 "open ranges mismatch for workers={workers} shape={label}"
             );
             assert_eq!(p.cut_for, p.total / workers as u64);
+            assert_eq!(p.ranges.first().map(|r| r.lower), Some(0));
+            assert_eq!(p.ranges.last().map(|r| r.upper), Some(u32::MAX));
+            for pair in p.ranges.windows(2) {
+                assert!(
+                    pair[0].upper < pair[1].lower && pair[0].upper + 1 == pair[1].lower,
+                    "adjacent ranges must be disjoint and contiguous for workers={workers} shape={label}: {:?}",
+                    p.ranges
+                );
+            }
+            if workers == 2 && label == "large" {
+                assert_eq!(p.ranges[0].upper, u32::MAX / 4);
+            }
         }
     }
 }

@@ -406,26 +406,57 @@ fn consul_refuses_an_empty_address_or_datacenter_when_given() {
     );
 }
 
-#[test]
-fn every_provider_requires_a_positive_check_interval() {
-    for config in [
+fn providers_with_check_interval(check_interval_secs: u64) -> [DiscoveryConfig; 4] {
+    [
         DiscoveryConfig::from(KubernetesDiscoveryConfig {
-            check_interval_secs: 0,
+            check_interval_secs,
             ..kubernetes()
         }),
         DiscoveryConfig::from(FileDiscoveryConfig {
-            check_interval_secs: 0,
+            check_interval_secs,
             ..file()
         }),
         DiscoveryConfig::from(SlurmDiscoveryConfig {
-            check_interval_secs: 0,
+            check_interval_secs,
             ..regular_slurm()
         }),
         DiscoveryConfig::from(ConsulDiscoveryConfig {
-            check_interval_secs: 0,
+            check_interval_secs,
             ..consul()
         }),
-    ] {
+    ]
+}
+
+#[test]
+fn every_provider_requires_a_positive_check_interval() {
+    for config in providers_with_check_interval(0) {
         assert_invalid(config, "discovery.check_interval_secs", "0", "Must be > 0");
+    }
+}
+
+#[test]
+fn every_provider_refuses_a_check_interval_above_one_year() {
+    for too_large in [31_536_001, u64::MAX] {
+        let value = too_large.to_string();
+        for config in providers_with_check_interval(too_large) {
+            assert_invalid(
+                config,
+                "discovery.check_interval_secs",
+                &value,
+                "Must be <= 31536000 (one year)",
+            );
+        }
+    }
+}
+
+#[test]
+fn every_provider_accepts_check_interval_boundary_values() {
+    for valid in [1, 31_536_000] {
+        for config in providers_with_check_interval(valid) {
+            assert!(
+                config.validate(Roles::Regular).is_ok(),
+                "interval {valid} should pass for {config:?}"
+            );
+        }
     }
 }

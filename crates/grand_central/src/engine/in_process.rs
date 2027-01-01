@@ -9,6 +9,7 @@ pub(super) mod charge;
 mod document;
 pub(super) mod encode;
 mod first_ask;
+mod found_share;
 mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
@@ -239,6 +240,8 @@ pub struct InProcess {
     #[cfg(feature = "follower")]
     digest: Arc<DigestInForce>,
     sheds: Box<sheds::Sheds>,
+    found_seen: AtomicU64,
+    found: Mutex<found_share::FoundShare>,
 }
 
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
@@ -724,6 +727,8 @@ impl InProcess {
             #[cfg(feature = "follower")]
             digest,
             sheds: sheds::Sheds::new(),
+            found_seen: AtomicU64::new(task::UNSEEN),
+            found: Mutex::default(),
         };
         engine.keep_bookings(&engine.document.load());
         engine

@@ -163,8 +163,16 @@ pub(crate) fn refresh_slot(limits: &LoadLimits, pool: usize, slot: u32) {
         .and_then(Option::as_ref)
         .map(|(load, _)| Arc::clone(load));
     if let Some(load) = load {
-        sizing.refresh_slot(slot, &load);
+        sizing.refresh_slot_in(slot, &load, (limits, pool));
     }
+}
+
+pub(crate) fn summary_evals(limits: &LoadLimits, pool: usize) -> u64 {
+    limits.sizing(pool).expect("sized pool").evals.load(SeqCst)
+}
+
+pub(crate) fn summary_levels(limits: &LoadLimits, pool: usize) -> usize {
+    limits.sizing(pool).expect("sized pool").levels
 }
 
 #[test]
@@ -393,7 +401,7 @@ fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
     loads[target].restating.store(1, SeqCst);
     sizing.mark_dirty(target_u32);
     {
-        let _members = sizing.members();
+        let _members = sizing.members(None);
     }
     assert!(loads[target].rejudge.load(SeqCst));
     for (i, page) in pages.iter().enumerate() {
@@ -414,7 +422,7 @@ fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
 
     loads[target].restating.store(2, SeqCst);
     {
-        let _members = sizing.members();
+        let _members = sizing.members(None);
     }
     assert!(snapshot_dirty(&sizing).is_empty());
 }
@@ -486,4 +494,15 @@ fn sparse_overflow_drain_skips_clean_groups_across_group_boundary() {
 fn mark_missing_overflow_page_triggers_debug_assert() {
     let sizing = Sizing::new();
     sizing.mark_dirty(u32::try_from(PAGE_SLOTS).expect("page size fits u32"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "an exact summary drains only with its limits")]
+fn exact_summary_drain_without_limits_triggers_debug_assert() {
+    let sizing = Sizing::with_summary(1);
+    let load = stub_load(1);
+    let slot = sizing.register(&load, false);
+    sizing.mark_dirty(slot);
+    let _members = sizing.members(None);
 }

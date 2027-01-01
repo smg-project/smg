@@ -469,7 +469,7 @@ struct PatchLayout {
 }
 
 /// Write HWC `[patch, temporal, patch_size, patch_size, 3]` patches directly into `output`,
-/// writing both temporal slots in one pass when `C::PAIRED_SLOTS && temporal_patch_size == 2`.
+/// walking each patch band row-major so source RGB rows are read sequentially once.
 fn write_rgb_patches<E: Copy, C: PatchCells<E>>(
     layout: PatchLayout,
     raw: &[u8],
@@ -501,66 +501,116 @@ fn write_rgb_patches<E: Copy, C: PatchCells<E>>(
         expected_out,
         "patch output length mismatch"
     );
+    if nph == 0 || layout.npw == 0 {
+        return;
+    }
     let raw_len = expected_raw.unwrap_or(0);
     let row_elem_len = layout.patch_size * pixel_len;
     let slot_len = layout.patch_size * row_elem_len;
     let patch_len = layout.temporal_patch_size * slot_len;
+    let band_len = layout.npw * patch_len;
+    let full_cols = (layout.width / layout.patch_size).min(layout.npw);
+    let rem_px = layout
+        .width
+        .saturating_sub(full_cols * layout.patch_size)
+        .min(layout.patch_size);
     let (pixels, _) = raw[..raw_len].as_chunks::<3>();
     let pad_row = cells.padding(layout.patch_size);
-    let mut patch_off = 0usize;
-    for patch_y in 0..nph {
+    let full_bytes = full_cols * patch_len;
+    for (patch_y, band_out) in output.chunks_exact_mut(band_len).enumerate() {
         let y_base = patch_y * layout.patch_size;
-        for patch_x in 0..layout.npw {
-            let patch_out = &mut output[patch_off..patch_off + patch_len];
-            patch_off += patch_len;
-            let x_base = patch_x * layout.patch_size;
-            let columns = x_base.min(layout.width)..(x_base + layout.patch_size).min(layout.width);
-            if columns.is_empty() {
-                for dst_row in patch_out.chunks_exact_mut(row_elem_len) {
-                    dst_row.copy_from_slice(&pad_row);
-                }
-                continue;
-            }
-            if C::PAIRED_SLOTS && layout.temporal_patch_size == 2 {
-                let (slot0, slot1) = patch_out.split_at_mut(slot_len);
-                for dy in 0..layout.patch_size {
-                    let r_off = dy * row_elem_len;
-                    let d0 = &mut slot0[r_off..r_off + row_elem_len];
-                    let d1 = &mut slot1[r_off..r_off + row_elem_len];
-                    let iy = y_base + dy;
-                    if iy < layout.height {
-                        let on_image = &pixels[iy * layout.width..][columns.clone()];
-                        let px_len = on_image.len() * pixel_len;
-                        cells.write_pixels_twin(on_image, &mut d0[..px_len], &mut d1[..px_len]);
-                        if px_len < row_elem_len {
+        if C::PAIRED_SLOTS && layout.temporal_patch_size == 2 {
+            for dy in 0..layout.patch_size {
+                let r_off = dy * row_elem_len;
+                let r_end = r_off + row_elem_len;
+                assert!(r_end <= slot_len, "row slice within patch slot");
+                let iy = y_base + dy;
+                if iy < layout.height {
+                    let src_row = &pixels[iy * layout.width..(iy + 1) * layout.width];
+                    let (full_out, tail_out) = band_out.split_at_mut(full_bytes);
+                    for (patch_out, src_chunk) in full_out
+                        .chunks_exact_mut(patch_len)
+                        .zip(src_row.chunks_exact(layout.patch_size))
+                    {
+                        let (slot0, slot1) = patch_out.split_at_mut(slot_len);
+                        cells.write_pixels_twin(
+                            src_chunk,
+                            &mut slot0[r_off..r_end],
+                            &mut slot1[r_off..r_end],
+                        );
+                    }
+                    let mut tail = tail_out.chunks_exact_mut(patch_len);
+                    if rem_px > 0 {
+                        if let Some(patch_out) = tail.next() {
+                            let (slot0, slot1) = patch_out.split_at_mut(slot_len);
+                            let d0 = &mut slot0[r_off..r_end];
+                            let d1 = &mut slot1[r_off..r_end];
+                            let x_base = full_cols * layout.patch_size;
+                            let px_len = rem_px * pixel_len;
+                            cells.write_pixels_twin(
+                                &src_row[x_base..x_base + rem_px],
+                                &mut d0[..px_len],
+                                &mut d1[..px_len],
+                            );
                             let pad = &pad_row[..row_elem_len - px_len];
                             d0[px_len..].copy_from_slice(pad);
                             d1[px_len..].copy_from_slice(pad);
                         }
-                    } else {
-                        d0.copy_from_slice(&pad_row);
-                        d1.copy_from_slice(&pad_row);
+                    }
+                    for patch_out in tail {
+                        let (slot0, slot1) = patch_out.split_at_mut(slot_len);
+                        slot0[r_off..r_end].copy_from_slice(&pad_row);
+                        slot1[r_off..r_end].copy_from_slice(&pad_row);
+                    }
+                } else {
+                    for patch_out in band_out.chunks_exact_mut(patch_len) {
+                        let (slot0, slot1) = patch_out.split_at_mut(slot_len);
+                        slot0[r_off..r_end].copy_from_slice(&pad_row);
+                        slot1[r_off..r_end].copy_from_slice(&pad_row);
                     }
                 }
-            } else {
-                let (slot0, rest) = patch_out.split_at_mut(slot_len);
-                for dy in 0..layout.patch_size {
-                    let r_off = dy * row_elem_len;
-                    let d0 = &mut slot0[r_off..r_off + row_elem_len];
-                    let iy = y_base + dy;
-                    if iy < layout.height {
-                        let on_image = &pixels[iy * layout.width..][columns.clone()];
-                        let px_len = on_image.len() * pixel_len;
-                        cells.write_pixels(on_image, &mut d0[..px_len]);
-                        if px_len < row_elem_len {
+            }
+        } else {
+            for dy in 0..layout.patch_size {
+                let r_off = dy * row_elem_len;
+                let r_end = r_off + row_elem_len;
+                assert!(r_end <= slot_len, "row slice within patch slot");
+                let iy = y_base + dy;
+                if iy < layout.height {
+                    let src_row = &pixels[iy * layout.width..(iy + 1) * layout.width];
+                    let (full_out, tail_out) = band_out.split_at_mut(full_bytes);
+                    for (patch_out, src_chunk) in full_out
+                        .chunks_exact_mut(patch_len)
+                        .zip(src_row.chunks_exact(layout.patch_size))
+                    {
+                        cells.write_pixels(src_chunk, &mut patch_out[r_off..r_end]);
+                    }
+                    let mut tail = tail_out.chunks_exact_mut(patch_len);
+                    if rem_px > 0 {
+                        if let Some(patch_out) = tail.next() {
+                            let d0 = &mut patch_out[r_off..r_end];
+                            let x_base = full_cols * layout.patch_size;
+                            let px_len = rem_px * pixel_len;
+                            cells
+                                .write_pixels(&src_row[x_base..x_base + rem_px], &mut d0[..px_len]);
                             d0[px_len..].copy_from_slice(&pad_row[..row_elem_len - px_len]);
                         }
-                    } else {
-                        d0.copy_from_slice(&pad_row);
+                    }
+                    for patch_out in tail {
+                        patch_out[r_off..r_end].copy_from_slice(&pad_row);
+                    }
+                } else {
+                    for patch_out in band_out.chunks_exact_mut(patch_len) {
+                        patch_out[r_off..r_end].copy_from_slice(&pad_row);
                     }
                 }
-                for slot in rest.chunks_exact_mut(slot_len) {
-                    slot.copy_from_slice(slot0);
+            }
+            if layout.temporal_patch_size > 1 {
+                for patch_out in band_out.chunks_exact_mut(patch_len) {
+                    let (slot0, rest) = patch_out.split_at_mut(slot_len);
+                    for slot in rest.chunks_exact_mut(slot_len) {
+                        slot.copy_from_slice(slot0);
+                    }
                 }
             }
         }
@@ -1743,7 +1793,7 @@ mod tests {
                 }
             }
 
-            // Pooled wire (320x296 has 320 % 40 == 0 so trailing column hits `columns.is_empty()`):
+            // Pooled wire (320x296 has 320 % 40 == 0 so the trailing column is all padding):
             // live pointer equals seeded buffer, two distinct images overwrite every byte in
             // release builds across bf16/f32/temporal=3, plus `preprocess()`, restoring held cap.
             let _ = POOL.trim_if_quiet() + POOL.trim_if_quiet();
@@ -2100,5 +2150,178 @@ mod tests {
             drop(at_limit.into_payload());
             assert_eq!(POOL.held(), err_cap, "held after at-limit pass");
         });
+    }
+
+    #[test]
+    fn row_major_write_matches_patch_major_across_odd_sizes_and_slots() {
+        let make_img = |w: u32, h: u32| -> DynamicImage {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
+                Rgb([
+                    ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8,
+                    ((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(29))) & 0xff) as u8,
+                    ((x.wrapping_mul(53)
+                        .wrapping_add(y.wrapping_mul(7))
+                        .wrapping_add(3))
+                        & 0xff) as u8,
+                ])
+            }))
+        };
+        let sizes = [
+            (1, 1),
+            (13, 1),
+            (14, 1),
+            (15, 1),
+            (45, 1),
+            (14, 14),
+            (17, 19),
+            (33, 15),
+            (29, 29),
+        ];
+        for patch_size in [14usize, 16, 20] {
+            for temporal_patch_size in [1usize, 2, 3] {
+                let proc = InklingImageProcessor {
+                    patch_size,
+                    temporal_patch_size,
+                    ..InklingImageProcessor::new()
+                };
+                for &(w, h) in &sizes {
+                    let img = make_img(w, h);
+                    let ref_input = proc.preprocess(&[&img]).unwrap().encoder_input;
+                    for dtype in [
+                        EncoderDtype::BFloat16,
+                        EncoderDtype::Float16,
+                        EncoderDtype::Float32,
+                    ] {
+                        let expected = ref_input.write_as(dtype);
+                        let wire = proc
+                            .preprocess_wire(&[&img], dtype)
+                            .expect("float dtype returns Some")
+                            .expect("wire preprocess succeeds")
+                            .encoder_input
+                            .into_wire_bytes_as(dtype)
+                            .unwrap();
+                        assert_eq!(
+                            wire.as_slice(),
+                            expected.as_slice(),
+                            "mismatch on {w}x{h} patch={patch_size} temporal={temporal_patch_size} dtype={dtype}"
+                        );
+                    }
+                }
+            }
+        }
+        // Zero-height image with large temporal_patch_size must match preprocess without overflow.
+        let huge_t = (isize::MAX as usize) / 24;
+        let zero_h_proc = InklingImageProcessor {
+            patch_size: 1,
+            temporal_patch_size: huge_t,
+            ..InklingImageProcessor::new()
+        };
+        let zero_h_img = DynamicImage::ImageRgb8(RgbImage::new(4, 0));
+        let zero_h_ref = zero_h_proc
+            .preprocess(&[&zero_h_img])
+            .unwrap()
+            .encoder_input;
+        assert_eq!(zero_h_ref.shape(), &[0, huge_t, 1, 1, 3]);
+        for dtype in [
+            EncoderDtype::Float32,
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+        ] {
+            let wire_res = zero_h_proc
+                .preprocess_wire(&[&zero_h_img], dtype)
+                .expect("float dtype returns Some")
+                .expect("zero-height wire preprocess matches preprocess");
+            assert_eq!(wire_res.encoder_input.shape(), zero_h_ref.shape());
+            assert_eq!(
+                wire_res
+                    .encoder_input
+                    .into_wire_bytes_as(dtype)
+                    .unwrap()
+                    .as_slice(),
+                zero_h_ref.write_as(dtype).as_slice()
+            );
+        }
+
+        // Direct poisoned-slice checks: two trailing all-pad columns (npw=4) and truncated npw<w/p.
+        let norm = InklingImageProcessor::new().normalized();
+        let bf16_cells = PackedWords::new(|v, c| f32_to_bf16_bits(norm(v, c)));
+        let f32_cells = ChannelTables::new(|v, c| norm(v, c).to_le_bytes());
+
+        fn assert_direct<C: PatchCells<u8>>(
+            layout: PatchLayout,
+            raw: &[u8],
+            cells: &C,
+            ref_bytes: &[u8],
+        ) {
+            let row_len = layout.patch_size * 3 * C::CHANNEL;
+            let patch_len = layout.temporal_patch_size * layout.patch_size * row_len;
+            let nph = layout.height.div_ceil(layout.patch_size);
+            assert_eq!(nph, 1, "assert_direct compares band 0 only");
+            let mut out = vec![0xA5u8; nph * layout.npw * patch_len];
+            write_rgb_patches(layout, raw, cells, &mut out);
+            let pad_row = cells.padding(layout.patch_size);
+            let used_cols = (layout.width.div_ceil(layout.patch_size)).min(layout.npw);
+            assert_eq!(
+                &out[..used_cols * patch_len],
+                &ref_bytes[..used_cols * patch_len],
+                "active patches 0..{used_cols} mismatch"
+            );
+            for col in used_cols..layout.npw {
+                for row in out[col * patch_len..(col + 1) * patch_len].chunks_exact(row_len) {
+                    assert_eq!(row, pad_row.as_slice(), "all-pad column {col} mismatch");
+                }
+            }
+        }
+
+        let ref_proc = InklingImageProcessor {
+            patch_size: 14,
+            temporal_patch_size: 2,
+            ..InklingImageProcessor::new()
+        };
+        let img_pad = make_img(19, 5);
+        let raw_pad = img_pad.as_rgb8().unwrap().as_raw();
+        let ref_pad = ref_proc.preprocess(&[&img_pad]).unwrap().encoder_input;
+        let layout_pad = PatchLayout {
+            width: 19,
+            height: 5,
+            npw: 4,
+            patch_size: 14,
+            temporal_patch_size: 2,
+        };
+        assert_direct(
+            layout_pad,
+            raw_pad,
+            &bf16_cells,
+            &ref_pad.write_as(EncoderDtype::BFloat16),
+        );
+        assert_direct(
+            layout_pad,
+            raw_pad,
+            &f32_cells,
+            &ref_pad.write_as(EncoderDtype::Float32),
+        );
+
+        let img_trunc = make_img(45, 5);
+        let raw_trunc = img_trunc.as_rgb8().unwrap().as_raw();
+        let ref_trunc = ref_proc.preprocess(&[&img_trunc]).unwrap().encoder_input;
+        let layout_trunc = PatchLayout {
+            width: 45,
+            height: 5,
+            npw: 2,
+            patch_size: 14,
+            temporal_patch_size: 2,
+        };
+        assert_direct(
+            layout_trunc,
+            raw_trunc,
+            &bf16_cells,
+            &ref_trunc.write_as(EncoderDtype::BFloat16),
+        );
+        assert_direct(
+            layout_trunc,
+            raw_trunc,
+            &f32_cells,
+            &ref_trunc.write_as(EncoderDtype::Float32),
+        );
     }
 }

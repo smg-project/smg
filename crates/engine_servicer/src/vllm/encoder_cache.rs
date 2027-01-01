@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 use smg_grpc_client::{media_identity, vllm_proto as vllm};
 use tonic::Status;
@@ -38,62 +39,62 @@ fn valid_cpu_handle(handle: Option<&Value>) -> bool {
             .is_some_and(|port| (1..=65535).contains(&port))
 }
 
+fn missing_batches(req: &vllm::GenerateRequest) -> impl Iterator<Item = &vllm::MultimodalInputs> {
+    batches(req).filter(|batch| batch.pixel_values.is_none())
+}
+
 pub(super) fn check_consumer_handoff(
     req: &vllm::GenerateRequest,
     model: &VllmModelInfo,
     params: &Value,
 ) -> Result<(), Status> {
-    let missing: Vec<&vllm::MultimodalInputs> = batches(req)
-        .filter(|batch| batch.pixel_values.is_none())
-        .collect();
-    if missing.is_empty() {
+    if batches(req).all(|batch| batch.pixel_values.is_some()) {
         return Ok(());
     }
     let named = params.as_object().is_some_and(|object| !object.is_empty());
-    if is_consumer(model) && named && handles_cover(&missing, &model.ec_connector, params) {
+    if is_consumer(model) && named && handles_cover(req, &model.ec_connector, params) {
         Ok(())
     } else {
         Err(Status::invalid_argument(HANDLES_SHORT))
     }
 }
 
-fn handles_cover(missing: &[&vllm::MultimodalInputs], connector: &str, params: &Value) -> bool {
-    if missing.iter().any(|batch| batch.mm_hashes.is_empty())
+fn handles_cover(req: &vllm::GenerateRequest, connector: &str, params: &Value) -> bool {
+    if missing_batches(req).any(|batch| batch.mm_hashes.is_empty())
         && matches!(connector, CPU_CONNECTOR | MOONCAKE_CONNECTOR)
     {
         return false;
     }
     match connector {
-        CPU_CONNECTOR => missing
-            .iter()
+        CPU_CONNECTOR => missing_batches(req)
             .flat_map(|batch| batch.mm_hashes.iter())
             .all(|hash| valid_cpu_handle(params.get(hash))),
         MOONCAKE_CONNECTOR => {
             // Mooncake consumes one transfer id per occurrence of a hash.
-            let mut ids: Vec<&str> = params
-                .get("ec_items")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|item| {
-                            item.get("transfer_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|id| !id.is_empty())
-                        })
-                        .filter_map(|item| item.get("mm_hash").and_then(Value::as_str))
-                        .collect()
-                })
-                .unwrap_or_default();
-            missing
-                .iter()
+            let Some(items) = params.get("ec_items").and_then(Value::as_array) else {
+                return false;
+            };
+            let mut counts: FxHashMap<&str, usize> =
+                FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+            for item in items {
+                let valid_id = item
+                    .get("transfer_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty());
+                if valid_id {
+                    if let Some(hash) = item.get("mm_hash").and_then(Value::as_str) {
+                        *counts.entry(hash).or_insert(0) += 1;
+                    }
+                }
+            }
+            missing_batches(req)
                 .flat_map(|batch| batch.mm_hashes.iter())
-                .all(|hash| match ids.iter().position(|id| id == hash) {
-                    Some(at) => {
-                        ids.swap_remove(at);
+                .all(|hash| match counts.get_mut(hash.as_str()) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
                         true
                     }
-                    None => false,
+                    _ => false,
                 })
         }
         _ => true,
@@ -151,3 +152,7 @@ pub(super) fn check_producer_handles(
         ))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/vllm/encoder_cache/tests.rs"]
+mod tests;

@@ -119,7 +119,6 @@ struct Pool {
     since: u64,
     fenced: Vec<(u32, WorkerId)>,
     sizes: Vec<u32>,
-    classes: Vec<(u32, u64)>,
 }
 
 #[derive(Debug)]
@@ -167,13 +166,16 @@ enum MemberAt {
 }
 
 impl Bucket {
+    /// Panics if `params.rel_threshold` is `Some` and not finite or below `1.0`.
     pub fn new(params: &BucketParams) -> Self {
+        let rel_threshold = params.rel_threshold.unwrap_or(DEFAULT_REL_THRESHOLD);
+        assert!(
+            rel_threshold.is_finite() && rel_threshold >= 1.0,
+            "bucket rel_threshold must be a finite number at least 1, got {rel_threshold}"
+        );
         Self {
             abs_threshold: u64::from(params.abs_threshold.unwrap_or(DEFAULT_ABS_THRESHOLD)),
-            rel_threshold: params
-                .rel_threshold
-                .filter(|&rel| rel.is_finite() && rel >= 1.0)
-                .unwrap_or(DEFAULT_REL_THRESHOLD),
+            rel_threshold,
             interval_micros: u64::from(
                 params
                     .adjust_interval_s
@@ -306,7 +308,6 @@ impl Pool {
             since: 0,
             fenced: Vec::new(),
             sizes: Vec::new(),
-            classes: Vec::new(),
             away: Vec::new(),
         }
     }
@@ -854,15 +855,15 @@ impl Pool {
         self.sizes
             .extend(self.window.iter().map(|booking| booking.tokens));
         self.sizes.sort_unstable();
-        self.classes.clear();
-        for class in self.sizes.chunk_by(|a, b| a == b) {
-            if let Some(&size) = class.first() {
-                self.classes
-                    .push((size, u64::from(size).saturating_mul(class.len() as u64)));
-            }
-        }
-        let mut classes_left = self.classes.len();
-        let mut classes = self.classes.iter().copied();
+        let mut classes_left = 1 + self
+            .sizes
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .count();
+        let mut classes = self.sizes.chunk_by(|a, b| a == b).filter_map(|class| {
+            let &size = class.first()?;
+            Some((size, u64::from(size).saturating_mul(class.len() as u64)))
+        });
         self.ranges.clear();
         let mut lower = 0u32;
         let order = Self::in_order(&self.away, workers);
@@ -892,7 +893,10 @@ impl Pool {
                     lower,
                     upper: size,
                 });
-                lower = size.saturating_add(1);
+                if size == u32::MAX {
+                    break;
+                }
+                lower = size + 1;
             }
         }
         self.open_ranges();

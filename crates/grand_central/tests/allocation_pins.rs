@@ -5,11 +5,15 @@
 
 mod common;
 
+#[path = "allocation_pins/bucket_cut.rs"]
+mod bucket_cut;
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
 #[cfg(feature = "in-process")]
 #[path = "allocation_pins/peer_source.rs"]
 mod peer_source;
+#[path = "allocation_pins/warmup_slice_over_cap.rs"]
+mod warmup_slice_over_cap;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},

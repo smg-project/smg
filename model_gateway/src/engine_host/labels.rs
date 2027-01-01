@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{fence, AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use smg_grand_central::{
@@ -25,6 +28,7 @@ struct Maker {
     respec: Respec,
     workers: Arc<WorkerRegistry>,
     trees: Arc<OnceLock<Arc<LentTrees>>>,
+    keep_sent: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -37,11 +41,13 @@ impl Host {
         respec: Respec,
         workers: Arc<WorkerRegistry>,
         trees: Arc<OnceLock<Arc<LentTrees>>>,
+        keep_sent: Arc<AtomicBool>,
     ) {
         let maker = Maker {
             respec,
             workers,
             trees,
+            keep_sent,
         };
         if self.0.set(maker).is_err() {
             warn!("a maker of policy specs is already set: the second one is not taken");
@@ -82,10 +88,10 @@ impl PolicyLabelHost for Host {
     }
 
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec> {
-        let Maker { workers, trees, .. } = self.0.get()?;
+        let m = self.0.get()?;
         #[cfg(test)]
         tests::run_before_apply();
-        trees_under(trees, workers, document, spec)
+        trees_under(&m.trees, &m.workers, document, spec, &m.keep_sent)
     }
 
     fn applied(&self, generation: u64, labels: usize) {
@@ -114,9 +120,15 @@ pub(crate) fn trees_under(
     workers: &WorkerRegistry,
     document: PolicySpec,
     spec: &AppliedSpec,
+    keep_sent: &AtomicBool,
 ) -> Option<PolicySpec> {
     let reads = spec.needs().sent_prefixes;
-    LentTrees::under(trees, document, reads, spec.block_size(), workers)
+    let out = LentTrees::under(trees, document, reads, spec.block_size(), workers);
+    fence(Ordering::SeqCst);
+    let _ = keep_sent
+        .load(Ordering::SeqCst)
+        .then(|| trees.get().map(|t| t.keep_sent()));
+    out
 }
 
 pub(crate) fn trees_back(trees: &OnceLock<Arc<LentTrees>>, followed: Option<PolicySpec>) {
