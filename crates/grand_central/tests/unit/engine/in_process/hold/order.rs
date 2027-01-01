@@ -1962,7 +1962,7 @@ fn starved_arrival_dirty_exact_summary_does_not_drain_under_file_lock() {
 
 #[test]
 fn starved_arrival_at_full_cap_resolves_eligible_head_without_worker_scan() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use smg_worker::test_support::count_worker_reads;
 
@@ -2069,12 +2069,18 @@ fn starved_arrival_at_full_cap_resolves_eligible_head_without_worker_scan() {
             panic!("{order}: full pool must hold l2");
         };
         drop(caps);
-        let evals_before = (!unsummarized).then(|| {
+        if !unsummarized {
             for partial in &mut partials {
                 partial.sent(Side::Single);
             }
             assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), WORKERS);
-            sizing_tests::summary_evals(&room, 0)
+        }
+        let drained_under_lock = Arc::new(AtomicBool::new(false));
+        let lock_flag = Arc::clone(&drained_under_lock);
+        let _hook = sizing_tests::on_drain_dirty(move || {
+            if engine.tickets.file_is_locked() {
+                lock_flag.store(true, Ordering::SeqCst);
+            }
         });
         reads.store(0, Ordering::SeqCst);
 
@@ -2087,13 +2093,10 @@ fn starved_arrival_at_full_cap_resolves_eligible_head_without_worker_scan() {
             0,
             "{order}: full-cap arrival must not scan workers under file lock"
         );
-        if let Some(before) = evals_before {
-            assert_eq!(
-                sizing_tests::summary_evals(&room, 0),
-                before,
-                "{order}: full-cap arrival must not drain dirty summary under file lock"
-            );
-        }
+        assert!(
+            !drained_under_lock.load(Ordering::SeqCst),
+            "{order}: full-cap arrival must not drain dirty summary under file lock"
+        );
         let Admitted::Held { id: arrival, .. } = admitted else {
             panic!(
                 "{order} ({adm_cap}/{band_cap}, unsummarized={unsummarized}): eligible aged head must free a slot before cap decision, got {admitted:?}"
@@ -2127,6 +2130,725 @@ fn starved_arrival_at_full_cap_resolves_eligible_head_without_worker_scan() {
         assert!(engine.tickets.give_up(l1, &*doc, t_age));
         assert!(engine.tickets.give_up(l2, &*doc, t_age));
         assert!(engine.tickets.give_up(arrival, &*doc, t_age));
+        drop(partials);
+    }
+}
+
+#[test]
+fn starved_full_cap_retry_keeps_deferred_when_second_waiter_is_young() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use smg_worker::test_support::count_worker_reads;
+
+    use crate::engine::{
+        framework::admission::{sizing::tests as sizing_tests, Part},
+        in_process::tickets::{Admitted, Asked, Rooms},
+    };
+
+    const WORKERS: usize = 32;
+    let ids = [7_u32; 100];
+
+    for (order, unsummarized) in [
+        ("first-fit", true),
+        ("best-fit", true),
+        ("first-fit", false),
+        ("best-fit", false),
+    ] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let workers: Arc<[Arc<dyn Worker>]> = (0..WORKERS)
+            .map(|i| count_worker_reads(ready_worker(&url(i), MODEL), Arc::clone(&reads)))
+            .collect();
+        let members = PublishedList::new(workers);
+        let load_limits = if unsummarized {
+            json!({
+                "single": [{
+                    "limit": 100,
+                    "metrics": [
+                        { "name": "sent.tokens", "multiplier": 1.0 },
+                        { "name": "candidate.in_flight", "multiplier": 10.0 }
+                    ],
+                    "reopen_at_percent": 100,
+                }],
+            })
+        } else {
+            json!({
+                "single": [{
+                    "limit": 100,
+                    "metrics": [{ "name": "sent.tokens", "multiplier": 1.0 }],
+                    "reopen_at_percent": 100,
+                }],
+            })
+        };
+        let queues = json!([{
+            "priority": -100,
+            "size": 2,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 500,
+            "order": order,
+        }]);
+        let spec = queued(holding(stock("round_robin"), 1, load_limits, 2), queues);
+        let engine = if unsummarized {
+            in_flight::counting_hosted(&spec)
+        } else {
+            hosted(&spec)
+        };
+        let place = |priority: i32, tokens: usize| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            })
+        };
+        let cap_tokens = if unsummarized { 20 } else { 30 };
+        let mut partials: Vec<_> = (0..WORKERS)
+            .map(|_| place(-100, 70).expect("load worker partial"))
+            .collect();
+        let caps: Vec<_> = (0..WORKERS)
+            .map(|_| place(-100, cap_tokens).expect("fill worker to 100/100"))
+            .collect();
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        let ask = |band: i32, tokens: u32, seed: u64| Asked {
+            admission: "batch",
+            model: MODEL,
+            band,
+            part: Part {
+                tokens,
+                ..Part::default()
+            },
+            pools: FIRST,
+            seed,
+            tenant: 0,
+            ticket: None,
+            wait_left: None,
+            minted_under: 0,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            held_tokens: 0,
+        };
+        let t0 = Instant::now();
+        let Admitted::Held { id: l1, .. } =
+            engine.tickets.admit(&ask(-100, 50, 1), &*room, &*doc, t0)
+        else {
+            panic!("{order}: full pool must hold l1");
+        };
+        let Admitted::Held { id: l2, .. } = engine.tickets.admit(
+            &ask(-100, 50, 2),
+            &*room,
+            &*doc,
+            t0 + Duration::from_millis(1),
+        ) else {
+            panic!("{order}: full pool must hold young l2");
+        };
+        drop(caps);
+        if !unsummarized {
+            for partial in &mut partials {
+                partial.sent(Side::Single);
+            }
+            assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), WORKERS);
+        }
+        let drained_under_lock = Arc::new(AtomicBool::new(false));
+        let lock_flag = Arc::clone(&drained_under_lock);
+        let _hook = sizing_tests::on_drain_dirty(move || {
+            if engine.tickets.file_is_locked() {
+                lock_flag.store(true, Ordering::SeqCst);
+            }
+        });
+        reads.store(0, Ordering::SeqCst);
+
+        let t_age = t0 + Duration::from_millis(500);
+        let Admitted::Held { id: arrival, .. } =
+            engine
+                .tickets
+                .admit(&ask(-100, 50, 3), &*room, &*doc, t_age)
+        else {
+            panic!("{order} (unsummarized={unsummarized}): arrival must be held after l1 bypasses");
+        };
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "{order} (unsummarized={unsummarized}): full-cap retry with young l2 must keep deferred and skip fits_behind worker scan"
+        );
+        assert!(
+            !drained_under_lock.load(Ordering::SeqCst),
+            "{order} (unsummarized={unsummarized}): drain_dirty must never run under Tickets::file lock during admit"
+        );
+        assert!(engine.tickets.turned_for(l1, MODEL, FIRST));
+        assert!(!engine.tickets.turned_for(l2, MODEL, FIRST));
+        assert!(!engine.tickets.turned_for(arrival, MODEL, FIRST));
+        assert!(engine.tickets.give_up(l1, &*doc, t_age));
+        assert!(engine.tickets.give_up(l2, &*doc, t_age));
+        assert!(engine.tickets.give_up(arrival, &*doc, t_age));
+        drop(partials);
+    }
+}
+
+#[test]
+fn starved_full_cap_non_holding_arrival_skips_bypass() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::test_support::count_worker_reads;
+
+    use crate::engine::{
+        framework::admission::{sizing::tests as sizing_tests, Part},
+        in_process::tickets::{Admitted, Asked, Rooms},
+    };
+
+    const WORKERS: usize = 32;
+    let ids = [7_u32; 100];
+
+    for (order, unsummarized) in [("first-fit", true), ("first-fit", false)] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let workers: Arc<[Arc<dyn Worker>]> = (0..WORKERS)
+            .map(|i| count_worker_reads(ready_worker(&url(i), MODEL), Arc::clone(&reads)))
+            .collect();
+        let members = PublishedList::new(workers);
+        let load_limits = if unsummarized {
+            json!({
+                "single": [{
+                    "limit": 100,
+                    "metrics": [
+                        { "name": "sent.tokens", "multiplier": 1.0 },
+                        { "name": "candidate.in_flight", "multiplier": 10.0 }
+                    ],
+                    "reopen_at_percent": 100,
+                }],
+            })
+        } else {
+            json!({
+                "single": [{
+                    "limit": 100,
+                    "metrics": [{ "name": "sent.tokens", "multiplier": 1.0 }],
+                    "reopen_at_percent": 100,
+                }],
+            })
+        };
+        let queues = json!([{
+            "priority": -100,
+            "size": 2,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 500,
+            "order": order,
+        }]);
+        let spec = queued(holding(stock("round_robin"), 1, load_limits, 2), queues);
+        let engine = if unsummarized {
+            in_flight::counting_hosted(&spec)
+        } else {
+            hosted(&spec)
+        };
+        let place = |priority: i32, tokens: usize| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            })
+        };
+        let cap_tokens = if unsummarized { 20 } else { 30 };
+        let mut partials: Vec<_> = (0..WORKERS)
+            .map(|_| place(-100, 70).expect("load worker partial"))
+            .collect();
+        let caps: Vec<_> = (0..WORKERS)
+            .map(|_| place(-100, cap_tokens).expect("fill worker to 100/100"))
+            .collect();
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        let ask = |tokens: u32, seed: u64, holds: bool| Asked {
+            admission: "batch",
+            model: MODEL,
+            band: -100,
+            part: Part {
+                tokens,
+                ..Part::default()
+            },
+            pools: FIRST,
+            seed,
+            tenant: 0,
+            ticket: None,
+            wait_left: None,
+            minted_under: 0,
+            holds,
+            gateway: GatewayId::LOCAL,
+            held_tokens: 0,
+        };
+        let t0 = Instant::now();
+        let Admitted::Held { id: l1, .. } =
+            engine.tickets.admit(&ask(50, 1, true), &*room, &*doc, t0)
+        else {
+            panic!("must hold l1");
+        };
+        let Admitted::Held { id: l2, .. } =
+            engine.tickets.admit(&ask(50, 2, true), &*room, &*doc, t0)
+        else {
+            panic!("must hold l2");
+        };
+        drop(caps);
+        let evals_before = (!unsummarized).then(|| {
+            for partial in &mut partials {
+                partial.sent(Side::Single);
+            }
+            sizing_tests::summary_evals(&room, 0)
+        });
+        reads.store(0, Ordering::SeqCst);
+
+        let t_age = t0 + Duration::from_millis(500);
+        let rejected = engine
+            .tickets
+            .admit(&ask(10, 3, false), &*room, &*doc, t_age);
+        assert!(
+            matches!(rejected, Admitted::Full { .. }),
+            "non-holding arrival behind same-band waiter must be rejected"
+        );
+        assert!(
+            !engine.tickets.turned_for(l1, MODEL, FIRST),
+            "unsummarized={unsummarized}: non-holding arrival must not trigger pass-2 bypass on l1"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        if let Some(before) = evals_before {
+            assert_eq!(
+                sizing_tests::summary_evals(&room, 0),
+                before,
+                "non-holding arrival must not drain dirty exact summary"
+            );
+        }
+
+        let Admitted::Held { id: arrival, .. } =
+            engine
+                .tickets
+                .admit(&ask(10, 4, true), &*room, &*doc, t_age)
+        else {
+            panic!("subsequent holding arrival must still use the unspent bypass");
+        };
+        assert!(engine.tickets.turned_for(l1, MODEL, FIRST));
+        assert!(engine.tickets.give_up(l1, &*doc, t_age));
+        assert!(engine.tickets.give_up(l2, &*doc, t_age));
+        assert!(engine.tickets.give_up(arrival, &*doc, t_age));
+        drop(partials);
+    }
+}
+
+#[test]
+fn starved_full_cap_dirty_exact_summary_resolves_ordinary_fit_during_cooldown() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use smg_worker::test_support::count_worker_reads;
+
+    use crate::engine::{
+        framework::admission::{sizing::tests as sizing_tests, Part},
+        in_process::tickets::{Admitted, Asked, Room, Rooms},
+    };
+
+    const WORKERS: usize = 2;
+    let ids = [7_u32; 100];
+
+    for order in ["first-fit", "best-fit"] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let workers: Arc<[Arc<dyn Worker>]> = (0..WORKERS)
+            .map(|i| count_worker_reads(ready_worker(&url(i), MODEL), Arc::clone(&reads)))
+            .collect();
+        let members = PublishedList::new(workers);
+        let exact_limits = json!({
+            "single": [{
+                "limit": 100,
+                "metrics": [{ "name": "sent.tokens", "multiplier": 1.0 }],
+                "reopen_at_percent": 100,
+            }],
+        });
+        let queues = json!([{
+            "priority": -100,
+            "size": 2,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 500,
+            "order": order,
+        }]);
+        let engine = hosted(&queued(
+            holding(stock("round_robin"), 1, exact_limits, 2),
+            queues,
+        ));
+        let place = |tokens: usize| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+        };
+        let mut partials: Vec<_> = (0..WORKERS)
+            .map(|_| place(70).expect("load worker to 70/100"))
+            .collect();
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        let ask = |tokens: u32, seed: u64| Asked {
+            admission: "batch",
+            model: MODEL,
+            band: -100,
+            part: Part {
+                tokens,
+                ..Part::default()
+            },
+            pools: FIRST,
+            seed,
+            tenant: 0,
+            ticket: None,
+            wait_left: None,
+            minted_under: 0,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            held_tokens: 0,
+        };
+        for _ in 0..WORKERS {
+            assert!(room.book(Part::default(), FIRST, None));
+        }
+        let t0 = Instant::now();
+        let Admitted::Held { id: l0, .. } = engine.tickets.admit(&ask(50, 1), &*room, &*doc, t0)
+        else {
+            panic!("must hold l0");
+        };
+        let Admitted::Held { id: l1, .. } =
+            engine
+                .tickets
+                .admit(&ask(10, 2), &*room, &*doc, t0 + Duration::from_millis(1))
+        else {
+            panic!("must hold l1");
+        };
+        for _ in 0..WORKERS {
+            room.unbook_quiet(Part::default(), FIRST);
+        }
+        assert!(!engine.tickets.turned_for(l0, MODEL, FIRST));
+        assert!(!engine.tickets.turned_for(l1, MODEL, FIRST));
+        let t_age = t0 + Duration::from_millis(500);
+
+        let Admitted::Held { id: l2, .. } = engine.tickets.admit(&ask(50, 3), &*room, &*doc, t_age)
+        else {
+            panic!("{order}: l0 bypass must free a slot for l2");
+        };
+        assert_eq!(
+            engine.tickets.turn_is_aged(l0),
+            Some(true),
+            "{order}: l0 consumed the interval bypass (cooldown active, 1 turn out)"
+        );
+        assert!(
+            !engine.tickets.turned_for(l1, MODEL, FIRST),
+            "{order}: l1 must still be waiting at head before the dirty-summary arrival"
+        );
+
+        for partial in &mut partials {
+            partial.sent(Side::Single);
+        }
+        assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), WORKERS);
+
+        let drained_under_lock = Arc::new(AtomicBool::new(false));
+        let lock_flag = Arc::clone(&drained_under_lock);
+        let _hook = sizing_tests::on_drain_dirty(move || {
+            if engine.tickets.file_is_locked() {
+                lock_flag.store(true, Ordering::SeqCst);
+            }
+        });
+        reads.store(0, Ordering::SeqCst);
+
+        let t_l1_age = t0 + Duration::from_millis(501);
+        let admitted = engine.tickets.admit(&ask(10, 4), &*room, &*doc, t_l1_age);
+        let Admitted::Held { id: arrival, .. } = admitted else {
+            panic!(
+                "{order}: dirty exact summary must resolve normally fitting 10-token aged head l1 during cooldown, got {admitted:?}"
+            );
+        };
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(
+            !drained_under_lock.load(Ordering::SeqCst),
+            "{order}: off-lock exact summary refresh must not hold Tickets::file"
+        );
+        assert_eq!(
+            engine.tickets.turn_is_aged(l1),
+            Some(false),
+            "{order}: l1 fits normally and must book TurnBooking::Room, not a second bypass"
+        );
+        assert!(!engine.tickets.turned_for(l2, MODEL, FIRST));
+
+        let evals_clean = sizing_tests::summary_evals(&room, 0);
+        let shed = engine.tickets.admit(&ask(10, 5), &*room, &*doc, t_l1_age);
+        assert!(
+            matches!(shed, Admitted::Full { .. }),
+            "{order}: both workers now have turns out so full queue must shed, got {shed:?}"
+        );
+        assert_eq!(
+            sizing_tests::summary_evals(&room, 0),
+            evals_clean,
+            "{order}: cleaned summary stays O(1) without draining again"
+        );
+
+        assert!(engine.tickets.give_up(l0, &*doc, t_l1_age));
+        assert!(engine.tickets.give_up(l1, &*doc, t_l1_age));
+        assert!(engine.tickets.give_up(l2, &*doc, t_l1_age));
+        assert!(engine.tickets.give_up(arrival, &*doc, t_l1_age));
+        drop(partials);
+    }
+}
+
+#[test]
+fn starved_full_cap_dirty_exact_summary_saves_bypass_when_head_fits_and_unbooks_on_race() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::engine::{
+        framework::admission::{sizing::tests as sizing_tests, Part},
+        in_process::tickets::{Admitted, Asked, Room, Rooms},
+    };
+
+    const WORKERS: usize = 2;
+    let ids = [7_u32; 100];
+    let exact_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens", "multiplier": 1.0 }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([{
+        "priority": -100,
+        "size": 2,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 500,
+        "order": "first-fit",
+    }]);
+    let make_engine = || {
+        let spec = queued(
+            holding(stock("round_robin"), 1, exact_limits.clone(), 2),
+            queues.clone(),
+        );
+        let engine = hosted(&spec);
+        let workers: Arc<[Arc<dyn Worker>]> =
+            (0..WORKERS).map(|i| ready_worker(&url(i), MODEL)).collect();
+        let members = PublishedList::new(workers);
+        (engine, members)
+    };
+    let ask = |tokens: u32, seed: u64| Asked {
+        admission: "batch",
+        model: MODEL,
+        band: -100,
+        part: Part {
+            tokens,
+            ..Part::default()
+        },
+        pools: FIRST,
+        seed,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: 0,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+
+    {
+        let (engine, members) = make_engine();
+        let place = |tokens: usize| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+        };
+        let mut partials: Vec<_> = (0..WORKERS)
+            .map(|_| place(70).expect("load worker to 70/100"))
+            .collect();
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        for _ in 0..WORKERS {
+            assert!(room.book(Part::default(), FIRST, None));
+        }
+        let t0 = Instant::now();
+        let Admitted::Held { id: l1, .. } = engine.tickets.admit(&ask(10, 1), &*room, &*doc, t0)
+        else {
+            panic!("must hold l1");
+        };
+        let Admitted::Held { id: l2, .. } = engine.tickets.admit(&ask(50, 2), &*room, &*doc, t0)
+        else {
+            panic!("must hold l2");
+        };
+        for _ in 0..WORKERS {
+            room.unbook_quiet(Part::default(), FIRST);
+        }
+        for partial in &mut partials {
+            partial.sent(Side::Single);
+        }
+        assert!(!engine.tickets.turned_for(l1, MODEL, FIRST));
+        assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), WORKERS);
+
+        let t_age = t0 + Duration::from_millis(500);
+        let Admitted::Held { id: a1, .. } = engine.tickets.admit(&ask(10, 3), &*room, &*doc, t_age)
+        else {
+            panic!("l1 fitting normally must admit a1");
+        };
+        assert_eq!(
+            engine.tickets.turn_is_aged(l1),
+            Some(false),
+            "10-token head fits normally and must not spend the interval bypass"
+        );
+        let Admitted::Held { id: a2, .. } = engine.tickets.admit(&ask(10, 4), &*room, &*doc, t_age)
+        else {
+            panic!("unspent interval bypass must still promote 50-token aged head l2 for a2");
+        };
+        assert_eq!(engine.tickets.turn_is_aged(l2), Some(true));
+        assert!(engine.tickets.give_up(l1, &*doc, t_age));
+        assert!(engine.tickets.give_up(l2, &*doc, t_age));
+        assert!(engine.tickets.give_up(a1, &*doc, t_age));
+        assert!(engine.tickets.give_up(a2, &*doc, t_age));
+        drop(partials);
+    }
+
+    {
+        let (engine, members) = make_engine();
+        let place = |tokens: usize| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+        };
+        let mut partials: Vec<_> = (0..WORKERS)
+            .map(|_| place(70).expect("load worker to 70/100"))
+            .collect();
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        for _ in 0..WORKERS {
+            assert!(room.book(Part::default(), FIRST, None));
+        }
+        let t0 = Instant::now();
+        let Admitted::Held { id: r1, .. } = engine.tickets.admit(&ask(10, 5), &*room, &*doc, t0)
+        else {
+            panic!("must hold r1");
+        };
+        let Admitted::Held { id: r2, .. } =
+            engine
+                .tickets
+                .admit(&ask(50, 6), &*room, &*doc, t0 + Duration::from_millis(1))
+        else {
+            panic!("must hold r2");
+        };
+        for _ in 0..WORKERS {
+            room.unbook_quiet(Part::default(), FIRST);
+        }
+        for partial in &mut partials {
+            partial.sent(Side::Single);
+        }
+        assert!(!engine.tickets.turned_for(r1, MODEL, FIRST));
+        assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), WORKERS);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        let t_race = t0 + Duration::from_millis(500);
+        let _hook = sizing_tests::on_drain_dirty(move || {
+            if !fired_hook.swap(true, Ordering::SeqCst) {
+                assert!(
+                    !engine.tickets.file_is_locked(),
+                    "Tickets::file must be unlocked during off-lock exact drain"
+                );
+                let hook_doc = engine.in_force();
+                assert!(engine.tickets.give_up(r1, &*hook_doc, t_race));
+            }
+        });
+        let Admitted::Held { id: r3, .. } =
+            engine.tickets.admit(&ask(10, 7), &*room, &*doc, t_race)
+        else {
+            panic!("r1 cancelled while unlocked must still admit r3");
+        };
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "off-lock drain hook must fire"
+        );
+        drop(_hook);
+        let p = Part {
+            tokens: 10,
+            ..Part::default()
+        };
+        assert!(
+            room.book(p, FIRST, Some(-100)) && room.book(p, FIRST, Some(-100)),
+            "unused off-lock booking must be released so both workers remain bookable"
+        );
+        room.unbook(p, FIRST);
+        room.unbook(p, FIRST);
+        assert!(engine.tickets.give_up(r2, &*doc, t_race));
+        assert!(engine.tickets.give_up(r3, &*doc, t_race));
+        drop(partials);
+    }
+
+    {
+        let (engine, members) = make_engine();
+        let place = |tokens: usize| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+        };
+        let mut partials: Vec<_> = (0..WORKERS)
+            .map(|_| place(70).expect("load worker to 70/100"))
+            .collect();
+        let doc = engine.in_force();
+        let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+        for _ in 0..WORKERS {
+            assert!(room.book(Part::default(), FIRST, None));
+        }
+        let t0 = Instant::now();
+        let Admitted::Held { id: s1, .. } = engine.tickets.admit(&ask(10, 8), &*room, &*doc, t0)
+        else {
+            panic!("must hold s1");
+        };
+        let Admitted::Held { id: s2, .. } = engine.tickets.admit(&ask(10, 9), &*room, &*doc, t0)
+        else {
+            panic!("must hold s2");
+        };
+        for _ in 0..WORKERS {
+            room.unbook_quiet(Part::default(), FIRST);
+        }
+        for partial in &mut partials {
+            partial.sent(Side::Single);
+        }
+        assert!(!engine.tickets.turned_for(s1, MODEL, FIRST));
+        assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), WORKERS);
+
+        let next_spec = queued(holding(stock("round_robin"), 2, exact_limits, 2), queues);
+        let reloaded = Arc::new(AtomicBool::new(false));
+        let reloaded_hook = Arc::clone(&reloaded);
+        let t_reload = t0 + Duration::from_millis(500);
+        let _hook = sizing_tests::on_drain_dirty(move || {
+            if !reloaded_hook.swap(true, Ordering::SeqCst) {
+                engine
+                    .apply(validated(&next_spec))
+                    .expect("reload generation 2");
+            }
+        });
+        let res = engine.tickets.admit(&ask(10, 10), &*room, &*doc, t_reload);
+        assert!(
+            matches!(res, Admitted::Passed { booked: None }),
+            "concurrent spec reload while unlocked must answer Passed(None), got {res:?}"
+        );
+        assert!(reloaded.load(Ordering::SeqCst));
+        drop(_hook);
+        let p = Part {
+            tokens: 10,
+            ..Part::default()
+        };
+        assert!(
+            room.book(p, FIRST, Some(-100)) && room.book(p, FIRST, Some(-100)),
+            "stale-room off-lock booking must be unbooked cleanly on reload race"
+        );
+        room.unbook(p, FIRST);
+        room.unbook(p, FIRST);
+        let new_doc = engine.in_force();
+        assert!(engine.tickets.give_up(s1, &*new_doc, t_reload));
+        assert!(engine.tickets.give_up(s2, &*new_doc, t_reload));
         drop(partials);
     }
 }

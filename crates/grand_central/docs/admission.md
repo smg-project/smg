@@ -993,7 +993,8 @@ Decision 57 gave the block these three parts.
 - **Once per queue per `starvation_threshold_ms`, a starved ticket** that finds capacity goes ahead of higher bands and arrivals.
   Where none does, or during cooldown, the order goes on without bypassing.
   Where a starved turn at an arrival leaves waiters in the order, `InProcess::run` or `Gateways::run` wakes that order off the request path.
-  Under `first-fit` and `best-fit` without a clean fit summary, an arrival leaves the starved ticket to that wake unless a full queue needs its bypass to free a slot.
+  Under `first-fit` and `best-fit` without a clean fit summary, an arrival leaves the starved ticket to that wake unless a full queue can hold it.
+  A full queue refreshes a dirty exact summary off the file lock to try normal fit first, and bypasses only when needed and allowed.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**

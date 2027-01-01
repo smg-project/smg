@@ -367,6 +367,8 @@ impl Sizing {
     pub(super) fn min_load(&self, level: usize, limits: &LoadLimits, pool: usize) -> f64 {
         self.try_min_load(level).unwrap_or_else(|| {
             self.drain_dirty(&mut self.inner.lock(), Some((limits, pool)));
+            #[cfg(test)]
+            tests::run_at_drain_dirty();
             f64::from_bits(self.min_load[level].load(SeqCst))
         })
     }

@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
-    Arc,
+use std::{
+    cell::RefCell,
+    sync::{
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
 };
 
 use parking_lot::ReentrantMutex;
@@ -173,6 +176,35 @@ pub(crate) fn summary_evals(limits: &LoadLimits, pool: usize) -> u64 {
 
 pub(crate) fn summary_levels(limits: &LoadLimits, pool: usize) -> usize {
     limits.sizing(pool).expect("sized pool").levels
+}
+
+thread_local! {
+    static AT_DRAIN_DIRTY: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_drain_dirty() {
+    let hook = AT_DRAIN_DIRTY.with(RefCell::take);
+    if let Some(mut step) = hook {
+        step();
+        AT_DRAIN_DIRTY.with(|cell| {
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(step);
+            }
+        });
+    }
+}
+
+pub(crate) struct DrainDirtyGuard;
+
+impl Drop for DrainDirtyGuard {
+    fn drop(&mut self) {
+        AT_DRAIN_DIRTY.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn on_drain_dirty(step: impl FnMut() + 'static) -> DrainDirtyGuard {
+    AT_DRAIN_DIRTY.with(|cell| *cell.borrow_mut() = Some(Box::new(step)));
+    DrainDirtyGuard
 }
 
 #[test]
