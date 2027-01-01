@@ -1,4 +1,0 @@
-pub use smg_test_harness as common;
-use smg_test_harness::scripted_worker;
-
-mod responses;

@@ -60,7 +60,8 @@ pub(super) fn restored_behind(
     now: Instant,
 ) -> u32 {
     let hand = open(store, GATEWAY);
-    release_unlisted(store, &hand, pages, states_all, || false);
+    let mut pages = pages.clone();
+    release_unlisted(store, &hand, &mut pages, states_all, || false);
     let steps = pages.steps();
     steps
         .map(|step| restore(store, &hand, |_, _| true, step, now))
@@ -397,10 +398,10 @@ fn a_replaced_sessions_pages_release_nothing_more() {
             on_file(&bed, id);
             dispatched(&bed.store, &hand, &a_dispatched(id), bed.now).expect("the frame reads");
         }
-        let pages = listed(vec![sent(3)]);
+        let mut pages = listed(vec![sent(3)]);
         let asked = Cell::new(0_u32);
         let replaced = || asked.replace(asked.get() + 1) >= releases;
-        release_unlisted(&bed.store, &hand, &pages, false, replaced);
+        release_unlisted(&bed.store, &hand, &mut pages, false, replaced);
         let left = [1, 2].map(|id| state(&bed.store, id));
         let standing = left.iter().filter(|found| found.is_some()).count();
         assert_eq!(standing, stand, "replaced behind {releases} release(s)");

@@ -65,6 +65,8 @@ pub struct Shared {
     /// Lock-free snapshot of `rows.written`, published on every mutation under `rows`.
     written_view: ArcSwap<FxHashMap<WorkerId, WrittenEntry>>,
     left: Condvar,
+    /// Each model's learned `(confirmed_main, width)`; tuple order ranks a confirmed main width
+    /// above any signal width, then the wider width.
     sizes: Mutex<HashMap<Arc<str>, (bool, u32)>>,
     /// Each row's [`Feed`] record. Taken alone, under `sizes` or under the rows' lock; while it is
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
@@ -306,13 +308,33 @@ struct Feed {
     /// The row's open feeds, this record's own among them; read and written under `feeds` only.
     open: AtomicU32,
     generation: u64,
-    /// Epoch and size last confirmed with [`KvAdapter::learn`], packed as `learn` stores them; `0`
-    /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
+    /// Packed `(valid=bit 63, confirmed_main=bit 62, epoch=bits 61..32, width=bits 31..0)` last
+    /// confirmed with [`KvAdapter::learn`]; `0` until then. Single-atomic reads skip `sizes`,
+    /// `feeds` and `tables` locks on steady-state stores without tearing.
     learned_size: AtomicU64,
-    /// Whether the last confirmed size came from a confirmed main store (`learned_size` Release
-    /// publishes this write).
-    learned_main: AtomicBool,
     has_other_ranks: AtomicBool,
+}
+
+const LEARNED_EPOCH_MASK: u32 = 0x3fff_ffff;
+const LEARNED_VALID_BIT: u32 = 1 << 31;
+const LEARNED_MAIN_BIT: u32 = 1 << 30;
+
+fn pack_learned_size(confirmed_main: bool, epoch: u32, width: u32) -> u64 {
+    let hi = LEARNED_VALID_BIT
+        + if confirmed_main { LEARNED_MAIN_BIT } else { 0 }
+        + (epoch & LEARNED_EPOCH_MASK);
+    (u64::from(hi) << 32) + u64::from(width)
+}
+
+fn unpack_learned_size(learned: u64) -> Option<(bool, u32, u32)> {
+    let hi = (learned >> 32) as u32;
+    if hi < LEARNED_VALID_BIT {
+        return None;
+    }
+    let rem = hi - LEARNED_VALID_BIT;
+    let main = rem >= LEARNED_MAIN_BIT;
+    let epoch = if main { rem - LEARNED_MAIN_BIT } else { rem };
+    Some((main, epoch, learned as u32))
 }
 
 impl KvAdapter {
@@ -644,7 +666,6 @@ impl KvAdapter {
             open: AtomicU32::new(open + 1),
             generation,
             learned_size: AtomicU64::new(0),
-            learned_main: AtomicBool::new(false),
             has_other_ranks: AtomicBool::new(has_other_ranks),
         };
         feeds.insert(row, Arc::new(feed));
@@ -686,9 +707,8 @@ impl KvAdapter {
         if last != Some(entry) {
             sizes.insert(Arc::clone(model), entry);
         }
-        feed.learned_main.store(confirmed_main, Ordering::Relaxed);
         feed.learned_size.store(
-            (1u64 << 63) | (u64::from(epoch & 0x7fff_ffff) << 32) | u64::from(word),
+            pack_learned_size(confirmed_main, epoch, word),
             Ordering::Release,
         );
         // Said with the lock let go: a subscriber's handler may name a size
@@ -815,14 +835,15 @@ impl KvAdapter {
                     }
                 }
                 if let Some((confirmed_main, width)) = record.filter(|_| stores) {
-                    let epoch = self.tables.block_sizes_epoch() & 0x7fff_ffff;
+                    let epoch = self.tables.block_sizes_epoch() & LEARNED_EPOCH_MASK;
                     let learned = feed.learned_size.load(Ordering::Acquire);
-                    let cached_epoch = ((learned >> 32) as u32) & 0x7fff_ffff;
-                    let cached_main = feed.learned_main.load(Ordering::Relaxed);
-                    if (learned >> 63) == 0
-                        || cached_epoch != epoch
-                        || (confirmed_main, width) > (cached_main, learned as u32)
-                    {
+                    let hit = unpack_learned_size(learned).is_some_and(
+                        |(cached_main, cached_epoch, cached_width)| {
+                            cached_epoch == epoch
+                                && (confirmed_main, width) <= (cached_main, cached_width)
+                        },
+                    );
+                    if !hit {
                         self.learn(id, feed, (confirmed_main, width));
                     }
                 }

@@ -136,9 +136,11 @@ pub fn apply_events<I: BlockIndex>(
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
     let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
+    worker_blocks.note_batch_main_groups(events);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
+    worker_blocks.discard_secondary_provisional();
     if hybrid && worker_blocks.groups.is_none() {
         let indexed = worker_blocks.blocks.len();
         if indexed > 0 {
@@ -290,7 +292,7 @@ fn apply_stored_as<I: BlockIndex>(
         worker_blocks.counters.tokenless_stores += 1;
         return;
     }
-    if worker_blocks.sub_block(worker_id, &stored.blocks, confirmed_main) {
+    if worker_blocks.sub_block(worker_id, &stored.blocks, confirmed_main, stored.group_idx) {
         return;
     }
 
@@ -973,6 +975,30 @@ impl GroupsShown {
     }
 }
 
+#[derive(Default)]
+struct GroupIdSet {
+    low: u64,
+    high: Option<Box<FxHashSet<u32>>>,
+}
+
+impl GroupIdSet {
+    fn insert(&mut self, group: u32) {
+        if group < 64 {
+            self.low |= 1u64 << group;
+        } else {
+            self.high.get_or_insert_with(Default::default).insert(group);
+        }
+    }
+
+    fn contains(&self, group: u32) -> bool {
+        if group < 64 {
+            (self.low & (1u64 << group)) != 0
+        } else {
+            self.high.as_ref().is_some_and(|set| set.contains(&group))
+        }
+    }
+}
+
 /// The engines do not deduplicate physical blocks, so copies are counted per tier and a removal
 /// evicts a block only when none remains; an indexed block without a `copies` entry is a single
 /// device copy.
@@ -982,9 +1008,11 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
+    confirmed_main_groups: GroupIdSet,
     /// 0 until a store names a width.
     block_of_record: i32,
     main_block_of_record: i32,
+    provisional_group: Option<u32>,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
     /// keeps the old width.
     record_before_clear: i32,
@@ -1007,11 +1035,39 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
         self.main_block_of_record = 0;
+        self.provisional_group = None;
     }
 
     fn reset_records(&mut self) {
         self.block_of_record = 0;
         self.main_block_of_record = 0;
+        self.provisional_group = None;
+    }
+
+    fn note_batch_main_groups(&mut self, events: &[KvCacheEvent]) {
+        for event in events {
+            if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
+                if !foreign(stored)
+                    && stored
+                        .kv_cache_spec_kind
+                        .as_deref()
+                        .is_some_and(|kind| MAIN_ATTENTION_KINDS.contains(&kind))
+                {
+                    if let Some(group) = stored.group_idx {
+                        self.confirmed_main_groups.insert(group);
+                    }
+                }
+            }
+        }
+    }
+
+    fn discard_secondary_provisional(&mut self) {
+        if self
+            .provisional_group
+            .is_some_and(|group| self.shown.knows_group(group) && !self.shown.is_main_signal(group))
+        {
+            self.reset_records();
+        }
     }
 
     /// Runs [`Self::index_emptied`] and takes the worker's group view anew from `indexer`, which
@@ -1044,17 +1100,20 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         (answer, blocks)
     }
 
-    /// The worker's block of record: tokens per block of the widest block its stores carried since
-    /// its last clear, and none until a store names a width.
+    /// Tokens per block of the widest tokenful indexed-tier store since the worker's last clear,
+    /// signal-to-main restart, or discarded secondary-group provisional width; `None` until such a
+    /// store names a width.
     pub fn block_of_record(&self) -> Option<u32> {
         u32::try_from(self.block_of_record)
             .ok()
             .filter(|&width| width > 0)
     }
 
-    /// Tokens per block of the widest confirmed main-group tokenful store since the worker's last
-    /// clear; `None` while only provisional window/state-only (`MainSignal`) or non-main stores
-    /// have been seen.
+    /// The block of record once a confirmed main store has reached the width check since the last
+    /// clear or restart: a narrower confirmed store on the same group promotes the width earlier
+    /// kind-less stores set for that group, whereas a provisional width from a different or
+    /// secondary group is discarded first. `None` while only provisional or non-main stores have
+    /// been seen.
     pub fn main_block_of_record(&self) -> Option<u32> {
         u32::try_from(self.main_block_of_record)
             .ok()
@@ -1073,13 +1132,16 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             .shown
             .admit(kind, group_idx, tokenful, locality, ownership)
         {
-            Admission::Main => {
-                if kind.is_none() && group_idx.is_some() && !self.shown.main_shown {
-                    Placement::MainSignal
-                } else {
+            Admission::Main => match (kind, group_idx) {
+                (Some(_), Some(group)) => {
+                    self.confirmed_main_groups.insert(group);
                     Placement::Main
                 }
-            }
+                (None, Some(group)) if !self.confirmed_main_groups.contains(group) => {
+                    Placement::MainSignal
+                }
+                _ => Placement::Main,
+            },
             Admission::MainSignal => {
                 self.counters.window_only_stores += 1;
                 Placement::MainSignal
@@ -1105,7 +1167,13 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
     }
 
-    fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock], confirmed_main: bool) -> bool {
+    fn sub_block(
+        &mut self,
+        worker_id: u32,
+        blocks: &[KvBlock],
+        confirmed_main: bool,
+        group_idx: Option<u32>,
+    ) -> bool {
         let Some(width) = blocks
             .first()
             .map(|block| block.block_size)
@@ -1113,6 +1181,13 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         else {
             return false;
         };
+        if confirmed_main
+            && self
+                .provisional_group
+                .is_some_and(|pg| group_idx != Some(pg))
+        {
+            self.reset_records();
+        }
         if self.record_before_clear > 0 {
             if width < self.record_before_clear {
                 warn!(
@@ -1126,11 +1201,23 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             }
             self.record_before_clear = 0;
         }
+        if !confirmed_main && self.main_block_of_record > 0 {
+            if width < self.block_of_record {
+                self.counters.sub_block_stores += 1;
+                self.counters.sub_block_blocks += blocks.len() as u64;
+                return true;
+            }
+            return false;
+        }
         if width > self.block_of_record {
             self.block_of_record = width;
+            if !confirmed_main {
+                self.provisional_group = group_idx;
+            }
         } else if width < self.block_of_record {
             if confirmed_main {
                 self.main_block_of_record = self.main_block_of_record.max(self.block_of_record);
+                self.provisional_group = None;
             }
             self.counters.sub_block_stores += 1;
             self.counters.sub_block_blocks += blocks.len() as u64;
@@ -1138,6 +1225,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         }
         if confirmed_main {
             self.main_block_of_record = self.main_block_of_record.max(width);
+            self.provisional_group = None;
         }
         false
     }

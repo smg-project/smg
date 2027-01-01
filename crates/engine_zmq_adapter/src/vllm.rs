@@ -11,6 +11,7 @@ use engine_zmq_client::{
     codec::{decode_value, dtype::ModelDtype, OpaqueValue},
     connector::EngineCoreStream,
     protocol::vllm::{
+        kv_transfer_json_has_remote_prefill,
         logprobs::TokenLogprob,
         multimodal::MmFeatures,
         output::{
@@ -912,24 +913,37 @@ pub(crate) fn kv_transfer_params(
     Ok(None)
 }
 
+/// Whether `req`'s sampling parameters can reuse pulled remote-prefill KV (`n <= 1` and no
+/// `prompt_logprobs`).
+pub fn allows_remote_prefill(req: &vllm::GenerateRequest) -> bool {
+    !req.sampling_params
+        .as_ref()
+        .is_some_and(|sp| sp.n > 1 || sp.prompt_logprobs.is_some())
+}
+
 /// The legacy typed host/port pair alone is no claim: vLLM's PD connectors pull only on
-/// `do_remote_prefill`, so an engine handed the pair alone computes the prompt itself.
-pub(crate) fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
-    if req.sampling_params.as_ref().map_or(1, |sp| sp.n) > 1 {
-        return false;
-    }
-    matches!(
-        kv_transfer_params(req),
-        Ok(Some(params)) if params.get("do_remote_prefill") == Some(&serde_json::Value::Bool(true))
-    )
+/// `do_remote_prefill`, and `n > 1` or `prompt_logprobs` computes the full prompt locally.
+pub fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
+    allows_remote_prefill(req)
+        && req
+            .kv_transfer_params_json
+            .as_deref()
+            .is_some_and(kv_transfer_json_has_remote_prefill)
 }
 
 const DO_REMOTE_PREFILL_CONNECTORS: [&str; 3] =
     ["NixlConnector", "MooncakeConnector", "MoRIIOConnector"];
 
-pub(crate) fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
+/// Whether `(kv_connector, kv_role)` is a disaggregated PD connector that pulls remote prefill KV.
+pub fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
     matches!(kv_role, "kv_consumer" | "kv_both")
         && DO_REMOTE_PREFILL_CONNECTORS.contains(&kv_connector)
+}
+
+/// Whether an engine can pull on `do_remote_prefill` (includes `MultiConnector` wrappers).
+pub fn may_pull_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
+    pulls_on_do_remote_prefill(kv_connector, kv_role)
+        || (kv_connector == "MultiConnector" && matches!(kv_role, "kv_consumer" | "kv_both"))
 }
 
 pub(crate) fn ec_transfer_params(
@@ -1232,11 +1246,13 @@ impl VocabBounds {
 
 /// The engine indexes the embedding table and logits with these ids, so one out-of-range id is a
 /// CUDA illegal-address fault that takes down every DP rank of the engine.
+/// `handoff_tail` loosens bounds only when `remote_prefill` ([`consumes_remote_prefill`]) holds.
 pub(crate) fn validate_token_ids(
     req: &vllm::GenerateRequest,
     embed_positions: &[Range<usize>],
     bounds: VocabBounds,
     handoff_tail: Option<NonZeroUsize>,
+    remote_prefill: bool,
 ) -> Result<(), String> {
     let sampling = req.sampling_params.as_ref();
     if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &req.input {
@@ -1244,7 +1260,7 @@ pub(crate) fn validate_token_ids(
         let scores_prompt = sampling.is_some_and(|sp| sp.prompt_logprobs.is_some());
         // A pulled prefix takes no embedding row; with `prompt_logprobs` vLLM skips the prefix
         // cache and computes the whole prompt locally, so the ordinary bounds hold.
-        let tail = handoff_tail.filter(|_| !scores_prompt && consumes_remote_prefill(req));
+        let tail = handoff_tail.filter(|_| remote_prefill && !scores_prompt);
         let text_bound = if tail.is_some() {
             bounds.outer
         } else {

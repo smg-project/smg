@@ -9,11 +9,11 @@ use smg_worker::{
 
 use super::{
     Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
-    LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
-    POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS,
-    REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL,
-    SPEC_FILE_DIFFERS, SPEC_FILE_FAULT, SPEC_GENERATION, START_TIME_SECONDS, STATE,
-    WORKER_HEALTH_CHECKS_TOTAL,
+    LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_COPIES_FAULTS_TOTAL, POLICY_FAULTS_HELP,
+    POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL,
+    REPLICATION_LAG_SECONDS, REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED,
+    SPEC_APPLY_TOTAL, SPEC_FILE_DIFFERS, SPEC_FILE_FAULT, SPEC_GENERATION, START_TIME_SECONDS,
+    STATE, WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -521,6 +521,7 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
             lifecycle_faults: 4,
             engine_faults: EngineFaults::default(),
         },
+        copies_faults: EngineFaults::default(),
         outside: [2, 5],
         list_unproven: false,
         shadows: None,
@@ -602,6 +603,73 @@ fn the_panics_the_stores_engine_held_render_by_kind_and_never_fall() {
     assert!(rendered.contains("smg_grand_central_lifecycle_faults_total 0"));
     let fault = "smg_grand_central_decide_no_decision_total{cause=\"fault\"} 0";
     assert!(rendered.contains(fault), "{rendered}");
+}
+
+#[test]
+fn the_panics_the_copies_engine_held_render_by_kind_and_never_fall() {
+    let metrics = Metrics::new();
+    let read_kind = |rendered: &str, family: &str| {
+        ["decision", "event", "upkeep"].map(|kind| {
+            let label = format!("kind=\"{kind}\"");
+            let series = line(rendered, family, &label).expect("the kind's series");
+            assert!(series.starts_with(&format!("{family}{{{label}}} ")));
+            series
+                .rsplit(' ')
+                .next()
+                .expect("the series' value")
+                .parse::<u64>()
+                .expect("a whole count")
+        })
+    };
+    let scrape = |live: [u64; 3], copies: [u64; 3]| {
+        let counts = Scraped {
+            store: StoreStats {
+                engine_faults: EngineFaults {
+                    decisions: live[0],
+                    events: live[1],
+                    upkeep: live[2],
+                },
+                ..StoreStats::default()
+            },
+            copies_faults: EngineFaults {
+                decisions: copies[0],
+                events: copies[1],
+                upkeep: copies[2],
+            },
+            ..Scraped::default()
+        };
+        let rendered = metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            || counts,
+        );
+        assert_eq!(POLICY_COPIES_FAULTS_TOTAL, "smg_policy_copies_faults_total");
+        assert!(rendered.contains("# HELP smg_policy_copies_faults_total "));
+        assert!(rendered.contains("# TYPE smg_policy_copies_faults_total counter"));
+        (
+            read_kind(&rendered, POLICY_FAULTS_TOTAL),
+            read_kind(&rendered, POLICY_COPIES_FAULTS_TOTAL),
+        )
+    };
+    assert_eq!(scrape([0, 0, 0], [0, 0, 0]), ([0, 0, 0], [0, 0, 0]));
+    assert_eq!(scrape([0, 0, 0], [1, 2, 3]), ([0, 0, 0], [1, 2, 3]));
+    assert_eq!(
+        scrape([0, 0, 0], [1, 2, 3]),
+        ([0, 0, 0], [1, 2, 3]),
+        "a second scrape adds nothing"
+    );
+    assert_eq!(scrape([0, 0, 0], [4, 2, 5]), ([0, 0, 0], [4, 2, 5]));
+    assert_eq!(
+        scrape([0, 0, 0], [0, 0, 0]),
+        ([0, 0, 0], [4, 2, 5]),
+        "absolute counter never drops"
+    );
+    assert_eq!(
+        scrape([7, 8, 9], [4, 2, 5]),
+        ([7, 8, 9], [4, 2, 5]),
+        "live and copies series stay isolated"
+    );
 }
 
 #[test]

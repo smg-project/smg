@@ -890,19 +890,29 @@ fn main_block_size_supersedes_wider_signal_width_through_fast_path() {
     );
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 
-    // Confirm `learned_size`/`learned_main` cache `(valid=1, main=1, epoch, width=16)` and the
+    // Confirm single-atomic `learned_size` packs `(valid=1, main=1, epoch, width=16)` and the
     // fast path skips `learn` on steady-state main/signal stores without taking `sizes`.
     assert_eq!(
         sink.admit(f.row, 0, facts(6), &narrow_main(6)),
         BatchOutcome::Applied
     );
-    let epoch = f.tables.block_sizes_epoch() & 0x7fff_ffff;
+    let epoch = f.tables.block_sizes_epoch() & LEARNED_EPOCH_MASK;
     let feed = Arc::clone(sink.feeds.lock().get(&f.row).expect("open feed"));
     let learned = feed.learned_size.load(Ordering::Acquire);
-    assert_eq!(learned >> 63, 1);
-    assert!(feed.learned_main.load(Ordering::Relaxed));
-    assert_eq!(((learned >> 32) as u32) & 0x7fff_ffff, epoch);
-    assert_eq!(learned as u32, 16);
+    assert_eq!(unpack_learned_size(learned), Some((true, epoch, 16)));
+    assert_eq!(unpack_learned_size(0), None);
+    assert_eq!(
+        unpack_learned_size(pack_learned_size(false, 0, 16)),
+        Some((false, 0, 16))
+    );
+    assert_eq!(
+        unpack_learned_size(pack_learned_size(true, 0, 32)),
+        Some((true, 0, 32))
+    );
+    assert_eq!(
+        unpack_learned_size(pack_learned_size(true, LEARNED_EPOCH_MASK + 5, 64)),
+        Some((true, 4, 64))
+    );
 
     sink.sizes.lock().insert(Arc::from(MODEL), (true, 999));
     assert_eq!(

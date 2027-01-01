@@ -698,14 +698,39 @@ fn non_indexed_wider_stores_do_not_override_main_block_size() {
 #[test]
 fn main_store_forms_all_learn_block_size() {
     let prompt: Vec<u32> = (1..=32).collect();
-    let cases: [(&str, Option<u32>, Option<&str>); 5] = [
-        ("single-group (None, None)", None, None),
-        ("grouped kind-less main (Some(0), None)", Some(0), None),
-        ("full_attention", Some(0), Some("full_attention")),
-        ("mla_attention", Some(0), Some("mla_attention")),
-        ("sink_full_attention", Some(0), Some("sink_full_attention")),
+    let cases: [(&str, Option<u32>, Option<&str>, BlockSizeSource); 5] = [
+        (
+            "single-group (None, None)",
+            None,
+            None,
+            BlockSizeSource::Main,
+        ),
+        (
+            "grouped kind-less, provisional (Some(0), None)",
+            Some(0),
+            None,
+            BlockSizeSource::Signal,
+        ),
+        (
+            "full_attention",
+            Some(0),
+            Some("full_attention"),
+            BlockSizeSource::Main,
+        ),
+        (
+            "mla_attention",
+            Some(0),
+            Some("mla_attention"),
+            BlockSizeSource::Main,
+        ),
+        (
+            "sink_full_attention",
+            Some(0),
+            Some("sink_full_attention"),
+            BlockSizeSource::Main,
+        ),
     ];
-    for (name, group_idx, kind) in cases {
+    for (name, group_idx, kind, expected_source) in cases {
         let Harness {
             monitor,
             policy,
@@ -728,9 +753,12 @@ fn main_store_forms_all_learn_block_size() {
             )],
         );
         assert_eq!(
-            monitor.block_size(UNKNOWN_MODEL_ID),
-            Some(MAIN_WIDTH),
-            "{name} must learn main block_size"
+            monitor.block_sizes.get(UNKNOWN_MODEL_ID).map(|e| *e),
+            Some(KvBlockSize {
+                tokens: MAIN_WIDTH,
+                source: expected_source,
+            }),
+            "{name} must record expected block_size and source"
         );
         assert_eq!(
             route(&policy, &workers, &prompt),
@@ -955,4 +983,271 @@ fn kindless_first_grouped_store_does_not_pin_window_only_model_to_partial_width(
         BatchOutcome::Applied
     );
     assert_eq!(sink.block_size("m"), Some(WIDE_WIDTH as u32));
+}
+
+#[test]
+fn other_rank_kindless_wide_plus_partial_main_in_same_group_preserves_wide_main() {
+    let prompt_16: Vec<u32> = (1..=16).collect();
+    let prompt_32: Vec<u32> = (1..=32).collect();
+
+    // Exact parity check: an `other_rank` batch with a kind-less 32-token store followed by a
+    // 16-token `full_attention` store on the SAME group 0 must record Main(32), matching an
+    // attached rank.
+    let block_sizes = Arc::new(DashMap::new());
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::clone(&block_sizes)));
+    let row = sink
+        .open(Arc::clone(&index), "m", W1_URL, Some(1), None)
+        .expect("intern rank 1");
+    let same_group_batch = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![
+            store_event(Some(2), None, None, WIDE_WIDTH, &[1], Some(&prompt_32)),
+            store_event(
+                Some(2),
+                Some("full_attention"),
+                None,
+                MAIN_WIDTH,
+                &[2],
+                Some(&prompt_16),
+            ),
+            store_event(
+                Some(2),
+                Some("full_attention"),
+                None,
+                MAIN_WIDTH,
+                &[3],
+                Some(&prompt_16),
+            ),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink.admit(
+            row.id,
+            batch_rank(&same_group_batch).unwrap(),
+            batch_facts(&same_group_batch),
+            &same_group_batch
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        block_sizes.get("m").map(|e| *e),
+        Some(KvBlockSize {
+            tokens: WIDE_WIDTH,
+            source: BlockSizeSource::Main,
+        }),
+        "other_rank batch confirming group 0 must keep wide 32-token Main width"
+    );
+
+    // Secondary group 1 kind-less 32 + sliding_window 32 + group 0 full_attention 16 must yield
+    // Main(16), not Main(32).
+    let block_sizes2 = Arc::new(DashMap::new());
+    let index2 = Arc::new(KvIndex::chain());
+    let sink2 = Arc::new(IndexSink::new(Arc::clone(&block_sizes2)));
+    let row2 = sink2
+        .open(Arc::clone(&index2), "m2", W1_URL, Some(1), None)
+        .expect("intern rank 1");
+    let secondary_batch = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![
+            store_event(Some(1), None, None, WIDE_WIDTH, &[10], Some(&prompt_32)),
+            wide_group_store(1, "sliding_window", Some(64), &[11], Some(&prompt_32)),
+            store_event(
+                Some(0),
+                Some("full_attention"),
+                None,
+                MAIN_WIDTH,
+                &[12],
+                Some(&prompt_16),
+            ),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink2.admit(
+            row2.id,
+            batch_rank(&secondary_batch).unwrap(),
+            batch_facts(&secondary_batch),
+            &secondary_batch
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        block_sizes2.get("m2").map(|e| *e),
+        Some(KvBlockSize {
+            tokens: MAIN_WIDTH,
+            source: BlockSizeSource::Main,
+        }),
+        "other_rank batch with secondary group 1 must record Main(16)"
+    );
+
+    // Unclassified kind-less group 1 (32) + confirmed main group 0 (16) without a sliding_window
+    // declaration yet: group 1 stays Signal(32) and group 0's Main(16) supersedes it.
+    let block_sizes3 = Arc::new(DashMap::new());
+    let index3 = Arc::new(KvIndex::chain());
+    let sink3 = Arc::new(IndexSink::new(Arc::clone(&block_sizes3)));
+    let row3 = sink3
+        .open(Arc::clone(&index3), "m3", W1_URL, Some(1), None)
+        .expect("intern rank 1");
+    let diff_group_batch = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![
+            store_event(Some(1), None, None, WIDE_WIDTH, &[20], Some(&prompt_32)),
+            store_event(
+                Some(0),
+                Some("full_attention"),
+                None,
+                MAIN_WIDTH,
+                &[21],
+                Some(&prompt_16),
+            ),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink3.admit(
+            row3.id,
+            batch_rank(&diff_group_batch).unwrap(),
+            batch_facts(&diff_group_batch),
+            &diff_group_batch
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        block_sizes3.get("m3").map(|e| *e),
+        Some(KvBlockSize {
+            tokens: MAIN_WIDTH,
+            source: BlockSizeSource::Main,
+        }),
+        "kind-less store for unconfirmed group 1 must stay Signal and be superseded by group 0 Main(16)"
+    );
+
+    // Attached-rank parity on the exact same `diff_group_batch`: attached rank must also record
+    // Main(16) and route 16-token prompts to w1.
+    let Harness {
+        monitor: att_monitor,
+        policy: att_policy,
+        workers: att_workers,
+        feed: att_feed,
+        id: att_id,
+        ..
+    } = setup();
+    admit(
+        &att_feed,
+        att_id,
+        1,
+        vec![
+            store_event(Some(1), None, None, WIDE_WIDTH, &[20], Some(&prompt_32)),
+            store_event(
+                Some(0),
+                Some("full_attention"),
+                None,
+                MAIN_WIDTH,
+                &[21],
+                Some(&prompt_16),
+            ),
+        ],
+    );
+    assert_eq!(
+        att_monitor.block_sizes.get(UNKNOWN_MODEL_ID).map(|e| *e),
+        Some(KvBlockSize {
+            tokens: MAIN_WIDTH,
+            source: BlockSizeSource::Main,
+        }),
+        "attached rank must match other_rank Main(16) on diff_group_batch"
+    );
+    assert_eq!(route(&att_policy, &att_workers, &prompt_16), 0);
+
+    // Overflow main group ID (>= 64) on `other_rank` + `MainAndGroup` Signal parity.
+    let block_sizes4 = Arc::new(DashMap::new());
+    let index4 = Arc::new(KvIndex::chain());
+    let sink4 = Arc::new(IndexSink::new(Arc::clone(&block_sizes4)));
+    let row4 = sink4
+        .open(Arc::clone(&index4), "m4", W1_URL, Some(1), None)
+        .expect("intern rank 1");
+    let overflow_group_batch = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![
+            store_event(Some(64), None, None, WIDE_WIDTH, &[30], Some(&prompt_32)),
+            store_event(
+                Some(64),
+                Some("full_attention"),
+                None,
+                MAIN_WIDTH,
+                &[31],
+                Some(&prompt_16),
+            ),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink4.admit(
+            row4.id,
+            batch_rank(&overflow_group_batch).unwrap(),
+            batch_facts(&overflow_group_batch),
+            &overflow_group_batch
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        block_sizes4.get("m4").map(|e| *e),
+        Some(KvBlockSize {
+            tokens: WIDE_WIDTH,
+            source: BlockSizeSource::Main,
+        }),
+        "overflow group ID 64 must match confirmed main in other_rank batch"
+    );
+
+    let block_sizes5 = Arc::new(DashMap::new());
+    let index5 = Arc::new(KvIndex::chain());
+    let sink5 = Arc::new(IndexSink::new(Arc::clone(&block_sizes5)));
+    let row5 = sink5
+        .open(Arc::clone(&index5), "m5", W1_URL, Some(1), None)
+        .expect("intern rank 1");
+    let main_and_group_batch = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![
+            store_event(
+                Some(0),
+                Some("sliding_window"),
+                Some(64),
+                MAIN_WIDTH,
+                &[40],
+                Some(&prompt_16),
+            ),
+            store_event(
+                Some(0),
+                Some("sliding_window"),
+                Some(64),
+                MAIN_WIDTH,
+                &[41],
+                None,
+            ),
+            store_event(Some(0), None, None, WIDE_WIDTH, &[42], Some(&prompt_32)),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink5.admit(
+            row5.id,
+            batch_rank(&main_and_group_batch).unwrap(),
+            batch_facts(&main_and_group_batch),
+            &main_and_group_batch
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        block_sizes5.get("m5").map(|e| *e),
+        Some(KvBlockSize {
+            tokens: WIDE_WIDTH,
+            source: BlockSizeSource::Signal,
+        }),
+        "MainAndGroup kind-less 32-token store on other_rank must record Signal(32)"
+    );
 }

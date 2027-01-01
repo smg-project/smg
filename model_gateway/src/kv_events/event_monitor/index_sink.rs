@@ -10,7 +10,7 @@ use std::{
 use dashmap::DashMap;
 use kv_index::WorkerIdExhausted;
 use parking_lot::Mutex;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use smg_grand_central::engine::{CacheIndex, PeerGroup};
 use smg_grpc_client::common_proto::{kv_cache_event, KvBlocksStored, KvEventBatch};
 use smg_worker::{
@@ -178,27 +178,52 @@ fn supersedes(next: KvBlockSize, current: KvBlockSize) -> bool {
     (next.source, next.tokens) > (current.source, current.tokens)
 }
 
-/// Stateless per-store classification used only for unindexed `other_rank` batches that have no
+#[derive(Default)]
+struct MainGroups {
+    low: u64,
+    high: Option<FxHashSet<u32>>,
+}
+
+impl MainGroups {
+    fn insert(&mut self, group: u32) {
+        if group < 64 {
+            self.low |= 1u64 << group;
+        } else {
+            self.high.get_or_insert_with(Default::default).insert(group);
+        }
+    }
+
+    fn contains(&self, group: u32) -> bool {
+        if group < 64 {
+            (self.low & (1u64 << group)) != 0
+        } else {
+            self.high.as_ref().is_some_and(|set| set.contains(&group))
+        }
+    }
+}
+
+/// Batch-level classification used only for unindexed `other_rank` batches that have no
 /// `WorkerIndexState` on this row; indexed batches read directly from `WorkerIndexState`.
-fn batch_store_source(stored: &KvBlocksStored) -> Option<BlockSizeSource> {
+fn batch_store_source(
+    shown: &mut GroupsShown,
+    stored: &KvBlocksStored,
+    confirmed_main: &MainGroups,
+) -> Option<BlockSizeSource> {
     if !tokenful(stored) || stored_tier(stored).is_none() {
         return None;
     }
-    match GroupsShown::default().admit(
+    match shown.admit(
         stored.kv_cache_spec_kind.as_deref(),
         stored.group_idx,
         true,
         stored.locality,
         stored.ownership.as_deref(),
     ) {
-        Admission::Main => {
-            if stored.kv_cache_spec_kind.is_none() && stored.group_idx.is_some() {
-                Some(BlockSizeSource::Signal)
-            } else {
-                Some(BlockSizeSource::Main)
-            }
-        }
-        Admission::MainSignal => Some(BlockSizeSource::Signal),
+        Admission::Main => match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
+            (None, Some(group)) if !confirmed_main.contains(group) => Some(BlockSizeSource::Signal),
+            _ => Some(BlockSizeSource::Main),
+        },
+        Admission::MainSignal | Admission::MainAndGroup(_) => Some(BlockSizeSource::Signal),
         _ => None,
     }
 }
@@ -257,6 +282,28 @@ impl KvEventMonitor {
         model_id: &str,
         batch: &KvEventBatch,
     ) {
+        let mut shown = GroupsShown::default();
+        shown.show_batch(&batch.events);
+        let mut confirmed_main = MainGroups::default();
+        for event in &batch.events {
+            let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+                continue;
+            };
+            if let (Some(kind), Some(group)) =
+                (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+            {
+                if GroupsShown::default().admit(
+                    Some(kind),
+                    Some(group),
+                    true,
+                    stored.locality,
+                    stored.ownership.as_deref(),
+                ) == Admission::Main
+                {
+                    confirmed_main.insert(group);
+                }
+            }
+        }
         for event in &batch.events {
             let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
                 continue;
@@ -264,7 +311,7 @@ impl KvEventMonitor {
             let Some(width) = store_width(stored) else {
                 continue;
             };
-            let Some(source) = batch_store_source(stored) else {
+            let Some(source) = batch_store_source(&mut shown, stored, &confirmed_main) else {
                 continue;
             };
             Self::record_block_size(block_sizes, model_id, width, source);

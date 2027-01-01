@@ -56,7 +56,7 @@ impl VllmEngine for VllmEngineService {
         &self,
         _request: Request<vllm::HealthCheckRequest>,
     ) -> Result<Response<vllm::HealthCheckResponse>, Status> {
-        Ok(Response::new(info::health_check(&self.state)))
+        Ok(Response::new(info::health_check(&self.state).await))
     }
 
     async fn flush_cache(

@@ -2701,7 +2701,7 @@ fn kindless_unclassified_grouped_store_stays_provisional_and_preserves_width_on_
     let narrow: Vec<u32> = (0..16).collect();
     let wide: Vec<u32> = (0..32).collect();
 
-    // Case 1 (LDmCp): kind-less 16-token store on unlearned group 1 stays provisional so a later
+    // Case 1: kind-less 16-token store on unlearned group 1 stays provisional so a later
     // 32-token `sliding_window` store for that group raises `block_of_record` to 32 without pinning
     // `main_block_of_record` at 16.
     let w1 = indexer.intern_worker("http://w1-kindless:8000").unwrap();
@@ -2751,4 +2751,310 @@ fn kindless_unclassified_grouped_store_stays_provisional_and_preserves_width_on_
     );
     assert_eq!(wb2.block_of_record(), Some(32));
     assert_eq!(wb2.main_block_of_record(), Some(32));
+}
+
+#[test]
+fn secondary_group_provisional_width_is_discarded_when_main_or_secondary_is_identified() {
+    let indexer = KvIndex::chain();
+    let narrow: Vec<u32> = (0..16).collect();
+    let wide: Vec<u32> = (0..32).collect();
+
+    // Batch 1: kind-less 32-token store for secondary group 1.
+    // Batch 2: group 1 declared `sliding_window` (32) + group 0 declared 16-token `full_attention`.
+    let w1 = indexer.intern_worker("http://w1-sec-prov:8000").unwrap();
+    let mut wb1 = WorkerIndexState::default();
+    apply_events(
+        &[typed_store(Some(1), None, 300, 32, &wide)],
+        w1,
+        &indexer,
+        &mut wb1,
+    );
+    assert_eq!(wb1.block_of_record(), Some(32));
+    assert_eq!(wb1.main_block_of_record(), None);
+
+    apply_events(
+        &[
+            typed_store(Some(1), Some("sliding_window"), 301, 32, &wide),
+            typed_store(Some(0), Some("full_attention"), 302, 16, &narrow),
+        ],
+        w1,
+        &indexer,
+        &mut wb1,
+    );
+    assert_eq!(wb1.block_of_record(), Some(16));
+    assert_eq!(wb1.main_block_of_record(), Some(16));
+    assert_eq!(wb1.counters.sub_block_stores, 0);
+    assert!(
+        wb1.blocks.contains_key(SequenceHash(302)),
+        "16-token main block must be indexed, not dropped as sub-block"
+    );
+
+    // Same when batch 2 carries only group 0's 16-token `full_attention` store (group 1's kind
+    // arrives later): provisional width from group 1 cannot promote onto group 0.
+    let w2 = indexer.intern_worker("http://w2-diff-group:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[typed_store(Some(1), None, 400, 32, &wide)],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    apply_events(
+        &[typed_store(
+            Some(0),
+            Some("full_attention"),
+            401,
+            16,
+            &narrow,
+        )],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(wb2.block_of_record(), Some(16));
+    assert_eq!(wb2.main_block_of_record(), Some(16));
+    assert_eq!(wb2.counters.sub_block_stores, 0);
+    assert!(wb2.blocks.contains_key(SequenceHash(401)));
+
+    // Same when batch 2 only identifies group 1 as a non-main secondary (tokenless) before main
+    // arrives in batch 3.
+    let w3 = indexer.intern_worker("http://w3-sec-only:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    apply_events(
+        &[typed_store(Some(1), None, 500, 32, &wide)],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    apply_events(
+        &[typed_store(Some(1), Some("sliding_window"), 501, 32, &[])],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.block_of_record(), None);
+    assert_eq!(wb3.main_block_of_record(), None);
+}
+
+#[test]
+fn per_group_main_confirmation_isolates_unconfirmed_kindless_groups_and_preserves_main_and_group() {
+    let indexer = KvIndex::chain();
+    let narrow: Vec<u32> = (0..16).collect();
+    let wide: Vec<u32> = (0..32).collect();
+
+    // Single batch with kind-less group 1 (32) + full_attention group 0 (16).
+    let w1 = indexer.intern_worker("http://w1-diff-batch:8000").unwrap();
+    let mut wb1 = WorkerIndexState::default();
+    apply_events(
+        &[
+            typed_store(Some(1), None, 600, 32, &wide),
+            typed_store(Some(0), Some("full_attention"), 601, 16, &narrow),
+        ],
+        w1,
+        &indexer,
+        &mut wb1,
+    );
+    assert_eq!(wb1.block_of_record(), Some(16));
+    assert_eq!(wb1.main_block_of_record(), Some(16));
+    assert_eq!(wb1.counters.sub_block_stores, 0);
+    assert!(wb1.blocks.contains_key(SequenceHash(601)));
+
+    // Two batches where batch 2 repeats kind-less group 1 alongside first main.
+    let w2 = indexer.intern_worker("http://w2-rep-kl:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[typed_store(Some(1), None, 610, 32, &wide)],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    apply_events(
+        &[
+            typed_store(Some(1), None, 611, 32, &wide),
+            typed_store(Some(0), Some("full_attention"), 612, 16, &narrow),
+        ],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(wb2.block_of_record(), Some(16));
+    assert_eq!(wb2.main_block_of_record(), Some(16));
+    assert_eq!(wb2.counters.sub_block_stores, 0);
+    assert!(wb2.blocks.contains_key(SequenceHash(612)));
+
+    // Post-main kind-less wider store on unlearned secondary group 1 must not raise
+    // `block_of_record` or `main_block_of_record`, and a narrower kind-less store counts sub-block.
+    let w3 = indexer.intern_worker("http://w3-post-main:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    apply_events(
+        &[typed_store(
+            Some(0),
+            Some("full_attention"),
+            620,
+            16,
+            &narrow,
+        )],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    apply_events(
+        &[typed_store(Some(1), None, 621, 32, &wide)],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.block_of_record(), Some(16));
+    assert_eq!(wb3.main_block_of_record(), Some(16));
+    apply_events(
+        &[typed_store(
+            Some(0),
+            Some("full_attention"),
+            622,
+            16,
+            &narrow,
+        )],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.counters.sub_block_stores, 0);
+    assert!(wb3.blocks.contains_key(SequenceHash(622)));
+    apply_events(
+        &[typed_store(Some(1), None, 623, 8, &narrow[..8])],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.counters.sub_block_stores, 1);
+    assert_eq!(wb3.counters.sub_block_blocks, 1);
+
+    // Same-group parity (including non-zero and overflow group IDs): kind-less 32 + partial 16
+    // full_attention on the same group confirms Main(32), and a subsequent kind-less 32 stays Main.
+    for group in [0u32, 2u32, 64u32] {
+        let w = indexer
+            .intern_worker(&format!("http://w-same-{group}:8000"))
+            .unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(
+            &[
+                typed_store(Some(group), None, 630 + i64::from(group), 32, &wide),
+                typed_store(
+                    Some(group),
+                    Some("full_attention"),
+                    631 + i64::from(group),
+                    16,
+                    &narrow,
+                ),
+            ],
+            w,
+            &indexer,
+            &mut wb,
+        );
+        assert_eq!(wb.block_of_record(), Some(32));
+        assert_eq!(wb.main_block_of_record(), Some(32));
+        assert_eq!(wb.counters.sub_block_stores, 1);
+
+        // Verify repeated insert kept the bit set (not XORed away) after clear.
+        apply_cleared(w, &indexer, &mut wb);
+        apply_events(
+            &[typed_store(
+                Some(group),
+                None,
+                730 + i64::from(group),
+                32,
+                &wide,
+            )],
+            w,
+            &indexer,
+            &mut wb,
+        );
+        assert_eq!(wb.main_block_of_record(), Some(32));
+    }
+
+    // Remote and foreign-owner full_attention must not confirm a main group.
+    let w_rem = indexer.intern_worker("http://w-rem:8000").unwrap();
+    let mut wb_rem = WorkerIndexState::default();
+    let mut remote_main = typed_store(Some(0), Some("full_attention"), 640, 16, &narrow);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut remote_main.data {
+        s.locality = Some(KvCacheLocality::Remote as i32);
+    }
+    let mut foreign_main = typed_store(Some(0), Some("full_attention"), 642, 16, &narrow);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut foreign_main.data {
+        s.ownership = Some("kvcr".to_owned());
+    }
+    apply_events(
+        &[
+            remote_main,
+            foreign_main,
+            typed_store(Some(0), None, 641, 32, &wide),
+        ],
+        w_rem,
+        &indexer,
+        &mut wb_rem,
+    );
+    assert_eq!(wb_rem.block_of_record(), Some(32));
+    assert_eq!(wb_rem.main_block_of_record(), None);
+
+    // Active window-only `MainSignal` group entering `MainAndGroup` (tokenless store on the same
+    // group) must preserve `block_of_record == 32` and reject 16-token partial stores.
+    let w4 = indexer
+        .intern_worker("http://w4-main-and-grp:8000")
+        .unwrap();
+    let mut wb4 = WorkerIndexState::default();
+    apply_events(
+        &[typed_store(Some(0), Some("sliding_window"), 650, 32, &wide)],
+        w4,
+        &indexer,
+        &mut wb4,
+    );
+    assert_eq!(wb4.block_of_record(), Some(32));
+    assert_eq!(wb4.main_block_of_record(), None);
+
+    apply_events(
+        &[
+            typed_store(Some(0), Some("sliding_window"), 651, 32, &[]),
+            typed_store(Some(0), Some("sliding_window"), 652, 16, &narrow),
+        ],
+        w4,
+        &indexer,
+        &mut wb4,
+    );
+    assert_eq!(wb4.block_of_record(), Some(32));
+    assert_eq!(wb4.main_block_of_record(), None);
+    assert_eq!(wb4.counters.sub_block_stores, 1);
+    assert!(!wb4.blocks.contains_key(SequenceHash(652)));
+
+    // Tokenless `full_attention` later in the same batch still confirms group 2 ahead of an
+    // earlier kind-less tokenful store on group 2 via batch pre-scan.
+    let w5 = indexer.intern_worker("http://w5-prescan:8000").unwrap();
+    let mut wb5 = WorkerIndexState::default();
+    apply_events(
+        &[
+            typed_store(Some(2), None, 660, 32, &wide),
+            typed_store(Some(2), Some("full_attention"), 661, 16, &[]),
+        ],
+        w5,
+        &indexer,
+        &mut wb5,
+    );
+    assert_eq!(wb5.block_of_record(), Some(32));
+    assert_eq!(wb5.main_block_of_record(), Some(32));
+
+    // Direct `apply_event` (bypassing `apply_events`) also records confirmed main group IDs.
+    let w6 = indexer.intern_worker("http://w6-direct:8000").unwrap();
+    let mut wb6 = WorkerIndexState::default();
+    apply_event(
+        &typed_store(Some(0), Some("full_attention"), 670, 16, &narrow),
+        w6,
+        &indexer,
+        &mut wb6,
+    );
+    apply_event(
+        &typed_store(Some(0), None, 671, 32, &wide),
+        w6,
+        &indexer,
+        &mut wb6,
+    );
+    assert_eq!(wb6.main_block_of_record(), Some(32));
 }
