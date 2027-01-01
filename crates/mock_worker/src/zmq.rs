@@ -12031,6 +12031,149 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct CapturedRankErrors(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedRankErrors {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedRankErrors {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
+                .trim()
+                .to_string()
+        }
+    }
+
+    fn with_captured_errors<F: Future>(
+        fut: F,
+    ) -> (impl Future<Output = F::Output>, CapturedRankErrors) {
+        use tracing::instrument::WithSubscriber as _;
+
+        // Keep one ERROR-level dispatcher alive for the process so tracing-core does not cache
+        // Interest::never() when an unsubscribed parallel test hits a callsite first.
+        static KEEP_CALLSITES_ENABLED: OnceLock<tracing::Dispatch> = OnceLock::new();
+        KEEP_CALLSITES_ENABLED.get_or_init(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
+
+        let captured = CapturedRankErrors::default();
+        let writer = captured.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        (fut.with_subscriber(dispatch), captured)
+    }
+
+    async fn handshake_watching_rank<T: std::fmt::Debug, U, E: std::fmt::Debug>(
+        rank: &mut tokio::task::JoinHandle<T>,
+        errors: &CapturedRankErrors,
+        handshake: impl Future<Output = Result<U, E>>,
+        label: &str,
+    ) -> Result<U, String> {
+        handshake_watching_ranks(
+            std::slice::from_mut(rank),
+            std::slice::from_ref(errors),
+            handshake,
+            label,
+        )
+        .await
+    }
+
+    async fn handshake_watching_ranks<T: std::fmt::Debug, U, E: std::fmt::Debug>(
+        ranks: &mut [tokio::task::JoinHandle<T>],
+        errors: &[CapturedRankErrors],
+        handshake: impl Future<Output = Result<U, E>>,
+        label: &str,
+    ) -> Result<U, String> {
+        tokio::select! {
+            (res, idx, _) = futures::future::select_all(ranks.iter_mut()) => {
+                let logged = errors.get(idx).map(CapturedRankErrors::text).unwrap_or_default();
+                let detail = if logged.is_empty() {
+                    format!("{res:?}")
+                } else {
+                    format!("{res:?}; rank errors: {logged}")
+                };
+                Err(format!("{label}: rank {idx} exited before handshake ({detail})"))
+            }
+            connected = handshake => connected.map_err(|e| format!("{label}: {e:?}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_watching_rank_fails_immediately_with_rank_error_when_kv_bind_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (hs, input, output) = (
+            format!("ipc://{}", dir.path().join("hs.sock").display()),
+            format!("ipc://{}", dir.path().join("in.sock").display()),
+            format!("ipc://{}", dir.path().join("out.sock").display()),
+        );
+        let occupied_port = kv_zmq::alloc_non_ephemeral_port(1);
+        let _occupied =
+            std::net::TcpListener::bind(("127.0.0.1", occupied_port)).expect("occupy kv port");
+        let cfg = Config {
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(occupied_port),
+            kv_events_replay: false,
+            ..test_config()
+        };
+        let (fut, errs) =
+            with_captured_errors(serve_until(Arc::new(cfg), hs.clone(), 0, pending()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test awaits the rank task exiting on bind failure"
+        )]
+        let mut rank = tokio::spawn(fut);
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            handshake_watching_rank(
+                &mut rank,
+                &errs,
+                connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10)),
+                "bind collision",
+            ),
+        )
+        .await
+        .expect("rank exit must fail immediately without waiting for the 10 s HELLO timeout")
+        .err()
+        .expect("colliding KV port must fail handshake");
+        assert!(err.contains("exited before handshake"), "{err}");
+        assert!(
+            err.contains("kv-events publisher failed to bind"),
+            "missing rank bind error in message: {err}"
+        );
+        assert!(
+            err.contains(&format!("tcp://127.0.0.1:{occupied_port}")),
+            "missing bound address in message: {err}"
+        );
+        assert!(
+            err.contains("Address already in use"),
+            "missing OS cause in message: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn serve_until_refuses_colliding_kv_port_and_multi_group_sglang_before_ready() {
         use engine_servicer::kv_wire::WireBatch;
@@ -12156,11 +12299,7 @@ mod tests {
             format!("ipc://{}", dir.path().join("out2.sock").display()),
         );
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stops and joins the worker task"
-        )]
-        let rank = tokio::spawn(serve_until(
+        let (rank_fut, rank_errs) = with_captured_errors(serve_until(
             Arc::new(rank1_cfg),
             hs2.clone(),
             1,
@@ -12168,9 +12307,19 @@ mod tests {
                 let _ = stop_rx.await;
             },
         ));
-        let transport = connect_handshake(&hs2, 1, &input, &output, Duration::from_secs(10))
-            .await
-            .expect("valid KV config completes handshake");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stops and joins the worker task"
+        )]
+        let mut rank = tokio::spawn(rank_fut);
+        let transport = handshake_watching_rank(
+            &mut rank,
+            &rank_errs,
+            connect_handshake(&hs2, 1, &input, &output, Duration::from_secs(10)),
+            "valid KV config completes handshake",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         let client = EngineCoreClient::new(transport);
         assert_eq!(client.engines()[0].ready_response.data_parallel_rank, 1);
 
@@ -12290,11 +12439,7 @@ mod tests {
                         format!("ipc://{}", base.join(format!("out-{id}.sock")).display()),
                     );
                     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "test stops and joins the rank task"
-                    )]
-                    let rank = tokio::spawn(serve_until_with_kv(
+                    let (rank_fut, rank_errs) = with_captured_errors(serve_until_with_kv(
                         Arc::new(cfg),
                         hs.clone(),
                         engine_index,
@@ -12303,10 +12448,19 @@ mod tests {
                             let _ = stop_rx.await;
                         },
                     ));
-                    let transport =
-                        connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
-                            .await
-                            .expect("handshake succeeds");
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test stops and joins the rank task"
+                    )]
+                    let mut rank = tokio::spawn(rank_fut);
+                    let transport = handshake_watching_rank(
+                        &mut rank,
+                        &rank_errs,
+                        connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10)),
+                        "handshake succeeds",
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
                     let advertised = transport.engines[0].ready_response.kv_events_config.clone();
                     let _ = stop_tx.send(());
                     tokio::time::timeout(Duration::from_secs(5), rank)
@@ -12385,6 +12539,7 @@ mod tests {
         );
         let mut mix_stops = Vec::new();
         let mut mix_ranks = Vec::new();
+        let mut mix_errs = Vec::new();
         for (rank_idx, cfg) in [
             (0u32, mixed_wildcard_v4.clone()),
             (1u32, mixed_explicit.clone()),
@@ -12392,19 +12547,26 @@ mod tests {
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             mix_stops.push(stop_tx);
             let hs_rank = lo_hs.clone();
+            let (rank_fut, rank_errs) =
+                with_captured_errors(serve_until(Arc::new(cfg), hs_rank, rank_idx, async move {
+                    let _ = stop_rx.await;
+                }));
+            mix_errs.push(rank_errs);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "test stops and joins both sibling rank tasks"
             )]
-            let task = tokio::spawn(serve_until(Arc::new(cfg), hs_rank, rank_idx, async move {
-                let _ = stop_rx.await;
-            }));
+            let task = tokio::spawn(rank_fut);
             mix_ranks.push(task);
         }
-        let mix_transport =
-            connect_handshake(&lo_hs, 2, &mix_in, &mix_out, Duration::from_secs(10))
-                .await
-                .expect("mixed wildcard + concrete loopback sibling handshake succeeds");
+        let mix_transport = handshake_watching_ranks(
+            &mut mix_ranks,
+            &mix_errs,
+            connect_handshake(&lo_hs, 2, &mix_in, &mix_out, Duration::from_secs(10)),
+            "mixed wildcard + concrete loopback sibling handshake succeeds",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         let mix_advertised: BTreeMap<u32, (String, Option<String>)> = mix_transport
             .engines
             .iter()
@@ -12449,16 +12611,18 @@ mod tests {
         }
         drop(mix_transport);
 
-        let non_lo_hs = format!("tcp://0.0.0.0:{}", kv_zmq::alloc_non_ephemeral_port(1));
+        let non_lo_hs_wildcard = format!("tcp://0.0.0.0:{}", kv_zmq::alloc_non_ephemeral_port(1));
         assert!(
-            handshake_kv_on(Some(non_lo_hs.clone()), mixed_wildcard_v4, 0, None)
+            handshake_kv_on(Some(non_lo_hs_wildcard), mixed_wildcard_v4, 0, None)
                 .await
                 .is_none(),
             "wildcard TCP handshake omits wildcard 0.0.0.0 kv_events_config"
         );
-        let hs_non_lo_concrete = handshake_kv_on(Some(non_lo_hs), mixed_explicit.clone(), 0, None)
-            .await
-            .expect("wildcard TCP handshake still advertises concrete endpoint");
+        let non_lo_hs_concrete = format!("tcp://0.0.0.0:{}", kv_zmq::alloc_non_ephemeral_port(1));
+        let hs_non_lo_concrete =
+            handshake_kv_on(Some(non_lo_hs_concrete), mixed_explicit.clone(), 0, None)
+                .await
+                .expect("wildcard TCP handshake still advertises concrete endpoint");
         assert_eq!(
             hs_non_lo_concrete.endpoint,
             format!("tcp://127.0.0.1:{}", pub_base + 2)
@@ -12781,11 +12945,7 @@ mod tests {
                 ..test_config()
             };
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test stops and joins the rank task"
-            )]
-            let rank = tokio::spawn(serve_until_with_kv(
+            let (rank_fut, rank_errs) = with_captured_errors(serve_until_with_kv(
                 Arc::new(cfg),
                 hs.clone(),
                 engine_index,
@@ -12794,9 +12954,19 @@ mod tests {
                     let _ = stop_rx.await;
                 },
             ));
-            let transport = connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
-                .await
-                .expect("handshake");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the rank task"
+            )]
+            let mut rank = tokio::spawn(rank_fut);
+            let transport = handshake_watching_rank(
+                &mut rank,
+                &rank_errs,
+                connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10)),
+                "handshake",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
             let client = EngineCoreClient::new(transport);
             let mut stream = client
                 .submit(EngineCoreRequest {
@@ -12879,11 +13049,7 @@ mod tests {
                 ),
             );
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test stops and joins the rank task"
-            )]
-            let rank = tokio::spawn(async move {
+            let (rank_fut, rank_errs) = with_captured_errors(async move {
                 serve_until(Arc::new(cfg), hs, 0, async move {
                     if graceful_drain {
                         let _ = stop_rx.await;
@@ -12897,18 +13063,28 @@ mod tests {
                     std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
                 )
             });
-            let mut transport = connect_handshake(
-                &format!(
-                    "ipc://{}",
-                    dir.path().join(format!("hs-{idx}.sock")).display()
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the rank task"
+            )]
+            let mut rank = tokio::spawn(rank_fut);
+            let mut transport = handshake_watching_rank(
+                &mut rank,
+                &rank_errs,
+                connect_handshake(
+                    &format!(
+                        "ipc://{}",
+                        dir.path().join(format!("hs-{idx}.sock")).display()
+                    ),
+                    1,
+                    &input,
+                    &output,
+                    Duration::from_secs(10),
                 ),
-                1,
-                &input,
-                &output,
-                Duration::from_secs(10),
+                "handshake",
             )
             .await
-            .expect("handshake");
+            .unwrap_or_else(|e| panic!("{e}"));
 
             let mut dealer = DealerSocket::new();
             dealer
