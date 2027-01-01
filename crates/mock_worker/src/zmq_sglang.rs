@@ -10,7 +10,8 @@ use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, dtype::ModelDtype, encode_msgpack, FrameStr, OpaqueValue},
     mock_engine::{
-        default_ready_response, hello_in_group, wait_for_endpoint, MockEngine, MockEngineOutput,
+        default_ready_response, hello_in_group, wait_for_endpoint, MockEngineInput,
+        MockEngineOutput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -382,9 +383,38 @@ fn cancel_live(
     entry
 }
 
+trait RankInput {
+    fn recv_frames(&mut self)
+        -> impl Future<Output = engine_zmq_client::Result<Vec<Bytes>>> + Send;
+}
+
+trait RankOutput {
+    fn send_frames(
+        &mut self,
+        frames: Vec<Bytes>,
+    ) -> impl Future<Output = engine_zmq_client::Result<()>> + Send;
+}
+
+impl RankInput for MockEngineInput {
+    fn recv_frames(
+        &mut self,
+    ) -> impl Future<Output = engine_zmq_client::Result<Vec<Bytes>>> + Send {
+        MockEngineInput::recv_frames(self)
+    }
+}
+
+impl RankOutput for MockEngineOutput {
+    fn send_frames(
+        &mut self,
+        frames: Vec<Bytes>,
+    ) -> impl Future<Output = engine_zmq_client::Result<()>> + Send {
+        MockEngineOutput::send_frames(self, frames)
+    }
+}
+
 async fn push_batch(
     idx: u32,
-    output: &mut MockEngineOutput,
+    output: &mut impl RankOutput,
     counts: &OutputCounts,
     batch: &BatchTokenIDSlimOutput,
 ) -> bool {
@@ -408,7 +438,7 @@ async fn push_batch(
 
 async fn push_control_reply(
     idx: u32,
-    output: &mut MockEngineOutput,
+    output: &mut impl RankOutput,
     reply: &ControlReplySlim,
 ) -> bool {
     let bytes = match encode_msgpack(reply) {
@@ -425,10 +455,10 @@ async fn push_control_reply(
     true
 }
 
-struct RankState<'a> {
+struct RankState<'a, O: RankOutput> {
     cfg: &'a Arc<Config>,
     idx: u32,
-    output: &'a mut MockEngineOutput,
+    output: &'a mut O,
     counts: &'a OutputCounts,
     out_tx: &'a mpsc::Sender<(u64, BatchTokenIDSlimOutput)>,
     next_seq: u64,
@@ -437,7 +467,7 @@ struct RankState<'a> {
     pending_flush: Option<(i64, Instant)>,
 }
 
-impl RankState<'_> {
+impl<O: RankOutput> RankState<'_, O> {
     async fn send_control(&mut self, call_id: i64, success: bool, message: Option<String>) -> bool {
         let reply = ControlReplySlim {
             call_id,
@@ -749,7 +779,8 @@ pub(crate) fn run_rank_until(
                 }
             },
         };
-        serve_connected(cfg, idx, &name, mock, die_rx, shutdown).await;
+        let (input, output) = mock.split();
+        serve_connected(cfg, idx, &name, input, output, die_rx, shutdown).await;
     })
 }
 
@@ -757,11 +788,11 @@ async fn serve_connected(
     cfg: Arc<Config>,
     idx: u32,
     name: &str,
-    mock: MockEngine,
+    mut input: impl RankInput,
+    mut output: impl RankOutput,
     mut die_rx: watch::Receiver<bool>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) {
-    let (mut input, mut output) = mock.split();
     let counts = register_output_counts(name);
     let (out_tx, mut out_rx) =
         mpsc::channel::<(u64, BatchTokenIDSlimOutput)>(OUTPUT_CHANNEL_CAPACITY);
@@ -782,16 +813,13 @@ async fn serve_connected(
     const SHUTDOWN_INPUT_DRAIN_LIMIT: usize = 64;
 
     loop {
-        if *die_rx.borrow() {
-            dead = true;
-            break;
-        }
         if stopped && out_rx.is_empty() && forwarders.is_empty() {
             // Last read before closing so buffered late Adds receive their shutdown abort; the
             // bound stops steady input from holding the rank open.
             for _ in 0..SHUTDOWN_INPUT_DRAIN_LIMIT {
                 let received = tokio::select! {
                     biased;
+                    () = wait_dead(&mut die_rx) => { dead = true; break; }
                     r = input.recv_frames() => r,
                     () = tokio::task::yield_now() => break,
                 };
@@ -900,6 +928,7 @@ mod tests {
 
     use engine_zmq_client::{
         connect_handshake,
+        mock_engine::MockEngine,
         protocol::{
             sglang::{
                 request::SglangRequest, sampling::SamplingParams, SglangLayout, SglangProtocol,
@@ -932,12 +961,8 @@ mod tests {
         layout: SglangLayout,
     }
 
-    async fn setup_buffered_late_adds(idx: u32) -> BufferedRankSetup {
-        let dir = TempDir::new().expect("tempdir");
-        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
-        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-        let name = format!("zmq:{idx}");
-        let cfg = Arc::new(Config {
+    fn sglang_unit_cfg(idx: u32) -> Arc<Config> {
+        Arc::new(Config {
             zmq_wire: ZmqWire::Sglang,
             zmq_count: 1,
             zmq_start_index: idx,
@@ -950,7 +975,15 @@ mod tests {
                 ..EngineParams::default()
             },
             ..Config::default()
-        });
+        })
+    }
+
+    async fn setup_buffered_late_adds(idx: u32) -> BufferedRankSetup {
+        let dir = TempDir::new().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let name = format!("zmq:{idx}");
+        let cfg = sglang_unit_cfg(idx);
 
         let (die_tx, die_rx) = watch::channel(false);
         register_live_rank(&name, die_tx);
@@ -1026,7 +1059,8 @@ mod tests {
         let mut s = setup_buffered_late_adds(idx).await;
 
         let shutdown = pin!(std::future::ready(()));
-        serve_connected(s.cfg, idx, &s.name, s.mock, s.die_rx, shutdown).await;
+        let (input, output) = s.mock.split();
+        serve_connected(s.cfg, idx, &s.name, input, output, s.die_rx, shutdown).await;
 
         let mut aborted = HashSet::new();
         timeout(TEST_TIMEOUT, async {
@@ -1060,7 +1094,8 @@ mod tests {
             assert!(send_engine_dead(&name_for_stop));
             std::task::Poll::Ready(())
         }));
-        serve_connected(s.cfg, idx, &s.name, s.mock, s.die_rx, shutdown).await;
+        let (input, output) = s.mock.split();
+        serve_connected(s.cfg, idx, &s.name, input, output, s.die_rx, shutdown).await;
 
         let first = timeout(TEST_TIMEOUT, s.t.output_socket.recv())
             .await
@@ -1081,5 +1116,201 @@ mod tests {
             (0, 0),
             "no abort batch may be pushed when dead"
         );
+    }
+
+    struct TestInput(mpsc::UnboundedReceiver<Vec<Bytes>>);
+
+    impl RankInput for TestInput {
+        async fn recv_frames(&mut self) -> engine_zmq_client::Result<Vec<Bytes>> {
+            self.0.recv().await.ok_or_else(|| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "test input closed",
+                ))
+            })
+        }
+    }
+
+    type SendHook = Box<dyn FnMut(&[Bytes]) + Send>;
+
+    struct TestOutput {
+        tx: mpsc::UnboundedSender<Vec<Bytes>>,
+        on_send: Option<SendHook>,
+    }
+
+    impl TestOutput {
+        fn new(tx: mpsc::UnboundedSender<Vec<Bytes>>) -> Self {
+            Self { tx, on_send: None }
+        }
+
+        fn with_hook(
+            tx: mpsc::UnboundedSender<Vec<Bytes>>,
+            on_send: impl FnMut(&[Bytes]) + Send + 'static,
+        ) -> Self {
+            Self {
+                tx,
+                on_send: Some(Box::new(on_send)),
+            }
+        }
+    }
+
+    impl RankOutput for TestOutput {
+        async fn send_frames(&mut self, frames: Vec<Bytes>) -> engine_zmq_client::Result<()> {
+            if let Some(hook) = &mut self.on_send {
+                hook(&frames);
+            }
+            self.tx.send(frames).map_err(|_| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "test output closed",
+                ))
+            })
+        }
+    }
+
+    fn encode_test_add_frames(rid: &str, layout: SglangLayout) -> Vec<Bytes> {
+        let req = TokenizedGenerateReqInput {
+            rid: rid.into(),
+            input_ids: vec![7, 8],
+            sampling_params: SamplingParams {
+                max_new_tokens: Some(2),
+                ..SamplingParams::default()
+            },
+            stream: true,
+            ..TokenizedGenerateReqInput::default()
+        };
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc add");
+        let mut frames = Vec::with_capacity(2 + a.len());
+        frames.push(SglangProtocol::add_frame());
+        frames.push(Bytes::from(p));
+        frames.extend(a);
+        frames
+    }
+
+    fn encode_test_flush_frames(call_id: i64) -> Vec<Bytes> {
+        let (type_frame, payload) =
+            SglangProtocol::encode_utility(call_id, "flush_cache", &[OpaqueValue::F64(0.0)])
+                .expect("enc flush")
+                .expect("ctrl flush");
+        vec![type_frame, Bytes::from(payload)]
+    }
+
+    #[tokio::test]
+    async fn serve_connected_drain_stops_on_engine_dead_between_buffered_frames() {
+        let idx = 344u32;
+        let name = format!("zmq:{idx}");
+        let cfg = sglang_unit_cfg(idx);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        in_tx
+            .send(encode_test_add_frames("late-before-dead", layout))
+            .expect("queue late add");
+        in_tx
+            .send(encode_test_flush_frames(77))
+            .expect("queue flush_cache");
+
+        // Fire engine-dead synchronously while frame 1's shutdown-abort batch is sent, so turn 2
+        // of the drain sees death before reading the buffered flush_cache.
+        let kill_name = name.clone();
+        let mut fired = false;
+        let output = TestOutput::with_hook(out_tx, move |_| {
+            if !fired {
+                fired = true;
+                assert!(send_engine_dead(&kill_name));
+            }
+        });
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                output,
+                die_rx,
+                pin!(std::future::ready(())),
+            ),
+        )
+        .await
+        .expect("drain must exit within TEST_TIMEOUT after engine-dead");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs.len(),
+            2,
+            "buffered flush_cache after death must not be answered (got {} frames)",
+            msgs.len()
+        );
+        let first = SglangProtocol::decode_batch(&msgs[0], &layout).expect("decode first abort");
+        assert!(first.utility.is_none());
+        assert_eq!(first.outputs[0].request_id.as_str(), "late-before-dead");
+        assert_eq!(first.outputs[0].finish_reason.as_deref(), Some("abort"));
+        assert_eq!(
+            msgs[1],
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
+            "ENGINE_CORE_DEAD must follow without answering the buffered flush_cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_connected_drain_without_death_answers_buffered_add_and_flush_cache() {
+        let idx = 345u32;
+        let name = format!("zmq:{idx}");
+        let cfg = sglang_unit_cfg(idx);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        in_tx
+            .send(encode_test_add_frames("late-ok", layout))
+            .expect("queue late add");
+        in_tx
+            .send(encode_test_flush_frames(78))
+            .expect("queue flush_cache");
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::ready(())),
+            ),
+        )
+        .await
+        .expect("clean drain must exit within TEST_TIMEOUT");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs.len(),
+            2,
+            "clean drain must answer both the late Add and the buffered flush_cache"
+        );
+        let first = SglangProtocol::decode_batch(&msgs[0], &layout).expect("decode first abort");
+        assert_eq!(first.outputs[0].request_id.as_str(), "late-ok");
+        assert_eq!(first.outputs[0].finish_reason.as_deref(), Some("abort"));
+        let second = SglangProtocol::decode_batch(&msgs[1], &layout).expect("decode flush reply");
+        let util = second.utility.expect("flush_cache control reply");
+        assert_eq!(util.call_id, 78);
+        assert!(util.outcome.is_ok(), "flush_cache must succeed when idle");
     }
 }

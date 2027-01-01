@@ -1882,7 +1882,7 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
 
     // 4. Notice arriving after a request has already finished is ignored without a row.
     let (pd, ad) = SglangProtocol::encode_add(
-        &SglangRequest::Generate(sg_request("enc-done", vec![1, 2], Some(0))),
+        &SglangRequest::Generate(sg_mm_request("enc-done", vec![1, 2], Some(0))),
         &layout,
     )
     .expect("encode done");
