@@ -88,6 +88,7 @@ fn a_log_entry_of_each_membership_write_has_its_case_at_the_entrys_place() {
                 health: proto::HealthFlag::Healthy as u32,
             })),
             term: 4,
+            ..Default::default()
         })
     );
     assert_eq!(member(&entry(registered, None, None)), None);
@@ -126,6 +127,7 @@ fn a_page_carries_its_rows_at_the_cuts_place_and_the_word_to_start_again_carries
                 last: false,
             })),
             term: 4,
+            ..Default::default()
         }
     );
     assert_eq!(
@@ -145,6 +147,7 @@ fn a_page_carries_its_rows_at_the_cuts_place_and_the_word_to_start_again_carries
                 oldest_seq: 41,
             })),
             term: 0,
+            ..Default::default()
         }
     );
 }

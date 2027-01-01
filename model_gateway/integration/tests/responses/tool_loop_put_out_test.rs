@@ -8,6 +8,7 @@ use axum::{
 };
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::{json, Value};
+use serial_test::serial;
 use smg_grand_central::document::PolicySpec;
 use smg_test_harness::{
     grpc_harness::{
@@ -291,6 +292,7 @@ fn a_non_preemption_responses_error_records_router_error_and_no_duration() {
 }
 
 #[tokio::test]
+#[serial(chat_response_row)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"

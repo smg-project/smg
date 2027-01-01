@@ -21,6 +21,7 @@ const KNOWN_OPS: &[&str] = &[
     "destroy_weights_update_group",
     "update_weight_version",
     "flush_cache",
+    "reset_prefix_cache",
     "abort_request",
     "release_memory_occupation",
     "resume_memory_occupation",

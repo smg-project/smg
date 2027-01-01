@@ -55,7 +55,7 @@ use crate::{
             cache_namespace::{CacheNamespace, PrefillImagePrefix},
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::{PdPairIndex, PdWire},
+            pair_index::{LastList, PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
             place_request::seeds,
             placement::{
@@ -810,6 +810,7 @@ impl<'a> SelectionInputs<'a> {
             prefill_image_prefix: None,
             candidate_filter,
             tried: &[],
+            attempt: None,
             hold: None,
             asked_again: false,
             missed: None,
@@ -1414,6 +1415,7 @@ impl WorkerSelectionStage {
                     prefill_image_prefix: None,
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
+                    attempt: Some(ctx.attempt),
                     hold: None,
                     asked_again: false,
                     missed: None,
@@ -1689,6 +1691,7 @@ impl WorkerSelectionStage {
             prefill_image_prefix: None,
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
+            attempt: request.attempt,
             hold: None,
             asked_again: false,
             missed: None,
@@ -2026,6 +2029,7 @@ pub(crate) struct RequestAgain<'a> {
     pub prefill_prompt_tokens: u32,
     pub wire: WireConstraint,
     pub tried: &'a [String],
+    pub attempt: Option<u32>,
     pub ledger: &'a AttemptLedger,
     pub claimed: bool,
 }
@@ -2308,6 +2312,109 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
+#[derive(Clone, Copy, Default)]
+struct DecodeWindows {
+    any_admits: bool,
+    has_unstated: bool,
+    max_stated: Option<u32>,
+}
+
+impl DecodeWindows {
+    fn fold(
+        self,
+        context: ContextRequirements,
+        p_win: Option<u32>,
+        largest: &mut Option<u32>,
+        widest_decode: &mut Option<u32>,
+    ) {
+        let limit = match p_win {
+            Some(pv) if self.has_unstated => Some(pv),
+            Some(pv) => self.max_stated.map(|dv| pv.min(dv)),
+            None => self.max_stated,
+        };
+        *largest = (*largest).max(limit);
+        if let Some(dv) = self
+            .max_stated
+            .filter(|&dv| p_win.is_none_or(|pv| context.input_fits(pv)) && context.input_fits(dv))
+        {
+            *widest_decode = (*widest_decode).max(Some(dv));
+        }
+    }
+}
+
+fn pair_unheld_per_side(
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    context: ContextRequirements,
+    model_id: &str,
+    takes: &dyn Fn(&dyn Worker) -> bool,
+) -> Result<(), Response> {
+    if context.binds_nobody() {
+        return Ok(());
+    }
+    let (mut largest, mut widest_decode) = (None, None);
+    let mut summaries: LastList<'_, RuntimeType, DecodeWindows> = LastList::new();
+    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+        if !WireConstraint::admits(wire, prefill.as_ref()) || !takes(prefill.as_ref()) {
+            continue;
+        }
+        let p_spec = &prefill.metadata().spec;
+        let runtime = p_spec.runtime_type;
+        let (p_admits, p_win) = context.admits_window(p_spec, || prefill.context_length(model_id));
+        let narrow_cap = match p_win {
+            Some(Some(pv)) if !p_admits && !context.input_fits(pv) => Some(pv),
+            _ => None,
+        };
+        if narrow_cap.is_some_and(|pv| largest >= Some(pv)) {
+            continue;
+        }
+        if let Some(summary) = summaries.get(partners, runtime) {
+            if p_admits && summary.any_admits {
+                return Ok(());
+            }
+            let p_win = p_win.unwrap_or_else(|| prefill.context_length(model_id));
+            summary.fold(context, p_win, &mut largest, &mut widest_decode);
+            continue;
+        }
+        let (mut summary, mut partial) = (DecodeWindows::default(), false);
+        for (at, decode) in partners.iter().enumerate() {
+            if !WireConstraint::admits(wire, decode.as_ref()) {
+                continue;
+            }
+            let d_spec = &decode.metadata().spec;
+            if d_spec.runtime_type != runtime || !takes(decode.as_ref()) {
+                continue;
+            }
+            let (d_admits, d_win) =
+                context.admits_window(d_spec, || decode.context_length(model_id));
+            if d_admits {
+                if p_admits {
+                    return Ok(());
+                }
+                summary.any_admits = true;
+            }
+            let d_win = d_win.unwrap_or_else(|| decode.context_length(model_id));
+            match d_win {
+                None => summary.has_unstated = true,
+                Some(dv) => summary.max_stated = summary.max_stated.max(Some(dv)),
+            }
+            if narrow_cap.is_some_and(|pv| d_win.is_none_or(|dv| dv >= pv)) {
+                if at + 1 < partners.len() {
+                    largest = largest.max(narrow_cap);
+                    partial = true;
+                }
+                break;
+            }
+        }
+        if !partial {
+            summaries.set(partners, runtime, summary);
+            let p_win = p_win.unwrap_or_else(|| prefill.context_length(model_id));
+            summary.fold(context, p_win, &mut largest, &mut widest_decode);
+        }
+    }
+    context.enforce_for_pair(largest, widest_decode, model_id)
+}
+
 fn pair_unheld_by(
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
@@ -2358,6 +2465,7 @@ fn pair_admitted_by(
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
     };
+    let mut any_admitted = LastList::new();
     pairs
         .prefill
         .iter()
@@ -2365,9 +2473,11 @@ fn pair_admitted_by(
         .filter(|(prefill, _)| admitted(prefill))
         .any(|(prefill, partners)| {
             let runtime = prefill.metadata().spec.runtime_type;
-            partners
-                .iter()
-                .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
+            any_admitted.get_or_ask(partners, runtime, || {
+                partners.iter().any(|decode| {
+                    admitted(decode) && decode.metadata().spec.runtime_type == runtime
+                })
+            })
         })
 }
 
@@ -3143,6 +3253,12 @@ impl WorkerSelectionStage {
         hold: Option<&placement::RequestHold>,
         paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
+        let _pool_hold = placement::arm_pool_hold(
+            hold,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::GrpcPipelineRegular,
+        );
         let snapshot = self.canonical_snapshot(model_id);
         // The demand as the request states it, not what the pool's windows leave, keeps the budget
         // Grand Central is told.
@@ -3273,6 +3389,7 @@ impl WorkerSelectionStage {
                 prefill_image_prefix: None,
                 candidate_filter,
                 tried,
+                attempt: None,
                 hold,
                 asked_again: false,
                 missed: None,
@@ -3556,8 +3673,12 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
-            .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
+        let held = if fallback_paired {
+            pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
+        } else {
+            pair_unheld_per_side(pairs, wire, demand.context, model_id, &side_takes_media)
+        };
+        held.map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
         let inputs = PlacementInputs {
@@ -7377,6 +7498,7 @@ mod tests {
                 prefill_prompt_tokens: 0,
                 wire,
                 tried: &[],
+                attempt: None,
                 ledger,
                 claimed: false,
             }
@@ -10393,6 +10515,7 @@ mod tests {
                 prefill_prompt_tokens: 0,
                 wire: grpc_wire(RuntimeType::Sglang),
                 tried: &[],
+                attempt: None,
                 ledger: &ledger,
                 claimed: false,
             };
@@ -22642,6 +22765,104 @@ mod tests {
             "unpinned disaggregated_role_verdict must answer without scanning"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_regular_arms_single_pool_hold_while_ticket_waits() {
+        use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+        use smg_worker::{
+            identity::basic::{ConnectionMode, RuntimeType},
+            test_support::no_health_check,
+        };
+
+        use crate::routers::{
+            common::placement::hold::{engine_under, holding_spec},
+            grpc::backend_client::BasicWorkerBuilder,
+        };
+
+        const MODEL: &str = "grpc-select-regular-hold";
+        let registry = Arc::new(WorkerRegistry::new());
+        let grpc_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9711")
+            .connection_mode(ConnectionMode::Grpc)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        let grpc_id = registry.register(Arc::new(grpc_worker)).expect("grpc");
+        let http_worker = BasicWorkerBuilder::new("http://127.0.0.1:9712")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        registry.register(Arc::new(http_worker)).expect("http");
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let engine = engine_under(&registry, &holding_spec(60_000, false));
+        policies.set_engine(engine);
+        policies.single_pool_holds().set_enabled(true);
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        let ask = |hold: Option<&placement::RequestHold>| {
+            stage.select_regular(
+                MODEL,
+                ContextRequirements::default(),
+                MediaDemands::NONE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(Some(engine)),
+                None,
+                hold,
+                None,
+            )
+        };
+
+        let full = ask(None)
+            .expect("first gRPC request fills pool")
+            .into_guard(None);
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+
+        let hold = placement::RequestHold::default();
+        assert!(ask(Some(&hold)).is_err());
+        assert!(hold.waits(), "second gRPC request must hold on full pool");
+        assert_eq!(
+            policies.single_pool_holds().tracked(),
+            (1, 1),
+            "select_regular must arm SinglePoolHold while the gRPC ticket waits"
+        );
+        assert!(policies
+            .single_pool_holds()
+            .has_other(MODEL, RoutingPool::HttpRegular));
+        assert!(!policies
+            .single_pool_holds()
+            .has_other(MODEL, RoutingPool::GrpcPipelineRegular));
+
+        registry.remove(&grpc_id).expect("remove grpc worker");
+        assert!(policies
+            .single_pool_holds()
+            .has_other(MODEL, RoutingPool::HttpRegular));
+
+        let wait = placement::turn(hold, &policies).expect("ticket turn");
+        drop((wait, full));
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+    }
 }
 
 #[cfg(test)]
@@ -22659,3 +22880,7 @@ mod under_controller;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/decode_window.rs"]
 mod decode_window;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_walks.rs"]
+mod pair_walks;
