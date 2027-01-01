@@ -162,13 +162,19 @@ not sent.
 Only TokenSpeed reports resident tokens (`num_resident_tokens`) through
 `GetLoads` and pushed records (a canned worker reports it only when stated). On
 the vLLM gRPC wire, `GetLoads` and pushed load records populate
-`active_token_usage` from the worker's `token_usage` when finite and in
-`0.0..=1.0` (the realistic engine's referenced-blocks ratio, `0.0` when idle
-with a warm prefix cache, and `0.0` on a canned worker; values outside
-`0.0..=1.0` leave it unset), unless `POST /admin/load` states
-`active_token_usage` (including explicit `null`, which leaves it unset). On the
-SGLang and TokenSpeed gRPC wires, `active_token_usage` is reported only when
-`POST /admin/load` states it.
+`active_token_usage` from the post-overlay `token_usage` when finite, in
+`0.0..=1.0`, and consistent with running work (`token_usage > 0.0`, or
+`token_usage == 0.0` with `num_running_reqs == 0` — reporting the realistic
+engine's referenced-blocks ratio, `0.0` when idle with a warm prefix cache, and
+`0.0` on an idle canned worker; outside `0.0..=1.0` it is left unset), unless
+`POST /admin/load` states `active_token_usage` (including explicit `null`,
+which leaves it unset). While the real vLLM servicer itself passes `Some(0.0)`
+through when an engine's stats state `num_running_reqs > 0` with
+`kv_cache_usage == 0.0`, the mock derives no value for that pair because its
+canned worker has no block pool and would otherwise report `0.0` for as long as
+it is busy; a test that wants that pair states `active_token_usage: 0` through
+`POST /admin/load`. On the SGLang and TokenSpeed gRPC wires,
+`active_token_usage` is reported only when `POST /admin/load` states it.
 
 TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
