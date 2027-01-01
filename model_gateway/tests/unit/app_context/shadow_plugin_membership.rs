@@ -591,20 +591,28 @@ bindings:
     .await
     .expect("same-registry reload applies gen 2 and notifies live-b");
 
+    // Wait for the single post-apply registry refresh scheduled by `apply` so assertions are race-free.
+    probe.wait_snapshots(snapshots_before + 1).await;
+
     assert_eq!(
-        live_b.stats().observed,
-        2,
-        "newly added live-b must receive Added(w1) and Snapshot([w1]) on reload"
-    );
-    assert_eq!(
-        shared.stats().observed,
-        2,
-        "retained shared-p must not be announced the existing worker again during reload"
+        probe.added.load(Ordering::Acquire),
+        added_before,
+        "retained shadowed profile must not be rebuilt or re-announced the existing worker on reload"
     );
     assert_eq!(
         probe.snapshots.load(Ordering::Acquire),
-        snapshots_before,
-        "unchanged shadowed profile must be kept across same-registry reload without re-snapshot"
+        snapshots_before + 1,
+        "unchanged shadowed profile must receive only the single post-apply refresh snapshot"
+    );
+    assert_eq!(
+        live_b.stats().observed,
+        3,
+        "newly added live-b must receive Added(w1), reload catch-up Snapshot, and post-apply refresh Snapshot"
+    );
+    assert_eq!(
+        shared.stats().observed,
+        3,
+        "retained shared-p must receive only the post-apply refresh snapshot across live and shadow"
     );
 
     for port in 18022..18027 {
@@ -621,12 +629,12 @@ bindings:
     );
     assert_eq!(
         live_b.stats().observed,
-        7,
-        "swapped-in live-b must observe reload catch-up plus each new worker once"
+        8,
+        "swapped-in live-b must observe reload catch-up, refresh snapshot, and each new worker once"
     );
     assert_eq!(
         shared.stats().observed,
-        7,
-        "retained shared-p must observe each new worker once across live and shadow after reload"
+        8,
+        "retained shared-p must observe refresh snapshot and each new worker once across live and shadow"
     );
 }

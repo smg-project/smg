@@ -924,6 +924,15 @@ impl Lifecycle for Engine {
     }
 
     fn hears(&self) -> EventSet {
-        self.with_sends(self.hears)
+        let m = EventKind::Membership;
+        let base = self.with_sends(self.hears).without(EventSet::of([m]));
+        let has_m = self.profiles.iter().any(|p| {
+            p.picker.hears().contains(m) || p.scorers.iter().any(|w| w.scorer.hears().contains(m))
+        });
+        if has_m {
+            base.with(m)
+        } else {
+            base
+        }
     }
 }

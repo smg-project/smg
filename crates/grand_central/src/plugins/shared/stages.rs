@@ -6,6 +6,8 @@ use std::sync::Arc;
 use super::config::Failure;
 #[cfg(feature = "controller")]
 use crate::document::spec::Digest;
+#[cfg(feature = "in-process")]
+use crate::stages::registry::MembershipClaim;
 use crate::{
     document::spec::Needs,
     engine::{
@@ -166,7 +168,8 @@ fn stage_needs<B: BoundPlugin>(bound: &B, fallback: Option<Needs>) -> Needs {
 struct Forwards<B> {
     bound: Arc<B>,
     observes: EventSet,
-    _membership_claim: Option<Arc<()>>,
+    #[cfg(feature = "in-process")]
+    membership: Option<MembershipClaim>,
 }
 
 impl<B: BoundPlugin> Forwards<B> {
@@ -179,22 +182,32 @@ impl<B: BoundPlugin> Forwards<B> {
         Self {
             bound: Arc::clone(bound),
             observes,
-            _membership_claim: None,
+            #[cfg(feature = "in-process")]
+            membership: None,
         }
     }
 
+    #[cfg_attr(not(feature = "in-process"), expect(clippy::unused_self))]
     fn deduplicate_membership(&mut self, claims: Option<&ClaimTrack>) {
-        if !self.observes.contains(EventKind::Membership) {
-            return;
-        }
-        if let Some(claims) = claims {
+        #[cfg(feature = "in-process")]
+        if let Some(claims) = claims.filter(|_| self.observes.contains(EventKind::Membership)) {
             match claims.claim(self.bound.plugin_id()) {
-                Some(token) => self._membership_claim = Some(token),
-                None => {
+                Ok(claim) => self.membership = claim,
+                Err(()) => {
                     self.observes = self.observes.without(EventSet::of([EventKind::Membership]));
                 }
             }
         }
+        #[cfg(not(feature = "in-process"))]
+        let _ = claims;
+    }
+
+    fn effective_observes(&self) -> EventSet {
+        #[cfg(feature = "in-process")]
+        if self.membership.as_ref().is_some_and(|c| !c.is_owner()) {
+            return self.observes.without(EventSet::of([EventKind::Membership]));
+        }
+        self.observes
     }
 }
 
@@ -233,7 +246,7 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     }
 
     fn on_membership(&self, change: &Membership<'_>) {
-        if self.observes.contains(EventKind::Membership) {
+        if self.effective_observes().contains(EventKind::Membership) {
             self.bound.observe_membership(change);
         }
     }
@@ -245,7 +258,7 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     }
 
     fn hears(&self) -> EventSet {
-        self.observes
+        self.effective_observes()
     }
 
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
@@ -599,7 +612,7 @@ macro_rules! forward_lifecycle {
             }
 
             fn hears(&self) -> EventSet {
-                let forwards = self.forwards.observes;
+                let forwards = self.forwards.hears();
                 self.fallback
                     .as_ref()
                     .map_or(forwards, |fallback| forwards.union(fallback.hears()))
@@ -608,7 +621,7 @@ macro_rules! forward_lifecycle {
             // The plugin outlives the stage, and a fallback does not.
             fn lasting_part(&self) -> Option<&dyn Lifecycle> {
                 let part: &dyn Lifecycle = &self.forwards;
-                (!self.forwards.observes.is_empty()).then_some(part)
+                (!self.forwards.hears().is_empty()).then_some(part)
             }
 
             fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {

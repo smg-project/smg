@@ -18,7 +18,7 @@ use crate::document::spec::{
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
 #[cfg(feature = "in-process")]
-use crate::stages::registry::MembershipClaims;
+use crate::stages::registry::{ClaimHub, MembershipClaims};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -31,7 +31,7 @@ use crate::{
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
-    stages::registry::{ClaimMap, ClaimTrack, StageRegistry},
+    stages::registry::{ClaimTrack, StageRegistry},
 };
 
 #[cfg(feature = "in-process")]
@@ -196,11 +196,20 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
         digest: Option<Digest>,
-        prior: Option<&mut ClaimMap>,
+        prior: Option<Arc<ClaimTrack>>,
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
-        let track = (cfg!(feature = "in-process") && !document.plugins.is_empty())
-            .then(|| ClaimTrack::new(prior.as_deref()));
+        #[cfg(feature = "in-process")]
+        let (track, live_hub) = if document.plugins.is_empty() {
+            (None, None)
+        } else if let Some(track) = prior {
+            (Some(track), None)
+        } else {
+            let (track, hub) = ClaimTrack::live();
+            (Some(track), Some(hub))
+        };
+        #[cfg(not(feature = "in-process"))]
+        let track: Option<Arc<ClaimTrack>> = prior;
         let purpose = if cfg!(feature = "in-process") {
             BuildFor::Application(&mut checked, track.as_ref())
         } else {
@@ -208,21 +217,19 @@ impl AppliedSpec {
         };
         let built = document.build_for(catalog, denied_headers, purpose)?;
         let digest = digest.map_or_else(|| document.digest(), Ok)?;
+        let spec = Self::of(document, digest, built);
         #[cfg(feature = "in-process")]
-        let mut spec =
-            Self::of(document, digest, built).naming(document, catalog, denied_headers, checked);
-        #[cfg(not(feature = "in-process"))]
-        let mut spec = Self::of(document, digest, built);
+        let spec = spec.naming(document, catalog, denied_headers, checked);
         #[cfg(feature = "controller")]
-        let mut added = track.as_ref().map(|track| track.take_added());
-        #[cfg(feature = "controller")]
-        if let Some(copies) = catalog
+        let spec = if let Some(copies) = catalog
             .states_places_by_frames()
             .then(|| document.for_copies())
             .flatten()
         {
-            let mut claims = added.take().unwrap_or_default();
-            let built = Self::build(&copies, catalog, denied_headers, None, Some(&mut claims))?;
+            let copy_track = live_hub
+                .as_ref()
+                .map(|h| Arc::new(ClaimTrack::ControllerCopy(Arc::clone(h))));
+            let built = Self::build(&copies, catalog, denied_headers, None, copy_track)?;
             for (at, b) in document.bindings.iter().enumerate() {
                 let Some(shadow) = &b.shadow else {
                     continue;
@@ -234,41 +241,21 @@ impl AppliedSpec {
                     });
                 }
             }
-            spec.copies = Some(Box::new(built));
-            if !claims.is_empty() {
-                added = Some(claims);
-            }
-        }
-        #[cfg(feature = "controller")]
-        if let Some(added) = added {
-            spec.finish_claims(added, prior);
-        }
-        #[cfg(not(feature = "controller"))]
-        if let Some(track) = track {
-            spec.finish_claims(track.take_added(), prior);
+            let copies = Some(Box::new(built));
+            Self { copies, ..spec }
+        } else {
+            spec
+        };
+        #[cfg(feature = "in-process")]
+        if let Some(hub) = live_hub {
+            let _ = spec.shared.membership_claims.set(hub);
         }
         Ok(spec)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn finish_claims(&mut self, added: ClaimMap, prior: Option<&mut ClaimMap>) {
-        if let Some(shared) = prior {
-            shared.retain(|_, w| w.strong_count() > 0);
-            shared.extend(added);
-        } else {
-            #[cfg(feature = "in-process")]
-            if !added.is_empty() {
-                let _ = self.shared.membership_claims.set(Arc::new(added.into()));
-            }
-            #[cfg(not(feature = "in-process"))]
-            let _ = (self, added);
-        }
-    }
-
-    /// Validator for [`PolicySpec::for_copies`] sharing this spec's live plugin membership claims.
-    /// Each claim lasts while its built stage is alive (dropping a copy engine releases its
-    /// shadow-only claims), while later live generations still bind every plugin claimed here.
+    /// Validator for [`PolicySpec::for_copies`] sharing this spec's live plugin membership lineage.
+    /// Live observers stay authoritative across reloads, and retiring an owning copy hands
+    /// shadow-only membership ownership to a surviving copy forwarder.
     #[cfg(feature = "in-process")]
     pub fn copies_validator(
         &self,
@@ -276,8 +263,10 @@ impl AppliedSpec {
     {
         let claims = Arc::clone(self.shared.membership_claims.get_or_init(Arc::default));
         move |doc, catalog, denied| {
-            // Held across the build, so only the first of two overlapping builds claims a plugin.
-            Self::build(doc, catalog, denied, None, Some(&mut claims.lock()))
+            ClaimHub::with_build_lock(&claims, |root| {
+                let track = Arc::new(ClaimTrack::Copy(Arc::clone(root)));
+                Self::build(doc, catalog, denied, None, Some(track))
+            })
         }
     }
 
@@ -559,33 +548,24 @@ impl AppliedSpec {
             });
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
+        // Merge claim lineages before `Engine::keep_from` drops replaced incoming profiles, so a
+        // concurrent copy build cannot slip into the gap and steal a retained live observer claim.
+        self.merge_claims_into(standing);
         self.engine.keep_from(&standing.engine, same, true);
-        self.carry_kept_claims(standing);
     }
 
     #[cfg(feature = "in-process")]
-    fn carry_kept_claims(&self, standing: &Self) {
-        let (Some(own), Some(prev)) = (
-            self.shared.membership_claims.get(),
-            standing.shared.membership_claims.get(),
-        ) else {
+    fn merge_claims_into(&self, standing: &Self) {
+        let (s, o) = (
+            &standing.shared.membership_claims,
+            &self.shared.membership_claims,
+        );
+        let Some(seed) = s.get().or_else(|| o.get()) else {
             return;
         };
-        if Arc::ptr_eq(own, prev) {
-            return;
-        }
-        let prev_live: Vec<_> = prev
-            .lock()
-            .iter()
-            .filter(|(_, w)| w.strong_count() > 0)
-            .map(|(&id, w)| (id, w.clone()))
-            .collect();
-        let mut own = own.lock();
-        for (id, w) in prev_live {
-            if own.get(&id).is_some_and(|cur| cur.strong_count() == 0) {
-                own.insert(id, w);
-            }
-        }
+        let prev = s.get_or_init(|| Arc::clone(seed));
+        let own = o.get_or_init(|| Arc::clone(prev));
+        ClaimHub::merge(own, prev);
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.

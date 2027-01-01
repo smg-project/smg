@@ -1517,4 +1517,332 @@ bindings:
         copy.engine().on_membership(&word);
         assert_eq!(shared.counts(), (0, 1, 0));
     }
+
+    #[test]
+    fn startup_copies_validator_deduplicates_lazy_copy_after_rebuilt_live_reload() {
+        let shared = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shared).expect("register shared-p");
+
+        let make_doc = |live_weight: f64, generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(&format!(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {{}}
+profiles:
+  a-live:
+    score:
+      - shared-p: {{ weight: {live_weight} }}
+    pick: best
+  b-shadow:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: {{ model: \"small-*\" }}
+    profile: a-live
+  - match: {{ model: \"*\" }}
+    profile: b-shadow
+    shadow: {{ percent: 100 }}
+"
+            ))
+            .expect("parse policy");
+            doc.generation = generation;
+            doc
+        };
+
+        let doc1 = make_doc(1.0, 1);
+        let doc2 = make_doc(2.0, 2);
+        let doc3 = make_doc(3.0, 3);
+        assert_eq!(
+            doc1.for_copies().expect("gen 1 copies").digest().ok(),
+            doc2.for_copies().expect("gen 2 copies").digest().ok()
+        );
+
+        let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("gen 1");
+        let validate_copies = spec1.copies_validator();
+        let engine = crate::engine::InProcess::new(spec1);
+
+        let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
+        engine.apply(spec2).expect("apply gen 2 rebuilding a-live");
+
+        let copies_doc = doc2.for_copies().expect("for_copies");
+        let copy1 = validate_copies(&copies_doc, &catalog, &[]).expect("lazy copy after gen 2");
+        assert!(
+            !copy1.engine().hears().contains(EventKind::Membership),
+            "lazy copy built via startup validator after rebuilt live reload must not claim membership"
+        );
+        let word1 = Membership::Added(WorkerId(101));
+        engine.spec().engine().on_membership(&word1);
+        copy1.engine().on_membership(&word1);
+        assert_eq!(shared.counts(), (0, 1, 0));
+
+        let spec3 = AppliedSpec::validate_in(&doc3, &catalog, &[]).expect("gen 3");
+        engine.apply(spec3).expect("apply gen 3 rebuilding a-live");
+        let copy2 = validate_copies(&copies_doc, &catalog, &[]).expect("lazy copy after gen 3");
+        assert!(
+            !copy2.engine().hears().contains(EventKind::Membership),
+            "lazy copy built via startup validator after second rebuilt reload must not claim membership"
+        );
+        let word2 = Membership::Added(WorkerId(102));
+        engine.spec().engine().on_membership(&word2);
+        copy1.engine().on_membership(&word2);
+        copy2.engine().on_membership(&word2);
+        assert_eq!(shared.counts(), (0, 2, 0));
+
+        // Plugin-free startup live spec followed by a reload that introduces `shared-p` in live.
+        let mut plain_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    profile: p
+",
+        )
+        .expect("parse plain gen 1");
+        plain_doc.generation = 1;
+        let plain_spec = AppliedSpec::validate_in(&plain_doc, &catalog, &[]).expect("plain gen 1");
+        let plain_validator = plain_spec.copies_validator();
+        let plain_engine = crate::engine::InProcess::new(plain_spec);
+        let live_spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("live gen 2");
+        plain_engine.apply(live_spec2).expect("apply live gen 2");
+        let copy3 = plain_validator(&copies_doc, &catalog, &[]).expect("copy via plain validator");
+        assert!(
+            !copy3.engine().hears().contains(EventKind::Membership),
+            "startup validator from plugin-free live spec must see plugins added by later reloads"
+        );
+        let word3 = Membership::Added(WorkerId(103));
+        plain_engine.spec().engine().on_membership(&word3);
+        copy3.engine().on_membership(&word3);
+        assert_eq!(shared.counts(), (0, 3, 0));
+    }
+
+    #[test]
+    fn concurrent_copy_build_during_kept_profile_apply_cannot_steal_live_claim() {
+        type DropHook = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        struct DropHookScorer(DropHook);
+
+        impl std::fmt::Debug for DropHookScorer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("DropHookScorer")
+            }
+        }
+
+        impl Lifecycle for DropHookScorer {}
+
+        impl Scorer for DropHookScorer {
+            fn name(&self) -> &'static str {
+                "drop-hook"
+            }
+
+            fn score(
+                &self,
+                _: &RequestFacts<'_>,
+                _: &[Candidate],
+                _: &[u32],
+                _: &mut [f32],
+            ) -> TieBand {
+                TieBand::NORMALIZED
+            }
+        }
+
+        impl Drop for DropHookScorer {
+            fn drop(&mut self) {
+                if let Some(hook) = self.0.lock().take() {
+                    hook();
+                }
+            }
+        }
+
+        let shared = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let live_a = SharedPlugin::new("live-a", EventSet::of([EventKind::Membership]));
+        let live_b = SharedPlugin::new("live-b", EventSet::of([EventKind::Membership]));
+        let hook: DropHook = Arc::new(parking_lot::Mutex::new(None));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shared).expect("register shared-p");
+        catalog.plugin(&live_a).expect("register live-a");
+        catalog.plugin(&live_b).expect("register live-b");
+        let hook_ref = Arc::clone(&hook);
+        catalog
+            .scorer("drop-hook", move || {
+                Box::new(DropHookScorer(Arc::clone(&hook_ref)))
+            })
+            .expect("register drop-hook");
+        let catalog = Arc::new(catalog);
+
+        let make_doc = |live_plugin: &str, generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(&format!(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {{}}
+  {live_plugin}: {{}}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  live-only:
+    score: [{live_plugin}]
+    pick: best
+  shadowed:
+    score: [shared-p, drop-hook]
+    pick: best
+bindings:
+  - match: {{ model: \"small-*\" }}
+    labels: [lane=live]
+    profile: live-only
+  - match: {{ model: \"*\" }}
+    labels: [lane=live]
+    profile: shadowed
+    shadow: {{ labels: [lane=trial], percent: 100 }}
+"
+            ))
+            .expect("parse policy");
+            doc.generation = generation;
+            doc
+        };
+
+        let doc1 = make_doc("live-a", 1);
+        let doc2 = make_doc("live-b", 2);
+        let copies_doc = doc2.for_copies().expect("for_copies");
+        let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("gen 1");
+        let engine = crate::engine::InProcess::new(spec1);
+        let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
+        let validate_copies = spec2.copies_validator();
+
+        let raced_copy: Arc<parking_lot::Mutex<Option<AppliedSpec>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let built_slot = Arc::clone(&raced_copy);
+        let race_catalog = Arc::clone(&catalog);
+        let race_doc = copies_doc.clone();
+        // Fires inside `Engine::keep_from` right after `spec2`'s incoming `shared-p` scorer drops.
+        *hook.lock() = Some(Box::new(move || {
+            let copy = std::thread::spawn(move || {
+                validate_copies(&race_doc, &race_catalog, &[]).expect("concurrent copy build")
+            })
+            .join()
+            .expect("concurrent copy thread");
+            *built_slot.lock() = Some(copy);
+        }));
+
+        engine.apply(spec2).expect("apply gen 2 keeping shadowed");
+        let copy = raced_copy
+            .lock()
+            .take()
+            .expect("drop hook ran during Engine::keep_from");
+        assert!(
+            !copy.engine().hears().contains(EventKind::Membership),
+            "copy built during kept-profile apply must not steal the retained live observer claim"
+        );
+        let word = Membership::Added(WorkerId(77));
+        engine.spec().engine().on_membership(&word);
+        copy.engine().on_membership(&word);
+        assert_eq!(shared.counts(), (0, 1, 0));
+    }
+
+    #[test]
+    fn retiring_owning_copy_hands_membership_to_surviving_shadow_only_copy() {
+        let live_only = SharedPlugin::new("live-a", EventSet::of([EventKind::Membership]));
+        let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&live_only).expect("register live-a");
+        catalog.plugin(&shadow_only).expect("register shadow-b");
+
+        let plugin_live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  live-a: {}
+profiles:
+  live-p:
+    score: [live-a]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: live-p
+",
+        )
+        .expect("parse plugin live spec");
+        let plain_live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    profile: p
+",
+        )
+        .expect("parse plain live spec");
+        let shadow_only_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadow-p
+",
+        )
+        .expect("parse shadow-only spec");
+
+        let mut expected_added = 0;
+        for live_doc in [&plugin_live_doc, &plain_live_doc] {
+            let live_spec =
+                AppliedSpec::validate_in(live_doc, &catalog, &[]).expect("valid live spec");
+            let copy1 =
+                live_spec.copies_validator()(&shadow_only_doc, &catalog, &[]).expect("copy1 build");
+            let copy2 =
+                live_spec.copies_validator()(&shadow_only_doc, &catalog, &[]).expect("copy2 build");
+            let copy3 =
+                live_spec.copies_validator()(&shadow_only_doc, &catalog, &[]).expect("copy3 build");
+            assert!(copy1.engine().hears().contains(EventKind::Membership));
+            assert!(!copy2.engine().hears().contains(EventKind::Membership));
+            assert!(!copy3.engine().hears().contains(EventKind::Membership));
+
+            expected_added += 1;
+            let w1 = Membership::Added(WorkerId(expected_added as u64));
+            copy1.engine().on_membership(&w1);
+            copy2.engine().on_membership(&w1);
+            copy3.engine().on_membership(&w1);
+            assert_eq!(shadow_only.counts(), (0, expected_added, 0));
+
+            // Retire owning copy1 while copy2 and copy3 survive: ownership hands off to copy2.
+            drop(copy1);
+            assert!(
+                copy2.engine().hears().contains(EventKind::Membership),
+                "surviving copy2 must inherit membership ownership when owning copy1 drops"
+            );
+            assert!(
+                !copy3.engine().hears().contains(EventKind::Membership),
+                "only one surviving copy may own membership after handoff"
+            );
+            expected_added += 1;
+            let w2 = Membership::Added(WorkerId(expected_added as u64));
+            copy2.engine().on_membership(&w2);
+            copy3.engine().on_membership(&w2);
+            assert_eq!(shadow_only.counts(), (0, expected_added, 0));
+
+            // Retire standby copy3 while copy2 owns, then build copy4 and retire copy2.
+            drop(copy3);
+            let copy4 =
+                live_spec.copies_validator()(&shadow_only_doc, &catalog, &[]).expect("copy4 build");
+            assert!(!copy4.engine().hears().contains(EventKind::Membership));
+            drop(copy2);
+            assert!(
+                copy4.engine().hears().contains(EventKind::Membership),
+                "surviving copy4 must inherit membership ownership when copy2 drops"
+            );
+            expected_added += 1;
+            let w3 = Membership::Added(WorkerId(expected_added as u64));
+            copy4.engine().on_membership(&w3);
+            assert_eq!(shadow_only.counts(), (0, expected_added, 0));
+        }
+    }
 }

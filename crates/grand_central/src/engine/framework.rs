@@ -8233,6 +8233,11 @@ impl Engine {
         self.with_counts(self.hears)
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hears_sends(&self) -> EventSet {
+        self.with_sends(self.hears)
+    }
+
     fn with_counts(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() && !self.admitted_reads_sends() {
             return hears;

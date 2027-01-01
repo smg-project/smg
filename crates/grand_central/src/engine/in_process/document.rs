@@ -27,7 +27,6 @@ use crate::{
         view::fingerprint,
     },
     names::{numbered, ProfileCollapses},
-    stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
     tracking::{
         lease::{EventKind, EventSet, Membership},
@@ -298,7 +297,7 @@ impl InForce {
         // [`InForce::hears`]: a limit's true-up takes the end of a lease.
         let hears = spec.engine().hears_untrued();
         let hears_beside_table = spec.engine().hears_beside_table();
-        let tells_ends = spec.engine().hears().contains(EventKind::Completed);
+        let tells_ends = spec.engine().hears_sends().contains(EventKind::Completed);
         let counts_ended = spec.engine().counting_ended().next().is_some();
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
