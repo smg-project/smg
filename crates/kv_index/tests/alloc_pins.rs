@@ -496,7 +496,7 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         "0-hop miss allocated {miss_calls} times ({miss_bytes} bytes), expected 0"
     );
 
-    // Build an 8-hop chain (inline ceiling) and a 12-hop chain (overflow).
+    // Build single-page chains covering the 2-hop inline cap and the 18-hop single-spill ceiling.
     let make_chain = |hops: usize, branch_base: u32| -> (TokenTree, Vec<u32>) {
         let tree = TokenTree::new();
         let mut prompt = Vec::with_capacity(hops * 16);
@@ -545,17 +545,20 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         "2-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
     );
 
-    // 17-hop warm hit spills once at cap 16 (2 allocs total: matched_tenants + single overflow Vec).
-    let (deep_tree, deep_prompt) = make_chain(17, 3000);
-    let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-    let (deep_calls, _) = counted_bytes(|| {
-        let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-        assert_eq!(deep.matched_token_count, 17 * 16);
-    });
-    assert!(
-        deep_calls <= 2,
-        "17-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
-    );
+    // 17- and 18-hop warm hits stay within the 2 + 16 single-spill ceiling (<= 2 allocs total:
+    // matched_tenants + one overflow Vec without reallocation).
+    for (hops, branch_base) in [(17usize, 3000u32), (18, 4000)] {
+        let (deep_tree, deep_prompt) = make_chain(hops, branch_base);
+        let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        let (deep_calls, _) = counted_bytes(|| {
+            let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+            assert_eq!(deep.matched_token_count, hops * 16);
+        });
+        assert!(
+            deep_calls <= 2,
+            "{hops}-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
+        );
+    }
 }
 
 #[test]
@@ -985,4 +988,63 @@ fn snapshot_from_bytes_rejects_inflated_length_prefixes_without_allocating() {
             "{label} allocated {allocated} bytes ({calls} calls) before rejecting"
         );
     }
+}
+
+#[test]
+fn unsorted_small_media_spans_sort_on_the_stack_without_extra_allocation() {
+    use kv_index::salt::{fold_multimodal_key, request_content_hashes_with_media, MediaSpan};
+
+    let _alone = alone();
+    let ids: Vec<String> = (0..17).map(|i| format!("img-{i:02}-digest")).collect();
+    let short_tokens = [1u32, 2, 3];
+    let full_tokens: Vec<u32> = (0..64).collect();
+
+    for len in [0, 64, 223, 224, 512] {
+        let id: String = "x".repeat(len);
+        let (calls, _) = counted(|| {
+            let _ = std::hint::black_box(fold_multimodal_key(1337, &id, -4));
+        });
+        assert_eq!(calls, 0, "fold_multimodal_key len={len} must not allocate");
+    }
+
+    for count in [2usize, 8, 15, 16] {
+        let unsorted: Vec<MediaSpan<'_>> = (0..count)
+            .rev()
+            .map(|i| MediaSpan {
+                identifier: &ids[i],
+                offset: i * 4,
+                length: 3,
+            })
+            .collect();
+        let (zero_block_calls, _) = counted(|| {
+            let out = request_content_hashes_with_media(&short_tokens, 8, 1337, &unsorted);
+            assert!(out.is_empty());
+        });
+        assert_eq!(
+            zero_block_calls, 0,
+            "unsorted {count} spans with no full block must make 0 heap allocs"
+        );
+        let (full_block_calls, _) = counted(|| {
+            let out = request_content_hashes_with_media(&full_tokens, 8, 1337, &unsorted);
+            assert_eq!(out.len(), 8);
+        });
+        assert_eq!(
+            full_block_calls, 1,
+            "unsorted {count} spans must allocate only the returned Vec<ContentHash>"
+        );
+    }
+
+    let spill: Vec<MediaSpan<'_>> = (0..17)
+        .rev()
+        .map(|i| MediaSpan {
+            identifier: &ids[i],
+            offset: i * 3,
+            length: 2,
+        })
+        .collect();
+    let sorted_spill: Vec<MediaSpan<'_>> = spill.iter().copied().rev().collect();
+    assert_eq!(
+        request_content_hashes_with_media(&full_tokens, 8, 1337, &spill),
+        request_content_hashes_with_media(&full_tokens, 8, 1337, &sorted_spill)
+    );
 }

@@ -1232,7 +1232,10 @@ async fn spawn_rl_stub(status: StatusCode) -> String {
     let app = Router::new()
         .route("/flush_cache", get(reply).post(reply))
         .route("/update_weights_from_disk", post(reply))
-        .route("/update_weights_from_distributed", post(reply));
+        .route("/update_weights_from_distributed", post(reply))
+        .route("/release_memory_occupation", post(reply))
+        .route("/sleep", post(reply))
+        .route("/reset_prefix_cache", post(reply));
     #[expect(clippy::disallowed_methods, reason = "test stub server")]
     spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1414,6 +1417,183 @@ async fn rl_update_weights_clears_targeted_worker_unless_flush_cache_false() {
         counts.contains_key(&b_url),
         "untargeted classic worker must stay cached"
     );
+}
+
+#[tokio::test]
+async fn rl_release_sleep_and_reset_clear_grand_central_and_classic_caches() {
+    let ok_url = spawn_rl_stub(StatusCode::OK).await;
+    let peer_url = spawn_rl_stub(StatusCode::OK).await;
+    let fail_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let (gc, tok_a) = seed_gc_pair(&ok_url, &peer_url).await;
+    let tree = gc.policy_registry.lent_trees().unwrap().token_tree("llama");
+    let peer_before = tree.get_tenant_token_counts()[&peer_url];
+    let id_a = gc.worker_registry.get_id_by_url(&ok_url).unwrap();
+    let rel_uri = format!(
+        "/v1/rl/workers/{}/engine/release_memory_occupation",
+        id_a.as_str()
+    );
+    assert_eq!(
+        post_rl(app_of(Arc::clone(&gc)), &rel_uri, r#"{"tags":["weights"]}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pick_tokens(&gc, &tok_a),
+        ok_url,
+        "weights-only release_memory_occupation must keep prefix affinity"
+    );
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc)),
+            &rel_uri,
+            r#"{"tags":["kv_cache"]}"#,
+        )
+        .await,
+        StatusCode::OK
+    );
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "kv_cache release_memory_occupation must clear targeted worker"
+    );
+    assert_eq!(
+        counts.get(&peer_url),
+        Some(&peer_before),
+        "untargeted worker must retain its exact token count"
+    );
+    assert_eq!(
+        pick_tokens(&gc, &tok_a),
+        peer_url,
+        "release_memory_occupation must drop targeted worker affinity"
+    );
+
+    let (gc_sleep, tok_sleep) = seed_gc_pair(&ok_url, &fail_url).await;
+    let sleep_tree = gc_sleep
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let fail_before = sleep_tree.get_tenant_token_counts()[&fail_url];
+    let id_sleep = gc_sleep.worker_registry.get_id_by_url(&ok_url).unwrap();
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc_sleep)),
+            &format!("/v1/rl/workers/{}/engine/sleep?level=0", id_sleep.as_str()),
+            "",
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pick_tokens(&gc_sleep, &tok_sleep),
+        ok_url,
+        "sleep level=0 must keep prefix affinity"
+    );
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc_sleep)),
+            "/v1/rl/engine/sleep?selector=model%3Dllama&level=1",
+            "",
+        )
+        .await,
+        StatusCode::MULTI_STATUS
+    );
+    let counts = sleep_tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "sleep level=1 fan-out must clear succeeded worker"
+    );
+    assert_eq!(
+        counts.get(&fail_url),
+        Some(&fail_before),
+        "failed worker must retain its exact token count on partial sleep fan-out"
+    );
+    assert_eq!(pick_tokens(&gc_sleep, &tok_sleep), fail_url);
+
+    let (gc_reset, tok_reset) = seed_gc_pair(&ok_url, &peer_url).await;
+    let reset_tree = gc_reset
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let reset_peer_before = reset_tree.get_tenant_token_counts()[&peer_url];
+    let id_reset = gc_reset.worker_registry.get_id_by_url(&ok_url).unwrap();
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc_reset)),
+            &format!(
+                "/v1/rl/workers/{}/engine/reset_prefix_cache",
+                id_reset.as_str()
+            ),
+            "",
+        )
+        .await,
+        StatusCode::OK
+    );
+    let counts = reset_tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "reset_prefix_cache must clear targeted Grand Central worker"
+    );
+    assert_eq!(counts.get(&peer_url), Some(&reset_peer_before));
+    assert_eq!(pick_tokens(&gc_reset, &tok_reset), peer_url);
+
+    for (route, body) in [
+        ("release_memory_occupation", "{}"),
+        ("sleep?level=2", ""),
+        ("reset_prefix_cache", ""),
+    ] {
+        let reg = Arc::new(PolicyRegistry::new(gc_cache_aware_policy(
+            CacheIndexKind::Tree,
+            16,
+            Vec::new(),
+            0,
+        )));
+        let classic = context_with_policy_rl(Arc::clone(&reg), true);
+        let (w_a, w_b) = (
+            http_worker(&ok_url, "llama", WorkerType::Regular),
+            http_worker(&peer_url, "llama", WorkerType::Regular),
+        );
+        classic.worker_registry.register(Arc::clone(&w_a)).unwrap();
+        classic.worker_registry.register(Arc::clone(&w_b)).unwrap();
+        let policy = reg.get_default_policy();
+        policy.select_worker(
+            &[w_a],
+            &SelectWorkerInfo {
+                request_text: Some("classic a"),
+                ..Default::default()
+            },
+        );
+        policy.select_worker(
+            &[w_b],
+            &SelectWorkerInfo {
+                request_text: Some("classic b"),
+                ..Default::default()
+            },
+        );
+        let id_c = classic.worker_registry.get_id_by_url(&ok_url).unwrap();
+        let uri = format!("/v1/rl/workers/{}/engine/{route}", id_c.as_str());
+        assert_eq!(
+            post_rl(app_of(Arc::clone(&classic)), &uri, body).await,
+            StatusCode::OK,
+            "{route}"
+        );
+        let tree = policy
+            .as_any()
+            .downcast_ref::<CacheAwarePolicy>()
+            .unwrap()
+            .string_tree("llama")
+            .unwrap();
+        let counts = tree.get_tenant_char_count();
+        assert!(
+            !counts.contains_key(&ok_url),
+            "classic worker must be cleared by {route}"
+        );
+        assert!(
+            counts.contains_key(&peer_url),
+            "untargeted classic worker must stay cached after {route}"
+        );
+    }
 }
 
 async fn spawn_parking_rl_stub() -> (String, Arc<tokio::sync::Notify>) {

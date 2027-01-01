@@ -1,7 +1,11 @@
 use std::{collections::HashMap, fmt::Write as _};
 
 use super::prepared_input::PreparedInputCapability;
-use crate::worker::{RuntimeType, WorkerType};
+pub use crate::runtime_profile::EncodeHandoff;
+use crate::{
+    runtime_profile::RuntimeProfile,
+    worker::{RuntimeType, WorkerType},
+};
 
 /// `true` where the worker's engine moves an encoder's output over an EC connector.
 const EC_TRANSFER_LABEL: &str = "supports_ec_transfer";
@@ -12,26 +16,8 @@ const EC_CONNECTOR_LABEL: &str = "ec_connector";
 
 const EC_BOTH: &str = "ec_both";
 
-/// How an encode worker's output reaches the prefill side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncodeHandoff {
-    PreparedInput,
-    Rendezvous,
-    Push,
-}
-
-/// The match names every runtime, so a new runtime does not build until its row is decided here.
 pub const fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
-    match runtime {
-        RuntimeType::Sglang => Some(EncodeHandoff::PreparedInput),
-        RuntimeType::Vllm => Some(EncodeHandoff::Push),
-        RuntimeType::TokenSpeed => Some(EncodeHandoff::Rendezvous),
-        RuntimeType::Trtllm
-        | RuntimeType::Mlx
-        | RuntimeType::Generic
-        | RuntimeType::External
-        | RuntimeType::Unspecified => None,
-    }
+    RuntimeProfile::of(runtime).encode_handoff()
 }
 
 impl RuntimeType {

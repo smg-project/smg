@@ -10,7 +10,8 @@ use engine_zmq_client::{
     protocol::vllm::{
         lora::LoraRequest,
         multimodal::{MmFeatureSpec, PlaceholderRange},
-        request::EngineCoreRequest,
+        output::{EngineCoreFinishReason, EngineCoreOutput},
+        request::{EngineCoreRequest, MmFeaturesPayload},
         sampling::EngineCoreSamplingParams,
     },
     EngineCoreClient,
@@ -743,24 +744,45 @@ async fn a_zmq_add_brings_its_adapter_and_media_to_events_and_truth() -> anyhow:
         mm_hash: None,
     };
     let lora = || LoraRequest::new("a".to_string(), 7, "/adapters/a".to_string(), false, false);
-    let cases = [
+    let raw_feature = Value::Array(vec![Value::Map(vec![
+        (
+            Value::from("data"),
+            Value::Map(vec![(Value::from("extra"), Value::Boolean(true))]),
+        ),
+        (Value::from("modality"), Value::from("image")),
+        (Value::from("identifier"), Value::from("raw")),
+        (
+            Value::from("mm_position"),
+            Value::Map(vec![
+                (Value::from("offset"), Value::from(2u64)),
+                (Value::from("length"), Value::from(4u64)),
+            ]),
+        ),
+    ])]);
+    let cases: [(_, _, Option<MmFeaturesPayload>); 5] = [
         (None, None, None),
         (None, Some(lora()), None),
-        (None, None, Some(vec![feature("image", 1, 2)])),
-        (Some("s"), Some(lora()), Some(vec![feature("image", 6, 3)])),
+        (None, None, Some(vec![feature("image", 2, 4)].into())),
+        (
+            Some("s"),
+            Some(lora()),
+            Some(vec![feature("image", 6, 3)].into()),
+        ),
+        (None, None, Some(MmFeaturesPayload::Raw(raw_feature))),
     ];
     let mirrored = [
         partition(None, None, &[]),
         partition(None, Some((7, "a")), &[]),
-        partition(None, None, &[("image", 1, 2)]),
+        partition(None, None, &[("image", 2, 4)]),
         partition(Some("s"), Some((7, "a")), &[("image", 6, 3)]),
+        partition(None, None, &[("raw", 2, 4)]),
     ];
-    for (index, (salt, lora_request, features)) in cases.into_iter().enumerate() {
+    for (index, (salt, lora_request, mm_features)) in cases.into_iter().enumerate() {
         assert_eq!(truth(&engine, &prompt, &mirrored[index]), 0, "case {index}");
         let request = EngineCoreRequest {
             cache_salt: salt.map(str::to_string),
             lora_request,
-            mm_features: features.map(Into::into),
+            mm_features,
             ..add(format!("add-{index}"), &prompt)
         };
         to_its_end(&client, request).await?;
@@ -771,32 +793,50 @@ async fn a_zmq_add_brings_its_adapter_and_media_to_events_and_truth() -> anyhow:
     let seen: Vec<_> = relayed
         .into_iter()
         .map(|stored| {
+            let ids: Vec<_> = stored.blocks.iter().map(|b| b.lora_id).collect();
             let keys: Vec<_> = stored.blocks.into_iter().map(|b| b.extra_keys).collect();
-            (stored.lora_name, stored.cache_salt, keys)
+            (stored.lora_name, stored.cache_salt, ids, keys)
         })
         .collect();
     let (name, salt) = (Some("a".to_string()), Some("s".to_string()));
     assert_eq!(
         seen,
         [
-            (None, None, vec![keyed(vec![]), keyed(vec![])]),
+            (
+                None,
+                None,
+                vec![None; 2],
+                vec![keyed(vec![]), keyed(vec![])]
+            ),
             (
                 name.clone(),
                 None,
+                vec![Some(7); 2],
                 vec![keyed(vec![text("a")]), keyed(vec![text("a")])]
             ),
             (
                 None,
                 None,
-                vec![keyed(vec![media("image", 1)]), keyed(vec![])]
+                vec![None; 2],
+                vec![
+                    keyed(vec![media("image", 2)]),
+                    keyed(vec![media("image", -2)])
+                ]
             ),
             (
                 name,
                 salt,
+                vec![Some(7); 2],
                 vec![
                     keyed(vec![text("a"), text("s")]),
                     keyed(vec![text("a"), media("image", 2)])
                 ]
+            ),
+            (
+                None,
+                None,
+                vec![None; 2],
+                vec![keyed(vec![media("raw", 2)]), keyed(vec![media("raw", -2)])]
             ),
         ]
     );
@@ -816,10 +856,6 @@ async fn zero_length_media_spans_match_plain_cache_and_events() -> anyhow::Resul
 
     let zero_cases = [
         ("inside block 0", partition(None, None, &[("ghost", 2, 0)])),
-        (
-            "at block 0 start",
-            partition(None, None, &[("ghost", 0, 0)]),
-        ),
         (
             "across blocks",
             partition(None, None, &[("a", 0, 0), ("b", 2, 0), ("c", 6, 0)]),
@@ -849,6 +885,74 @@ async fn zero_length_media_spans_match_plain_cache_and_events() -> anyhow::Resul
         let (_, hit_zero) = run(&plain_engine, &format!("hit-{label}"), &prompt, 1, case).await?;
         assert_eq!(hit_zero, 8, "{label}: zero-length hits plain cache");
     }
+
+    let decode_prompt: Vec<u32> = (1..=8).collect();
+    let decode_plain = Engine::spawn(params());
+    let (decode_plain_out, decode_plain_cached) = run(
+        &decode_plain,
+        "decode-plain",
+        &decode_prompt,
+        5,
+        &Partition::default(),
+    )
+    .await?;
+    assert_eq!(decode_plain_cached, 0);
+    assert_eq!(decode_plain_out.len(), 5);
+    let decode_plain_batches = batches(&decode_plain).await?;
+    let mut full_decode = decode_prompt.clone();
+    full_decode.extend_from_slice(&decode_plain_out);
+    let decode_plain_keys = reference_keys(&full_decode, None, None, &[]);
+    assert_eq!(decode_plain_keys.len(), 3);
+    assert_eq!(
+        block_hashes(&stores(&decode_plain_batches)),
+        decode_plain_keys
+    );
+
+    let decode_zero = partition(None, None, &[("ghost", 10, 0)]);
+    let decode_engine = Engine::spawn(params());
+    let (decode_out, decode_cached) = run(
+        &decode_engine,
+        "decode-zero",
+        &decode_prompt,
+        5,
+        &decode_zero,
+    )
+    .await?;
+    assert_eq!(decode_cached, 0);
+    assert_eq!(decode_out, decode_plain_out);
+    let decode_events = batches(&decode_engine).await?;
+    assert_eq!(decode_events, decode_plain_batches);
+    for stored in stores(&relayed(&decode_events, Wire::Vllm)?) {
+        for block in &stored.blocks {
+            assert!(
+                block.extra_keys.is_empty(),
+                "decode block [8, 12): {block:?}"
+            );
+        }
+    }
+    assert_eq!(
+        decode_engine.cached_tokens_for(&full_decode).cached_tokens,
+        12
+    );
+    assert_eq!(truth(&decode_engine, &full_decode, &decode_zero), 12);
+    let (_, decode_hit_plain) = run(
+        &decode_engine,
+        "decode-hit-plain",
+        &full_decode,
+        1,
+        &Partition::default(),
+    )
+    .await?;
+    assert_eq!(decode_hit_plain, 12);
+    let (_, decode_hit_zero) = run(
+        &decode_plain,
+        "decode-hit-zero",
+        &full_decode,
+        1,
+        &decode_zero,
+    )
+    .await?;
+    assert_eq!(decode_hit_zero, 12);
 
     let real_only = partition(None, None, &[("real", 1, 2)]);
     let mixed = partition(None, None, &[("ghost", 2, 0), ("real", 1, 2)]);
@@ -959,5 +1063,143 @@ async fn overflowing_lora_id_omits_id_while_preserving_adapter_name() -> anyhow:
             assert_eq!(block.lora_id, want_id, "sglang: {name}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_raw_media_rejects_zmq_add_without_touching_cache_or_events() -> anyhow::Result<()>
+{
+    let rank = 4_392;
+    let (_dir, handshake, input, output) = common::ipc_endpoints()?;
+    let cfg = Config {
+        realistic: true,
+        engine: params(),
+        ..Config::default()
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the rank serves until the test drops its handles"
+    )]
+    let _rank = tokio::spawn(zmq::serve(Arc::new(cfg), handshake.clone(), rank));
+    let client =
+        EngineCoreClient::new(connect_handshake(&handshake, 1, &input, &output, BOUND).await?);
+    let add =
+        |id: &str, prompt: &[u32], mm_features: Option<MmFeaturesPayload>| EngineCoreRequest {
+            request_id: id.to_string(),
+            data_parallel_rank: Some(rank),
+            prompt_token_ids: Some(prompt.to_vec()),
+            mm_features,
+            sampling_params: Some(EngineCoreSamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    let collect = |request: EngineCoreRequest| {
+        let client = &client;
+        async move {
+            let mut stream = client.submit(request).await?;
+            let mut outputs: Vec<EngineCoreOutput> = Vec::new();
+            loop {
+                let output = timeout(BOUND, stream.next())
+                    .await?
+                    .context("the rank sent no terminal output")??;
+                let done = output.finished();
+                outputs.push(output);
+                if done {
+                    return anyhow::Ok(outputs);
+                }
+            }
+        }
+    };
+    to_its_end(&client, add("first", &[92], None)).await?;
+    let engine = fleet_engines()
+        .into_iter()
+        .find(|engine| engine.name() == format!("zmq:{rank}"))
+        .context("the rank's engine")?;
+
+    let raw_item = |id: &str, offset: u64, length: Option<u64>| {
+        let mut position = vec![(Value::from("offset"), Value::from(offset))];
+        if let Some(length) = length {
+            position.push((Value::from("length"), Value::from(length)));
+        }
+        Value::Map(vec![
+            (
+                Value::from("data"),
+                Value::Map(vec![(Value::from("extra"), Value::Boolean(true))]),
+            ),
+            (Value::from("modality"), Value::from("image")),
+            (Value::from("identifier"), Value::from(id)),
+            (Value::from("mm_position"), Value::Map(position)),
+        ])
+    };
+    let prompt: Vec<u32> = (1..=10).collect();
+    let part_a = partition(None, None, &[("img-a", 2, 4)]);
+    let valid_a = MmFeaturesPayload::Raw(Value::Array(vec![raw_item("img-a", 2, Some(4))]));
+
+    let warm = collect(add("warm-a", &prompt, Some(valid_a.clone()))).await?;
+    assert!(warm.iter().all(|o| o.error.is_none()), "{warm:?}");
+    assert_eq!(truth(&engine, &prompt, &part_a), 8);
+    assert_eq!(truth(&engine, &prompt, &Partition::default()), 0);
+    let load_before = engine.load();
+    assert_eq!(load_before.num_cached_blocks, 2);
+    assert_eq!(load_before.num_kv_batches, 1);
+    assert_eq!(load_before.cache_hit_rate, 0.0);
+    let batches_before = batches(&engine).await?;
+
+    let mixed_ab = MmFeaturesPayload::Raw(Value::Array(vec![
+        raw_item("img-a", 2, Some(4)),
+        raw_item("img-b", 6, None),
+    ]));
+    let fresh_prompt: Vec<u32> = (101..=110).collect();
+    let non_array_prompt: Vec<u32> = (201..=210).collect();
+    let bad_cases = [
+        ("mixed-same", prompt.as_slice(), mixed_ab.clone(), "length"),
+        ("mixed-fresh", fresh_prompt.as_slice(), mixed_ab, "length"),
+        (
+            "non-array",
+            non_array_prompt.as_slice(),
+            MmFeaturesPayload::Raw(Value::Map(vec![(
+                Value::from("identifier"),
+                Value::from("img-a"),
+            )])),
+            "array",
+        ),
+    ];
+    for (id, bad_prompt, payload, needle) in bad_cases {
+        let outputs = collect(add(id, bad_prompt, Some(payload))).await?;
+        assert_eq!(outputs.len(), 1, "{id}: {outputs:?}");
+        let out = &outputs[0];
+        assert!(out.new_token_ids.is_empty(), "{id}: {out:?}");
+        assert_eq!(
+            out.finish_reason,
+            Some(EngineCoreFinishReason::Error),
+            "{id}: {out:?}"
+        );
+        assert!(out.prefill_stats.is_none(), "{id}: {out:?}");
+        assert!(out.events.is_none(), "{id}: {out:?}");
+        let err = out.error.as_deref().context("missing RequestError")?;
+        assert_eq!(err.code(), "validation_error", "{id}: {err:?}");
+        assert!(err.message().contains(needle), "{id}: {err:?}");
+    }
+
+    let load_after = engine.load();
+    assert_eq!(load_after.cache_hit_rate, 0.0);
+    assert_eq!(load_after.num_cached_blocks, 2);
+    assert_eq!(load_after.num_kv_batches, 1);
+    assert_eq!(batches(&engine).await?, batches_before);
+    assert_eq!(truth(&engine, &prompt, &part_a), 8);
+    assert_eq!(truth(&engine, &fresh_prompt, &part_a), 0);
+    assert_eq!(truth(&engine, &non_array_prompt, &Partition::default()), 0);
+
+    let follow = collect(add("hit-a", &prompt, Some(valid_a))).await?;
+    assert!(follow.iter().all(|o| o.error.is_none()), "{follow:?}");
+    assert_eq!(
+        follow[0]
+            .prefill_stats
+            .as_ref()
+            .map(|stats| stats.num_cached_tokens),
+        Some(8)
+    );
     Ok(())
 }
