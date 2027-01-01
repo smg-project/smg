@@ -20,7 +20,10 @@ use engine_zmq_client::protocol::{
     sglang::{SglangLayout, SglangProtocol},
     tokenspeed::TokenSpeedProtocol,
     trtllm::TrtllmProtocol,
-    vllm::{logprobs::Logprobs, output::decode_engine_core_outputs, VllmProtocol},
+    vllm::{
+        logprobs::Logprobs, output::decode_engine_core_outputs,
+        structured_outputs::choice_as_grammar, VllmProtocol,
+    },
     EngineProtocol,
 };
 
@@ -188,6 +191,34 @@ fn encoding_an_add_request_allocates_once_on_every_wire() {
             *allocations, 1,
             "allocation calls per add-request encode, {wire}"
         );
+    }
+}
+
+#[test]
+fn choice_as_grammar_allocates_once() {
+    let empty: Vec<String> = Vec::new();
+    let three: Vec<String> = ["positive", "negative", "neutral"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let twenty: Vec<String> = (0..20).map(|i| format!("category_{i:02}")).collect();
+    let escaped: Vec<String> = vec![
+        "say \"hi\"\nline\\two\t\x00\x1f\x7f".to_string(),
+        "café\r\n日本語".to_string(),
+    ];
+
+    for (label, choices) in [
+        ("empty", &empty),
+        ("3 plain", &three),
+        ("20 plain", &twenty),
+        ("escaped+ctrl+utf8", &escaped),
+    ] {
+        let (grammar, allocations) = allocations_during(|| choice_as_grammar(choices));
+        assert_eq!(
+            allocations, 1,
+            "choice_as_grammar ({label}) must allocate once"
+        );
+        assert_eq!(grammar.capacity(), grammar.len(), "{label}");
     }
 }
 

@@ -15,19 +15,18 @@ pub fn validate_engine_path(raw: &str) -> Result<String, RlError> {
             "path must not contain `?` or `#`".to_string(),
         ));
     }
-    let segments: Vec<&str> = path.split('/').collect();
-    if segments.len() > MAX_SEGMENTS {
+    if path.split('/').nth(MAX_SEGMENTS).is_some() {
         return Err(RlError::InvalidEnginePath(format!(
             "path has more than {MAX_SEGMENTS} segments"
         )));
     }
-    for seg in &segments {
+    for seg in path.split('/') {
         if seg.is_empty() {
             return Err(RlError::InvalidEnginePath(
                 "path has an empty segment".to_string(),
             ));
         }
-        if *seg == ".." || *seg == "." {
+        if seg == ".." || seg == "." {
             return Err(RlError::InvalidEnginePath(
                 "path must not contain `.` or `..` segments".to_string(),
             ));
@@ -47,19 +46,22 @@ pub fn validate_engine_path(raw: &str) -> Result<String, RlError> {
 /// Forward the caller's query string minus SMG-owned keys, without re-encoding.
 pub fn passthrough_query(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
-    let kept: Vec<&str> = raw
+    let mut kept = raw
         .split('&')
-        .filter(|pair| !pair.is_empty())
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or(pair);
-            key != "selector"
-        })
-        .collect();
-    if kept.is_empty() {
-        None
-    } else {
-        Some(kept.join("&"))
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("selector"));
+    let first = kept.next()?;
+    let Some(second) = kept.next() else {
+        return Some(first.to_owned());
+    };
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(first);
+    out.push('&');
+    out.push_str(second);
+    for pair in kept {
+        out.push('&');
+        out.push_str(pair);
     }
+    Some(out)
 }
 
 #[cfg(test)]
