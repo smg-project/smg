@@ -2242,3 +2242,37 @@ async fn a_dead_encode_worker_cools_down_and_a_reset_leaves_it_in() {
         );
     }
 }
+
+pub(crate) fn test_rendezvous_dispatch(workers: &[Arc<dyn Worker>]) -> EncodeDispatchPlan {
+    use std::collections::HashMap;
+
+    use crate::routers::grpc::proto_wrapper::{TokenSpeedModality, TokenSpeedTensor};
+
+    EncodeDispatchPlan::new(
+        workers
+            .iter()
+            .enumerate()
+            .map(|(idx, worker)| PreparedEncodeJob {
+                item: PreparedEncodeItem::tokenspeed(
+                    TokenSpeedMultimodalItem {
+                        modality: TokenSpeedModality::Image,
+                        encoder_input: TokenSpeedTensor::inline(
+                            vec![0u8; 4],
+                            vec![1],
+                            "float32".to_string(),
+                        ),
+                        model_specific_tensors: HashMap::new(),
+                        placeholder_token_id: None,
+                        mm_placeholders: Vec::new(),
+                        content_hash: Vec::new(),
+                    },
+                    false,
+                    usize::MAX,
+                ),
+                target: EncodeTarget::Grpc,
+                worker: Arc::clone(worker),
+                bootstrap_room: (idx + 1) as i64,
+            })
+            .collect(),
+    )
+}

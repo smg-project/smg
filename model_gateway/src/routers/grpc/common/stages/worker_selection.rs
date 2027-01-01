@@ -569,18 +569,19 @@ struct SelectionInputs<'a> {
     one_decode_room: OneDecodeRoom,
 }
 
+/// Refuses every pair that a check after the pick would refuse: a refusal added to
+/// `enforce_context_length`, `enforce_output_budget`, `ensure_backend_supports_modalities`,
+/// `vllm_batch_dtype` or `sequential_pd_decode_form` is added here.
 fn wait_admits(
     model: &str,
-    (input, out): (usize, Option<u32>),
+    req: ContextRequirements,
     mm: Option<&multimodal::MultimodalIntermediate>,
     dv: bool,
     (p, d): (&dyn Worker, &dyn Worker),
 ) -> bool {
     let rt = p.metadata().spec.runtime_type;
-    pair_context_length(p, d, model).is_none_or(|w| input <= w as usize)
-        && d.context_length(model)
-            .is_none_or(|w| out.is_none_or(|o| o <= w))
-        && mm.is_none_or(|m| multimodal::backend_supports_modalities(rt, m))
+    req.admits_pair(pair_context_length(p, d, model), d.context_length(model))
+        && mm.is_none_or(|m| multimodal::worker_accepts_intermediate(p, m))
         && !(rt.decode_held_to_vision() && dv && multimodal::worker_language_model_only(d))
 }
 
@@ -845,6 +846,31 @@ impl<'a> SelectionInputs<'a> {
             pair_wait_filter: None,
         }
     }
+
+    fn pd_wait_admits(&self, p: &dyn Worker, d: &dyn Worker) -> bool {
+        wait_admits(
+            self.model_id,
+            self.context_requirements,
+            self.intermediate,
+            self.demand.decode,
+            (p, d),
+        )
+    }
+
+    fn epd_wait_admits(&self, ctx: &RequestContext, p: &dyn Worker, d: &dyn Worker) -> bool {
+        !matches!(
+            ctx.state.encode_outputs,
+            Some(EncodeOutputs::PreparedInput(_))
+        ) && ctx.state.preparation.as_ref().is_some_and(|prep| {
+            wait_admits(
+                self.model_id,
+                ContextRequirements::new(prep, &ctx.input.request_type),
+                self.intermediate,
+                self.demand.decode,
+                (p, d),
+            )
+        })
+    }
 }
 
 #[inline]
@@ -929,17 +955,6 @@ impl WorkerSelectionStage {
                 || prep.total_input_token_count(),
             )
         };
-        let (mid, mm, dv) = (inputs.model_id, inputs.intermediate, inputs.demand.decode);
-        let prepared = matches!(
-            ctx.state.encode_outputs,
-            Some(EncodeOutputs::PreparedInput(_))
-        );
-        let bounds = (
-            prep.max_input_token_count(),
-            output_budget(&input.request_type),
-        );
-        let wait_filter =
-            |p: &dyn Worker, d: &dyn Worker| !prepared && wait_admits(mid, bounds, mm, dv, (p, d));
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
                 let meets_partition = |worker: &dyn Worker| inputs.partition.met_by(worker);
@@ -1086,10 +1101,11 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode => {
-                let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
                     let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
+                    let wait_filter = |p: &dyn Worker, d: &dyn Worker| inputs.pd_wait_admits(p, d);
                     let placement = || PlacementInputs {
                         hold: lent,
                         pair_wait_filter: Some(&wait_filter),
@@ -1152,11 +1168,13 @@ impl WorkerSelectionStage {
                         ));
                     }
                 };
-                let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
                     let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
+                    let wait_filter =
+                        |p: &dyn Worker, d: &dyn Worker| inputs.epd_wait_admits(ctx, p, d);
                     let placement = || PlacementInputs {
                         hold: lent,
                         pair_wait_filter: Some(&wait_filter),
@@ -1465,9 +1483,9 @@ impl WorkerSelectionStage {
                     ),
                     _ => (0, false),
                 };
-                let wait_filter = |p: &dyn Worker, d: &dyn Worker| {
-                    wait_admits(model_id, (len, out), None, dv, (p, d))
-                };
+                let req = ContextRequirements::of_demand(len, false, out);
+                let wait_filter =
+                    |p: &dyn Worker, d: &dyn Worker| wait_admits(model_id, req, None, dv, (p, d));
                 let inputs = PlacementInputs {
                     text,
                     tokens,
@@ -10508,7 +10526,11 @@ mod tests {
                     let (served, ()) = tokio::join!(served, gateway);
                     served.expect("the controller stops clean");
                 }
+            });
 
+            counted_alone(|counted| async move {
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
                 const SG_ENCODE: &str = "grpc://127.0.0.1:8545";
                 const SG_PREFILL: &str = "grpc://127.0.0.1:8546";
                 const SG_DECODE: &str = "grpc://127.0.0.1:8547";
@@ -10683,6 +10705,256 @@ mod tests {
                         3
                     );
 
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        fn u8_image_intermediate() -> multimodal::MultimodalIntermediate {
+            use llm_multimodal::{
+                EncoderFieldLayouts, EncoderInput, ImageDetail, ImageFrame, ImageSource, PixelNorm,
+                PlaceholderRange, PreprocessedEncoderInputs,
+            };
+            use ndarray::{ArrayD, IxDyn};
+
+            use crate::routers::grpc::multimodal::{
+                MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate,
+                PromptBinding,
+            };
+
+            MultimodalIntermediate::try_new(vec![PrecomputedMultimodalIntermediate {
+                preprocessed: PreprocessedEncoderInputs {
+                    encoder_input: EncoderInput::U8 {
+                        patches: ArrayD::from_shape_vec(IxDyn(&[1, 3]), vec![10, 20, 30]).unwrap(),
+                        norm: PixelNorm {
+                            scale: 1.0 / 255.0,
+                            offset: [0.0; 3],
+                            divisor: [1.0; 3],
+                            channel_block: 1,
+                        },
+                    },
+                    feature_token_counts: vec![1],
+                    item_sizes: vec![(1, 1)],
+                    model_specific: HashMap::new(),
+                },
+                media: MediaBatch::Images(vec![Arc::new(ImageFrame::new(
+                    image::DynamicImage::new_rgb8(1, 1),
+                    bytes::Bytes::from_static(b"image"),
+                    ImageDetail::Auto,
+                    ImageSource::InlineBytes,
+                    "u8-image-hash".to_string(),
+                ))]),
+                bindings: vec![PromptBinding {
+                    item_index: 0,
+                    prompt_ordinal: 0,
+                    structural: PlaceholderRange {
+                        offset: 0,
+                        length: 1,
+                    },
+                    patches: vec![],
+                }],
+                placeholder_token_id: Some(10),
+                field_layouts: EncoderFieldLayouts::default(),
+                keep_on_cpu_keys: vec![],
+                encoder_input_key: None,
+                video_timestamps: None,
+            }])
+            .unwrap()
+        }
+
+        #[test]
+        fn a_device_normalizing_vllm_prefill_gives_up_full_target_for_float_pixels_in_a_mixed_pool()
+        {
+            counted_alone(|counted| async move {
+                const P_DEV: &str = "grpc://127.0.0.1:8550";
+                const P_HOST: &str = "grpc://127.0.0.1:8551";
+                const D1: &str = "grpc://127.0.0.1:8552";
+                const D2: &str = "grpc://127.0.0.1:8553";
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let tell_vllm = |url: &str, role: Role, labels: &[(&str, &str)]| {
+                    let stated = WorkerFacts {
+                        key: url.to_owned(),
+                        engine: url.to_owned(),
+                        incarnation: 1,
+                        role,
+                        models: vec![MODEL.to_owned()],
+                        dp_size: 1,
+                        wire_modes: WireModes::GRPC,
+                        engine_kind: "vllm".to_owned(),
+                        vision: true,
+                        labels: labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                        health: HealthPolicy {
+                            probes: false,
+                            ..HealthPolicy::default()
+                        },
+                        ..WorkerFacts::default()
+                    };
+                    let id = holder
+                        .upsert(&store, stated, Registrant::Control)
+                        .expect("store takes row")
+                        .id();
+                    let revision = holder.read_row(id).expect("row stands").revision;
+                    holder.connect_row(&store, id, revision);
+                };
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_vllm(P_DEV, Role::Prefill, &[("mm_device_do_normalize", "true")]);
+                    tell_vllm(D1, Role::Decode, &[("max_running_requests", "1")]);
+                    let app = gateway_following_a_pair(address, [P_DEV, D1]).await;
+                    tell_vllm(P_HOST, Role::Prefill, &[]);
+                    tell_vllm(D2, Role::Decode, &[("max_running_requests", "1")]);
+                    until("all four vllm workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 4 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let d1 = app.worker_registry.get_by_url(D1).expect("d1");
+                    let d2 = app.worker_registry.get_by_url(D2).expect("d2");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(claim_d1) = pd_admission::try_admit_decode(&d1, 1) else {
+                        panic!("occupying d1");
+                    };
+                    let Tried::Claimed(claim_d2) = pd_admission::try_admit_decode(&d2, 1) else {
+                        panic!("occupying d2");
+                    };
+                    let _claims = (claim_d1, claim_d2);
+                    let before = placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let mut kept_host = 0usize;
+                    let mut fell_back = 0usize;
+                    for _ in 0..2 {
+                        let started = Instant::now();
+                        {
+                            let body = serde_json::json!({
+                                "model": MODEL,
+                                "text": "Hello",
+                                "sampling_params": { "n": 2 }
+                            });
+                            let mut ctx = ctx_of(&app, body);
+                            ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                            let (asked, own) = execute_recorded(&stage, &mut ctx)
+                                .await
+                                .expect("float image request placed");
+                            let p_url = ctx
+                                .state
+                                .workers
+                                .as_ref()
+                                .expect("workers")
+                                .prefill_worker()
+                                .expect("p")
+                                .url()
+                                .to_owned();
+                            if asked > 0 && own == 0 {
+                                assert_eq!(
+                                    p_url, P_HOST,
+                                    "device-normalizing vLLM prefill must not keep full target for float pixels"
+                                );
+                                kept_host += 1;
+                            } else {
+                                assert!(
+                                    asked == 0 && own > 0,
+                                    "expected local fallback: ({asked}, {own})"
+                                );
+                                fell_back += 1;
+                            }
+                            let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                            let (prefill_guard, count) = ahead.sent();
+                            count.count();
+                            drop(prefill_guard);
+                        }
+                        released_before_ttl("float image lease released", &store, gw, started)
+                            .await;
+                    }
+                    assert_eq!((kept_host, fell_back), (1, 1));
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]) - before,
+                        1
+                    );
+
+                    for (label, make_mm) in [
+                        (
+                            "u8 image",
+                            u8_image_intermediate as fn() -> multimodal::MultimodalIntermediate,
+                        ),
+                        (
+                            "audio",
+                            audio_intermediate as fn() -> multimodal::MultimodalIntermediate,
+                        ),
+                    ] {
+                        let mut kept = std::collections::HashSet::new();
+                        for _ in 0..2 {
+                            let started = Instant::now();
+                            {
+                                let body = serde_json::json!({
+                                    "model": MODEL,
+                                    "text": "Hello",
+                                    "sampling_params": { "n": 2 }
+                                });
+                                let mut ctx = ctx_of(&app, body);
+                                ctx.state.multimodal_intermediate = Some(make_mm());
+                                let (asked, own) = execute_recorded(&stage, &mut ctx)
+                                    .await
+                                    .expect("compatible batch kept");
+                                assert!(
+                                    asked > 0 && own == 0,
+                                    "{label} must keep controller full target: ({asked}, {own})"
+                                );
+                                let p_url = ctx
+                                    .state
+                                    .workers
+                                    .as_ref()
+                                    .expect("workers")
+                                    .prefill_worker()
+                                    .expect("p")
+                                    .url()
+                                    .to_owned();
+                                kept.insert(p_url);
+                                let ahead =
+                                    ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                                let (prefill_guard, count) = ahead.sent();
+                                count.count();
+                                drop(prefill_guard);
+                            }
+                            released_before_ttl("compatible lease released", &store, gw, started)
+                                .await;
+                        }
+                        assert!(
+                            kept.contains(P_DEV) && kept.contains(P_HOST),
+                            "{label}: {kept:?}"
+                        );
+                    }
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]) - before,
+                        1
+                    );
                     stop.send(()).expect("the controller still serves");
                 };
                 let (served, ()) = tokio::join!(served, gateway);

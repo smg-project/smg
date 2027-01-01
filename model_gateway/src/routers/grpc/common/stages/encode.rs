@@ -195,6 +195,10 @@ impl EncodeDispatchPlan {
         self.jobs.len()
     }
 
+    pub(crate) fn jobs(&self) -> &[PreparedEncodeJob] {
+        &self.jobs
+    }
+
     pub(crate) fn into_jobs(self) -> Vec<PreparedEncodeJob> {
         self.jobs
     }
@@ -930,4 +934,4 @@ pub(crate) fn test_components() -> Arc<context::SharedComponents> {
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/encode/tests.rs"]
-mod tests;
+pub(crate) mod tests;

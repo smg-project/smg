@@ -54,7 +54,9 @@ use crate::{
             backend_client::{BackendClient, EncodeDispatchFailure},
             common::stages::{
                 dispatch_metadata::weight_version_of,
-                encode::{EncodeDispatchPlan, PreparedInputJob, PreparedInputPlan},
+                encode::{
+                    EncodeDispatchPlan, PreparedEncodeJob, PreparedInputJob, PreparedInputPlan,
+                },
             },
             context::{
                 stage_output, ClientSelection, DispatchContext, EncodeOutputs, ExecutionPlan,
@@ -69,6 +71,7 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
+                mark_error_reason,
                 stream_failure::{cool_down_if_disconnected, cool_down_stream, UpstreamClass},
                 tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
@@ -284,7 +287,18 @@ pub(crate) fn execute_plan<'a>(
                 let admission =
                     pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
                         .await?;
-                if admission.as_ref().is_some_and(|claim| claim.waited) {
+                let waited = admission.as_ref().is_some_and(|claim| claim.waited);
+                if waited
+                    || (ctx.attempt > 0
+                        && matches!(ctx.encode_outputs, Some(EncodeOutputs::Rendezvous { .. })))
+                {
+                    pending_encoders_still_registered(
+                        ctx.encode_outputs.as_ref(),
+                        ctx.workers.as_ref(),
+                        selection.worker_registry(),
+                    )?;
+                }
+                if waited {
                     pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
                 }
                 admission
@@ -778,6 +792,50 @@ fn pair_still_registered(
         }
     }
     Ok(())
+}
+
+fn pending_encoders_still_registered(
+    encode: Option<&EncodeOutputs>,
+    workers: Option<&WorkerSelection>,
+    registry: &WorkerRegistry,
+) -> Result<(), Response> {
+    let gone = match encode {
+        Some(EncodeOutputs::Rendezvous { dispatch, .. }) => dispatch
+            .jobs()
+            .iter()
+            .map(PreparedEncodeJob::worker)
+            .find(|w| !registry.is_current_handle(w)),
+        Some(EncodeOutputs::Push(p)) => std::iter::once(&p.encoder)
+            .chain(
+                p.fanout
+                    .iter()
+                    .flat_map(|f| f.assignments.iter().map(|a| &a.worker)),
+            )
+            .find(|w| !registry.is_current_handle(w)),
+        Some(EncodeOutputs::PreparedInput(_)) => workers
+            .and_then(WorkerSelection::encode_assignments)
+            .into_iter()
+            .flatten()
+            .map(|a| &a.worker)
+            .find(|w| !registry.is_current_handle(w)),
+        None => None,
+    };
+    gone.map_or(Ok(()), |w| Err(deregistered_encode_response(w.as_ref())))
+}
+
+fn deregistered_encode_response(worker: &dyn Worker) -> Response {
+    warn!(
+        worker = worker.redacted_url(),
+        "Selected encode worker is no longer the live registered instance; \
+         aborting its EPD dispatch"
+    );
+    let mut response = error::service_unavailable(
+        "encode_worker_failed_to_start",
+        "Encode worker failed to start: selected encode worker was deregistered or replaced",
+    );
+    mark_error_reason(&mut response, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
+    mark_non_retryable(&mut response);
+    response
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -9195,3 +9253,7 @@ mod batch_decode_sent;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/transport_cooldown.rs"]
 mod transport_cooldown;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/deregistered_encoder.rs"]
+mod deregistered_encoder;

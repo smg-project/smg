@@ -246,8 +246,7 @@ pub(crate) fn fleet_reads_format(
 }
 
 pub(crate) fn backend_supports_modalities(rt: RuntimeType, m: &MultimodalIntermediate) -> bool {
-    !m.batches().is_empty()
-        && runtime_reads_format(rt, m.encoder_input_format())
+    runtime_reads_format(rt, m.encoder_input_format())
         && m.batches()
             .iter()
             .all(|b| runtime_supports_modality(rt, b.media.modality()))
