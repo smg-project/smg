@@ -10,6 +10,8 @@ use crate::service::controller::{
     workers::discovery::{tests::Authority, DiscoverySettings},
 };
 
+mod check_interval_cap;
+
 impl Credential {
     pub(in crate::service::controller::workers::discovery) fn for_test(value: &str) -> Self {
         Self(value.to_owned())

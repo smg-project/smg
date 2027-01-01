@@ -1,6 +1,8 @@
 //! Verbatim proxy of one engine-native route to one worker.
 
 use std::{
+    borrow::Cow,
+    fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -147,41 +149,117 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.control_dial_url == live.control_dial_url
 }
 
-struct FlushFlag(Option<Value>);
-
-impl<'de> serde::Deserialize<'de> for FlushFlag {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::{IgnoredAny, MapAccess, Visitor};
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = FlushFlag;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<FlushFlag, A::Error> {
-                let mut flush = None;
-                while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
-                    if k == "flush_cache" {
-                        flush = Some(m.next_value()?);
-                    } else {
-                        let _ = m.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(FlushFlag(flush))
-            }
+fn last_json_field(body: &[u8], key: &str) -> Result<Option<Value>, serde_json::Error> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+    struct Field<'a>(&'a str);
+    impl<'de> Visitor<'de> for Field<'_> {
+        type Value = Option<Value>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
         }
-        d.deserialize_map(V)
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Option<Value>, A::Error> {
+            let mut found = None;
+            while let Some(k) = m.next_key::<Cow<'de, str>>()? {
+                if k == self.0 {
+                    found = Some(m.next_value()?);
+                } else {
+                    let _ = m.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for Field<'_> {
+        type Value = Option<Value>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Option<Value>, D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let value = Field(key).deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+fn release_memory_flushes_cache(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return true;
+    }
+    match last_json_field(body, "tags") {
+        Ok(None | Some(Value::Null)) => true,
+        Ok(Some(Value::Array(tags))) => {
+            tags.is_empty() || tags.iter().any(|tag| tag.as_str() == Some("kv_cache"))
+        }
+        Ok(Some(_)) | Err(_) => false,
     }
 }
 
+fn decode_query_part(raw: &str) -> Cow<'_, str> {
+    if !raw.bytes().any(|b| matches!(b, b'%' | b'+')) {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push(((hi as u8) << 4) | (lo as u8));
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn sleep_query_level(query: Option<&str>) -> Option<Cow<'_, str>> {
+    let mut level = None;
+    if let Some(query) = query {
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if decode_query_part(k) == "level" {
+                level = Some(decode_query_part(v));
+            }
+        }
+    }
+    level
+}
+
+fn sleep_flushes_cache(query: Option<&str>) -> bool {
+    sleep_query_level(query).is_none_or(|v| matches!(v.trim().parse::<i32>(), Ok(1 | 2)))
+}
+
 pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
-    req.path == "flush_cache"
-        || (req.method == Method::POST
-            && req.path.starts_with("update_weights_")
-            && !req.path.contains('/')
-            && (req.body.is_empty()
-                || serde_json::from_slice::<FlushFlag>(&req.body)
-                    .is_ok_and(|f| f.0 != Some(Value::Bool(false)))))
+    match req.path.as_str() {
+        "flush_cache" => true,
+        "release_memory_occupation" => release_memory_flushes_cache(&req.body),
+        "reset_prefix_cache" if req.method == Method::POST => true,
+        "sleep" if req.method == Method::POST => sleep_flushes_cache(req.query.as_deref()),
+        path if req.method == Method::POST
+            && path.starts_with("update_weights_")
+            && !path.contains('/') =>
+        {
+            req.body.is_empty()
+                || last_json_field(&req.body, "flush_cache")
+                    .is_ok_and(|v| v != Some(Value::Bool(false)))
+        }
+        _ => false,
+    }
 }
 
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
@@ -383,6 +461,13 @@ async fn call_over_engine_connection(
             ),
         ));
     }
+    if req.path == "sleep" && sleep_query_level(req.query.as_deref()).is_some() {
+        return Err(no_control_endpoint(
+            worker,
+            "its engine connection cannot forward `sleep` query `level`; label `rl.control_url` \
+             to reach the engine's own control app",
+        ));
+    }
     // An empty object means the route's defaults, as no body does (callers send `{}` where the
     // framework requires a JSON body), so it is a call without an argument.
     let body = if req.body.is_empty() {
@@ -441,11 +526,13 @@ async fn call_over_engine_connection(
         body,
         body_truncated: false,
     };
-    if !outcome.is_success() || outcome.body["success"] == false {
-        let confirmed = ok.as_deref().unwrap_or_default();
-        if confirmed.is_empty() {
-            flush.disarm();
-        } else if worker.is_dp_aware && !confirmed.contains(&None) {
+    if !replies.iter().any(|reply| reply.success) {
+        flush.disarm();
+    } else if (!outcome.is_success() || outcome.body["success"] == false) && worker.is_dp_aware {
+        if let Some(confirmed) = ok
+            .as_deref()
+            .filter(|rs| !rs.is_empty() && !rs.contains(&None))
+        {
             if let Some(c) = collector {
                 let mut urls = state.view.dp_rank_urls(&worker.base_url);
                 urls.extend((!urls.contains(&worker.url)).then(|| worker.url.clone()));
@@ -458,7 +545,7 @@ async fn call_over_engine_connection(
             }
             flush.disarm();
         }
-        // Otherwise an unranked worker or unattributed success keeps the guard armed to clear all.
+        // Otherwise an unattributed success keeps the guard armed to clear all.
     }
     record_control_call(
         op,

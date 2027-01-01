@@ -2831,7 +2831,7 @@ pub(crate) mod tests {
             sources.len()
         );
         for known in [
-            "integration/tests/api_tests.rs",
+            "integration/tests/http_api_suite.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
             "../bindings/python/src/lib.rs",

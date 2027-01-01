@@ -1051,3 +1051,198 @@ async fn fanout_2xx_flushes_once_and_non_mutating_cancel_does_not_flush() {
         "2xx fan-out flush must invoke hook exactly once"
     );
 }
+
+#[tokio::test]
+async fn fanout_lifecycle_routes_flush_only_succeeded_workers_across_transports() {
+    use std::sync::Mutex;
+
+    use crate::{
+        calls::RankReply,
+        testing::{zmq_worker, FakeCalls},
+    };
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let err_500 = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({}), 0).await;
+
+    let mut g0 = worker("g0", "grpc://g:30000@0", RuntimeType::Sglang);
+    (g0.connection_mode, g0.control_url) = (ConnectionMode::Grpc, Some(ok.url.clone()));
+    let mut g1 = worker("g1", "grpc://g:30000@1", RuntimeType::Sglang);
+    (g1.connection_mode, g1.control_url) = (ConnectionMode::Grpc, Some(ok.url.clone()));
+    let mut g_no_ctl = worker("g-no-ctl", "grpc://no-ctl:30000", RuntimeType::Sglang);
+    (g_no_ctl.connection_mode, g_no_ctl.control_url) = (ConnectionMode::Grpc, None);
+
+    let z_ok_calls = FakeCalls::succeeding(1);
+    let z_ok = zmq_worker("z-ok", z_ok_calls.clone());
+    let z_mix_calls = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "rank 1 busy".to_string(),
+        },
+    ]));
+    let z_mix = zmq_worker("z-mix", z_mix_calls.clone());
+    let z_bad = zmq_worker(
+        "z-bad",
+        FakeCalls::answering(Ok(vec![RankReply {
+            success: false,
+            message: "busy".to_string(),
+        }])),
+    );
+
+    let workers = vec![
+        worker("h-ok", &ok.url, RuntimeType::Sglang),
+        worker("h-500", &err_500.url, RuntimeType::Sglang),
+        g0,
+        g1,
+        g_no_ctl,
+        z_ok,
+        z_mix,
+        z_bad,
+    ];
+    let st = state(workers, 4);
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let hook: crate::CacheFlushHook = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |mut urls: Vec<String>| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    for (uri, body) in [
+        (
+            "/engine/release_memory_occupation?selector=model%3Dmock-model",
+            r#"{"tags":["weights"]}"#,
+        ),
+        ("/engine/sleep?selector=model%3Dmock-model&level=0", ""),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS, "{uri}");
+        if uri.contains("level=0") {
+            let payload = json_body(resp).await;
+            let z_fail = payload["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["worker_id"] == "z-ok")
+                .expect("z-ok must fail pre-dispatch on sleep?level=0");
+            assert_eq!(z_fail["error"], "no_control_endpoint");
+            assert_eq!(z_fail["connection_mode"], "zmq");
+        }
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "weights-only release and sleep level=0 fan-outs must not flush: {:?}",
+        *seen.lock().unwrap()
+    );
+
+    let mut http_and_grpc = vec![
+        ok.url.clone(),
+        "grpc://g:30000@0".to_string(),
+        "grpc://g:30000@1".to_string(),
+    ];
+    http_and_grpc.sort();
+    let mut all_flushing = vec![
+        ok.url,
+        "grpc://g:30000@0".to_string(),
+        "grpc://g:30000@1".to_string(),
+        "ipc:///tmp/smg-zmq/z-ok".to_string(),
+        "ipc:///tmp/smg-zmq/z-mix".to_string(),
+    ];
+    all_flushing.sort();
+    for (idx, (uri, body, want)) in [
+        (
+            "/engine/release_memory_occupation?selector=model%3Dmock-model",
+            r#"{"tags":["kv_cache"]}"#,
+            &all_flushing,
+        ),
+        (
+            "/engine/sleep?selector=model%3Dmock-model&level=2",
+            "",
+            &http_and_grpc,
+        ),
+        (
+            "/engine/sleep?selector=model%3Dmock-model",
+            "",
+            &all_flushing,
+        ),
+        (
+            "/engine/reset_prefix_cache?selector=model%3Dmock-model",
+            "",
+            &all_flushing,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS, "{uri}");
+        let payload = json_body(resp).await;
+        if uri.contains("level=2") {
+            let z_fail = payload["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["worker_id"] == "z-ok")
+                .expect("z-ok must fail pre-dispatch on sleep?level=2");
+            assert_eq!(z_fail["error"], "no_control_endpoint");
+        } else {
+            let mix_fail = payload["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["worker_id"] == "z-mix")
+                .expect("mixed-rank ZMQ worker must stay in failed[]");
+            assert_eq!(mix_fail["error"], "upstream_error");
+            assert_eq!(mix_fail["status"], 400);
+        }
+        let batches = seen.lock().unwrap();
+        assert_eq!(batches.len(), idx + 1, "{uri} must batch into one flush");
+        assert_eq!(&batches[idx], want, "{uri}");
+    }
+
+    let expected_zmq = vec![
+        (
+            "release_memory_occupation".to_string(),
+            Some(json!({"tags": ["weights"]})),
+        ),
+        (
+            "release_memory_occupation".to_string(),
+            Some(json!({"tags": ["kv_cache"]})),
+        ),
+        ("sleep".to_string(), None),
+        ("reset_prefix_cache".to_string(), None),
+    ];
+    for calls in [z_ok_calls, z_mix_calls] {
+        let dispatched: Vec<(String, Option<Value>)> =
+            calls.seen().into_iter().map(|(m, b, _)| (m, b)).collect();
+        assert_eq!(dispatched, expected_zmq);
+    }
+}
