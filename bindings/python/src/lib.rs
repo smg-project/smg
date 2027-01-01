@@ -1328,10 +1328,12 @@ impl Router {
 
         let pd_pairing_mode = self.parse_pd_pairing_mode()?;
         let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+        let grand_central = self.parse_grand_central()?;
 
         Ok(config::RouterConfig::builder()
             .mode(mode)
             .policy(policy)
+            .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .cache_boundaries(self.cache_boundaries.clone())
@@ -1498,7 +1500,6 @@ impl Router {
             None
         };
 
-        let grand_central = self.parse_grand_central()?;
         let supplied_worker_urls = if self.grand_central_address.is_some() {
             self.worker_urls
                 .iter()
@@ -1628,7 +1629,6 @@ impl Router {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
-            .grand_central(grand_central)
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(self.grand_central_client_cert_path.as_ref())
             .maybe_grand_central_client_key_path(self.grand_central_client_key_path.as_ref())

@@ -1059,6 +1059,7 @@ impl CliArgs {
             .connection_mode(connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .policy(self.routing_policy())
+            .grand_central(self.routing.grand_central == "on")
             .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.routing.grand_central_answer_wait_ms)
             .cache_boundaries(self.routing.cache_boundaries.clone())
@@ -1309,7 +1310,6 @@ impl CliArgs {
             .maybe_reasoning_parser(self.model.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.model.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
-            .grand_central(self.routing.grand_central == "on")
             .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(
                 self.routing.grand_central_client_cert_path.as_ref(),

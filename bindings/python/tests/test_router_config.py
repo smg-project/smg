@@ -1058,6 +1058,10 @@ class TestGrandCentralAddressZmqRefusal:
         assert "ZMQ" not in str(info.value)
 
 
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
 @pytest.mark.parametrize(
     "inactive_urls",
     [

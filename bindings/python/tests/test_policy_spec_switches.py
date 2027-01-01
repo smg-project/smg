@@ -307,6 +307,10 @@ def test_a_setting_no_document_says_is_one_error_row_and_a_failing_exit():
     assert "Traceback" not in answer.stderr
 
 
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
 def test_the_print_under_a_controller_describes_the_warning_without_off():
     answer = launcher(
         "--grand-central-address",
@@ -331,6 +335,18 @@ def test_the_print_under_a_controller_describes_the_warning_without_off():
     assert "until the controller's first spec arrives" in answer.stderr, answer.stderr
     assert "--grand-central off" not in answer.stderr, answer.stderr
     assert "refuses these flags" not in answer.stderr, answer.stderr
+
+    refused = launcher(
+        "--grand-central",
+        "off",
+        "--grand-central-address",
+        "ctrl:30100",
+        "--print-policy-spec",
+    )
+    assert refused.returncode == 1, refused.stderr
+    assert refused.stdout == "", refused.stdout
+    assert "grand_central_address" in refused.stderr, refused.stderr
+    assert "set --grand-central on" in refused.stderr, refused.stderr
 
 
 @pytest.mark.parametrize("source", ["flag", "environment"])
