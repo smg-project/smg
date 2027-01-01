@@ -1114,6 +1114,7 @@ fn epd_after_prefill_decode_again_does_not_double_count_encoder_overload() {
             prefill_prompt_tokens: 0,
             wire: tests::grpc_wire(runtime_type),
             tried: &[],
+            attempt: None,
             ledger: &ledger,
             claimed: false,
         };
