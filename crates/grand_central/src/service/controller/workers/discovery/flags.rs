@@ -315,6 +315,14 @@ impl fmt::Debug for ClientTls {
 /// panics where it overflows.
 const MAX_START_PAUSE_SECS: u64 = 365 * 24 * 60 * 60;
 
+fn within_a_year(flag: &'static str, secs: u64) -> Result<u64, ConfigError> {
+    if secs <= MAX_START_PAUSE_SECS {
+        return Ok(secs);
+    }
+    let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
+    Err(refuse(flag, most))
+}
+
 /// How long a registration waits for a found worker that is still
 /// starting, in whole seconds: what the start's three timing flags state,
 /// under a gateway's names.
@@ -761,14 +769,6 @@ fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigError> {
 /// read and an empty one are refused under the flag, with the path. An
 /// identity is held to its kind where the HTTP client is built, and a CA
 /// file where it is read ([`read_ca`]).
-fn within_a_year(flag: &'static str, secs: u64) -> Result<u64, ConfigError> {
-    if secs <= MAX_START_PAUSE_SECS {
-        return Ok(secs);
-    }
-    let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
-    Err(refuse(flag, most))
-}
-
 fn read_pem(flag: &'static str, path: &Path) -> Result<Vec<u8>, ConfigError> {
     let bad_file = |reason: String| refuse(flag, format!("{}: {reason}", path.display()));
     let content = fs::read(path).map_err(|error| bad_file(error.to_string()))?;

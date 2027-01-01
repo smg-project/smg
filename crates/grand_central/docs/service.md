@@ -239,7 +239,7 @@ The binary then takes the gateway's worker discovery flags, under the same names
 |---|---|---|
 | `--discovery-provider` | unset | One of `kubernetes`, `file`, `slurm` and `consul`. With neither this nor `--service-discovery`, the controller runs no provider. |
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
-| `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. The second pass over the found rows' cache-event word runs after it too. |
+| `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive and at most 31,536,000: one year. Failed starts retry after it. The second pass over found rows' cache-event word runs after it too. |
 | `--worker-startup-timeout-secs` | 1800 | Seconds a found worker that is still starting is polled before its registration fails, positive. |
 | `--worker-startup-delay` | 0 | Seconds a found worker is left alone before its first startup check, at most 31,536,000: one year. |
 | `--worker-startup-check-interval` | 30 | Seconds between two startup checks of a found worker, positive and at most 31,536,000: one year. |
