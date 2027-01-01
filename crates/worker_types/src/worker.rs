@@ -1148,8 +1148,8 @@ impl std::str::FromStr for TransportMode {
 /// Where media is fetched and preprocessed for an engine's gRPC workers:
 /// - `Auto`: forward media refs when every model worker supports it, else preprocess on router.
 /// - `Router`: always preprocess on the router (kill switch).
-/// - `Worker`: forward refs (requests with `max_long_side_pixel`/`fps`/non-default `detail` stay
-///   on router unless all workers support `mm_item_hints`/`mm_item_detail`, no audio, not SGLang).
+/// - `Worker`: forward refs, failing when no capable worker exists (`max_long_side_pixel`/`fps`/
+///   non-default `detail` stay on router unless all workers apply them, no audio, not SGLang).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -1912,10 +1912,10 @@ impl SchedulerLoadSnapshot {
     }
 
     /// Yields [`Self::values`] followed by stated fixed token counts absent from the list (zero
-    /// included so idle transitions are seen). Own-source counts carry no age; [`Self::kept`]
-    /// counts require [`Self::kept_used_tokens_age_ms`] and use it as their age, while kept counts
-    /// without an age are omitted. Entries lacking positive capacity
-    /// ([`WorkerLoadResponse::has_absolute_token_data`]) yield neither count.
+    /// included so idle transitions are seen). Own-source counts carry no age; a kept count
+    /// ([`Self::kept`]) needs its age ([`Self::kept_used_tokens_age_ms`] for the used count,
+    /// [`Self::kept_total_tokens_age_ms`] for capacity) and carries it. Entries lacking positive
+    /// capacity ([`WorkerLoadResponse::has_absolute_token_data`]) yield neither count.
     pub fn named_values(&self) -> impl Iterator<Item = NamedValue> + '_ {
         let [used, capacity, tokens] = &*FIXED_COUNT_NAMES;
         let sized = self.max_total_num_tokens > 0;
@@ -2333,9 +2333,9 @@ impl WorkerLoadResponse {
             && self.loads.len() >= usize::try_from(self.dp_rank_count).unwrap_or(0)
     }
 
-    /// Resident context tokens summed across all DP ranks; `None` unless every rank reports them
-    /// or if fewer entries are present than the stated rank count. Order-independent and
-    /// saturating at `i64` bounds so nothing wraps.
+    /// Resident context tokens summed across all DP ranks; `None` for an empty report, when any
+    /// rank omits them, or when fewer entries are listed than the stated rank count.
+    /// Order-independent and saturating at `i64` bounds so nothing wraps.
     pub fn total_resident_tokens(&self) -> Option<i64> {
         if !self.lists_every_rank() {
             return None;
