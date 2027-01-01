@@ -694,6 +694,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
   Where neither is so, a pair's lease stays.
 
+- Behind pages with `resume`, the controller also drops each ticket it holds of that gateway ahead of releasing unlisted sides.
+
 - On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
@@ -803,6 +805,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A side whose dispatch the gateway reported is listed as dispatched, on the worker that report named.
   Any other is listed as waiting, on the first target of its pick.
+
+- A copy's (`DecideRequest.mirror`) lease is listed as a `chosen` single with no session key, writes no pin, and stays listed while an unread end awaits replay.
 
 - A pair's decode that its first decision named and no call issued is listed as chosen, on the first decode that decision named.
   It is stated under its prefill's lease and no session key: the link holds no lease of that side.

@@ -120,7 +120,7 @@ impl Stream for Unread {
         else {
             return Poll::Ready(None);
         };
-        let Some((frame, _)) = ready!(queue.poll_recv(context)) else {
+        let Some((frame, _, _)) = ready!(queue.poll_recv(context)) else {
             return Poll::Ready(None);
         };
         this.seq += 1;
@@ -147,6 +147,13 @@ impl Drop for Unread {
             resume_unwind(panic);
         }
     }
+}
+
+fn mirror_hold(state: &State, lease: Option<(u64, Side)>) -> Option<Box<Held>> {
+    let held = state.leases.get(&lease?.0).filter(|held| held.mirror)?;
+    let mut kept = held.clone();
+    kept.take_wait();
+    Some(Box::new(kept))
 }
 
 fn micros(length: Duration) -> u32 {
@@ -544,7 +551,11 @@ impl Shared {
                 let lease = ended(&frame);
                 // The line is no longer than half the session's queue, so only a queue whose
                 // stream is gone refuses. What it refuses waits for the next session with the rest.
-                let queued = (waited(frame, late), single.then_some(made));
+                let queued = (
+                    waited(frame, late),
+                    single.then_some(made),
+                    mirror_hold(&state, lease),
+                );
                 if let Err(refused) = open.reports.try_send(queued) {
                     line.push_front((made, refused.into_inner().0, single));
                     state.line = mem::take(&mut line);
@@ -820,9 +831,9 @@ impl Shared {
             (None, None) => return Ok(()),
         };
         let sent = if queue.capacity() > spare {
-            queue.try_send((frame, None))
+            queue.try_send((frame, None, None))
         } else {
-            Err(mpsc::error::TrySendError::Full((frame, None)))
+            Err(mpsc::error::TrySendError::Full((frame, None, None)))
         };
         if !matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
             return Ok(());
@@ -865,7 +876,8 @@ impl Shared {
         let Some(open) = state.open.as_ref() else {
             return;
         };
-        if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None, None))
+        {
             let full = state.close(Error::FrameQueueFull);
             drop(state);
             if let Some(open) = full {
@@ -884,7 +896,7 @@ impl Shared {
             _ => state
                 .leases
                 .get_mut(&lease_id)
-                .and_then(|held| held.dispatched(target_index)),
+                .and_then(|held| held.dispatched(target_index).filter(|_| !held.mirror)),
         };
         if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
             state.pins.sent(key, target, Instant::now());
@@ -909,7 +921,7 @@ impl Shared {
         if state.session != expected {
             return Err((SessionGone::Changed, None));
         }
-        let close_full = match open.reports.try_send((frame, None)) {
+        let close_full = match open.reports.try_send((frame, None, None)) {
             Ok(()) => {
                 if let Some((side, lease_id, target_index)) = info {
                     Self::record_dispatched(&mut state, side, lease_id, target_index);
@@ -956,9 +968,13 @@ impl Shared {
             state.wait(frame, single, retired);
             return;
         };
-        match open.reports.try_send((frame, single.then(Instant::now))) {
+        let held = mirror_hold(&state, lease);
+        match open
+            .reports
+            .try_send((frame, single.then(Instant::now), held))
+        {
             Ok(()) => state.left(lease, retired),
-            Err(mpsc::error::TrySendError::Full((frame, _))) => {
+            Err(mpsc::error::TrySendError::Full((frame, _, _))) => {
                 let full = state.close(Error::FrameQueueFull);
                 state.wait(frame, single, retired);
                 drop(state);
@@ -966,7 +982,7 @@ impl Shared {
                     open.drop_contained();
                 }
             }
-            Err(mpsc::error::TrySendError::Closed((frame, _))) => {
+            Err(mpsc::error::TrySendError::Closed((frame, _, _))) => {
                 state.wait(frame, single, retired);
             }
         }
@@ -980,7 +996,7 @@ impl Shared {
         // The reports keep half of the queue: a tell takes none of it.
         let queue = &open.reports;
         if queue.capacity() > queue.max_capacity() / 2 {
-            let _ = queue.try_send((frame, None));
+            let _ = queue.try_send((frame, None, None));
         }
     }
 
@@ -1291,10 +1307,13 @@ impl Shared {
         };
         let id = frame.request_id.as_slice();
         let held = match &answer {
-            Answer::Decision(decision, _) => {
-                let asked = open.pending.get_key_value(id);
-                asked.and_then(|(request, _)| Held::of(decision, request))
-            }
+            Answer::Decision(decision, _) => open.pending.get_key_value(id).and_then(|(req, w)| {
+                let mut held = Held::of(decision, req)?;
+                if let Some(own) = &mut held.1 {
+                    own.mirror = w.mirror;
+                }
+                Some(held)
+            }),
             Answer::Busy(_) => None,
         };
         let queued = match &answer {

@@ -1031,3 +1031,90 @@ fn unanswered_forgets_lazily_preserves_eviction_order_and_compacts() {
     assert!(compacted.oldest_first.capacity() <= 2 * UNANSWERED);
     assert!(compacted.contains(&id_of(0)) && compacted.contains(&id_of(2 * UNANSWERED)));
 }
+
+#[tokio::test]
+async fn a_mirror_lease_is_listed_chosen_without_live_pins_and_survives_unread_completion_hand_back(
+) {
+    let mut peer = Peer::session(
+        Link::idle(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut peer).await, (0, 0));
+    let link = peer.link.clone();
+
+    // Live keyed ask pins key 41 -> worker 70; mirror keyed ask uses key 99 -> worker 80.
+    let _ = taken(&mut peer, 1, keyed(7, 41, &[70])).await;
+    link.queue_frame(sent(7, 0));
+    let _ = within(peer.reports.next()).await.expect("live dispatch");
+
+    let mirror_req = DecideRequest {
+        mirror: true,
+        ..request(2)
+    };
+    let mut mirror_ask = Box::pin(link.ask(mirror_req.clone(), WAIT));
+    assert!(poll(mirror_ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror_req));
+    peer.answer(2, WELCOME_TERM, keyed(8, 99, &[80, 81]));
+    let _ = within(mirror_ask).await.expect("mirror decision");
+    link.queue_frame(sent(8, 1));
+    let _ = within(peer.reports.next()).await.expect("mirror dispatch");
+
+    let ((lease_count, pin_count), listed, pins) = paged(&link, 4);
+    assert_eq!((lease_count, pin_count), (2, 1));
+    assert_eq!(
+        pins.iter()
+            .map(|p| (p.key, p.worker_id, p.dp_rank))
+            .collect::<Vec<_>>(),
+        vec![(41, 70, 1)],
+        "mirror dispatch must never write a live session pin"
+    );
+    let mirror = listed
+        .iter()
+        .find(|a| a.lease.as_ref().is_some_and(|l| l.id == 8))
+        .expect("mirror lease listed");
+    assert!(mirror.chosen, "mirror lease must be listed chosen");
+    assert!(mirror.dispatched, "mirror dispatch state must be preserved");
+    assert_eq!((mirror.worker_id, mirror.dp_rank), (81, 1));
+    assert_eq!(
+        mirror.lease.as_ref().expect("lease").session_key,
+        0,
+        "mirror lease must state session_key 0"
+    );
+
+    // Queue mirror Completed while session is open, then close BEFORE transport consumes it.
+    link.queue_frame(completed(8));
+    peer.end_session().await;
+    drop(peer);
+
+    let (_, after_hand_back, _) = paged(&link, 4);
+    assert!(
+        after_hand_back
+            .iter()
+            .any(|a| a.lease.as_ref().is_some_and(|l| l.id == 8) && a.chosen),
+        "unread mirror Completed in hand_back must keep mirror listed across Welcome"
+    );
+
+    // Reconnect replays Completed behind Welcome; once transport consumes it, HelloPage omits it.
+    let mut next = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut next).await, (2, 2));
+    let replayed = within(next.reports.next()).await.expect("replayed end");
+    assert_eq!(replayed.frame, Some(completed(8)));
+    let (_, after_consume, _) = paged(&link, 4);
+    assert!(
+        !after_consume
+            .iter()
+            .any(|a| a.lease.as_ref().is_some_and(|l| l.id == 8)),
+        "consumed mirror Completed must leave HelloPage"
+    );
+}

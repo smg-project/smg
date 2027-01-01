@@ -1951,3 +1951,381 @@ bindings:
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("clean stop");
 }
+
+#[tokio::test]
+async fn mirror_reconnect_reconciles_lost_dispatch_orphan_expiry_metrics_and_cross_leader_failover()
+{
+    use smg_grand_central::service::{
+        client::Link,
+        proto::{
+            completed::Class, identity, Completed, Dispatched, Identity, Lease, LeaseAssertion,
+            Side,
+        },
+    };
+    use tonic::transport::Endpoint;
+
+    const GATEWAY: &str = "gateway-mirror-reconnect";
+    const MODEL: &str = "model-a";
+
+    let spec = "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+  routing_key: { sources: [{ header: x-session }] }
+sessions:
+  sticky: { ttl_s: 300 }
+admissions:
+  capped:
+    load_limits:
+      single: [{ limit: 1, metrics: [{ name: sent.requests }] }]
+    scheduler:
+      retry_after_s: { min: 1, max: 2 }
+      queues: [{ size: 8, timeout_ms: 5000 }]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    sessions: sticky
+    admission: capped
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+";
+
+    let make_controller = |spec_path: std::path::PathBuf| async move {
+        let mut controller = Controller::bind(config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("gateway listener");
+        std::fs::write(&spec_path, spec).expect("write spec");
+        controller.spec_file(&spec_path).await.expect("accept spec");
+        let (store, holder) = (controller.store(), controller.workers());
+        let add = |key: &str, lane: &str| {
+            let mut facts = WorkerFacts {
+                key: key.to_owned(),
+                engine: key.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert("lane".to_owned(), lane.to_owned());
+            ready(&holder, &store, facts).expect("ready worker")
+        };
+        let live_w = add("http://live-rec:8000", "live");
+        let trial_w = add("http://trial-rec:8000", "trial");
+        let addresses = controller.addresses();
+        let readiness = controller.readiness();
+        (controller, store, addresses, readiness, live_w, trial_w)
+    };
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let (c1, store1, addr1, mut ready1, live1, trial1) =
+        make_controller(dir.path().join("leader1.yaml")).await;
+    let (stop1, stopped1) = oneshot::channel::<()>();
+    let serve1 = c1.serve(crate::shutdown::requested(stopped1));
+
+    let metric_of = |body: &str, result: &str| -> u64 {
+        let needle = format!("smg_grand_central_hello_leases_total{{result=\"{result}\"}} ");
+        body.lines()
+            .find_map(|line| line.strip_prefix(&needle))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let pick_id = |dec: &Decision| match &dec.outcome {
+        Some(decision::Outcome::Pick(p)) => p.targets[0].id,
+        other => panic!("expected Pick, got {other:?}"),
+    };
+
+    let probe = async {
+        assert_eq!(ready1.wait_for(State::Leader).await, Some(State::Leader));
+        let gw1_addr = addr1.of(Scope::Gateway).expect("gw1");
+        let ep1 = Endpoint::from_shared(format!("http://{gw1_addr}")).expect("ep1");
+        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
+
+        let ask_req = |id: &[u8], mirror: bool, session_key: u64| {
+            let mut facts = RequestFacts::default();
+            MODEL.clone_into(&mut facts.model);
+            facts.phase = proto::Phase::Single.into();
+            facts.budget_micros = 5_000_000;
+            if session_key != 0 {
+                let mut ident = Identity::default();
+                ident.form = Some(identity::Form::Hash(session_key));
+                facts.session_key = Some(ident);
+            }
+            let mut req = DecideRequest::default();
+            req.request_id = id.to_vec();
+            req.facts = Some(facts);
+            req.mirror = mirror;
+            req.holds_requests = !mirror;
+            req
+        };
+
+        // 1. Connect via Link, dispatch mirror m1 (session key 55 -> trial1), and queue a live
+        //    ticket behind a completed live request without sending Released(Ticket).
+        let link = Link::connect(ep1, GATEWAY).await.expect("connect");
+        let (m1_dec, _) = link
+            .ask(ask_req(b"m-only", true, 55), Duration::from_secs(5))
+            .await
+            .expect("m1 decision");
+        let m1_id = m1_dec.leases[0].id;
+        assert_eq!(pick_id(&m1_dec), trial1.0);
+        let mut d1 = Dispatched::default();
+        d1.lease_id = m1_id;
+        d1.side = Side::Single.into();
+        link.queue_frame(gateway_frame::Frame::Dispatched(d1));
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store1, gw, LeaseId(m1_id)).is_none_or(|r| r.state.is_issued())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for mirror lease {m1_id} dispatch"));
+
+        let (l_dec, _) = link
+            .ask(ask_req(b"live-fill", false, 0), Duration::from_secs(5))
+            .await
+            .expect("live fill");
+        let l_fill_id = l_dec.leases[0].id;
+        let mut dl = Dispatched::default();
+        dl.lease_id = l_fill_id;
+        dl.side = Side::Single.into();
+        link.queue_frame(gateway_frame::Frame::Dispatched(dl));
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store1, gw, LeaseId(l_fill_id))
+                .is_none_or(|r| r.state.is_issued())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for live lease {l_fill_id} dispatch"));
+        let (q_dec, _) = link
+            .ask(ask_req(b"live-q", false, 0), Duration::from_secs(5))
+            .await
+            .expect("live queued");
+        assert!(
+            matches!(q_dec.outcome, Some(decision::Outcome::Queue(_))),
+            "expected Queue, got {q_dec:?}"
+        );
+        let mut cl = Completed::default();
+        cl.lease_id = l_fill_id;
+        cl.side = Side::Single.into();
+        cl.served = live1.0;
+        cl.status = 200;
+        cl.class = Class::Ok.into();
+        link.queue_frame(gateway_frame::Frame::Completed(cl));
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store1, gw, LeaseId(l_fill_id)).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for live lease {l_fill_id} completion"));
+
+        // Issue mirror m2 without sending its Dispatched frame (simulating lost Dispatched).
+        let (m2_dec, _) = link
+            .ask(ask_req(b"m-lost-disp", true, 55), Duration::from_secs(5))
+            .await
+            .expect("m2 decision");
+        let m2_id = m2_dec.leases[0].id;
+        let m2_term = m2_dec.leases[0].term;
+        assert!(MemoryStore::get(&store1, gw, LeaseId(m2_id))
+            .expect("m2 issued")
+            .state
+            .is_issued());
+
+        // Same-leader mirror-only resume=true reconciles m1 and lost-Dispatched m2, clears stale
+        // live ticket, and keeps hello_leases_total{result="not_restored"} at 0.
+        let mut raw = GrandCentralClient::connect(format!("http://{gw1_addr}"))
+            .await
+            .expect("raw connect");
+        let assert_mirror = |id: u64, term: u64| {
+            let mut l = Lease::default();
+            l.id = id;
+            l.term = term;
+            l.kind = proto::LeaseKind::Credit.into();
+            l.side = Side::Single.into();
+            let mut a = LeaseAssertion::default();
+            a.lease = Some(l);
+            a.request_id = b"m".to_vec();
+            a.worker_id = trial1.0;
+            a.dispatched = true;
+            a.chosen = true;
+            a
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let mut sess = raw
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx)))
+            .await
+            .expect("raw session")
+            .into_inner();
+        let mut h = Hello::default();
+        GATEWAY.clone_into(&mut h.gateway_id);
+        (h.protocol_min, h.protocol_max) = (3, 4);
+        h.lease_count = 2;
+        h.resume = true;
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(h));
+        tx.send(hf).await.expect("send hello");
+        let mut pg = proto::HelloPage::default();
+        pg.leases = vec![
+            assert_mirror(m1_id, m1_dec.leases[0].term),
+            assert_mirror(m2_id, m2_term),
+        ];
+        pg.last = true;
+        let mut pf = GatewayFrame::default();
+        pf.frame = Some(gateway_frame::Frame::HelloPage(pg));
+        tx.send(pf).await.expect("send page");
+        let w = timeout(Duration::from_secs(10), sess.message())
+            .await
+            .expect("welcome")
+            .expect("ok")
+            .expect("frame");
+        assert!(
+            matches!(w.frame, Some(controller_frame::Frame::Welcome(ref wel)) if wel.leases_restored == 2),
+            "expected leases_restored == 2, got {w:?}"
+        );
+        assert!(matches!(
+            MemoryStore::get(&store1, gw, LeaseId(m1_id))
+                .expect("m1 kept")
+                .state,
+            LeaseState::Dispatched { .. }
+        ));
+        assert!(matches!(
+            MemoryStore::get(&store1, gw, LeaseId(m2_id))
+                .expect("m2 reconciled")
+                .state,
+            LeaseState::Dispatched { .. }
+        ));
+        let (_, metrics1) = http_get(addr1.admin, "/metrics").await.expect("metrics1");
+        assert_eq!(metric_of(&metrics1, "restored"), 2);
+        assert_eq!(metric_of(&metrics1, "not_restored"), 0);
+
+        let (ask_tx, ask_rx) = mpsc::channel(4);
+        let mut ans = raw
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(ask_rx)))
+            .await
+            .expect("decide")
+            .into_inner();
+        ask_tx
+            .send(ask_req(b"live-after-clear", false, 0))
+            .await
+            .expect("send live");
+        let got = timeout(Duration::from_secs(10), ans.message())
+            .await
+            .expect("live answer")
+            .expect("ok")
+            .expect("frame");
+        assert!(
+            matches!(
+                got.answer,
+                Some(decide_answer::Answer::Decision(ref d))
+                    if matches!(d.outcome, Some(decision::Outcome::Pick(_)))
+            ),
+            "cancelled live ticket must not block placement after mirror-only resume: {got:?}"
+        );
+
+        // 2. Paged reconnect omitting m2 expires orphaned m2 immediately.
+        drop(ask_tx);
+        drop(ans);
+        drop(tx);
+        drop(sess);
+        let (tx2, rx2) = mpsc::channel(8);
+        let mut sess2 = raw
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx2)))
+            .await
+            .expect("raw session 2")
+            .into_inner();
+        let mut h2 = Hello::default();
+        GATEWAY.clone_into(&mut h2.gateway_id);
+        (h2.protocol_min, h2.protocol_max) = (3, 4);
+        h2.lease_count = 1;
+        h2.resume = true;
+        let mut hf2 = GatewayFrame::default();
+        hf2.frame = Some(gateway_frame::Frame::Hello(h2));
+        tx2.send(hf2).await.expect("send hello2");
+        let mut pg2 = proto::HelloPage::default();
+        pg2.leases = vec![assert_mirror(m1_id, m1_dec.leases[0].term)];
+        pg2.last = true;
+        let mut pf2 = GatewayFrame::default();
+        pf2.frame = Some(gateway_frame::Frame::HelloPage(pg2));
+        tx2.send(pf2).await.expect("send page2");
+        let _ = timeout(Duration::from_secs(10), sess2.message())
+            .await
+            .expect("welcome2")
+            .expect("ok")
+            .expect("frame");
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store1, gw, LeaseId(m2_id)).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("orphaned mirror lease {m2_id} must expire when omitted"));
+        drop(tx2);
+        drop(sess2);
+
+        // 3. Cross-leader failover: start leader c2 after c1 leads so c2.term >= c1.term.
+        let (c2, store2, addr2, mut ready2, live2, trial2) =
+            make_controller(dir.path().join("leader2.yaml")).await;
+        let (stop2, stopped2) = oneshot::channel::<()>();
+        let serve2 = c2.serve(crate::shutdown::requested(stopped2));
+        let failover = async {
+            assert_eq!(ready2.wait_for(State::Leader).await, Some(State::Leader));
+            let gw2_addr = addr2.of(Scope::Gateway).expect("gw2");
+            let ep2 = Endpoint::from_shared(format!("http://{gw2_addr}")).expect("ep2");
+            link.redial(ep2, GATEWAY).await.expect("failover redial");
+            assert_eq!(link.welcome().leases_restored, 2);
+            assert_eq!(
+                link.welcome().pins_restored,
+                0,
+                "mirror dispatch must never restore a pin into the live session table"
+            );
+            let rec2 = MemoryStore::get(&store2, gw, LeaseId(m1_id)).expect("m1 restored on c2");
+            assert!(matches!(rec2.state, LeaseState::Dispatched { .. }));
+            assert_eq!(rec2.target, trial2);
+            let (_, metrics2) = http_get(addr2.admin, "/metrics").await.expect("metrics2");
+            assert_eq!(metric_of(&metrics2, "restored"), 2);
+            assert_eq!(metric_of(&metrics2, "not_restored"), 0);
+
+            // Live ask on key 55 must land on live2 (no shadow pin leaked into live session table).
+            let (live_after, _) = link
+                .ask(ask_req(b"live-key-55", false, 55), Duration::from_secs(5))
+                .await
+                .expect("live on c2");
+            assert_eq!(
+                pick_id(&live_after),
+                live2.0,
+                "mirror pin on key 55 must never steer live requests to shadow worker"
+            );
+
+            // Completing restored mirror m1 on c2 frees it cleanly.
+            let mut cm = Completed::default();
+            cm.lease_id = m1_id;
+            cm.side = Side::Single.into();
+            cm.served = trial2.0;
+            cm.status = 200;
+            cm.class = Class::Ok.into();
+            link.queue_frame(gateway_frame::Frame::Completed(cm));
+            timeout(Duration::from_secs(10), async {
+                while MemoryStore::get(&store2, gw, LeaseId(m1_id)).is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("restored mirror {m1_id} did not complete on c2"));
+
+            stop2.send(()).expect("stop2");
+        };
+        let (r2, ()) = tokio::join!(serve2, failover);
+        r2.expect("c2 clean");
+
+        stop1.send(()).expect("stop1");
+    };
+    let (served, ()) = tokio::join!(serve1, probe);
+    served.expect("clean stop");
+}

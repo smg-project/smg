@@ -688,7 +688,7 @@ impl LeaseHand {
 
     pub(crate) fn release_unlisted(
         &self,
-        pages: &Pages,
+        pages: &mut Pages,
         states_all: bool,
         replaced: impl Fn() -> bool,
     ) {

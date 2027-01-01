@@ -94,6 +94,7 @@ pub(crate) struct Asserted {
     rank: u16,
     dispatched: bool,
     chosen: bool,
+    mirror: bool,
 }
 
 const fn place(side: Side) -> u8 {
@@ -104,7 +105,7 @@ const fn place(side: Side) -> u8 {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Pages {
     counted: (u32, u32),
     listed: (u32, u32),
@@ -176,7 +177,7 @@ impl Pages {
         self.listed = listed;
         self.last = page.last;
         if self.last {
-            let stands = |side: &Asserted| (side.lease.id.0, place(side.lease.side));
+            let stands = |side: &Asserted| (side.lease.id.0, place(side.lease.side), side.mirror);
             self.sides.sort_unstable_by_key(stands);
             self.sides.dedup_by_key(|side| stands(side));
             joined(&self.sides)?;
@@ -198,13 +199,15 @@ impl Pages {
         })
     }
 
-    fn lists(&self, id: LeaseId, side: Option<Side>) -> bool {
+    fn lists(&self, id: LeaseId, side: Option<Side>, mirror: bool) -> bool {
         let from = self
             .sides
             .partition_point(|listed| listed.lease.id.0 < id.0);
         let listed = self.sides.iter().skip(from);
         let mut listed = listed.take_while(|listed| listed.lease.id == id);
-        listed.any(|listed| side.is_none_or(|side| listed.lease.side == side))
+        listed.any(|listed| {
+            listed.mirror == mirror && side.is_none_or(|side| listed.lease.side == side)
+        })
     }
 
     /// Whether a page lists a side of a pair this build restores: its gateway's build lists pairs.
@@ -293,8 +296,7 @@ fn asserted(at: usize, said: &proto::LeaseAssertion) -> Result<Option<Asserted>,
         return Err(wrong("request_id", "is longer than a request's id"));
     }
     let id = LeaseId(lease.id);
-    let (single, decode) = (side == Some(Side::Single), side == Some(Side::Decode));
-    let Some(side) = side.filter(|_| !(single && said.chosen) && !lifecycle::own(id)) else {
+    let Some(side) = side.filter(|_| !lifecycle::own(id)) else {
         return Ok(None);
     };
     let term = id.0 >> LeaseId::MINTED_UNDER;
@@ -304,13 +306,19 @@ fn asserted(at: usize, said: &proto::LeaseAssertion) -> Result<Option<Asserted>,
             "is not the term its id was minted under",
         ));
     }
+    let mirror = side == Side::Single && said.chosen;
+    let session = if mirror {
+        Session::NONE
+    } else {
+        Session::from_raw(lease.session_key)
+    };
     Ok(Some(Asserted {
         lease: Lease {
             id,
             kind,
             side,
             booked: WorkerId(said.worker_id),
-            session: Session::from_raw(lease.session_key),
+            session,
             tokens: lease.tokens,
             ..Lease::default()
         },
@@ -319,7 +327,8 @@ fn asserted(at: usize, said: &proto::LeaseAssertion) -> Result<Option<Asserted>,
         term,
         rank,
         dispatched: said.dispatched,
-        chosen: decode && said.chosen && !said.dispatched,
+        chosen: side == Side::Decode && said.chosen && !said.dispatched,
+        mirror,
     }))
 }
 
@@ -333,7 +342,12 @@ fn joined(sides: &[Asserted]) -> Result<(), Status> {
         };
         let single = |side: &Asserted| side.lease.side == Side::Single;
         if lease.len() > 1 && lease.iter().any(single) {
-            return Err(wrong("side", "names a single's lease and a pair's side"));
+            let why = if lease.iter().all(single) {
+                "is stated both chosen and not"
+            } else {
+                "names a single's lease and a pair's side"
+            };
+            return Err(wrong("side", why));
         }
         if let [prefill, decode] = lease {
             if prefill.lease.kind != decode.lease.kind {
@@ -368,7 +382,9 @@ impl Asserted {
             gateway,
             request: self.request,
             target: self.lease.booked,
-            picked: PickRecord::of(&targets).as_restored(),
+            picked: PickRecord::of(&targets)
+                .as_restored()
+                .with_mirror(self.mirror),
             decode: None,
             untold: false,
             term: self.term,
@@ -462,19 +478,32 @@ fn stated(
 pub(crate) fn release_unlisted(
     store: &MemoryStore,
     hand: &Hand,
-    pages: &Pages,
+    pages: &mut Pages,
     states_all: bool,
     replaced: impl Fn() -> bool,
 ) {
+    if states_all {
+        store.with_snapshot(|world| world.front().let_go_unless(hand.gateway(), &replaced));
+    }
     let pairs = states_all || pages.lists_pairs();
-    for (lease, side) in store.dispatched_sides(hand.gateway(), pairs) {
-        if pages.lists(lease, side) {
+    let mut mismatched = Vec::new();
+    for (lease, side, mirror) in store.dispatched_sides(hand.gateway(), pairs) {
+        if pages.lists(lease, side, mirror) {
             continue;
         }
         if replaced() {
             return;
         }
+        if pages.lists(lease, None, !mirror) {
+            mismatched.push(lease.0);
+        }
         store.hand(hand, lease, Said::Released(side, ReleaseReason::Expired));
+    }
+    if !mismatched.is_empty() {
+        mismatched.sort_unstable();
+        pages
+            .sides
+            .retain(|side| mismatched.binary_search(&side.lease.id.0).is_err());
     }
 }
 
@@ -486,7 +515,7 @@ pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {
 /// process's tickets on file that room would stand booked for nobody.
 pub(crate) fn release_held(store: &MemoryStore, hand: &Hand, replaced: impl Fn() -> bool) {
     store.with_snapshot(|world| world.front().let_go_unless(hand.gateway(), &replaced));
-    for (lease, side) in store.dispatched_sides(hand.gateway(), true) {
+    for (lease, side, _) in store.dispatched_sides(hand.gateway(), true) {
         if replaced() {
             return;
         }
