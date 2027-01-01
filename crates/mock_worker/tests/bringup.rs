@@ -1281,9 +1281,10 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         other => panic!("expected whole split response, got {other:?} (server: {split_res:?})"),
     };
     split_res.context("split server")?;
-    assert!(
-        body.contains("split-model"),
-        "split body must be read to EOF: {body}"
+    assert_eq!(
+        body,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"data\":[{\"id\":\"split-model\"}]}",
+        "split headers and body must be read verbatim to EOF"
     );
     assert!(
         common::ensure_port_not_ours(split_port, "split-model", 1, || {
@@ -1411,22 +1412,18 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     );
     match &cap_res {
         common::HttpProbe::Incomplete { body, reason } => {
-            assert!(
-                reason.contains("exceeded 64 bytes"),
-                "oversized stream must report byte cap, got: {reason}"
+            assert_eq!(
+                reason, "response exceeded 64 bytes without EOF",
+                "oversized stream must report exact byte cap"
             );
             assert_eq!(
-                body.len(),
-                SCRIPTED_CAP,
-                "crossing read must keep exactly max_bytes bytes"
+                body.as_bytes(),
+                &scripted_payload[..SCRIPTED_CAP],
+                "crossing read must keep exactly the in-limit prefix: {body:?}"
             );
             assert!(
                 body.contains("cap-model"),
-                "crossing read must preserve in-limit model id: {body:?}"
-            );
-            assert!(
-                !body.contains("EXCESS_BYTES"),
-                "bytes past cap must not be kept: {body:?}"
+                "in-limit prefix must contain the model id tested below: {body:?}"
             );
         }
         other => panic!("oversized scripted stream must yield Incomplete, got {other:?}"),
@@ -1477,14 +1474,14 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     let cap_server_res = cap_server.join().expect("cap server thread panicked");
     match &tcp_cap_res {
         common::HttpProbe::Incomplete { body, reason } => {
-            assert!(
-                reason.contains("exceeded 4096 bytes"),
-                "oversized TCP stream must report byte cap, got: {reason}"
+            assert_eq!(
+                reason, "response exceeded 4096 bytes without EOF",
+                "oversized TCP stream must report exact byte cap"
             );
             assert_eq!(
-                body.len(),
-                4096,
-                "oversized TCP stream must cap body length"
+                body.as_bytes(),
+                vec![b'x'; 4096].as_slice(),
+                "oversized TCP stream must keep exactly 4096 streamed bytes"
             );
         }
         other => {
@@ -1498,10 +1495,11 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     );
 
     // (v) Post-connect read reset after reading our model id preserves the match as Ours.
+    const RESET_OURS_BODY: &str = "HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"reset-model\"}]}";
     let mut reset_ours_stream = FakeStream::new(
         None,
         [
-            ReadStep::Bytes(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"reset-model\"}]}"),
+            ReadStep::Bytes(RESET_OURS_BODY.as_bytes()),
             ReadStep::Err(ErrorKind::ConnectionReset),
         ],
     );
@@ -1511,15 +1509,22 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         Instant::now() + Duration::from_secs(4),
         4096,
     );
+    assert_eq!(
+        reset_ours_stream.reads_called, 2,
+        "partial read reset must stop on the resetting second read"
+    );
     match &reset_ours_res {
         common::HttpProbe::Incomplete { body, reason } => {
-            assert!(
-                body.contains("reset-model"),
-                "partial body before RST must keep model id: {body:?} (reason: {reason})"
+            assert_eq!(
+                body, RESET_OURS_BODY,
+                "partial body before RST must match exact bytes read (reason: {reason})"
             );
             assert!(
-                reason.contains("ConnectionReset") || reason.contains("ConnectionAborted"),
-                "must report reset reason: {reason}"
+                reason.starts_with(&format!(
+                    "reset after {} byte(s) (ConnectionReset):",
+                    RESET_OURS_BODY.len()
+                )),
+                "must report exact byte count and ConnectionReset: {reason}"
             );
         }
         other => {
@@ -1548,12 +1553,16 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         Instant::now() + Duration::from_secs(4),
         4096,
     );
+    assert_eq!(
+        reset_empty_stream.reads_called, 1,
+        "empty read reset must stop after the first read"
+    );
     match &reset_empty_res {
         common::HttpProbe::Incomplete { body, reason } => {
             assert!(body.is_empty(), "empty RST must have empty body: {body:?}");
             assert!(
-                reason.contains("ConnectionReset") || reason.contains("ConnectionAborted"),
-                "must report reset reason: {reason}"
+                reason.starts_with("reset after 0 byte(s) (ConnectionReset):"),
+                "must report zero-byte ConnectionReset: {reason}"
             );
         }
         other => panic!("empty read RST must yield Incomplete, got {other:?}"),
@@ -1579,11 +1588,16 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         Instant::now() + Duration::from_secs(4),
         4096,
     );
+    assert_eq!(write_reset_stream.writes, 1, "write RST must try one write");
+    assert_eq!(
+        write_reset_stream.reads_called, 0,
+        "write RST must not read after write fails"
+    );
     match &write_reset_res {
         common::HttpProbe::Incomplete { body, reason } => {
             assert!(body.is_empty(), "write RST must have empty body: {body:?}");
             assert!(
-                reason.contains("write") && reason.contains("ConnectionReset"),
+                reason.starts_with("write (ConnectionReset):"),
                 "write RST must report write ConnectionReset, got: {reason}"
             );
         }
@@ -1626,15 +1640,13 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
 
     // Overall deadline checked between two reads: read 1 waits past `end` and returns our model
     // id; the top-of-loop deadline check must stop before read 2 (`after-deadline`, then EOF).
+    const DRIP_BODY: &str = "HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"drip-model\"}]}";
     let (drip_res, drip_reads) = retry_zero_byte_timeout(5, || {
         let end = Instant::now() + Duration::from_millis(80);
         let mut drip_stream = FakeStream::new(
             None,
             [
-                ReadStep::WaitUntilThenBytes(
-                    end,
-                    b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"drip-model\"}]}",
-                ),
+                ReadStep::WaitUntilThenBytes(end, DRIP_BODY.as_bytes()),
                 ReadStep::Bytes(b"after-deadline"),
             ],
         );
@@ -1647,17 +1659,14 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     );
     match &drip_res {
         common::HttpProbe::Incomplete { body, reason } => {
-            assert!(
-                body.contains("drip-model"),
-                "between-reads timeout must preserve model id: {body:?} (reason: {reason})"
+            assert_eq!(
+                body, DRIP_BODY,
+                "between-reads timeout must keep exact read-1 bytes only (reason: {reason})"
             );
-            assert!(
-                !body.contains("after-deadline"),
-                "between-reads timeout must not consume read 2: {body:?}"
-            );
-            assert!(
-                reason.contains("timed out before EOF"),
-                "must stop at between-reads deadline: {reason}"
+            assert_eq!(
+                reason,
+                &format!("timed out before EOF after {} byte(s)", DRIP_BODY.len()),
+                "must stop at between-reads deadline with exact byte count"
             );
         }
         other => panic!("between-reads deadline must yield Incomplete, got {other:?}"),
