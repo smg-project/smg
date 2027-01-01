@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import _thread
 import asyncio
 import dataclasses
 import enum
@@ -12,7 +13,9 @@ import logging
 import pickle
 import sys
 import threading
+import time
 import weakref
+from contextlib import suppress
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -1371,8 +1374,10 @@ def test_concurrent_mutually_reentrant_validators_reject_deadlock_and_roll_back(
         both_attempted.abort()
 
     assert not t1.is_alive() and not t2.is_alive()
-    assert len(errors_a) == 1 and isinstance(errors_a[0], RuntimeError)
-    assert len(errors_b) == 1 and isinstance(errors_b[0], RuntimeError)
+    assert len(errors_a) == 1 and type(errors_a[0]) is RuntimeError
+    assert "contended nested argument lock" in str(errors_a[0])
+    assert len(errors_b) == 1 and type(errors_b[0]) is RuntimeError
+    assert "contended nested argument lock" in str(errors_b[0])
     assert args_a.prefill_decode_interval is None
     assert args_b.prefill_decode_interval is None
     assert thread_locks == [{}, {}]
@@ -1391,6 +1396,105 @@ def test_concurrent_mutually_reentrant_validators_reject_deadlock_and_roll_back(
     assert calls_a == 2
     assert calls_b == 2
     assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.locks == {}
+
+
+def test_interrupted_lock_handoff_releases_arg_lock(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    t1_entered = threading.Event()
+    ready_to_interrupt = threading.Event()
+    release_t1 = threading.Event()
+    t1_result: list[dict[str, object]] = []
+    t2_result: list[dict[str, object]] = []
+    t1_errors: list[BaseException] = []
+    t2_errors: list[BaseException] = []
+    coord_errors: list[BaseException] = []
+
+    def validate() -> None:
+        t1_entered.set()
+        release_t1.wait(timeout=5.0)
+        if ready_to_interrupt.is_set():
+            _thread.interrupt_main()
+
+    args = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=None,
+        validate_prefill_delay=validate,
+    )
+
+    def run_t1() -> None:
+        try:
+            t1_result.append(start_defaults.apply_start_defaults(args))
+        except BaseException as exc:  # noqa: BLE001
+            t1_errors.append(exc)
+
+    def run_t2() -> None:
+        try:
+            t2_result.append(start_defaults.apply_start_defaults(args))
+        except BaseException as exc:  # noqa: BLE001
+            t2_errors.append(exc)
+
+    def wait_for_refs(target: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            slot = start_defaults._ARG_LOCKS.get(id(args))
+            if slot is not None and slot.refs >= target:
+                return
+            time.sleep(0.002)
+        raise TimeoutError(f"timed out waiting for _ARG_LOCKS refs >= {target}")
+
+    t1 = threading.Thread(target=run_t1, daemon=True)
+    t2 = threading.Thread(target=run_t2, daemon=True)
+
+    def coordinate() -> None:
+        try:
+            wait_for_refs(2)
+            time.sleep(0.01)
+            t2.start()
+            wait_for_refs(3)
+            time.sleep(0.01)
+            ready_to_interrupt.set()
+        except BaseException as exc:  # noqa: BLE001
+            coord_errors.append(exc)
+        finally:
+            release_t1.set()
+
+    coordinator = threading.Thread(target=coordinate, daemon=True)
+    try:
+        t1.start()
+        assert t1_entered.wait(timeout=5.0)
+        coordinator.start()
+        with pytest.raises(KeyboardInterrupt):
+            start_defaults.apply_start_defaults(args)
+        coordinator.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        t2.join(timeout=1.0)
+        assert not coordinator.is_alive()
+        assert coord_errors == []
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+    finally:
+        release_t1.set()
+        if t2.is_alive():
+            if (leaked := start_defaults._ARG_LOCKS.get(id(args))) is not None:
+                with suppress(RuntimeError):
+                    leaked.lock.release()
+            t2.join(timeout=2.0)
+        if coordinator.ident is not None:
+            coordinator.join(timeout=5.0)
+        if t1.ident is not None:
+            t1.join(timeout=5.0)
+
+    assert t1_errors == []
+    assert t2_errors == []
+    assert t1_result == [{"prefill_decode_interval": 2}]
+    assert t2_result == [{}]
+    assert args.prefill_decode_interval == 2
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
     assert start_defaults._ACTIVE.locks == {}
 
 

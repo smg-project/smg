@@ -8,7 +8,7 @@ import os
 import threading
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any
 
@@ -191,30 +191,48 @@ def _should_default_interval(args: Any, cur: Any, stated: bool | None) -> bool:
 
 
 @contextmanager
+def _held_arg_lock(key: int) -> Iterator[None]:
+    _ACTIVE.locks[key] = _ACTIVE.locks.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        if (remaining := _ACTIVE.locks[key] - 1) == 0:
+            del _ACTIVE.locks[key]
+        else:
+            _ACTIVE.locks[key] = remaining
+
+
+@contextmanager
 def _arg_lock(args: Any) -> Iterator[None]:
     key = id(args)
     with _STATE_LOCK:
         if (slot := _ARG_LOCKS.get(key)) is None:
             _ARG_LOCKS[key] = (slot := _ArgLock())
         slot.refs += 1
-    acquired = False
     try:
+        # A thread that holds an argument lock never waits for another one, so no wait cycle
+        # can form; a nested call fails fast even when the holder would have finished.
         nested = bool(_ACTIVE.locks) and key not in _ACTIVE.locks
-        if not (acquired := slot.lock.acquire(blocking=not nested)):
-            raise RuntimeError(
-                "Concurrent start-default preparation rejected contended nested argument lock"
-            )
-        _ACTIVE.locks[key] = _ACTIVE.locks.get(key, 0) + 1
-        try:
-            yield
-        finally:
-            if (remaining := _ACTIVE.locks[key] - 1) == 0:
-                del _ACTIVE.locks[key]
-            else:
-                _ACTIVE.locks[key] = remaining
+        if nested:
+            try:
+                acquired = slot.lock.acquire(blocking=False)
+            except BaseException:
+                with suppress(RuntimeError):
+                    slot.lock.release()
+                raise
+            if not acquired:
+                raise RuntimeError(
+                    "Concurrent start-default preparation rejected contended nested argument lock"
+                )
+            try:
+                with _held_arg_lock(key):
+                    yield
+            finally:
+                slot.lock.release()
+        else:
+            with slot.lock, _held_arg_lock(key):
+                yield
     finally:
-        if acquired:
-            slot.lock.release()
         with _STATE_LOCK:
             slot.refs -= 1
             if slot.refs == 0 and _ARG_LOCKS.get(key) is slot:
