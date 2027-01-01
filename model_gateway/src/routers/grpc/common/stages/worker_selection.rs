@@ -634,9 +634,8 @@ fn first_one_decode_room(
 fn plan_one_decode_room(
     mode: WorkerSelectionMode,
     plan: &ExecutionPlan,
-    refs: bool,
-    prepared: bool,
-    compiled: bool,
+    excluded: bool,
+    compiled_reading: bool,
 ) -> OneDecodeRoom {
     use ExecutionPlan as P;
     use WorkerSelectionMode as W;
@@ -645,11 +644,8 @@ fn plan_one_decode_room(
         | (W::EncodePrefillDecode, P::EncodePrefillDecode { request: r }) => one_decode_room(
             mode,
             true,
-            (
-                prepared || refs || r.has_vllm_media_refs(),
-                r.has_mm_inputs(),
-            ),
-            compiled,
+            (excluded || r.has_vllm_media_refs(), r.has_mm_inputs()),
+            compiled_reading,
             r.sampling_n(),
         ),
         _ => OneDecodeRoom::Never,
@@ -848,29 +844,9 @@ impl<'a> SelectionInputs<'a> {
         }
     }
 
-    fn pd_wait_admits(&self, p: &dyn Worker, d: &dyn Worker) -> bool {
-        wait_admits(
-            self.model_id,
-            self.context_requirements,
-            self.intermediate,
-            self.demand.decode,
-            (p, d),
-        )
-    }
-
-    fn epd_wait_admits(&self, ctx: &RequestContext, p: &dyn Worker, d: &dyn Worker) -> bool {
-        !matches!(
-            ctx.state.encode_outputs,
-            Some(EncodeOutputs::PreparedInput(_))
-        ) && ctx.state.preparation.as_ref().is_some_and(|prep| {
-            wait_admits(
-                self.model_id,
-                ContextRequirements::new(prep, &ctx.input.request_type),
-                self.intermediate,
-                self.demand.decode,
-                (p, d),
-            )
-        })
+    fn wait_admits(&self, req: ContextRequirements, p: &dyn Worker, d: &dyn Worker) -> bool {
+        let (m, mm, dv) = (self.model_id, self.intermediate, self.demand.decode);
+        wait_admits(m, req, mm, dv, (p, d))
     }
 }
 
@@ -1102,11 +1078,13 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode => {
+                let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
                     let lent = self.lends_a_pair_hold().then_some(&hold);
-                    let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
-                    let wait_filter = |p: &dyn Worker, d: &dyn Worker| inputs.pd_wait_admits(p, d);
+                    let wait_filter = |p: &dyn Worker, d: &dyn Worker| {
+                        inputs.wait_admits(inputs.context_requirements, p, d)
+                    };
                     let placement = || PlacementInputs {
                         hold: lent,
                         pair_wait_filter: Some(&wait_filter),
@@ -1169,13 +1147,20 @@ impl WorkerSelectionStage {
                         ));
                     }
                 };
+                let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
                     let lent = self.lends_a_pair_hold().then_some(&hold);
-                    let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
-                    let wait_filter =
-                        |p: &dyn Worker, d: &dyn Worker| inputs.epd_wait_admits(ctx, p, d);
+                    let wait_filter = |p: &dyn Worker, d: &dyn Worker| {
+                        !matches!(
+                            ctx.state.encode_outputs,
+                            Some(EncodeOutputs::PreparedInput(_))
+                        ) && ctx.state.preparation.as_ref().is_some_and(|pr| {
+                            let req = ContextRequirements::new(pr, &ctx.input.request_type);
+                            inputs.wait_admits(req, p, d)
+                        })
+                    };
                     let placement = || PlacementInputs {
                         hold: lent,
                         pair_wait_filter: Some(&wait_filter),
@@ -1461,19 +1446,15 @@ impl WorkerSelectionStage {
                     None
                 };
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
-                let prepared = matches!(ctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
-                let one_decode_room = plan_one_decode_room(
-                    self.mode,
-                    plan,
-                    media_refs,
-                    prepared,
-                    ctx.routing.compiled_reading,
-                );
+                let excl = media_refs
+                    || matches!(ctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
+                let one_decode_room =
+                    plan_one_decode_room(self.mode, plan, excl, ctx.routing.compiled_reading);
                 let kept = ctx.workers.as_ref().and_then(WorkerSelection::decode);
-                let max_out = kept.map_or(ctx.pd_stated, Placed::stated).max_output_tokens;
+                let m = kept.map_or(ctx.pd_stated, Placed::stated).max_output_tokens;
                 let out = context_requirements
                     .output_tokens()
-                    .or_else(|| (max_out > 0).then_some(max_out));
+                    .or_else(|| (m > 0).then_some(m));
                 let (len, dv) = match plan {
                     ExecutionPlan::PrefillDecode(r)
                     | ExecutionPlan::EncodePrefillDecode { request: r } => (
@@ -11431,8 +11412,7 @@ mod tests {
                 let plan_one = plan_one_decode_room(
                     mode,
                     &plan,
-                    requires_media_refs,
-                    has_prepared_input,
+                    requires_media_refs || has_prepared_input,
                     compiled,
                 );
                 assert_eq!(plan_one, expected, "{name}: plan_one_decode_room");
@@ -11511,7 +11491,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                plan_one_decode_room(pd, &batch_plan, false, false, false),
+                plan_one_decode_room(pd, &batch_plan, false, false),
                 OneDecodeRoom::Never
             );
             assert_eq!(

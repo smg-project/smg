@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::{http::StatusCode, response::Response};
+use futures::stream::BoxStream;
 use mock_worker::{
     config::{Config as MockConfig, Role, SchedulerWire},
     grpc::serve_with_listener,
@@ -20,7 +21,11 @@ use smg_grpc_client::{
         self as sglang_enc,
         sglang_encoder_server::{SglangEncoder, SglangEncoderServer},
     },
-    sglang_proto,
+    sglang_proto::{
+        self,
+        sglang_scheduler_client::SglangSchedulerClient as RawSglangClient,
+        sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
+    },
     tokenspeed_encoder::tokenspeed_encoder_proto::{
         self as enc_proto,
         token_speed_encoder_server::{TokenSpeedEncoder, TokenSpeedEncoderServer},
@@ -30,11 +35,16 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    inference_pool::InferencePoolKey,
     model_card::ModelCard,
     pd::prepared_input::CAPABILITY_LABEL,
     test_support::no_health_check,
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use tonic::transport::Server;
 
 use super::*;
@@ -45,7 +55,11 @@ use crate::{
     routers::{
         common::{
             pd_admission::{self, try_admit_decode, Tried},
-            placement::{self, PipelinePin, Placed, Stated, WireConstraint},
+            placement::{
+                self,
+                tests::{engine_registry, hearing_pairs_on, pairs_of},
+                PipelinePin, Placed, PlacedPair, PlacementInputs, Stated, WireConstraint,
+            },
             prefill_load::hold_unbounded,
             retry::is_retryable_response,
             snapshot::WorkerRegistry,
@@ -64,11 +78,17 @@ use crate::{
                 WorkerSelection,
             },
             multimodal::ec_push::PushEncodePlan,
-            proto_wrapper::{cleanup_mm_shm_handles, write_tokenspeed_shm_with},
+            proto_wrapper::{
+                cleanup_mm_shm_handles, collect_vllm_generate_request_shm_handles,
+                mm_shm_dev_writable, write_tokenspeed_shm_with,
+            },
             test_engine::serve_on_loopback,
             utils::error_reason_for_response,
         },
+        inference_pool::InferencePoolScope,
+        TenantRequestMeta,
     },
+    tenant::TenantKey,
 };
 
 const MODEL: &str = "m";
@@ -645,6 +665,10 @@ fn vllm_shm_plan(id: &str, handle: common_proto::ShmHandle, epd: bool) -> Execut
 
 #[tokio::test]
 async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
+    if !mm_shm_dev_writable() {
+        return;
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Case {
         PushEncoderRemoved,
@@ -737,10 +761,28 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
         };
         let last_attempt = case != Case::PrefillRemovedRetryable;
         let plan = vllm_shm_plan("vllm-shm", handle, is_push);
+        let retained = (!last_attempt).then(|| PlanShm::new(plan.clone()));
+        let attempt_plan = if let Some(ref retained) = retained {
+            retained
+                .clone_for_attempt()
+                .expect("restage attempt shm")
+                .into_inner()
+        } else {
+            plan
+        };
+        let attempt_path = match &attempt_plan {
+            ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(r)) => {
+                collect_vllm_generate_request_shm_handles(r)
+                    .into_iter()
+                    .next()
+                    .map(|h| Path::new("/dev/shm").join(h.name))
+            }
+            _ => None,
+        };
         let outcome = if case == Case::AdmissionTimeout {
             let outcome = execute_plan(
                 &mut ctx,
-                plan,
+                attempt_plan,
                 last_attempt,
                 None,
                 GroupedDpSticky::default(),
@@ -752,7 +794,7 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
         } else {
             let run = execute_plan(
                 &mut ctx,
-                plan,
+                attempt_plan,
                 last_attempt,
                 None,
                 GroupedDpSticky::default(),
@@ -787,9 +829,21 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
         }
         if case == Case::PrefillRemovedRetryable {
             assert!(is_retryable_response(&response));
+            if let Some(path) = attempt_path {
+                assert_ne!(path, shm_path);
+                assert!(
+                    !path.exists(),
+                    "{case:?}: attempt's own unsent SHM must be unlinked on pre-dispatch return"
+                );
+            }
             assert!(
                 shm_path.exists(),
-                "{case:?}: retryable early return must keep SHM for the next attempt"
+                "{case:?}: retained PlanShm must keep original SHM for the next attempt"
+            );
+            drop(retained);
+            assert!(
+                !shm_path.exists(),
+                "{case:?}: dropping retained PlanShm must unlink original SHM"
             );
         } else {
             assert!(
@@ -805,9 +859,78 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
     }
 }
 
+#[tokio::test]
+async fn pool_unavailable_on_non_last_attempt_unlinks_staged_shm() {
+    if !mm_shm_dev_writable() {
+        return;
+    }
+    let (p_url, p_client, p_srv) = spawn_vllm_side().await;
+    let (d_url, d_client, d_srv) = spawn_vllm_side().await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = vllm_worker(&p_url, WorkerType::Prefill, None);
+    let decode = vllm_worker(&d_url, WorkerType::Decode, None);
+    registry.register(Arc::clone(&prefill)).expect("register p");
+    registry.register(Arc::clone(&decode)).expect("register d");
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let clients = ClientSelection::Disaggregated {
+        prefill: p_client,
+        decode: d_client,
+    };
+    let mut ctx = epd_context(&[], &prefill, &decode, clients, 0);
+    ctx.wire.runtime = RuntimeType::Vllm;
+    ctx.caller = Some(
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(
+            InferencePoolScope::new(
+                InferencePoolKey::new("ml", "empty").expect("pool key"),
+                None,
+            ),
+        )),
+    );
+    ctx.workers = Some(WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&prefill),
+        decode: Placed::from(Arc::clone(&decode)),
+        runtime_type: RuntimeType::Vllm,
+    });
+    let handle = write_tokenspeed_shm_with(16, |buf| {
+        buf.fill(7);
+        Ok(())
+    })
+    .expect("stage shm");
+    let shm_path = Path::new("/dev/shm").join(&handle.name);
+    let _cleanup = ShmGuard(Some(handle.clone()));
+    let plan = vllm_shm_plan("vllm-pool-unavail", handle, false);
+    let response = execute_plan(
+        &mut ctx,
+        plan,
+        false,
+        None,
+        GroupedDpSticky::default(),
+        &stage,
+    )
+    .await
+    .expect_err("worker outside InferencePool must be refused");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!is_retryable_response(&response));
+    assert!(
+        !shm_path.exists(),
+        "non-retryable pool_unavailable on non-last attempt must unlink staged SHM"
+    );
+    drop(ctx);
+    for h in [p_srv, d_srv] {
+        h.abort();
+    }
+}
+
 struct CountingSglangEncoder {
     hits: Arc<AtomicUsize>,
     seen: mpsc::UnboundedSender<()>,
+    gate: Option<(Arc<AtomicUsize>, usize, watch::Sender<bool>)>,
 }
 
 #[tonic::async_trait]
@@ -818,6 +941,11 @@ impl SglangEncoder for CountingSglangEncoder {
     ) -> Result<tonic::Response<sglang_enc::EncodeResponse>, tonic::Status> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         let _ = self.seen.send(());
+        if let Some((total, expected, ready)) = &self.gate {
+            if total.fetch_add(1, Ordering::SeqCst) + 1 >= *expected {
+                let _ = ready.send(true);
+            }
+        }
         Ok(tonic::Response::new(sglang_enc::EncodeResponse::default()))
     }
 
@@ -882,6 +1010,7 @@ fn sglang_prepared_worker(
 
 async fn spawn_sglang_encoder(
     receive_endpoint: &str,
+    gate: Option<(Arc<AtomicUsize>, usize, watch::Sender<bool>)>,
 ) -> (
     Arc<dyn Worker>,
     Arc<AtomicUsize>,
@@ -893,6 +1022,7 @@ async fn spawn_sglang_encoder(
     let service = SglangEncoderServer::new(CountingSglangEncoder {
         hits: Arc::clone(&hits),
         seen: seen_tx,
+        gate,
     });
     let (addr, handle) = serve_on_loopback(Server::builder().add_service(service)).await;
     let worker = sglang_prepared_worker(
@@ -902,6 +1032,155 @@ async fn spawn_sglang_encoder(
         None,
     );
     (worker, hits, seen_rx, handle)
+}
+
+struct GatedSglangPrefill {
+    inner_url: String,
+    gate: watch::Receiver<bool>,
+}
+
+#[tonic::async_trait]
+impl SglangScheduler for GatedSglangPrefill {
+    type GenerateStream = BoxStream<'static, Result<sglang_proto::GenerateResponse, tonic::Status>>;
+    type GetTokenizerStream =
+        BoxStream<'static, Result<common_proto::GetTokenizerChunk, tonic::Status>>;
+    type SubscribeKvEventsStream =
+        BoxStream<'static, Result<common_proto::KvEventBatch, tonic::Status>>;
+
+    async fn generate(
+        &self,
+        request: tonic::Request<sglang_proto::GenerateRequest>,
+    ) -> Result<tonic::Response<Self::GenerateStream>, tonic::Status> {
+        let mut gate = self.gate.clone();
+        gate.wait_for(|ready| *ready)
+            .await
+            .map_err(|_| tonic::Status::cancelled("encoder gate dropped"))?;
+        let mut client = RawSglangClient::connect(self.inner_url.clone())
+            .await
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        let stream = client.generate(request.into_inner()).await?.into_inner();
+        Ok(tonic::Response::new(Box::pin(stream)))
+    }
+
+    async fn embed(
+        &self,
+        _: tonic::Request<sglang_proto::EmbedRequest>,
+    ) -> Result<tonic::Response<sglang_proto::EmbedResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn health_check(
+        &self,
+        _: tonic::Request<sglang_proto::HealthCheckRequest>,
+    ) -> Result<tonic::Response<sglang_proto::HealthCheckResponse>, tonic::Status> {
+        Ok(tonic::Response::new(
+            sglang_proto::HealthCheckResponse::default(),
+        ))
+    }
+
+    async fn abort(
+        &self,
+        _: tonic::Request<sglang_proto::AbortRequest>,
+    ) -> Result<tonic::Response<sglang_proto::AbortResponse>, tonic::Status> {
+        Ok(tonic::Response::new(sglang_proto::AbortResponse {
+            success: true,
+            ..Default::default()
+        }))
+    }
+
+    async fn get_model_info(
+        &self,
+        _: tonic::Request<sglang_proto::GetModelInfoRequest>,
+    ) -> Result<tonic::Response<sglang_proto::GetModelInfoResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _: tonic::Request<sglang_proto::GetServerInfoRequest>,
+    ) -> Result<tonic::Response<sglang_proto::GetServerInfoResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn get_loads(
+        &self,
+        _: tonic::Request<sglang_proto::GetLoadsRequest>,
+    ) -> Result<tonic::Response<sglang_proto::GetLoadsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn flush_cache(
+        &self,
+        _: tonic::Request<common_proto::FlushCacheRequest>,
+    ) -> Result<tonic::Response<common_proto::FlushCacheResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn start_profile(
+        &self,
+        _: tonic::Request<common_proto::StartProfileRequest>,
+    ) -> Result<tonic::Response<common_proto::ProfileResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _: tonic::Request<common_proto::StopProfileRequest>,
+    ) -> Result<tonic::Response<common_proto::ProfileResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _: tonic::Request<common_proto::GetTokenizerRequest>,
+    ) -> Result<tonic::Response<Self::GetTokenizerStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _: tonic::Request<common_proto::SubscribeKvEventsRequest>,
+    ) -> Result<tonic::Response<Self::SubscribeKvEventsStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn load_lo_ra_adapter(
+        &self,
+        _: tonic::Request<sglang_proto::LoadLoRaAdapterRequest>,
+    ) -> Result<tonic::Response<sglang_proto::LoadLoRaAdapterResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn unload_lo_ra_adapter(
+        &self,
+        _: tonic::Request<sglang_proto::UnloadLoRaAdapterRequest>,
+    ) -> Result<tonic::Response<sglang_proto::UnloadLoRaAdapterResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+
+    async fn list_loaded_lo_ra_adapters(
+        &self,
+        _: tonic::Request<sglang_proto::ListLoadedLoRaAdaptersRequest>,
+    ) -> Result<tonic::Response<sglang_proto::ListLoadedLoRaAdaptersResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused in unit test"))
+    }
+}
+
+async fn spawn_gated_sglang_prefill(
+    gate: watch::Receiver<bool>,
+) -> (String, BackendClient, Vec<JoinHandle<()>>) {
+    let (inner_url, _inner_client, inner_srv) = spawn_sglang_side(Role::Prefill).await;
+    let service = SglangSchedulerServer::new(GatedSglangPrefill { inner_url, gate });
+    let (addr, proxy_srv) = serve_on_loopback(Server::builder().add_service(service)).await;
+    let url = format!("http://{addr}");
+    let client = SglangSchedulerClient::connect(&url)
+        .await
+        .expect("connect gated sglang prefill");
+    (
+        url,
+        BackendClient::Grpc(GrpcClient::Sglang(client)),
+        vec![proxy_srv, inner_srv],
+    )
 }
 
 #[expect(
@@ -922,7 +1201,7 @@ async fn spawn_sglang_side(role: Role) -> (String, BackendClient, JoinHandle<()>
         grpc_count: 1,
         grpc_wire: SchedulerWire::Sglang,
         role: Some(role),
-        bootstrap_base_port: Some(8998),
+        bootstrap_base_port: None,
         zmq_handshake: None,
         zmq_count: 0,
         zmq_start_index: 0,
@@ -1010,12 +1289,17 @@ async fn a_prepared_input_epd_request_ignores_unused_departed_encoder_and_fails_
             Case::UnusedRemovedFanout | Case::UsedRemovedFanoutNonRetryable => 2,
             _ => 1,
         };
-        let (enc_a, a_hits, mut a_seen, a_srv) = spawn_sglang_encoder("10.0.0.9:5000").await;
-        let (enc_b, b_hits, mut b_seen, b_srv) = spawn_sglang_encoder("10.0.0.10:5000").await;
-        let (enc_c, c_hits, _c_seen, c_srv) = spawn_sglang_encoder("10.0.0.11:5000").await;
+        let total_hits = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let enc_gate = Some((Arc::clone(&total_hits), (3 * n) as usize, gate_tx));
+        let (enc_a, a_hits, mut a_seen, a_srv) =
+            spawn_sglang_encoder("10.0.0.9:5000", enc_gate.clone()).await;
+        let (enc_b, b_hits, mut b_seen, b_srv) =
+            spawn_sglang_encoder("10.0.0.10:5000", enc_gate).await;
+        let (enc_c, c_hits, _c_seen, c_srv) = spawn_sglang_encoder("10.0.0.11:5000", None).await;
         let (enc_spare, _spare_hits, _spare_seen, spare_srv) =
-            spawn_sglang_encoder("10.0.0.12:5000").await;
-        let (p_url, p_client, p_srv) = spawn_sglang_side(Role::Prefill).await;
+            spawn_sglang_encoder("10.0.0.12:5000", None).await;
+        let (p_url, p_client, mut p_srvs) = spawn_gated_sglang_prefill(gate_rx).await;
         let (d_url, d_client, d_srv) = spawn_sglang_side(Role::Decode).await;
 
         let registry = Arc::new(WorkerRegistry::new());
@@ -1243,7 +1527,147 @@ async fn a_prepared_input_epd_request_ignores_unused_departed_encoder_and_fails_
         }
 
         drop(ctx);
-        for h in [a_srv, b_srv, c_srv, spare_srv, p_srv, d_srv] {
+        p_srvs.extend([a_srv, b_srv, c_srv, spare_srv, d_srv]);
+        for h in p_srvs {
+            h.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stale_prepared_encoder_releases_leased_pair_without_recording_dispatch() {
+    let _on = pd_admission::disable_for_thread(false);
+    let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+    for n in [1u32, 2] {
+        let (enc_a, a_hits, _a_seen, a_srv) = spawn_sglang_encoder("10.0.0.9:5000", None).await;
+        let (enc_b, b_hits, _b_seen, b_srv) = spawn_sglang_encoder("10.0.0.10:5000", None).await;
+        let (enc_c, c_hits, _c_seen, c_srv) = spawn_sglang_encoder("10.0.0.11:5000", None).await;
+        let (p_url, p_client, p_srv) = spawn_sglang_side(Role::Prefill).await;
+        let (d_url, d_client, d_srv) = spawn_sglang_side(Role::Decode).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = sglang_prepared_worker(&p_url, WorkerType::Prefill, "10.0.0.9:5000", None);
+        let decode = sglang_prepared_worker(&d_url, WorkerType::Decode, "10.0.0.9:5000", Some("2"));
+        for w in [&enc_a, &enc_b, &enc_c, &prefill, &decode] {
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let policies = Arc::new(engine_registry());
+        let heard = hearing_pairs_on(&policies, false);
+        let said = || heard.lock().expect("heard").clone();
+        let pairs = pairs_of(&registry, &policies);
+        let pair = placement::select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("engine places leased pair");
+        assert_eq!(said(), ["issued", "issued"], "n={n}");
+        let ((leased_prefill, leased_decode), ahead) = hold_unbounded(
+            pair,
+            None,
+            |pair: &PlacedPair| &pair.prefill,
+            |pair: PlacedPair| {
+                let (prefill, unsent, count) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent, count)
+            },
+        );
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            policies,
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let clients = ClientSelection::Disaggregated {
+            prefill: p_client,
+            decode: d_client,
+        };
+        let encoders = [Arc::clone(&enc_a), Arc::clone(&enc_b), Arc::clone(&enc_c)];
+        let mut ctx = epd_context(&encoders, &prefill, &decode, clients, 0);
+        ctx.wire.runtime = RuntimeType::Sglang;
+        ctx.wire.requires_media_refs = true;
+        ctx.pd_prefill_guard = Some(ahead);
+        ctx.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: Some(
+                encoders
+                    .iter()
+                    .enumerate()
+                    .map(|(item_index, worker)| EncodeWorkerAssignment {
+                        item_index,
+                        worker: Arc::clone(worker),
+                    })
+                    .collect(),
+            ),
+            prefill: leased_prefill,
+            decode: leased_decode,
+            runtime_type: RuntimeType::Sglang,
+        });
+        ctx.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(
+            prepared_image_and_two_videos_plan(n),
+        )));
+
+        let Tried::Claimed(rooms) = try_admit_decode(&decode, 2) else {
+            panic!("decode has two rooms");
+        };
+        let stale_url = if n == 1 { enc_a.url() } else { enc_b.url() };
+        let plan = sglang_epd_plan("sg-leased-stale", n);
+        let run = execute_plan(
+            &mut ctx,
+            plan,
+            n > 1,
+            None,
+            GroupedDpSticky::default(),
+            &stage,
+        );
+        let meanwhile = async {
+            while decode.pd_waiting_rooms() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(registry.remove_by_url(stale_url).is_some());
+            drop(rooms);
+        };
+        let (outcome, ()) = run_beside(run, meanwhile).await;
+
+        let response = outcome.expect_err("stale prepared encoder must refuse");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "n={n}");
+        assert_eq!(
+            error_code(&response).as_deref(),
+            Some("encode_worker_failed_to_start"),
+            "n={n}"
+        );
+        assert_eq!(is_retryable_response(&response), n == 1, "n={n}");
+        let had_guards = ctx.load_guards.is_some();
+        assert_eq!(
+            (
+                a_hits.load(Ordering::SeqCst),
+                b_hits.load(Ordering::SeqCst),
+                c_hits.load(Ordering::SeqCst),
+            ),
+            (0, 0, 0),
+            "n={n}: no encoder RPC may be sent"
+        );
+        drop(ctx);
+        assert_eq!(
+            said()[2..],
+            ["released Abandoned", "released Abandoned"],
+            "n={n}: both leased sides must release unsent without recording dispatches or cancellations"
+        );
+        assert!(
+            !had_guards,
+            "n={n}: decode load guard must not be built before prepared encoder validation"
+        );
+        assert_eq!(
+            (prefill.load(), decode.load(), decode.pd_admitted()),
+            (0, 0, 0)
+        );
+
+        for h in [a_srv, b_srv, c_srv, p_srv, d_srv] {
             h.abort();
         }
     }

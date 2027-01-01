@@ -5162,3 +5162,588 @@ async fn an_embedding_request_of_another_runtime_is_refused_by_the_dispatch_by_n
         "nothing reaches the worker"
     );
 }
+
+#[cfg(target_os = "linux")]
+mod shm_retry_ownership {
+    use std::{
+        collections::HashSet,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use llm_multimodal::PreProcessorConfig;
+    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+    use openai_protocol::{
+        chat::ChatCompletionRequest,
+        model_card::ModelCard,
+        profile::ProviderProfile,
+        worker::{HealthCheckConfig, TransportMode, WorkerSpec},
+    };
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
+
+    use super::{
+        generate_frames, one_pixel_image_chat, placing_by, shared_components, spawn_stub,
+        GatedScheduler, GenStream, KvEventStream, TokenizerStream, MODEL,
+    };
+    use crate::{
+        config::RetryConfig,
+        routers::{
+            common::{
+                pd_admission::{self, try_admit_decode, Tried},
+                snapshot::WorkerRegistry,
+                test_support::fast_retry_config,
+            },
+            grpc::{
+                backend_client::BasicWorkerBuilder,
+                context::SharedComponents,
+                multimodal::MultimodalModelConfig,
+                pipeline::{Endpoint, Mode, PipelineDeps, RequestPipeline},
+                proto_wrapper::{
+                    collect_tokenspeed_generate_request_shm_handles, mm_shm_dev_writable,
+                },
+                test_engine::serve_on_loopback,
+            },
+        },
+    };
+
+    static SHM_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ShmPathCleanup(Vec<PathBuf>);
+
+    impl Drop for ShmPathCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn large_pid_shm_files() -> HashSet<PathBuf> {
+        let prefix = format!("smg-tokenspeed-{}-", std::process::id());
+        let Ok(entries) = std::fs::read_dir("/dev/shm") else {
+            return HashSet::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if !name.starts_with(&prefix) {
+                    return None;
+                }
+                let len = entry.metadata().ok()?.len();
+                (len >= 100_000).then(|| entry.path())
+            })
+            .collect()
+    }
+
+    fn register_shm_worker(
+        registry: &WorkerRegistry,
+        port: u16,
+        worker_type: WorkerType,
+        window: Option<&str>,
+    ) -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(format!("grpc://127.0.0.1:{port}"));
+        spec.worker_type = worker_type;
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        spec.models = vec![ModelCard::new(MODEL)].into();
+        spec.multimodal_tensor_transport = Some(TransportMode::Shm);
+        spec.multimodal_shm_min_bytes = Some(0);
+        if let Some(w) = window {
+            spec.labels
+                .insert("max_running_requests".to_owned(), w.to_owned());
+        }
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&worker))
+            .expect("register shm test worker");
+        worker
+    }
+
+    async fn shm_chat_components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedComponents> {
+        let template = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<image>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}";
+        let tokenizer = MockTokenizer::new()
+            .with_tokens(&[("<image>", 32000)])
+            .with_chat_template(template)
+            .expect("valid chat template");
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        tokenizer_registry
+            .load("shm-tok", MODEL, "shm-tok", || async move {
+                Ok(Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .expect("load shm test tokenizer");
+        let components = shared_components(tokenizer_registry, worker_registry, true);
+        let mm = components.multimodal.as_ref().expect("multimodal enabled");
+        mm.config_registry.insert(
+            "shm-tok".to_owned(),
+            Arc::new(MultimodalModelConfig::new(
+                serde_json::json!({
+                    "model_type": "llava",
+                    "image_token_index": 32000,
+                    "vision_config": { "image_size": 336, "patch_size": 14 }
+                }),
+                PreProcessorConfig::from_json(r#"{"image_processor_type":"CLIPImageProcessor"}"#)
+                    .expect("clip preprocessor"),
+                None,
+            )),
+        );
+        components
+    }
+
+    struct HeldPrefillStub {
+        seen_tx: Mutex<Option<oneshot::Sender<common::ShmHandle>>>,
+        release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        read_tx: Mutex<Option<oneshot::Sender<Result<usize, String>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for HeldPrefillStub {
+        type GenerateStream = GenStream;
+        type SubscribeKvEventsStream = KvEventStream;
+        type GetTokenizerStream = TokenizerStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let req = request.into_inner();
+            let handles = collect_tokenspeed_generate_request_shm_handles(&req);
+            let handle = handles
+                .into_iter()
+                .next()
+                .ok_or_else(|| Status::invalid_argument("expected SHM handle on prefill"))?;
+            if let Some(tx) = self.seen_tx.lock().expect("seen lock").take() {
+                let _ = tx.send(handle.clone());
+            }
+            let release = self.release_rx.lock().expect("release lock").take();
+            if let Some(rx) = release {
+                let _ = rx.await;
+            }
+            let path = PathBuf::from("/dev/shm").join(&handle.name);
+            let read_res = std::fs::read(&path)
+                .map(|bytes| bytes.len())
+                .map_err(|e| format!("read {}: {e}", path.display()));
+            if let Some(tx) = self.read_tx.lock().expect("read lock").take() {
+                let _ = tx.send(read_res);
+            }
+            let (tx, rx) = mpsc::channel(4);
+            for frame in generate_frames(&req.request_id, 4, 0) {
+                let _ = tx.send(frame).await;
+            }
+            Ok(TonicResponse::new(Box::pin(ReceiverStream::new(rx))))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct FailWhenSignaledDecode {
+        fail_rx: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for FailWhenSignaledDecode {
+        type GenerateStream = GenStream;
+        type SubscribeKvEventsStream = KvEventStream;
+        type GetTokenizerStream = TokenizerStream;
+
+        async fn generate(
+            &self,
+            _: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let rx = self.fail_rx.lock().expect("fail lock").take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            Err(Status::unavailable("d1 unavailable"))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reselection_and_non_last_attempt_cancellation_unlink_staged_shm() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let _scan_guard = SHM_SCAN_LOCK.lock().await;
+        let _on = pd_admission::disable_for_thread(false);
+        let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+        // 1. Retryable pre-dispatch removal followed by failed reselection at pipeline.rs:574.
+        // 2. Client cancellation during admit_decode on a non-last attempt.
+        for cancel_during_wait in [false, true] {
+            let p_port = spawn_stub(GatedScheduler::default()).await;
+            let d_port = spawn_stub(GatedScheduler::default()).await;
+            let registry = Arc::new(WorkerRegistry::new());
+            let prefill = register_shm_worker(&registry, p_port, WorkerType::Prefill, None);
+            let decode = register_shm_worker(&registry, d_port, WorkerType::Decode, Some("1"));
+            let deps = PipelineDeps::new(
+                Arc::clone(&registry),
+                placing_by("round_robin"),
+                None,
+                None,
+                Duration::from_secs(60),
+            );
+            let pipeline = RequestPipeline::build(Endpoint::Chat, Mode::PrefillDecode, &deps)
+                .expect("pd chat pipeline");
+            let components = shm_chat_components(Arc::clone(&registry)).await;
+            let request: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(one_pixel_image_chat()).expect("chat request"));
+            let provider = ProviderProfile::for_model(&request.model);
+            let retry: RetryConfig = fast_retry_config(2);
+
+            let before = large_pid_shm_files();
+            let Tried::Claimed(room) = try_admit_decode(&decode, 1) else {
+                panic!("decode has one room");
+            };
+            let mut chat = Box::pin(pipeline.execute_chat(
+                request,
+                None,
+                None,
+                MODEL.to_owned(),
+                provider,
+                components,
+                None,
+                None,
+                Some(&retry),
+            ));
+
+            let mut staged = Vec::new();
+            let mut cleanup = ShmPathCleanup(Vec::new());
+            let waiting = tokio::select! {
+                _ = &mut chat => panic!("chat must park in admit_decode"),
+                () = async {
+                    while decode.pd_waiting_rooms() == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => true,
+            };
+            assert!(waiting);
+            for path in large_pid_shm_files() {
+                if !before.contains(&path) {
+                    staged.push(path.clone());
+                    cleanup.0.push(path);
+                }
+            }
+            assert!(
+                !staged.is_empty(),
+                "cancel={cancel_during_wait}: request must stage /dev/shm tensors before admit_decode"
+            );
+
+            if cancel_during_wait {
+                drop(chat);
+                drop(room);
+            } else {
+                assert!(registry.remove_by_url(prefill.url()).is_some());
+                drop(room);
+                let response = chat.await;
+                assert_eq!(
+                    response.status(),
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "failed reselection must return 503"
+                );
+            }
+
+            let leaked: Vec<_> = staged.iter().filter(|p| p.exists()).collect();
+            assert!(
+                leaked.is_empty(),
+                "cancel={cancel_during_wait}: unsent SHM files must be unlinked, leaked={leaked:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_final_retry_preserves_earlier_running_tokenspeed_prefill_shm() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let _scan_guard = SHM_SCAN_LOCK.lock().await;
+        let _on = pd_admission::disable_for_thread(false);
+        let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+        let (p1_seen_tx, p1_seen_rx) = oneshot::channel();
+        let (p1_release_tx, p1_release_rx) = oneshot::channel();
+        let (p1_read_tx, p1_read_rx) = oneshot::channel();
+        let p1_router =
+            Server::builder().add_service(TokenSpeedSchedulerServer::new(HeldPrefillStub {
+                seen_tx: Mutex::new(Some(p1_seen_tx)),
+                release_rx: Mutex::new(Some(p1_release_rx)),
+                read_tx: Mutex::new(Some(p1_read_tx)),
+            }));
+        let (p1_addr, p1_srv) = serve_on_loopback(p1_router).await;
+
+        let (d1_fail_tx, d1_fail_rx) = oneshot::channel();
+        let d1_router =
+            Server::builder().add_service(TokenSpeedSchedulerServer::new(FailWhenSignaledDecode {
+                fail_rx: Mutex::new(Some(d1_fail_rx)),
+            }));
+        let (d1_addr, d1_srv) = serve_on_loopback(d1_router).await;
+
+        let p2_port = spawn_stub(GatedScheduler::default()).await;
+        let d2_port = spawn_stub(GatedScheduler::default()).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let p1 = register_shm_worker(&registry, p1_addr.port(), WorkerType::Prefill, None);
+        let d1 = register_shm_worker(&registry, d1_addr.port(), WorkerType::Decode, None);
+
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            placing_by("round_robin"),
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let pipeline = RequestPipeline::build(Endpoint::Chat, Mode::PrefillDecode, &deps)
+            .expect("pd chat pipeline");
+        let components = shm_chat_components(Arc::clone(&registry)).await;
+        let request: Arc<ChatCompletionRequest> =
+            Arc::new(serde_json::from_value(one_pixel_image_chat()).expect("chat request"));
+        let provider = ProviderProfile::for_model(&request.model);
+        let retry = fast_retry_config(2);
+
+        let before = large_pid_shm_files();
+        let mut chat = Box::pin(pipeline.execute_chat(
+            request,
+            None,
+            None,
+            MODEL.to_owned(),
+            provider,
+            components,
+            None,
+            None,
+            Some(&retry),
+        ));
+
+        let first_handle = tokio::select! {
+            _ = &mut chat => panic!("chat must dispatch attempt 0 to p1"),
+            handle = p1_seen_rx => handle.expect("p1 received attempt 0 handle"),
+        };
+        let first_path = PathBuf::from("/dev/shm").join(&first_handle.name);
+        let mut cleanup = ShmPathCleanup(vec![first_path.clone()]);
+        assert!(
+            first_path.exists(),
+            "attempt 0 prefill SHM must exist while p1 is running"
+        );
+
+        let _p2 = register_shm_worker(&registry, p2_port, WorkerType::Prefill, None);
+        let d2 = register_shm_worker(&registry, d2_port, WorkerType::Decode, Some("1"));
+        let Tried::Claimed(room) = try_admit_decode(&d2, 1) else {
+            panic!("d2 has one room");
+        };
+        assert!(registry.remove_by_url(p1.url()).is_some());
+        assert!(registry.remove_by_url(d1.url()).is_some());
+
+        let _ = d1_fail_tx.send(());
+        let parked = tokio::select! {
+            _ = &mut chat => panic!("final retry must park in admit_decode on d2"),
+            () = async {
+                while d2.pd_waiting_rooms() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } => true,
+        };
+        assert!(parked);
+        let retry_files: Vec<_> = large_pid_shm_files()
+            .into_iter()
+            .filter(|p| !before.contains(p) && *p != first_path)
+            .collect();
+        cleanup.0.extend(retry_files.iter().cloned());
+
+        drop(chat);
+        drop(room);
+
+        assert!(
+            first_path.exists(),
+            "cancelling final retry must NOT unlink earlier running TokenSpeed prefill SHM ({})",
+            first_path.display()
+        );
+        for path in &retry_files {
+            assert!(
+                !path.exists(),
+                "final retry's own unsent SHM must be unlinked ({})",
+                path.display()
+            );
+        }
+
+        let _ = p1_release_tx.send(());
+        let read_res = tokio::time::timeout(Duration::from_secs(5), p1_read_rx)
+            .await
+            .expect("p1 finishes reading SHM")
+            .expect("p1 read result");
+        assert_eq!(
+            read_res.expect("p1 must read its SHM segment cleanly"),
+            first_handle.nbytes as usize
+        );
+
+        p1_srv.abort();
+        d1_srv.abort();
+    }
+}

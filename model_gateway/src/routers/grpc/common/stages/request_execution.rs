@@ -47,7 +47,7 @@ use crate::{
             pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_load::{PrefillAhead, PrefillLoadGuard},
-            retry::{self, mark_non_retryable},
+            retry::mark_non_retryable,
             snapshot::WorkerRegistry,
         },
         error,
@@ -65,9 +65,9 @@ use crate::{
             },
             multimodal::ec_push::PushCleanup,
             proto_wrapper::{
-                cleanup_generate_request_shm, DispatchBooking, FanoutStream, FirstItem,
-                PrefillTicket, ProtoEmbedRequest, ProtoGenerateRequest, ProtoGenerateResponse,
-                ProtoRequest, ProtoStream,
+                cleanup_generate_request_shm, cleanup_mm_shm_handles, restage_generate_request_shm,
+                DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
+                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
             },
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
@@ -249,10 +249,9 @@ pub(crate) fn execute_plan<'a>(
 ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
     #[inline(always)]
     async move {
-        let mut execution_plan = PlanShm(execution_plan, last_attempt);
+        let mut execution_plan = PlanShm::new(execution_plan);
         if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
             if scope.has_tls() {
-                execution_plan.1 = true;
                 return Err(backend_tls_unsupported(format!(
                     "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
                 )));
@@ -275,7 +274,7 @@ pub(crate) fn execute_plan<'a>(
 
         // Admission runs before this attempt claims anything else: a request waiting in the
         // engine's queue would burn the prefill's bootstrap deadline and strand both rooms.
-        let (admission, waited) = match ctx
+        let admission = match ctx
             .workers
             .as_ref()
             .and_then(WorkerSelection::decode_worker)
@@ -290,26 +289,18 @@ pub(crate) fn execute_plan<'a>(
                 };
                 let admission =
                     pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
-                        .await;
-                let admission = admission
-                    .inspect_err(|r| execution_plan.1 |= !retry::is_retryable_response(r))?;
+                        .await?;
                 let waited = admission.as_ref().is_some_and(|claim| claim.waited);
-                if waited
-                    || (ctx.attempt > 0
-                        && matches!(ctx.encode_outputs, Some(EncodeOutputs::Rendezvous { .. })))
-                {
-                    pending_encoders_still_registered(
-                        ctx.encode_outputs.as_ref(),
-                        selection.worker_registry(),
-                    )
-                    .inspect_err(|_| execution_plan.1 = true)?;
+                if waited || ctx.attempt > 0 {
+                    let reg = selection.worker_registry();
+                    pending_encoders_still_registered(ctx, &execution_plan, reg, waited)?;
                 }
                 if waited {
                     pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
                 }
-                (admission, waited)
+                admission
             }
-            None => (None, false),
+            None => None,
         };
 
         // Dispatch consumes the encode jobs; an early error before dispatch drops them and reclaims
@@ -409,9 +400,8 @@ pub(crate) fn execute_plan<'a>(
             input.limit_deadline(limit);
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
-        let execution_plan = execution_plan.take();
         let dispatch = async {
-            match execution_plan {
+            match execution_plan.into_inner() {
                 ExecutionPlan::Single(request) => match request {
                     ProtoRequest::Generate(req) => {
                         execute_single(
@@ -468,7 +458,6 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
-                        waited,
                     ))
                     .await
                 }
@@ -805,98 +794,119 @@ fn pair_still_registered(
     Ok(())
 }
 
-struct PlanShm(ExecutionPlan, bool);
+pub(crate) struct PlanShm {
+    plan: ExecutionPlan,
+    unlink: bool,
+}
 
 impl PlanShm {
-    fn take(mut self) -> ExecutionPlan {
-        self.1 = false;
-        let empty = ExecutionPlan::EmbedBatch {
-            shared_request_id: String::new(),
-            requests: Vec::new(),
-        };
-        std::mem::replace(&mut self.0, empty)
+    pub(crate) fn new(plan: ExecutionPlan) -> Self {
+        Self { plan, unlink: true }
+    }
+
+    pub(crate) fn into_inner(mut self) -> ExecutionPlan {
+        self.unlink = false;
+        std::mem::replace(
+            &mut self.plan,
+            ExecutionPlan::EmbedBatch {
+                shared_request_id: String::new(),
+                requests: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) fn clone_for_attempt(&self) -> Result<Self, Response> {
+        let mut plan = self.plan.clone();
+        let mut created = Vec::new();
+        for r in plan.generate_requests_mut() {
+            if let Err(err) = restage_generate_request_shm(r, &mut created) {
+                cleanup_mm_shm_handles(&created);
+                return Err(error::internal_error("shm_restage_failed", err.to_string()));
+            }
+        }
+        Ok(Self::new(plan))
     }
 }
 
 impl Deref for PlanShm {
     type Target = ExecutionPlan;
     fn deref(&self) -> &ExecutionPlan {
-        &self.0
+        &self.plan
     }
 }
 
 impl DerefMut for PlanShm {
     fn deref_mut(&mut self) -> &mut ExecutionPlan {
-        &mut self.0
+        &mut self.plan
     }
 }
 
 impl Drop for PlanShm {
     fn drop(&mut self) {
-        if !self.1 {
-            return;
-        }
-        match &self.0 {
-            ExecutionPlan::Single(ProtoRequest::Generate(r))
-            | ExecutionPlan::PrefillDecode(r)
-            | ExecutionPlan::EncodePrefillDecode { request: r } => cleanup_generate_request_shm(r),
-            ExecutionPlan::Batch { requests, .. } => {
-                requests.iter().for_each(cleanup_generate_request_shm);
+        if self.unlink {
+            for r in self.plan.generate_requests_mut() {
+                cleanup_generate_request_shm(r);
             }
-            _ => {}
         }
     }
-}
-
-fn stale_encoder<'a>(
-    mut workers: impl Iterator<Item = &'a Arc<dyn Worker>>,
-    registry: Option<&WorkerRegistry>,
-    retryable: bool,
-) -> Result<(), Response> {
-    let gone = registry.and_then(|r| workers.find(|w| !r.is_current_handle(w)));
-    gone.map_or(Ok(()), |w| {
-        Err(deregistered_encode_response(w.as_ref(), retryable))
-    })
 }
 
 fn pending_encoders_still_registered(
-    encode: Option<&EncodeOutputs>,
+    ctx: &DispatchContext,
+    plan: &ExecutionPlan,
     registry: &WorkerRegistry,
+    waited: bool,
 ) -> Result<(), Response> {
-    let r = Some(registry);
-    match encode {
+    let stale = |w: &&Arc<dyn Worker>| !registry.is_current_handle(w);
+    let (gone, retryable) = match ctx.encode_outputs.as_ref() {
         Some(EncodeOutputs::Rendezvous { dispatch, .. }) => {
-            let jobs = dispatch.jobs().iter().map(PreparedEncodeJob::worker);
-            stale_encoder(jobs, r, false)
+            let mut ws = dispatch.jobs().iter().map(PreparedEncodeJob::worker);
+            (ws.find(stale).cloned(), false)
         }
-        Some(EncodeOutputs::Push(p)) => {
-            let rest = p
-                .fanout
-                .iter()
-                .flat_map(|f| f.assignments.iter().map(|a| &a.worker));
-            stale_encoder(std::iter::once(&p.encoder).chain(rest), r, false)
+        Some(EncodeOutputs::Push(p)) if waited => {
+            let fanout = p.fanout.iter().flat_map(|f| &f.assignments);
+            let mut ws = std::iter::once(&p.encoder).chain(fanout.map(|a| &a.worker));
+            (ws.find(stale).cloned(), false)
         }
-        _ => Ok(()),
-    }
-}
-
-fn deregistered_encode_response(worker: &dyn Worker, retryable: bool) -> Response {
+        Some(EncodeOutputs::PreparedInput(input)) if waited => match (ctx.workers.as_ref(), plan) {
+            (
+                Some(w),
+                ExecutionPlan::EncodePrefillDecode {
+                    request: req @ ProtoGenerateRequest::Sglang(sg),
+                },
+            ) => {
+                let mut copy = sg.as_ref().clone();
+                let job = input.clone().job(&mut copy, w).map_err(|s| {
+                    let mut r = s.to_http_error("prepared_input", s.message().to_owned());
+                    mark_non_retryable(&mut r);
+                    r
+                })?;
+                let found = job.encoders().iter().find(stale).cloned();
+                (found, req.sampling_n() == 1)
+            }
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let Some(w) = gone else {
+        return Ok(());
+    };
     warn!(
-        worker = worker.redacted_url(),
-        "Selected encode worker is no longer the live registered instance; aborting its EPD dispatch"
+        worker = w.redacted_url(),
+        "Selected encode worker is no longer registered; aborting"
     );
-    let mut response = error::service_unavailable(
+    let mut r = error::service_unavailable(
         "encode_worker_failed_to_start",
         "Encode worker failed to start: selected encode worker was deregistered or replaced",
     );
-    mark_error_reason(&mut response, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
+    mark_error_reason(&mut r, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
     if retryable {
-        let failed = FailedEncode(worker.base_url().to_owned());
-        response.extensions_mut().insert(failed);
+        r.extensions_mut()
+            .insert(FailedEncode(w.base_url().to_owned()));
     } else {
-        mark_non_retryable(&mut response);
+        mark_non_retryable(&mut r);
     }
-    response
+    Err(r)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -952,7 +962,6 @@ pub(super) async fn execute_pd_dispatch(
                         ledger,
                         room_residue,
                         encode,
-                        None,
                         None,
                     )
                     .await
@@ -1049,15 +1058,9 @@ fn launch_fanout_prepared_encodes(
     workers: &WorkerSelection,
     count: &mut CountAtSend,
     ledger: &AttemptLedger,
-    revalidate: Option<&WorkerRegistry>,
 ) -> Result<Vec<(EncodeWatch, tokio::time::Instant)>, Response> {
     let request = input.request_deadline;
-    let jobs = build_fanout_prepared_encodes(subs, input, workers).and_then(|jobs| {
-        jobs.iter()
-            .try_for_each(|j| stale_encoder(j.encoders().iter(), revalidate, false))?;
-        Ok(jobs)
-    });
-    jobs.map(|jobs| {
+    build_fanout_prepared_encodes(subs, input, workers).map(|jobs| {
         jobs.into_iter()
             .map(|job| {
                 let encoders = job.encoders();
@@ -1082,7 +1085,6 @@ async fn execute_fanout_pd(
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
     prepared: Option<PreparedInputPlan>,
-    revalidate: Option<&WorkerRegistry>,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -1092,12 +1094,10 @@ async fn execute_fanout_pd(
     );
     let child_encodes: Vec<(Option<EncodeWatch>, Option<tokio::time::Instant>)> =
         if let Some(input) = prepared {
-            launch_fanout_prepared_encodes(
-                &mut subs, input, workers, &mut count, ledger, revalidate,
-            )?
-            .into_iter()
-            .map(|(watch, deadline)| (Some(watch), Some(deadline)))
-            .collect()
+            launch_fanout_prepared_encodes(&mut subs, input, workers, &mut count, ledger)?
+                .into_iter()
+                .map(|(watch, deadline)| (Some(watch), Some(deadline)))
+                .collect()
         } else {
             vec![(encode, None); subs.len()]
         };
@@ -1182,7 +1182,6 @@ pub(super) async fn execute_epd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
-    revalidate_prepared: bool,
 ) -> Result<ExecutionResult, Response> {
     let non_retryable_encode = matches!(
         encode,
@@ -1190,7 +1189,6 @@ pub(super) async fn execute_epd_dispatch(
     );
     let single = proto_request.sampling_n() == 1;
     let streaming = proto_request.stream();
-    let revalidate_encoders = revalidate_prepared.then_some(worker_registry);
     let outcome: Result<ExecutionResult, Response> = async {
         if let Some(n) = workers
             .disaggregated_runtime_type()
@@ -1208,7 +1206,6 @@ pub(super) async fn execute_epd_dispatch(
                     None,
                     None,
                     Some(*input),
-                    revalidate_encoders,
                 )
                 .await?;
                 return Ok(attribute_pd_sides(result, workers, streaming, None));
@@ -1221,7 +1218,6 @@ pub(super) async fn execute_epd_dispatch(
             encode_watch,
             &mut prefill,
             ledger,
-            revalidate_encoders,
         )
         .await?;
         let result = execute_pd_dispatch(
@@ -1269,7 +1265,6 @@ async fn prepare_epd_attempt(
     carried: &mut Option<EncodeWatch>,
     prefill: &mut PrefillAhead,
     ledger: &AttemptLedger,
-    revalidate_encoders: Option<&WorkerRegistry>,
 ) -> Result<(Option<Vec<PushCleanup>>, Option<tokio::time::Instant>), Response> {
     match encode {
         Some(EncodeOutputs::PreparedInput(input)) => {
@@ -1284,7 +1279,6 @@ async fn prepare_epd_attempt(
                 .job(request, workers)
                 .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
             let encoders = job.encoders();
-            stale_encoder(encoders.iter(), revalidate_encoders, true)?;
             let deadline = job.deadline();
             let send = job.dispatch(prefill.share_count(), ledger.charges().clone());
             let mut watch = launch_prepared_encode(encoders, send);
@@ -4992,7 +4986,6 @@ pub(crate) mod tests {
             &mut carried,
             &mut classic_ahead(&tokenspeed_pair()),
             &AttemptLedger::default(),
-            None,
         )
         .await
         .expect("nothing to encode");
@@ -5313,7 +5306,6 @@ pub(crate) mod tests {
                 &mut carried,
                 &mut classic_ahead(&tokenspeed_pair()),
                 &AttemptLedger::default(),
-                None,
             )
             .await
             .expect("nothing to encode");
@@ -5451,15 +5443,9 @@ pub(crate) mod tests {
         let delay = Duration::from_secs(5);
         plan.limit_deadline(RequestDeadline::after(delay));
         let mut count = CountAtSend::default();
-        let mut jobs = launch_fanout_prepared_encodes(
-            &mut subs,
-            plan.clone(),
-            &workers,
-            &mut count,
-            &ledger,
-            None,
-        )
-        .unwrap();
+        let mut jobs =
+            launch_fanout_prepared_encodes(&mut subs, plan.clone(), &workers, &mut count, &ledger)
+                .unwrap();
         assert_eq!(jobs.len(), 2);
         let mut watch = None;
         let (_, at) = prepare_epd_attempt(
@@ -5469,7 +5455,6 @@ pub(crate) mod tests {
             &mut watch,
             &mut classic_ahead(&workers),
             &ledger,
-            None,
         )
         .await
         .unwrap();
@@ -5780,7 +5765,6 @@ pub(crate) mod tests {
                 &workers,
                 &mut count_one,
                 &ledger_one,
-                None,
             )
             .expect("launch fan-out encodes")
             .into_iter()
@@ -5825,7 +5809,6 @@ pub(crate) mod tests {
                 &mut carried,
                 &mut classic_ahead(&workers),
                 &ledger_two,
-                None,
             )
             .await
             .expect("prepare second request");
@@ -6233,7 +6216,6 @@ pub(crate) mod tests {
             &mut carried,
             &mut classic_ahead(&retry_workers),
             &AttemptLedger::default(),
-            None,
         )
         .await
         .expect("retry carries first attempt's encode watch");
@@ -9150,7 +9132,6 @@ pub(crate) mod tests {
             None,
             false,
             &WorkerRegistry::new(),
-            false,
         )
         .await
         else {

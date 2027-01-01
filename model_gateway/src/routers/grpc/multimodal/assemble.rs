@@ -750,23 +750,16 @@ fn vllm_batch_dtype<'a>(
     Err(anyhow::Error::new(FloatsForDeviceNormalization))
 }
 
-pub(crate) fn worker_accepts_intermediate(
-    worker: &dyn Worker,
-    intermediate: &MultimodalIntermediate,
-) -> bool {
-    let rt = worker.metadata().spec.runtime_type;
-    backend_supports_modalities(rt, intermediate)
+pub(crate) fn worker_accepts_intermediate(w: &dyn Worker, mm: &MultimodalIntermediate) -> bool {
+    let rt = w.metadata().spec.runtime_type;
+    backend_supports_modalities(rt, mm)
         && (rt != RuntimeType::Vllm || {
-            let norm = device_normalizes(worker);
-            with_vllm_encoder_dtype(worker, |enc| {
-                intermediate.batches().iter().all(|b| {
-                    vllm_batch_dtype(b, norm, enc).is_ok_and(|d| {
-                        b.preprocessed
-                            .encoder_input
-                            .view()
-                            .writable_as(wire_dtype(d, true))
-                            .is_ok()
-                    })
+            let norm = device_normalizes(w);
+            with_vllm_encoder_dtype(w, |enc| {
+                mm.batches().iter().all(|b| {
+                    let view = b.preprocessed.encoder_input.view();
+                    vllm_batch_dtype(b, norm, enc)
+                        .is_ok_and(|d| view.writable_as(wire_dtype(d, true)).is_ok())
                 })
             })
         })

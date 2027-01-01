@@ -544,7 +544,6 @@ async fn a_push_request_counts_at_its_encoders_call() {
             None,
             false,
             &registry,
-            false,
         )
         .await;
         assert_eq!(
@@ -587,7 +586,6 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
             None,
             false,
             &WorkerRegistry::new(),
-            false,
         )
         .await;
         assert!(refused.is_err(), "n={n}");
@@ -652,7 +650,6 @@ async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing()
         None,
         false,
         &WorkerRegistry::new(),
-        false,
     )
     .await;
     let Err(response) = refused else {

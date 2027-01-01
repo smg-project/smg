@@ -555,7 +555,7 @@ impl RequestPipeline {
     async fn run_attempt(
         &self,
         dctx: &mut DispatchContext,
-        plan: &mut Option<ExecutionPlan>,
+        plan: &mut Option<request_execution::PlanShm>,
         spec: &mut Option<ResponseSpec>,
         stamp: &AttemptStamp,
         attempt: u32,
@@ -604,7 +604,8 @@ impl RequestPipeline {
         let (attempt_plan, attempt_spec) = if last_attempt {
             plan.take().zip(spec.take())
         } else {
-            plan.clone().zip(spec.clone())
+            let p = plan.as_ref().ok_or_else(consumed)?.clone_for_attempt()?;
+            Some(p).zip(spec.clone())
         }
         .ok_or_else(consumed)?;
 
@@ -617,7 +618,7 @@ impl RequestPipeline {
 
         execute_plan(
             dctx,
-            attempt_plan,
+            attempt_plan.into_inner(),
             last_attempt,
             self.request_timeout,
             self.grouped_dp_sticky,
@@ -695,11 +696,8 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
-            let BuildOutput {
-                mut plan,
-                spec,
-                stamp,
-            } = build;
+            let BuildOutput { plan, spec, stamp } = build;
+            let mut plan = request_execution::PlanShm::new(plan);
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
