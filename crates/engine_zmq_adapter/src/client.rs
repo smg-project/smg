@@ -4903,6 +4903,116 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn tokenspeed_mixed_non_permutation_encoder_group_omits_misattributed_load() {
+        use engine_zmq_client::{
+            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        use crate::tokenspeed::tests::encode_proto;
+
+        for (label, opaque_rank, indexed_rank) in [
+            ("duplicate-rank-0", 0u32, 0u32),
+            ("out-of-range-rank-2", 2, 0),
+            ("missing-rank-1", 0, 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready = |rank: u32, tokens: u64| EngineCoreReadyResponse {
+                num_gpu_blocks: 0,
+                data_parallel_rank: rank,
+                kv_cache_size_tokens: Some(tokens),
+                request_types: vec![REQUEST_KIND_ENCODE.to_string()],
+                ..default_ready_response()
+            };
+            let (client, mut opaque, mut indexed) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    2,
+                    "test-model".into(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, EngineId::from(b"enc-a"), ready(opaque_rank, 10_000)),
+                connect_to_frontend(
+                    &hs,
+                    EngineId::from_engine_index(120),
+                    ready(indexed_rank, 20_000),
+                ),
+            );
+            let client = client.expect("connect mixed non-permutation TokenSpeed group");
+            let opaque = opaque.as_mut().expect("opaque peer");
+            let indexed = indexed.as_mut().expect("indexed peer");
+
+            for (peer, wire_index, running) in [
+                (&mut *indexed, 120u32, 9u64),
+                (&mut *opaque, opaque_rank, 4),
+            ] {
+                let batch = BatchTokenIDOutSlim {
+                    engine_index: wire_index,
+                    num_running: running,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                let frame = bytes::Bytes::from(encode_msgpack(&batch).unwrap());
+                send_output_past_dispatcher(&client, peer, frame).await;
+            }
+
+            let loads = client.get_loads_by_rank();
+            assert!(
+                loads.loads.is_empty(),
+                "{label}: non-permutation mixed group must omit rank loads, got {:?}",
+                loads.loads
+            );
+            assert_eq!(loads.dp_rank_count, 2, "{label}: dp_rank_count");
+            assert_eq!(loads.verified_dp_rank_count(), None, "{label}: unverified");
+            assert!(client.rank_load_sample_by_rank(0).is_none(), "{label}");
+            assert!(client.rank_load_sample_by_rank(1).is_none(), "{label}");
+            assert!(client.load_rank_indices(None).is_empty(), "{label}");
+            assert_eq!(client.rank_of_engine(120), None, "{label}");
+            assert!(client.engine_load(120).is_none(), "{label}");
+            assert!(client.engine_load(opaque_rank).is_none(), "{label}");
+            assert!(client.ready_response_for_rank(0).is_none(), "{label}");
+            assert!(client.ready_response_for_rank(1).is_none(), "{label}");
+
+            let rendezvous = EncodeRendezvous {
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 9000,
+            };
+            client
+                .encode_tokenspeed(encode_proto(40), &rendezvous)
+                .await
+                .expect("residue 0 dispatches to opaque peer");
+            client
+                .encode_tokenspeed(encode_proto(41), &rendezvous)
+                .await
+                .expect("residue 1 dispatches to indexed peer");
+            let opaque_frames = tokio::time::timeout(Duration::from_secs(5), opaque.recv_request())
+                .await
+                .expect("opaque peer receives residue-0 encode")
+                .expect("opaque frame ok");
+            let indexed_frames =
+                tokio::time::timeout(Duration::from_secs(5), indexed.recv_request())
+                    .await
+                    .expect("indexed peer receives residue-1 encode")
+                    .expect("indexed frame ok");
+            assert_eq!(
+                TokenSpeedRequestType::from_frame(opaque_frames[0].as_ref()),
+                Some(TokenSpeedRequestType::Encode),
+                "{label}"
+            );
+            assert_eq!(
+                TokenSpeedRequestType::from_frame(indexed_frames[0].as_ref()),
+                Some(TokenSpeedRequestType::Encode),
+                "{label}"
+            );
+        }
+    }
+
     async fn send_output_past_dispatcher(
         client: &ZmqEngineClient,
         peer: &mut MockEngine,
