@@ -803,6 +803,12 @@ async fn single_worker_inflight_cancel_flushes_http_and_zmq_and_expands_dp_ranks
         _ = &mut body_fut => panic!("streaming 200 body must stay pending"),
         () = body_started.notified() => {}
     }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut body_fut)
+            .await
+            .is_err(),
+        "streaming 200 body must stay pending"
+    );
     drop(body_fut);
     wait_for_flush_count(
         &seen,

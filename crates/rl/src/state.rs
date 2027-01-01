@@ -73,22 +73,31 @@ impl RlState {
 }
 
 /// Collects flush keys from dispatched calls and spawns cleanup on drop if cancelled mid-flight.
-pub(crate) struct FlushCollector<'a>(&'a RlState, Mutex<Vec<FlushKey>>, Option<Handle>);
+pub(crate) struct FlushCollector<'a> {
+    state: &'a RlState,
+    keys: Mutex<Vec<FlushKey>>,
+    handle: Option<Handle>,
+}
 
+#[must_use = "dropping the guard pushes its flush key; bind it across the engine call"]
 pub(crate) struct FlushGuard<'a, 's>(Option<(&'a FlushCollector<'s>, FlushKey)>);
 
 impl<'a> FlushCollector<'a> {
     pub(crate) fn new(state: &'a RlState) -> Self {
-        Self(state, Mutex::new(Vec::new()), Handle::try_current().ok())
+        Self {
+            state,
+            keys: Mutex::new(Vec::new()),
+            handle: Handle::try_current().ok(),
+        }
     }
 
     fn take_keys(&mut self) -> Vec<FlushKey> {
-        std::mem::take(self.1.get_mut().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(self.keys.get_mut().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) async fn finish(mut self) {
         let keys = self.take_keys();
-        let Some(task) = self.0.spawn_flush(keys, self.2.as_ref()) else {
+        let Some(task) = self.state.spawn_flush(keys, self.handle.as_ref()) else {
             return;
         };
         if let Err(error) = task.await {
@@ -101,7 +110,7 @@ impl<'a> FlushCollector<'a> {
 impl Drop for FlushCollector<'_> {
     fn drop(&mut self) {
         let keys = self.take_keys();
-        let _ = self.0.spawn_flush(keys, self.2.as_ref());
+        let _ = self.state.spawn_flush(keys, self.handle.as_ref());
     }
 }
 
@@ -121,7 +130,10 @@ impl<'a, 's> FlushGuard<'a, 's> {
 impl Drop for FlushGuard<'_, '_> {
     fn drop(&mut self) {
         if let Some((c, key)) = self.0.take() {
-            c.1.lock().unwrap_or_else(PoisonError::into_inner).push(key);
+            c.keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(key);
         }
     }
 }
