@@ -144,6 +144,12 @@ def server_mod(monkeypatch):
     }
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
+    for masked in (
+        "tokenspeed_engine.scheduler",
+        "tokenspeed_scheduler.tokenspeed_scheduler_ext",
+        "tokenspeed.runtime.layers.attention.kv_cache.recipes.spec",
+    ):
+        monkeypatch.setitem(sys.modules, masked, None)
     path = Path(__file__).parents[1] / "smg_grpc_servicer" / "tokenspeed" / "server.py"
     spec = importlib.util.spec_from_file_location("test_tokenspeed_grpc_server", path)
     module = importlib.util.module_from_spec(spec)
@@ -400,6 +406,9 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
         async def exercise():
             task = asyncio.create_task(server_mod.serve_grpc(server_args))
             while "server-start" not in events:
+                if task.done():
+                    await task
+                    raise AssertionError("serve_grpc exited before server.start()")
                 await asyncio.sleep(0)
             _stop_event_of(task).set()
             return await task

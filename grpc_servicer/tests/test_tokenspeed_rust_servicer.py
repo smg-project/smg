@@ -563,12 +563,13 @@ def test_headless_server_args_dial_the_servicer():
     assert args.zmq_msgpack is False
 
 
-def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer():
+def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatch):
     """A launcher without --kv-events-config left TokenSpeed publishing nothing
     and the router's cache-aware routing blind (smg-lab #1): the Rust path
     turns the ZMQ publisher on itself unless told otherwise, at a free port of
     this host (one per attention-DP rank) rather than TokenSpeed's fixed
     default."""
+    monkeypatch.setattr(rust, "_model_config", lambda _args: _model_config_of("full_attention"))
 
     def published_at(args) -> tuple[int, int]:
         """The publisher and replay ports from the JSON the server args carry:
@@ -776,6 +777,12 @@ def test_kv_event_scheduler_probe_surfaces_broken_installs_instead_of_falling_ba
             "No module named 'tokenspeed_engine._host'", name="tokenspeed_engine._host"
         ),
         ImportError("libfoo.so: cannot open shared object file"),
+        # A parent's name on a plain ImportError (a failed `from tokenspeed_engine import`).
+        ImportError(
+            "cannot import name 'KVEvent' from 'tokenspeed_engine'", name="tokenspeed_engine"
+        ),
+        # A string prefix of the module that is no dotted parent of it.
+        ModuleNotFoundError("No module named 'tokenspeed'", name="tokenspeed"),
     ):
 
         def broken_import(name, *, _exc=exc):
@@ -790,6 +797,18 @@ def test_kv_event_scheduler_probe_surfaces_broken_installs_instead_of_falling_ba
             rust.kv_events_publish_full_history()
         with pytest.raises(ImportError, match=r"tokenspeed_engine\.scheduler"):
             rust.default_kv_events_config(FakeServerArgs(), environ={}, model_config=hybrid)
+
+    # Explicit missing-parent ModuleNotFoundError pins fallback even if tokenspeed_engine exists.
+    def missing_parent(name):
+        if name == "tokenspeed_engine.scheduler":
+            raise ModuleNotFoundError(
+                "No module named 'tokenspeed_engine'", name="tokenspeed_engine"
+            )
+        return real_import(name)
+
+    monkeypatch.setattr(rust.importlib, "import_module", missing_parent)
+    assert rust.kv_events_publish_full_history() is False
+    assert rust.kv_events_name_their_group() is True
 
 
 def test_kv_event_publishing_keeps_full_state_hybrids_off_on_legacy_schedulers(monkeypatch, caplog):
@@ -819,7 +838,10 @@ def test_kv_event_publishing_keeps_full_state_hybrids_off_on_legacy_schedulers(m
         assert args.kv_events_config is None
         assert (
             "KV event publishing left off: org/m keeps recurrent state in 30 of its 40 layers "
-            "(linear_attention): State groups of TokenSpeed's cache"
+            "(linear_attention): State groups of TokenSpeed's cache, and this engine's KV-event "
+            "feed publishes a boundary only while every group holds it, so the model's history "
+            "chain would never reach the router (a TokenSpeed that ships "
+            "tokenspeed_engine.scheduler publishes it)"
         ) in caplog.text
         # Pure Full and Full + SWA still enable on legacy engines.
         for ok_config in (

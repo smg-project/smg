@@ -557,7 +557,7 @@ def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str |
         f"{len(state)} of its {len(labels)} layers ({', '.join(sorted(set(state)))}): State "
         "groups of TokenSpeed's cache, and this engine's KV-event feed publishes a boundary "
         "only while every group holds it, so the model's history chain would never reach the "
-        "router (an engine whose KV events name their cache group publishes it)"
+        "router (a TokenSpeed that ships tokenspeed_engine.scheduler publishes it)"
     )
 
 
