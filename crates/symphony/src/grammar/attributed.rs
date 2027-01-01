@@ -505,6 +505,39 @@ mod tests {
     }
 
     #[test]
+    fn a_strict_dsml_tool_that_takes_nothing_is_called_with_nothing() {
+        let format = formats::deepseek_v4_1();
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+        for schema in [
+            value!({"type": "object", "properties": {}, "additionalProperties": false}),
+            value!({"type": "object", "additionalProperties": false, "nullable": true}),
+            value!({
+                "$ref": "#/$defs/E",
+                "$defs": {"E": {"type": "object", "properties": {}, "additionalProperties": false}},
+            }),
+            value!({
+                "type": "object",
+                "patternProperties": {"^cost\\$": {"type": "integer"}, "^a.*$": {"type": "string"}},
+                "additionalProperties": false,
+            }),
+        ] {
+            let tags = invokes(&format, &[strict_tool("ping", schema)]);
+            assert_eq!(tags[0]["content"], newline);
+        }
+        let open = invokes(
+            &format,
+            &[tool(
+                "ping",
+                value!({"type": "object", "additionalProperties": false}),
+            )],
+        );
+        assert_eq!(open[0]["content"]["type"], "sequence");
+        assert_eq!(open[0]["content"]["elements"][0], newline);
+        assert_eq!(open[0]["content"]["elements"][1]["type"], "star");
+    }
+
+    #[test]
     fn dsml_invokes_that_may_be_empty_allow_a_blank_line_and_required_ones_do_not() {
         let closed = value!({"type": "object", "properties": {}, "additionalProperties": false});
         let all_opt = value!({"type": "object", "properties": {"a": {"type": "string"}}});

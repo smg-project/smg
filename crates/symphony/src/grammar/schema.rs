@@ -8,6 +8,34 @@ use serde_json::{json, Value};
 use super::Grammar;
 use crate::format::Whitespace;
 
+fn closed_empty_node(node: &Value) -> bool {
+    let empty = |name: &str| {
+        node.get(name)
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty)
+    };
+    empty("properties")
+        && empty("patternProperties")
+        && node.get("additionalProperties") == Some(&Value::Bool(false))
+}
+
+/// Whether an object schema admits no properties (by name or pattern), ignoring `nullable`: used
+/// for a tool's root (arguments cannot be `null`) and for object writers that never write `null`.
+pub(super) fn is_closed_empty_root(schema: &Value, definitions: Definitions<'_>) -> bool {
+    let target = definitions.target_of(schema);
+    closed_empty_node(schema) || target.is_some_and(closed_empty_node)
+}
+
+/// Whether a nested object schema admits no properties (by name or pattern) and no `null`.
+pub(super) fn is_closed_empty(schema: &Value, definitions: Definitions<'_>) -> bool {
+    let target = definitions.target_of(schema);
+    let nullable = |node: &Value| node.get("nullable") == Some(&Value::Bool(true));
+    if nullable(schema) || target.is_some_and(nullable) {
+        return false;
+    }
+    closed_empty_node(schema) || target.is_some_and(closed_empty_node)
+}
+
 pub(super) fn arguments(
     parameters: &Value,
     each: impl Fn(&str, &Value, Definitions<'_>) -> Grammar,
@@ -18,7 +46,11 @@ pub(super) fn arguments(
         .and_then(Value::as_object)
         .filter(|properties| !properties.is_empty());
     let Some(properties) = properties else {
-        return none();
+        return if is_closed_empty_root(parameters, Definitions::of(parameters)) {
+            Grammar::ConstString(String::new())
+        } else {
+            none()
+        };
     };
     let required: Vec<&str> = parameters
         .get("required")
