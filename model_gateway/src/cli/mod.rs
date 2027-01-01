@@ -741,17 +741,16 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 8, help_heading = "Routing Policy")]
     worker_warmup_divert_every: u64,
 
-    /// Choose off for the classic routing policies or on for Grand
-    /// Central. With on, the routing flags keep their meaning through a
-    /// policy document. Under a provider backend alone (such as --backend
-    /// openai, without --enable-igw) the gateway places by no routing
-    /// policy: on without a policy document moves nothing there, and the
-    /// start says so once
+    /// Choose on (the default) for Grand Central or off for the classic
+    /// routing policies for this release. With on, the routing flags keep their
+    /// meaning through a policy document. Under a provider backend alone
+    /// (--backend openai without --enable-igw) no routing policy runs: on
+    /// without a policy document moves nothing there, and the start says so once
     #[arg(
         long,
         visible_alias = "policy-controller",
         value_parser = ["on", "off"],
-        default_value = "off",
+        default_value = "on",
         help_heading = "Routing Policy"
     )]
     grand_central: String,
@@ -2425,7 +2424,7 @@ mod tests {
         use clap::error::ErrorKind;
 
         for (flags, enabled) in [
-            (&[][..], false),
+            (&[][..], true),
             (&["--grand-central", "on"][..], true),
             (&["--grand-central", "off"][..], false),
             (&["--policy-controller", "on"][..], true),
@@ -2947,6 +2946,8 @@ mod tests {
         let prefill = [("http://127.0.0.1:1".to_string(), None)];
         let encode = [("http://127.0.0.1:3".to_string(), None)];
         let ignored = cli_args_from(&[
+            "--grand-central",
+            "off",
             "--decode",
             "http://127.0.0.1:2",
             "--decode-policy",
@@ -3053,7 +3054,7 @@ mod tests {
             cli_args_from(&flags).ignored_companions(&[], &[])
         };
         let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
-        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&[]), [""; 0]);
         assert_eq!(noted(&["--grand-central", "off"]), [note]);
         assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
     }

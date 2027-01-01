@@ -501,6 +501,7 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
         connection_mode: ConnectionMode::Grpc,
         policy_spec: Some(document.clone()),
         grouped_dp_sticky: GroupedDpSticky::Hash,
+        prefill_dp_aware: false,
         dp_minimum_tokens_scheduler: true,
         pd_pairing_mode: PdPairingMode::Strict,
         worker_warmup_secs: 7,
@@ -551,6 +552,10 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
             worker_overload_shed: true,
         }
     );
+
+    // Separate rank workers ignore dp_minimum_tokens_scheduler (the flag does nothing there).
+    config.prefill_dp_aware = true;
+    assert!(!config.routing_settings().dp_minimum_tokens_scheduler);
 
     // The pin off is no pin, and each pairing mode is its namesake.
     let plain = RouterConfig::default().routing_settings();

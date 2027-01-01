@@ -219,9 +219,10 @@ run_commands() {
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
             (set -x; cargo test ${cfg[@]+"${cfg[@]}"} $cargo_args --no-run)
-        # The Grand Central rerun changes only the contexts `smg-test-harness`
-        # builds; doctests build none, so skip them on that pass.
-        elif [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [[ " $cargo_args " == *" --doc "* ]]; then
+        # A Grand Central rerun, on or off, changes only the contexts
+        # `smg-test-harness` builds; doctests build none, so skip them on that pass.
+        elif [[ ${SMG_TEST_GRAND_CENTRAL:-} == on || ${SMG_TEST_GRAND_CENTRAL:-} == off ]] &&
+                [[ " $cargo_args " == *" --doc "* ]]; then
             continue
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that
