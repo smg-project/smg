@@ -113,8 +113,9 @@ async fn a_keyed_request_with_its_key_in_flight_allocates_the_guards_copy_alone(
 
     eprintln!(
         "routing-key load: {in_flight} allocation calls per keyed request with its key in flight \
-         ({gauge_set} per gauge set, two sets per request), {from_header} with the key read from \
-         the header, {first_of_key} for a key's first request, {unkeyed} for an unkeyed request"
+         ({gauge_set} per gauge set, updated only on key insert/remove), {from_header} with the \
+         key read from the header, {first_of_key} for a key's first request, {unkeyed} for an \
+         unkeyed request"
     );
     assert_eq!(
         gauge_set, 0,

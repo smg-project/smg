@@ -196,11 +196,18 @@ impl PrefixHashPolicy {
         let mut pool_load: Option<(usize, usize)> = None;
 
         if let Some(ref ring) = info.hash_ring {
+            let ring_ineligible = Cell::new(0usize);
             // For a ring URL with multiple matches, use the last healthy, eligible worker.
             let healthy_at = |url: &str| {
-                workers
-                    .iter()
-                    .rposition(|worker| worker.url() == url && is_eligible(worker))
+                for (idx, worker) in workers.iter().enumerate().rev() {
+                    if worker.url() == url {
+                        if is_eligible(worker) {
+                            return Some(idx);
+                        }
+                        ring_ineligible.set(ring_ineligible.get() + 1);
+                    }
+                }
+                None
             };
 
             let mut initial: Option<(usize, usize)> = None;
@@ -209,12 +216,16 @@ impl PrefixHashPolicy {
                 let prefix_hash = xxhash_rust::xxh3::xxh3_64(key_bytes);
                 let key = ring_key(prefix_hash, &mut key_buf);
 
+                ring_ineligible.set(0);
                 let found = Cell::new(None);
                 ring.find_healthy_url(key, |url| {
                     found.set(healthy_at(url));
                     found.get().is_some()
                 });
                 let Some(idx) = found.get() else {
+                    if ring_ineligible.get() == workers.len() {
+                        return (None, Branch::NoHealthyWorkers, 0);
+                    }
                     // HashRing::walk_from visits every member, so a miss is a miss for all keys.
                     break;
                 };

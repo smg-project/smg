@@ -37,6 +37,8 @@ struct ScriptedLoadWorker {
     loads: Vec<usize>,
     reads: Arc<AtomicUsize>,
     flip_not_ready_on_read: Option<usize>,
+    overload_seq: Vec<bool>,
+    overload_reads: Arc<AtomicUsize>,
 }
 
 impl ScriptedLoadWorker {
@@ -59,8 +61,30 @@ impl ScriptedLoadWorker {
             loads,
             reads: Arc::clone(&reads),
             flip_not_ready_on_read,
+            overload_seq: Vec::new(),
+            overload_reads: Arc::new(AtomicUsize::new(0)),
         });
         (worker, reads)
+    }
+
+    fn with_overload_seq(
+        url: &str,
+        overload_seq: Vec<bool>,
+    ) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
+        let inner = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build();
+        let overload_reads = Arc::new(AtomicUsize::new(0));
+        let worker = Arc::new(Self {
+            inner,
+            loads: vec![0],
+            reads: Arc::new(AtomicUsize::new(0)),
+            flip_not_ready_on_read: None,
+            overload_seq,
+            overload_reads: Arc::clone(&overload_reads),
+        });
+        (worker, overload_reads)
     }
 }
 
@@ -89,6 +113,14 @@ impl Worker for ScriptedLoadWorker {
     }
     fn set_status(&self, status: WorkerStatus) {
         self.inner.set_status(status);
+    }
+    fn is_overloaded(&self) -> bool {
+        if self.overload_seq.is_empty() {
+            return false;
+        }
+        let n = self.overload_reads.fetch_add(1, Ordering::SeqCst);
+        let idx = n.min(self.overload_seq.len() - 1);
+        self.overload_seq[idx]
     }
     fn load(&self) -> usize {
         let n = self.reads.fetch_add(1, Ordering::SeqCst);
@@ -728,6 +760,65 @@ fn owner_becoming_ineligible_during_pool_scan_or_fallback_is_never_selected() {
     assert_eq!(
         strict.select_worker_impl(&[w0, w1], &info),
         (Some(1), Branch::FallbackLeastLoad, 0)
+    );
+}
+
+#[test]
+fn ring_miss_when_all_workers_are_in_ring_reads_eligibility_once() {
+    let policy = PrefixHashPolicy::with_defaults();
+    let (w0, overload_reads) =
+        ScriptedLoadWorker::with_overload_seq("http://w0:8000", vec![true, false]);
+    let ring = Arc::new(HashRing::new(["http://w0:8000"]));
+    let info = SelectWorkerInfo {
+        request_text: Some("hello"),
+        hash_ring: Some(ring),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        policy.select_worker_impl(&[w0], &info),
+        (None, Branch::NoHealthyWorkers, 0)
+    );
+    assert_eq!(overload_reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn multi_boundary_ring_miss_resets_ineligible_count_for_unringed_fallback() {
+    let policy = PrefixHashPolicy::new(PrefixHashConfig {
+        load_factor: 1.0,
+        balance_abs_threshold: 0,
+        cache_boundaries: vec![2, 4],
+        ..Default::default()
+    });
+    let ring = Arc::new(HashRing::new(["http://w0:8000", "http://w1:8000"]));
+    let mut tokens = Vec::new();
+    for seed in 0..1000u32 {
+        let candidate: Vec<u32> = (seed..seed + 4).collect();
+        let mut buf = [0u8; 16];
+        let key = ring_key(
+            xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(&candidate)),
+            &mut buf,
+        );
+        if ring.find_healthy_url(key, |_| true) == Some("http://w1:8000") {
+            tokens = candidate;
+            break;
+        }
+    }
+    assert!(!tokens.is_empty());
+
+    let (w0, _) = ScriptedLoadWorker::with_loads_and_flip("http://w0:8000", vec![100], Some(0));
+    let (w1, _) = ScriptedLoadWorker::with_loads("http://w1:8000", vec![0]);
+    w1.set_status(WorkerStatus::NotReady);
+    let (w2, _) = ScriptedLoadWorker::with_loads("http://w2:8000", vec![0]);
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        hash_ring: Some(ring),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        policy.select_worker_impl(&[w0, w1, w2], &info),
+        (Some(2), Branch::FallbackLeastLoad, 0)
     );
 }
 

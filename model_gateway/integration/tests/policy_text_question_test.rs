@@ -236,10 +236,10 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
     );
     assert_eq!(
         prefix_allocations,
-        (ring_lookup + 3 + metric_record) * requests,
-        "prefix-hash requests allocated {prefix_allocations} times over {requests}; one ring \
-         lookup ({ring_lookup}), the eligible list's two blocks and the boundary list are the \
-         budget: the branch metric's record is on a kept handle"
+        (ring_lookup + metric_record) * requests,
+        "prefix-hash requests allocated {prefix_allocations} times over {requests}; \
+         the ring's lookup ({ring_lookup}) is the budget: the branch metric's record is on a kept \
+         handle"
     );
     force_on_this_thread(None);
 }
