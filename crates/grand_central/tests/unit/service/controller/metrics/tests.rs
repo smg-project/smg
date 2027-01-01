@@ -1130,7 +1130,8 @@ mod worker_loads {
 
     use super::super::{
         HeldLoads, Metrics, ENGINE_CACHE_HIT_RATE, ENGINE_KV_CAPACITY_TOKENS,
-        ENGINE_RUNNING_REQUESTS, ENGINE_TOKEN_USAGE, ENGINE_WAITING_REQUESTS, WORKERS_OVERLOADED,
+        ENGINE_RUNNING_REQUESTS, ENGINE_TOKEN_USAGE, ENGINE_WAITING_REQUESTS,
+        ENGINE_WAITING_UNCACHED_TOKENS, WORKERS_OVERLOADED,
     };
     use crate::{
         service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
@@ -1188,12 +1189,13 @@ mod worker_loads {
         )
     }
 
-    const FAMILIES: [&str; 6] = [
+    const FAMILIES: [&str; 7] = [
         ENGINE_CACHE_HIT_RATE,
         ENGINE_KV_CAPACITY_TOKENS,
         ENGINE_RUNNING_REQUESTS,
         ENGINE_TOKEN_USAGE,
         ENGINE_WAITING_REQUESTS,
+        ENGINE_WAITING_UNCACHED_TOKENS,
         WORKERS_OVERLOADED,
     ];
 
@@ -1213,9 +1215,11 @@ mod worker_loads {
             worker("http://w:2", WorkerType::Decode, &["m"]),
         );
         busy.set_overloaded(true);
+        let mut queued = report(9, 40);
+        queued.loads[0].num_waiting_uncached_tokens = 5_000;
         let loads = vec![
             ("http://w:1".to_owned(), report(3, 1)),
-            ("http://w:2".to_owned(), report(9, 40)),
+            ("http://w:2".to_owned(), queued),
         ];
         let rendered = page(vec![calm, busy], loads);
         assert_eq!(
@@ -1235,6 +1239,8 @@ mod worker_loads {
                 r#"smg_engine_token_usage{worker="http://w:2",model="m",dp_rank="0",role="decode"} 0.5"#,
                 r#"smg_engine_waiting_requests{worker="http://w:1",model="m",dp_rank="0",role="null"} 1"#,
                 r#"smg_engine_waiting_requests{worker="http://w:2",model="m",dp_rank="0",role="decode"} 40"#,
+                r#"smg_engine_waiting_uncached_tokens{worker="http://w:1",model="m",dp_rank="0",role="null"} 0"#,
+                r#"smg_engine_waiting_uncached_tokens{worker="http://w:2",model="m",dp_rank="0",role="decode"} 5000"#,
                 r#"smg_workers_overloaded{model="m"} 1"#,
             ]
         );
@@ -1246,7 +1252,7 @@ mod worker_loads {
         rank: i32,
         running: T,
         waiting: T,
-    ) -> [String; 4] {
+    ) -> [String; 5] {
         rank_series(address, model, rank, running, waiting, 0.5, 0)
     }
 
@@ -1258,13 +1264,14 @@ mod worker_loads {
         waiting: W,
         token_usage: U,
         cache_hit_rate: H,
-    ) -> [String; 4] {
+    ) -> [String; 5] {
         let labels = format!(r#"worker="{address}",model="{model}",dp_rank="{rank}",role="null""#);
         [
             format!("smg_engine_cache_hit_rate{{{labels}}} {cache_hit_rate}"),
             format!("smg_engine_running_requests{{{labels}}} {running}"),
             format!("smg_engine_token_usage{{{labels}}} {token_usage}"),
             format!("smg_engine_waiting_requests{{{labels}}} {waiting}"),
+            format!("smg_engine_waiting_uncached_tokens{{{labels}}} 0"),
         ]
     }
 
@@ -1537,7 +1544,7 @@ mod worker_loads {
                     "a gauge was written twice for {rows} rows and {ranks} ranks"
                 );
             });
-            assert_eq!(keys.len(), models.len() * (1 + 4 * ranks as usize));
+            assert_eq!(keys.len(), models.len() * (1 + 5 * ranks as usize));
         }
     }
 
@@ -1826,6 +1833,7 @@ mod worker_loads {
                 r#"smg_engine_running_requests{worker="http://left:1",model="gone",dp_rank="0",role="null"} 5"#,
                 r#"smg_engine_token_usage{worker="http://left:1",model="gone",dp_rank="0",role="null"} 0.5"#,
                 r#"smg_engine_waiting_requests{worker="http://left:1",model="gone",dp_rank="0",role="null"} 5"#,
+                r#"smg_engine_waiting_uncached_tokens{worker="http://left:1",model="gone",dp_rank="0",role="null"} 0"#,
                 r#"smg_workers_overloaded{model="gone"} 1"#,
                 r#"smg_workers_overloaded{model="m"} 0"#,
             ]
@@ -1840,6 +1848,7 @@ mod worker_loads {
         for name in [
             ENGINE_RUNNING_REQUESTS,
             ENGINE_WAITING_REQUESTS,
+            ENGINE_WAITING_UNCACHED_TOKENS,
             ENGINE_TOKEN_USAGE,
             ENGINE_CACHE_HIT_RATE,
             ENGINE_KV_CAPACITY_TOKENS,
@@ -1860,6 +1869,7 @@ mod worker_loads {
         let busy = worker("http://w:2", WorkerType::Prefill, &["m"]);
         busy.set_overloaded(true);
         let mut response = report(9, 40);
+        response.loads[0].num_waiting_uncached_tokens = 5_000;
         response.loads[0].cache_hit_rate = 0.75;
         response.loads[0].max_total_num_tokens = 131_072;
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -1886,8 +1896,8 @@ mod worker_loads {
         let own = of(&recorder.handle().render());
         assert_eq!(
             own.len(),
-            18,
-            "six descriptions, six types and six series: {own:?}"
+            21,
+            "seven descriptions, seven types and seven series: {own:?}"
         );
         assert_eq!(of(&rendered), own);
     }
@@ -1905,6 +1915,7 @@ mod worker_loads {
             dp_rank,
             num_running_reqs: running,
             num_waiting_reqs: waiting,
+            num_waiting_uncached_tokens: 100 * waiting,
             token_usage,
             cache_hit_rate,
             max_total_num_tokens: capacity,

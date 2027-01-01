@@ -2657,6 +2657,7 @@ impl WorkerLoadResponse {
         struct RankAcc<'a> {
             running: i64,
             waiting: i64,
+            waiting_uncached_tokens: i64,
             token_usage: f64,
             weighted_usage: f64,
             gen_throughput: f64,
@@ -2684,6 +2685,7 @@ impl WorkerLoadResponse {
             let agg = ranks.entry(row.dp_rank).or_default();
             agg.running += i64::from(row.num_running_reqs);
             agg.waiting += i64::from(row.num_waiting_reqs);
+            agg.waiting_uncached_tokens += i64::from(row.num_waiting_uncached_tokens);
             agg.token_usage += row.token_usage;
             agg.gen_throughput += row.gen_throughput;
             agg.cache_hit_rate += row.cache_hit_rate;
@@ -2752,6 +2754,7 @@ impl WorkerLoadResponse {
                     RankLoadMetrics {
                         num_running_reqs: agg.running,
                         num_waiting_reqs: agg.waiting,
+                        num_waiting_uncached_tokens: agg.waiting_uncached_tokens,
                         token_usage,
                         gen_throughput: agg.gen_throughput,
                         cache_hit_rate,
@@ -2779,6 +2782,7 @@ pub struct RankPdLoad<'a> {
 pub struct RankLoadMetrics<'a> {
     pub num_running_reqs: i64,
     pub num_waiting_reqs: i64,
+    pub num_waiting_uncached_tokens: i64,
     pub token_usage: f64,
     pub gen_throughput: f64,
     pub cache_hit_rate: f64,

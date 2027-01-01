@@ -136,7 +136,8 @@ A spec source adds the four spec series.
 | `smg_policy_compare_decisions_total` | Compare decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
 | `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. All engine load gauges require the registered worker's own report. |
-| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, request counts and KV capacity sum by rank. |
+| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, request counts, waiting uncached tokens and KV capacity sum by rank. |
+| `smg_engine_waiting_uncached_tokens` | Waiting prompt tokens not served from the prefix cache, with the same labels. From the load report (may be a servicer estimate); 0 when the report omits it. |
 | `smg_engine_token_usage` | KV token usage ratio (0.0–1.0) with the same labels. For a gateway rollup, capacity-weighted when every rank row reports capacity; plain mean otherwise. |
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
@@ -165,8 +166,12 @@ A replacement at the same URL has no engine load gauges until it reports its own
 Per-worker KV series leave the page when their worker leaves the registry.
 For a data-parallel engine, each rank row exports its own `smg_kv_index_blocks`, `smg_kv_event_degraded_ranks` and `smg_kv_event_subscription_failures_total`, while the shared event stream's counters and availability gauge sit under rank 0.
 
-All six gauges and `smg_kv_index_entries` share the gateway's limit of 1,024 distinct model IDs per process.
+All seven gauges and `smg_kv_index_entries` share the gateway's limit of 1,024 distinct model IDs per process.
 New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
+
+**`smg_engine_waiting_uncached_tokens`.**
+Without an engine count, a gRPC servicer may estimate it from each waiting prompt's length and the rank's recent cache hit rate.
+The gauge reads 0 when the load report omits the count.
 
 **`smg_worker_health_checks_total`.**
 This is the series a gateway publishes for its own probes, under the same name, description and labels.

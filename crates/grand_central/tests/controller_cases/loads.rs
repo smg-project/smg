@@ -813,6 +813,7 @@ async fn the_serve_renders_engine_kv_usage_gauges() {
 
         let labels = format!(r#"worker="{streaming}",model="m",dp_rank="0",role="null""#);
         for prefix in [
+            format!("smg_engine_waiting_uncached_tokens{{{labels}}} "),
             format!("smg_engine_token_usage{{{labels}}} "),
             format!("smg_engine_cache_hit_rate{{{labels}}} "),
             format!("smg_engine_kv_capacity_tokens{{{labels}}} "),
