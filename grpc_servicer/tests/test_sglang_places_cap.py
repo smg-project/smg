@@ -40,6 +40,8 @@ def _view(args):
     vals = {k: v for k, v in vars(args).items() if not k.startswith("_")}
     for _, declared in getattr(args, "_resolved_overrides", ()):
         vals.update(declared)
+    if hasattr(args, "_model_config"):
+        vals["_model_config"] = args._model_config
     return SimpleNamespace(**vals)
 
 
@@ -146,7 +148,9 @@ def _setup(monkeypatch, *, resolved_overrides=None, **raw_overrides):
         "is_embedding": raw["is_embedding"],
         **(resolved_overrides or {}),
     }
-    return _SealedArgs(resolved=resolved, **raw)
+    args = _SealedArgs(resolved=resolved, **raw)
+    args._model_config = SimpleNamespace(is_hybrid_swa=False)
+    return args
 
 
 @pytest.mark.parametrize(
@@ -415,6 +419,18 @@ def test_default_pd_decode_caps_when_sglang_disables_radix_cache(monkeypatch, ca
             {"disaggregation_mode": "decode"},
             {"enable_unified_memory": True},
             SimpleNamespace(is_hybrid_swa=True, is_compressed_kv_arch=False),
+            None,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {},
+            None,
+            None,
+        ),
+        (
+            {"disaggregation_mode": "decode"},
+            {"disable_hybrid_swa_memory": True},
+            None,
             256,
         ),
         (
@@ -447,7 +463,10 @@ def test_default_pd_decode_hybrid_swa_request_cap_guard(
     monkeypatch, caplog, raw, res, model_cfg, want
 ):
     args = _setup(monkeypatch, resolved_overrides=res, **raw)
-    args._model_config = model_cfg
+    if model_cfg is None:
+        delattr(args, "_model_config")
+    else:
+        args._model_config = model_cfg
     with caplog.at_level("INFO"):
         rust.SglangLauncher().facts(args)
     assert _view(args).max_running_requests == want
@@ -533,7 +552,7 @@ def test_already_published_refusal_warns_and_persists_across_headless_pickle(mon
     assert published[0].max_running_requests is None
 
 
-def test_native_server_args_places_cap_with_sglang_installed():
+def test_native_server_args_places_cap_with_sglang_installed(tmp_path):
     ServerArgs = pytest.importorskip("sglang.srt.server_args").ServerArgs
     overrides_mod = pytest.importorskip("sglang.srt.arg_groups.overrides")
     cg_mod = pytest.importorskip("sglang.srt.model_executor.cuda_graph_config")
@@ -552,11 +571,26 @@ def test_native_server_args_places_cap_with_sglang_installed():
     advertised = json.loads(rust.server_facts(args)["server_args_json"])
     assert advertised["max_running_requests"] is None
 
-    decode_args = ServerArgs(model_path="dummy", disaggregation_mode="decode")
-    decode_args.resolve_once()
-    overrides_mod.declare_resolution(
-        decode_args, "test", disable_radix_cache=True, cuda_graph_config=cfg
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "vocab_size": 128,
+                "max_position_embeddings": 2048,
+            }
+        )
     )
+    decode_args = ServerArgs(model_path=str(tmp_path), device="cuda", disaggregation_mode="decode")
+    decode_args.resolve_once()
+    assert decode_args.resolved_dict()["disable_radix_cache"] is True
+    assert getattr(decode_args, "_model_config", None) is not None
+    overrides_mod.declare_resolution(decode_args, "test", cuda_graph_config=cfg)
     decode_applied = start_defaults.apply_start_defaults(decode_args)
     assert decode_applied == {"max_running_requests": 256}
     assert decode_args.resolved_dict()["max_running_requests"] == 256
