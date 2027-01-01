@@ -470,7 +470,9 @@ A worker's *load* is each metric's value times its multiplier, added up on that 
 Its *ceiling* is `(1 - headroom_percent / 100) × limit`.
 A worker is *overloaded* once its load reaches its ceiling.
 It *has capacity* again once its load falls to `reopen_at_percent` percent of the ceiling and under the ceiling itself.
-When a `can_preempt` arrival finds a victim on a closed worker already under the arrival band's ceiling, that worker reopens for that band's level without evicting anyone.
+
+When a `can_preempt` arrival evicts a request, that worker reopens for the arrival band's level once its load falls under the band's ceiling.
+When it finds a victim on a closed worker already under that ceiling, that worker reopens for that level without evicting anyone.
 
 For a queued band, each required pool needs a worker with room under all limits that count sends.
 One held request goes for each worker that has capacity, and the next once that one is placed or given up.
