@@ -636,18 +636,18 @@ A request gets its priority in this order:
 The cap only cuts.
 A request may lower its priority freely, and it is raised only as far as its tenant's `max_priority`.
 
-A tenant's `priority` and its `max_priority` are each the first written of three.
-The three are the tenant's own entry, the entry `"*"`, and the table's `default`.
+A tenant's `priority` is the first written of its own entry, the entry `"*"`, and the table's `default`.
+A tenant's `max_priority` is its own entry, or the entry `"*"` where absent, with no cap when neither is written.
 So listing a tenant changes nothing by itself.
 
-With no entry `"*"`, a tenant that writes no `max_priority` is capped at the table's `default`: its header can only lower its priority.
-So a spec that trusts its callers writes one row: `"*"` with a `max_priority`.
-The spec check says so where no caller can claim a value of the table.
+With no `max_priority` written on the tenant or `"*"`, every value in `view.priority.values` reaches its own band.
+Write `"*"` with a `max_priority` to cap unlisted callers, and named entries for tenants that need another ceiling.
+The spec check warns where no caller can claim a value of the table.
 
 A gateway that is started from flags keeps the cap that its flags state.
-The spec that it builds writes `"*"` with `max_priority` at the class of `--priority-scheduler-default-max-class`, and one entry for each tenant of its scheduler file.
-It writes no `"*"` where that class is `default`: the table's `default` is the same number.
-A preset writes no tenant, so under a preset a header can only lower a priority.
+The spec it builds writes `"*"` with `max_priority` from `--priority-scheduler-default-max-class` when that class differs from `default` or when the scheduler file lists any resolvable tenant.
+It also writes one entry for each resolvable tenant of that file.
+A preset writes no tenant and sets no cap.
 
 A spec that writes no `view.priority` reads the header `x-smg-priority`.
 Its values are `system` 200, `interactive` 100, `default` 0 and `bulk` -100.

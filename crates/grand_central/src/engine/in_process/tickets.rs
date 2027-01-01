@@ -84,7 +84,7 @@ pub(crate) trait Room {
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Whether a returning booked turn still sees an open worker beyond the other turns out.
-    /// Sized bands also recheck `part` against any maintained exact pool summary.
+    /// Sized bands also check usable workers and any maintained exact pool summary.
     fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
