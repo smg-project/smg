@@ -2,55 +2,14 @@
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
 )]
-#![expect(
-    unsafe_code,
-    reason = "a counting global allocator is the only way to see what a stream allocated"
-)]
-
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
 use prost::Message as _;
 use smg::routers::grpc::{EngineScript, StreamBench};
 use smg_grpc_client::vllm_proto as proto;
 
-thread_local! {
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
+use crate::{allocation_calls, allocations_during};
 
 const CANDIDATES: u32 = 5;
-
-fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
-    let before = CALLS.with(Cell::get);
-    let out = work();
-    (out, CALLS.with(Cell::get) - before)
-}
 
 fn text(tokens: usize) -> String {
     "abcdefghij".chars().cycle().take(tokens).collect()
@@ -96,9 +55,9 @@ async fn per_token(bench: &StreamBench, logprobs: bool, symphony: bool) -> usize
             }
         };
         let warm = run().await;
-        let before = CALLS.with(Cell::get);
+        let before = allocation_calls();
         let bytes = run().await;
-        counts[slot] = CALLS.with(Cell::get) - before;
+        counts[slot] = allocation_calls() - before;
         assert!(
             bytes > 0 && bytes == warm,
             "the stream wrote {bytes} bytes ({warm} warm)"

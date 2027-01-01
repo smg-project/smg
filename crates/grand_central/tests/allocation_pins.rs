@@ -5,6 +5,8 @@
 
 mod common;
 
+#[path = "allocation_pins/bucket_cut.rs"]
+mod bucket_cut;
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
 #[cfg(feature = "in-process")]
