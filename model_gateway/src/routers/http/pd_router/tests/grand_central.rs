@@ -1334,3 +1334,82 @@ async fn select_pd_pair_arms_http_pair_hold_while_ticket_waits() {
     drop((wait, full_guards));
     assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
 }
+
+#[tokio::test]
+async fn sequential_http_prefill_connect_failure_keeps_uncontacted_decode_untried() {
+    use smg_worker::test_support::RefusedAddress;
+
+    use crate::config::{PolicyConfig, PowerOfTwoLoadMetric};
+
+    for use_engine in [true, false] {
+        let mut router = if use_engine {
+            least_busy_retry_router()
+        } else {
+            PDRouter {
+                policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+                    load_metric: PowerOfTwoLoadMetric::LeastRequests,
+                })),
+                ..quick_retry_router()
+            }
+        };
+        router.retry_config.max_retries = 2;
+
+        let dead_prefill = RefusedAddress::reserve();
+        let dead_decode = RefusedAddress::reserve();
+        let p1_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+        let (d0_url, d0_seen) =
+            spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+        let [p0, d0] = sequential_pair(format!("http://127.0.0.1:{}", dead_prefill.port()), d0_url);
+        let [p1, d1] = sequential_pair(p1_url, format!("http://127.0.0.1:{}", dead_decode.port()));
+        for worker in [&p0, &p1, &d0, &d1] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::clone(worker));
+        }
+        keep_busy(&router, p1.url());
+        keep_busy(&router, d1.url());
+
+        let response = chat_through(&router, false).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "use_engine={use_engine}: uncontacted D0 must stay untried after P0 connect failure"
+        );
+        assert_eq!(
+            d0_seen.lock().unwrap().len(),
+            1,
+            "use_engine={use_engine}: D0 must serve attempt 1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sequential_http_decode_connect_failure_excludes_decode() {
+    use smg_worker::test_support::RefusedAddress;
+
+    let mut router = least_busy_retry_router();
+    router.retry_config.max_retries = 2;
+
+    let dead_decode = RefusedAddress::reserve();
+    let p0_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+    let (d1_url, d1_seen) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+    let [p0, d0] = sequential_pair(p0_url, format!("http://127.0.0.1:{}", dead_decode.port()));
+    let [_, d1] = sequential_pair(p0.url().to_owned(), d1_url);
+    for worker in [&p0, &d0, &d1] {
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(worker));
+    }
+    keep_busy(&router, d1.url());
+
+    let response = chat_through(&router, false).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "failed decode connect must exclude D0 and move to D1"
+    );
+    assert_eq!(d1_seen.lock().unwrap().len(), 1);
+}

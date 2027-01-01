@@ -13,8 +13,15 @@ use std::{
 };
 
 use openai_protocol::common::{Function, Tool};
-use serde_json::json;
-use symphony::{formats::Table, Declared, Engine, EngineFinish, Event, Events, Input, Parser};
+use serde_json::{json, Map, Value};
+use symphony::{
+    formats::Table,
+    grammar::{Output, OutputChoice, OutputPosition},
+    shape::{
+        intern, Arguments, Atom, CallShape, Class, End, NameSource, Pattern, Slot, ValueParser,
+    },
+    CallSyntax, Declared, Emits, Engine, EngineFinish, Event, Events, Format, Input, Parser,
+};
 
 struct Counting;
 
@@ -631,5 +638,188 @@ fn a_call_whose_header_carries_its_id_costs_the_same_late_in_a_long_turn() {
             .any(|event| matches!(event, Event::ToolCallStart { id, .. } if id.ends_with(&suffix))),
         "the call's id is its header's: {:?}",
         read.as_slice()
+    );
+}
+
+#[test]
+fn strict_pattern_check_does_not_clone_the_parameters_schema() {
+    let lit = |text: &str| Atom::Lit(text.into());
+    let run = |class: Class, min: u16, greedy: bool, slot: Slot| Atom::Run {
+        class,
+        min,
+        max: None,
+        greedy,
+        capture: Some(slot),
+    };
+    let shape = CallShape {
+        header: Pattern(
+            [
+                run(
+                    Class::new([('\t', '\r'), (' ', ' '), ('<', '<')], true),
+                    1,
+                    true,
+                    Slot::Name,
+                ),
+                lit("<|via|>tool<|body|>"),
+            ]
+            .into(),
+        ),
+        name: NameSource::Header,
+        arguments: Arguments::Params {
+            tag: Pattern(
+                [
+                    lit("<arg name=\""),
+                    run(Class::new([('"', '"')], true), 1, true, Slot::Key),
+                    lit("\">\n"),
+                    run(Class::any(), 0, false, Slot::Value),
+                ]
+                .into(),
+            ),
+            ends: vec![End {
+                consume: Pattern([lit("\n</arg>")].into()),
+                ahead: Pattern::default(),
+            }]
+            .into(),
+            values: ValueParser::Text { strip: false },
+        },
+        trailer: Pattern::default(),
+        word: Class::new([('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')], false),
+        hold_cap: 8192,
+    };
+    let spelling = Format::new("strict-pin")
+        .terminal("<|head|>assistant", "<|head|>assistant")
+        .terminal("<|via|>reply<|body|>", "<|via|>reply<|body|>")
+        .terminal("<|done|>", "<|done|>")
+        .terminal("<|stop|><|head|>assistant", "<|stop|><|head|>assistant")
+        .terminal("<eos>", "<eos>")
+        .terminal(" to=", " to=")
+        .state("outside", Emits::Content)
+        .state("content", Emits::Content)
+        .state("tool_calls", Emits::Arguments)
+        .transition("outside", "<|via|>reply<|body|>", "content")
+        .transition("content", "<|done|>", "outside")
+        .transition("content", "<eos>", "outside")
+        .transition("outside", " to=", "tool_calls")
+        .transition("tool_calls", "<|stop|><|head|>assistant", "outside")
+        .transition("tool_calls", "<eos>", "outside")
+        .calls(CallSyntax::Shaped(intern(shape)))
+        .closes_at_stop("tool_calls")
+        .framing("outside")
+        .turn_anchor("<|head|>assistant")
+        .stop_tokens(["<|done|>", "<eos>"])
+        .output_spelling()
+        .expect("shaped output spelling");
+    let measure = |tool: &Tool| -> (usize, Option<String>) {
+        let tools = std::slice::from_ref(tool);
+        let request = Output {
+            position: OutputPosition::Start,
+            declared: tools,
+            callable: tools,
+            choice: OutputChoice::Auto,
+            parallel: true,
+            answer: None,
+        };
+        let before = allocations();
+        let why = black_box(spelling.unenforced(&request));
+        let count = allocations() - before;
+        (count, why)
+    };
+
+    let strict_tool = |parameters: Value| -> Tool {
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "f",
+                "strict": true,
+                "parameters": parameters,
+            }
+        }))
+        .expect("strict tool")
+    };
+
+    // Reject path: an uncompiled pattern on the last of `n` properties allocates O(1), not O(n).
+    let with_uncompiled_tail = |n: usize| -> Tool {
+        let mut props = Map::with_capacity(n + 1);
+        for i in 0..n {
+            props.insert(
+                format!("p{i}"),
+                json!({"type": "string", "pattern": "^[a-z]+$", "examples": ["abc", "def"]}),
+            );
+        }
+        props.insert(
+            "tail".into(),
+            json!({"type": "string", "pattern": r"^(?!x)"}),
+        );
+        strict_tool(json!({"type": "object", "properties": Value::Object(props)}))
+    };
+    let (small_reject, why_small) = measure(&with_uncompiled_tail(4));
+    let (large_reject, why_large) = measure(&with_uncompiled_tail(128));
+    assert!(why_small.is_some() && why_large.is_some());
+    assert_eq!(
+        large_reject, small_reject,
+        "strict reject path must not scale allocations with schema size (4 props: {small_reject}, 128 props: {large_reject})"
+    );
+
+    // Hot path (`unenforced == None`): growing `examples` adds zero allocations.
+    let valid_with_examples = |n: usize| -> Tool {
+        let examples: Vec<Value> = (0..n).map(|i| Value::String(format!("ex-{i}"))).collect();
+        strict_tool(json!({
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "pattern": "^[a-z]+$",
+                    "examples": examples
+                }
+            },
+            "required": ["city"]
+        }))
+    };
+    let (small_ok, ok_small) = measure(&valid_with_examples(1));
+    let (large_ok, ok_large) = measure(&valid_with_examples(256));
+    assert_eq!((ok_small, ok_large), (None, None));
+    assert_eq!(
+        large_ok, small_ok,
+        "strict pass path must not clone schema examples (1 example: {small_ok}, 256 examples: {large_ok})"
+    );
+}
+
+#[test]
+fn partial_json_unicode_escapes_do_not_allocate_per_hex_unit() {
+    let mut escaped = String::from("\"");
+    for _ in 0..32 {
+        escaped.push_str(r"\u0041");
+    }
+    for _ in 0..16 {
+        escaped.push_str(r"\uD83D\uDE00");
+    }
+    escaped.push('"');
+    let decoded = format!("{}{}", "A".repeat(32), "😀".repeat(16));
+    let plain = format!("\"{decoded}\"");
+
+    let parser = symphony::json::PartialJson::default();
+    let mut parsed_escaped = None;
+    let escaped_allocs = allocations_during(|| {
+        parsed_escaped = Some(
+            parser
+                .parse(black_box(&escaped), true)
+                .expect("valid unicode escapes"),
+        );
+    });
+    let mut parsed_plain = None;
+    let plain_allocs = allocations_during(|| {
+        parsed_plain = Some(
+            parser
+                .parse(black_box(&plain), true)
+                .expect("plain unicode string"),
+        );
+    });
+    let (value, consumed) = parsed_escaped.expect("parsed escaped");
+    assert_eq!(consumed, escaped.len());
+    assert_eq!(value, json!(decoded));
+    assert_eq!(parsed_plain.expect("parsed plain").0, value);
+    assert_eq!(
+        escaped_allocs, plain_allocs,
+        "64 \\uXXXX units allocated {escaped_allocs} times vs {plain_allocs} for the plain string"
     );
 }

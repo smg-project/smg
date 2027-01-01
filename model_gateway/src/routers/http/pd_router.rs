@@ -67,8 +67,8 @@ use crate::{
         common::{
             attach_sized_body,
             attempt_ledger::{
-                failed_side_type, is_definitive_failure, mark_failed_side, mark_upstream_answer,
-                AttemptLedger,
+                failed_side_type, is_definitive_failure, is_uncontacted_decode, mark_failed_side,
+                mark_uncontacted_decode, mark_upstream_answer, AttemptLedger,
             },
             cache_namespace::CacheNamespace,
             header_utils,
@@ -970,6 +970,7 @@ impl PDRouter {
                     prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried_before,
+                    attempt: Some(attempt),
                     hold: None,
                     asked_again: false,
                     missed: None,
@@ -1216,6 +1217,7 @@ impl PDRouter {
                     prefill_image_prefix: None,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
+                    attempt: Some(attempt),
                     hold: None,
                     asked_again: false,
                     missed: None,
@@ -1404,7 +1406,7 @@ impl PDRouter {
         if named != Some(WorkerType::Decode) {
             join(prefill);
         }
-        if named != Some(WorkerType::Prefill) {
+        if named != Some(WorkerType::Prefill) && !is_uncontacted_decode(response) {
             join(decode);
         }
     }
@@ -2129,6 +2131,7 @@ impl PDRouter {
                 prefill.as_ref(),
                 (prefill_request, count),
                 self.max_payload_size,
+                true,
             )
             .await
             {
@@ -2355,6 +2358,7 @@ impl PDRouter {
             prefill.as_ref(),
             (prefill_request, count),
             self.max_payload_size,
+            false,
         );
         let (decode, decode_guard) = decode.sent();
         let decode_side = async move {
@@ -2463,11 +2467,18 @@ impl PDRouter {
         prefill: &dyn Worker,
         (request, count): (reqwest::RequestBuilder, CountAtSend),
         max_payload_size: usize,
+        uncontacted_decode: bool,
     ) -> Result<Bytes, Response> {
         count.count();
         let response = match send_with_stale_conn_retry(request).await {
             Ok(response) => response,
-            Err(e) => return Err(Self::prefill_transport_failed(ledger, prefill, &e)),
+            Err(e) => {
+                let mut failure = Self::prefill_transport_failed(ledger, prefill, &e);
+                if uncontacted_decode && e.is_connect() {
+                    mark_uncontacted_decode(&mut failure);
+                }
+                return Err(failure);
+            }
         };
         let status = response.status();
         if !status.is_success() {
