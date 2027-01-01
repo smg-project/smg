@@ -620,7 +620,7 @@ impl Counts {
 }
 
 #[derive(Debug, Default)]
-struct Ceiling {
+struct Binding {
     over: AtomicI32,
     hits: AtomicU64,
 }
@@ -677,7 +677,8 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
-    ceiling: Option<Arc<Ceiling>>,
+    binding: Option<Arc<Binding>>,
+    binding_levels: Option<Box<[AtomicI32; BandEntries::LEVELS]>>,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
 }
@@ -691,7 +692,7 @@ impl LoadLimits {
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
-        ceiling: Option<Arc<Ceiling>>,
+        binding: Option<Arc<Binding>>,
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -784,7 +785,9 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
-            ceiling,
+            binding_levels: (binding.is_some() && hold.enforce)
+                .then(|| Box::new(std::array::from_fn(|_| AtomicI32::new(0)))),
+            binding,
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
         }
@@ -946,6 +949,24 @@ impl LoadLimits {
 
     pub(crate) fn count(&self, priority: i32, judged: Judged) {
         self.counts.count(priority, judged);
+        if matches!(judged, Judged::Held | Judged::Full | Judged::BandFull) {
+            self.note_queue_binding(priority);
+        }
+    }
+
+    fn note_queue_binding(&self, priority: i32) {
+        if let (Some(binding), Some(levels)) = (&self.binding, &self.binding_levels) {
+            let level = self.hold.entries.level_of(priority);
+            if levels.get(level).is_some_and(|slot| slot.load(Acquire) > 0) {
+                binding.hits.fetch_add(1, Release);
+            }
+        }
+    }
+
+    pub(super) fn note_binding_hit(&self) {
+        if let Some(binding) = &self.binding {
+            binding.hits.fetch_add(1, Release);
+        }
     }
 
     pub(crate) fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
@@ -3169,7 +3190,6 @@ struct Admission {
     counts: ArcSwap<Counts>,
     /// Rooms by model, read without a lock; written only under `Admitted::kept`.
     rooms: ArcSwap<KnownRooms>,
-    ceiling: OnceLock<Arc<Ceiling>>,
     auto_share: bool,
 }
 
@@ -3231,6 +3251,8 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
+    tracks_binding: bool,
+    binding: OnceLock<Arc<Binding>>,
 }
 
 impl Drop for Admitted {
@@ -3274,7 +3296,17 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            tracks_binding: false,
+            binding: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn arm_found_binding(&mut self) {
+        self.tracks_binding = true;
+    }
+
+    fn binding(&self) -> &Arc<Binding> {
+        self.binding.get_or_init(Arc::default)
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {
@@ -3543,7 +3575,6 @@ impl Admitted {
             part: AtomicU64::new(Hold::FOLLOWS.to_bits()),
             counts: ArcSwap::default(),
             rooms: ArcSwap::default(),
-            ceiling: OnceLock::new(),
             auto_share: false,
         });
     }
@@ -3670,9 +3701,7 @@ impl Admitted {
             return Arc::clone(load_limits);
         }
         let counts = of.counts.load_full();
-        let ceiling = self
-            .admission_follows(of)
-            .then(|| Arc::clone(of.ceiling.get_or_init(Arc::default)));
+        let binding = (self.tracks_binding && of.auto_share).then(|| Arc::clone(self.binding()));
         let made = |own: &Weak<LoadLimits>| {
             LoadLimits::new(
                 &of.name,
@@ -3684,7 +3713,7 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
-                ceiling,
+                binding,
                 (model, own),
             )
         };
@@ -5021,42 +5050,34 @@ impl Admitted {
         }
     }
 
-    fn admission_follows(&self, of: &Admission) -> bool {
-        of.hold.follows() || (!self.follows && self.alone && of.auto_share)
+    pub(crate) fn note_rate_limit_refusal(&self, at: u32) {
+        if !self.tracks_binding {
+            return;
+        }
+        let auto = self
+            .limited_of_binding
+            .get(at as usize)
+            .copied()
+            .flatten()
+            .and_then(|place| self.limited.get(place))
+            .is_some_and(|limited| limited.auto_share);
+        if auto {
+            self.binding().hits.fetch_add(1, Release);
+        }
     }
 
-    pub(crate) fn following_binding(&self) -> (u64, u64, bool) {
-        let (mut carried, mut hits, mut over) = (0_u64, 0_u64, false);
-        for limited in &self.limited {
-            if !limited.enforces {
-                continue;
-            }
-            let auto = !self.follows && self.alone && limited.auto_share;
-            for limit in &limited.limits {
-                if limit.enforces() && (limit.follows() || auto) {
-                    carried = carried
-                        .saturating_add(limit.read().results[limits::Answer::Refused as usize]);
-                }
-            }
-        }
-        for admission in &self.admissions {
-            if !self.admission_follows(admission) {
-                continue;
-            }
-            if admission.hold.enforce {
-                let kept = admission.counts.load();
-                for row in &kept.judged {
-                    for kind in [Judged::Held, Judged::Full, Judged::BandFull] {
-                        carried = carried.saturating_add(row[kind as usize].load(Relaxed));
-                    }
-                }
-            }
-            if let Some(ceiling) = admission.ceiling.get() {
-                over |= ceiling.over.load(Acquire) > 0;
-                hits = hits.saturating_add(ceiling.hits.load(Acquire));
-            }
-        }
-        (carried, hits, over)
+    pub(crate) fn found_binding(&self) -> (u64, bool) {
+        let Some(binding) = self.binding.get() else {
+            return (0, false);
+        };
+        let over = binding.over.load(Acquire) > 0;
+        let hits = binding.hits.load(Acquire);
+        (hits, over)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn binding_armed_for_test(&self) -> (bool, bool) {
+        (self.tracks_binding, self.binding.get().is_some())
     }
 
     pub(crate) fn counts(&self, mut each: impl FnMut(AdmissionCount<'_>)) {

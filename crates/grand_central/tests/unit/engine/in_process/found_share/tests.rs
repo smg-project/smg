@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,6 +16,7 @@ use super::FoundShare;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
+        decision::ShedReason,
         framework::admission::edges::tests::logged,
         in_process::{
             lists::PublishedList,
@@ -25,7 +27,7 @@ use crate::{
             InProcess, WorkerLists,
         },
         view::fingerprint,
-        DecisionEngine, PlaceRequest, Unplaced,
+        DecisionEngine, PlaceRequest, Prompt, Unplaced,
     },
     stages::registry::StageRegistry,
     tracking::lease::{ReleaseReason, Side},
@@ -2029,18 +2031,460 @@ fn reappearing_ready_worker_with_missing_report_does_not_lift_found_share_under_
     assert_eq!(engine.found_share_for_test(), 1.0 / 16.0);
 
     let quiet_multi = HashMap::from([(url(0), one_report(1, 1, 0)), (url(1), one_report(1, 0, 0))]);
+    // Settle a quiet window at load [1, 1] first so rule 0 is already uncounted before rule 1 hits ceiling.
+    feed_window(
+        engine,
+        &workers,
+        [1, 1],
+        &quiet_multi,
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(engine.found_share_for_test(), 1.0 / 16.0);
     feed_window(
         engine,
         &workers,
         [2, 1],
         &quiet_multi,
-        start + Duration::from_secs(6),
+        start + Duration::from_secs(12),
         5,
     );
     assert_eq!(
         engine.found_share_for_test(),
         1.0,
         "counted rule 1 ceiling hit must still lift share even when rule 0 is uncounted"
+    );
+}
+
+#[test]
+fn binding_tracker_stays_unarmed_without_finding_share() {
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }],
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+
+    for (label, catalog, set_host) in [
+        ("plain", StageRegistry::builtin().holding_requests(), false),
+        (
+            "stating_hosts",
+            StageRegistry::builtin().holding_requests().stating_hosts(),
+            true,
+        ),
+        (
+            "stating_and_finding",
+            StageRegistry::builtin()
+                .holding_requests()
+                .stating_hosts()
+                .finding_share(),
+            true,
+        ),
+    ] {
+        let (engine, _workers, members) = admitting_engine(spec.clone(), &catalog);
+        if set_host {
+            engine.set_hosts(NonZeroU32::new(1).expect("one"));
+            engine.sweep(Instant::now());
+        }
+        let req = place_req(&members, MODEL, -100);
+        let mut live = Vec::new();
+        for _ in 0..3 {
+            if let Ok(mut placed) = engine.place(&req) {
+                placed.sent(Side::Single);
+                live.push(placed);
+            }
+        }
+        drop(live);
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admitted");
+        assert_eq!(
+            admitted.binding_armed_for_test(),
+            (false, false),
+            "{label}: binding tracker must stay unarmed and unallocated when finds_share is false"
+        );
+    }
+
+    let shadow: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "view": { "labels": ["lane=live", "lane=trial"] },
+        "profiles": { "live": { "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "labels": ["lane=live"],
+            "profile": "live",
+            "admission": "batch",
+            "shadow": { "labels": ["lane=trial"], "percent": 100 }
+        }]
+    }))
+    .expect("valid shadow spec");
+    let copies = shadow.for_copies().expect("shadow binding");
+    let copy_cat = StageRegistry::builtin().holding_labels().finding_share();
+    let copy_applied = AppliedSpec::validate_in(&copies, &copy_cat, &[]).expect("copy validates");
+    let copy_engine = InProcess::new(copy_applied);
+    let copy_doc = copy_engine.in_force();
+    if let Some(admitted) = copy_doc.spec.engine().admitted() {
+        assert_eq!(
+            admitted.binding_armed_for_test(),
+            (false, false),
+            "shadow copy engine must not arm binding tracker"
+        );
+    }
+
+    let standalone = StageRegistry::builtin().holding_requests().finding_share();
+    let (engine, _workers, members) = admitting_engine(spec, &standalone);
+    let req = place_req(&members, MODEL, -100);
+    assert!(engine.place(&req).is_ok());
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert_eq!(
+        admitted.binding_armed_for_test(),
+        (true, true),
+        "standalone finding_share auto admission must arm binding tracker on first room use"
+    );
+}
+
+#[test]
+fn not_ready_only_scheduler_hold_and_full_do_not_lift_found_share_under_16() {
+    let start = Instant::now();
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 1, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+    let (engine, workers, members) = admitting_engine(spec, &catalog);
+
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    workers[0].set_status(WorkerStatus::NotReady);
+    workers[1].set_status(WorkerStatus::NotReady);
+    engine.sweep(start + Duration::from_secs(6));
+
+    let req = place_req(&members, MODEL, -100);
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("first request must wait while all workers are NotReady");
+    };
+    assert!(matches!(
+        engine.place(&req),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    workers[0].set_status(WorkerStatus::Ready);
+    workers[1].set_status(WorkerStatus::Ready);
+    engine.sweep(start + Duration::from_secs(7));
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(8),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "readiness-only NotReady holds and queue-full sheds must not lift quiet lull share"
+    );
+}
+
+#[test]
+fn refusal_between_spec_reload_and_first_poll_lifts_found_share_under_16() {
+    let start = Instant::now();
+    let catalog = StageRegistry::builtin().finding_share();
+    let gen1 = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(gen1, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let gen2 = admitting_spec(
+        2,
+        json!({
+            "fresh": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "fresh" }]),
+    );
+    let next = AppliedSpec::validate_in(&gen2, &catalog, &[]).expect("valid gen2");
+    engine.apply(next).expect("apply gen2");
+
+    // Exceed the newly named auto rate limit before the first post-reload load publication.
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    assert!(engine.place(&req).is_ok());
+    assert!(matches!(engine.place(&req), Err(Unplaced::Shed { .. })));
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "refusal between spec reload and first fresh publication must lift under-16 share"
+    );
+}
+
+#[test]
+fn request_sized_auto_load_limit_refusal_lifts_found_share_under_16() {
+    let start = Instant::now();
+    let one_worker_reports = |running: i32| {
+        let mut resp = one_rank_load(0, 0.0, 0.0);
+        resp.loads[0].num_running_reqs = running;
+        HashMap::from([(url(0), resp)])
+    };
+    let cap_spec = |admission: Value| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "p": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": { "batch": admission },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+        }))
+        .expect("valid cap spec")
+    };
+    let setup_one = |spec: PolicySpec, catalog: &StageRegistry| {
+        let reg = registry(1);
+        let workers: Arc<[Arc<dyn Worker>]> = reg.get_all().into();
+        let applied = AppliedSpec::validate_in(&spec, catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        engine.set_registry(handed(&reg));
+        let members = PublishedList::new(Arc::clone(&workers));
+        (engine, workers, members)
+    };
+    let feed_one = |engine: &InProcess,
+                    workers: &[Arc<dyn Worker>],
+                    own: usize,
+                    reports: &HashMap<String, WorkerLoadResponse>,
+                    from: Instant| {
+        while workers[0].load() < own {
+            workers[0].increment_load();
+        }
+        while workers[0].load() > own {
+            workers[0].decrement_load();
+        }
+        for s in 0..=5 {
+            publish_reports_with_workers(engine, workers, reports);
+            engine.sweep(from + Duration::from_secs(s));
+        }
+    };
+    fn sized_req<'a>(
+        members: &'a PublishedList,
+        tokens: &'a [u32],
+        priority: i32,
+    ) -> PlaceRequest<'a> {
+        PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            priority,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        }
+    }
+
+    // 1. Unscheduled sent.tokens + request.prompt_tokens shed (600 live + 500 >= 1000) lifts share without latching worker overload.
+    let auto_sized = cap_spec(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 1000,
+                "metrics": [
+                    { "name": "sent.tokens" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }
+    }));
+    let catalog = StageRegistry::builtin().finding_share();
+    let (engine, workers, members) = setup_one(auto_sized, &catalog);
+    feed_one(engine, &workers, 4, &one_worker_reports(16), start);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    feed_one(
+        engine,
+        &workers,
+        2,
+        &one_worker_reports(2),
+        start + Duration::from_secs(6),
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let tokens_600 = vec![1_u32; 600];
+    let tokens_500 = vec![1_u32; 500];
+    let tokens_300 = vec![1_u32; 300];
+    let mut first = engine
+        .place(&sized_req(&members, &tokens_600, 0))
+        .expect("600 < 1000 fits");
+    first.sent(Side::Single);
+    assert!(matches!(
+        engine.place(&sized_req(&members, &tokens_500, 0)),
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    let mut small = engine
+        .place(&sized_req(&members, &tokens_300, 0))
+        .expect("worker must not latch overloaded after sized refusal");
+    small.sent(Side::Single);
+    drop((first, small));
+
+    feed_one(
+        engine,
+        &workers,
+        2,
+        &one_worker_reports(2),
+        start + Duration::from_secs(12),
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "request-sized refusal by auto send-based load limit must lift under-16 share"
+    );
+
+    // 2. Report-only load.running + request.prompt_tokens shed must not lift share.
+    let report_sized = cap_spec(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 1000,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100 },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        }
+    }));
+    let (engine, workers, members) = setup_one(report_sized, &catalog);
+    feed_one(engine, &workers, 4, &one_worker_reports(16), start);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let tokens_1100 = vec![1_u32; 1100];
+    assert!(matches!(
+        engine.place(&sized_req(&members, &tokens_1100, 0)),
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    feed_one(
+        engine,
+        &workers,
+        2,
+        &one_worker_reports(2),
+        start + Duration::from_secs(6),
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "report-only request-sized refusal must not lift under-16 share"
+    );
+
+    // 3. Scheduled first-fit queue keeping a 60-token ticket waiting against 50/100 live load lifts share.
+    let scheduled_sized = cap_spec(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 100,
+                "metrics": [
+                    { "name": "candidate.in_flight", "multiplier": 10 },
+                    { "name": "request.max_output_tokens" }
+                ]
+            }]
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": -1,
+                "size": 4,
+                "timeout_ms": 60_000,
+                "starvation_threshold_ms": 50_000,
+                "order": "first-fit"
+            }]
+        }
+    }));
+    let holding_cat = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load()
+        .finding_share();
+    let (engine, workers, members) = setup_one(scheduled_sized, &holding_cat);
+    let out_req = |max_output_tokens: u32| PlaceRequest {
+        priority: -100,
+        max_output_tokens,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    assert!(engine.place(&out_req(0)).is_ok());
+    feed_one(engine, &workers, 10, &one_worker_reports(40), start);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&out_req(60)) else {
+        panic!("60-token request must hold while worker sits at 100/100");
+    };
+    feed_one(
+        engine,
+        &workers,
+        10,
+        &one_worker_reports(40),
+        start + Duration::from_secs(6),
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    // Dropping load 10->5 clears persistent OVER (50 < 90 reopen mark) while taken_on still rejects the 60-token ticket.
+    while workers[0].load() > 5 {
+        workers[0].decrement_load();
+    }
+    engine.sweep(start + Duration::from_secs(12));
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    feed_one(
+        engine,
+        &workers,
+        2,
+        &one_worker_reports(2),
+        start + Duration::from_secs(13),
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "scheduled sized queue hold by auto send-based limit must lift under-16 share"
     );
 }
 

@@ -192,14 +192,27 @@ impl WorkerVerdict for RequestVerdicts<'_> {
             return Some(true);
         };
         let lim = self.0.limits;
-        Some(
-            lim.request_pools & (1 << pool) != 0
-                && lim.readings(&member.load).any(|(rule, st)| {
-                    rule.pool == pool
-                        && !lim.counts_nothing(rule)
-                        && !rule.room_for(self.0.level, st, (self.1, self.2))
-                }),
-        )
+        if lim.request_pools & (1 << pool) == 0 {
+            return Some(false);
+        }
+        let mut over = false;
+        let mut auto_send = false;
+        for (rule, st) in lim.readings(&member.load) {
+            if rule.pool == pool
+                && !lim.counts_nothing(rule)
+                && !rule.room_for(self.0.level, st, (self.1, self.2))
+            {
+                over = true;
+                if rule.reads_sends() {
+                    auto_send = true;
+                    break;
+                }
+            }
+        }
+        if auto_send && member.load.over.load(Relaxed) & (RETIRED | NOT_READY) == 0 {
+            lim.note_binding_hit();
+        }
+        Some(over)
     }
 }
 
@@ -444,21 +457,33 @@ impl LoadLimits {
         if by != 0 {
             self.refused.fetch_add(by, SeqCst);
         }
-        if let Some(ceiling) = &self.ceiling {
-            let at = |w: u64| {
-                let over = w & self.queue_rules & OVER;
+        if let Some(binding) = &self.binding {
+            let at = |w: u64, level: usize| {
+                let over = w & self.queue_rules & (OVER << level);
                 w & (RETIRED | NOT_READY) == 0
                     && over != 0
                     && (0..super::put_out::RULES)
-                        .any(|r| over & over_bit(r, 0) != 0 && w & uncounted_bit(r) == 0)
+                        .any(|r| over & over_bit(r, level) != 0 && w & uncounted_bit(r) == 0)
             };
-            let (was_over, is_over) = (at(was), at(is));
+            let (was_over, is_over) = (at(was, 0), at(is, 0));
             if was_over != is_over {
                 if is_over {
-                    ceiling.hits.fetch_add(1, Relaxed);
-                    ceiling.over.fetch_add(1, Release);
+                    binding.hits.fetch_add(1, Relaxed);
+                    binding.over.fetch_add(1, Release);
                 } else {
-                    ceiling.over.fetch_sub(1, AcqRel);
+                    binding.over.fetch_sub(1, AcqRel);
+                }
+            }
+            if let Some(levels) = &self.binding_levels {
+                for (level, slot) in levels.iter().enumerate().take(self.hold.entries.levels()) {
+                    let (had, has) = if level == 0 {
+                        (was_over, is_over)
+                    } else {
+                        (at(was, level), at(is, level))
+                    };
+                    if had != has {
+                        slot.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    }
                 }
             }
         }

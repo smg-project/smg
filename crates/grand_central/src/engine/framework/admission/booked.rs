@@ -378,6 +378,7 @@ impl LoadLimits {
         (level, part): (usize, Part),
         rejudge: bool,
         plain: Option<u64>,
+        rejected: &mut bool,
     ) -> bool {
         #[cfg(test)]
         if !rejudge {
@@ -390,14 +391,16 @@ impl LoadLimits {
             return false;
         }
         if turn & 1 != 0 {
-            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
+            return rejudge && self.takes_after_restate(load, pool, (level, part), turn, rejected);
         }
-        let takes = self.takes_rules(load, pool, (level, part), turn);
+        let mut hit = false;
+        let takes = self.takes_rules(load, pool, (level, part), turn, &mut hit);
         let next = load.restating.load(SeqCst);
         if next == turn {
+            *rejected |= !takes && hit;
             return takes;
         }
-        rejudge && self.takes_after_restate(load, pool, (level, part), next)
+        rejudge && self.takes_after_restate(load, pool, (level, part), next, rejected)
     }
 
     #[inline(always)]
@@ -407,15 +410,18 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         turn: u32,
+        hit: &mut bool,
     ) -> bool {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
+        let mut send_rejected = false;
         let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool {
                 return true;
             }
             let counts_request = rule.reads_request() && !self.counts_nothing(rule);
             if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
+                send_rejected |= rule.reads_sends();
                 return false;
             }
             if !rule.reads_sends() {
@@ -428,18 +434,22 @@ impl LoadLimits {
                 && rule.request_terms.load_of(part.tokens, part.output)
                     >= self.room_of(marks.0, held, added)
             {
+                send_rejected = true;
                 return false;
             }
             let asked = rule.added(counted);
-            if fits(asked, cap, 0.0) {
+            let ok = if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
             } else {
                 self.is_back(marks, held, added, 0.0)
-            }
+            };
+            send_rejected |= !ok;
+            ok
         });
         if self.closed_by_panic(load, pool) {
             return false;
         }
+        *hit |= !takes && send_rejected;
         takes
     }
 
@@ -451,6 +461,7 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         mut turn: u32,
+        rejected: &mut bool,
     ) -> bool {
         loop {
             if !has_room(self.usable_word(load.over.load(SeqCst)), level) {
@@ -463,9 +474,11 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let takes = self.takes_rules(load, pool, (level, part), turn);
+            let mut hit = false;
+            let takes = self.takes_rules(load, pool, (level, part), turn, &mut hit);
             let next = load.restating.load(SeqCst);
             if next == turn {
+                *rejected |= !takes && hit;
                 return takes;
             }
             turn = next;
@@ -639,11 +652,15 @@ impl LoadLimits {
         }
         let min_load = sizing.min_load(level, self, pool);
         let marks = rule.marks(&self.hold.entries, level, rule.bound);
-        Some(if within {
+        let ok = if within {
             fits(min_load + asked, marks.0, 0.0)
         } else {
             fits(min_load, marks.1, 0.0) && under(min_load, marks.0, 0.0)
-        })
+        };
+        if !ok && min_load.is_finite() {
+            self.note_binding_hit();
+        }
+        Some(ok)
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
@@ -656,10 +673,18 @@ impl LoadLimits {
             }
         }
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
-        sizing
+        let mut rejected = false;
+        if sizing
             .members(Some((self, pool)))
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge, plain))
+            .any(|member| self.takes(member, pool, asked, rejudge, plain, &mut rejected))
+        {
+            return true;
+        }
+        if rejected {
+            self.note_binding_hit();
+        }
+        false
     }
 }
 

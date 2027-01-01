@@ -35,7 +35,7 @@ pub(super) struct FoundShare {
     window: Option<Window>,
     prev_at: Option<Instant>,
     last_pub: u64,
-    last_binding: Option<(u64, u64, u64)>,
+    last_binding: Option<(u64, u64)>,
     last: Option<f64>,
     idle: Option<Instant>,
     low: Option<Instant>,
@@ -181,27 +181,24 @@ impl InProcess {
         if latest_pub == 0 {
             return;
         }
-        // Read admission counters before taking `self.found` so the two locks never nest.
-        let binding = document
+        let (hits, over) = document
             .spec
             .engine()
             .admitted()
-            .map_or((0, 0, false), |admitted| admitted.following_binding());
+            .map_or((0, false), |admitted| admitted.found_binding());
         let generation = document.spec.generation();
         let mut found = self.found.lock();
         if latest_pub <= found.last_pub {
             return;
         }
         found.last_pub = latest_pub;
-        let (bound, next_carried, next_hits) = match found.last_binding {
-            Some((prev_gen, prev_carried, prev_hits)) if prev_gen == generation => (
-                binding.2 || binding.0 > prev_carried || binding.1 > prev_hits,
-                prev_carried.max(binding.0),
-                prev_hits.max(binding.1),
-            ),
-            _ => (binding.2 || binding.1 > 0, binding.0, binding.1),
+        let (bound, next_hits) = match found.last_binding {
+            Some((prev_gen, prev_hits)) if prev_gen == generation => {
+                (over || hits > prev_hits, prev_hits.max(hits))
+            }
+            _ => (over || hits > 0, hits),
         };
-        found.last_binding = Some((generation, next_carried, next_hits));
+        found.last_binding = Some((generation, next_hits));
         let _ = found.read(own, reported, partial, bound, now);
     }
 

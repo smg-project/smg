@@ -2040,15 +2040,17 @@ impl PolicySpec {
             engine.match_requests(asked);
         }
         #[cfg(feature = "in-process")]
-        if let Some(admitted) = admitted {
-            engine.admit(admitted);
-        }
-        #[cfg(feature = "in-process")]
         {
             engine.finds_share = !self.for_copies
                 && catalog.reads_share()
                 && !catalog.states_hosts()
                 && catalog.finds_share();
+            if let Some(mut admitted) = admitted {
+                if engine.finds_share {
+                    admitted.arm_found_binding();
+                }
+                engine.admit(admitted);
+            }
             if decodes_apart[0] {
                 engine.decode_by_request();
             }

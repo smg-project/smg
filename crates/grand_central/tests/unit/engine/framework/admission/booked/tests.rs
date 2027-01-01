@@ -18,7 +18,7 @@ impl LoadLimits {
         rejudge: bool,
         plain: Option<u64>,
     ) -> bool {
-        self.takes(load, pool, asked, rejudge, plain)
+        self.takes(load, pool, asked, rejudge, plain, &mut false)
     }
 }
 
