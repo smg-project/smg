@@ -557,3 +557,44 @@ async fn outside_tokio_runtime_falls_back_after_clock_pause() {
     .join()
     .expect("sync thread does not panic");
 }
+
+#[test]
+fn rejected_sub_millisecond_fallback_does_not_suppress_valid_engine_timing() {
+    let loads = LoadTracker::default();
+    let now = Instant::now();
+    let mut choice = ChoiceLoad::new(0, 0, PrefillProbe::armed(now));
+    choice.count_prompt(&loads, "r1", 200, 0, now + Duration::from_micros(200));
+    assert_eq!(loads.prefill_samples(0), 0);
+    choice.prefill_computed(&loads, PrefillSample::Anchored(200, 0.02, 0.0));
+    assert_eq!(loads.prefill_samples(0), 1);
+}
+
+#[test]
+fn anchored_engine_samples_unify_with_servicer_axis_and_expire_by_decode_tail() {
+    let loads = LoadTracker::default();
+    let origin = loads.epoch;
+    let at = |s: f64| origin + Duration::from_secs_f64(s);
+
+    assert!(!loads.prefill_anchored_at(0, 200, 0.02, 90.0, at(100.0)));
+    assert_eq!(loads.prefill_samples(0), 0);
+
+    assert!(loads.prefill_anchored_at(0, 200, 0.02, 40.0, at(100.0)));
+    assert!(loads.prefill_anchored_at(0, 200, 0.02, 40.0, at(100.05)));
+    let rate = loads
+        .estimate_at(0, 0, at(100.05))
+        .prefill_throughput
+        .expect("within 60s of kv_ready");
+    assert!((rate - 10_000.0).abs() < 1e-6, "{rate}");
+    assert_eq!(loads.estimate_at(0, 0, at(121.0)).prefill_throughput, None);
+
+    let mixed = LoadTracker::default();
+    let base = mixed.epoch + Duration::from_secs(10);
+    assert!(mixed.prefill_observed(0, 200, base, base + Duration::from_millis(20)));
+    assert!(mixed.prefill_anchored_at(0, 200, 0.02, 0.0, base + Duration::from_millis(20)));
+    assert_eq!(mixed.prefill_entries(0), 1);
+    let combined = mixed
+        .estimate_at(0, 0, base + Duration::from_millis(20))
+        .prefill_throughput
+        .expect("mixed rate");
+    assert!((combined - 20_000.0).abs() < 1e-6, "{combined}");
+}

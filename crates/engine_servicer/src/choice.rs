@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use crate::{
-    load_tracker::ChoiceLoad,
+    load_tracker::{ChoiceLoad, PrefillSample},
     metrics::{complete_finish_reason, ChoiceMetrics},
     servicer::WireState,
     stop_match::StopMatcher,
@@ -26,8 +26,8 @@ use crate::{
 pub(crate) trait EngineChoice:
     FrontendFinish + Stream<Item = Result<vllm::GenerateResponse, Status>> + Unpin + Send
 {
-    /// Computed tokens and engine start and end times in seconds; `None` without engine timing.
-    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    /// Engine-reported prefill timing; `None` without engine timing.
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         None
     }
 }
@@ -35,16 +35,18 @@ pub(crate) trait EngineChoice:
 pub(crate) trait MatchesStops: EngineChoice {}
 
 impl EngineChoice for VllmGenerateStream {
-    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         VllmGenerateStream::take_prefill_sample(self)
+            .map(|(tokens, start, end)| PrefillSample::EngineInterval(tokens, start, end))
     }
 }
 
 impl EngineChoice for SglangGenerateStream {}
 
 impl EngineChoice for TokenSpeedGenerateStream {
-    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         TokenSpeedGenerateStream::take_prefill_sample(self)
+            .map(|(tokens, prefill, tail)| PrefillSample::Anchored(tokens, prefill, tail))
     }
 }
 
@@ -124,12 +126,12 @@ impl<S: Shape> Plain<S> {
     #[inline]
     fn account(&mut self, item: &vllm::GenerateResponse) -> Result<(), Status> {
         let loads = &self.state.shared().loads;
-        if let Some((tokens, start, end)) = self
+        if let Some(sample) = self
             .inner
             .as_mut()
             .and_then(EngineChoice::take_prefill_sample)
         {
-            self.load.prefill_computed(loads, (tokens, start, end));
+            self.load.prefill_computed(loads, sample);
         }
         if let Some(engine) = self.inner.as_mut() {
             self.shape.record_output(engine, item);

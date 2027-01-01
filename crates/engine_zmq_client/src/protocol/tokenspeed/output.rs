@@ -138,6 +138,38 @@ impl SlimOutputLayout {
     pub fn carries_top_logprobs(&self) -> bool {
         self.output_top_logprobs_val.is_some() && self.output_top_logprobs_idx.is_some()
     }
+
+    /// Preserves only optional column positions agreed on by every rank.
+    pub fn shared(layouts: &[Self]) -> Self {
+        let Some((first, rest)) = layouts.split_first() else {
+            return Self::default();
+        };
+        let mut shared = first.clone();
+        macro_rules! agree {
+            ($($f:ident),+ $(,)?) => {
+                for other in rest {
+                    $(if shared.$f != other.$f { shared.$f = None; })+
+                }
+            };
+        }
+        agree!(
+            num_resident_tokens,
+            num_waiting_uncached_tokens,
+            estimated_running_prefill_tokens,
+            estimated_prefill_token_rate,
+            request_timing,
+            finish_status,
+            finish_message,
+            finish_details,
+            input_logprobs_val,
+            input_logprobs_idx,
+            input_top_logprobs_val,
+            input_top_logprobs_idx,
+            output_top_logprobs_val,
+            output_top_logprobs_idx,
+        );
+        shared
+    }
 }
 
 /// Monotonic nanosecond boundaries (`ts_mono_ns`) from a TokenSpeed `RequestTiming` record.
@@ -149,76 +181,137 @@ pub struct RequestTiming {
 }
 
 impl RequestTiming {
-    /// Engine monotonic `(start, end)` prefill bounds in seconds, or `None` when absent or non-positive.
-    pub fn prefill_interval_secs(self) -> Option<(f64, f64)> {
-        let start = self.accepted_ns? as f64 / 1e9;
-        let end = self.kv_ready_ns? as f64 / 1e9;
-        (end > start).then_some((start, end))
+    /// Prefill duration (`kv_ready - accepted`) and decode tail (`finished - kv_ready`, `0.0` when
+    /// absent or earlier) in seconds; `None` when prefill bounds are absent or non-positive.
+    pub fn prefill_timing_secs(self) -> Option<(f64, f64)> {
+        let kv_ready = self.kv_ready_ns?;
+        let prefill_secs = kv_ready.checked_sub(self.accepted_ns?).filter(|&n| n > 0)? as f64 / 1e9;
+        let tail_ns = self
+            .finished_ns
+            .map_or(0, |fin| fin.saturating_sub(kv_ready));
+        (prefill_secs.is_finite() && prefill_secs > 0.0)
+            .then_some((prefill_secs, tail_ns as f64 / 1e9))
     }
 }
 
 type DeResult<T, E> = std::result::Result<T, E>;
-struct TimingRead(u8);
-const TIMING_FIELDS: [&str; 5] = ["events", "accepted", "kv_ready", "finished", "ts_mono_ns"];
-fn timing_ns(accepted_ns: Option<u64>) -> RequestTiming {
-    RequestTiming {
-        accepted_ns,
-        ..Default::default()
-    }
+
+enum TimingKey {
+    Events,
+    Accepted,
+    KvReady,
+    Finished,
+    TsMonoNs,
 }
-impl<'de> DeserializeSeed<'de> for TimingRead {
-    type Value = RequestTiming;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> DeResult<RequestTiming, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-macro_rules! ignore_visits {
-    ($($n:ident($($a:ty)?)),*) => { $(fn $n<E: DeError>(self $(, _: $a)?) -> DeResult<RequestTiming, E> { Ok(timing_ns(None)) })* };
-}
-impl<'de> Visitor<'de> for TimingRead {
-    type Value = RequestTiming;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("request timing")
-    }
-    ignore_visits!(visit_bool(bool), visit_f64(f64), visit_bytes(&[u8]));
-    ignore_visits!(visit_none(), visit_unit());
-    fn visit_i64<E: DeError>(self, v: i64) -> DeResult<RequestTiming, E> {
-        Ok(timing_ns(
-            (self.0 == 3).then(|| u64::try_from(v).ok()).flatten(),
-        ))
-    }
-    fn visit_u64<E: DeError>(self, v: u64) -> DeResult<RequestTiming, E> {
-        Ok(timing_ns((self.0 == 3).then_some(v)))
-    }
-    fn visit_str<E: DeError>(self, v: &str) -> DeResult<RequestTiming, E> {
-        Ok(timing_ns(match self.0 {
-            3 => v.parse().ok(),
-            4 => TIMING_FIELDS.iter().position(|&k| k == v).map(|i| i as u64),
-            _ => None,
-        }))
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeResult<RequestTiming, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(RequestTiming::default())
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> DeResult<RequestTiming, A::Error> {
-        let mut out = RequestTiming::default();
-        while let Some(key) = map.next_key_seed(TimingRead(4))? {
-            match (self.0, key.accepted_ns) {
-                (0, Some(0)) => out = map.next_value_seed(TimingRead(1))?,
-                (1, Some(1)) => out.accepted_ns = map.next_value_seed(TimingRead(2))?.accepted_ns,
-                (1, Some(2)) => out.kv_ready_ns = map.next_value_seed(TimingRead(2))?.accepted_ns,
-                (1, Some(3)) => out.finished_ns = map.next_value_seed(TimingRead(2))?.accepted_ns,
-                (2, Some(4)) => out.accepted_ns = map.next_value_seed(TimingRead(3))?.accepted_ns,
-                _ => drop(map.next_value::<IgnoredAny>()?),
+
+macro_rules! timing_seed {
+    ($name:ident => $val:ty, $default:expr, $($body:tt)*) => {
+        struct $name;
+        impl<'de> DeserializeSeed<'de> for $name {
+            type Value = $val;
+            fn deserialize<D: Deserializer<'de>>(self, d: D) -> DeResult<$val, D::Error> {
+                d.deserialize_any(self)
             }
         }
-        Ok(out)
-    }
+        impl<'de> Visitor<'de> for $name {
+            type Value = $val;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(stringify!($name))
+            }
+            fn visit_bool<E: DeError>(self, _: bool) -> DeResult<$val, E> { Ok($default) }
+            fn visit_f64<E: DeError>(self, _: f64) -> DeResult<$val, E> { Ok($default) }
+            fn visit_bytes<E: DeError>(self, _: &[u8]) -> DeResult<$val, E> { Ok($default) }
+            fn visit_none<E: DeError>(self) -> DeResult<$val, E> { Ok($default) }
+            fn visit_unit<E: DeError>(self) -> DeResult<$val, E> { Ok($default) }
+            fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> DeResult<$val, D::Error> {
+                IgnoredAny::deserialize(d)?;
+                Ok($default)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeResult<$val, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok($default)
+            }
+            $($body)*
+        }
+    };
+    (scalar $name:ident => $val:ty, $($body:tt)*) => {
+        timing_seed!($name => Option<$val>, None,
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> DeResult<Option<$val>, A::Error> {
+                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            $($body)*
+        );
+    };
+    (map $name:ident => $val:ty, $default:expr, |$map:ident| $body:block) => {
+        timing_seed!($name => $val, $default,
+            fn visit_i64<E: DeError>(self, _: i64) -> DeResult<$val, E> { Ok($default) }
+            fn visit_u64<E: DeError>(self, _: u64) -> DeResult<$val, E> { Ok($default) }
+            fn visit_str<E: DeError>(self, _: &str) -> DeResult<$val, E> { Ok($default) }
+            fn visit_map<A: MapAccess<'de>>(self, mut $map: A) -> DeResult<$val, A::Error> $body
+        );
+    };
 }
+
+timing_seed!(scalar KeySeed => TimingKey,
+    fn visit_i64<E: DeError>(self, _: i64) -> DeResult<Option<TimingKey>, E> { Ok(None) }
+    fn visit_u64<E: DeError>(self, _: u64) -> DeResult<Option<TimingKey>, E> { Ok(None) }
+    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<TimingKey>, E> {
+        Ok(match v {
+            "events" => Some(TimingKey::Events),
+            "accepted" => Some(TimingKey::Accepted),
+            "kv_ready" => Some(TimingKey::KvReady),
+            "finished" => Some(TimingKey::Finished),
+            "ts_mono_ns" => Some(TimingKey::TsMonoNs),
+            _ => None,
+        })
+    }
+);
+
+timing_seed!(scalar NanosSeed => u64,
+    fn visit_i64<E: DeError>(self, v: i64) -> DeResult<Option<u64>, E> { Ok(u64::try_from(v).ok()) }
+    fn visit_u64<E: DeError>(self, v: u64) -> DeResult<Option<u64>, E> { Ok(Some(v)) }
+    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<u64>, E> { Ok(v.parse().ok()) }
+);
+
+timing_seed!(map StampSeed => Option<u64>, None, |map| {
+    let mut ts = None;
+    while let Some(key) = map.next_key_seed(KeySeed)? {
+        match key {
+            Some(TimingKey::TsMonoNs) => ts = map.next_value_seed(NanosSeed)?,
+            _ => drop(map.next_value::<IgnoredAny>()?),
+        }
+    }
+    Ok(ts)
+});
+
+timing_seed!(map EventsSeed => RequestTiming, RequestTiming::default(), |map| {
+    let mut out = RequestTiming::default();
+    while let Some(key) = map.next_key_seed(KeySeed)? {
+        match key {
+            Some(TimingKey::Accepted) => out.accepted_ns = map.next_value_seed(StampSeed)?,
+            Some(TimingKey::KvReady) => out.kv_ready_ns = map.next_value_seed(StampSeed)?,
+            Some(TimingKey::Finished) => out.finished_ns = map.next_value_seed(StampSeed)?,
+            _ => drop(map.next_value::<IgnoredAny>()?),
+        }
+    }
+    Ok(out)
+});
+
+timing_seed!(map EntrySeed => RequestTiming, RequestTiming::default(), |map| {
+    let mut out = RequestTiming::default();
+    while let Some(key) = map.next_key_seed(KeySeed)? {
+        match key {
+            Some(TimingKey::Events) => out = map.next_value_seed(EventsSeed)?,
+            _ => drop(map.next_value::<IgnoredAny>()?),
+        }
+    }
+    Ok(out)
+});
+
 impl<'de> Deserialize<'de> for RequestTiming {
     fn deserialize<D: Deserializer<'de>>(d: D) -> DeResult<Self, D::Error> {
-        TimingRead(0).deserialize(d)
+        EntrySeed.deserialize(d)
     }
 }
 
@@ -414,7 +507,10 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         } else if Some(index) == layout.estimated_prefill_token_rate {
             column!(batch.estimated_prefill_token_rate);
         } else if Some(index) == layout.request_timing {
-            column!(batch.request_timing);
+            let Some(column) = seq.next_element::<Option<Vec<Option<RequestTiming>>>>()? else {
+                break;
+            };
+            batch.request_timing = column.unwrap_or_default();
         } else if Some(index) == layout.finish_details {
             let Some(details) = seq.next_element::<Vec<Option<FinishDetails>>>()? else {
                 break;
@@ -599,7 +695,6 @@ impl BatchTokenIDOutSlim {
             || detail_ragged(self.input_top_logprobs_val.len())
             || detail_ragged(self.input_top_logprobs_idx.len())
             || detail_ragged(self.output_top_logprobs_val.len())
-            || detail_ragged(self.request_timing.len())
             || detail_ragged(self.output_top_logprobs_idx.len());
         if ragged {
             return Err(Error::Decode {
@@ -608,7 +703,7 @@ impl BatchTokenIDOutSlim {
                     "ragged columns: rids={}, output_ids={}, finished_reasons={}, \
                      prompt_tokens={}, completion_tokens={}, cached_tokens={}, \
                      output_token_logprobs_val={}, output_token_logprobs_idx={}, \
-                     finished_status_codes={}, finished_messages={}, request_timing={}",
+                     finished_status_codes={}, finished_messages={}",
                     n,
                     self.output_ids.len(),
                     self.finished_reasons.len(),
@@ -619,7 +714,6 @@ impl BatchTokenIDOutSlim {
                     self.output_token_logprobs_idx.len(),
                     self.finished_status_codes.len(),
                     self.finished_messages.len(),
-                    self.request_timing.len(),
                 ),
             });
         }
@@ -654,6 +748,17 @@ impl BatchTokenIDOutSlim {
             estimated_running_prefill_tokens: _,
             estimated_prefill_token_rate: _,
         } = self;
+
+        let request_timing = if detail_ragged(request_timing.len()) {
+            tracing::warn!(
+                rids = n,
+                request_timing = request_timing.len(),
+                "discarding misaligned request_timing column on BatchTokenIDOutSlim"
+            );
+            Vec::new()
+        } else {
+            request_timing
+        };
 
         let mut statuses = finished_status_codes.into_iter();
         let mut messages = finished_messages.into_iter();
@@ -1334,8 +1439,9 @@ mod tests {
         };
         assert_eq!(outputs[0].request_timing, Some(expected));
         assert_eq!(outputs[1].request_timing, None);
-        let (start, end) = expected.prefill_interval_secs().unwrap();
-        assert!(((end - start) - 0.2).abs() < 1e-6, "{start}..{end}");
+        let (prefill, tail) = expected.prefill_timing_secs().unwrap();
+        assert!((prefill - 0.2).abs() < 1e-6, "{prefill}");
+        assert!((tail - 0.3).abs() < 1e-6, "{tail}");
 
         let legacy_layout = layout_of(&TOKENSPEED_COLUMNS);
         assert_eq!(legacy_layout.request_timing, None);
@@ -1394,18 +1500,27 @@ mod tests {
             assert_eq!(
                 output
                     .request_timing
-                    .and_then(RequestTiming::prefill_interval_secs),
+                    .and_then(RequestTiming::prefill_timing_secs),
                 None
             );
         }
 
         assert_eq!(
             RequestTiming {
-                accepted_ns: Some(u64::MAX - 1),
+                accepted_ns: Some(u64::MAX - 20_000_000),
                 kv_ready_ns: Some(u64::MAX),
                 finished_ns: None,
             }
-            .prefill_interval_secs(),
+            .prefill_timing_secs(),
+            Some((0.02, 0.0))
+        );
+        assert_eq!(
+            RequestTiming {
+                accepted_ns: Some(1_000_000_000),
+                kv_ready_ns: None,
+                finished_ns: Some(1_020_000_000),
+            }
+            .prefill_timing_secs(),
             None
         );
 
@@ -1421,8 +1536,18 @@ mod tests {
             request_timing: vec![Some(RequestTiming::default())],
             ..Default::default()
         };
-        let err = ragged.into_outputs().unwrap_err().to_string();
-        assert!(err.contains("request_timing=1"), "{err}");
+        let preserved = ragged
+            .into_outputs()
+            .expect("misaligned request_timing must not reject valid terminal outputs");
+        assert_eq!(preserved.len(), 2);
+        assert_eq!(preserved[0].request_id, "a");
+        assert_eq!(preserved[0].output_ids, vec![1]);
+        assert_eq!(preserved[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(preserved[0].request_timing, None);
+        assert_eq!(preserved[1].request_id, "b");
+        assert_eq!(preserved[1].output_ids, vec![2]);
+        assert_eq!(preserved[1].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(preserved[1].request_timing, None);
     }
 
     #[test]
@@ -1487,13 +1612,32 @@ mod tests {
             other => panic!("expected array, got {other:?}"),
         };
         if let Value::Array(ref mut entries) = raw[14] {
-            entries[4] = Value::Map(vec![(Value::from(123), Value::from("ignored"))]);
+            let ext = || Value::Ext(-1, vec![0; 8]);
+            entries[0] = ext();
+            entries[1] = Value::Map(vec![(Value::from("events"), ext())]);
+            entries[2] = Value::Map(vec![(
+                Value::from("events"),
+                Value::Map(vec![(
+                    Value::from("accepted"),
+                    Value::Map(vec![(Value::from("ts_mono_ns"), ext())]),
+                )]),
+            )]);
+            entries[3] = Value::Map(vec![(
+                Value::from("events"),
+                Value::Map(vec![(Value::from("accepted"), ext())]),
+            )]);
+            entries[4] = Value::Map(vec![
+                (Value::from(123), Value::from("ignored")),
+                (ext(), Value::from("ignored")),
+            ]);
         }
         let raw_bytes = encode_msgpack(&Value::Array(raw)).unwrap();
         let decoded = decode_slim_batch(&raw_bytes, &layout)
             .unwrap()
             .into_outputs()
             .unwrap();
-        assert_eq!(decoded[4].request_timing, Some(RequestTiming::default()));
+        for output in &decoded {
+            assert_eq!(output.request_timing, Some(RequestTiming::default()));
+        }
     }
 }

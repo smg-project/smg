@@ -5211,7 +5211,7 @@ async fn request_timing_edge_cases_do_not_corrupt_prefill_throughput() {
                 "plain",
                 Some("1000000000"),
                 Some("1050000000"),
-                Some("1100000000")
+                Some("1250000000")
             ),
             null,
         ]),
@@ -5329,10 +5329,10 @@ async fn prefill_role_falls_back_when_kv_ready_absent_and_uses_engine_timing_whe
         .await
         .unwrap()
         .into_inner();
-    assert!(
-        fallback.loads[0].prefill_throughput.is_some(),
-        "prefill role with kv_ready=None must fall back to servicer wall clock"
-    );
+    let rate = fallback.loads[0]
+        .prefill_throughput
+        .expect("prefill role with kv_ready=None must fall back to servicer wall clock");
+    assert!(rate <= 5_000.0, "expected a wall-clock rate, got {rate}");
     h_absent
         .server
         .stop(Duration::from_secs(5))
@@ -5451,5 +5451,139 @@ async fn multichunk_prefill_role_with_terminal_request_timing_samples_once() {
         .unwrap()
         .into_inner();
     assert_eq!(polled.loads[0].prefill_throughput, None);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn prefill_role_mixed_engine_timing_and_fallback_share_one_clock_axis() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let mut s_engine = h
+        .client
+        .generate(generate_request("mix_eng", false, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let mut s_fallback = h
+        .client
+        .generate(generate_request("mix_fb", false, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("mix_eng", vec![10], "length", 200, 1, 0),
+            ("mix_fb", vec![11], "length", 200, 1, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "prefill",
+                Some("10000000000"),
+                Some("10500000000"),
+                Some("10500000000"),
+            ),
+            wire_timing_entry("prefill", Some("10000000000"), None, Some("10500000000")),
+        ]),
+    )
+    .await;
+    while s_engine.message().bounded().await.unwrap().is_some() {}
+    while s_fallback.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(loads.prefill_samples(0), 2);
+    assert_eq!(
+        loads.prefill_entries(0),
+        1,
+        "concurrent engine-timed and fallback prefills must overlap on one clock axis"
+    );
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("mixed prefill throughput calibrated");
+    assert!(
+        rate > 750.0,
+        "overlapping prefills must not double-count busy seconds, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn expired_prefill_after_long_decode_is_not_published_as_fresh() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    for id in ["stale1", "stale2"] {
+        let mut s = h
+            .client
+            .generate(generate_request(id, false, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![10], "stop", 200, 1, 0)],
+            serde_json::json!([wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("100020000000"),
+            )]),
+        )
+        .await;
+        while s.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 0);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(polled.loads[0].prefill_throughput, None);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn string_stop_keeps_fallback_probe_armed_on_request_timing_connection() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut stream = h
+        .client
+        .generate(generate_request(
+            "stop_fb",
+            true,
+            vec!["Hello world".to_string()],
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_fb", vec![1], "", 200, 1, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_fb", vec![2], "", 200, 2, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["stop_fb".to_string()]
+    );
+    assert_eq!(loads.prefill_samples(0), 1);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

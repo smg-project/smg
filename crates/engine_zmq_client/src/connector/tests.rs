@@ -5890,6 +5890,72 @@ fn a_disagreeing_rank_in_the_middle_of_the_group_fails_the_agreement() {
     );
 }
 
+#[test]
+fn tokenspeed_timing_only_layout_difference_preserves_agreed_columns() {
+    use std::collections::BTreeMap;
+
+    use crate::protocol::tokenspeed::{
+        output::{
+            SlimOutputLayout, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES,
+            FINISHED_STATUS_CODES, INPUT_TOKEN_LOGPROBS_IDX, INPUT_TOKEN_LOGPROBS_VAL,
+            OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL, REQUEST_TIMING,
+        },
+        TokenSpeedProtocol,
+    };
+
+    let layout_for = |extra: &[&str]| {
+        let cols: Vec<String> = BASE_COLUMN_NAMES
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        TokenSpeedProtocol::read_layout(&EngineCoreReadyResponse {
+            positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols)]),
+            ..default_ready_response()
+        })
+    };
+    let shared_extra = [
+        FINISHED_STATUS_CODES,
+        FINISHED_MESSAGES,
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOKEN_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ];
+    let with_timing_extra = [
+        FINISHED_STATUS_CODES,
+        FINISHED_MESSAGES,
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOKEN_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_IDX,
+        REQUEST_TIMING,
+    ];
+    let negotiated = connection_layout::<TokenSpeedProtocol>(&[
+        layout_for(&with_timing_extra),
+        layout_for(&shared_extra),
+    ]);
+    assert_eq!(
+        negotiated,
+        SlimOutputLayout {
+            finish_status: Some(13),
+            finish_message: Some(14),
+            input_logprobs_val: Some(15),
+            input_logprobs_idx: Some(16),
+            output_top_logprobs_val: Some(17),
+            output_top_logprobs_idx: Some(18),
+            request_timing: None,
+            ..SlimOutputLayout::default()
+        }
+    );
+
+    let shifted = connection_layout::<TokenSpeedProtocol>(&[
+        layout_for(&[REQUEST_TIMING, FINISHED_STATUS_CODES]),
+        layout_for(&[FINISHED_STATUS_CODES]),
+    ]);
+    assert_eq!(shifted, SlimOutputLayout::default());
+}
+
 #[tokio::test]
 async fn each_rank_of_a_group_is_sent_the_add_request_its_own_release_reads() {
     use crate::protocol::vllm::{VllmLayout, VllmProtocol};

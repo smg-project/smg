@@ -204,6 +204,14 @@ pub trait EngineProtocol: Send + Sync + 'static {
     fn read_layout(_ready: &EngineCoreReadyResponse) -> Self::Layout {
         Self::Layout::default()
     }
+    /// Negotiates the output layout shared across all connected engines on one connection;
+    /// defaults to requiring identical layouts across ranks.
+    fn shared_layout(layouts: &[Self::Layout]) -> Self::Layout {
+        match layouts.first() {
+            Some(first) if layouts.iter().all(|layout| layout == first) => first.clone(),
+            _ => Self::Layout::default(),
+        }
+    }
     /// Decode one output message (frame 0 plus ordered aux frames) into a batch, reading the
     /// optional output columns where `layout` puts them.
     fn decode_batch(frames: &[Bytes], layout: &Self::Layout) -> Result<EngineBatch<Self::Output>>;

@@ -1830,17 +1830,16 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     let Some(first) = layouts.first() else {
         return P::Layout::default();
     };
-    if layouts.iter().all(|layout| layout == first) {
-        first.clone()
-    } else {
+    let shared = P::shared_layout(layouts);
+    if !layouts.iter().all(|layout| layout == first) {
         warn!(
+            ?shared,
             "the engines of this connection declare different layouts: each is sent its \
-             requests in the form it declared, and every output is read in the default form, \
-             without the optional columns; an engine whose outputs are laid out otherwise is \
-             not read"
+             requests in the form it declared, and outputs are read using only the columns \
+             all ranks agree on"
         );
-        P::Layout::default()
     }
+    shared
 }
 
 /// Direct ZMQ connection to a same-host engine (one or more DP ranks behind one shared transport),

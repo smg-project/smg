@@ -19,6 +19,7 @@ use engine_zmq_client::{
             sampling::SamplingParams as TokenSpeedSamplingParams,
             TokenSpeedProtocol,
         },
+        EngineProtocol,
     },
     ConnectedEngine, EngineId,
 };
@@ -94,7 +95,7 @@ impl TokenSpeedGenerateStream {
         }
     }
 
-    /// Engine-timed `(computed_tokens, start_s, end_s)` prefill interval, emitted at most once.
+    /// Engine-timed `(computed_tokens, prefill_secs, decode_tail_secs)`, emitted at most once.
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         self.prefill_sample.take()
     }
@@ -257,11 +258,13 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             &mut self.input_logprobs_emitted,
         );
         if !self.prefill_sampled {
-            if let Some((start, end)) = timing.and_then(RequestTiming::prefill_interval_secs) {
+            if let Some((prefill_secs, decode_tail_secs)) =
+                timing.and_then(RequestTiming::prefill_timing_secs)
+            {
                 self.prefill_sampled = true;
                 let s = &self.state;
                 let tokens = s.prompt_tokens.saturating_sub(s.cached_tokens);
-                self.prefill_sample = Some((tokens, start, end));
+                self.prefill_sample = Some((tokens, prefill_secs, decode_tail_secs));
             }
         }
         Ok(response)
@@ -773,14 +776,16 @@ impl TokenSpeedHandshakes {
                     .iter()
                     .all(|engine| declares(&engine.ready_response))
         };
-        let layout =
-            |e: &ConnectedEngine| SlimOutputLayout::declared(&e.ready_response.positional_layouts);
-        let carries_request_timing = engines.first().map(layout).is_some_and(|first| {
-            first.request_timing.is_some()
-                && engines.iter().all(|e| {
-                    e.ready_response.disaggregation_role() != Some("prefill") && layout(e) == first
-                })
-        });
+        let layouts: Vec<SlimOutputLayout> = engines
+            .iter()
+            .map(|e| TokenSpeedProtocol::read_layout(&e.ready_response))
+            .collect();
+        let carries_request_timing = TokenSpeedProtocol::shared_layout(&layouts)
+            .request_timing
+            .is_some()
+            && engines
+                .iter()
+                .all(|e| e.ready_response.disaggregation_role() != Some("prefill"));
         Self {
             can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
             // A decode engine reads from no peer, and a pair sends it a copy of the prefill's
@@ -1392,7 +1397,7 @@ pub(crate) mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(stream.take_prefill_sample(), Some((75, 1.0, 1.05)));
+        assert_eq!(stream.take_prefill_sample(), Some((75, 0.05, 0.001)));
         assert_eq!(stream.take_prefill_sample(), None);
         stream
             .map_output(TokenSpeedOutput {

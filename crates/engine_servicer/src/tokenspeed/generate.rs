@@ -93,7 +93,7 @@ pub(super) async fn generate(
             state.shared.metrics.uncounted(),
         ),
     };
-    if client.tokenspeed_carries_request_timing() {
+    if client.tokenspeed_carries_request_timing() && stop_rules.is_none() {
         probe = PrefillProbe::default();
     }
     let mut choices = Choices::new();
