@@ -10,7 +10,7 @@ use std::{
         },
         Arc, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -118,6 +118,25 @@ struct MirrorPair {
     model: String,
     cut: watch::Sender<bool>,
     state: parking_lot::Mutex<PairState>,
+}
+
+impl MirrorPair {
+    fn mark_sent(&self, current: bool) -> bool {
+        let mut s = self.state.lock();
+        if *self.cut.borrow() || !current {
+            return false;
+        }
+        s.sent = true;
+        true
+    }
+
+    fn mark_failed(&self) {
+        let mut s = self.state.lock();
+        if !*self.cut.borrow() {
+            s.sent = true;
+            s.shadow = Some(("error", None));
+        }
+    }
 }
 
 impl Drop for MirrorPair {
@@ -568,6 +587,8 @@ impl Copies {
                 own.state.lock().dropped = true;
                 set.dropped(binding, reason);
             }
+            // Ahead of `_place`: when the live side has let go, this publishes before the place returns.
+            drop(own);
         });
         Ok(pair)
     }
@@ -578,11 +599,17 @@ impl Copies {
         GrpcCopy(mut req, _, _, _, timeout): GrpcCopy,
         sticky: Option<String>,
         bytes: SemaphorePermit<'static>,
-        (mut cut_rx, mut changed, at): (watch::Receiver<bool>, watch::Receiver<u64>, u64),
-        fallback: Duration,
+        (pair, mut cut_rx, mut changed, at): (
+            &MirrorPair,
+            watch::Receiver<bool>,
+            watch::Receiver<u64>,
+            u64,
+        ),
+        (hides_first_token, fallback): (bool, Duration),
     ) -> Result<(), &'static str> {
         use grpc::{proto_wrapper::CountedEnd, utils::tonic_ext::TonicStatusExt as _};
         let (worker, streamed) = (placed.worker(), req.stream());
+        let want_ttft = streamed && !hides_first_token;
         if let Some(r) = worker.dp_rank() {
             req.set_data_parallel_rank(r as i32);
         }
@@ -618,30 +645,53 @@ impl Copies {
                     }
                 })
                 .ok_or("worker_changed")?;
+                pair.mark_failed();
                 return Err("send_failed");
             }
-            _ => return Err("send_failed"),
+            _ => {
+                cur(&|| ()).ok_or("worker_changed")?;
+                pair.mark_failed();
+                return Err("send_failed");
+            }
         };
         let deadline = RequestDeadline::after(timeout.unwrap_or(fallback));
         let (ahead, mut load, mut counts) =
             (placed.ahead(sticky.as_deref()), None, CountedEnd::default());
         drop(sticky);
         let run = async {
+            if !pair.mark_sent(self.epoch() == at) {
+                return Ok(None);
+            }
             load = Some(placed.sent(ahead));
             writers::Metrics::record_worker_request(worker.as_ref());
+            let sent = Instant::now();
             let call = client.generate_with_cache_session(req, None, placed.take_count());
             let mut stream = untraced(call).await.map_err(Some)?;
             stream.apply_deadline(deadline);
             stream.hold(Box::new(bytes));
-            let mut ok = false;
+            let (mut ok, mut aborted, mut complete, mut first_token) = (false, false, false, None);
             while let Some(item) = stream.next_counted(&mut counts).await {
-                let _ = item.map_err(Some)?;
+                let resp = item.map_err(Some)?;
+                if want_ttft && first_token.is_none() && resp.carries_output_tokens() {
+                    first_token = Some(sent.elapsed());
+                }
+                if !resp.is_control_frame() {
+                    aborted |= !resp.is_output();
+                    if !streamed && !complete {
+                        complete = resp.is_complete();
+                    }
+                }
                 if !std::mem::replace(&mut ok, true) {
                     cur(&|| worker.record_outcome(200)).ok_or(None)?;
                 }
             }
             stream.mark_completed();
-            Ok::<_, Option<tonic::Status>>(())
+            let end = if aborted || (!streamed && !complete) {
+                ("error", None)
+            } else {
+                ("ok", Some((first_token, sent.elapsed())))
+            };
+            Ok::<_, Option<tonic::Status>>(Some(end))
         };
         let out = tokio::select! {
             biased;
@@ -657,13 +707,28 @@ impl Copies {
             return Ok(());
         };
         let none = timeout.is_none();
-        let status = match &out {
+        let is_fallback = match &out {
+            Err(_) => none,
+            Ok(Err(Some(s))) => none && is_request_timeout(s),
+            _ => false,
+        };
+        if is_fallback {
+            cur(&|| ()).ok_or("worker_changed")?;
+            pair.mark_failed();
+            return Err("send_failed");
+        }
+        let (status, end) = match &out {
+            Ok(Ok(None)) => {
+                return if self.epoch() == at {
+                    Ok(())
+                } else {
+                    Err("worker_changed")
+                };
+            }
             Ok(Err(None)) => return Err("worker_changed"),
-            Err(_) if none => return Err("send_failed"),
-            Ok(Err(Some(s))) if none && is_request_timeout(s) => return Err("send_failed"),
-            Ok(Ok(())) => None,
-            Ok(Err(Some(s))) => Some(Some(s)),
-            Err(_) => Some(None),
+            Ok(Ok(Some(end))) => (None, Some(*end)),
+            Ok(Err(Some(s))) => (Some(Some(s)), None),
+            Err(_) => (Some(None), None),
         };
         cur(&|| match status {
             Some(Some(s)) => {
@@ -679,6 +744,11 @@ impl Copies {
         .ok_or("worker_changed")?;
         if let Some(g) = &load {
             counts.commit(RequestEnd::of(g), status);
+        }
+        if let Some(end) = end {
+            pair.state.lock().shadow = Some(end);
+        } else {
+            pair.mark_failed();
         }
         status.map_or(Ok(()), |_| Err("send_failed"))
     }
@@ -796,9 +866,11 @@ impl RequestCopy {
         if let Some(mut g) = self.grpc {
             g.0.set_request_id(suffixed_id(g.0.request_id(), uuid::Uuid::now_v7()));
             drop((self.model, self.body, self.headers, self.logged_id));
-            drop((self.routing, self.rid, pair));
-            let (fb, w) = (COPY_FALLBACK, (cut_rx, changed, at));
-            return copies.send_grpc(&placed, *g, key, bytes, w, fb).await;
+            drop((self.routing, self.rid));
+            let cfg = (self.hides_first_token, COPY_FALLBACK);
+            return copies
+                .send_grpc(&placed, *g, key, bytes, (&pair, cut_rx, changed, at), cfg)
+                .await;
         }
         drop((self.routing, self.rid));
         let outbound = Outbound::worker(worker.as_ref(), self.route);
@@ -818,12 +890,8 @@ impl RequestCopy {
         drop(self.headers);
         let mut _load = None;
         let answered = async {
-            {
-                let mut s = pair.state.lock();
-                if *pair.cut.borrow() || copies.epoch() != at {
-                    return Ok(None);
-                }
-                s.sent = true;
+            if !pair.mark_sent(copies.epoch() == at) {
+                return Ok(None);
             }
             _load = Some(placed.guard_keeping_end(key.as_deref()));
             writers::Metrics::record_worker_request(worker.as_ref());

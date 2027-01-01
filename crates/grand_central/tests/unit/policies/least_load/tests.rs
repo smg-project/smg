@@ -2872,6 +2872,106 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
 }
 
 #[cfg(feature = "in-process")]
+#[test]
+fn tokenspeed_decode_least_load_prices_resident_kv_tokens() {
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{
+            RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
+        },
+    };
+
+    use crate::engine::view::DecodeKv;
+
+    let make_worker = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new("m")])
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let make_report = |running: i32, resident: i64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            num_resident_tokens: Some(resident),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let heavy = make_worker("grpc://ts-heavy:50051");
+    let light = make_worker("grpc://ts-light:50051");
+    heavy.increment_load();
+    light.increment_load();
+    light.increment_load();
+
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (heavy.url().to_owned(), make_report(1, 32_000)),
+            (light.url().to_owned(), make_report(2, 2_000)),
+        ],
+        |url| {
+            [Arc::clone(&heavy), Arc::clone(&light)]
+                .into_iter()
+                .find(|w| w.url() == url)
+        },
+    );
+    assert!(loads.all_decodes_measured());
+
+    let pool = [
+        {
+            let mut c = candidate(0, 1);
+            c.role = Role::Decode;
+            c.decode_slot = loads.decode_report(heavy.as_ref()).expect("heavy").2;
+            c.load = Some(LoadRow {
+                running: 1,
+                ..LoadRow::default()
+            });
+            c
+        },
+        {
+            let mut c = candidate(1, 2);
+            c.role = Role::Decode;
+            c.decode_slot = loads.decode_report(light.as_ref()).expect("light").2;
+            c.load = Some(LoadRow {
+                running: 2,
+                ..LoadRow::default()
+            });
+            c
+        },
+    ];
+    let view = DecodeKv {
+        pages: loads.decode_pages(),
+        covered: loads.all_decodes_measured(),
+        mean_active_tokens: loads.decode_active_kv_mean("m"),
+        pool_rows: 2,
+        unread: None,
+    };
+    let facts = RequestFacts {
+        now_micros: 30_000,
+        decode_kv: Some(&view),
+        ..RequestFacts::default()
+    };
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &pool, &[0, 1], &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "light (2 reqs, 2k resident) must outrank heavy (1 req, 32k resident): {scores:?}"
+    );
+}
+
+#[cfg(feature = "in-process")]
 mod unread_prompt_tests {
     use std::{
         cell::Cell,

@@ -270,6 +270,31 @@ impl ProtoGenerateResponse {
         }
     }
 
+    pub(crate) fn is_complete(&self) -> bool {
+        match self {
+            Self::Sglang(r) => matches!(
+                r.response,
+                Some(sglang::generate_response::Response::Complete(_))
+            ),
+            Self::Vllm(r) => matches!(
+                r.response,
+                Some(vllm::generate_response::Response::Complete(_))
+            ),
+            Self::Trtllm(r) => matches!(
+                r.response,
+                Some(trtllm::generate_response::Response::Complete(_))
+            ),
+            Self::Mlx(r) => matches!(
+                r.response,
+                Some(mlx::generate_response::Response::Complete(_))
+            ),
+            Self::TokenSpeed(r) => matches!(
+                r.response,
+                Some(tokenspeed::generate_response::Response::Complete(_))
+            ),
+        }
+    }
+
     pub(crate) fn carries_output_tokens(&self) -> bool {
         macro_rules! carries {
             ($wire:ident, $response:expr) => {

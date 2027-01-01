@@ -6,7 +6,8 @@ use std::{
 use tokio::sync::Notify;
 
 use super::{
-    watch, Arc, Copies, Duration, GrpcCopy, LiveGuard, LiveMirror, Placed, SemaphorePermit,
+    watch, Arc, Copies, Duration, GrpcCopy, LiveGuard, LiveMirror, MirrorPair, PairState, Placed,
+    SemaphorePermit,
 };
 
 pub(crate) async fn send_grpc_with_fallback(
@@ -15,12 +16,24 @@ pub(crate) async fn send_grpc_with_fallback(
     grpc: GrpcCopy,
     sticky: Option<String>,
     bytes: SemaphorePermit<'static>,
-    cut_rx: watch::Receiver<bool>,
-    fallback: Duration,
+    (cut_tx, cut_rx): (watch::Sender<bool>, watch::Receiver<bool>),
+    (model, fallback): (&str, Duration),
 ) -> Result<(), &'static str> {
-    let watches = (cut_rx, copies.epoch_tx.subscribe(), copies.epoch());
+    let set = copies.set(&Arc::default()).expect("default set");
+    let pair = MirrorPair {
+        binding: 0,
+        set,
+        model: model.to_owned(),
+        cut: cut_tx,
+        state: PairState {
+            live: Some(("ok", None)),
+            ..PairState::default()
+        }
+        .into(),
+    };
+    let watches = (&pair, cut_rx, copies.epoch_tx.subscribe(), copies.epoch());
     copies
-        .send_grpc(placed, grpc, sticky, bytes, watches, fallback)
+        .send_grpc(placed, grpc, sticky, bytes, watches, (false, fallback))
         .await
 }
 
@@ -113,4 +126,34 @@ pub(crate) fn is_oversized(live: &LiveMirror) -> bool {
 /// Watch receiver handles currently alive for `guard`'s epoch.
 pub(crate) fn live_guard_receiver_count(guard: &LiveGuard) -> usize {
     guard._end.receiver_count()
+}
+
+/// The rows of a rendered page that start with `family`, sorted.
+pub(crate) fn mirror_rows(page: &str, family: &str) -> Vec<String> {
+    let mut rows: Vec<String> = page
+        .lines()
+        .filter(|row| row.starts_with(family))
+        .map(str::to_owned)
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// The comparison labels of binding 0's `side` for `model`, and for `set` where it has a name.
+pub(crate) fn mirror_labels((model, set): (&str, &str), side: &str) -> String {
+    let set = match set {
+        "" => String::new(),
+        set => format!(r#"set="{set}","#),
+    };
+    format!(r#"model="{model}",binding="0",{set}side="{side}""#)
+}
+
+pub(crate) fn mirror_answer_in(of: (&str, &str), side: &str, outcome: &str, count: u32) -> String {
+    let labels = mirror_labels(of, side);
+    format!(r#"smg_mirror_answers_total{{{labels},outcome="{outcome}"}} {count}"#)
+}
+
+pub(crate) fn mirror_count_in(of: (&str, &str), family: &str, side: &str, count: u32) -> String {
+    let labels = mirror_labels(of, side);
+    format!("{family}_count{{{labels}}} {count}")
 }

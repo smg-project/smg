@@ -2,11 +2,11 @@
 #![expect(clippy::print_stderr, reason = "integration tests: diagnostic output")]
 
 use std::{
-    io::{ErrorKind, Read},
-    net::{SocketAddr, TcpListener, TcpStream},
-    process::{Child, Command, ExitStatus, Stdio},
+    io::ErrorKind,
+    net::{SocketAddr, TcpStream},
+    process::{Command, ExitStatus},
     sync::{Mutex, MutexGuard, PoisonError},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -33,19 +33,10 @@ fn binary() -> String {
 
 const DECODE_MS: &str = "20";
 
-/// The tests run one at a time: each hands free ports to its own process,
-/// and two of them picking at once could pick the same port.
+/// The tests run one at a time: each hands free ports to its own process and
+/// checks tight drain-timing bounds, so keeping them serial avoids
+/// intra-process port collisions and CPU contention during drains.
 static SERIAL: Mutex<()> = Mutex::new(());
-
-fn free_ports() -> anyhow::Result<(u16, u16)> {
-    let first = TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
-    let second = TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
-    let port = |listener: &TcpListener| listener.local_addr().map(|addr| addr.port());
-    Ok((
-        port(&first).context("listener address")?,
-        port(&second).context("listener address")?,
-    ))
-}
 
 fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -53,8 +44,7 @@ fn addr(port: u16) -> SocketAddr {
 
 struct Mock {
     _serial: MutexGuard<'static, ()>,
-    child: Child,
-    stdout: JoinHandle<String>,
+    child: common::MockChild,
     grpc_port: u16,
     http_port: u16,
 }
@@ -62,42 +52,38 @@ struct Mock {
 impl Mock {
     fn start(extra: &[&str]) -> anyhow::Result<Self> {
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let (grpc_port, http_port) = free_ports()?;
-        let mut child = Command::new(binary())
-            .args(["--grpc-base-port", &grpc_port.to_string()])
-            .args(["--grpc-count", "1"])
-            .args(["--http-base-port", &http_port.to_string()])
-            .args(["--http-count", "1"])
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("spawn the mock worker")?;
-        let mut out = child.stdout.take().context("piped stdout")?;
-        let stdout = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = out.read_to_string(&mut text);
-            text
-        });
-        let mock = Self {
+        let (child, [grpc_port, http_port]) = common::start_mock_on_ports(
+            &binary(),
+            common::MAX_BIND_ATTEMPTS,
+            Duration::from_secs(20),
+            common::free_ports,
+            |&[g, h]| {
+                [
+                    "--grpc-base-port",
+                    &g.to_string(),
+                    "--grpc-count",
+                    "1",
+                    "--http-base-port",
+                    &h.to_string(),
+                    "--http-count",
+                    "1",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_string)
+                .collect()
+            },
+            |&[g, h]| {
+                TcpStream::connect_timeout(&addr(g), Duration::from_millis(200)).is_ok()
+                    && common::http_ok_sync(h, "/health")
+            },
+        )?;
+        Ok(Self {
             _serial: serial,
             child,
-            stdout,
             grpc_port,
             http_port,
-        };
-        for port in [grpc_port, http_port] {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)).is_err() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the mock worker did not listen on port {port} within 20 s"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-        Ok(mock)
+        })
     }
 
     /// Stamp before and after `kill`: the mock starts its drain timer when the signal arrives,
@@ -117,7 +103,7 @@ impl Mock {
     /// The wait blocks the calling thread, so a test with a client open on tokio uses the
     /// multi-thread flavor: the server closes a connection only after the client answers the
     /// graceful-shutdown PING, or the drain runs to the deadline.
-    fn exit(mut self, limit: Duration) -> anyhow::Result<(ExitStatus, Instant, String)> {
+    fn exit(self, limit: Duration) -> anyhow::Result<(ExitStatus, Instant, String)> {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             assert_eq!(
                 runtime.runtime_flavor(),
@@ -126,27 +112,7 @@ impl Mock {
                  runs on the multi-thread flavor so its client stays served"
             );
         }
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(status) = self.child.try_wait().context("try_wait")? {
-                let exited = Instant::now();
-                let log = self
-                    .stdout
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("the stdout reader panicked"))?;
-                return Ok((status, exited, log));
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                let log = self
-                    .stdout
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("the stdout reader panicked"))?;
-                anyhow::bail!("the mock worker did not exit within {limit:?}; log:\n{log}");
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        self.child.wait_exit(limit)
     }
 }
 

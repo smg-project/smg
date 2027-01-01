@@ -1137,7 +1137,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
     assert_eq!((aborted.num_running, aborted.num_waiting), (0, 0));
     assert_eq!(
         (aborted.kv_cache_usage, aborted.active_kv_usage),
-        (0.45, None),
+        (0.45, Some(0.45)),
         "a local drop awaits engine cancellation and does not claim zero active KV"
     );
 
@@ -1162,7 +1162,8 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
     )
     .await;
     assert_eq!(
-        unacked.active_kv_usage, None,
+        unacked.active_kv_usage,
+        Some(0.55),
         "a nonterminal batch without finished ids must not zero active KV"
     );
 
@@ -1181,7 +1182,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
             .engine_load(0)
             .expect("post-commit nonzero running count")
             .active_kv_usage,
-        None,
+        Some(0.49),
         "vLLM post-commit running=1 must not reconcile an unacked local abort"
     );
 
@@ -1224,7 +1225,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
             .engine_load(0)
             .expect("nonterminal output for aborted id")
             .active_kv_usage,
-        None,
+        Some(0.47),
         "a nonterminal output for a pending abort must block idle reconciliation"
     );
 
@@ -1372,7 +1373,7 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
     assert_eq!((pinned.num_running, pinned.num_waiting), (0, 0));
     assert_eq!(
         (pinned.kv_cache_usage, pinned.active_kv_usage),
-        (0.72, None),
+        (0.72, Some(0.72)),
         "transfer-backed prefill preserves measured KV occupancy even after racing cancel and concurrent reservation"
     );
 
@@ -1382,6 +1383,14 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
         (0.0, Some(0.0)),
         "zero KV occupancy clears kv_pinned_by_transfer and restores idle active KV"
     );
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            !rank.kv_pinned_by_transfer && rank.idle == Idle::Confirmed,
+            "zero KV occupancy clears kv_pinned_by_transfer and restores idle"
+        );
+    }
 
     for (id, dropped) in [("pd-live", false), ("pd-dropped", true)] {
         let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();
@@ -1449,13 +1458,16 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     send_finish_with_kv(&mut engines[0], "older-b", 1, 0, 0.0).await;
     while b.next().await.is_some() {}
     client.inner.release_one(&engine_id, "pd-a", None);
+    assert!(
+        client.inner.routing.lock().ranks[&0].idle == Idle::Unknown,
+        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+    );
     assert_eq!(
         client
             .engine_load(0)
-            .expect("older (0, 0) must not confirm idle on rollback")
+            .expect("older (0, 0) snapshot stored")
             .active_kv_usage,
-        None,
-        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+        Some(0.0),
     );
     client.inner.select_engine(Some(0), "pd-a", PLAIN).unwrap();
 
@@ -1483,7 +1495,8 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     )
     .await;
     assert_eq!(
-        a_done.active_kv_usage, None,
+        a_done.active_kv_usage,
+        Some(0.62),
         "an older completion must not erase a cancelled prefill's transfer marker"
     );
     assert!(client
@@ -1495,7 +1508,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         .is_some_and(|r| r.inflight.contains_key("pd-a")));
     client.inner.release_one(&engine_id, "pd-a", None);
 
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, Some(0.62));
 
     let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
     let cancelled = client
@@ -1568,7 +1581,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
             .engine_load(0)
             .expect("unhanded reservation pending")
             .active_kv_usage,
-        None,
+        Some(0.55),
         "idle confirmation must stay deferred while an unhanded reservation is still in flight"
     );
     client.inner.release_one(&engine_id, "req-b", None);
@@ -1624,7 +1637,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     let _ = engines[0].recv_request().await.unwrap();
     let still_unqueued = send_idle_kv(&mut engines[0], &client, 0.53).await;
     assert_eq!(
-        still_unqueued.active_kv_usage, None,
+        still_unqueued.active_kv_usage,
+        Some(0.53),
         "unrelated late abort must not stamp pending_aborts_overflow"
     );
 
@@ -1637,7 +1651,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         .mark_abort_admitted(&engine_id, "ovf-a", rec_a, now);
     let one_still_unqueued = send_idle_kv(&mut engines[0], &client, 0.525).await;
     assert_eq!(
-        one_still_unqueued.active_kv_usage, None,
+        one_still_unqueued.active_kv_usage,
+        Some(0.525),
         "first of two concurrent overflow aborts must not stamp overflow while second is unqueued"
     );
 
@@ -1958,7 +1973,7 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         .submit_encoded(
             request_for(id, 0),
             Vec::new(),
-            false,
+            SHARED,
             &mut || panic!("cancelled Add was queued"),
             |req, layout, engine| {
                 client.abort(&first, id).now_or_never().unwrap()?;
@@ -1988,7 +2003,7 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         .submit_encoded(
             request_for("shutdown", 0),
             Vec::new(),
-            true,
+            (true, |_| None),
             &mut || panic!("queued after shutdown"),
             |req, layout, _| {
                 client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
@@ -2164,14 +2179,15 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
     tokio::time::timeout(TIMEOUT, gate.wait()).await.unwrap();
     let pre_admit = send_idle_kv(&mut engines[0], &client, 0.45).await;
     assert_eq!(
-        pre_admit.active_kv_usage, None,
+        pre_admit.active_kv_usage,
+        Some(0.45),
         "stats-only (0, 0) must not reconcile an abort still blocked in the writer"
     );
     gate.wait().await;
     abort_fut.await.unwrap();
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
-        None,
+        Some(0.45),
         "a snapshot received inside send_message predates admission"
     );
     match tokio::time::timeout(TIMEOUT, engines[0].recv())
@@ -2310,7 +2326,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     );
     let admitted_at = Instant::now();
     let racing_idle = send_idle_kv(&mut engines[0], &client, 0.22).await;
-    assert_eq!(racing_idle.active_kv_usage, None);
+    assert_eq!(racing_idle.active_kv_usage, Some(0.22));
     client.inner.release_finished(
         BatchAccounting {
             engine_index: 0,
@@ -2373,7 +2389,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             "delayed finish of cancelled X must leave unadmitted retry X queued"
         );
     }
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, Some(0.29));
 
     drop(hold_writer);
     let mut x2_stream = tokio::time::timeout(TIMEOUT, retry_x2)
@@ -2551,6 +2567,110 @@ async fn clear_confirmed_idle_ignores_a_request_that_already_finished() {
         "an in-flight request handed to the engine clears the confirmed-idle override"
     );
     client.inner.release_one(&engine_id, "live", None);
+}
+
+#[tokio::test]
+async fn leaving_confirmed_idle_does_not_resurrect_stale_active_kv_usage() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+
+    let mut fast = client.submit(request_for("fast", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "fast", 7, 1, 0.65).await;
+    while fast.next().await.is_some() {}
+    let idle = client.engine_load(0).expect("confirmed idle snapshot");
+    assert_eq!(
+        (idle.kv_cache_usage, idle.active_kv_usage),
+        (0.65, Some(0.0))
+    );
+
+    let mut live = client.submit(request_for("live", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let after_admit = client.engine_load(0).expect("load after mark_admitted");
+    assert_eq!(
+        (after_admit.kv_cache_usage, after_admit.active_kv_usage),
+        (0.65, None),
+        "mark_admitted leaving Idle::Confirmed must not resurrect stale pre-idle active KV"
+    );
+
+    let post_step = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: 0.22,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.22,
+    )
+    .await;
+    assert_eq!(post_step.active_kv_usage, Some(0.22));
+
+    send_finish_with_kv(&mut engines[0], "live", 8, 1, 0.65).await;
+    while live.next().await.is_some() {}
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("re-confirmed idle")
+            .active_kv_usage,
+        Some(0.0)
+    );
+
+    {
+        let registry = client.inner.registry.lock();
+        client.inner.release_finished(
+            BatchAccounting {
+                engine_index: 0,
+                held: true,
+                raw_counts: None,
+                received_at: Instant::now(),
+            },
+            &registry,
+            [("handoff-oob", true, true)],
+            std::iter::empty(),
+        );
+    }
+    let after_handoff = client
+        .engine_load(0)
+        .expect("load after stats-less handoff");
+    assert_eq!(
+        (after_handoff.kv_cache_usage, after_handoff.active_kv_usage),
+        (0.65, None),
+        "stats-less handoff leaving Idle::Confirmed must not resurrect stale active KV"
+    );
+
+    let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
+    let mid_idle = send_idle_kv(&mut engines[0], &client, 0.65).await;
+    assert_eq!(mid_idle.active_kv_usage, Some(0.0));
+
+    client
+        .inner
+        .select_engine(Some(0), "queued-abort", PLAIN)
+        .unwrap();
+    client
+        .inner
+        .select_engine(Some(0), "queued-peer", PLAIN)
+        .unwrap();
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("still confirmed idle")
+            .active_kv_usage,
+        Some(0.0)
+    );
+    client
+        .inner
+        .release_one(&engine_id, "queued-abort", Some(RequestProgress::default()));
+    let after_abort = client.engine_load(0).expect("load after pre-admit abort");
+    assert_eq!(
+        (after_abort.kv_cache_usage, after_abort.active_kv_usage),
+        (0.65, None),
+        "release_one abort leaving Idle::Confirmed must not resurrect stale active KV"
+    );
+    client.inner.release_one(&engine_id, "queued-peer", None);
 }
 
 #[tokio::test]
@@ -5823,15 +5943,15 @@ fn an_add_the_engine_never_received_queues_no_allowance() {
         registry.work_end.saturating_duration_since(before),
         Duration::ZERO
     );
-    registry.handed("req-1", registry.attempt_of("req-1"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(500) && in_hand < Duration::from_secs(501),
         "a million tokens of prefill in hand: {in_hand:?}"
     );
-    registry.handed("req-1", registry.attempt_of("req-1"));
-    registry.handed("req-2", registry.attempt_of("req-2"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
+    registry.handed("req-2", registry.attempt_of("req-2"), None);
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     assert_eq!(registry.work_end.saturating_duration_since(before), in_hand);
     registry.retire("req-1");
@@ -5850,8 +5970,8 @@ fn the_default_prefill_allowance_is_500_s_per_million_tokens() {
     let before = Instant::now();
     let _first = registry.register("req-1".to_string(), 1_000_000, true);
     let _second = registry.register("req-2".to_string(), 1_000_000, true);
-    registry.handed("req-1", registry.attempt_of("req-1"));
-    registry.handed("req-2", registry.attempt_of("req-2"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
+    registry.handed("req-2", registry.attempt_of("req-2"), None);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(1_000) && in_hand < Duration::from_secs(1_001),
@@ -6649,4 +6769,216 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
         "reader must validate the intermediate writer generation before writer finishes"
     );
     assert!(validated > 0);
+}
+
+#[tokio::test]
+async fn pd_decode_requests_keep_prefill_pending_and_wedge_timeout_bounded() {
+    let (client, mut engine, _ns) = connect().await;
+    client.set_prefill_tokens_per_sec(2_000);
+
+    let mut streams = Vec::new();
+    for i in 0..16u32 {
+        let mut req = pd_request(&format!("pd-dec-{i}"), 0, true);
+        req.prompt_token_ids = Some(vec![1; 2_000]);
+        let stream = client.submit(req).await.unwrap();
+        engine.recv().await.unwrap();
+        streams.push(stream);
+    }
+    assert_eq!(client.prefill_pending_tokens(), 16);
+
+    // Arm the short silence window only after the setup loop so host CPU stalls during setup
+    // cannot expire the watchdog early; an empty stats tick re-arms it from `prefill_pending`.
+    let window = Duration::from_millis(400);
+    client.set_silence_death_timeout(window);
+    let started = std::time::Instant::now();
+    let tick = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        scheduler_stats: Some(SchedulerStats::default()),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&tick).unwrap())])
+        .await
+        .unwrap();
+
+    let error = streams[0]
+        .next()
+        .await
+        .expect("an item")
+        .expect_err("wedged decode engine must die near window without 16 s prompt inflation");
+    assert!(is_engine_dead(&error), "{error:?}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "decode wedge timeout inflated by remote prompt tokens: {elapsed:?}"
+    );
+    assert!(!client.is_alive());
+}
+
+#[tokio::test]
+async fn submit_with_prefill_tokens_overrides_pending_and_clears_on_output_and_cancel() {
+    let (client, mut engine, _ns) = connect().await;
+    let at_send = &mut || ();
+    let mut s0 = client
+        .submit_with_prefill_tokens(
+            long_request("fan-0", 400),
+            Vec::new(),
+            |id| {
+                assert_eq!(id.engine_index(), Some(0));
+                Some(400)
+            },
+            at_send,
+        )
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    let mut s1 = client
+        .submit_with_prefill_tokens(long_request("fan-1", 400), Vec::new(), |_| Some(0), at_send)
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    assert_eq!(client.prefill_pending_tokens(), 400);
+
+    engine.send_output(finished_output("fan-1")).await.unwrap();
+    assert!(s1.next().await.unwrap().unwrap().finished());
+    assert_eq!(client.prefill_pending_tokens(), 400);
+
+    engine.send_output(finished_output("fan-0")).await.unwrap();
+    assert!(s0.next().await.unwrap().unwrap().finished());
+    assert_eq!(client.prefill_pending_tokens(), 0);
+
+    let s2 = client
+        .submit_with_prefill_tokens(
+            long_request("tail-0", 500),
+            Vec::new(),
+            |_| Some(3),
+            at_send,
+        )
+        .await
+        .unwrap();
+    engine.recv().await.unwrap();
+    assert_eq!(client.prefill_pending_tokens(), 3);
+    drop(s2);
+    client.flush_aborts().await;
+    assert!(matches!(
+        engine.recv().await.unwrap(),
+        EngineInbound::Abort(ids) if ids == ["tail-0"]
+    ));
+    assert_eq!(client.prefill_pending_tokens(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn handed_preserves_unexplained_silence_across_zero_and_small_allowances() {
+    let mut registry = RequestRegistry::<<VllmProtocol as EngineProtocol>::Output> {
+        silence_window: Duration::from_secs(10),
+        prefill_tokens_per_sec: 2_000,
+        ..RequestRegistry::default()
+    };
+
+    let _r0 = registry.register("pd-0".to_string(), 1, true).unwrap();
+    let initial_work_end = registry.work_end;
+    registry.handed("pd-0", registry.attempt_of("pd-0"), None);
+    assert_eq!(registry.work_end, initial_work_end);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        registry.unexplained_for(Instant::now()),
+        Duration::from_secs(5)
+    );
+
+    let _sib = registry.register("sib-0".to_string(), 0, true).unwrap();
+    registry.handed("sib-0", registry.attempt_of("sib-0"), None);
+    let _r1 = registry.register("pd-1".to_string(), 1, true).unwrap();
+    registry.handed("pd-1", registry.attempt_of("pd-1"), None);
+    assert_eq!(registry.work_end, initial_work_end);
+    assert_eq!(
+        registry.unexplained_for(Instant::now()),
+        Duration::from_secs(5)
+    );
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let _tail = registry.register("pd-tail".to_string(), 4, true).unwrap();
+    registry.handed("pd-tail", registry.attempt_of("pd-tail"), None);
+    let at_tail = Instant::now();
+    assert_eq!(registry.unexplained_for(at_tail), Duration::from_secs(8));
+    assert_eq!(registry.work_end, at_tail + Duration::from_millis(2));
+
+    tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(2)).await;
+    assert_eq!(
+        registry.unexplained_for(Instant::now()),
+        Duration::from_secs(10)
+    );
+}
+
+#[tokio::test]
+async fn steady_zero_and_tail_arrivals_do_not_postpone_silence_death() {
+    let (client, mut engine, _ns) = connect().await;
+    let window = Duration::from_millis(400);
+    client.set_silence_death_timeout(window);
+    client.set_prefill_tokens_per_sec(2_000);
+
+    let mut pd0 = pd_request("pd-0", 0, true);
+    pd0.prompt_token_ids = Some(vec![1; 2_000]);
+    let mut first = client.submit(pd0).await.unwrap();
+    engine.recv().await.unwrap();
+
+    let started = std::time::Instant::now();
+    let mut held = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.tick().await;
+    let mut seq = 0u32;
+    let error = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                biased;
+                item = first.next() => {
+                    break item.expect("an item").expect_err("wedged engine must die");
+                }
+                _ = tick.tick() => {
+                    seq += 1;
+                    let at_send = &mut || ();
+                    let res = match seq % 4 {
+                        0 => client
+                            .submit_with_prefill_tokens(
+                                long_request(&format!("sib-{seq}"), 500),
+                                Vec::new(),
+                                |_| Some(0),
+                                at_send,
+                            )
+                            .await,
+                        1 => {
+                            let mut notice = pd_request(&format!("notice-{seq}"), 0, true);
+                            notice.abort_immediately = true;
+                            client.submit(notice).await
+                        }
+                        2 => {
+                            let mut dec = pd_request(&format!("dec-{seq}"), 0, true);
+                            dec.prompt_token_ids = Some(vec![1; 2_000]);
+                            client.submit(dec).await
+                        }
+                        _ => client
+                            .submit_with_prefill_tokens(
+                                long_request(&format!("tail-{seq}"), 500),
+                                Vec::new(),
+                                |_| Some(4),
+                                at_send,
+                            )
+                            .await,
+                    };
+                    if let Ok(stream) = res {
+                        let _ = engine.recv().await;
+                        held.push(stream);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("steady zero/tail arrivals postponed silence death past 3 s");
+    assert!(is_engine_dead(&error), "{error:?}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wedged engine took too long under steady arrivals: {elapsed:?}"
+    );
+    assert!(!client.is_alive());
 }
