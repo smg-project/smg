@@ -468,7 +468,8 @@ class Router:
             single-model standalone fleets to 90% of healthy servers'
             max_running_requests per gateway (unstated peers take the reporting
             mean; fallback 1024/core, min 4096, when none reports, multi-model,
-            or controller; disabled process-wide while any bound scheduler holds); 0 = off. Default: -1
+            labeled pools, or controller; disabled process-wide while any bound
+            scheduler holds); 0 = off. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
             (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue

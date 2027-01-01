@@ -84,7 +84,7 @@ impl RouterConfig {
             Ok(settings) => Some(settings),
             Err(unread) => {
                 warn!(
-                    "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
+                    "Grand Central: the spec built from the routing settings takes no priority cap: the priority scheduler's settings were not read: {unread}"
                 );
                 None
             }
@@ -106,7 +106,7 @@ impl RouterConfig {
             entry.max_priority = Some(class.band());
             entry
         };
-        if settings.default_max_class != Class::Default {
+        if settings.default_max_class != Class::Default || !settings.tenant_policies.is_empty() {
             let every_other = cap(settings.default_max_class);
             document.tenants.insert("*".to_owned(), every_other);
         }

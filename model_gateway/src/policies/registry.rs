@@ -15,7 +15,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
+    document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, PeerGroup, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -1040,7 +1040,7 @@ impl EngineHost {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
-        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
+        let (prev_roles, roles) = (engine.spec().overload_roles(), spec.overload_roles());
         let trees = &self.lent_trees;
         let followed = labels::trees_under(trees, workers, document, &spec, &self.keep_lent_sent);
         let applied = {
@@ -1073,12 +1073,12 @@ impl EngineHost {
         // Lower vetoes before writing the shed word and raise them after so readers never pair a
         // new shed word with vetoes the old document suppressed.
         let under = self.controller();
-        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
-            under.state_overload_switch(false);
+        if let Some(under) = under.as_deref() {
+            under.state_overload_roles(prev_roles.intersection(roles));
         }
         workers.set_overload_shed(shed);
-        if let Some(under) = under.as_deref().filter(|_| overload_on) {
-            under.state_overload_switch(true);
+        if let Some(under) = under.as_deref() {
+            under.state_overload_roles(roles);
         }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.
