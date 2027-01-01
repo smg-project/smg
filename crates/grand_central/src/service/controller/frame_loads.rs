@@ -157,6 +157,7 @@ struct ToldLoads {
     generation: u64,
     events: Option<broadcast::Receiver<WorkerEvent>>,
     delivered: FxHashMap<usize, Delivered>,
+    copies_delivered: FxHashMap<usize, Delivered>,
     scan: u64,
     cursor: LoadCursor,
     cells: SignalCells,
@@ -170,9 +171,11 @@ type KeepCtx<'a> = (
 
 impl ToldLoads {
     fn maybe_shrink(&mut self) {
-        let len = self.delivered.len();
-        if self.delivered.capacity() > len.saturating_mul(4).saturating_add(64) {
-            self.delivered.shrink_to(len.saturating_mul(2));
+        for map in [&mut self.delivered, &mut self.copies_delivered] {
+            let len = map.len();
+            if map.capacity() > len.saturating_mul(4).saturating_add(64) {
+                map.shrink_to(len.saturating_mul(2));
+            }
         }
     }
 
@@ -190,11 +193,13 @@ impl ToldLoads {
             }
             Ok(WorkerEvent::Replaced { old, new, .. }) => {
                 self.delivered.remove(&place_of(&old));
+                self.copies_delivered.remove(&place_of(&old));
                 pending.push(new);
                 (false, true)
             }
             Ok(WorkerEvent::Removed { worker, .. }) => {
                 self.delivered.remove(&place_of(&worker));
+                self.copies_delivered.remove(&place_of(&worker));
                 (false, true)
             }
             Ok(WorkerEvent::StatusChanged { .. }) => (false, false),
@@ -228,9 +233,9 @@ impl ToldLoads {
         false
     }
 
-    fn deliver_worker(
-        &mut self,
+    fn deliver_one(
         (store, world, objects): (&MemoryStore, &StoreSnapshot, &Objects<Members>),
+        (delivered, cells): (&mut FxHashMap<usize, Delivered>, &mut SignalCells),
         worker: &Arc<dyn Worker>,
         newest: &LoadSnapshot,
         seen: Option<u64>,
@@ -253,19 +258,18 @@ impl ToldLoads {
                 && objects.row_standing_revision(worker) == Some(standing)
         };
         let mut fresh = Vec::new();
-        let samples = match self.delivered.get_mut(&place) {
+        let samples = match delivered.get_mut(&place) {
             Some(entry) => {
                 entry.seen = seen.unwrap_or(entry.seen);
                 &mut entry.samples
             }
             None => &mut fresh,
         };
-        let ok =
-            world
-                .front()
-                .tell_load((id, worker, newest), (samples, &mut self.cells), still_live);
+        let ok = world
+            .front()
+            .tell_load((id, worker, newest), (samples, cells), still_live);
         if !ok {
-            self.delivered.remove(&place);
+            delivered.remove(&place);
             return if stale_gen {
                 Deliver::StaleGen
             } else {
@@ -278,9 +282,34 @@ impl ToldLoads {
                 samples: fresh,
                 seen: seen.unwrap_or(0),
             };
-            self.delivered.insert(place, entry);
+            delivered.insert(place, entry);
         }
         Deliver::Ok
+    }
+
+    fn deliver_worker(
+        &mut self,
+        (store, world, objects): (&MemoryStore, &StoreSnapshot, &Objects<Members>),
+        worker: &Arc<dyn Worker>,
+        newest: &LoadSnapshot,
+        seen: Option<u64>,
+    ) -> Deliver {
+        let mut out = Deliver::Ok;
+        let live = world.spec().engine().keeps_loads().then_some(world);
+        let copies = world.copies_world().filter(|c| c.applied().keeps_loads());
+        for (w, map) in [
+            (live, &mut self.delivered),
+            (copies, &mut self.copies_delivered),
+        ] {
+            let Some(w) = w else { continue };
+            let (ctx, dst) = ((store, w, objects), (map, &mut self.cells));
+            match Self::deliver_one(ctx, dst, worker, newest, seen) {
+                Deliver::Ok => {}
+                Deliver::StaleGen => return Deliver::StaleGen,
+                Deliver::Retry => out = Deliver::Retry,
+            }
+        }
+        out
     }
 
     /// Returns `false` when a concurrent worker-list write prevented keeping the snapshot and
@@ -293,7 +322,7 @@ impl ToldLoads {
         mut full_scan: bool,
     ) -> bool {
         store.deciding(|world| {
-            if !world.spec().engine().keeps_loads() {
+            if !world.applied().keeps_loads() {
                 if self.generation != 0 {
                     *self = Self::default();
                 }
@@ -348,6 +377,7 @@ impl ToldLoads {
                         }
                     }
                     self.delivered.retain(|_, d| d.seen == stamp);
+                    self.copies_delivered.retain(|_, d| d.seen == stamp);
                     pending.clear();
                 }
                 if needs_retry {
@@ -357,7 +387,11 @@ impl ToldLoads {
                 if objects.list_revision() == rev_before {
                     self.maybe_shrink();
                     self.cursor = cursor;
-                    world.front().keep_loads_if_reads(newest, rev_before);
+                    world.each_world(|w| {
+                        if w.spec().engine().keeps_loads() {
+                            w.front().keep_loads_if_reads(newest, rev_before);
+                        }
+                    });
                     return true;
                 }
                 full_scan = true;

@@ -5,14 +5,8 @@
     clippy::print_stderr,
     reason = "the count a pin reads is printed for the Numbers table"
 )]
-#![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-    sync::Arc,
-};
+use std::{hint::black_box, sync::Arc};
 
 use http::HeaderMap;
 use openai_protocol::worker::HealthCheckConfig;
@@ -32,49 +26,8 @@ use smg_worker::{
     load::state::{one_rank_load, TestFeed},
 };
 
-struct Counting;
-
-thread_local! {
-    /// `None` outside measurement. Const initialization and no destructor let the allocator read
-    /// this counter without allocating.
-    static COUNTED: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Skip counting if the thread local is gone during teardown.
-fn count() {
-    let _ = COUNTED.try_with(|counted| {
-        if let Some(calls) = counted.get() {
-            counted.set(Some(calls + 1));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
-        // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
 fn allocations_during(work: impl FnOnce()) -> usize {
-    COUNTED.with(|counted| counted.set(Some(0)));
-    work();
-    COUNTED.with(|counted| counted.replace(None)).unwrap_or(0)
+    crate::allocations_during(work).1
 }
 
 #[test]
