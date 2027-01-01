@@ -1000,3 +1000,71 @@ fn modes_without_worker_pools_cannot_use_consul_discovery() {
         Err(DiscoveryConfigError::ValidationFailed { .. })
     ));
 }
+
+fn near_max_instant(mut at: time::Instant) -> time::Instant {
+    let mut step_secs = 1_u64 << 62;
+    while step_secs > 0 {
+        while let Some(next) = at.checked_add(Duration::from_secs(step_secs)) {
+            at = next;
+        }
+        step_secs >>= 1;
+    }
+    assert!(at.checked_add(MIN_GAP).is_none());
+    at
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_and_max_check_interval_do_not_panic_watcher_run() {
+    assert_eq!(clamp_check_interval(Duration::ZERO), MIN_CHECK_INTERVAL);
+    assert_eq!(
+        clamp_check_interval(Duration::from_nanos(1)),
+        MIN_CHECK_INTERVAL
+    );
+    assert_eq!(clamp_check_interval(MIN_CHECK_INTERVAL), MIN_CHECK_INTERVAL);
+    assert_eq!(
+        clamp_check_interval(Duration::from_secs(30)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(clamp_check_interval(MAX_CHECK_INTERVAL), MAX_CHECK_INTERVAL);
+    assert_eq!(clamp_check_interval(Duration::MAX), MAX_CHECK_INTERVAL);
+
+    for raw in [Duration::ZERO, Duration::MAX] {
+        let mut config = config_in(Some(Roles::PrefillDecode));
+        config.check_interval = raw;
+        let client = config.client().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the loop under test is aborted at the end of the test"
+        )]
+        let handle =
+            task::spawn(ConsulDiscovery::new(config, TestHost::without_a_queue(), client).run());
+        task::yield_now().await;
+        time::advance(Duration::from_millis(5)).await;
+        task::yield_now().await;
+        assert!(
+            !handle.is_finished(),
+            "ConsulDiscovery::run panicked for check_interval={raw:?}"
+        );
+        handle.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_query_and_take_handle_overflowing_durations_without_panicking() {
+    let config = config_in(Some(Roles::PrefillDecode));
+    let client = config.client().unwrap();
+    let mut discovery = ConsulDiscovery::new(config, TestHost::without_a_queue(), client);
+
+    let before = discovery.query_starts;
+    drop(discovery.next_query(Duration::MAX));
+    assert_eq!(discovery.query_starts, before);
+
+    drop(discovery.next_query(Duration::from_secs(2)));
+    assert_eq!(
+        discovery.query_starts.saturating_duration_since(before),
+        Duration::from_secs(2)
+    );
+
+    discovery.query_starts = near_max_instant(before);
+    assert_eq!(discovery.take(Ok(answer("[]"))), MIN_GAP);
+}

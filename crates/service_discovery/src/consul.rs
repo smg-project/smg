@@ -39,6 +39,13 @@ const MIN_GAP: Duration = Duration::from_secs(1);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
+const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(31_536_000);
+
+fn clamp_check_interval(interval: Duration) -> Duration {
+    interval.clamp(MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL)
+}
+
 /// It names no scheme, so `CONSUL_HTTP_SSL` decides it, as for Consul's clients.
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8500";
 
@@ -699,7 +706,7 @@ pub(super) fn start_consul_discovery(
             .as_ref()
             .map(|datacenter| format!(" | datacenter: {datacenter}"))
             .unwrap_or_default(),
-        config.check_interval.as_secs_f64()
+        clamp_check_interval(config.check_interval).as_secs_f64()
     );
 
     #[expect(
@@ -747,7 +754,7 @@ impl ConsulDiscovery {
     }
 
     async fn run(mut self) {
-        let mut tick = time::interval(self.config.check_interval);
+        let mut tick = time::interval(clamp_check_interval(self.config.check_interval));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         let mut query = self.next_query(Duration::ZERO);
         loop {
@@ -769,7 +776,8 @@ impl ConsulDiscovery {
     /// The next query, started after `delay`. It owns everything it uses, so
     /// a reconcile that runs meanwhile never holds it up or restarts it.
     fn next_query(&mut self, delay: Duration) -> Query {
-        self.query_starts = time::Instant::now() + delay;
+        let now = time::Instant::now();
+        self.query_starts = now.checked_add(delay).unwrap_or(now);
         let request = self.config.request(&self.client, self.index);
         Box::pin(async move {
             time::sleep(delay).await;
@@ -807,7 +815,11 @@ impl ConsulDiscovery {
                 self.skipped.record(outcome.skipped);
                 self.last_good
                     .update::<ConsulError>(Ok(DesiredState::from_workers(outcome.workers)));
-                (self.query_starts + MIN_GAP).saturating_duration_since(time::Instant::now())
+                self.query_starts
+                    .checked_add(MIN_GAP)
+                    .map_or(MIN_GAP, |at| {
+                        at.saturating_duration_since(time::Instant::now())
+                    })
             }
             Err(error) => {
                 // Read afresh next time: a restarted Consul may answer with a lower index, which
