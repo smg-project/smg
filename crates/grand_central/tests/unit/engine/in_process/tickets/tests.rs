@@ -295,7 +295,7 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
+    fn turn_stands(&self, _: Part, _: u8, band: Option<i32>) -> bool {
         let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         !self.unbooking.get() && f64::from(self.booked.get()) <= ceiling
