@@ -1382,12 +1382,13 @@ impl WorkerSelectionStage {
                         WorkerSelection::Single { worker: w }
                     }
                     Err(miss) => {
+                        // Held again: `reselect` turns the hold and selects again.
                         if ctx
                             .requeue_hold
                             .as_ref()
                             .is_some_and(placement::RequestHold::waits)
                         {
-                            return Ok(());
+                            return Err(placement::decision_failed(model_id));
                         }
                         if let Some(pool) = scope {
                             let snapshot = self.canonical_snapshot(model_id);
