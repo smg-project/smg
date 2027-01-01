@@ -19,7 +19,7 @@ use crate::common;
 #[expect(clippy::disallowed_methods)]
 async fn test_multiple_concurrent_requests_tracking() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
-        port: 19002,
+        port: 0,
         worker_type: WorkerType::Regular,
         health_status: HealthStatus::Healthy,
         response_delay_ms: 50,
@@ -63,7 +63,7 @@ async fn test_multiple_concurrent_requests_tracking() {
 #[expect(clippy::disallowed_methods)]
 async fn test_inflight_request_appears_in_bucket() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
-        port: 19004,
+        port: 0,
         worker_type: WorkerType::Regular,
         health_status: HealthStatus::Healthy,
         response_delay_ms: 2000,
@@ -156,7 +156,7 @@ async fn inflight_snapshot(ctx: &AppTestContext) -> serde_json::Value {
 #[tokio::test]
 async fn test_failed_request_still_deregisters() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
-        port: 19003,
+        port: 0,
         worker_type: WorkerType::Regular,
         health_status: HealthStatus::Healthy,
         response_delay_ms: 0,

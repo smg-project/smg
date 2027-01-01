@@ -1072,3 +1072,96 @@ async fn a_new_leader_restores_a_decode_dispatched_pair_with_waiting_prefill_ove
     assert_eq!(MemoryStore::live(&bed.store, gateway), 0);
     assert_eq!((load(prefill), load(decode)), (0, 0));
 }
+
+#[tokio::test]
+async fn a_pair_listed_as_a_copy_warns_once_with_a_deduplicated_count() {
+    use crate::service::controller::hello_pages::tests::sided;
+
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let (store, http) = (&bed.store, WireModes::HTTP);
+    let prefill = ready(store, &objects, "p", "m", Role::Prefill, http);
+    let decode = ready(store, &objects, "d", "m", Role::Decode, http);
+    let load = |of: WorkerId| objects.object_of(of).expect("its object").load();
+    let live = || MemoryStore::live(&bed.store, gateway);
+
+    let side_on = |side: proto::Side, on: WorkerId| proto::LeaseAssertion {
+        worker_id: on.0,
+        dispatched: true,
+        ..sided(1, side)
+    };
+    let mut first = open(bed.addr).await;
+    first.send(counting(2)).await;
+    first
+        .send(paged(
+            0,
+            vec![
+                side_on(proto::Side::Prefill, prefill),
+                side_on(proto::Side::Decode, decode),
+            ],
+            true,
+        ))
+        .await;
+    assert!(matches!(
+        first.frame().await.frame,
+        Some(controller_frame::Frame::Welcome(w)) if w.leases_restored == 2
+    ));
+    assert_eq!((load(prefill), load(decode), live()), (1, 1, 1));
+    drop(first);
+
+    let logs = CapturedLogs::start();
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let resume_hello = frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            lease_count: 1,
+            resume: true,
+            ..said
+        })),
+    );
+    let copy_page = paged(
+        0,
+        vec![proto::LeaseAssertion {
+            worker_id: prefill.0,
+            dispatched: true,
+            chosen: true,
+            ..single(1)
+        }],
+        true,
+    );
+    let mut stream = Driven::over(&bed.shared);
+    stream.hand(&resume_hello);
+    assert!(stream.poll().is_pending());
+    stream.hand(&copy_page);
+    let welcome = (0..64)
+        .find_map(|_| match stream.poll() {
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(w)),
+                ..
+            }))) => Some(w),
+            Poll::Pending => None,
+            other @ Poll::Ready(_) => panic!("unexpected frame: {other:?}"),
+        })
+        .expect("Welcome after copy-mismatch page");
+    assert_eq!(welcome.leases_restored, 0);
+    assert_eq!((load(prefill), load(decode), live()), (0, 0, 0));
+    drop(stream);
+
+    let text = logs.text();
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("as the other kind"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(
+        warnings[0].contains("WARN")
+            && warnings[0].contains(GATEWAY)
+            && warnings[0].contains("mismatched=1"),
+        "{warnings:?}"
+    );
+}

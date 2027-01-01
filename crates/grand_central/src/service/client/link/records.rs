@@ -176,6 +176,7 @@ pub(super) struct Held {
     // anew as its prefill leaves ([`Held::dated_anew`]); a dispatched side keeps its date.
     pub(super) made: Instant,
     chosen: bool,
+    pub(super) mirror: bool,
     wait: Option<Arc<Mark>>,
 }
 
@@ -430,6 +431,7 @@ impl Held {
                 sent: None,
                 made,
                 chosen: false,
+                mirror: false,
                 wait: None,
             };
             held.target(0).map(|_| held)
@@ -472,14 +474,18 @@ impl Held {
     pub(super) fn asserted(&self, now: Instant) -> LeaseAssertion {
         let index = self.sent.unwrap_or(0);
         let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
+        let mut lease = self.lease;
+        if self.mirror {
+            lease.session_key = 0;
+        }
         LeaseAssertion {
-            lease: Some(self.lease),
+            lease: Some(lease),
             request_id: self.request.as_slice().to_vec(),
             worker_id,
             dp_rank,
             dispatched: self.sent.is_some(),
             age_ms: u32::try_from(now.duration_since(self.made).as_millis()).unwrap_or(u32::MAX),
-            chosen: self.still_chosen(),
+            chosen: self.still_chosen() || self.mirror,
             worker_key: 0,
         }
     }
