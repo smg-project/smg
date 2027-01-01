@@ -492,10 +492,18 @@ impl LoadLimits {
         marks
     }
 
+    /// True where a latched `Worker::load` panic closed or retired `load` on `pool`.
+    #[inline(always)]
+    pub(super) fn closed_by_panic(&self, load: &WorkerLoad, pool: usize) -> bool {
+        load.live_worker.is_some()
+            && load.load_panicked.load(SeqCst)
+            && self.close_panicked_in_flight(load, pool)
+    }
+
     /// Closes counted finite `candidate.in_flight` rules on `pool` after a panic; true refuses.
     #[cold]
     #[inline(never)]
-    pub(super) fn close_panicked_in_flight(&self, load: &WorkerLoad, pool: usize) -> bool {
+    fn close_panicked_in_flight(&self, load: &WorkerLoad, pool: usize) -> bool {
         let _judging = load.judging.lock();
         let over = load.over.load(SeqCst);
         if over & RETIRED != 0 {

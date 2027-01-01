@@ -19,8 +19,8 @@ use futures::StreamExt;
 use mock_worker::{
     config::Config,
     engine::{
-        fleet_engines, BlockMedia, Engine, EngineParams, GenEvent, KvCacheGroup, NewRequest,
-        OutputSeed, RequestNamespace, TimingModel,
+        fleet_engines, AdapterNamespace, BlockMedia, Engine, EngineParams, GenEvent, KvCacheGroup,
+        NewRequest, OutputSeed, RequestNamespace, TimingModel,
     },
     kv_zmq::{encode_batch, Wire},
     zmq,
@@ -59,7 +59,10 @@ fn partition(
     media: &[(&str, usize, usize)],
 ) -> Partition {
     let namespace = RequestNamespace {
-        lora: lora.map(|(id, name)| (id, name.to_string())),
+        lora: lora.map(|(id, name)| AdapterNamespace {
+            id: Some(id),
+            name: name.to_string(),
+        }),
         media: media
             .iter()
             .map(|&(identifier, offset, length)| BlockMedia {
@@ -797,5 +800,164 @@ async fn a_zmq_add_brings_its_adapter_and_media_to_events_and_truth() -> anyhow:
             ),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_length_media_spans_match_plain_cache_and_events() -> anyhow::Result<()> {
+    let prompt: Vec<u32> = (1..=10).collect();
+    let plain_engine = Engine::spawn(params());
+    let (plain_out, plain_cached) =
+        run(&plain_engine, "plain", &prompt, 1, &Partition::default()).await?;
+    assert_eq!(plain_cached, 0);
+    let plain_batches = batches(&plain_engine).await?;
+    let plain_keys = reference_keys(&prompt, None, None, &[]);
+    assert_eq!(block_hashes(&stores(&plain_batches)), plain_keys);
+
+    let zero_cases = [
+        ("inside block 0", partition(None, None, &[("ghost", 2, 0)])),
+        (
+            "at block 0 start",
+            partition(None, None, &[("ghost", 0, 0)]),
+        ),
+        (
+            "across blocks",
+            partition(None, None, &[("a", 0, 0), ("b", 2, 0), ("c", 6, 0)]),
+        ),
+    ];
+    for (label, case) in &zero_cases {
+        let engine = Engine::spawn(params());
+        let (out, cached) = run(&engine, "cold", &prompt, 1, case).await?;
+        assert_eq!(cached, 0, "{label}");
+        assert_eq!(out, plain_out, "{label}");
+        let events = batches(&engine).await?;
+        assert_eq!(events, plain_batches, "{label}");
+        for stored in stores(&relayed(&events, Wire::Vllm)?) {
+            for block in &stored.blocks {
+                assert!(block.extra_keys.is_empty(), "{label}: {block:?}");
+            }
+        }
+        assert_eq!(
+            engine.cached_tokens_for(&prompt).cached_tokens,
+            8,
+            "{label}"
+        );
+        assert_eq!(truth(&engine, &prompt, case), 8, "{label}");
+
+        let (_, hit_plain) = run(&engine, "hit-plain", &prompt, 1, &Partition::default()).await?;
+        assert_eq!(hit_plain, 8, "{label}: plain hits zero-length cache");
+        let (_, hit_zero) = run(&plain_engine, &format!("hit-{label}"), &prompt, 1, case).await?;
+        assert_eq!(hit_zero, 8, "{label}: zero-length hits plain cache");
+    }
+
+    let real_only = partition(None, None, &[("real", 1, 2)]);
+    let mixed = partition(None, None, &[("ghost", 2, 0), ("real", 1, 2)]);
+    let real_engine = Engine::spawn(params());
+    run(&real_engine, "real", &prompt, 1, &real_only).await?;
+    let mixed_engine = Engine::spawn(params());
+    run(&mixed_engine, "mixed", &prompt, 1, &mixed).await?;
+    assert_eq!(batches(&mixed_engine).await?, batches(&real_engine).await?);
+    let (_, hit_mixed) = run(&real_engine, "mixed-hit", &prompt, 1, &mixed).await?;
+    assert_eq!(hit_mixed, 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn overflowing_lora_id_omits_id_while_preserving_adapter_name() -> anyhow::Result<()> {
+    let rank = 4_391;
+    let (_dir, handshake, input, output) = common::ipc_endpoints()?;
+    let cfg = Config {
+        realistic: true,
+        engine: params(),
+        ..Config::default()
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the rank serves until the test drops its handles"
+    )]
+    let _rank = tokio::spawn(zmq::serve(Arc::new(cfg), handshake.clone(), rank));
+    let client =
+        EngineCoreClient::new(connect_handshake(&handshake, 1, &input, &output, BOUND).await?);
+    let add = |id: String, prompt: &[u32], lora: Option<LoraRequest>| EngineCoreRequest {
+        request_id: id,
+        data_parallel_rank: Some(rank),
+        prompt_token_ids: Some(prompt.to_vec()),
+        lora_request: lora,
+        sampling_params: Some(EngineCoreSamplingParams {
+            max_tokens: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    to_its_end(&client, add("first".to_string(), &[91], None)).await?;
+    let engine = fleet_engines()
+        .into_iter()
+        .find(|engine| engine.name() == format!("zmq:{rank}"))
+        .context("the rank's engine")?;
+
+    let prompt: Vec<u32> = (1..=10).collect();
+    let cases = [
+        ("a", u64::MAX, None),
+        ("b", i64::MAX as u64, Some(i64::MAX)),
+        ("c", (i64::MAX as u64) + 1, None),
+    ];
+    for (index, &(name, wire_id, want_id)) in cases.iter().enumerate() {
+        let lora = LoraRequest::new(
+            name.to_string(),
+            wire_id,
+            format!("/adapters/{name}"),
+            false,
+            false,
+        );
+        to_its_end(&client, add(format!("lora-{index}"), &prompt, Some(lora))).await?;
+        let named_no_id = Partition {
+            salt: None,
+            namespace: Some(Arc::new(RequestNamespace {
+                lora: Some(AdapterNamespace {
+                    id: want_id,
+                    name: name.to_string(),
+                }),
+                media: Vec::new(),
+            })),
+        };
+        assert_eq!(truth(&engine, &prompt, &named_no_id), 8, "{name}");
+        assert_eq!(
+            truth(&engine, &prompt, &partition(None, Some((7, name)), &[])),
+            8,
+            "{name} shares keys with same adapter name"
+        );
+    }
+    assert_eq!(truth(&engine, &prompt, &Partition::default()), 0);
+
+    let events = batches(&engine).await?;
+    for (wire_name, list) in [
+        ("raw", stores(&events)),
+        ("vllm", stores(&relayed(&events, Wire::Vllm)?)),
+    ] {
+        ensure!(list.len() == cases.len(), "{wire_name}: {list:?}");
+        for (stored, &(name, _, want_id)) in list.iter().zip(&cases) {
+            assert_eq!(stored.lora_name.as_deref(), Some(name), "{wire_name}");
+            assert_eq!(
+                block_hashes(std::slice::from_ref(stored)),
+                reference_keys(&prompt, None, Some(name), &[]),
+                "{wire_name}: {name}"
+            );
+            for block in &stored.blocks {
+                assert_eq!(block.lora_id, want_id, "{wire_name}: {name}");
+                assert_eq!(
+                    block.extra_keys,
+                    keyed(vec![text(name)]),
+                    "{wire_name}: {name}"
+                );
+            }
+        }
+    }
+    let sglang = stores(&relayed(&events, Wire::Sglang)?);
+    ensure!(sglang.len() == cases.len(), "sglang: {sglang:?}");
+    for (stored, &(name, _, want_id)) in sglang.iter().zip(&cases) {
+        for block in &stored.blocks {
+            assert_eq!(block.lora_id, want_id, "sglang: {name}");
+        }
+    }
     Ok(())
 }

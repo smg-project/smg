@@ -1628,6 +1628,155 @@ fn the_applied_document_says_its_bindings_overload_switch_as_one_word() {
     assert_eq!(AppliedSpec::unbound().overload_switch(), OverloadSwitch::On);
 }
 
+#[cfg(feature = "in-process")]
+#[test]
+fn applied_spec_scopes_overload_roles_for_mixed_and_pure_specs() {
+    use crate::{
+        document::{ConnectionModeSetting, ModeSettings, OverloadRoles, RoutingSettings},
+        engine::Role,
+    };
+
+    assert_eq!(AppliedSpec::unbound().overload_roles(), OverloadRoles::ALL);
+    assert!(OverloadRoles::PAIR.includes(Role::Prefill));
+    assert!(OverloadRoles::PAIR.includes(Role::Decode));
+    assert!(OverloadRoles::PAIR.includes(Role::Encode));
+    assert!(!OverloadRoles::PAIR.includes(Role::Single));
+    assert!(OverloadRoles::SINGLE.includes(Role::Single));
+    assert!(!OverloadRoles::SINGLE.includes(Role::Prefill));
+    assert_eq!(
+        OverloadRoles::ALL.intersection(OverloadRoles::PAIR),
+        OverloadRoles::PAIR
+    );
+
+    let roles_of = |settings: RoutingSettings| {
+        let document = settings.policy_document().expect("policy document");
+        AppliedSpec::validate(&document)
+            .expect("validates")
+            .overload_roles()
+    };
+    assert_eq!(roles_of(RoutingSettings::default()), OverloadRoles::NONE);
+    assert_eq!(
+        roles_of(RoutingSettings {
+            worker_overload_stated: (true, false),
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::ALL
+    );
+    assert_eq!(
+        roles_of(RoutingSettings {
+            enable_igw: true,
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::PAIR
+    );
+    assert_eq!(
+        roles_of(RoutingSettings {
+            enable_igw: true,
+            worker_overload_stated: (true, false),
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::ALL
+    );
+    assert_eq!(
+        roles_of(RoutingSettings {
+            enable_igw: true,
+            worker_overload_stated: (false, true),
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::ALL
+    );
+    assert_eq!(
+        roles_of(RoutingSettings {
+            enable_igw: true,
+            worker_overload_protection: false,
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::NONE
+    );
+    assert_eq!(
+        roles_of(RoutingSettings {
+            mode: ModeSettings::PrefillDecode {
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            connection_mode: ConnectionModeSetting::Grpc,
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::ALL
+    );
+    assert_eq!(
+        roles_of(RoutingSettings {
+            mode: ModeSettings::PrefillDecode {
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            connection_mode: ConnectionModeSetting::Http,
+            ..RoutingSettings::default()
+        }),
+        OverloadRoles::ALL
+    );
+
+    let from_json = |text: &str| {
+        AppliedSpec::validate(&doc(text))
+            .expect("validates")
+            .overload_roles()
+    };
+    let no_binding = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#;
+    assert_eq!(from_json(no_binding), OverloadRoles::ALL);
+
+    let bare_both = r#"{
+        "apiVersion":"smg.policy/v1",
+        "profiles":{"p":{"filter":["not-overloaded"],"pick":"random"}},
+        "bindings":[
+            {"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+            {"plan":"single","profile":"p"}
+        ]
+    }"#;
+    assert_eq!(from_json(bare_both), OverloadRoles::ALL);
+
+    let rate_limit_only_single = r#"{
+        "apiVersion":"smg.policy/v1",
+        "profiles":{"p":{"filter":["not-overloaded"],"pick":"random"}},
+        "admissions":{
+            "pair_lim":{"load_limits":{"prefill":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}},
+            "rl_only":{"rate_limits":[{"shared":true,"requests_per_minute":60}]}
+        },
+        "bindings":[
+            {"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"pair_lim"},
+            {"plan":"single","profile":"p","admission":"rl_only"}
+        ]
+    }"#;
+    assert_eq!(from_json(rate_limit_only_single), OverloadRoles::PAIR);
+
+    let mixed_two_singles = r#"{
+        "apiVersion":"smg.policy/v1",
+        "profiles":{"p":{"filter":["not-overloaded"],"pick":"random"}},
+        "admissions":{
+            "pair_lim":{"load_limits":{"prefill":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}},
+            "s_lim":{"load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}
+        },
+        "bindings":[
+            {"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"pair_lim"},
+            {"match":{"model":"m1"},"plan":"single","profile":"p","admission":"s_lim"},
+            {"plan":"single","profile":"p"}
+        ]
+    }"#;
+    assert_eq!(from_json(mixed_two_singles), OverloadRoles::PAIR);
+
+    let differ_mixed = r#"{
+        "apiVersion":"smg.policy/v1",
+        "profiles":{"p":{"filter":["not-overloaded"],"pick":"random"}},
+        "admissions":{
+            "pair_lim":{"load_limits":{"prefill":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}
+        },
+        "bindings":[
+            {"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"pair_lim","overload":{"enabled":false}},
+            {"plan":"single","profile":"p","overload":{"enabled":true}}
+        ]
+    }"#;
+    assert_eq!(from_json(differ_mixed), OverloadRoles::ALL);
+}
+
 #[test]
 fn the_first_binding_that_differs_on_the_overload_switch_is_handed_by_its_place() {
     let heads = [

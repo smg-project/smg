@@ -635,27 +635,36 @@ pub struct BlockMedia {
     pub length: usize,
 }
 
+/// One LoRA adapter: its name and, when it fits in `i64`, its numeric id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterNamespace {
+    pub id: Option<i64>,
+    pub name: String,
+}
+
 /// What besides the cache salt keeps a request's blocks apart from others of the same tokens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestNamespace {
     /// The adapter's id and name. An empty name counts as no adapter.
-    pub lora: Option<(i64, String)>,
+    pub lora: Option<AdapterNamespace>,
     /// In offset order, as vLLM sends them.
     pub media: Vec<BlockMedia>,
 }
 
 impl RequestNamespace {
-    fn lora(&self) -> Option<(i64, &str)> {
-        let (id, name) = self.lora.as_ref()?;
-        (!name.is_empty()).then_some((*id, name.as_str()))
+    fn lora(&self) -> Option<(Option<i64>, &str)> {
+        let lora = self.lora.as_ref()?;
+        (!lora.name.is_empty()).then_some((lora.id, lora.name.as_str()))
     }
 
     /// The items that overlap the block at `start`, each with its offset from `start`.
     fn media_in(&self, start: usize, block_size: usize) -> impl Iterator<Item = (&str, i64)> {
+        let end = start.saturating_add(block_size);
         self.media
             .iter()
             .filter(move |media| {
-                media.offset < start + block_size
+                media.length > 0
+                    && media.offset < end
                     && media.offset.saturating_add(media.length) > start
             })
             .map(move |media| {
@@ -994,7 +1003,7 @@ pub struct RequestFault {
 }
 
 /// The fault as an engine arms it, `None` for one that would do nothing.
-fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
     f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
     match (f.finish_error, f.status, f.after_tokens, &f.error, f.scope) {
@@ -1011,7 +1020,7 @@ fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
 }
 
-fn check_status(status: u16) -> Result<(), String> {
+pub(crate) fn check_status(status: u16) -> Result<(), String> {
     let why = format!("status must be 0 or an error status (400-599), got {status}");
     matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
 }
@@ -3914,7 +3923,7 @@ impl SchedulerState {
             block_hash: key as i64,
             token_ids,
             block_size: p.block_size as i32,
-            lora_id: lora.map(|(id, _)| id),
+            lora_id: lora.and_then(|(id, _)| id),
             cache_level: None,
             extra_keys: extra_keys(namespace, salt, idx * bs, bs),
         };
@@ -4153,7 +4162,7 @@ impl SchedulerState {
                         block_hash: c.key as i64,
                         token_ids: c.tokens,
                         block_size: p.block_size as i32,
-                        lora_id: lora.map(|(id, _)| id),
+                        lora_id: lora.and_then(|(id, _)| id),
                         cache_level: None,
                         extra_keys,
                     },
@@ -18643,5 +18652,125 @@ mod tests {
             engine.admit().await;
         }
         assert_eq!(t_admit.elapsed(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn request_namespace_media_in_ignores_zero_length_and_respects_bounds() {
+        let item = |id: &str, offset: usize, length: usize| BlockMedia {
+            identifier: id.to_string(),
+            offset,
+            length,
+        };
+        let ns = RequestNamespace {
+            lora: None,
+            media: vec![
+                item("zero0", 0, 0),
+                item("zero2", 2, 0),
+                item("zero4", 4, 0),
+                item("zero6", 6, 0),
+                item("in0", 1, 2),
+                item("end4", 1, 3),
+                item("cross", 2, 3),
+                item("at4", 4, 2),
+                item("at8", 8, 1),
+            ],
+        };
+        let b0: Vec<_> = ns.media_in(0, 4).collect();
+        let b1: Vec<_> = ns.media_in(4, 4).collect();
+        assert_eq!(b0, vec![("in0", 1), ("end4", 1), ("cross", 2)]);
+        assert_eq!(b1, vec![("cross", -2), ("at4", 0)]);
+
+        let zero_only = RequestNamespace {
+            lora: None,
+            media: vec![item("z0", 0, 0), item("z2", 2, 0), item("z6", 6, 0)],
+        };
+        let prompt: Vec<u32> = (1..=10).collect();
+        assert_eq!(
+            namespaced_blocks(&prompt, 4, FNV_OFFSET, Some(&zero_only)),
+            prompt_blocks(&prompt, 4)
+        );
+        assert!(extra_keys(Some(&zero_only), None, 0, 4).is_empty());
+        assert!(extra_keys(Some(&zero_only), None, 4, 4).is_empty());
+    }
+
+    #[test]
+    fn request_namespace_lora_preserves_name_without_id_and_skips_empty_name() {
+        let mk = |id: Option<i64>, name: &str| RequestNamespace {
+            lora: Some(AdapterNamespace {
+                id,
+                name: name.to_string(),
+            }),
+            media: Vec::new(),
+        };
+        assert_eq!(RequestNamespace::default().lora(), None);
+        assert_eq!(mk(Some(9), "").lora(), None);
+        assert_eq!(mk(Some(7), "a").lora(), Some((Some(7), "a")));
+        assert_eq!(mk(None, "a").lora(), Some((None, "a")));
+
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            ..Default::default()
+        };
+        for want_id in [Some(7), None] {
+            let ns = Arc::new(mk(want_id, "a"));
+            let prompt = vec![1, 2, 3, 4];
+            let seed = namespace_seed(None, Some(&ns));
+            let (keys, _) = namespaced_blocks(&prompt, 4, seed, Some(&ns));
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut st = SchedulerState::new();
+            assert!(st.pool.register(keys[0]));
+            st.running.push(RunningReq {
+                request_id: "lora".to_string(),
+                events: tx,
+                seq_keys: keys.clone(),
+                seq_prompt: prompt.clone(),
+                seq_key: None,
+                cache_salt: None,
+                namespace: Some(ns),
+                prompt_tokens: 2,
+                cached_tokens: 0,
+                computed: 2,
+                max_new: 2,
+                generated: 2,
+                resumed_output: 0,
+                output_ids: vec![3, 4],
+                held: keys.clone(),
+                partial: false,
+                pending: Vec::new(),
+                rolling_hash: 0,
+                token_seed: 0,
+                choice: 0,
+                scheduling: Vec::new(),
+            });
+            let (mut kv, mut spans, mut inserted) = (Vec::new(), Vec::new(), Vec::new());
+            let completed = vec![Completed {
+                index: 0,
+                key: keys[0],
+                tokens: prompt,
+                fresh: true,
+            }];
+            st.push_stored(&mut kv, &mut spans, &mut inserted, 0, completed, &p);
+            let r = st.running.pop().expect("running req");
+            st.cache_mamba_on_free(&r, &mut kv, &mut inserted, &p);
+            let stored: Vec<_> = kv
+                .iter()
+                .filter_map(|e| match &e.data {
+                    Some(common::kv_cache_event::Data::Stored(s)) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stored.len(), 2);
+            for s in stored {
+                assert_eq!(s.lora_name.as_deref(), Some("a"));
+                assert_eq!(s.blocks[0].lora_id, want_id);
+                assert_eq!(
+                    s.blocks[0].extra_keys,
+                    vec![common::KvBlockExtraKey {
+                        key: Some(common::kv_block_extra_key::Key::Text("a".to_string())),
+                    }]
+                );
+            }
+        }
     }
 }

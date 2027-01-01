@@ -43,8 +43,8 @@ use crate::{
     config::{Config, Role, ZmqWire},
     drain::InFlight,
     engine::{
-        BlockMedia, Engine, ErrorCause, GenEvent, Injected, LoadSnapshot, NewRequest,
-        RequestNamespace, SchedEvent, SchedKind,
+        AdapterNamespace, BlockMedia, Engine, ErrorCause, GenEvent, Injected, LoadSnapshot,
+        NewRequest, RequestNamespace, SchedEvent, SchedKind,
     },
     kv_zmq,
     script::{self, Answer, MatchedStop},
@@ -1095,7 +1095,10 @@ fn request_namespace(request: &EngineCoreRequest) -> Option<Arc<RequestNamespace
     let lora = request.lora_request.as_ref();
     let features = request.mm_features.as_ref();
     let namespace = RequestNamespace {
-        lora: lora.map(|lora| (lora.lora_int_id as i64, lora.lora_name.clone())),
+        lora: lora.map(|lora| AdapterNamespace {
+            id: i64::try_from(lora.lora_int_id).ok(),
+            name: lora.lora_name.clone(),
+        }),
         media: features
             .and_then(MmFeaturesPayload::typed)
             .into_iter()
@@ -16068,5 +16071,71 @@ mod tests {
         while let Some(res) = within(workers2.join_next(), "drain second cohort").await {
             res.expect("clean stop of second cohort");
         }
+    }
+
+    #[test]
+    fn request_namespace_omits_overflowing_lora_id_and_preserves_name() {
+        use engine_zmq_client::protocol::vllm::{
+            lora::LoraRequest,
+            multimodal::{MmFeatureSpec, PlaceholderRange},
+        };
+
+        assert_eq!(request_namespace(&EngineCoreRequest::default()), None);
+
+        let with_lora = |name: &str, id: u64| EngineCoreRequest {
+            lora_request: Some(LoraRequest::new(
+                name.to_string(),
+                id,
+                "/adapters/a".to_string(),
+                false,
+                false,
+            )),
+            ..Default::default()
+        };
+        let cases = [
+            ("fit", 7_u64, Some(7_i64)),
+            ("max", i64::MAX as u64, Some(i64::MAX)),
+            ("over", (i64::MAX as u64) + 1, None),
+            ("u64max", u64::MAX, None),
+        ];
+        for (name, wire_id, want_id) in cases {
+            let ns = request_namespace(&with_lora(name, wire_id)).expect("namespace");
+            assert_eq!(
+                ns.lora,
+                Some(AdapterNamespace {
+                    id: want_id,
+                    name: name.to_string(),
+                })
+            );
+            assert!(ns.media.is_empty());
+        }
+
+        let media_req = EngineCoreRequest {
+            mm_features: Some(
+                vec![MmFeatureSpec {
+                    data: None,
+                    modality: "image".to_string(),
+                    identifier: "img".to_string(),
+                    mm_position: PlaceholderRange {
+                        offset: 2,
+                        length: 3,
+                        is_embed: None,
+                    },
+                    mm_hash: None,
+                }]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let ns = request_namespace(&media_req).expect("media namespace");
+        assert_eq!(ns.lora, None);
+        assert_eq!(
+            ns.media,
+            vec![BlockMedia {
+                identifier: "img".to_string(),
+                offset: 2,
+                length: 3,
+            }]
+        );
     }
 }
