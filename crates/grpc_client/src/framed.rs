@@ -3,10 +3,10 @@
 //! destructured by an exhaustive pattern, so a new proto field stops this module from compiling
 //! until the layout places it.
 
-use std::future::poll_fn;
+use std::{future::poll_fn, time::Duration};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::StreamBody;
+use http_body_util::{BodyExt, Limited, StreamBody};
 use prost::{
     encoding::{encode_key, encode_varint, encoded_len_varint, key_len, string, WireType},
     Message,
@@ -587,7 +587,7 @@ where
     let response = GrpcService::<tonic::body::Body>::call(&mut channel, request)
         .await
         .map_err(Status::from_error)?;
-    response_stream(response, max_decoding_message_size)
+    response_stream(response, max_decoding_message_size).await
 }
 
 /// The constant `path` is read in place: text given to a request builder is parsed into a heap copy
@@ -613,16 +613,18 @@ fn call_request<B>(
     Ok(request)
 }
 
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// A status in the headers is a trailers-only response: the error it names, or an empty stream when
-/// OK. A non-200 HTTP response without a gRPC status fails immediately so callers never treat a
-/// proxy rejection as an accepted stream.
-fn response_stream<B, R>(
+/// OK. Non-200 HTTP responses check bounded trailers and fail before returning an accepted stream.
+async fn response_stream<B, R>(
     response: http::Response<B>,
     max_decoding_message_size: Option<usize>,
 ) -> Result<Response<Streaming<R>>, Status>
 where
     B: http_body::Body + Send + 'static,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>> + Send,
     R: Message + Default + Send + 'static,
 {
     let decoder = FrameDecoder::<R>::default();
@@ -632,11 +634,11 @@ where
             return Err(status);
         }
         if head.status != http::StatusCode::OK {
-            return Err(http_status_error(head.status, head.headers, false));
+            return Err(non_200_error::<B>(head, None).await);
         }
         Streaming::new_empty(decoder, body)
     } else if head.status != http::StatusCode::OK {
-        return Err(http_status_error(head.status, head.headers, true));
+        return Err(non_200_error(head, Some(body)).await);
     } else {
         Streaming::new_response(decoder, body, head.status, None, max_decoding_message_size)
     };
@@ -647,14 +649,25 @@ where
     ))
 }
 
-fn http_status_error(
-    status: http::StatusCode,
-    headers: http::HeaderMap,
-    missing_grpc_status: bool,
-) -> Status {
+async fn non_200_error<B: http_body::Body>(head: http::response::Parts, body: Option<B>) -> Status
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     use http::StatusCode as S;
     use tonic::Code;
-    let code = match status {
+    let mut missing = body.is_some();
+    if let Some(body) = body.filter(|b| !b.is_end_stream()) {
+        let read = Limited::new(body, MAX_ERROR_BODY_BYTES).collect();
+        if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(2), read).await {
+            if let Some(s) = c.trailers().and_then(Status::from_header_map) {
+                if s.code() != Code::Ok {
+                    return s;
+                }
+                missing = false;
+            }
+        }
+    }
+    let code = match head.status {
         S::BAD_REQUEST => Code::Internal,
         S::UNAUTHORIZED => Code::Unauthenticated,
         S::FORBIDDEN => Code::PermissionDenied,
@@ -664,13 +677,13 @@ fn http_status_error(
         }
         _ => Code::Unknown,
     };
-    let n = status.as_u16();
-    let msg = if missing_grpc_status {
+    let n = head.status.as_u16();
+    let msg = if missing {
         format!("grpc-status header missing, mapped from HTTP status code {n}")
     } else {
         format!("unexpected HTTP status code {n}")
     };
-    Status::with_metadata(code, msg, MetadataMap::from_headers(headers))
+    Status::with_metadata(code, msg, MetadataMap::from_headers(head.headers))
 }
 
 #[cfg(test)]
@@ -947,6 +960,7 @@ mod tests {
         wire.headers_mut()
             .insert(RANKED_LOGPROBS_HEADER, HeaderValue::from_static("1"));
         let response = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
             .expect("an OK status in the headers is not an error");
         assert_eq!(
             response
@@ -968,13 +982,14 @@ mod tests {
             trailers_only("14", Some("engine away")),
             None,
         )
+        .await
         .expect_err("the status in the headers");
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "engine away");
     }
 
-    #[test]
-    fn non_200_response_without_grpc_status_is_rejected_at_headers() {
+    #[tokio::test]
+    async fn non_200_response_without_grpc_status_is_rejected_at_headers() {
         for (http_status, expected_code) in [
             (http::StatusCode::BAD_REQUEST, tonic::Code::Internal),
             (http::StatusCode::UNAUTHORIZED, tonic::Code::Unauthenticated),
@@ -1000,6 +1015,7 @@ mod tests {
                 .body(tonic::body::Body::empty())
                 .unwrap();
             let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+                .await
                 .expect_err("non-200 HTTP response without grpc-status must fail at headers");
             assert_eq!(err.code(), expected_code, "status {http_status}");
             assert_eq!(
@@ -1018,6 +1034,7 @@ mod tests {
             .body(tonic::body::Body::empty())
             .unwrap();
         let err = response_stream::<_, vllm::GenerateResponse>(with_grpc_err, None)
+            .await
             .expect_err("non-OK grpc-status takes precedence on non-200 HTTP");
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
         assert_eq!(err.message(), "quota");
@@ -1028,7 +1045,80 @@ mod tests {
             .body(tonic::body::Body::empty())
             .unwrap();
         let err = response_stream::<_, vllm::GenerateResponse>(bogus_ok, None)
+            .await
             .expect_err("non-200 HTTP with grpc-status 0 must not return an OK stream");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn non_200_response_prefers_error_trailers_with_bounded_reads() {
+        let with_trailers =
+            |status: http::StatusCode, chunks: Vec<Bytes>, trailers: http::HeaderMap| {
+                let mut frames: Vec<Result<http_body::Frame<Bytes>, Status>> = chunks
+                    .into_iter()
+                    .map(|b| Ok(http_body::Frame::data(b)))
+                    .collect();
+                frames.push(Ok(http_body::Frame::trailers(trailers)));
+                let body = tonic::body::Body::new(StreamBody::new(futures::stream::iter(frames)));
+                http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/grpc")
+                    .body(body)
+                    .unwrap()
+            };
+
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("3"));
+        trailers.insert("grpc-message", HeaderValue::from_static("bad prompt"));
+        let wire = with_trailers(http::StatusCode::BAD_REQUEST, vec![], trailers.clone());
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("HTTP 400 with InvalidArgument trailers must return Err");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "bad prompt");
+
+        let wire = with_trailers(
+            http::StatusCode::BAD_REQUEST,
+            vec![Bytes::from_static(b"small error body")],
+            trailers,
+        );
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("HTTP 400 with bounded body and InvalidArgument trailers");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "bad prompt");
+
+        let mut ok_trailers = http::HeaderMap::new();
+        ok_trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        let wire = with_trailers(http::StatusCode::SERVICE_UNAVAILABLE, vec![], ok_trailers);
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("HTTP 503 with grpc-status 0 trailer must still fail");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+
+        let mut big_trailers = http::HeaderMap::new();
+        big_trailers.insert("grpc-status", HeaderValue::from_static("3"));
+        let wire = with_trailers(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            vec![Bytes::from(vec![b'x'; MAX_ERROR_BODY_BYTES + 1])],
+            big_trailers,
+        );
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("oversized non-200 body must stop at byte limit");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+
+        tokio::time::pause();
+        let pending_body = tonic::body::Body::new(StreamBody::new(futures::stream::pending::<
+            Result<http_body::Frame<Bytes>, Status>,
+        >()));
+        let wire = http::Response::builder()
+            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .body(pending_body)
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("stalled non-200 body must time out and fall back to HTTP status");
         assert_eq!(err.code(), tonic::Code::Unavailable);
     }
 
@@ -1061,6 +1151,7 @@ mod tests {
             build_response(framed.clone()),
             Some(36 * 1024 * 1024),
         )
+        .await
         .expect("stream builds")
         .into_inner();
         let item = unlimited
@@ -1072,6 +1163,7 @@ mod tests {
 
         let mut capped =
             response_stream::<_, Box<sglang_proto::GenerateResponse>>(build_response(framed), None)
+                .await
                 .expect("stream builds")
                 .into_inner();
         let err = capped

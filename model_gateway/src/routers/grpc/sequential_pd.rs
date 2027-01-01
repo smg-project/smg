@@ -442,10 +442,10 @@ pub(crate) struct SequentialPlan {
 
 pub(crate) fn batch_skips_prefill(
     workers: &WorkerSelection,
-    requests: &[ProtoGenerateRequest],
+    reqs: &[ProtoGenerateRequest],
 ) -> bool {
-    !requests.is_empty()
-        && requests.iter().all(|request| request.sampling_n() > 1)
+    !reqs.is_empty()
+        && reqs.iter().all(|r| r.sampling_n() > 1)
         && workers
             .prefill_worker()
             .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store)
@@ -598,8 +598,16 @@ impl SequentialPlan {
         if let Some(rank) = workers.prefill_worker().and_then(|w| w.dp_rank()) {
             prefill_request.set_data_parallel_rank(rank as i32);
         }
-        if self.mode == KvConnectorMode::Nixl && self.relay_kv_params {
-            prefill_request.set_kv_transfer_params_json(NIXL_PREFILL_KV_PARAMS.to_string());
+        if self.mode == KvConnectorMode::Nixl {
+            if self.relay_kv_params {
+                prefill_request.set_kv_transfer_params_json(NIXL_PREFILL_KV_PARAMS.to_string());
+            } else {
+                debug!(
+                    request_id = %prefill_request.request_id(),
+                    "vLLM PD (NIXL): n>1 request, skipping kv_transfer_params relay \
+                     (decode recomputes the prompt locally)"
+                );
+            }
         }
         if let Some(ref transfer_id) = self.mooncake_transfer_id {
             prefill_request.set_kv_transfer_params_json(mooncake_prefill_params(transfer_id));
@@ -643,7 +651,6 @@ pub(crate) async fn execute_sequential_pd(
     behind: Option<DecodeBehindPrefill<'_>>,
     batch_dispatched_at: Option<Instant>,
     worker_registry: &WorkerRegistry,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let runtime = workers
         .disaggregated_runtime_type()
@@ -661,14 +668,12 @@ pub(crate) async fn execute_sequential_pd(
         if let Some(rank) = workers.decode_worker().and_then(|w| w.dp_rank()) {
             proto_request.set_data_parallel_rank(rank as i32);
         }
-        debug!(
-            request_id = %proto_request.request_id(),
-            "vLLM PD over gRPC: n>1 fan-out cannot consume a KV handoff; dispatching to decode only"
-        );
-        if let Some(decode) = workers.decode_worker() {
-            if !worker_registry.is_current_handle(decode) {
-                return Err(deregistered_decode_response(decode.as_ref()));
-            }
+        debug!(request_id = %proto_request.request_id(), "vLLM PD gRPC n>1: dispatching to decode only");
+        if let Some(d) = workers
+            .decode_worker()
+            .filter(|w| !worker_registry.is_current_handle(w))
+        {
+            return Err(deregistered_decode_response(d.as_ref()));
         }
         let decode_count = prefill.skipped();
         if let (Some(behind), Some(decode)) = (behind, workers.decode()) {
@@ -683,7 +688,6 @@ pub(crate) async fn execute_sequential_pd(
             false,
             decode_count,
             batch_dispatched_at,
-            shm_guard,
         )
         .await?;
         Metrics::record_pd_kv_connector_mode(kv_connector_label);
@@ -697,7 +701,7 @@ pub(crate) async fn execute_sequential_pd(
     let (prefill_request, mut decode_request) = plan.requests(proto_request, workers);
     let mut sides = PdSides::of(workers, ledger, &prefill_request, plan.streaming);
 
-    let prefill_shm = shm_guard.track_send(&prefill_request);
+    let prefill_shm = ShmCleanupGuard::track_current(&prefill_request);
     let harvest = sequential_prefill_side(
         &sides,
         Box::pin({
@@ -818,7 +822,6 @@ pub(crate) async fn execute_sequential_pd(
         handed_off,
         CountAtSend::default(),
         batch_dispatched_at,
-        shm_guard,
     )
     .await?;
     Metrics::record_pd_kv_connector_mode(kv_connector_label);
@@ -1130,7 +1133,6 @@ fn relay_to_decode(
     Ok(handed_off)
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn sequential_decode_side(
     sides: &PdSides<'_>,
     plan: &SequentialPlan,
@@ -1139,7 +1141,6 @@ async fn sequential_decode_side(
     handed_off: bool,
     count: CountAtSend,
     batch_dispatched_at: Option<Instant>,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<(ProtoStream, Instant), Response> {
     let workers = sides.workers;
     if let Some(decode) = workers.decode_worker() {
@@ -1158,7 +1159,7 @@ async fn sequential_decode_side(
     };
     let decode_worker = workers.decode_worker().cloned();
     let decode_cooled = decode_worker.clone();
-    let decode_shm = shm_guard.track_send(&decode_request);
+    let decode_shm = ShmCleanupGuard::track_current(&decode_request);
     let decode_stream = dispatch_decode_within(
         decode_bound,
         Box::pin(async move {

@@ -349,7 +349,6 @@ fn dispatch_context(
         load_guards: None,
         multimodal_inflight: None,
         pd_prefill_guard: Some(ahead),
-        shm_guard: ShmCleanupGuard::default(),
         response: Default::default(),
     }
 }
@@ -429,7 +428,6 @@ async fn unkeyed_stated_sequential_pd_batch_consumes_behind_when_prefill_owes_no
             &mut behind,
             false,
             &registry,
-            &ShmCleanupGuard::default(),
         )
         .await
         .expect("stated unkeyed sequential PD batch dispatches");
@@ -553,7 +551,6 @@ async fn unkeyed_stated_sequential_pd_batch_preserves_per_subrequest_refusal_and
             &mut behind,
             false,
             &registry,
-            &ShmCleanupGuard::default(),
         )
         .await
         else {
@@ -619,7 +616,6 @@ async fn owed_send_sequential_pd_batch_sends_decode_once_without_double_charging
         &mut behind,
         false,
         &registry,
-        &ShmCleanupGuard::default(),
     )
     .await
     .expect("leased sequential PD batch dispatches");
@@ -735,7 +731,6 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         &mut behind,
         true,
         &registry,
-        &ShmCleanupGuard::default(),
     )
     .await
     else {
@@ -801,7 +796,6 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         &mut behind,
         false,
         &registry,
-        &ShmCleanupGuard::default(),
     )
     .await
     else {
@@ -884,7 +878,6 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
         });
 
         {
-            let shm_guard = ShmCleanupGuard::default();
             let mut dispatch = pin!(execute_batch_dispatch(
                 ExecutionPlanKind::PrefillDecode,
                 vec![vllm_request("c-0", false), vllm_request("c-1", false)],
@@ -898,7 +891,6 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
                 &mut behind,
                 false,
                 &registry,
-                &shm_guard,
             ));
             assert!(
                 poll!(dispatch.as_mut()).is_pending(),
@@ -1005,7 +997,6 @@ async fn deregistered_decode_in_leased_pd_batch_releases_both_sides_without_disp
             &mut behind,
             false,
             &registry,
-            &ShmCleanupGuard::default(),
         )
         .await
         else {

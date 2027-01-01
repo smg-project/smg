@@ -711,7 +711,6 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
-            dctx.shm_guard = shm_guard;
             Metrics::record_request_buffers_released_early(plan.wire_len());
 
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
@@ -729,15 +728,16 @@ impl RequestPipeline {
             let mut attempt: u32 = 0;
             loop {
                 let last_attempt = attempt + 1 >= max_attempts;
-                let mut failure = match self
-                    .run_attempt(
+                let mut failure = match shm_guard
+                    .clone()
+                    .scope(self.run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
                         attempt,
                         last_attempt,
-                    )
+                    ))
                     .await
                 {
                     Ok(Some(response)) => {

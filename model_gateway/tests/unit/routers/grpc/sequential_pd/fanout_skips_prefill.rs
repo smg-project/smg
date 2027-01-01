@@ -57,7 +57,7 @@ use crate::{
             context::{ClientSelection, SharedComponents, WorkerSelection},
             mode::Mode,
             pipeline::{Endpoint, PipelineDeps, RequestPipeline},
-            proto_wrapper::{ProtoGenerateRequest, ShmCleanupGuard, ENGINE_ERROR_MESSAGE},
+            proto_wrapper::{ProtoGenerateRequest, ENGINE_ERROR_MESSAGE},
             regular::symphony::template::Templates,
             test_engine::serve_on_loopback,
             utils,
@@ -1005,7 +1005,6 @@ async fn vllm_grpc_pd_fanout_rejects_deregistered_decode_without_contacting_eith
         None,
         None,
         &registry,
-        &ShmCleanupGuard::default(),
     )
     .await
     else {

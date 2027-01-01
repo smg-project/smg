@@ -10629,8 +10629,6 @@ mod tests {
     }
 
     pub(super) fn dispatch_ctx(model_id: &str, wire: WireConstraint) -> DispatchContext {
-        use crate::routers::grpc::proto_wrapper::ShmCleanupGuard;
-
         DispatchContext {
             root_request_id: None,
             request_id: None,
@@ -10671,7 +10669,6 @@ mod tests {
             load_guards: None,
             multimodal_inflight: None,
             pd_prefill_guard: None,
-            shm_guard: ShmCleanupGuard::default(),
             response: Default::default(),
         }
     }

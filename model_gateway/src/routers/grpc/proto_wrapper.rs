@@ -81,7 +81,8 @@ pub(crate) use self::{
     request::VLLM_MROPE_GRID_KEYS,
     shm::{
         cleanup_generate_request_shm, cleanup_tokenspeed_items_encoder_shm,
-        finish_tokenspeed_request, finish_vllm_request, ShmCleanupGuard,
+        cleanup_untracked_mm_shm_handles, finish_tokenspeed_request, finish_vllm_request,
+        ShmCleanupGuard,
     },
 };
 

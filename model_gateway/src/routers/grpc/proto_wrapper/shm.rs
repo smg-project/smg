@@ -5,6 +5,7 @@
 //! planted symlink is never followed, no file is clobbered and no data shows under a loose umask.
 
 use std::{
+    cell::Cell,
     fs::{read_dir, remove_file, OpenOptions},
     future::Future,
     io::Write,
@@ -278,7 +279,13 @@ fn generate_request_shm_handles(request: &ProtoGenerateRequest) -> Vec<common::S
 }
 
 pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
-    cleanup_mm_shm_handles(&generate_request_shm_handles(request));
+    cleanup_untracked_mm_shm_handles(&generate_request_shm_handles(request));
+}
+
+pub(crate) fn cleanup_untracked_mm_shm_handles(handles: &[common::ShmHandle]) {
+    if !TRACKED_SEND.get() {
+        cleanup_mm_shm_handles(handles);
+    }
 }
 
 struct ShmCleanupInner(Mutex<Vec<common::ShmHandle>>);
@@ -292,12 +299,15 @@ impl Drop for ShmCleanupInner {
 #[derive(Clone, Default)]
 pub(crate) struct ShmCleanupGuard(Option<Arc<ShmCleanupInner>>);
 
-struct ShmSendInner {
-    guard: Arc<ShmCleanupInner>,
-    sent: Vec<common::ShmHandle>,
+tokio::task_local! {
+    static ACTIVE_SHM_GUARD: ShmCleanupGuard;
 }
 
-pub(crate) struct ShmSendGuard(Option<Box<ShmSendInner>>);
+thread_local! {
+    static TRACKED_SEND: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct ShmSendGuard(Option<Box<(Arc<ShmCleanupInner>, Vec<common::ShmHandle>)>>);
 
 impl ShmCleanupGuard {
     pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
@@ -305,18 +315,22 @@ impl ShmCleanupGuard {
         Self((!handles.is_empty()).then(|| Arc::new(ShmCleanupInner(Mutex::new(handles)))))
     }
 
+    pub(crate) async fn scope<F: Future>(self, fut: F) -> F::Output {
+        ACTIVE_SHM_GUARD.scope(self, fut).await
+    }
+
+    pub(crate) fn track_current(req: &ProtoGenerateRequest) -> ShmSendGuard {
+        ACTIVE_SHM_GUARD
+            .try_with(|g| g.track_send(req))
+            .unwrap_or(ShmSendGuard(None))
+    }
+
     pub(crate) fn track_send(&self, request: &ProtoGenerateRequest) -> ShmSendGuard {
-        let Some(inner) = self.0.as_ref() else {
-            return ShmSendGuard(None);
-        };
-        let sent = generate_request_shm_handles(request);
-        if sent.is_empty() {
-            return ShmSendGuard(None);
-        }
-        ShmSendGuard(Some(Box::new(ShmSendInner {
-            guard: Arc::clone(inner),
-            sent,
-        })))
+        let inner = self.0.as_ref().and_then(|g| {
+            let sent = generate_request_shm_handles(request);
+            (!sent.is_empty()).then(|| Box::new((Arc::clone(g), sent)))
+        });
+        ShmSendGuard(inner)
     }
 }
 
@@ -325,7 +339,7 @@ pin_project! {
     pub(crate) struct GuardedSend<F> {
         #[pin]
         send: F,
-        guard: Option<ShmSendGuard>,
+        guard: ShmSendGuard,
     }
 }
 
@@ -333,33 +347,33 @@ impl<F: Future<Output = Result<T, E>>, T, E> Future for GuardedSend<F> {
     type Output = Result<T, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TRACKED_SEND.set(self.0);
+            }
+        }
         let this = self.project();
-        let Poll::Ready(output) = this.send.poll(cx) else {
+        let _t = this
+            .guard
+            .0
+            .is_some()
+            .then(|| Reset(TRACKED_SEND.replace(true)));
+        let Poll::Ready(out) = this.send.poll(cx) else {
             return Poll::Pending;
         };
-        if let Some(guard) = this.guard.take().filter(|_| output.is_ok()) {
-            guard.disarm();
+        if let Some(inner) = out.is_ok().then(|| this.guard.0.take()).flatten() {
+            let (guard, sent) = &*inner;
+            let mut handles = guard.0.lock();
+            handles.retain(|h| !sent.iter().any(|s| s.name == h.name));
         }
-        Poll::Ready(output)
+        Poll::Ready(out)
     }
 }
 
 impl ShmSendGuard {
     pub(crate) fn guard<F>(self, send: F) -> GuardedSend<F> {
-        GuardedSend {
-            send,
-            guard: Some(self),
-        }
-    }
-
-    pub(crate) fn disarm(self) {
-        if let Some(inner) = self.0 {
-            inner
-                .guard
-                .0
-                .lock()
-                .retain(|h| !inner.sent.iter().any(|s| s.name == h.name));
-        }
+        GuardedSend { send, guard: self }
     }
 }
 

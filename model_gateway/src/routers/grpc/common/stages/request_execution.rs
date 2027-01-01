@@ -392,7 +392,6 @@ pub(crate) fn execute_plan<'a>(
             input.limit_deadline(limit);
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
-        let shm_guard = &ctx.shm_guard;
         let dispatch = async {
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
@@ -405,7 +404,6 @@ pub(crate) fn execute_plan<'a>(
                             ledger,
                             dispatched_at.into_std(),
                             &CacheSessionHeaders::new(ctx.headers.as_ref()),
-                            shm_guard,
                         )
                         .await
                     }
@@ -433,7 +431,6 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
-                        shm_guard,
                     ))
                     .await
                 }
@@ -451,7 +448,6 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
-                        shm_guard,
                     ))
                     .await
                 }
@@ -469,7 +465,6 @@ pub(crate) fn execute_plan<'a>(
                         &mut behind,
                         language_model_reads_grids,
                         selection.worker_registry(),
-                        shm_guard,
                     )
                     .await
                 }
@@ -690,11 +685,8 @@ impl PrefillSend for PrefillAhead {
         Ok(PrefillAhead::sent(self))
     }
 
-    #[inline]
     fn skipped(mut self) -> CountAtSend {
-        let count = self.take_count();
-        drop(self);
-        count
+        self.take_count()
     }
 }
 
@@ -706,9 +698,7 @@ impl PrefillSend for SubRequestLoad {
         Ok((require_prefill_guard(self.0)?, self.1))
     }
 
-    #[inline]
     fn skipped(self) -> CountAtSend {
-        drop(self.0);
         self.1
     }
 
@@ -818,7 +808,6 @@ pub(super) async fn execute_pd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
@@ -842,7 +831,6 @@ pub(super) async fn execute_pd_dispatch(
                 behind,
                 batch_dispatched_at,
                 worker_registry,
-                shm_guard,
             )
             .await
         }
@@ -860,7 +848,6 @@ pub(super) async fn execute_pd_dispatch(
                         room_residue,
                         encode,
                         None,
-                        shm_guard,
                     )
                     .await
                 }
@@ -873,7 +860,6 @@ pub(super) async fn execute_pd_dispatch(
                         ledger,
                         encode,
                         prepared_deadline,
-                        shm_guard,
                     )
                     .await
                 }
@@ -984,7 +970,6 @@ async fn execute_fanout_pd(
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
     prepared: Option<PreparedInputPlan>,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -1015,7 +1000,6 @@ async fn execute_fanout_pd(
                     ledger,
                     child_encode,
                     child_deadline,
-                    shm_guard,
                 )
                 .await
             }
@@ -1083,7 +1067,6 @@ pub(super) async fn execute_epd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let non_retryable_encode = matches!(
         encode,
@@ -1108,7 +1091,6 @@ pub(super) async fn execute_epd_dispatch(
                     None,
                     None,
                     Some(*input),
-                    shm_guard,
                 )
                 .await?;
                 return Ok(attribute_pd_sides(result, workers, streaming, None));
@@ -1136,7 +1118,6 @@ pub(super) async fn execute_epd_dispatch(
             behind,
             language_model_reads_grids,
             worker_registry,
-            shm_guard,
         )
         .await;
         if result.is_ok() {
@@ -1449,7 +1430,6 @@ pub(super) async fn execute_batch_dispatch(
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
@@ -1464,14 +1444,13 @@ pub(super) async fn execute_batch_dispatch(
             })?;
             let sequential = workers
                 .disaggregated_runtime_type()
-                .and_then(|runtime| PdProtocol::for_runtime(*runtime))
-                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential);
-            if sequential {
-                if let Some(decode) = workers.decode_worker() {
-                    if !worker_registry.is_current_handle(decode) {
-                        return Err(deregistered_decode_response(decode.as_ref()));
-                    }
-                }
+                .and_then(|r| PdProtocol::for_runtime(*r))
+                .is_some_and(|p| p.dispatch == PdDispatch::Sequential);
+            if let Some(d) = workers
+                .decode_worker()
+                .filter(|w| sequential && !worker_registry.is_current_handle(w))
+            {
+                return Err(deregistered_decode_response(d.as_ref()));
             }
             // Said even where the refusal above is skipped: a prefill that owes no send pairs with
             // a decode that keeps no side, whose send tells the engine nothing.
@@ -1507,7 +1486,6 @@ pub(super) async fn execute_batch_dispatch(
                             ledger,
                             dispatched_at,
                             session_headers,
-                            shm_guard,
                         )
                         .await
                     }
@@ -1525,7 +1503,6 @@ pub(super) async fn execute_batch_dispatch(
                             None, // the decode's send is said: by its guard, or by the batch above
                             language_model_reads_grids,
                             worker_registry,
-                            shm_guard,
                         )
                         .await
                     }
@@ -1645,7 +1622,6 @@ fn note_unpinned_prefill_room(prefill: &dyn Worker, request: &'static str) {
     });
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_single(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
@@ -1654,7 +1630,6 @@ pub(super) async fn execute_single(
     ledger: &AttemptLedger,
     dispatched_at: Instant,
     session_headers: &CacheSessionHeaders<'_>,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let client = clients.single_or_mismatch("execute_single")?;
 
@@ -1668,18 +1643,16 @@ pub(super) async fn execute_single(
     if let Some(worker) = worker {
         WorkerMetrics::record_worker_request(worker.as_ref());
     }
-    let send_shm = shm_guard.track_send(&proto_request);
+    let send_shm = ShmCleanupGuard::track_current(&proto_request);
+    let sent = client.generate_with_cache_session(proto_request, Some(session_headers), count);
     let result = dispatch_single_booked(
-        Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers), count)),
+        Box::pin(send_shm.guard(sent)),
         worker,
         prompt_tokens,
         streaming,
         dispatched_at,
     )
     .await;
-    if result.is_ok() {
-        send_shm.disarm();
-    }
     // A call the worker took is no success yet: the stream samples it at its first response.
     if let Some(status) = result.breaker_status().filter(|_| result.is_err()) {
         workers.record_outcome(ledger, status);
@@ -2003,7 +1976,6 @@ async fn await_prepared_prefill(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn execute_parallel_pd(
     proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
@@ -2012,7 +1984,6 @@ async fn execute_parallel_pd(
     ledger: &AttemptLedger,
     encode: Option<EncodeWatch>,
     prepared_deadline: Option<tokio::time::Instant>,
-    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let streaming = proto_request.stream();
     let runtime = workers
@@ -2101,7 +2072,7 @@ async fn execute_parallel_pd(
     let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_cooled = prefill_worker.cloned();
     let decode_cooled = workers.decode_worker().cloned();
-    let prefill_shm = shm_guard.track_send(&prefill_request);
+    let prefill_shm = ShmCleanupGuard::track_current(&prefill_request);
     let mut prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
@@ -2181,7 +2152,7 @@ async fn execute_parallel_pd(
             .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
         prefill_dispatch = Box::pin(std::future::ready(Ok(stream)));
     }
-    let decode_shm = shm_guard.track_send(&decode_request);
+    let decode_shm = ShmCleanupGuard::track_current(&decode_request);
     let decode_dispatch: SideDispatch = Box::pin(async move {
         if let Some(key) = reuse_key {
             // Bound the optimization, not just inference. Stale capability
@@ -2744,6 +2715,10 @@ impl Retirement {
 
 pub(crate) const RETIRE_DISPATCH_MAX_WAIT: Duration = Duration::from_secs(30);
 
+tokio::task_local! {
+    static RETIRE_DEADLINE: tokio::time::Instant;
+}
+
 /// Dropping the abandoned side's stream as soon as it arrives is the only thing that releases its
 /// engine-side room early; a stalled dispatch is cancelled after [`RETIRE_DISPATCH_MAX_WAIT`] so
 /// neither the task nor any SHM guard it carries can pin resources forever.
@@ -2758,15 +2733,17 @@ pub(crate) fn retire_pd_side(
     dispatch: SideDispatch,
     retirement: Retirement,
 ) {
-    tokio::spawn(async move {
-        let outcome = tokio::time::timeout(RETIRE_DISPATCH_MAX_WAIT, dispatch).await;
-        let Ok(result) = outcome else {
+    let deadline = RETIRE_DEADLINE
+        .try_with(|d| *d)
+        .unwrap_or_else(|_| tokio::time::Instant::now() + RETIRE_DISPATCH_MAX_WAIT);
+    tokio::spawn(RETIRE_DEADLINE.scope(deadline, async move {
+        let Ok(result) = tokio::time::timeout_at(deadline, dispatch).await else {
             warn!(
                 side = side.name(),
                 worker = worker.redacted_url(),
                 cause = retirement.cause(),
-                bound_ms = u64::try_from(RETIRE_DISPATCH_MAX_WAIT.as_millis()).unwrap_or(u64::MAX),
-                "Abandoned PD side dispatch did not settle within its retirement bound; cancelling"
+                "Abandoned PD side dispatch timed out after {}s; cancelling",
+                RETIRE_DISPATCH_MAX_WAIT.as_secs()
             );
             return;
         };
@@ -2813,7 +2790,7 @@ pub(crate) fn retire_pd_side(
                 );
             }
         }
-    });
+    }));
 }
 
 /// Tells a prefill side's silence verdict from an engine's own `DEADLINE_EXCEEDED`.
@@ -3570,7 +3547,7 @@ pub(crate) mod tests {
     async fn retire_pd_side_bounds_stalled_queued_dispatch_and_cancels_send_before_shm_cleanup() {
         use std::{
             path::{Path, PathBuf},
-            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            sync::atomic::{AtomicBool, Ordering},
             task::{Context, Poll},
         };
 
@@ -3604,7 +3581,7 @@ pub(crate) mod tests {
         struct SingleSlotVllmStub {
             entered: Arc<Notify>,
             release: Arc<Notify>,
-            hits: Arc<AtomicUsize>,
+            seen_ids: Arc<parking_lot::Mutex<Vec<String>>>,
         }
 
         #[tonic::async_trait]
@@ -3615,11 +3592,15 @@ pub(crate) mod tests {
 
             async fn generate(
                 &self,
-                _: TonicRequest<vllm_proto::GenerateRequest>,
+                req: TonicRequest<vllm_proto::GenerateRequest>,
             ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
-                self.hits.fetch_add(1, Ordering::SeqCst);
-                self.entered.notify_one();
-                self.release.notified().await;
+                let id = req.into_inner().request_id;
+                let is_blocker = id == "blocker";
+                self.seen_ids.lock().push(id);
+                if is_blocker {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
                 let done = vllm_proto::GenerateResponse {
                     response: Some(VllmResponse::Complete(vllm_proto::GenerateComplete {
                         output_ids: vec![7],
@@ -3773,11 +3754,11 @@ pub(crate) mod tests {
 
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let hits = Arc::new(AtomicUsize::new(0));
+        let seen_ids = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let stub = SingleSlotVllmStub {
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
-            hits: Arc::clone(&hits),
+            seen_ids: Arc::clone(&seen_ids),
         };
         let (addr, server) = serve_on_loopback(
             Server::builder()
@@ -3790,6 +3771,7 @@ pub(crate) mod tests {
             .await
             .expect("connect blocker client");
         let mut queued_client = blocker_client.clone();
+        let mut followup_client = blocker_client.clone();
 
         let blocker_req = vllm_req_with_shm("blocker", None);
         #[expect(clippy::disallowed_methods, reason = "test-only HTTP/2 slot occupier")]
@@ -3797,7 +3779,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("blocker RPC occupied the single HTTP/2 stream slot");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*seen_ids.lock(), vec!["blocker".to_owned()]);
 
         let handle1 = write_tokenspeed_shm_with(4, |b| {
             b.copy_from_slice(&[5, 6, 7, 8]);
@@ -3849,10 +3831,23 @@ pub(crate) mod tests {
             .expect("blocker task did not panic")
             .expect("live HTTP/2 connection still completes blocker RPC");
         drop(blocker_stream);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut followup_stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            followup_client.generate(vllm_req_with_shm("followup", None)),
+        )
+        .await
+        .expect("follow-up RPC completed on reopened single-slot connection")
+        .expect("follow-up RPC succeeded");
+        let item = tokio::time::timeout(Duration::from_secs(5), followup_stream.next())
+            .await
+            .expect("follow-up response received");
+        assert!(
+            matches!(item, Some(Ok(_))),
+            "follow-up RPC must complete on the same connection"
+        );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
+            *seen_ids.lock(),
+            vec!["blocker".to_owned(), "followup".to_owned()],
             "cancelled queued RPC must never be transmitted after the stream slot reopens"
         );
         server.abort();
@@ -3905,6 +3900,136 @@ pub(crate) mod tests {
             "/dev/shm must be unlinked once the cancelled send releases ShmSendGuard"
         );
         panic_guard2.0 = None;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retire_pd_side_keeps_original_deadline_across_prefill_silence_re_retirement() {
+        use std::{
+            path::{Path, PathBuf},
+            sync::atomic::{AtomicBool, Ordering},
+            task::{Context, Poll},
+        };
+
+        use smg_grpc_client::vllm_proto::{self, tensor_data::Payload};
+
+        use crate::routers::grpc::proto_wrapper::{mm_shm_dev_writable, write_tokenspeed_shm_with};
+
+        struct CleanupOnPanic(Option<PathBuf>);
+        impl Drop for CleanupOnPanic {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        struct PendingSendDropOrder {
+            shm_path: PathBuf,
+            dropped: Arc<AtomicBool>,
+            saw_shm_on_drop: Arc<AtomicBool>,
+        }
+
+        impl Future for PendingSendDropOrder {
+            type Output = StreamResult;
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        impl Drop for PendingSendDropOrder {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                self.saw_shm_on_drop
+                    .store(self.shm_path.exists(), Ordering::SeqCst);
+            }
+        }
+
+        if !mm_shm_dev_writable() {
+            return;
+        }
+
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:30010")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let handle = write_tokenspeed_shm_with(4, |b| {
+            b.copy_from_slice(&[2, 4, 6, 8]);
+            Ok(())
+        })
+        .expect("stage nested retirement /dev/shm");
+        let shm_path = Path::new("/dev/shm").join(&handle.name);
+        let mut panic_guard = CleanupOnPanic(Some(shm_path.clone()));
+        let req = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
+            request_id: "nested-retire".to_owned(),
+            mm_inputs: Some(vllm_proto::MultimodalInputs {
+                pixel_values: Some(vllm_proto::TensorData {
+                    payload: Some(Payload::Shm(handle)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let shm_guard = ShmCleanupGuard::collect(std::iter::once(&req));
+        let send_shm = shm_guard.track_send(&req);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let saw_shm_on_drop = Arc::new(AtomicBool::new(false));
+        let inner_dispatch: SideDispatch = Box::pin(send_shm.guard(PendingSendDropOrder {
+            shm_path: shm_path.clone(),
+            dropped: Arc::clone(&dropped),
+            saw_shm_on_drop: Arc::clone(&saw_shm_on_drop),
+        }));
+
+        let wrapped: SideDispatch = Box::pin(dispatch_prefill_within(
+            PrefillWait {
+                bound: Some(bound_from(Instant::now(), Duration::from_secs(10))),
+                encode: None,
+            },
+            inner_dispatch,
+            Some(Arc::clone(&prefill)),
+            None,
+            metrics_labels::CONNECTION_GRPC,
+            "nested-retire".to_owned(),
+            64,
+        ));
+        retire_pd_side(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            Arc::clone(&prefill),
+            wrapped,
+            Retirement::PartnerFailed(AttemptLedger::default().charges().clone()),
+        );
+        drop(shm_guard);
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !dropped.load(Ordering::SeqCst) && shm_path.exists(),
+            "silence re-retirement at 10s keeps the inner dispatch alive until original 30s cutoff"
+        );
+
+        tokio::time::advance(RETIRE_DISPATCH_MAX_WAIT - Duration::from_secs(10)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "nested retirement must cancel at the original 30s cutoff, not restart a fresh 30s timer"
+        );
+        assert!(
+            saw_shm_on_drop.load(Ordering::SeqCst),
+            "cancelled send must drop before SHM cleanup"
+        );
+        assert!(
+            !shm_path.exists(),
+            "/dev/shm must be reclaimed at the original retirement cutoff"
+        );
+        panic_guard.0 = None;
     }
 
     fn tokenspeed_request(n: u32, seed: Option<u64>) -> ProtoGenerateRequest {
@@ -8961,7 +9086,6 @@ pub(crate) mod tests {
             &mut None,
             false,
             &registry,
-            &ShmCleanupGuard::default(),
         )
         .await
         .expect("batch dispatches");
@@ -9261,7 +9385,6 @@ pub(crate) mod tests {
             &mut behind,
             false,
             &registry,
-            &ShmCleanupGuard::default(),
         )
         .await
         .expect("batch dispatches");
@@ -9420,7 +9543,6 @@ pub(crate) mod tests {
             None,
             false,
             &WorkerRegistry::new(),
-            &ShmCleanupGuard::default(),
         )
         .await
         else {

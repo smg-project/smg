@@ -6152,6 +6152,702 @@ async fn vllm_sequential_pd_bare_http_503_prefill_reclaims_shm() {
 }
 
 #[tokio::test]
+async fn bare_http_503_retry_preserves_shm_for_healthy_worker() {
+    use std::{
+        convert::Infallible,
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex, PoisonError,
+        },
+    };
+
+    use axum::http::StatusCode;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::{server::conn::http2, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use openai_protocol::worker::WorkerStatus;
+    use serde_json::json;
+    use smg_grpc_client::{
+        common_proto as common,
+        vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer},
+    };
+    use smg_worker::identity::basic::NIXL_CONNECTOR;
+    use tokio::net::TcpListener;
+    use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
+
+    use crate::routers::{
+        common::placement::tests::{engine_registry, stock_engine_on},
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            proto_wrapper::{
+                collect_tokenspeed_generate_request_shm_handles,
+                collect_vllm_generate_request_shm_handles, mm_shm_dev_writable,
+                write_tokenspeed_shm_with, ProtoGenerateRequest,
+            },
+            regular::symphony::template::Templates,
+            test_engine::serve_on_loopback,
+            utils,
+        },
+    };
+
+    struct CleanupOnPanic(Option<PathBuf>);
+    impl Drop for CleanupOnPanic {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    struct AttachShmStage {
+        inner: Box<dyn BuildStage>,
+        handle: common::ShmHandle,
+    }
+
+    #[async_trait::async_trait]
+    impl BuildStage for AttachShmStage {
+        async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+            let mut build = self.inner.build(ctx).await?;
+            for req in build.plan.generate_requests_mut() {
+                match req {
+                    ProtoGenerateRequest::Vllm(vllm_req) => {
+                        vllm_req.mm_inputs = Some(vllm_proto::MultimodalInputs {
+                            pixel_values: Some(vllm_proto::TensorData {
+                                payload: Some(vllm_proto::tensor_data::Payload::Shm(
+                                    self.handle.clone(),
+                                )),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    ProtoGenerateRequest::TokenSpeed(ts_req) => {
+                        ts_req.mm_inputs = Some(ts::MultimodalInputs {
+                            items: vec![ts::MultimodalItem {
+                                encoder_input: Some(ts::TensorData {
+                                    payload: Some(ts::tensor_data::Payload::Shm(
+                                        self.handle.clone(),
+                                    )),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }],
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Ok(build)
+        }
+
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn signature(&self) -> String {
+            self.inner.signature()
+        }
+    }
+
+    type VllmGenStream =
+        Pin<Box<dyn Stream<Item = Result<vllm_proto::GenerateResponse, Status>> + Send>>;
+    type TsGenStream = Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>;
+    type KvStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
+    type TokStream = Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
+
+    #[derive(Clone)]
+    struct HealthyVllmStub {
+        consume_shm: bool,
+        shm_bytes_read: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl VllmEngine for HealthyVllmStub {
+        type GenerateStream = VllmGenStream;
+        type SubscribeKvEventsStream = KvStream;
+        type GetTokenizerStream = TokStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<vllm_proto::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let inner = request.into_inner();
+            if self.consume_shm {
+                for handle in collect_vllm_generate_request_shm_handles(&inner) {
+                    let path = Path::new("/dev/shm").join(&handle.name);
+                    let bytes = fs::read(&path).map_err(|err| {
+                        Status::internal(format!("missing vllm shm {}: {err}", handle.name))
+                    })?;
+                    let _ = fs::remove_file(&path);
+                    self.shm_bytes_read
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(bytes);
+                }
+            }
+            let done = vllm_proto::GenerateResponse {
+                response: Some(vllm_proto::generate_response::Response::Complete(
+                    vllm_proto::GenerateComplete {
+                        output_ids: vec![42],
+                        finish_reason: "stop".to_owned(),
+                        prompt_tokens: 2,
+                        completion_tokens: 1,
+                        ..Default::default()
+                    },
+                )),
+            };
+            Ok(TonicResponse::new(Box::pin(futures::stream::iter([Ok(
+                done,
+            )]))))
+        }
+
+        async fn embed(
+            &self,
+            _: TonicRequest<vllm_proto::EmbedRequest>,
+        ) -> Result<TonicResponse<vllm_proto::EmbedResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<vllm_proto::HealthCheckRequest>,
+        ) -> Result<TonicResponse<vllm_proto::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(vllm_proto::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_owned(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<vllm_proto::AbortRequest>,
+        ) -> Result<TonicResponse<vllm_proto::AbortResponse>, Status> {
+            Ok(TonicResponse::new(vllm_proto::AbortResponse {}))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<vllm_proto::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<vllm_proto::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<vllm_proto::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<vllm_proto::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<vllm_proto::GetLoadsRequest>,
+        ) -> Result<TonicResponse<vllm_proto::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    #[derive(Clone)]
+    struct HealthyTokenSpeedStub {
+        shm_bytes_read: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for HealthyTokenSpeedStub {
+        type GenerateStream = TsGenStream;
+        type SubscribeKvEventsStream = KvStream;
+        type GetTokenizerStream = TokStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let inner = request.into_inner();
+            for handle in collect_tokenspeed_generate_request_shm_handles(&inner) {
+                let path = Path::new("/dev/shm").join(&handle.name);
+                let bytes = fs::read(&path).map_err(|err| {
+                    Status::internal(format!("missing tokenspeed shm {}: {err}", handle.name))
+                })?;
+                let _ = fs::remove_file(&path);
+                self.shm_bytes_read
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(bytes);
+            }
+            let items = generate_frames(&inner.request_id, 2, 0);
+            Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_owned(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct SwapWorker {
+        registry: Arc<WorkerRegistry>,
+        add: Arc<dyn Worker>,
+    }
+
+    async fn spawn_bare_503_proxy(
+        swap: Option<SwapWorker>,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 503 proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let remove_url = format!("grpc://127.0.0.1:{port}");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let swap = Arc::new(Mutex::new(swap));
+        #[expect(clippy::disallowed_methods, reason = "test-only bare HTTP 503 proxy")]
+        let task = tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_srv);
+                let swap_conn = Arc::clone(&swap);
+                let remove_url = remove_url.clone();
+                #[expect(clippy::disallowed_methods, reason = "test-only HTTP/2 connection")]
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: http::Request<hyper::body::Incoming>| {
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        if let Some(s) = swap_conn
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                        {
+                            s.registry.register(s.add);
+                            let _ = s.registry.remove_by_url(&remove_url);
+                        }
+                        async move {
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(503)
+                                    .header("content-type", "text/plain")
+                                    .body(Full::new(Bytes::from_static(b"503 Service Unavailable")))
+                                    .expect("503 response"),
+                            )
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(io), svc)
+                        .await;
+                });
+            }
+        });
+        (port, hits, task)
+    }
+
+    if !mm_shm_dev_writable() {
+        return;
+    }
+
+    // Case 1: vLLM sequential PD bare HTTP 503 on prefill retries onto healthy prefill (max_retries: 2).
+    {
+        const MODEL: &str = "vllm-bare-503-retry-shm";
+        let good_prefill_stub = HealthyVllmStub {
+            consume_shm: true,
+            shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
+        };
+        let good_decode_stub = HealthyVllmStub {
+            consume_shm: false,
+            shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (good_prefill_addr, good_prefill_srv) = serve_on_loopback(
+            Server::builder().add_service(VllmEngineServer::new(good_prefill_stub.clone())),
+        )
+        .await;
+        let (decode_addr, decode_srv) = serve_on_loopback(
+            Server::builder().add_service(VllmEngineServer::new(good_decode_stub)),
+        )
+        .await;
+
+        let make_worker =
+            |port: u16, role: WorkerType, connector: Option<&str>| -> Arc<dyn Worker> {
+                let mut b = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .bootstrap_port(Some(8998))
+                    .model(ModelCard::new(MODEL))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    });
+                if let Some(c) = connector {
+                    b = b.kv_connector(c);
+                }
+                let w = b.build();
+                w.set_status(WorkerStatus::Ready);
+                Arc::new(w)
+            };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let good_prefill = make_worker(
+            good_prefill_addr.port(),
+            WorkerType::Prefill,
+            Some(NIXL_CONNECTOR),
+        );
+        let (bad_port, bad_hits, proxy) = spawn_bare_503_proxy(Some(SwapWorker {
+            registry: Arc::clone(&registry),
+            add: good_prefill,
+        }))
+        .await;
+        registry.register(make_worker(
+            bad_port,
+            WorkerType::Prefill,
+            Some(NIXL_CONNECTOR),
+        ));
+        registry.register(make_worker(decode_addr.port(), WorkerType::Decode, None));
+
+        let payload = [4_u8, 3, 2, 1];
+        let handle = write_tokenspeed_shm_with(payload.len(), |b| {
+            b.copy_from_slice(&payload);
+            Ok(())
+        })
+        .expect("stage vllm /dev/shm");
+        let shm_path = Path::new("/dev/shm").join(&handle.name);
+        let mut panic_guard = CleanupOnPanic(Some(shm_path.clone()));
+
+        let policies = Arc::new(engine_registry());
+        stock_engine_on(&policies, "round_robin");
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let mut pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("vllm PD pipeline");
+        let mut stages = Arc::into_inner(pipeline.stages).expect("unique stages");
+        stages.request_building = Box::new(AttachShmStage {
+            inner: stages.request_building,
+            handle,
+        });
+        pipeline.stages = Arc::new(stages);
+
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        let tokenizer = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        tokenizer_registry
+            .load("tok", MODEL, "test", || async move { Ok(tokenizer) })
+            .await
+            .expect("load mock tokenizer");
+        let components = Arc::new(SharedComponents {
+            templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+            tokenizer_registry,
+            worker_registry: Arc::clone(&registry),
+            parser_resolver: utils::ParserResolver::disabled(),
+            multimodal: None,
+            tokenizer_autoload: true,
+            tokenizer_load_failures: Arc::default(),
+        });
+
+        let request: Arc<CompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL,
+                "prompt": "hello world",
+                "max_tokens": 4,
+                "n": 1,
+                "stream": false,
+            }))
+            .expect("valid completion request"),
+        );
+        let retry = RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        };
+        let response = pipeline
+            .execute_completion(
+                request,
+                None,
+                MODEL.to_owned(),
+                components,
+                None,
+                None,
+                Some(&retry),
+            )
+            .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "vLLM bare 503 retry must preserve /dev/shm so the healthy prefill reads original bytes"
+        );
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *good_prefill_stub
+                .shm_bytes_read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            vec![payload.to_vec()]
+        );
+        assert!(
+            !shm_path.exists(),
+            "healthy worker unlinked consumed segment"
+        );
+        panic_guard.0 = None;
+        proxy.abort();
+        good_prefill_srv.abort();
+        decode_srv.abort();
+    }
+
+    // Case 2: TokenSpeed regular bare HTTP 503 retries onto healthy worker (max_retries: 2)
+    // and reclaims on final abandonment (max_retries: 1).
+    for (label, max_retries, expect_ok) in [
+        ("tokenspeed bare 503 retry preserves shm", 2_u32, true),
+        (
+            "tokenspeed bare 503 final abandon reclaims shm",
+            1_u32,
+            false,
+        ),
+    ] {
+        const MODEL: &str = "ts-bare-503-retry-shm";
+        let good_stub = HealthyTokenSpeedStub {
+            shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (good_addr, good_srv) = serve_on_loopback(
+            Server::builder().add_service(TokenSpeedSchedulerServer::new(good_stub.clone())),
+        )
+        .await;
+
+        let make_worker = |port: u16| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let (bad_port, bad_hits, proxy) = spawn_bare_503_proxy(expect_ok.then(|| SwapWorker {
+            registry: Arc::clone(&registry),
+            add: make_worker(good_addr.port()),
+        }))
+        .await;
+        registry.register(make_worker(bad_port));
+
+        let payload = [9_u8, 8, 7, 6];
+        let handle = write_tokenspeed_shm_with(payload.len(), |b| {
+            b.copy_from_slice(&payload);
+            Ok(())
+        })
+        .expect("stage tokenspeed /dev/shm");
+        let shm_path = Path::new("/dev/shm").join(&handle.name);
+        let mut panic_guard = CleanupOnPanic(Some(shm_path.clone()));
+
+        let policies = Arc::new(engine_registry());
+        stock_engine_on(&policies, "round_robin");
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let mut pipeline = RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("tokenspeed regular pipeline");
+        let mut stages = Arc::into_inner(pipeline.stages).expect("unique stages");
+        stages.request_building = Box::new(AttachShmStage {
+            inner: stages.request_building,
+            handle,
+        });
+        pipeline.stages = Arc::new(stages);
+
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        let tokenizer = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        tokenizer_registry
+            .load("tok", MODEL, "test", || async move { Ok(tokenizer) })
+            .await
+            .expect("load mock tokenizer");
+        let components = Arc::new(SharedComponents {
+            templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+            tokenizer_registry,
+            worker_registry: Arc::clone(&registry),
+            parser_resolver: utils::ParserResolver::disabled(),
+            multimodal: None,
+            tokenizer_autoload: true,
+            tokenizer_load_failures: Arc::default(),
+        });
+
+        let request: Arc<CompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL,
+                "prompt": "hello world",
+                "max_tokens": 4,
+                "n": 1,
+                "stream": false,
+            }))
+            .expect("valid completion request"),
+        );
+        let retry = RetryConfig {
+            max_retries,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        };
+        let response = pipeline
+            .execute_completion(
+                request,
+                None,
+                MODEL.to_owned(),
+                components,
+                None,
+                None,
+                Some(&retry),
+            )
+            .await;
+
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 1, "{label}");
+        if expect_ok {
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{label}: TokenSpeed bare 503 retry must preserve /dev/shm for healthy worker"
+            );
+            assert_eq!(
+                *good_stub
+                    .shm_bytes_read
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                vec![payload.to_vec()],
+                "{label}"
+            );
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{label}"
+            );
+        }
+        assert!(
+            !shm_path.exists(),
+            "{label}: /dev/shm must be cleaned up after completion or abandonment"
+        );
+        panic_guard.0 = None;
+        proxy.abort();
+        good_srv.abort();
+    }
+}
+
+#[tokio::test]
 async fn an_embedding_request_of_another_runtime_is_refused_by_the_dispatch_by_name() {
     use smg_grpc_client::sglang_proto;
 
