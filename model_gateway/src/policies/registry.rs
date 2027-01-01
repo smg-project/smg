@@ -295,6 +295,7 @@ impl SinglePoolHolds {
         self.enabled.store(enabled, Ordering::Release);
     }
 
+    #[must_use = "the slot stays counted until it goes to keep or release"]
     pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<ArmedSlot> {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
