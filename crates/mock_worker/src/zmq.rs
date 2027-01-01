@@ -1091,26 +1091,76 @@ pub(crate) async fn close_kv(kv: Option<kv_zmq::Bound>) {
     }
 }
 
-fn request_namespace(request: &EngineCoreRequest) -> Option<Arc<RequestNamespace>> {
+fn opaque_field<'a>(
+    entries: &'a [(OpaqueValue, OpaqueValue)],
+    key: &str,
+) -> Option<&'a OpaqueValue> {
+    entries
+        .iter()
+        .find(|(name, _)| name.as_str() == Some(key))
+        .map(|(_, value)| value)
+}
+
+fn raw_media_item(index: usize, item: &OpaqueValue) -> Result<BlockMedia, String> {
+    let entries = item
+        .as_map()
+        .ok_or_else(|| format!("raw mm_features[{index}] must be a map"))?;
+    let identifier = opaque_field(entries, "identifier")
+        .and_then(OpaqueValue::as_str)
+        .ok_or_else(|| format!("raw mm_features[{index}].identifier must be a string"))?
+        .to_string();
+    let position = opaque_field(entries, "mm_position")
+        .and_then(OpaqueValue::as_map)
+        .ok_or_else(|| format!("raw mm_features[{index}].mm_position must be a map"))?;
+    let unsigned = |field: &str| {
+        let value = opaque_field(position, field)
+            .and_then(OpaqueValue::as_u64)
+            .ok_or_else(|| {
+                format!("raw mm_features[{index}].mm_position.{field} must be an unsigned integer")
+            })?;
+        usize::try_from(value)
+            .map_err(|_| format!("raw mm_features[{index}].mm_position.{field} exceeds usize"))
+    };
+    Ok(BlockMedia {
+        identifier,
+        offset: unsigned("offset")?,
+        length: unsigned("length")?,
+    })
+}
+
+fn raw_media(features: &OpaqueValue) -> Result<Vec<BlockMedia>, String> {
+    let items = features
+        .as_array()
+        .ok_or_else(|| "raw mm_features must be an array".to_string())?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| raw_media_item(index, item))
+        .collect()
+}
+
+fn request_namespace(request: &EngineCoreRequest) -> Result<Option<Arc<RequestNamespace>>, String> {
     let lora = request.lora_request.as_ref();
-    let features = request.mm_features.as_ref();
-    let namespace = RequestNamespace {
-        lora: lora.map(|lora| AdapterNamespace {
-            id: i64::try_from(lora.lora_int_id).ok(),
-            name: lora.lora_name.clone(),
-        }),
-        media: features
-            .and_then(MmFeaturesPayload::typed)
-            .into_iter()
-            .flatten()
+    let media = match request.mm_features.as_ref() {
+        Some(MmFeaturesPayload::Typed(features)) => features
+            .iter()
             .map(|feature| BlockMedia {
                 identifier: feature.identifier.clone(),
                 offset: feature.mm_position.offset,
                 length: feature.mm_position.length,
             })
             .collect(),
+        Some(MmFeaturesPayload::Raw(features)) => raw_media(features)?,
+        None => Vec::new(),
     };
-    (namespace != RequestNamespace::default()).then(|| Arc::new(namespace))
+    let namespace = RequestNamespace {
+        lora: lora.map(|lora| AdapterNamespace {
+            id: i64::try_from(lora.lora_int_id).ok(),
+            name: lora.lora_name.clone(),
+        }),
+        media,
+    };
+    Ok((namespace != RequestNamespace::default()).then(|| Arc::new(namespace)))
 }
 
 /// Builds every rank future in a ZMQ cohort before any is spawned, sharing one private lockstep
@@ -1666,6 +1716,24 @@ async fn run_rank_until_with_kv(
             Ok(EngineInbound::Add(request)) => {
                 inflight.retain(|_, entry| !entry.handle.is_finished());
                 let request_id = request.request_id.clone();
+                let namespace = match request_namespace(&request) {
+                    Ok(namespace) => namespace,
+                    Err(message) => {
+                        let sink = admitter.admit(&request_id, None);
+                        let _ = sink.send(terminal_batch_with_error(
+                            engine_index,
+                            request_id,
+                            EngineCoreFinishReason::Error,
+                            true,
+                            wire_error(&ErrorCause {
+                                code: "validation_error".to_string(),
+                                message,
+                                retryable: false,
+                            }),
+                        ));
+                        continue;
+                    }
+                };
                 let read_at = Instant::now();
                 let is_prefill = cfg.role == Some(Role::Prefill);
                 let prefill_on_engine = is_prefill && cfg.prefill_engine && engine.is_some();
@@ -1828,7 +1896,6 @@ async fn run_rank_until_with_kv(
                     }
                 }
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
-                let namespace = request_namespace(&request);
                 let cache_salt = request.cache_salt;
                 let start = {
                     let (engine, request_id) = (engine.clone(), request_id.clone());
@@ -5299,6 +5366,35 @@ mod tests {
                 .expect("batch within 10s")
                 .expect("output loop open")
                 .expect("batch ok")
+        }
+
+        async fn probe_utility(&mut self, call_id: i64, method: &str) {
+            let (frame, payload) = VllmProtocol::encode_utility(call_id, method, &[])
+                .expect("encode utility")
+                .expect("vllm utility supported");
+            send_message(
+                &mut self.input,
+                &self.engine_id,
+                frame,
+                payload.into(),
+                Vec::new(),
+            )
+            .await
+            .expect("send utility");
+            let batch = self.recv_batch().await;
+            assert!(
+                batch.outputs.is_empty() && batch.finished_request_ids.is_empty(),
+                "{method}: unexpected request output before utility reply: outputs={:?} finished={:?}",
+                batch.outputs,
+                batch.finished_request_ids
+            );
+            let reply = batch.utility.expect("utility reply");
+            assert_eq!(reply.call_id, call_id, "{method}: mismatched call_id");
+            assert!(
+                matches!(reply.outcome, Err(ref msg) if msg.contains("no such method")),
+                "{method}: unexpected utility outcome: {:?}",
+                reply.outcome
+            );
         }
 
         async fn finish_sentinel(&mut self, id: &str, prompt: &[u32]) -> Vec<RawBatch> {
@@ -16080,7 +16176,7 @@ mod tests {
             multimodal::{MmFeatureSpec, PlaceholderRange},
         };
 
-        assert_eq!(request_namespace(&EngineCoreRequest::default()), None);
+        assert_eq!(request_namespace(&EngineCoreRequest::default()), Ok(None));
 
         let with_lora = |name: &str, id: u64| EngineCoreRequest {
             lora_request: Some(LoraRequest::new(
@@ -16099,7 +16195,9 @@ mod tests {
             ("u64max", u64::MAX, None),
         ];
         for (name, wire_id, want_id) in cases {
-            let ns = request_namespace(&with_lora(name, wire_id)).expect("namespace");
+            let ns = request_namespace(&with_lora(name, wire_id))
+                .expect("valid lora request")
+                .expect("namespace");
             assert_eq!(
                 ns.lora,
                 Some(AdapterNamespace {
@@ -16127,7 +16225,9 @@ mod tests {
             ),
             ..Default::default()
         };
-        let ns = request_namespace(&media_req).expect("media namespace");
+        let ns = request_namespace(&media_req)
+            .expect("valid typed media")
+            .expect("media namespace");
         assert_eq!(ns.lora, None);
         assert_eq!(
             ns.media,
@@ -16137,5 +16237,370 @@ mod tests {
                 length: 3,
             }]
         );
+    }
+
+    #[test]
+    fn request_namespace_reads_raw_media_and_rejects_malformed_raw() {
+        let map = |entries: Vec<(&str, OpaqueValue)>| {
+            OpaqueValue::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (OpaqueValue::from(k), v))
+                    .collect(),
+            )
+        };
+        let raw_item = |id: &str, offset: u64, length: u64| {
+            map(vec![
+                ("data", map(vec![("extra", OpaqueValue::Boolean(true))])),
+                ("modality", OpaqueValue::from("image")),
+                ("identifier", OpaqueValue::from(id)),
+                (
+                    "mm_position",
+                    map(vec![
+                        ("offset", OpaqueValue::from(offset)),
+                        ("length", OpaqueValue::from(length)),
+                    ]),
+                ),
+            ])
+        };
+
+        let raw_payload =
+            OpaqueValue::Array(vec![raw_item("raw-img", 2, 4), raw_item("raw-aud", 7, 3)]);
+        let wire = rmp_serde::to_vec_named(&raw_payload).expect("encode raw mm_features");
+        let decoded: MmFeaturesPayload =
+            rmp_serde::from_slice(&wire).expect("decode raw mm_features");
+        assert!(
+            matches!(decoded, MmFeaturesPayload::Raw(_)),
+            "untyped extra data must decode as MmFeaturesPayload::Raw"
+        );
+        let raw_req = EngineCoreRequest {
+            request_id: "raw-ok".to_string(),
+            mm_features: Some(decoded),
+            ..Default::default()
+        };
+        assert_eq!(
+            request_namespace(&raw_req),
+            Ok(Some(Arc::new(RequestNamespace {
+                lora: None,
+                media: vec![
+                    BlockMedia {
+                        identifier: "raw-img".to_string(),
+                        offset: 2,
+                        length: 4,
+                    },
+                    BlockMedia {
+                        identifier: "raw-aud".to_string(),
+                        offset: 7,
+                        length: 3,
+                    },
+                ],
+            })))
+        );
+
+        let empty_raw = EngineCoreRequest {
+            request_id: "raw-empty".to_string(),
+            mm_features: Some(MmFeaturesPayload::Raw(OpaqueValue::Array(Vec::new()))),
+            ..Default::default()
+        };
+        assert_eq!(request_namespace(&empty_raw), Ok(None));
+
+        let bad_cases = [
+            (
+                "non-array-map",
+                map(vec![("identifier", OpaqueValue::from("x"))]),
+                "raw mm_features must be an array",
+            ),
+            (
+                "non-array-nil",
+                OpaqueValue::Nil,
+                "raw mm_features must be an array",
+            ),
+            (
+                "non-map-item",
+                OpaqueValue::Array(vec![OpaqueValue::from("not-a-map")]),
+                "raw mm_features[0] must be a map",
+            ),
+            (
+                "missing-identifier",
+                OpaqueValue::Array(vec![map(vec![(
+                    "mm_position",
+                    map(vec![
+                        ("offset", OpaqueValue::from(1u64)),
+                        ("length", OpaqueValue::from(2u64)),
+                    ]),
+                )])]),
+                "raw mm_features[0].identifier must be a string",
+            ),
+            (
+                "non-string-identifier",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from(42u64)),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from(1u64)),
+                            ("length", OpaqueValue::from(2u64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].identifier must be a string",
+            ),
+            (
+                "missing-mm-position",
+                OpaqueValue::Array(vec![map(vec![("identifier", OpaqueValue::from("no-pos"))])]),
+                "raw mm_features[0].mm_position must be a map",
+            ),
+            (
+                "non-map-mm-position",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("arr-pos")),
+                    ("mm_position", OpaqueValue::Array(Vec::new())),
+                ])]),
+                "raw mm_features[0].mm_position must be a map",
+            ),
+            (
+                "missing-offset",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("no-off")),
+                    (
+                        "mm_position",
+                        map(vec![("length", OpaqueValue::from(2u64))]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.offset must be an unsigned integer",
+            ),
+            (
+                "negative-offset",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("neg-off")),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from(-1i64)),
+                            ("length", OpaqueValue::from(2u64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.offset must be an unsigned integer",
+            ),
+            (
+                "non-int-offset",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("str-off")),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from("1")),
+                            ("length", OpaqueValue::from(2u64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.offset must be an unsigned integer",
+            ),
+            (
+                "missing-length",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("no-len")),
+                    (
+                        "mm_position",
+                        map(vec![("offset", OpaqueValue::from(1u64))]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.length must be an unsigned integer",
+            ),
+            (
+                "negative-length",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("neg-len")),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from(1u64)),
+                            ("length", OpaqueValue::from(-2i64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.length must be an unsigned integer",
+            ),
+            (
+                "mixed-valid-and-malformed",
+                OpaqueValue::Array(vec![
+                    raw_item("kept", 5, 2),
+                    map(vec![
+                        ("identifier", OpaqueValue::from("no-len")),
+                        (
+                            "mm_position",
+                            map(vec![("offset", OpaqueValue::from(1u64))]),
+                        ),
+                    ]),
+                ]),
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+            ),
+        ];
+        for (tag, payload, want_err) in bad_cases {
+            let req = EngineCoreRequest {
+                request_id: tag.to_string(),
+                mm_features: Some(MmFeaturesPayload::Raw(payload)),
+                ..Default::default()
+            };
+            assert_eq!(request_namespace(&req), Err(want_err.to_string()), "{tag}");
+        }
+    }
+
+    async fn send_malformed_raw_media_add(rank: &mut RawRank, id: &str, prompt: &[u32]) {
+        let map = |entries: Vec<(&str, OpaqueValue)>| {
+            OpaqueValue::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (OpaqueValue::from(k), v))
+                    .collect(),
+            )
+        };
+        let mixed = OpaqueValue::Array(vec![
+            map(vec![
+                ("data", map(vec![("extra", OpaqueValue::Boolean(true))])),
+                ("modality", OpaqueValue::from("image")),
+                ("identifier", OpaqueValue::from("img-a")),
+                (
+                    "mm_position",
+                    map(vec![
+                        ("offset", OpaqueValue::from(2u64)),
+                        ("length", OpaqueValue::from(4u64)),
+                    ]),
+                ),
+            ]),
+            map(vec![
+                ("data", map(vec![("extra", OpaqueValue::Boolean(true))])),
+                ("modality", OpaqueValue::from("image")),
+                ("identifier", OpaqueValue::from("img-b")),
+                (
+                    "mm_position",
+                    map(vec![("offset", OpaqueValue::from(6u64))]),
+                ),
+            ]),
+        ]);
+        let req = EngineCoreRequest {
+            request_id: id.to_string(),
+            prompt_token_ids: Some(prompt.to_vec()),
+            mm_features: Some(MmFeaturesPayload::Raw(mixed)),
+            sampling_params: Some(EngineCoreSamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (payload, aux) = VllmProtocol::encode_add(&req, &rank.layout).expect("encode add");
+        send_message(
+            &mut rank.input,
+            &rank.engine_id,
+            EngineCoreRequestType::Add.to_frame(),
+            payload.into(),
+            aux,
+        )
+        .await
+        .expect("send add");
+    }
+
+    #[tokio::test]
+    async fn malformed_raw_media_add_returns_validation_error_before_engine() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        let (mut rank, engine) = start_rank(linear_cfg(true, 0.0), 4_742, None).await;
+        send_malformed_raw_media_add(&mut rank, "raw-bad", &prompt).await;
+        let batch = rank.recv_batch().await;
+        assert_eq!(batch.outputs.len(), 1);
+        let out = &batch.outputs[0];
+        assert_eq!(out.request_id.as_str(), "raw-bad");
+        assert!(out.new_token_ids.is_empty());
+        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Error));
+        assert_eq!(batch.finished_request_ids, vec!["raw-bad"]);
+        assert_eq!(
+            out.error.as_deref(),
+            Some(&want_request_error(
+                "validation_error",
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+                false,
+            ))
+        );
+        assert!(out.prefill_stats.is_none());
+        assert!(out.events.is_none());
+        assert_eq!(engine.load().num_cached_blocks, 0);
+        assert_eq!(engine.load().num_kv_batches, 0);
+
+        let ok = run_req(&mut rank, "raw-after-bad", &prompt, 1).await;
+        assert!(ok
+            .iter()
+            .all(|b| b.outputs.iter().all(|o| o.error.is_none())));
+        assert_eq!(engine.load().num_cached_blocks, 1);
+        assert_eq!(engine.load().num_kv_batches, 1);
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_cancels_queued_malformed_raw_media_validation_error_under_step_ms() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        let step_cfg = |step_ms: u64| {
+            let mut cfg = linear_cfg(true, 0.0);
+            cfg.zmq_step_ms = step_ms;
+            cfg
+        };
+
+        let (mut rank, engine) = start_rank(step_cfg(60_000), 4_743, None).await;
+        let name = "zmq:4743";
+        send_malformed_raw_media_add(&mut rank, "raw-bad-abort", &prompt).await;
+        rank.probe_utility(1, "probe_raw_bad_queued").await;
+        assert_eq!(
+            rank_output_counts(name).expect("counts").read(),
+            (0, 0),
+            "malformed raw abort: queued rejection must not push before step"
+        );
+        rank.abort(&["raw-bad-abort"]).await;
+        rank.probe_utility(2, "probe_raw_bad_aborted").await;
+        assert_eq!(
+            rank_output_counts(name).expect("counts").read(),
+            (0, 0),
+            "malformed raw abort: aborted rejection must push zero outputs"
+        );
+        assert_eq!(engine.load().num_cached_blocks, 0);
+        assert_eq!(engine.load().num_kv_batches, 0);
+        rank.drain_shutdown().await;
+
+        let (mut retry_rank, retry_engine) = start_rank(step_cfg(1_000), 4_744, None).await;
+        send_malformed_raw_media_add(&mut retry_rank, "raw-retry", &prompt).await;
+        retry_rank.probe_utility(3, "probe_raw_retry_queued").await;
+        retry_rank.abort(&["raw-retry"]).await;
+        retry_rank.probe_utility(4, "probe_raw_retry_aborted").await;
+        let retried = retry_rank.finish_sentinel("raw-retry", &prompt).await;
+        assert_only_id(&retried, "raw-retry", "malformed raw same-id retry");
+        assert!(retried.iter().all(|b| {
+            b.finished_request_ids.is_empty()
+                && b.outputs.iter().all(|o| {
+                    o.error.is_none() && o.finish_reason != Some(EngineCoreFinishReason::Error)
+                })
+        }));
+        assert!(retried
+            .iter()
+            .any(|b| b.outputs.iter().any(|o| !o.new_token_ids.is_empty())));
+        assert_eq!(retry_engine.load().num_cached_blocks, 1);
+        assert_eq!(retry_engine.load().num_kv_batches, 1);
+
+        let (mut kept_rank, kept_engine) = start_rank(step_cfg(50), 4_745, None).await;
+        kept_rank.abort(&["raw-bad-kept"]).await;
+        send_malformed_raw_media_add(&mut kept_rank, "raw-bad-kept", &prompt).await;
+        let batch = kept_rank.recv_batch().await;
+        assert_eq!(batch.outputs.len(), 1);
+        let out = &batch.outputs[0];
+        assert_eq!(out.request_id.as_str(), "raw-bad-kept");
+        assert!(out.new_token_ids.is_empty());
+        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Error));
+        assert_eq!(batch.finished_request_ids, vec!["raw-bad-kept"]);
+        assert_eq!(
+            out.error.as_deref(),
+            Some(&want_request_error(
+                "validation_error",
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+                false,
+            ))
+        );
+        assert_eq!(kept_engine.load().num_cached_blocks, 0);
+        assert_eq!(kept_engine.load().num_kv_batches, 0);
     }
 }

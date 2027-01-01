@@ -517,9 +517,12 @@ saturating difference, and omits `prefill_stats` when it has no output tokens
 and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
 rank under `--prefill-engine true`) keys its prefix cache by the request's
 `cache_salt` as opaque bytes, by its adapter's name (`lora_request`) and by its
-typed media (`mm_features`), and stamps the salt on stored KV events; no salt
-and an empty salt share the unsalted cache, and `POST /admin/truth/{worker}`
-queries the unsalted cache with no adapter and no media.
+media (`mm_features`, typed or raw), and stamps the salt on stored KV events;
+no salt and an empty salt share the unsalted cache, and
+`POST /admin/truth/{worker}` queries the unsalted cache with no adapter and no
+media. Every ZMQ rank, including a canned rank, a scripted request, and a
+prefill rank under `--prefill-engine false`, rejects an `Add` whose raw
+`mm_features` is malformed with a `validation_error` before serving it.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -544,9 +547,10 @@ startup handshake named a `coordinator_output` without
 `data_parallel_external_lb: true`, matching vLLM's `include_finished_set` rule
 (so this repository's default frontend handshake omits the field).
 Engine-decided finishes outside a scheduler step (an `Add` refused while
-stopping, a script error on `Add`, a pre-engine `fail` status fault including a
-prefill rank's status fault with `after_tokens`, an internal `Engine::abort`, or
-a scripted `abort`) always carry `finished_requests`, matching vLLM's
+stopping, a script error on `Add`, a malformed raw `mm_features` validation
+error on `Add`, a pre-engine `fail` status fault including a prefill rank's
+status fault with `after_tokens`, an internal `Engine::abort`, or a scripted
+`abort`) always carry `finished_requests`, matching vLLM's
 `_send_finish_outputs_to_client`. A realistic ZMQ rank honors
 `POST /admin/fault/zmq:<index>/fail` for unscripted requests (see [Fault
 hooks](#fault-hooks)): `stall_ms` holds the request without blocking other
