@@ -164,6 +164,101 @@ fn a_rank_is_found_behind_one_the_table_dropped() {
 }
 
 #[test]
+fn retained_shrinks_after_downscale_and_skips_alloc_when_empty() {
+    let mut table = RankTable::default();
+    let mut rows = Vec::with_capacity(1_024);
+    for id in 1..=1_024u64 {
+        let key = (WorkerId(id), 0);
+        let row = Arc::new(RankCredit::default());
+        table.insert(key, Arc::clone(&row));
+        rows.push((key, row));
+    }
+    assert_eq!(table.slot_count(), 2_048);
+    assert_eq!(table.iter().count(), 1_024);
+
+    let empty = table.retained(|_, _| false);
+    assert!(empty.is_empty());
+    assert_eq!(empty.slot_count(), 0);
+    assert_eq!(empty.iter().count(), 0);
+    assert!(empty.get(&rows[0].0).is_none());
+
+    let still_empty = RankTable::default().retained(|_, _| true);
+    assert!(still_empty.is_empty());
+    assert_eq!(still_empty.slot_count(), 0);
+
+    for (keep, expected_slots) in [
+        (1usize, 4usize),
+        (2, 4),
+        (3, 8),
+        (4, 8),
+        (5, 16),
+        (1_024, 2_048),
+    ] {
+        let shrunk = table.retained(|(w, _), _| w.0 <= keep as u64);
+        assert_eq!(shrunk.slot_count(), expected_slots, "keep={keep}");
+        assert_eq!(shrunk.iter().count(), keep, "keep={keep}");
+        for (key, row) in &rows[..keep] {
+            let got = shrunk.get(key).expect("kept entry present");
+            assert!(Arc::ptr_eq(got, row), "keep={keep} {key:?}");
+        }
+        if keep < rows.len() {
+            assert!(shrunk.get(&rows[keep].0).is_none(), "keep={keep}");
+        }
+    }
+
+    let wrap_keys: Vec<RankKey> = (1..)
+        .map(|id| (WorkerId(id), 0))
+        .filter(|key| RankTable::start(key) & 3 == 3)
+        .take(2)
+        .collect();
+    let other_key = (WorkerId(wrap_keys[1].0 .0 + 1), 0);
+    let mut wrap_table = RankTable::default();
+    for &key in &[wrap_keys[0], wrap_keys[1], other_key] {
+        wrap_table.insert(key, Arc::new(RankCredit::default()));
+    }
+    let wrap_shrunk = wrap_table.retained(|rank, _| *rank != other_key);
+    assert_eq!(wrap_shrunk.slot_count(), 4);
+    assert!(wrap_shrunk.contains_key(&wrap_keys[0]));
+    assert!(wrap_shrunk.contains_key(&wrap_keys[1]));
+    assert!(!wrap_shrunk.contains_key(&other_key));
+
+    let credits = Credits::default();
+    for id in 1..=1_024u64 {
+        credits.entry((WorkerId(id), 0));
+    }
+    assert_eq!(credits.tally.load().slot_count(), 2_048);
+    let keep_a = credits
+        .tally
+        .load()
+        .get(&(WorkerId(1), 0))
+        .map(Arc::clone)
+        .expect("w1");
+    let keep_b = credits
+        .tally
+        .load()
+        .get(&(WorkerId(2), 0))
+        .map(Arc::clone)
+        .expect("w2");
+    credits.forget(|(w, _)| w.0 > 2, None, &|| 20);
+    {
+        let after = credits.tally.load();
+        assert_eq!(after.slot_count(), 4);
+        assert_eq!(after.iter().count(), 2);
+        assert!(Arc::ptr_eq(
+            after.get(&(WorkerId(1), 0)).expect("w1"),
+            &keep_a
+        ));
+        assert!(Arc::ptr_eq(
+            after.get(&(WorkerId(2), 0)).expect("w2"),
+            &keep_b
+        ));
+    }
+    credits.forget(|_| true, None, &|| 30);
+    assert!(credits.tally.load().is_empty());
+    assert_eq!(credits.tally.load().slot_count(), 0);
+}
+
+#[test]
 fn a_read_across_a_release_counts_no_more_unsized_dispatches_than_dispatches() {
     const HELD: u32 = 64;
     let row = RankCredit::default();
