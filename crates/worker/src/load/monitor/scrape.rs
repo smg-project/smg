@@ -2,7 +2,7 @@
 //! `0.0` and make an engine of unknown pressure look idle.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, LazyLock},
 };
 
@@ -13,7 +13,7 @@ pub(super) struct PromScrape<'a> {
 }
 
 impl<'a> PromScrape<'a> {
-    fn each_sample(text: &'a str, mut visit: impl FnMut(&'a str, &'a str)) {
+    fn each_sample(text: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>, f64)) {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -28,25 +28,29 @@ impl<'a> PromScrape<'a> {
                     None => continue,
                 },
             };
-            let name = head.split('{').next().unwrap_or(head).trim();
-            visit(name, tail);
+            let Some(value) = tail.split_whitespace().next() else {
+                continue;
+            };
+            let Ok(value) = value.parse::<f64>() else {
+                continue;
+            };
+            // A non-finite value is no sample: kept, it would pass for a present gauge,
+            // poison a sum or mean, and a NaN KV usage converts to zero (looks idle).
+            if !value.is_finite() {
+                continue;
+            }
+            let (name, labels) = match head.split_once('{') {
+                Some((name, rest)) => (name.trim(), rest.strip_suffix('}')),
+                None => (head.trim(), (!head.ends_with('}')).then_some("")),
+            };
+            visit(name, labels, value);
         }
     }
 
-    fn parse_finite(tail: &str) -> Option<f64> {
-        let value = tail.split_whitespace().next()?;
-        let value = value.parse::<f64>().ok()?;
-        // A non-finite value is no sample: kept, it would pass for a present gauge,
-        // poison a sum or mean, and a NaN KV usage converts to zero (looks idle).
-        value.is_finite().then_some(value)
-    }
-
     pub(super) fn parse(text: &'a str) -> Self {
-        let mut samples: HashMap<&'a str, (f64, usize)> = HashMap::new();
-        Self::each_sample(text, |name, tail| {
-            if let Some(value) = Self::parse_finite(tail) {
-                fold_sample(samples.entry(name).or_insert((0.0, 0)), value);
-            }
+        let mut samples = HashMap::new();
+        Self::each_sample(text, |name, _, value| {
+            fold_sample(samples.entry(name).or_insert((0.0, 0)), value);
         });
         Self { samples }
     }
@@ -72,6 +76,8 @@ impl<'a> PromScrape<'a> {
 static PREEMPTIONS_LABELS: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| [Arc::from("num_preemptions_total"), Arc::from("preemptions")]);
 
+type CounterPairs<'a> = BTreeMap<Vec<(&'a str, &'a str)>, [Option<f64>; 4]>;
+
 fn fold_sample(slot: &mut (f64, usize), value: f64) {
     slot.0 = if slot.1 == 0 { value } else { slot.0 + value };
     slot.1 += 1;
@@ -83,65 +89,104 @@ fn finite_mean((sum, count): (f64, usize)) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
-fn finite_sum((sum, count): (f64, usize)) -> Option<f64> {
-    (count > 0 && sum.is_finite()).then_some(sum)
+fn parse_labels(mut s: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    while !s.trim_start().is_empty() {
+        let (key, rest) = s.split_once('=')?;
+        let key = key.trim();
+        let rest = rest.trim_start().strip_prefix('"')?;
+        let mut esc = false;
+        let end = rest.bytes().position(|b| {
+            let done = !esc && b == b'"';
+            esc = !esc && b == b'\\';
+            done
+        })?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        out.push((key, &rest[..end]));
+        s = rest[end + 1..].trim_start();
+        if !s.is_empty() {
+            s = s.strip_prefix(',')?;
+        }
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+fn pair_ratio(counters: &CounterPairs<'_>, h: usize, q: usize) -> Option<f64> {
+    let (hits, queries, complete) = counters
+        .values()
+        .filter_map(|row| row[h].zip(row[q]))
+        .fold((0.0, 0.0, false), |(hs, qs, _), (hv, qv)| {
+            (hs + hv, qs + qv, true)
+        });
+    let valid = complete && hits.is_finite() && queries.is_finite();
+    valid.then(|| {
+        if hits > 0.0 && queries > 0.0 {
+            (hits / queries).min(1.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
-    let (mut running, mut waiting) = ((0.0, 0), (0.0, 0));
+    let (mut running, mut waiting, mut preemptions) = ((0.0, 0), (0.0, 0), (0.0, 0));
     let (mut gpu_kv, mut kv, mut hit_rate) = ((0.0, 0), (0.0, 0), (0.0, 0));
-    let (mut hits, mut queries, mut preemptions) = ((0.0, 0), (0.0, 0), (0.0, 0));
-    let (mut gpu_hits, mut gpu_queries) = ((0.0, 0), (0.0, 0));
+    let mut counters = CounterPairs::new();
 
-    PromScrape::each_sample(text, |name, tail| {
-        let slot = match name {
-            "vllm:num_requests_running" => &mut running,
-            "vllm:num_requests_waiting" => &mut waiting,
-            "vllm:gpu_cache_usage_perc" => &mut gpu_kv,
-            "vllm:kv_cache_usage_perc" => &mut kv,
-            "vllm:gpu_prefix_cache_hit_rate" => &mut hit_rate,
-            "vllm:prefix_cache_hits_total" => &mut hits,
-            "vllm:prefix_cache_queries_total" => &mut queries,
-            "vllm:gpu_prefix_cache_hits_total" => &mut gpu_hits,
-            "vllm:gpu_prefix_cache_queries_total" => &mut gpu_queries,
-            "vllm:num_preemptions_total" => &mut preemptions,
-            _ => return,
-        };
-        if let Some(value) = PromScrape::parse_finite(tail) {
-            fold_sample(slot, value);
+    PromScrape::each_sample(text, |name, labels, value| {
+        match name.strip_prefix("vllm:") {
+            Some("num_requests_running") => fold_sample(&mut running, value),
+            Some("num_requests_waiting") => fold_sample(&mut waiting, value),
+            Some("gpu_cache_usage_perc") => fold_sample(&mut gpu_kv, value),
+            Some("kv_cache_usage_perc") => fold_sample(&mut kv, value),
+            Some("gpu_prefix_cache_hit_rate") => fold_sample(&mut hit_rate, value),
+            Some("num_preemptions_total") if value >= 0.0 => {
+                fold_sample(&mut preemptions, value + 0.0);
+            }
+            Some(name) if value >= 0.0 => {
+                let idx = match name {
+                    "prefix_cache_hits_total" => 0,
+                    "prefix_cache_queries_total" => 1,
+                    "gpu_prefix_cache_hits_total" => 2,
+                    "gpu_prefix_cache_queries_total" => 3,
+                    _ => return,
+                };
+                if let Some(key) = labels.and_then(parse_labels) {
+                    let slot = &mut counters.entry(key).or_default()[idx];
+                    *slot = Some(slot.map_or(value, |sum| sum + value));
+                }
+            }
+            _ => {}
         }
     });
 
-    let (token_usage, active_token_usage) = if let Some(usage) = finite_mean(kv) {
-        (usage, (0.0..=1.0).contains(&usage).then_some(usage))
-    } else {
-        (finite_mean(gpu_kv)?, None)
+    let in_range = |u: &f64| (0.0..=1.0).contains(u);
+    let (kv, gpu_kv) = (finite_mean(kv), finite_mean(gpu_kv));
+    let (token_usage, active_token_usage) = match (kv.filter(in_range), gpu_kv.filter(in_range)) {
+        (Some(u), _) => (u, Some(u)),
+        (None, Some(u)) => (u, None),
+        (None, None) => (kv.filter(|&u| u >= 0.0).or(gpu_kv).or(kv)?, None),
     };
 
-    // Releases that emit both name pairs count each hit in both: read one pair, not their sum.
-    let (hits, queries) = if hits.1 > 0 && queries.1 > 0 {
-        (hits, queries)
-    } else {
-        (gpu_hits, gpu_queries)
-    };
-    let cache_hit_rate =
-        finite_mean(hit_rate).unwrap_or_else(|| match (finite_sum(hits), finite_sum(queries)) {
-            (Some(hits), Some(queries)) if hits > 0.0 && queries > 0.0 => (hits / queries).min(1.0),
-            _ => 0.0,
+    // Cumulative since start (V0 parity; stateless); gRPC uses a 64-sample window.
+    let cache_hit_rate = finite_mean(hit_rate)
+        .or_else(|| pair_ratio(&counters, 0, 1))
+        .or_else(|| pair_ratio(&counters, 2, 3))
+        .unwrap_or(0.0);
+
+    let mut values = Vec::new();
+    if preemptions.1 > 0 && preemptions.0.is_finite() {
+        let [name, unit] = &*PREEMPTIONS_LABELS;
+        values.push(NamedValue {
+            name: Arc::clone(name),
+            unit: Arc::clone(unit),
+            value: preemptions.0,
+            age_ms: None,
         });
-
-    let values = match finite_sum(preemptions) {
-        Some(total) if total >= 0.0 => {
-            let [name, unit] = &*PREEMPTIONS_LABELS;
-            vec![NamedValue {
-                name: Arc::clone(name),
-                unit: Arc::clone(unit),
-                value: total,
-                age_ms: None,
-            }]
-        }
-        _ => Vec::new(),
-    };
+    }
 
     Some(SchedulerLoadSnapshot {
         num_running_reqs: running.0 as i32,
@@ -615,6 +660,162 @@ vllm:prefix_cache_hits_total 900.0
         assert_eq!(second.values[0].value, 0.0);
         assert!(Arc::ptr_eq(&first.values[0].name, &second.values[0].name));
         assert!(Arc::ptr_eq(&first.values[0].unit, &second.values[0].unit));
+    }
+
+    #[test]
+    fn vllm_out_of_range_v1_kv_gauge_falls_back_to_valid_legacy_gauge() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let neg_v1 = "\
+vllm:kv_cache_usage_perc{engine=\"0\"} -0.1
+vllm:gpu_cache_usage_perc{engine=\"0\"} 0.95
+";
+        let neg_snap = vllm(neg_v1).expect("valid legacy gauge");
+        assert_eq!(neg_snap.token_usage, 0.95);
+        assert_eq!(neg_snap.active_token_usage, None);
+        let resp = single_rank(neg_snap);
+        assert_eq!(resp.effective_kv_pressure(), 0.95);
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        assert!(thresholds.is_overloaded(&resp));
+
+        let high_v1 = "\
+vllm:kv_cache_usage_perc{engine=\"0\"} 1.5
+vllm:gpu_cache_usage_perc{engine=\"0\"} 0.95
+";
+        let high_snap = vllm(high_v1).expect("valid legacy over >1 v1");
+        assert_eq!(high_snap.token_usage, 0.95);
+        assert_eq!(high_snap.active_token_usage, None);
+
+        let valid_v1 = "\
+vllm:kv_cache_usage_perc{engine=\"0\"} 0.4
+vllm:gpu_cache_usage_perc{engine=\"0\"} 0.95
+";
+        let valid_snap = vllm(valid_v1).expect("valid v1 preferred");
+        assert_eq!(valid_snap.token_usage, 0.4);
+        assert_eq!(valid_snap.active_token_usage, Some(0.4));
+
+        let both_bad = "\
+vllm:kv_cache_usage_perc{engine=\"0\"} 1.5
+vllm:gpu_cache_usage_perc{engine=\"0\"} -0.1
+";
+        let bad_snap = vllm(both_bad).expect("finite out-of-range fallback");
+        assert_eq!(bad_snap.token_usage, 1.5);
+        assert_eq!(bad_snap.active_token_usage, None);
+    }
+
+    #[test]
+    fn vllm_prefix_cache_counters_pair_by_label_set_and_fall_back_to_legacy() {
+        let mismatched_only = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{engine=\"0\"} 90
+vllm:prefix_cache_queries_total{engine=\"1\"} 100
+";
+        assert_eq!(
+            vllm(mismatched_only)
+                .expect("mismatched newer only")
+                .cache_hit_rate,
+            0.0
+        );
+
+        let mismatched_with_legacy = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{engine=\"0\"} 90
+vllm:prefix_cache_queries_total{engine=\"1\"} 100
+vllm:gpu_prefix_cache_hits_total{engine=\"0\"} 300
+vllm:gpu_prefix_cache_queries_total{engine=\"0\"} 400
+";
+        assert_eq!(
+            vllm(mismatched_with_legacy)
+                .expect("legacy fallback on incomplete newer")
+                .cache_hit_rate,
+            0.75
+        );
+
+        let mixed_ranks = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{engine=\"0\",model_name=\"m\"} 60
+vllm:prefix_cache_queries_total{model_name=\"m\", engine=\"0\"} 100
+vllm:prefix_cache_hits_total{engine=\"1\",model_name=\"m\"} 90
+vllm:prefix_cache_queries_total{engine=\"2\",model_name=\"m\"} 200
+";
+        assert_eq!(
+            vllm(mixed_ranks)
+                .expect("only complete rank pairs contribute")
+                .cache_hit_rate,
+            0.6
+        );
+
+        let neg_newer_with_legacy = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{engine=\"0\"} -10
+vllm:prefix_cache_queries_total{engine=\"0\"} 100
+vllm:gpu_prefix_cache_hits_total{engine=\"0\"} 300
+vllm:gpu_prefix_cache_queries_total{engine=\"0\"} 400
+";
+        assert_eq!(
+            vllm(neg_newer_with_legacy)
+                .expect("invalid newer counter falls back to legacy")
+                .cache_hit_rate,
+            0.75
+        );
+
+        let zero_newer_beats_legacy = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{engine=\"0\"} 0
+vllm:prefix_cache_queries_total{engine=\"0\"} 100
+vllm:gpu_prefix_cache_hits_total{engine=\"0\"} 300
+vllm:gpu_prefix_cache_queries_total{engine=\"0\"} 400
+";
+        assert_eq!(
+            vllm(zero_newer_beats_legacy)
+                .expect("complete zero newer pair stands")
+                .cache_hit_rate,
+            0.0
+        );
+
+        let empty_braces = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{} 75
+vllm:prefix_cache_queries_total 100
+";
+        assert_eq!(
+            vllm(empty_braces)
+                .expect("empty braces match unlabeled")
+                .cache_hit_rate,
+            0.75
+        );
+    }
+
+    #[test]
+    fn vllm_preemptions_reject_negative_rank_samples_before_folding() {
+        let mixed = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.2
+vllm:kv_cache_usage_perc{dp_rank=\"1\"} 0.4
+vllm:num_preemptions_total{dp_rank=\"0\"} 5.0
+vllm:num_preemptions_total{dp_rank=\"1\"} -3.0
+";
+        let mixed_snap = vllm(mixed).expect("mixed preemption ranks");
+        assert_eq!(mixed_snap.values.len(), 1);
+        assert_eq!(mixed_snap.values[0].value, 5.0);
+
+        let zero_and_neg = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.2
+vllm:num_preemptions_total{dp_rank=\"0\"} 0.0
+vllm:num_preemptions_total{dp_rank=\"1\"} -3.0
+";
+        let zero_snap = vllm(zero_and_neg).expect("zero and negative ranks");
+        assert_eq!(zero_snap.values.len(), 1);
+        assert_eq!(zero_snap.values[0].value.to_bits(), 0.0_f64.to_bits());
+
+        let all_neg = "\
+vllm:kv_cache_usage_perc 0.2
+vllm:num_preemptions_total{dp_rank=\"0\"} -2.0
+vllm:num_preemptions_total{dp_rank=\"1\"} -3.0
+";
+        assert!(vllm(all_neg).expect("all negative ranks").values.is_empty());
     }
 }
 
