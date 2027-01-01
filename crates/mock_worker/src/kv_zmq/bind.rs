@@ -275,7 +275,7 @@ mod port_leases {
         TcpListener::bind(("::", port)).is_ok()
     }
 
-    fn has_ipv6() -> bool {
+    pub(super) fn has_ipv6() -> bool {
         static HAS_IPV6: OnceLock<bool> = OnceLock::new();
         *HAS_IPV6.get_or_init(|| TcpListener::bind(("::", 0)).is_ok())
     }
@@ -822,6 +822,88 @@ mod tests {
             );
             drop(v4_leases);
         }
+    }
+
+    #[test]
+    fn alloc_non_ephemeral_port_skips_ipv4_wildcard_occupied_ports() {
+        use std::{
+            net::{TcpListener, UdpSocket},
+            sync::{atomic::AtomicU32, Mutex},
+        };
+
+        let local_leases = Mutex::new(Vec::new());
+        for blocked_offset in [0u16, 2, 3] {
+            let probe_cursor = AtomicU32::new(0);
+            let probe_leases = Mutex::new(Vec::new());
+            let candidate = port_leases::alloc_from(&probe_cursor, &probe_leases, 4);
+            let blocked = candidate + blocked_offset;
+            // Refused by 127.0.0.1/0.0.0.0 on Linux, and by the exact-match 0.0.0.0 probe on BSD/macOS.
+            let _held = TcpListener::bind(("0.0.0.0", blocked)).expect("hold 0.0.0.0 tcp port");
+            assert!(
+                !port_leases::probe_tcp_free(blocked, false),
+                "IPv4 probe must reject 0.0.0.0-bound port {blocked}"
+            );
+            drop(probe_leases);
+            let cursor = AtomicU32::new(u32::from(candidate - port_leases::BASE));
+            let got = port_leases::alloc_from(&cursor, &local_leases, 4);
+            assert!(
+                !(got..got + 4).contains(&blocked),
+                "allocated span {got}..{} overlapped 0.0.0.0-bound port {blocked} (offset {blocked_offset})",
+                got + 4
+            );
+            for d in 0..4u16 {
+                assert_eq!(
+                    UdpSocket::bind(("127.0.0.1", got + d))
+                        .expect_err("returned span after 0.0.0.0 skip must be fully leased")
+                        .kind(),
+                    std::io::ErrorKind::AddrInUse
+                );
+            }
+        }
+        drop(local_leases);
+    }
+
+    #[test]
+    fn alloc_non_ephemeral_port_skips_ipv6_wildcard_occupied_ports() {
+        use std::{
+            net::{TcpListener, UdpSocket},
+            sync::{atomic::AtomicU32, Mutex},
+        };
+
+        if !port_leases::has_ipv6() {
+            return;
+        }
+
+        let local_leases = Mutex::new(Vec::new());
+        for blocked_offset in [0u16, 2, 3] {
+            let probe_cursor = AtomicU32::new(0);
+            let probe_leases = Mutex::new(Vec::new());
+            let candidate = port_leases::alloc_from(&probe_cursor, &probe_leases, 4);
+            let blocked = candidate + blocked_offset;
+            // Refused by 127.0.0.1/::1/:: on Linux, and by the exact-match [::] probe on BSD/macOS.
+            let _held = TcpListener::bind(("::", blocked)).expect("hold [::] tcp port");
+            assert!(
+                !port_leases::probe_tcp_free(blocked, true),
+                "IPv6 probe must reject [::]-bound port {blocked}"
+            );
+            drop(probe_leases);
+            let cursor = AtomicU32::new(u32::from(candidate - port_leases::BASE));
+            let got = port_leases::alloc_from(&cursor, &local_leases, 4);
+            assert!(
+                !(got..got + 4).contains(&blocked),
+                "allocated span {got}..{} overlapped [::]-bound port {blocked} (offset {blocked_offset})",
+                got + 4
+            );
+            for d in 0..4u16 {
+                assert_eq!(
+                    UdpSocket::bind(("127.0.0.1", got + d))
+                        .expect_err("returned span after [::] skip must be fully leased")
+                        .kind(),
+                    std::io::ErrorKind::AddrInUse
+                );
+            }
+        }
+        drop(local_leases);
     }
 
     #[test]
