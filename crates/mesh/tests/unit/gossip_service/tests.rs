@@ -1,20 +1,35 @@
 //! Mesh nodes run on a current-thread runtime under a thread-local Prometheus recorder, so every
 //! node task records into it.
 
-use std::{future::Future, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    net::SocketAddr,
+    sync::{mpsc as std_mpsc, Arc},
+    thread,
+    time::Duration,
+};
 
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use tokio::sync::mpsc;
+use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
+use parking_lot::Mutex;
+use tokio::{
+    runtime::Builder as RuntimeBuilder,
+    sync::{mpsc, oneshot},
+};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use crate::{
+    kv::CrdtNamespace,
     service::gossip::{gossip_client::GossipClient, StreamMessage},
     tests::test_utils::{bind_node, wait_for},
     transport::sync_stream::build_heartbeat,
-    MeshServerBuilder, MeshServerHandler,
+    MergeStrategy, MeshServerBuilder, MeshServerHandler,
 };
 
 const PEER_GAUGE: &str = "router_mesh_peer_connections";
+const PEER_RECONNECTS_COUNTER: &str = "router_mesh_peer_reconnects_total";
+const SYNC_ROUND_HISTOGRAM: &str = "router_mesh_sync_round_duration_seconds";
 
 fn metrics_of<F, Fut>(scenario: F) -> String
 where
@@ -550,6 +565,247 @@ fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
             );
         }
     }
+}
+
+struct DescribedSeriesRecorder {
+    inner: PrometheusRecorder,
+    described: Mutex<BTreeSet<String>>,
+}
+
+impl DescribedSeriesRecorder {
+    fn new() -> Self {
+        Self {
+            inner: PrometheusBuilder::new().build_recorder(),
+            described: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn handle(&self) -> PrometheusHandle {
+        self.inner.handle()
+    }
+
+    fn described_mesh_series(&self) -> Vec<String> {
+        self.described.lock().iter().cloned().collect()
+    }
+
+    fn record_description(&self, key: &KeyName) {
+        if key.as_str().starts_with("router_mesh_") {
+            self.described.lock().insert(key.as_str().to_owned());
+        }
+    }
+}
+
+impl Recorder for DescribedSeriesRecorder {
+    fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+        self.record_description(&key);
+        self.inner.describe_counter(key, unit, description);
+    }
+
+    fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+        self.record_description(&key);
+        self.inner.describe_gauge(key, unit, description);
+    }
+
+    fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+        self.record_description(&key);
+        self.inner.describe_histogram(key, unit, description);
+    }
+
+    fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
+        self.inner.register_counter(key, metadata)
+    }
+
+    fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
+        self.inner.register_gauge(key, metadata)
+    }
+
+    fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
+        self.inner.register_histogram(key, metadata)
+    }
+}
+
+fn series_moved(rendered: &str, series: &str) -> bool {
+    rendered.lines().any(|line| {
+        if line.starts_with('#') {
+            return false;
+        }
+        let Some(rest) = line.strip_prefix(series) else {
+            return false;
+        };
+        let suffix_matches = rest.starts_with('{')
+            || rest.starts_with(' ')
+            || rest.starts_with("_count{")
+            || rest.starts_with("_count ")
+            || rest.starts_with("_sum{")
+            || rest.starts_with("_sum ");
+        if !suffix_matches {
+            return false;
+        }
+        line.split_whitespace()
+            .last()
+            .and_then(|value| value.parse::<f64>().ok())
+            .is_some_and(|value| value != 0.0 && value.is_finite())
+    })
+}
+
+async fn crdt_node(
+    name: &str,
+    init_peers: Vec<SocketAddr>,
+) -> (SocketAddr, MeshServerHandler, Arc<CrdtNamespace>) {
+    let (listener, addr) = bind_node().await;
+    let (server, handler) =
+        MeshServerBuilder::new(name.to_string(), addr, addr, init_peers).build();
+    let ns = handler
+        .mesh_kv()
+        .configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test node runs until the runtime is dropped or shut down"
+    )]
+    tokio::spawn(async move {
+        if let Err(e) = server.start_with_listener(listener).await {
+            tracing::error!("Mesh node failed: {e}");
+        }
+    });
+    (addr, handler, ns)
+}
+
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "prints the machine-readable RESULT line when run with --nocapture"
+)]
+fn every_series_moves() {
+    let recorder = DescribedSeriesRecorder::new();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, crate::init_mesh_metrics);
+
+    let (addr_tx, addr_rx) = std_mpsc::sync_channel::<SocketAddr>(1);
+    let (a_synced_tx, a_synced_rx) = oneshot::channel::<()>();
+    let (stop_a_tx, stop_a_rx) = oneshot::channel::<()>();
+    let (a_stopped_tx, a_stopped_rx) = oneshot::channel::<()>();
+
+    // Run each member on its own current-thread runtime so dropping A's runtime closes its
+    // sync_stream tasks while B continues serving and records the reconnect counter.
+    let (while_open, after_close) = thread::scope(|scope| {
+        let recorder_a = &recorder;
+        let thread_a = scope.spawn(move || {
+            let Ok(addr_b) = addr_rx.recv() else {
+                return;
+            };
+            metrics::with_local_recorder(recorder_a, || {
+                let rt_a = RuntimeBuilder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("node A runtime");
+                rt_a.block_on(async move {
+                    let (_addr_a, handler_a, ns_a) = crdt_node("A", vec![addr_b]).await;
+                    ns_a.put("worker:from-a", b"from-a".to_vec());
+                    wait_for(
+                        || ns_a.get("worker:from-b").as_deref() == Some(b"from-b".as_slice()),
+                        Duration::from_secs(20),
+                        "node A receives node B's CRDT batch",
+                    )
+                    .await;
+                    let _ = a_synced_tx.send(());
+                    let _ = stop_a_rx.await;
+                    handler_a.shutdown();
+                });
+            });
+            let _ = a_stopped_tx.send(());
+        });
+
+        let snapshots = metrics::with_local_recorder(&recorder, || {
+            let rt_b = RuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("node B runtime");
+            rt_b.block_on(async move {
+                let (addr_b, handler_b, ns_b) = crdt_node("B", Vec::new()).await;
+                ns_b.put("worker:from-b", b"from-b".to_vec());
+                addr_tx.send(addr_b).expect("send node B's listen address");
+
+                wait_for(
+                    || {
+                        let snap = handle.render();
+                        ns_b.get("worker:from-a").as_deref() == Some(b"from-a".as_slice())
+                            && peer_gauge_lines(&snap)
+                                .iter()
+                                .any(|line| line.contains("peer=\"A\"") && line.ends_with(" 1"))
+                            && series_moved(&snap, SYNC_ROUND_HISTOGRAM)
+                    },
+                    Duration::from_secs(20),
+                    "node B converges on A's CRDT batch and live mesh metrics move",
+                )
+                .await;
+                tokio::time::timeout(Duration::from_secs(20), a_synced_rx)
+                    .await
+                    .expect("node A converges on B's CRDT batch within timeout")
+                    .expect("node A reported CRDT convergence");
+                let while_open = handle.render();
+
+                stop_a_tx.send(()).expect("signal node A to stop");
+                tokio::time::timeout(Duration::from_secs(10), a_stopped_rx)
+                    .await
+                    .expect("node A runtime drops within timeout")
+                    .expect("node A reported runtime drop");
+
+                wait_for(
+                    || {
+                        let snap = handle.render();
+                        series_moved(&snap, PEER_RECONNECTS_COUNTER)
+                            && peer_gauge_lines(&snap)
+                                .iter()
+                                .any(|line| line.contains("peer=\"A\"") && line.ends_with(" 0"))
+                    },
+                    Duration::from_secs(20),
+                    "node B records the closed sync stream in router_mesh_peer_reconnects_total",
+                )
+                .await;
+                let after_close = handle.render();
+                handler_b.shutdown();
+                (while_open, after_close)
+            })
+        });
+
+        thread_a.join().expect("node A thread exited cleanly");
+        snapshots
+    });
+
+    let described = recorder.described_mesh_series();
+    assert!(
+        !described.is_empty(),
+        "init_mesh_metrics must describe at least one router_mesh_* series"
+    );
+
+    let mut never_moving = Vec::new();
+    for series in &described {
+        if !series_moved(&while_open, series) && !series_moved(&after_close, series) {
+            never_moving.push(series.as_str());
+        }
+    }
+
+    for live in [PEER_GAUGE, PEER_RECONNECTS_COUNTER, SYNC_ROUND_HISTOGRAM] {
+        assert!(
+            described.iter().any(|series| series == live),
+            "expected {live} to be described by init_mesh_metrics: {described:?}"
+        );
+        assert!(
+            !never_moving.contains(&live),
+            "live mesh series {live} did not move\nwhile_open:\n{while_open}\nafter_close:\n{after_close}"
+        );
+    }
+
+    let never_moving_list = if never_moving.is_empty() {
+        "none".to_string()
+    } else {
+        never_moving.join(",")
+    };
+    println!(
+        "RESULT metric=mesh_series_never_moving value={} unit=series described={} never_moving={never_moving_list}",
+        never_moving.len(),
+        described.len()
+    );
 }
 
 #[path = "membership_rule.rs"]
