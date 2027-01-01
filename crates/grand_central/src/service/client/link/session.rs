@@ -1310,7 +1310,7 @@ impl Shared {
             Answer::Decision(decision, _) => open.pending.get_key_value(id).and_then(|(req, w)| {
                 let mut held = Held::of(decision, req)?;
                 if let Some(own) = &mut held.1 {
-                    own.mirror = w.mirror;
+                    own.mirror = w.mirror && own.single();
                 }
                 Some(held)
             }),

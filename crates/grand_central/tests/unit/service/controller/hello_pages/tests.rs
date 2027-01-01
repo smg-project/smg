@@ -851,8 +851,11 @@ fn chosen_single_mirror_validates_term_and_rejects_live_mirror_conflict() {
 
     let conflict_live = page(vec![single(id), mirror.clone()], true);
     assert_eq!(
-        refused(counted(2, 0).page(&conflict_live)).0,
-        Code::InvalidArgument
+        refused(counted(2, 0).page(&conflict_live)),
+        (
+            Code::InvalidArgument,
+            format!("HelloPage.leases[].chosen of the lease {id} is stated both true and false")
+        )
     );
 
     let conflict_pair = page(vec![mirror.clone(), sided(id, proto::Side::Decode)], true);
@@ -946,7 +949,7 @@ fn mirror_hello_restore_reconciles_same_leader_preserves_mirror_on_new_leader_an
     // (a) Same-leader lost Dispatched: reconcile both Issued on file and post-5s remembered mirror.
     let store = MemoryStore::new();
     MemoryStore::set_term(&store, 1);
-    let _ = store
+    let forgotten = store
         .issue_decided(make_record(0, shadow_w, true), |_| ())
         .expect("issue mirror 1");
     let remembered_mirror = store
@@ -982,107 +985,55 @@ fn mirror_hello_restore_reconciles_same_leader_preserves_mirror_on_new_leader_an
         assert!(!rec.picked.restored(), "same-leader pick is not synthetic");
     }
 
-    // (b) Live/mirror mismatch: forged mirror assertion never keeps live lease alive or resurrects it.
-    let live_lease = store
-        .issue_decided(make_record(0, live_w, false), |_| ())
-        .expect("issue live");
-    store.hand(
-        &hand,
-        live_lease.id,
-        Said::Dispatched(
-            Dispatch {
-                target_index: 0,
-                side: Side::Single,
-                ..Dispatch::default()
-            },
-            reconnect,
-        ),
-    );
-    assert!(matches!(
-        store.get(gw, live_lease.id).expect("live").state,
-        LeaseState::Dispatched { .. }
-    ));
-
-    let mut mismatch_pages = counted(1, 0);
-    mismatch_pages
-        .page(&page(
-            vec![mirror_said(live_lease.id.0, live_w, true)],
-            true,
-        ))
-        .expect("forged mirror reads");
-    release_unlisted(&store, &hand, &mut mismatch_pages, true, || false);
-    let kept: u32 = mismatch_pages
+    // (b) One page lists three dispatched leases as the other kind, a waiting live lease as a copy,
+    // a remembered copy as live, and a live lease whose Dispatched was lost: the last alone restores.
+    let issue = |worker, mirror| {
+        let issued = store.issue_decided(make_record(0, worker, mirror), |_| ());
+        issued.expect("issued")
+    };
+    let dispatched = |lease: &Lease| {
+        let sent = Dispatch {
+            side: Side::Single,
+            ..Dispatch::default()
+        };
+        store.hand(&hand, lease.id, Said::Dispatched(sent, reconnect));
+    };
+    let live = [issue(live_w, false), issue(live_w, false)];
+    let copy = issue(shadow_w, true);
+    live.iter().chain([&copy]).for_each(dispatched);
+    let (waiting, lost) = (issue(live_w, false), issue(live_w, false));
+    let live_said = |id: u64, worker: WorkerId| proto::LeaseAssertion {
+        worker_id: worker.0,
+        dp_rank: 1,
+        dispatched: true,
+        ..single(id)
+    };
+    let said = vec![
+        mirror_said(live[0].id.0, live_w, true),
+        mirror_said(live[1].id.0, live_w, true),
+        live_said(copy.id.0, shadow_w),
+        mirror_said(waiting.id.0, live_w, true),
+        live_said(forgotten.id.0, shadow_w),
+        live_said(lost.id.0, live_w),
+    ];
+    let mut mismatched = counted(6, 0);
+    mismatched.page(&page(said, true)).expect("the page reads");
+    let released = release_unlisted(&store, &hand, &mut mismatched, true, || false);
+    assert_eq!(released, 3, "the three dispatched leases of the other kind");
+    let restored: u32 = mismatched
         .steps()
         .map(|step| restore(&store, &hand, listed, step, reconnect))
         .sum();
-    assert_eq!(kept, 0, "forged mirror for live ID must not restore");
-    assert!(
-        store.get(gw, live_lease.id).is_none(),
-        "live lease omitted as live must expire even if listed as mirror"
-    );
-
-    // Reverse mismatch: forged live assertion naming a dispatched mirror expires it without
-    // resurrecting it as live, and a mirror assertion for a waiting live lease is refused.
-    let dispatched_mirror = store
-        .issue_decided(make_record(0, shadow_w, true), |_| ())
-        .expect("issue mirror for reverse mismatch");
-    store.hand(
-        &hand,
-        dispatched_mirror.id,
-        Said::Dispatched(
-            Dispatch {
-                target_index: 0,
-                side: Side::Single,
-                ..Dispatch::default()
-            },
-            reconnect,
-        ),
-    );
-    assert!(matches!(
-        store.get(gw, dispatched_mirror.id).expect("mirror").state,
-        LeaseState::Dispatched { .. }
-    ));
-    let mut forged_live_pages = counted(1, 0);
-    let mut forged_live = single(dispatched_mirror.id.0);
-    (
-        forged_live.worker_id,
-        forged_live.dp_rank,
-        forged_live.dispatched,
-    ) = (shadow_w.0, 1, true);
-    forged_live_pages
-        .page(&page(vec![forged_live], true))
-        .expect("forged live reads");
-    release_unlisted(&store, &hand, &mut forged_live_pages, true, || false);
-    let resurrected: u32 = forged_live_pages
-        .steps()
-        .map(|step| restore(&store, &hand, listed, step, reconnect))
-        .sum();
-    assert_eq!(resurrected, 0, "forged live for mirror ID must not restore");
-    assert!(store.get(gw, dispatched_mirror.id).is_none());
-
-    let waiting_live = store
-        .issue_decided(make_record(0, live_w, false), |_| ())
-        .expect("issue waiting live");
-    let mut waiting_mismatch = counted(1, 0);
-    waiting_mismatch
-        .page(&page(
-            vec![mirror_said(waiting_live.id.0, live_w, true)],
-            true,
-        ))
-        .expect("waiting mismatch reads");
-    let waiting_kept: u32 = waiting_mismatch
-        .steps()
-        .map(|step| restore(&store, &hand, listed, step, reconnect))
-        .sum();
-    assert_eq!(
-        waiting_kept, 0,
-        "mirror assertion must not dispatch waiting live lease"
-    );
-    assert!(store
-        .get(gw, waiting_live.id)
-        .expect("waiting live stays")
-        .state
-        .is_issued());
+    assert_eq!(restored, 1, "the live lease whose Dispatched was lost");
+    for gone in [live[0].id, live[1].id, copy.id, forgotten.id] {
+        assert!(store.get(gw, gone).is_none(), "{gone:?} is not restored");
+    }
+    let waits = store
+        .get(gw, waiting.id)
+        .expect("the waiting live lease stays");
+    assert!(waits.state.is_issued(), "{waits:?}");
+    let sent = store.get(gw, lost.id).expect("restored");
+    assert!(matches!(sent.state, LeaseState::Dispatched { .. }) && !sent.picked.is_mirror());
 
     // (c) New leader failover: restores mirror lease with PickRecord::MIRROR | RESTORED and Session::NONE.
     let new_leader = MemoryStore::new();

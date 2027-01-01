@@ -249,10 +249,10 @@ message Hello {
   // that waits for its dispatch is left to its deadline. Where a page
   // lists a side of a pair, or the Hello says it, each dispatched side of
   // the gateway's pairs that no page lists is released so too, the side
-  // alone: a gateway that says it lists each pair it holds. Where the Hello
-  // says it behind pages, the controller also drops each ticket of the
-  // gateway ahead of releasing unlisted sides. Where neither
-  // is so, a pair's lease stays. A Hello with no page that says it on
+  // alone: a gateway that says it lists each pair it holds. Where neither
+  // is so, a pair's lease stays. Where the Hello says it behind pages, the
+  // controller also drops each ticket of the gateway ahead of releasing
+  // unlisted sides. A Hello with no page that says it on
   // protocol 3, and counts neither a lease nor a pin, restores nothing
   // and lets go what the controller holds of the gateway. It drops each
   // ticket of the gateway, and then releases each dispatched side of the
@@ -357,17 +357,19 @@ message HelloPage {
 // A pair's lease is stated a side a message, under one `lease.id`: the two
 // are joined whatever their pages and their order.
 //
-// A controller of this build restores a single's lease (live or copy) and a
-// pair's prefill and decode sides under a controller's id, each on a worker
-// it lists at `dp_rank`. An encode's lease and a lease under a local id are
-// read and not restored. A single stated `chosen` names a copy's lease
-// (`DecideRequest.mirror`): it is restored as a copy with no session key,
-// and reconciled only against copy leases (never against live leases). The
+// A controller of this build restores a single's lease and a pair's prefill
+// and decode sides under a controller's id, each on a worker it lists at
+// `dp_rank`. An encode's lease and a lease under a local id are read and
+// not restored. The
 // restored side keeps `lease.id`, `lease.kind`, `lease.session_key`,
 // `lease.tokens` and `request_id`. Its pick is the one target `worker_id`
 // and `dp_rank` name, held as the pick's first: `lease.target_index` is not
 // read. It stands under the spec in force at the restore:
 // `lease.generation` and `lease.dispatch_ttl_ms` are not read.
+// A single stated `chosen` is a copy's lease (`DecideRequest.mirror`): it is
+// restored as a copy and keeps no session key. A lease the controller holds
+// as the other kind, copy or live, is released as expired where it was
+// dispatched, and otherwise is not restored.
 //
 // The worker a message names is the one the controller lists under
 // `worker_id`. Where it lists none under that id, it is the worker whose

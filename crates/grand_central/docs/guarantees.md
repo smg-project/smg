@@ -696,6 +696,12 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - Behind pages with `resume`, the controller also drops each ticket it holds of that gateway ahead of releasing unlisted sides.
 
+- A single listed `chosen` is a copy's lease (`DecideRequest.mirror`), and one listed otherwise a live lease.
+  A lease the controller holds as the other kind is not restored.
+
+- Where such a lease was dispatched it is released as expired, and where it waits it is left to its five seconds.
+  The controller warns once for the `Hello`, naming the gateway and how many it so released.
+
 - On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
@@ -739,7 +745,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Where the controller remembers that decode as ended, the page restores nothing.
 
 - An id listed as a single's lease and as a pair's side ends the stream with `INVALID_ARGUMENT` at the last page.
-  So does a pair whose two sides state two kinds.
+  So does an id listed as a single both `chosen` and not, and a pair whose two sides state two kinds.
 
 - A page states no canary, and no revision of a prefill worker's row.
   So a pair that the controller neither holds nor remembers takes no second decode.

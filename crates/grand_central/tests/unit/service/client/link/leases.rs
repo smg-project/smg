@@ -1072,33 +1072,24 @@ async fn a_mirror_lease_is_listed_chosen_without_live_pins_and_survives_unread_c
         vec![(41, 70, 1)],
         "mirror dispatch must never write a live session pin"
     );
-    let mirror = listed
-        .iter()
-        .find(|a| a.lease.as_ref().is_some_and(|l| l.id == 8))
-        .expect("mirror lease listed");
-    assert!(mirror.chosen, "mirror lease must be listed chosen");
-    assert!(mirror.dispatched, "mirror dispatch state must be preserved");
-    assert_eq!((mirror.worker_id, mirror.dp_rank), (81, 1));
-    assert_eq!(
-        mirror.lease.as_ref().expect("lease").session_key,
-        0,
-        "mirror lease must state session_key 0"
-    );
+    let mirror_listed = |listed: &[LeaseAssertion], when: &str| {
+        let lease_8 = |a: &&LeaseAssertion| a.lease.as_ref().is_some_and(|l| l.id == 8);
+        let copy = listed.iter().find(lease_8);
+        let copy = copy.unwrap_or_else(|| panic!("{when}: the copy's lease is listed"));
+        assert!(copy.chosen && copy.dispatched, "{when}: {copy:?}");
+        assert_eq!((copy.worker_id, copy.dp_rank), (81, 1), "{when}");
+        let key = copy.lease.as_ref().map(|lease| lease.session_key);
+        assert_eq!(key, Some(0), "{when}: a copy states no session key");
+    };
+    mirror_listed(&listed, "dispatched");
 
-    // Queue mirror Completed while session is open, then close BEFORE transport consumes it.
+    // The copy's end is queued and its session closes before the transport reads it.
     link.queue_frame(completed(8));
     peer.end_session().await;
     drop(peer);
+    mirror_listed(&paged(&link, 4).1, "behind the first hand-back");
 
-    let (_, after_hand_back, _) = paged(&link, 4);
-    assert!(
-        after_hand_back
-            .iter()
-            .any(|a| a.lease.as_ref().is_some_and(|l| l.id == 8) && a.chosen),
-        "unread mirror Completed in hand_back must keep mirror listed across Welcome"
-    );
-
-    // Reconnect replays Completed behind Welcome; once transport consumes it, HelloPage omits it.
+    // The next session's start queues the replay behind its Welcome, and the hold rides with it.
     let mut next = Peer::session(
         link.clone(),
         Endpoint::from_static(NOWHERE),
@@ -1107,14 +1098,19 @@ async fn a_mirror_lease_is_listed_chosen_without_live_pins_and_survives_unread_c
             ..welcome(8, GRACE)
         },
     );
-    assert_eq!(opened_with(&mut next).await, (2, 2));
-    let replayed = within(next.reports.next()).await.expect("replayed end");
-    assert_eq!(replayed.frame, Some(completed(8)));
-    let (_, after_consume, _) = paged(&link, 4);
-    assert!(
-        !after_consume
-            .iter()
-            .any(|a| a.lease.as_ref().is_some_and(|l| l.id == 8)),
-        "consumed mirror Completed must leave HelloPage"
+    assert_eq!(
+        said(&link, 4).0,
+        1,
+        "the queued replay holds the copy's lease"
     );
+    assert_eq!(opened_with(&mut next).await, (2, 2));
+    next.end_session().await;
+    mirror_listed(&paged(&link, 4).1, "behind the second hand-back");
+
+    // A full line drops the copy's end, and its hold with it.
+    for lease in (100..).take(LINE) {
+        link.queue_frame(gone(lease));
+    }
+    assert_eq!(link.frames_dropped(), 1);
+    assert_eq!(said(&link, 4).0, 1, "the dropped end took the copy's lease");
 }

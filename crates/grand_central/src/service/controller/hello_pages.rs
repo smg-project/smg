@@ -342,12 +342,13 @@ fn joined(sides: &[Asserted]) -> Result<(), Status> {
         };
         let single = |side: &Asserted| side.lease.side == Side::Single;
         if lease.len() > 1 && lease.iter().any(single) {
-            let why = if lease.iter().all(single) {
-                "is stated both chosen and not"
-            } else {
-                "names a single's lease and a pair's side"
-            };
-            return Err(wrong("side", why));
+            if lease.iter().all(single) {
+                let id = lease.first().map_or(0, |side| side.lease.id.0);
+                return Err(Status::invalid_argument(format!(
+                    "{PAGE_NAMED}.leases[].chosen of the lease {id} is stated both true and false"
+                )));
+            }
+            return Err(wrong("side", "names a single's lease and a pair's side"));
         }
         if let [prefill, decode] = lease {
             if prefill.lease.kind != decode.lease.kind {
@@ -474,14 +475,16 @@ fn stated(
 }
 
 /// A side that waits is left to its deadline, so an answer in flight while the gateway listed its
-/// leases is not ended; call this ahead of the restore.
+/// leases is not ended; call this ahead of the restore. With `states_all` the gateway's tickets
+/// leave first, as in [`release_held`]. An id listed as the other kind, copy or live, is released
+/// and taken out of `pages`, so no restore lays it: the answer counts such ids.
 pub(crate) fn release_unlisted(
     store: &MemoryStore,
     hand: &Hand,
     pages: &mut Pages,
     states_all: bool,
     replaced: impl Fn() -> bool,
-) {
+) -> usize {
     if states_all {
         store.with_snapshot(|world| world.front().let_go_unless(hand.gateway(), &replaced));
     }
@@ -492,7 +495,7 @@ pub(crate) fn release_unlisted(
             continue;
         }
         if replaced() {
-            return;
+            break;
         }
         if pages.lists(lease, None, !mirror) {
             mismatched.push(lease.0);
@@ -501,10 +504,12 @@ pub(crate) fn release_unlisted(
     }
     if !mismatched.is_empty() {
         mismatched.sort_unstable();
+        mismatched.dedup();
         pages
             .sides
             .retain(|side| mismatched.binary_search(&side.lease.id.0).is_err());
     }
+    mismatched.len()
 }
 
 pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {

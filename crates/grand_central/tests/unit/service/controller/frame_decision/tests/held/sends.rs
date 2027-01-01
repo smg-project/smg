@@ -597,6 +597,31 @@ fn a_hello_that_lists_no_such_lease_ends_its_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "the listed lease's send");
 }
 
+/// A link that holds a ticket pages its leases without `resume`: its tickets must stand.
+#[test]
+fn a_paged_hello_lets_the_gateways_tickets_go_only_where_it_states_all() {
+    for states_all in [false, true] {
+        let bed = holding();
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let listed = [1, 2].map(|id| proto::LeaseAssertion {
+            dispatched: true,
+            ..single(in_flight(&bed, &hand, id).id.0)
+        });
+        let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+        let mut pages = counted(2, 0);
+        pages
+            .page(&page(listed.to_vec(), true))
+            .expect("the page reads");
+
+        release_unlisted(store, &hand, &mut pages, states_all, || false);
+        assert_eq!(store.live(GATEWAY), 2, "both listed leases stand");
+        let held = read_row(store, r#"smg_policy_admission_held{admission="batch"}"#);
+        let stands = if states_all { "0" } else { "1" };
+        assert_eq!(held, stands, "ticket {ticket}, states all: {states_all}");
+    }
+}
+
 /// `OWN` marks a local placement. The gateway reported no send for it to the controller.
 #[test]
 fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
