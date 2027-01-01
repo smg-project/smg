@@ -294,6 +294,19 @@ impl Peer {
         self.answer_beside(id, term, answer, None);
     }
 
+    pub(crate) fn answer_id(&self, request_id: Vec<u8>, term: u64, answer: decide_answer::Answer) {
+        self.decide
+            .as_ref()
+            .expect("the decide stream is open")
+            .send(Ok(DecideAnswer {
+                request_id,
+                term,
+                answer: Some(answer),
+                encode: None,
+            }))
+            .expect("the decide reader takes the frame");
+    }
+
     pub(crate) fn answer_beside(
         &self,
         id: u8,
@@ -982,7 +995,7 @@ async fn a_mirror_ask_is_refused_unsent_below_protocol_four_and_out_of_range() {
         assert!(peer.link.stands() && peer.link.ended().is_none());
     }
 
-    let mut peer = Peer::speaking(1, 4);
+    let mut peer = Peer::speaking(2, 4);
     let invalid = [
         DecideRequest {
             decode_later: true,
@@ -1082,6 +1095,72 @@ async fn a_mirror_ask_after_reconnect_does_not_consume_a_live_retry_marker() {
         !sent_fresh.again,
         "dropped mirror ask must not leave a retry marker for live requests"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mirror_ask_reserves_half_the_decide_window_for_live_asks() {
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+    let mirror = |id: u8| DecideRequest {
+        mirror: true,
+        ..request(id)
+    };
+
+    let mut first = Box::pin(peer.link.ask(mirror(1), WAIT));
+    assert!(poll(first.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror(1)));
+
+    let mut second = Box::pin(peer.link.ask(mirror(2), WAIT));
+    assert!(poll(second.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror(2)));
+
+    // Only half the window (2 of 4) stays: another mirror is refused unsent, while live asks go.
+    let refused = peer.link.ask(mirror(3), WAIT).await;
+    assert!(
+        matches!(refused, Err(DecisionUnavailable::NoCredit)),
+        "expected NoCredit at half window, got {refused:?}"
+    );
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+
+    let mut live_a = Box::pin(peer.link.ask(request(4), WAIT));
+    assert!(poll(live_a.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(4)));
+
+    let mut live_b = Box::pin(peer.link.ask(request(5), WAIT));
+    assert!(poll(live_b.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(5)));
+
+    // Window 1: sole credit stays reserved for live asks (`1.div_ceil(2) == 1`).
+    let mut single = Peer::speaking(1, 4);
+    single.read_hello().await;
+    let refused = single.link.ask(mirror(10), WAIT).await;
+    assert!(
+        matches!(refused, Err(DecisionUnavailable::NoCredit)),
+        "expected NoCredit on window 1, got {refused:?}"
+    );
+    assert!(poll(Box::pin(single.requests.next()).as_mut()).is_pending());
+    let mut sole_live = Box::pin(single.link.ask(request(11), WAIT));
+    assert!(poll(sole_live.as_mut()).is_pending());
+    assert_eq!(within(single.requests.next()).await, Some(request(11)));
+
+    // Odd window 3: at most 1 mirror ask (`3.div_ceil(2) == 2` reserved for live asks).
+    let mut odd = Peer::speaking(3, 4);
+    odd.read_hello().await;
+    let mut m1 = Box::pin(odd.link.ask(mirror(20), WAIT));
+    assert!(poll(m1.as_mut()).is_pending());
+    assert_eq!(within(odd.requests.next()).await, Some(mirror(20)));
+    let refused = odd.link.ask(mirror(21), WAIT).await;
+    assert!(
+        matches!(refused, Err(DecisionUnavailable::NoCredit)),
+        "expected NoCredit after 1 mirror on window 3, got {refused:?}"
+    );
+    assert!(poll(Box::pin(odd.requests.next()).as_mut()).is_pending());
+    let mut l1 = Box::pin(odd.link.ask(request(22), WAIT));
+    assert!(poll(l1.as_mut()).is_pending());
+    assert_eq!(within(odd.requests.next()).await, Some(request(22)));
+    let mut l2 = Box::pin(odd.link.ask(request(23), WAIT));
+    assert!(poll(l2.as_mut()).is_pending());
+    assert_eq!(within(odd.requests.next()).await, Some(request(23)));
 }
 
 #[tokio::test(start_paused = true)]

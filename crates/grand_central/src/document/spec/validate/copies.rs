@@ -32,7 +32,7 @@ fn apart(one: &[String], other: &[String]) -> bool {
 
 pub(super) fn check_shadows(
     spec: &PolicySpec,
-    sent_here: bool,
+    (sent_here, asks_controller): (bool, bool),
     deferred: &mut Deferred,
 ) -> Result<(), SpecError> {
     let at = |index: usize| At::new(format!("bindings[{index}]"));
@@ -72,6 +72,9 @@ pub(super) fn check_shadows(
         if shadow.labels.is_empty() {
             if shadow.percent.is_none() && shadow.live_workers.is_none() {
                 return Err(own.bad("percent", "null", SHARE));
+            }
+            if asks_controller {
+                deferred.note(at(index).field("shadow"), "a `shadow` with no `labels`");
             }
             continue;
         }

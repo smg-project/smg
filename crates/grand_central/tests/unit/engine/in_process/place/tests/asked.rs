@@ -41,6 +41,7 @@ mod ends;
 mod frames;
 mod half_snapshot;
 mod held_lists;
+mod mirror;
 mod pairs;
 mod placed_by_host;
 mod profiles;

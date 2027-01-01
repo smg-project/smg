@@ -247,7 +247,7 @@ impl RouterConfig {
         // The HTTP router for single workers, alone or beside others, sends the copies of a `shadow`.
         let alone = matches!(self.mode, RoutingMode::Regular { .. });
         let http = self.enable_igw || alone && self.connection_mode == ConnectionMode::Http;
-        let stages = if http && self.grand_central_address.is_none() {
+        let stages = if http {
             stages.sending_copies()
         } else {
             stages

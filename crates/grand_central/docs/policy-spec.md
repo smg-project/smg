@@ -2731,9 +2731,9 @@ bindings:
 bindings[0].shadow: sending a request's copy to other workers is not in this build
 ```
 
-An SMG gateway sends the copies of requests that its HTTP router places on single workers, and the standalone controller places copies asked with `DecideRequest.mirror`.
+An SMG gateway sends the copies of requests that its HTTP router places on single workers, alone and under a controller, and the standalone controller places copies asked with `DecideRequest.mirror`.
 The words above are what a program that sends none answers.
-That is a gateway under a controller, or one whose only router serves gRPC workers, pairs or a provider.
+That is a gateway whose only router serves gRPC workers, pairs or a provider.
 A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
@@ -2815,7 +2815,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
 
-- A standalone controller requires `labels` on a `shadow` and refuses one whose profile runs a stage that keeps worker load reports.
+- A standalone controller and a gateway under one require `labels` on a `shadow`; the controller also refuses one whose profile runs a stage that keeps worker load reports.
 
 **What a gateway does with a copy.**
 
@@ -2911,7 +2911,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A live edit of `percent` or `live_workers` takes force at the next request.
   So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
 
-- A gateway reads the rest at its start: restart it to take such an edit.
+- A gateway with no controller reads the rest at its start: restart it to take such an edit.
   It refuses an edit that adds a `shadow`, takes one out or changes its `labels`.
 
 - It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.

@@ -69,6 +69,26 @@ fn a_shadow_is_taken_where_its_host_sends_the_copies() {
 }
 
 #[test]
+fn a_controller_asking_host_refuses_a_shadow_with_no_labels() {
+    let asking = sending().asking_controller();
+    let labelled = document(|_| {});
+    AppliedSpec::validate_in(&labelled, &asking, &[])
+        .expect("a controller-asking host takes a `shadow` with `labels`");
+
+    let unlabelled = document(|document| {
+        document["bindings"][1]["shadow"] = json!({ "percent": 10 });
+    });
+    let refused = AppliedSpec::validate_in(&unlabelled, &asking, &[]);
+    assert_eq!(
+        refused.err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[1].shadow".to_owned(),
+            what: "a `shadow` with no `labels`",
+        })
+    );
+}
+
+#[test]
 fn no_worker_can_be_on_both_sides_of_a_shadow() {
     let live = |at: usize, labels: Value| {
         refused(move |document| document["bindings"][at]["labels"] = labels)

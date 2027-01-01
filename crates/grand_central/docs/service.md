@@ -1177,7 +1177,8 @@ The call takes no principal.
 - The controller accepts a `shadow` with `labels` unless its binding's profile runs a stage that keeps worker load reports.
   It places valid `mirror` asks from an isolated copies engine without moving non-mirror counters.
 
-- The controller pushes such a spec too: a gateway under a controller sends no copy yet, so it refuses the push at `bindings[N].shadow` and keeps its earlier spec.
+- The controller pushes such a spec too: a gateway whose HTTP router serves single workers accepts it and asks with `InProcess::place_mirror_asked`.
+  A copy uses credit only while more than half the decide window stays free, and drops without local placement on refusal, older protocol or timeout.
 
 - `Link` adds `again` to no mirror ask: a session's end keeps no mirror ask's id, and a non-mirror ask sent again under the same id still says it.
 

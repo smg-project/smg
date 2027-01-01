@@ -1,5 +1,5 @@
 //! The copies a binding's `shadow` asks for. A request's first send starts a task that owns all it
-//! holds and sends the body once more, to a worker that an engine of the copies' own picks. It does
+//! holds and sends the body once more, to a worker a copies engine or controller picks. It does
 //! so for each set of workers that the `shadow` copies to.
 
 use std::{
@@ -17,8 +17,8 @@ use rustc_hash::FxHashMap;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, UnmetDemand, Unplaced,
-        WorkerData, TARGET_WORKER,
+        CacheIndexes, EngineCaches, GivenUp, InProcess, Members, Phase, ShedReason, UnmetDemand,
+        Unplaced, WorkerData, TARGET_WORKER,
     },
 };
 use smg_grpc_client::{is_request_timeout, RequestDeadline};
@@ -227,6 +227,18 @@ impl Copies {
                 let _ = set.engine.set((copies.engine)());
             }
         }
+        copies
+    }
+
+    pub(crate) fn for_controller(workers: Arc<WorkerRegistry>) -> Self {
+        let (engine, sets, to_named_sets) = (Box::new(|| None), RwLock::default(), false);
+        let copies = Self {
+            engine,
+            workers,
+            sets,
+            to_named_sets,
+        };
+        let _ = copies.set(&Arc::default());
         copies
     }
 
@@ -498,11 +510,17 @@ impl RequestCopy {
         // The client's key may be the live worker's; keep other headers intact for placement so
         // the copies' engine sees the same view as the live engine (including `tracestate`).
         self.headers.remove(AUTHORIZATION);
-        // A start takes the thread for a while, and live requests run on this one.
-        let start = || async { tokio::task::spawn_blocking(|| (copies.engine)()).await };
-        let start = || async { start().await.ok().flatten() };
-        let started = pair.set.engine.get_or_init(start).await.as_ref();
-        let &(engine, _) = started.ok_or("refused")?;
+        let under = policies.controller();
+        let engine = if under.is_some() {
+            let own = policies.engine().filter(|_| pair.set.name.is_empty());
+            own.ok_or("refused")?
+        } else {
+            // A start takes the thread for a while, and live requests run on this one.
+            let start = || async { tokio::task::spawn_blocking(|| (copies.engine)()).await };
+            let start = || async { start().await.ok().flatten() };
+            let started = pair.set.engine.get_or_init(start).await.as_ref();
+            started.ok_or("refused")?.0
+        };
         let headers = Some(&self.headers);
         let mut inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
@@ -516,7 +534,7 @@ impl RequestCopy {
         // Reads the worker list as it is now: a worker that turned live since the live send gets
         // no copy.
         let (wire, of_a_name) = (self.grpc.as_ref().map(|g| g.1), !pair.set.name.is_empty());
-        let list = match (wire.is_some(), of_a_name) {
+        let mut list = match (wire.is_some(), of_a_name) {
             (true, false) => copies.workers.get_canonical_routing_snapshot(&self.model),
             _ => copies.list(pair.set, &self.model).ok_or("no_worker")?,
         };
@@ -527,6 +545,31 @@ impl RequestCopy {
             self.body = named.into();
             drop(bytes.split(self.edit.saturating_sub(added)));
         }
+        let asked = match &under {
+            None => None,
+            Some(under) => {
+                let (to, p, s) = ((&*self.model, wire), policies, self.stated);
+                let w = placement::copy_controller_wait(p);
+                let ask = placement::with_copy_request(engine, &list, p, to, &inputs, s, |r| {
+                    engine.place_mirror_asked(&under.link, &under.objects, r, w)
+                });
+                drop(list);
+                let asked = tokio::select! {
+                    biased;
+                    _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
+                    asked = ask => asked,
+                };
+                if asked.by_host().is_some() {
+                    return Err("refused");
+                }
+                list = if wire.is_some() {
+                    copies.workers.get_canonical_routing_snapshot(&self.model)
+                } else {
+                    copies.workers.get_routing_snapshot(&self.model)
+                };
+                Some(asked)
+            }
+        };
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);
         }
@@ -544,10 +587,16 @@ impl RequestCopy {
             &inputs,
             self.stated,
             |request| {
-                if of_a_name && engine.names_a_worker(request) {
-                    return Err("refused");
-                }
-                match engine.place(request) {
+                let placed = match asked {
+                    Some(asked) => match asked.place_saying_without_fallback(request) {
+                        (_, Some(GivenUp::NoTargetHeld)) => return Err("no_worker"),
+                        (_, Some(_)) => return Err("refused"),
+                        (placed, None) => placed,
+                    },
+                    None if of_a_name && engine.names_a_worker(request) => return Err("refused"),
+                    None => engine.place(request),
+                };
+                match placed {
                     Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
                     Err(Unplaced::Shed {
                         reason: ShedReason::NoEndpoints,

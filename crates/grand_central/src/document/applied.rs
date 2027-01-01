@@ -476,6 +476,13 @@ impl AppliedSpec {
         Some((at, &copied.get(own.ok()?)?.1))
     }
 
+    /// Whether any binding of this spec carries a `shadow`.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn has_copies(&self) -> bool {
+        !self.copied.0.is_empty()
+    }
+
     /// What tells the sets of workers that the `shadow`s name from another document's.
     #[cfg(feature = "in-process")]
     pub(crate) fn copied_sets(&self) -> Option<Digest> {

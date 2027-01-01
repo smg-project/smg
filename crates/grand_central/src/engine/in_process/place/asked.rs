@@ -2,6 +2,7 @@
 //! [`InProcess::place_asked`] prepares any frame before returning a `Send` future.
 
 use std::{
+    cell::Cell,
     fmt,
     future::Future,
     num::NonZeroU16,
@@ -41,7 +42,7 @@ use crate::{
         Role,
     },
     service::{
-        client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
+        client::{self, reads_demands, reads_mirror, reads_names, wire, DecisionUnavailable, Link},
         protocol::{
             frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID, MAX_RING_POSITIONS},
             TAKES_TICKETS,
@@ -60,6 +61,22 @@ mod round_trip;
 
 static MINTED: AtomicU64 = AtomicU64::new(0);
 
+fn next_mirror_id() -> [u8; 17] {
+    static THREAD: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static SEQ: Cell<(u64, u64)> = Cell::new((THREAD.fetch_add(1, Ordering::Relaxed), 0));
+    }
+    let (t, s) = SEQ.with(|c| {
+        let (t, s) = c.get();
+        c.set((t, s.wrapping_add(1)));
+        (t, s.wrapping_add(1))
+    });
+    let mut id = [0u8; 17];
+    id[1..9].copy_from_slice(&t.to_be_bytes());
+    id[9..17].copy_from_slice(&s.to_be_bytes());
+    id
+}
+
 /// Consume it once with [`Self::place`]; dropping it unplaced releases a pick's lease and lets go
 /// of a pending first ask.
 #[must_use = "an answer is placed by `Asked::place`: one dropped gives its lease up"]
@@ -72,6 +89,7 @@ pub struct Asked<'k, G> {
     asks: bool,
     heard: Option<bool>,
     unfiled: Option<Unfiled>,
+    mirror: bool,
 }
 
 #[expect(
@@ -168,15 +186,40 @@ impl InProcess {
         cancelled: Option<(Instant, fn(Instant))>,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         let names = Names::Stated(profile);
+        self.ask_controller(link, objects, request, names, wait, cancelled)
+    }
+
+    /// Asks the controller for a worker of the request's `shadow` (`DecideRequest.mirror`), with no
+    /// ticket or local fallback; a controller below protocol 4 is refused unsent.
+    pub fn place_mirror_asked<'k, G: Generation>(
+        &'static self,
+        link: &'k Link,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
+        self.ask_controller(link, objects, request, Names::Mirror, wait, None)
+    }
+
+    fn ask_controller<'k, G: Generation>(
+        &'static self,
+        link: &'k Link,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        names: Names<'_>,
+        wait: Duration,
+        cancelled: Option<(Instant, fn(Instant))>,
+    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
+        let mirror = matches!(names, Names::Mirror);
         let mut apart = None;
         let waits = match request.ticket {
-            Some(ticket) if !wait.is_zero() => {
+            Some(ticket) if !mirror && !wait.is_zero() => {
                 let left = self.asked_left(ticket.id);
                 let kept = self.asked_first(ticket.id);
                 apart = kept.map(|kept| Ok(waiting(link, kept)));
                 left.map_or(wait, |left| left.max(wait))
             }
-            None if !wait.is_zero() && self.holds_own() => {
+            None if !mirror && !wait.is_zero() && self.holds_own() => {
                 apart = keeping(self, link, objects, request, wait, names, cancelled);
                 wait
             }
@@ -186,7 +229,7 @@ impl InProcess {
             Some(apart) => apart.map(Ask::Apart),
             None => frame(self, link, objects, request, waits, None, names).map(Ask::Frame),
         };
-        let named = Box::<[u8]>::from(profile);
+        let named = Box::<[u8]>::from(if let Names::Stated(p) = names { p } else { &[] });
         let asks = !wait.is_zero();
         async move {
             let (answer, heard) = match ask {
@@ -207,6 +250,7 @@ impl InProcess {
                 asks,
                 heard,
                 unfiled,
+                mirror,
             }
         }
     }
@@ -285,6 +329,7 @@ fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> 
 enum Names<'n> {
     Stated(&'n [u8]),
     Kept(Option<NonZeroU16>),
+    Mirror,
 }
 
 #[inline(never)]
@@ -386,14 +431,15 @@ fn frame<G: Generation>(
     decode_of: Option<LeaseId>,
     profile: Names<'_>,
 ) -> Result<Frame, Option<DecisionUnavailable>> {
+    let mirror = matches!(profile, Names::Mirror);
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
-        WorkerLists::Pair(pair) => [Some(pair.prefill), Some(pair.decode), None],
-        WorkerLists::Encode(three) => {
+        WorkerLists::Pair(pair) if !mirror => [Some(pair.prefill), Some(pair.decode), None],
+        WorkerLists::Encode(three) if !mirror => {
             let pair = three.pair;
             [Some(pair.prefill), Some(pair.decode), Some(three.encoders)]
         }
-        WorkerLists::None => return Err(None),
+        WorkerLists::Pair(_) | WorkerLists::Encode(_) | WorkerLists::None => return Err(None),
     };
     // A decode call needs a pair and protocol 2 or later; the link rechecks under the send lock.
     let declined = match (decode_of, &request.lists) {
@@ -406,6 +452,10 @@ fn frame<G: Generation>(
         return Err(None);
     }
     let budget_micros = u32::try_from(wait.as_micros()).unwrap_or(u32::MAX);
+    if mirror && link.stands() && budget_micros != 0 && !reads_mirror(link.welcome().protocol) {
+        let err = client::Error::OutOfRange("mirror");
+        return Err(Some(DecisionUnavailable::Unsent(err)));
+    }
     let refused = if link.stands() {
         let demands = request.demands;
         Held::sendable_stating(link, budget_micros, demands).err()
@@ -432,6 +482,7 @@ fn frame<G: Generation>(
         return Err(None);
     }
     let digest: [u8; 8];
+    let mirror_id: [u8; 17];
     let document = engine.in_force();
     let own = engine.under(&document);
     let spec = &own.document.spec;
@@ -441,6 +492,7 @@ fn frame<G: Generation>(
             let kept = number.and_then(|number| document.name_of(number));
             kept.map_or(&[][..], str::as_bytes)
         }
+        Names::Mirror => &[],
     };
     // The link rechecks the name under its send lock; a downgrade below protocol 3 strips the name
     // but leaves the computed positions.
@@ -474,7 +526,10 @@ fn frame<G: Generation>(
             *places = &[];
         }
     }
-    let id = if stated.id.is_empty() {
+    let id = if mirror {
+        mirror_id = next_mirror_id();
+        &mirror_id[..]
+    } else if stated.id.is_empty() {
         made.explain_id()
     } else {
         stated.id
@@ -495,7 +550,8 @@ fn frame<G: Generation>(
         Some(items) => wire::encode_request(&stated, items, number),
         None => wire::request(&stated, number),
     };
-    if decode_of.is_none()
+    if !mirror
+        && decode_of.is_none()
         && items.is_none()
         && request.ring.is_some()
         && spec.engine().canary_places_apart()
@@ -506,6 +562,11 @@ fn frame<G: Generation>(
     }
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
+    }
+    if mirror {
+        asked.mirror = true;
+        asked.body_tokens = request.body_tokens;
+        return Ok(((asked, left_out), Instant::now()));
     }
     match decode_of {
         Some(lease) => asked.decode_of = Some(lease.0),
@@ -767,6 +828,9 @@ impl<G: Generation> Asked<'_, G> {
     /// File an unanswered ask into a hold ticket without executing any local fallback decision.
     /// When the ask cannot be held, any stated ticket is released before returning `None`.
     pub fn hold_without_fallback(self, request: &PlaceRequest<'_>) -> Option<Unplaced> {
+        if self.mirror {
+            return None;
+        }
         let Self {
             engine,
             link,
@@ -796,7 +860,7 @@ impl<G: Generation> Asked<'_, G> {
 
     /// Places `request` by the controller's answer, restated against the current lists.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        self.placed::<true>(request, &mut None)
+        self.place_saying(request).0
     }
 
     /// [`Self::place`], also saying why the controller's pick was given up when it was.
@@ -805,7 +869,11 @@ impl<G: Generation> Asked<'_, G> {
         request: &PlaceRequest<'a>,
     ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
         let mut gave_up = None;
-        let placed = self.placed::<true>(request, &mut gave_up);
+        let placed = if self.mirror {
+            self.placed::<false>(request, &mut gave_up)
+        } else {
+            self.placed::<true>(request, &mut gave_up)
+        };
         (placed, gave_up)
     }
 
@@ -834,13 +902,14 @@ impl<G: Generation> Asked<'_, G> {
             named,
             asks,
             mut unfiled,
+            mirror,
             ..
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err((cause, first)) => {
                 if !FALLBACK {
-                    if let Some(stated) = request.ticket {
+                    if let Some(stated) = request.ticket.filter(|_| !mirror) {
                         engine.given_up(stated.id);
                     }
                     return Err(unplaced_given_up());
@@ -880,13 +949,13 @@ impl<G: Generation> Asked<'_, G> {
                 return engine.marked(Some(ByHost::of(cause.as_ref())), answer);
             }
         };
-        if let Some(amount) = held.would_refuse() {
+        if let Some(amount) = held.would_refuse().filter(|_| !mirror) {
             request.would_refuse(amount);
         }
         // A non-queue answer can bypass the controller's ticket check, so release a filed
         // controller ticket by name even then.
         let mut counted = None;
-        if let Some(stated) = request.ticket {
+        if let Some(stated) = request.ticket.filter(|_| !mirror) {
             if !matches!(held.decision(), Decision::Queue(_)) {
                 if FALLBACK {
                     counted = engine.asked_decided(stated);
@@ -914,6 +983,9 @@ impl<G: Generation> Asked<'_, G> {
         let taken = match (pick, &request.lists) {
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
             (Err(unplaced), _) => {
+                if mirror {
+                    return Err(unplaced);
+                }
                 return Err(match held.decision() {
                     Decision::Queue(queue) => {
                         if let Some(guard) = &mut unfiled {
@@ -965,7 +1037,7 @@ impl<G: Generation> Asked<'_, G> {
                 if let Some(guard) = &mut unfiled {
                     guard.taken();
                 }
-                engine.asked_declined(link, request.ticket, queue);
+                engine.asked_declined(link, request.ticket.filter(|_| !mirror), queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
             if !FALLBACK {
@@ -984,7 +1056,9 @@ impl<G: Generation> Asked<'_, G> {
             let unheld = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
-        request.note_lifted(lifted);
+        if !mirror {
+            request.note_lifted(lifted);
+        }
         placement.encoders = encoders;
         let sends_items = !placement.encoders.workers().is_empty();
         if let Some((_, now)) = read.filter(|_| sends_items) {

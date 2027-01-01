@@ -1059,7 +1059,12 @@ impl Shared {
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);
         }
-        if open.credit == 0 {
+        let floor = if request.mirror {
+            state.welcome.decide_window.div_ceil(2)
+        } else {
+            0
+        };
+        if open.credit <= floor {
             return Err(DecisionUnavailable::NoCredit);
         }
         let id = Id::of(request.request_id.as_slice());

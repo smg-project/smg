@@ -658,7 +658,7 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 | `too_many_sets` | The gateway has copied to 64 sets since it started, and this is another one. |
 | `answer_too_large` | A collected 2xx answer on either side exceeded 64 KiB, so the pair was not compared. |
 | `no_worker` | No worker of the `shadow` can take a request. |
-| `refused` | The profile refused the copy, or the request names a live worker. |
+| `refused` | The profile or controller refused the copy, the controller did not answer in time or speaks a protocol below 4, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
 | `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |
 | `worker_changed` | The worker left while the copy ran, or was registered again. |

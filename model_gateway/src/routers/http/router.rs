@@ -1336,7 +1336,7 @@ impl Router {
                 if logs_generations() {
                     source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
                 }
-                if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
+                if let (Some(copies), Ok(_)) = (self.active_copies(), &outbound) {
                     let worker = worker.as_ref();
                     self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
                 }
@@ -3432,6 +3432,14 @@ fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
 }
 
 impl Router {
+    pub(crate) fn active_copies(&self) -> Option<&'static Copies> {
+        let p = &self.policy_registry;
+        p.copies
+            .get()
+            .copied()
+            .filter(|_| p.engine().is_none_or(|e| e.spec().has_copies()))
+    }
+
     fn request_body_path(&self, headers: &HeaderMap, wasm_request_hooks: bool) -> BodyPath {
         let (generation, held_back_edit) = self.worker_registry.fleet_and_held_back_body_edit();
         let kept = generation.body_facts(kept_body_facts);
@@ -3454,7 +3462,7 @@ impl Router {
             // The model sits inside the unread body, so any per-model retry override that still
             // allows retries counts as retries-enabled.
             // A `shadow`'s copy needs the whole body, as a retry does.
-            retries_enabled: self.policy_registry.copies.get().is_some()
+            retries_enabled: self.active_copies().is_some()
                 || self.retry_config.max_retries > 1
                 || self
                     .worker_registry
@@ -11507,6 +11515,13 @@ mod upstream_span_tests {
             during_body, 0,
             "the connection task entered the request span {during_body} times while the body streamed"
         );
+    }
+}
+
+#[cfg(test)]
+impl Router {
+    pub(crate) fn test_request_body_path(&self, headers: &HeaderMap) -> BodyPath {
+        self.request_body_path(headers, false)
     }
 }
 

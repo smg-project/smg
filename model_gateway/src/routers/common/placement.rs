@@ -1004,11 +1004,19 @@ pub(crate) fn with_copy_request<R>(
     } else {
         RoutingPool::HttpRegular
     };
-    let ring = ModelRing::of(engine, policies, model_id, list, &[Phase::Single]);
+    let ring = match policies.controller().is_some() {
+        true if engine.needs_ring(&[Phase::Single]) => ModelRing::Unfilled,
+        true => ModelRing::Unread,
+        false => ModelRing::of(engine, policies, model_id, list, &[Phase::Single]),
+    };
     let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
     with_single_request::<false, _>(
         engine, model_id, list, pool, ring, wire, inputs, stated, ask, no_id,
     )
+}
+
+pub(crate) fn copy_controller_wait(policies: &PolicyRegistry) -> Duration {
+    controller_wait(policies.controller_answer_wait())
 }
 
 #[inline(always)]

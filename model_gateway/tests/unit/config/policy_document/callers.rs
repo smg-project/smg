@@ -545,16 +545,23 @@ fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do
 }
 
 #[test]
-fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_controller_decides()
-{
+fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers() {
     let text = r#"{"apiVersion":"smg.policy/v1","view":{"labels":["lane=live","lane=trial"]},
                    "profiles":{"p":{"pick":"random"}},
                    "bindings":[{"labels":["lane=live"],"profile":"p",
                                 "shadow":{"labels":["lane=trial"]}}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let unlabelled_text = r#"{"apiVersion":"smg.policy/v1",
+                              "profiles":{"p":{"pick":"random"}},
+                              "bindings":[{"profile":"p","shadow":{"percent":10}}]}"#;
+    let unlabelled: PolicySpec = serde_json::from_str(unlabelled_text).expect("a policy spec");
     let refused = SpecError::NotInBuild {
         path: "bindings[0].shadow".to_owned(),
         what: "sending a request's copy to other workers",
+    };
+    let no_labels = SpecError::NotInBuild {
+        path: "bindings[0].shadow".to_owned(),
+        what: "a `shadow` with no `labels`",
     };
     let pairs = || RoutingMode::PrefillDecode {
         prefill_urls: Vec::new(),
@@ -565,10 +572,11 @@ fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_c
     let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
     for (mode, connection, igw, address, takes) in [
         (None, http, false, false, true),
-        (None, http, false, true, false),
+        (None, http, false, true, true),
         (None, grpc, false, false, false),
+        (None, grpc, false, true, false),
         (None, grpc, true, false, true),
-        (None, grpc, true, true, false),
+        (None, grpc, true, true, true),
         (Some(pairs()), http, false, false, false),
         (Some(pairs()), http, true, false, true),
     ] {
@@ -580,9 +588,23 @@ fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_c
         config.grand_central_address = address.then(|| "http://127.0.0.1:50051".to_owned());
         // Whatever a host's own catalog says.
         for own in [None, Some(StageRegistry::builtin().sending_copies())] {
-            let hosted = config.hosted_policy(&document, &config.stage_table(own));
+            let stages = config.stage_table(own);
+            let hosted = config.hosted_policy(&document, &stages);
             let expected = (!takes).then_some(&refused);
             assert_eq!(hosted.err().as_ref(), expected, "{case}");
+            let hosted_unlabelled = config.hosted_policy(&unlabelled, &stages);
+            let expected_unlabelled = if !takes {
+                Some(&refused)
+            } else if address {
+                Some(&no_labels)
+            } else {
+                None
+            };
+            assert_eq!(
+                hosted_unlabelled.err().as_ref(),
+                expected_unlabelled,
+                "unlabelled {case}"
+            );
         }
     }
 }
