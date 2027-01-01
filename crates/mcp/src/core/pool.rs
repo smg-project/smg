@@ -17,7 +17,7 @@ use crate::{error::McpResult, inventory::ToolEntry};
 type McpClient = RunningService<RoleClient, ()>;
 type EvictionCallback = Arc<dyn Fn(&PoolKey) + Send + Sync>;
 
-/// Store token and header credentials as a hash only.
+/// Store token, header, and stdio environment credentials as a hash only.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub url: String,
@@ -46,15 +46,43 @@ impl PoolKey {
                 token,
                 headers,
             } => (url.clone(), Self::hash_auth(token.as_ref(), headers)),
-            McpTransport::Stdio { command, args, .. } => {
-                (format!("{}:{}", command, args.join(" ")), 0)
-            }
+            McpTransport::Stdio {
+                command,
+                args,
+                envs,
+            } => (
+                format!("stdio:{}:{}", command, args.join(" ")),
+                Self::hash_stdio(command, args, envs),
+            ),
         };
         Self {
             url,
             auth_hash,
             tenant_id,
         }
+    }
+
+    fn hash_stdio(command: &str, args: &[String], envs: &HashMap<String, String>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        Self::hash_framed(&mut hasher, "stdio");
+        Self::hash_framed(&mut hasher, command);
+        args.len().hash(&mut hasher);
+        for arg in args {
+            Self::hash_framed(&mut hasher, arg);
+        }
+        envs.len().hash(&mut hasher);
+        let mut sorted_envs: Vec<_> = envs.iter().collect();
+        sorted_envs.sort_by_key(|(k, _)| *k);
+        for (key, value) in sorted_envs {
+            Self::hash_framed(&mut hasher, key);
+            Self::hash_framed(&mut hasher, value);
+        }
+        hasher.finish()
+    }
+
+    fn hash_framed(hasher: &mut DefaultHasher, value: &str) {
+        value.len().hash(hasher);
+        hasher.write(value.as_bytes());
     }
 
     /// Hash token and headers. Returns 0 if no auth info.
