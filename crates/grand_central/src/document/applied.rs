@@ -157,20 +157,12 @@ impl AppliedSpec {
                 let Some(shadow) = &b.shadow else {
                     continue;
                 };
-                let what = if shadow.labels.is_empty() {
-                    "a `shadow` with no `labels`"
-                } else if b.profile.as_ref().is_some_and(|p| {
-                    p.names()
-                        .any(|n| built.engine().keeper_profile_names().any(|k| k == n))
-                }) {
-                    "a `shadow` whose profile has a stage that keeps worker load reports"
-                } else {
-                    continue;
-                };
-                return Err(SpecError::NotInBuild {
-                    path: format!("bindings[{at}].shadow"),
-                    what,
-                });
+                if shadow.labels.is_empty() {
+                    return Err(SpecError::NotInBuild {
+                        path: format!("bindings[{at}].shadow"),
+                        what: "a `shadow` with no `labels`",
+                    });
+                }
             }
             let copies = Some(Box::new(built));
             Self { copies, ..spec }

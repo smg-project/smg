@@ -14,7 +14,11 @@ use tokio::sync::Notify;
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
 #[cfg(feature = "controller")]
-use crate::engine::{in_process::RevisionChange, view::WorkerId, CacheIndexes};
+use crate::engine::{
+    in_process::{GenNotify, RevisionChange},
+    view::WorkerId,
+    CacheIndexes,
+};
 #[cfg(any(not(feature = "in-process"), feature = "controller"))]
 use crate::stages::Lifecycle;
 use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
@@ -97,6 +101,10 @@ impl Applied {
                     }
                     Some(Arc::new(next))
                 }
+                (Some(standing), None) if standing.spec.engine().keeps_loads() => {
+                    standing.engine.retire_kept_loads();
+                    None
+                }
                 (_, None) => None,
             };
             Self {
@@ -125,6 +133,11 @@ impl Applied {
         self.copies.as_ref()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn keeps_loads(&self) -> bool {
+        self.spec.engine().keeps_loads() || self.copies.as_deref().is_some_and(Self::keeps_loads)
+    }
+
     #[cfg(not(feature = "controller"))]
     pub(crate) fn tell_built_new(&self, word: &Membership<'_>) {
         #[cfg(feature = "in-process")]
@@ -137,19 +150,34 @@ impl Applied {
     pub(crate) fn tell_built_new_controller(
         &self,
         word: &Membership<'_>,
-        revisions: Vec<(WorkerId, u64)>,
+        mut revisions: Vec<(WorkerId, u64)>,
         generation: u64,
         notify: Arc<watch::Sender<u64>>,
     ) {
+        let live_k = self.spec.engine().keeps_loads();
+        let copy_k = self.copies.as_deref().is_some_and(Self::keeps_loads);
+        let gate = GenNotify::new(notify, u64::from(live_k) + u64::from(copy_k));
         if let Some(copies) = &self.copies {
-            copies.engine.on_membership_built_new(word);
+            let revs = match (copy_k, live_k) {
+                (true, true) => revisions.clone(),
+                (true, false) => std::mem::take(&mut revisions),
+                (false, _) => Vec::new(),
+            };
+            let n = copy_k.then(|| gate.clone());
+            copies
+                .engine
+                .on_membership_built_new_controller(word, revs, generation, n);
         }
+        let n = (!copy_k || live_k).then_some(gate);
         self.engine
-            .on_membership_built_new_controller(word, revisions, generation, notify);
+            .on_membership_built_new_controller(word, revisions, generation, n);
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn drain_keepers(&self) {
+        if let Some(copies) = &self.copies {
+            copies.engine.drain_keepers();
+        }
         self.engine.drain_keepers();
     }
 
@@ -194,7 +222,12 @@ impl Applied {
     #[cfg(feature = "controller")]
     pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
         if let Some(copies) = &self.copies {
-            copies.engine.on_membership(word);
+            let copy_rev = if matches!(rev, RevisionChange::Snapshot(_)) && !copies.keeps_loads() {
+                RevisionChange::Snapshot(Vec::new())
+            } else {
+                rev.clone()
+            };
+            copies.engine.on_membership_revised(word, copy_rev);
         }
         self.engine.on_membership_revised(word, rev);
     }
