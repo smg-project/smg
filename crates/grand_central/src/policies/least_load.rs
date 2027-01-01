@@ -104,6 +104,7 @@ const SINGLE_RUNNING_SHARE: f32 = 0.25;
 /// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
 /// work orders saturated workers instead of the pole near 1.0.
 const KV_PRESSURE_CLAMP: f32 = 0.97;
+const MIN_EFFECTIVE_THROUGHPUT: f32 = 1e-12;
 
 #[derive(Default)]
 struct Walked {
@@ -263,8 +264,13 @@ impl LeastLoad {
     }
 
     #[inline(always)]
+    fn safe_drain(rate: f32) -> f32 {
+        rate.max(MIN_EFFECTIVE_THROUGHPUT)
+    }
+
+    #[inline(always)]
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
-        owed / drain + self.kv_term(r)
+        owed / Self::safe_drain(drain) + self.kv_term(r)
     }
 
     #[cold]
@@ -320,7 +326,7 @@ impl LeastLoad {
             peer_baseline
                 + in_flight as f32
                     * (self.mean_prefill_tokens as f32 * Self::running_work_share(role))
-                    / nominal
+                    / Self::safe_drain(nominal)
         } else {
             in_flight as f32
         }
@@ -582,7 +588,8 @@ impl LeastLoad {
                     DeferredWait::Count(at, wait) if kv.is_none() => out[at as usize] = wait,
                     #[cfg(feature = "in-process")]
                     DeferredWait::Scoped { at, work, pressure } if kv.is_some() => {
-                        out[at as usize] = work.owed(extra) / self.default_throughput + pressure;
+                        out[at as usize] =
+                            work.owed(extra) / Self::safe_drain(self.default_throughput) + pressure;
                     }
                     _ => {}
                 }
