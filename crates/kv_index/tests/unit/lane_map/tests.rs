@@ -1478,21 +1478,39 @@ fn retain_twins_shrinks_capacity_and_scales_next_sweep_threshold() {
     let keys: Vec<SequenceHash> = (100..600).map(SequenceHash).collect();
     map.name_again(keys.into_iter(), at(0), 1, |_, _| false);
     assert!(map.twins.capacity() >= 512);
-    map.retain_twins(|loc, _| loc.offset == 0);
+    map.retain_twins(false, |loc, _| loc.offset == 0);
     assert_eq!(map.twins.len(), 1);
     assert!(map.twins.capacity() <= 256);
     assert_eq!(map.twin_sweep_at, 64);
 
     let live: Vec<SequenceHash> = (1_000..1_100).map(SequenceHash).collect();
     map.name_again(live.into_iter(), at(0), 1, |_, _| false);
-    map.retain_twins(|_, _| true);
+    map.retain_twins(false, |_, _| true);
     assert_eq!(map.twin_sweep_at, (map.twins.len() * 2) as u32);
 
     for k in 2..=120u64 {
         map.insert(SequenceHash(k), at(k));
     }
-    map.retain_twins(|loc, _| loc.offset == 0);
+    map.twin_evict_budget = 0;
+    map.retain_twins(true, |loc, _| loc.offset == 0);
     assert_eq!(map.twin_sweep_at, (map.len * 2) as u32);
+    assert_eq!(map.twin_evict_budget, map.len as u32);
+
+    map.twin_evict_budget = 0;
+    map.retain_twins(false, |_, _| false);
+    assert!(map.twins.is_empty());
+    assert_eq!(map.twin_evict_budget, map.len as u32);
+
+    let mut trimmed = ChainBlockMap::new();
+    trimmed.insert(SequenceHash(1), at(0));
+    let batch: Vec<SequenceHash> = (200..264).map(SequenceHash).collect();
+    trimmed.name_again(batch.into_iter(), at(0), 1, |_, _| false);
+    trimmed.trim_twins(0, |_, _| false);
+    assert!(trimmed.twins.is_empty());
+
+    trimmed.name_again([SequenceHash(300)].into_iter(), at(0), 1, |_, _| false);
+    trimmed.trim_twins(64, |_, _| false);
+    assert!(trimmed.twins.is_empty());
 }
 
 #[test]

@@ -1,8 +1,24 @@
 use std::{future::Future, sync::Arc};
 
+use tokio::sync::oneshot;
 use tonic::Status;
 
-use crate::servicer::WireState;
+use crate::{
+    requests::{CancelReason, SHUTDOWN_MESSAGE},
+    servicer::WireState,
+};
+
+fn cancelled_status(
+    reason: Result<CancelReason, oneshot::error::RecvError>,
+    request_id: &str,
+) -> Status {
+    match reason {
+        Ok(CancelReason::Shutdown) => Status::unavailable(SHUTDOWN_MESSAGE),
+        Ok(CancelReason::Abort) | Err(_) => {
+            Status::aborted(format!("embed request {request_id} was aborted"))
+        }
+    }
+}
 
 /// Dropping the in-flight call drops its engine stream, which aborts the engine-side request;
 /// `call` is built only once the request is admitted.
@@ -26,6 +42,10 @@ where
     let (_registration, cancel) = state.shared().registry.register(&request_id)?;
     tokio::select! {
         result = call() => result,
-        _ = cancel => Err(Status::aborted(format!("embed request {request_id} was aborted"))),
+        reason = cancel => Err(cancelled_status(reason, &request_id)),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/embed/tests.rs"]
+mod tests;

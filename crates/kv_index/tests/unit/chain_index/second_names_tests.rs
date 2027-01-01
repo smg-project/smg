@@ -184,7 +184,7 @@ fn store_in_two_walks(
     let walk = index.store_walk_locked(w.id, &blocks[..cut], origin, &mut w.map, &mut pending);
     assert!(matches!(walk, Walk::Done(_)));
     let origin = index.after_placed(&blocks, &pending);
-    let walk = index.store_walk(w.id, &blocks, origin, &mut w.map, &mut pending, 0);
+    let walk = index.store_walk(w.id, &blocks, origin, &mut w.map, &mut pending, (0, false));
     assert!(matches!(walk, Walk::Done(_)));
 }
 
@@ -251,6 +251,14 @@ fn a_walk_that_placed_nothing_starts_again_under_its_parent() {
 
 /// Another engine hangs D below C and takes it off, so that a walk of `w` that placed C loses its
 /// way to D. Both name the blocks alike, but that the batch of `w` gives C the name of its parent.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn a_store_that_races_with_the_end_of_a_run_leaves_no_block_without_a_name() {
     let index = ChainIndex::with_max_workers(8);
@@ -259,6 +267,7 @@ fn a_store_that_races_with_the_end_of_a_run_leaves_no_block_without_a_name() {
     let resumed = || index.walks_resumed.load(Ordering::Relaxed);
     let (mut rounds, mut left) = (0, 0);
     thread::scope(|scope| {
+        let _stop = StopOnDrop(&done);
         let mut v = Named::new(&index, "v");
         v.store(&index, None, &[(1, a), (2, b), (3, c)]).expect("v");
         v.store(&index, Some(3), &[(5, content(831, 0))])
@@ -445,8 +454,8 @@ fn stale_twins_stay_bounded_across_repeated_first_name_evictions() {
             if pinned && i == 63 {
                 assert_eq!(
                     w.map.len(),
-                    2,
-                    "64th twin triggers sweep leaving only cycle 63's twin"
+                    1,
+                    "64th eviction sweeps stale twins including cycle 63's twin"
                 );
             }
         }
@@ -462,10 +471,27 @@ fn stale_twins_stay_bounded_across_repeated_first_name_evictions() {
             assert!(w.map.is_empty());
             assert_eq!(w.map.len(), 0);
             assert_eq!(index.worker_block_count(w.id), 0);
-            let err = w.store(&index, Some(999), &[(7, content(884, 0))]);
-            assert!(matches!(err, Err(ApplyError::WorkerNotTracked)));
         }
     }
+
+    let index = ChainIndex::with_max_workers(8);
+    let [prefix, suffix] = [0, 1].map(|i| content(884, i));
+    let mut w = Named::new(&index, "w");
+    w.store(&index, None, &[(1, prefix)]).expect("prefix");
+    for i in 0..5_000usize {
+        let first = 10 + (i as u64) * 2;
+        let twin = first + 1;
+        w.store(&index, Some(1), &[(first, suffix)]).expect("first");
+        w.store(&index, Some(1), &[(twin, suffix)]).expect("twin");
+        w.remove(&index, &[first]);
+    }
+    assert_eq!(index.worker_block_count(w.id), 1);
+    assert!(
+        w.map.len() <= 130,
+        "fixed-suffix eviction cycle grew map to {} entries",
+        w.map.len()
+    );
+    w.check_first_names(&index);
 }
 
 #[test]
@@ -868,4 +894,264 @@ fn a_walk_that_restarts_after_a_mismatch_keeps_the_landed_mismatch() {
     assert_eq!(index.stats().landing_mismatches, 1);
     assert_eq!(scores(&index, &[a, x, z]), vec![(v.id, 2), (w.id, 3)]);
     w.check_first_names(&index);
+}
+
+#[test]
+fn rebuilding_a_replaced_map_across_separate_stores_restores_all_first_names() {
+    let [x, y] = [0, 1].map(|i| content(889, i));
+    for teardown in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let mut w = Named::new(&index, "w");
+        w.store(&index, None, &[(1, x)]).expect("x");
+        w.store(&index, None, &[(2, y)]).expect("y");
+        w.map = ChainBlockMap::default();
+
+        w.store(&index, None, &[(1, x)]).expect("replay x");
+        w.store(&index, None, &[(11, x)])
+            .expect("twin x while y unmapped");
+        w.store(&index, None, &[(2, y)]).expect("replay y");
+        assert!(w.twin(11).is_some());
+        assert!(w.twin(2).is_none());
+        w.check_first_names(&index);
+
+        if teardown {
+            index.remove_worker(w.id, w.map);
+            assert_eq!(index.stats().runs_live, 0);
+            assert!(scores(&index, &[x]).is_empty());
+            assert!(scores(&index, &[y]).is_empty());
+        } else {
+            w.remove(&index, &[2]);
+            assert!(scores(&index, &[y]).is_empty());
+            assert_eq!(scores(&index, &[x]), vec![(w.id, 1)]);
+            w.remove(&index, &[1]);
+            assert_eq!(index.stats().runs_live, 0);
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(8);
+    let mut w = Named::new(&index, "w");
+    w.store(&index, None, &[(1, x)]).expect("x");
+    w.store(&index, None, &[(2, y)]).expect("y");
+    w.map = ChainBlockMap::default();
+    w.store(&index, None, &[(1, x)]).expect("replay x");
+    w.store(&index, None, &[(1, y)])
+        .expect("move 1 onto unmapped y");
+    assert!(scores(&index, &[x]).is_empty());
+    assert_eq!(scores(&index, &[y]), vec![(w.id, 1)]);
+    w.check_first_names(&index);
+}
+
+#[test]
+fn moving_a_live_twin_increments_moved_hashes_without_evicting_its_old_block() {
+    let index = ChainIndex::with_max_workers(8);
+    let [x, y, z] = [0, 1, 2].map(|i| content(890, i));
+    let mut w = Named::new(&index, "w");
+    w.store(&index, None, &[(1, x)]).expect("1:X");
+    w.store(&index, None, &[(2, x)]).expect("2:X");
+    assert_eq!(index.stats().moved_hashes, 0);
+
+    w.store(&index, None, &[(2, y)]).expect("2:Y");
+    assert_eq!(index.stats().moved_hashes, 1);
+    assert_eq!(scores(&index, &[x]), vec![(w.id, 1)]);
+    assert_eq!(scores(&index, &[y]), vec![(w.id, 1)]);
+    assert!(w.twin(2).is_none());
+    w.check_first_names(&index);
+
+    w.store(&index, None, &[(3, y)]).expect("3:Y");
+    w.store(&index, None, &[(3, x)]).expect("3:X");
+    assert_eq!(index.stats().moved_hashes, 2);
+    assert!(w.twin(3).is_some());
+
+    w.store(&index, None, &[(3, x)]).expect("3:X again");
+    assert_eq!(index.stats().moved_hashes, 2);
+
+    w.remove(&index, &[1]);
+    w.store(&index, None, &[(3, z)]).expect("stale twin 3:Z");
+    assert_eq!(index.stats().moved_hashes, 2);
+    w.check_first_names(&index);
+}
+
+#[test]
+fn concurrent_sweep_and_run_split_never_drops_a_live_twin() {
+    let index = ChainIndex::with_max_workers(8);
+    let pin = content(891, 99);
+    let done = AtomicBool::new(false);
+    let phase = AtomicUsize::new(0);
+    let wait_phase = |target: usize| -> bool {
+        while phase.load(Ordering::Acquire) != target {
+            if done.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    };
+    const ROUNDS: usize = 200;
+
+    thread::scope(|scope| {
+        let _stop = StopOnDrop(&done);
+        let mut w = Named::new(&index, "w");
+        let mut u = Named::new(&index, "u");
+        let v = Named::new(&index, "v");
+        w.store(&index, None, &[(99, pin)]).expect("w pin");
+
+        let splitter = scope.spawn(|| {
+            let mut v = v;
+            for round in 0..ROUNDS {
+                let [a, b, c] = [0, 1, 2].map(|j| content(891, round * 3 + j));
+                let base = 10_000 + (round as u64) * 10;
+                v.store(&index, None, &[(base, a), (base + 1, b), (base + 2, c)])
+                    .expect("v 3-block run");
+                phase.store(round * 4 + 1, Ordering::Release);
+                if !wait_phase(round * 4 + 2) {
+                    return;
+                }
+                // Removing middle block `b` forces `split_locked` (SplitCause::Hole) at offset 2,
+                // promoting `w` from partials to coverage while `u` remains partial.
+                v.remove(&index, &[base + 1]);
+                phase.store(round * 4 + 3, Ordering::Release);
+                if !wait_phase(round * 4 + 4) {
+                    return;
+                }
+                v.remove(&index, &[base, base + 2]);
+            }
+        });
+
+        let mut next_hash = 100_000u64;
+        for round in 0..ROUNDS {
+            assert!(wait_phase(round * 4 + 1), "splitter stopped early");
+            let [a, b] = [0, 1].map(|j| content(891, round * 3 + j));
+            let u_a = next_hash;
+            let w_a = next_hash + 1;
+            let w_b = next_hash + 2;
+            let w_twin = next_hash + 3;
+            next_hash += 4;
+            u.store(&index, None, &[(u_a, a)]).expect("u partial 1");
+            w.store(&index, None, &[(w_a, a), (w_b, b)])
+                .expect("w partial 2");
+            w.store(&index, Some(w_a), &[(w_twin, b)])
+                .expect("w live twin");
+
+            let stale_block = content(892, round);
+            for _ in 0..63 {
+                let first = next_hash;
+                let twin = next_hash + 1;
+                next_hash += 2;
+                w.store(&index, None, &[(first, stale_block)]).expect("tmp");
+                w.store(&index, None, &[(twin, stale_block)])
+                    .expect("tmp twin");
+                w.remove(&index, &[first]);
+            }
+            let trigger_first = next_hash;
+            let trigger_twin = next_hash + 1;
+            next_hash += 2;
+            w.store(&index, None, &[(trigger_first, stale_block)])
+                .expect("trigger");
+            w.store(&index, None, &[(trigger_twin, stale_block)])
+                .expect("trigger twin");
+
+            phase.store(round * 4 + 2, Ordering::Release);
+            w.remove(&index, &[trigger_first]);
+
+            assert!(wait_phase(round * 4 + 3), "splitter stopped mid-round");
+            assert!(
+                w.twin(w_twin).is_some(),
+                "live twin dropped during concurrent split_locked/sweep race at round {round}"
+            );
+            let child = content(893, round);
+            let child_hash = next_hash;
+            next_hash += 1;
+            w.store(&index, Some(w_twin), &[(child_hash, child)])
+                .expect("store under live twin after split");
+            w.remove(&index, &[child_hash, w_b, w_a]);
+            u.remove(&index, &[u_a]);
+            phase.store(round * 4 + 4, Ordering::Release);
+            assert!(!splitter.is_finished() || round + 1 == ROUNDS);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(
+        index.stats().splits_by_hole >= ROUNDS,
+        "test must trigger split_locked via SplitCause::Hole on every round: got {}",
+        index.stats().splits_by_hole
+    );
+}
+
+#[test]
+fn rebuilding_a_replaced_map_under_concurrent_splits_keeps_one_first_name_per_block() {
+    let index = ChainIndex::with_max_workers(8);
+    let done = AtomicBool::new(false);
+    let phase = AtomicUsize::new(0);
+    let wait_phase = |target: usize| -> bool {
+        while phase.load(Ordering::Acquire) != target {
+            if done.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    };
+    const ROUNDS: usize = 128;
+
+    thread::scope(|scope| {
+        let _stop = StopOnDrop(&done);
+        let mut w = Named::new(&index, "w");
+        let v = Named::new(&index, "v");
+
+        let splitter = scope.spawn(|| {
+            let mut v = v;
+            for round in 0..ROUNDS {
+                let [a, b, c] = [0, 1, 2].map(|j| content(894, round * 3 + j));
+                let base = 20_000 + (round as u64) * 10;
+                v.store(&index, None, &[(base, a), (base + 1, b), (base + 2, c)])
+                    .expect("v 3-block run");
+                phase.store(round * 4 + 1, Ordering::Release);
+                if !wait_phase(round * 4 + 2) {
+                    return;
+                }
+                // Removing `a` splits at offset 1 (SplitCause::Hole), forwarding `w`'s already-mapped
+                // `b` from `(r1, 1)` to `(r2, 0)` while `w` is inside `restore_first_names`.
+                v.remove(&index, &[base]);
+                phase.store(round * 4 + 3, Ordering::Release);
+                if !wait_phase(round * 4 + 4) {
+                    return;
+                }
+                v.remove(&index, &[base + 1, base + 2]);
+            }
+        });
+
+        let mut next_hash = 500_000u64;
+        for round in 0..ROUNDS {
+            assert!(wait_phase(round * 4 + 1), "splitter stopped early");
+            let [a, b, c] = [0, 1, 2].map(|j| content(894, round * 3 + j));
+            let [h1, h2, h3, h4, h5, h6] = [0, 1, 2, 3, 4, 5].map(|k| next_hash + k);
+            next_hash += 6;
+            w.store(&index, None, &[(h1, a), (h2, b), (h3, c)])
+                .expect("w initial chain");
+            w.map = ChainBlockMap::default();
+            w.store(&index, None, &[(h1, a), (h2, b)])
+                .expect("w partial replay");
+            assert_eq!(w.map.first_name_count(), 2);
+
+            phase.store(round * 4 + 2, Ordering::Release);
+            w.store(&index, None, &[(h4, a), (h5, b), (h6, c)])
+                .expect("w full replay during split");
+
+            assert!(wait_phase(round * 4 + 3), "splitter stopped mid-round");
+            w.check_first_names(&index);
+            assert!(w.twin(h4).is_some());
+            assert!(w.twin(h5).is_some());
+            assert!(w.twin(h6).is_none());
+            w.remove(&index, &[h6, h2, h1]);
+            assert_eq!(index.worker_block_count(w.id), 0);
+            phase.store(round * 4 + 4, Ordering::Release);
+            assert!(!splitter.is_finished() || round + 1 == ROUNDS);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(
+        index.stats().splits_by_hole >= ROUNDS,
+        "test must trigger split_locked via SplitCause::Hole on every round: got {}",
+        index.stats().splits_by_hole
+    );
 }

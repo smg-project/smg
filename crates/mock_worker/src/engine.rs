@@ -956,7 +956,7 @@ pub struct RequestFault {
 }
 
 /// The fault as an engine arms it, `None` for one that would do nothing.
-fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
     f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
     match (f.finish_error, f.status, f.after_tokens, &f.error, f.scope) {
@@ -973,7 +973,7 @@ fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
 }
 
-fn check_status(status: u16) -> Result<(), String> {
+pub(crate) fn check_status(status: u16) -> Result<(), String> {
     let why = format!("status must be 0 or an error status (400-599), got {status}");
     matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
 }

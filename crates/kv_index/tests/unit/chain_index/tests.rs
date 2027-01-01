@@ -1119,7 +1119,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             .run,
         suffix.run
     );
-    index.write_placements(a, &blocks, &pending, &mut ma);
+    index.write_placements(a, &blocks, &pending, &mut ma, false);
     assert_eq!(index.stats().moved_hashes, 0);
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
@@ -5896,7 +5896,7 @@ fn moved_hash_into_a_kept_place_split_after_placement_is_not_evicted() {
     index.apply_removed(v, &[b.seq_hash], &mut mv);
     let (t, _) = index.resolve(s).expect("forwarded again");
     assert_ne!(t.run, s.run);
-    index.write_placements(w, &[c, e], &pending, &mut mw);
+    index.write_placements(w, &[c, e], &pending, &mut mw, false);
     assert_eq!(index.stats().moved_hashes, 1);
     assert_eq!(scores(&index, &[x, x, x, x]), vec![(w, 4)]);
     assert_eq!(index.worker_block_count(w), 4);

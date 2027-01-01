@@ -116,16 +116,20 @@ jobs:
             IMPORTANT — Incremental vs full review:
             If EVENT is "synchronize" (new push to existing PR), this is a
             follow-up review. Previous review comments are your memory.
-            1. Run `git diff ${{ env.BEFORE_SHA }}..HEAD` to see only what this push changed.
+            1. Run `git diff --irreversible-delete ${{ env.BEFORE_SHA }}..HEAD` to see only what this push changed.
                If this fails (e.g., force-push rewrote history), fall back to
-               `git diff origin/main...HEAD` for a full review instead.
+               `git diff --irreversible-delete origin/main...HEAD` for a full review instead.
             2. Use the comments from step 3 to see what was already flagged.
             3. Focus on NEW or CHANGED code in this push. Skip re-reviewing
                unchanged code that was already covered.
             4. If a previous comment is now resolved by the new push, do not
                re-post it.
             If EVENT is "opened" or "reopened", do a full review using
-            `git diff origin/main...HEAD`.
+            `git diff --irreversible-delete origin/main...HEAD`.
+            The flag names a deleted file without its text. Judge whether anything still needs
+            the file. Its text is `git show <id>`, with the first id of the deletion's `index` line.
+            Use this same command in every skill and pass it to every agent you start; let none of
+            them run `gh pr diff` or a diff without `--irreversible-delete`, which carry deleted text.
 
             IMPORTANT — Output early:
             Always post inline comments BEFORE doing further exploration.

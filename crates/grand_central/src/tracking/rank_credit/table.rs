@@ -64,6 +64,11 @@ impl RankTable {
         self.held == 0
     }
 
+    #[cfg(test)]
+    pub(super) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &(RankKey, Arc<RankCredit>)> {
         self.slots.iter().flatten()
     }
@@ -92,12 +97,17 @@ impl RankTable {
     }
 
     /// A walk stops at a free slot, so no slot is freed in place; the table is laid anew.
-    pub(super) fn retained(
-        &self,
-        mut stays: impl FnMut(&RankKey, &Arc<RankCredit>) -> bool,
-    ) -> Self {
+    pub(super) fn retained(&self, stays: impl Fn(&RankKey, &Arc<RankCredit>) -> bool) -> Self {
+        let kept = self
+            .iter()
+            .filter(|(rank, since)| stays(rank, since))
+            .count();
+        if kept == 0 {
+            return Self::default();
+        }
+        let cap = (kept * 2).max(4).next_power_of_two();
         let mut next = Self {
-            slots: vec![None; self.slots.len()].into(),
+            slots: vec![None; cap].into(),
             held: 0,
         };
         for (rank, since) in self.iter() {
@@ -105,9 +115,7 @@ impl RankTable {
                 next.insert(*rank, Arc::clone(since));
             }
         }
-        if next.held == 0 {
-            next.slots = Box::default();
-        }
+        debug_assert_eq!(next.slots.len(), cap);
         next
     }
 }

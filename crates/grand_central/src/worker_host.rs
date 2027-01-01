@@ -75,6 +75,8 @@ pub use object::object;
 pub(crate) use object::{dial_address, is_https_url, runtime, wire_number};
 #[cfg(feature = "follower")]
 pub(crate) use objects::HeldRows;
+#[cfg(feature = "controller")]
+pub(crate) use objects::LeavingRead;
 pub use objects::Objects;
 #[cfg(feature = "controller")]
 pub(crate) use objects::RowLent;

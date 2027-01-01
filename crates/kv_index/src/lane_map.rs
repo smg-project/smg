@@ -19,11 +19,7 @@ pub struct BlockRef {
 
 /// Where a further name of a held block points, in one life of the run: the block goes with its
 /// first name, so the run may be gone and its id given to another one while this name stays.
-#[derive(Clone, Copy)]
-struct Twin {
-    at: BlockRef,
-    generation: u32,
-}
+type Twin = (BlockRef, u32);
 
 const MIN_SLOTS: usize = 16;
 const AHEAD: usize = 8;
@@ -110,6 +106,7 @@ pub struct ChainBlockMap {
     len: usize,
     shift: u32,
     twin_sweep_at: u32,
+    twin_evict_budget: u32,
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
@@ -126,6 +123,7 @@ impl Default for ChainBlockMap {
             len: 0,
             shift: 64,
             twin_sweep_at: MIN_TWIN_SWEEP,
+            twin_evict_budget: MIN_TWIN_SWEEP,
             key_xor: keyed::drawn_word(),
             twins: FxHashMap::default(),
         }
@@ -151,6 +149,10 @@ impl ChainBlockMap {
     /// Entries held.
     pub fn len(&self) -> usize {
         self.len + self.twins.len()
+    }
+
+    pub(crate) fn first_name_count(&self) -> usize {
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -223,8 +225,9 @@ impl ChainBlockMap {
         if let Some(at) = self.first_name(key) {
             return Some((at, None));
         }
-        let twin = (!self.twins.is_empty()).then(|| self.twins.get(&self.mixed(key.0)))??;
-        Some((twin.at, Some(twin.generation)))
+        let &(at, generation) =
+            (!self.twins.is_empty()).then(|| self.twins.get(&self.mixed(key.0)))??;
+        Some((at, Some(generation)))
     }
 
     #[inline(always)]
@@ -293,7 +296,7 @@ impl ChainBlockMap {
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         let twin = self.take_twin(key);
         self.set_first_name(key, at)
-            .or_else(|| twin.map(|twin| twin.at))
+            .or_else(|| twin.map(|(a, _)| a))
     }
 
     /// [`Self::insert`] for a key that is no twin.
@@ -335,8 +338,8 @@ impl ChainBlockMap {
     /// Remove `key`; its location when it was present.
     #[inline]
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
-        if let Some(twin) = self.take_twin(key) {
-            return Some(twin.at);
+        if let Some((at, _)) = self.take_twin(key) {
+            return Some(at);
         }
         if self.len == 0 {
             return None;
@@ -355,39 +358,48 @@ impl ChainBlockMap {
     }
 
     #[inline]
-    fn take_twin(&mut self, key: SequenceHash) -> Option<Twin> {
+    pub(crate) fn take_twin(&mut self, key: SequenceHash) -> Option<Twin> {
         (!self.twins.is_empty()).then(|| self.twins.remove(&self.mixed(key.0)))?
     }
 
-    /// Drop the twins among `keys`. No block goes with one.
     #[inline]
-    pub(crate) fn forget_twins(&mut self, keys: impl Iterator<Item = SequenceHash>) {
-        if !self.twins.is_empty() {
-            keys.for_each(|key| {
-                self.twins.remove(&self.mixed(key.0));
-            });
-        }
-    }
-
-    #[inline]
-    pub(crate) fn twins_need_trim(&self) -> bool {
-        !self.twins.is_empty() && (self.len == 0 || self.twins.len() >= self.twin_sweep_at as usize)
-    }
-
-    pub(crate) fn retain_twins(&mut self, mut keep: impl FnMut(BlockRef, u32) -> bool) {
-        if self.len == 0 {
-            self.twins = FxHashMap::default();
-            self.twin_sweep_at = MIN_TWIN_SWEEP;
+    pub(crate) fn trim_twins(&mut self, evicted: usize, keep: impl FnMut(BlockRef, u32) -> bool) {
+        if self.twins.is_empty() {
             return;
         }
-        self.twins.retain(|_, twin| keep(twin.at, twin.generation));
-        let next = (self.twins.len().max(self.len).saturating_mul(2)).max(MIN_TWIN_SWEEP as usize);
+        self.twin_evict_budget = self
+            .twin_evict_budget
+            .saturating_sub(evicted.min(u32::MAX as usize) as u32);
+        if self.len == 0
+            || self.twins.len() >= self.twin_sweep_at as usize
+            || (evicted != 0 && self.twin_evict_budget == 0)
+        {
+            cold(|| self.retain_twins(evicted != 0, keep));
+        }
+    }
+
+    pub(crate) fn retain_twins(
+        &mut self,
+        reset_evict: bool,
+        mut keep: impl FnMut(BlockRef, u32) -> bool,
+    ) {
+        if self.len == 0 {
+            self.twins = FxHashMap::default();
+            (self.twin_sweep_at, self.twin_evict_budget) = (MIN_TWIN_SWEEP, MIN_TWIN_SWEEP);
+            return;
+        }
+        self.twins.retain(|_, &mut (at, g)| keep(at, g));
+        let live = self.twins.len().max(self.len);
+        let next = live.saturating_mul(2).max(MIN_TWIN_SWEEP as usize);
         if self.twins.is_empty() {
             self.twins = FxHashMap::default();
         } else {
             self.twins.shrink_to(next);
         }
         self.twin_sweep_at = next.min(u32::MAX as usize) as u32;
+        if reset_evict || self.twins.is_empty() {
+            self.twin_evict_budget = live.clamp(MIN_TWIN_SWEEP as usize, u32::MAX as usize) as u32;
+        }
     }
 
     /// Name blocks from `first` on that the worker held already: a key that is not the first name of
@@ -409,16 +421,11 @@ impl ChainBlockMap {
         if !fits_compact(first.run, u64::from(first.offset) + (count - 1) as u64) {
             self.widen();
         }
-        let k = &mut self.keys;
         let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
-        let twins = &mut self.twins;
+        let (k, tw) = (&mut self.keys, (&mut self.twins, generation));
         match &mut self.vals {
-            Vals::Compact(v) => {
-                Self::name_again_in((k, v), st, twins, keys, pack_ref(first), generation, leaves);
-            }
-            Vals::Wide(v) => {
-                cold(|| Self::name_again_in((k, v), st, twins, keys, first, generation, leaves));
-            }
+            Vals::Compact(v) => Self::name_again_in((k, v), st, tw, keys, pack_ref(first), leaves),
+            Vals::Wide(v) => cold(|| Self::name_again_in((k, v), st, tw, keys, first, leaves)),
         }
     }
 
@@ -426,36 +433,26 @@ impl ChainBlockMap {
     fn name_again_in<V: Val>(
         (k, vals): Slots<'_, V>,
         (zero, len, s, xor): State<'_>,
-        twins: &mut FxHashMap<u64, Twin>,
+        (twins, g): (&mut FxHashMap<u64, Twin>, u32),
         mut ahead: impl ExactSizeIterator<Item = SequenceHash>,
         base: V,
-        generation: u32,
         mut leaves: impl FnMut(BlockRef, BlockRef) -> bool,
     ) {
         assert!(!k.is_empty());
-        let count = ahead.len();
-        let v = &mut vals[..k.len()];
-        let mut ring = [0u64; AHEAD];
+        let (count, v, mut ring) = (ahead.len(), &mut vals[..k.len()], [0u64; AHEAD]);
         for (index, key) in ahead.by_ref().take(AHEAD).enumerate() {
             ring[index] = Self::mix_prefetch(k, v, s, xor, key.0);
         }
         for index in 0..count {
-            let pos = index % AHEAD;
+            let (pos, val) = (index % AHEAD, base.step(index as u32));
             let mixed = ring[pos];
             if let Some(next) = ahead.next() {
                 ring[pos] = Self::mix_prefetch(k, v, s, xor, next.0);
             }
-            let val = base.step(index as u32);
             if mixed != 0 && Self::probe_keys(k, s, mixed).is_ok_and(|i| v[i] == val) {
                 continue;
             }
-            Self::name_again_slow(
-                (k, v),
-                (zero, len, s),
-                twins,
-                (mixed, val, generation),
-                &mut leaves,
-            );
+            Self::name_again_slow((k, v), (zero, len, s), twins, (mixed, val, g), &mut leaves);
         }
     }
 
@@ -465,21 +462,17 @@ impl ChainBlockMap {
         (k, v): Slots<'_, V>,
         (zero, len, s): (&mut Option<BlockRef>, &mut usize, u32),
         twins: &mut FxHashMap<u64, Twin>,
-        (mixed, val, generation): (u64, V, u32),
+        (mixed, val, g): (u64, V, u32),
         leaves: &mut impl FnMut(BlockRef, BlockRef) -> bool,
     ) {
         let at = val.unpack();
         if mixed == 0 {
-            if *zero == Some(at) {
-                return;
-            }
             if let Some(old) = *zero {
-                if !leaves(old, at) {
+                if old == at || !leaves(old, at) {
                     *zero = Some(at);
                     return;
                 }
-                *zero = None;
-                *len -= 1;
+                (*zero, *len) = (None, *len - 1);
             }
         } else if let Ok(i) = Self::probe_keys(k, s, mixed) {
             if !leaves(v[i].unpack(), at) {
@@ -489,14 +482,7 @@ impl ChainBlockMap {
             Self::remove_at(k, v, s, i);
             *len -= 1;
         }
-        twins.insert(mixed, Twin { at, generation });
-    }
-
-    /// The first name of a twin's block went elsewhere and the block stays: `key` is the first now.
-    pub(crate) fn name_first(&mut self, key: SequenceHash) {
-        if let Some(twin) = self.take_twin(key) {
-            self.set_first_name(key, twin.at);
-        }
+        twins.insert(mixed, (at, g));
     }
 
     /// Vacate `hole` with backward-shift deletion; the caller updates `len`.
@@ -665,8 +651,10 @@ impl ChainBlockMap {
 
     /// Every entry: the first names in table order, then the twins.
     pub fn iter(&self) -> impl Iterator<Item = (SequenceHash, BlockRef)> + '_ {
-        let twins = self.twins.iter();
-        let twins = twins.map(|(&k, twin)| (SequenceHash(self.key(k)), twin.at));
+        let twins = self
+            .twins
+            .iter()
+            .map(|(&k, &(at, _))| (SequenceHash(self.key(k)), at));
         self.first_names().chain(twins)
     }
 

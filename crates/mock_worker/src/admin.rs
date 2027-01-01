@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
+    io,
     sync::Arc,
     time::Duration,
 };
@@ -303,20 +304,11 @@ fn optional<T: std::str::FromStr>(
     }
 }
 
-fn check_status(status: u16) -> Result<(), String> {
-    if status == 0 || (400..=599).contains(&status) {
-        return Ok(());
-    }
-    Err(format!(
-        "status must be 0 or an error status (400-599), got {status}"
-    ))
-}
-
 fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, String> {
     let status: u16 = optional(q, "status")?.unwrap_or(0);
     let count: Option<u32> = optional(q, "count")?;
     let secs: Option<f64> = optional(q, "secs")?;
-    let mut after_tokens: Option<u32> = optional(q, "after_tokens")?;
+    let after_tokens: Option<u32> = optional(q, "after_tokens")?;
     let stall_ms: u64 = optional(q, "stall_ms")?.unwrap_or(0);
     let finish_error = match q.get("finish").map(String::as_str) {
         None => false,
@@ -326,12 +318,6 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
     let error_code = q.get("error_code").map(String::as_str);
     let error_message = q.get("error_message").map(String::as_str);
     let error_retryable: Option<bool> = optional(q, "error_retryable")?;
-    check_status(status)?;
-    if finish_error {
-        after_tokens = Some(after_tokens.unwrap_or(0));
-    } else if status == 0 && after_tokens.is_some() {
-        return Err("after_tokens needs a status to cut the stream with".to_string());
-    }
     let error = match error_code {
         None => {
             if error_message.is_some() {
@@ -342,24 +328,25 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
             }
             None
         }
-        Some("") => return Err("error_code must not be empty".to_string()),
-        Some(code) => {
-            if status == 0 && !finish_error {
-                return Err("error_code needs a status or finish=error".to_string());
-            }
-            Some(ErrorCause {
-                code: code.to_string(),
-                message: error_message.unwrap_or("injected").to_string(),
-                retryable: error_retryable.unwrap_or(false),
-            })
-        }
+        Some(code) => Some(ErrorCause {
+            code: code.to_string(),
+            message: error_message.unwrap_or("injected").to_string(),
+            retryable: error_retryable.unwrap_or(false),
+        }),
     };
-    if status == 0 && stall_ms == 0 && !finish_error {
+    let Some(mut fault) = engine::check_fault(RequestFault {
+        status,
+        stall: Duration::from_millis(stall_ms),
+        after_tokens,
+        finish_error,
+        error,
+        scope: FaultScope::Open,
+    })?
+    else {
         return Ok(None);
-    }
-    let scope = match (count, secs) {
+    };
+    fault.scope = match (count, secs) {
         (Some(_), Some(_)) => return Err("count and secs exclude each other".to_string()),
-        (Some(0), None) => return Err("count must be at least 1".to_string()),
         (Some(n), None) => FaultScope::Requests(n),
         (None, Some(t)) if t.is_finite() && t > 0.0 => Duration::try_from_secs_f64(t)
             .ok()
@@ -369,14 +356,7 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         (None, Some(t)) => return Err(format!("secs must be positive, got {t}")),
         (None, None) => FaultScope::Open,
     };
-    Ok(Some(RequestFault {
-        status,
-        stall: Duration::from_millis(stall_ms),
-        after_tokens,
-        finish_error,
-        error,
-        scope,
-    }))
+    engine::check_fault(fault)
 }
 
 async fn fleet(State(state): State<Arc<AdminState>>) -> Json<Value> {
@@ -720,7 +700,7 @@ async fn fault_restart_publisher(Path(worker): Path<String>) -> Response {
             let r = futures::future::join_all(engines.iter().map(Engine::restart_publisher)).await;
             let (mut timeout, mut why) = (false, String::new());
             for (e, err) in std::iter::zip(&engines, r).filter_map(|(e, a)| Some((e, a.err()?))) {
-                timeout |= err.kind() == std::io::ErrorKind::TimedOut;
+                timeout |= err.kind() == io::ErrorKind::TimedOut;
                 why.push_str(&format!("{}: restart not confirmed: {err}\n", e.name()));
             }
             if !why.is_empty() {
@@ -746,7 +726,7 @@ async fn fault_fail(
         Ok(fault) => fault,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
-    apply(&worker, |e| _ = e.fault_fail(fault.clone()))
+    apply_in(&worker, false, |e| e.fault_fail(fault.clone()))
 }
 
 async fn fault_load_fail(
@@ -757,10 +737,10 @@ async fn fault_load_fail(
         Ok(v) => v,
         Err(response) => return response,
     };
-    if let Err(why) = check_status(status) {
+    if let Err(why) = engine::check_status(status) {
         return (StatusCode::BAD_REQUEST, why).into_response();
     }
-    apply(&worker, |e| _ = e.fault_load_fail(status))
+    apply_in(&worker, false, |e| e.fault_load_fail(status))
 }
 
 async fn fault_load_mute(
@@ -775,18 +755,26 @@ async fn fault_load_mute(
 }
 
 async fn fault_resume(Path(worker): Path<String>) -> Response {
-    apply_in(&worker, true, Engine::resume)
+    apply_in(&worker, true, |e| {
+        e.resume();
+        Ok(())
+    })
 }
 
 fn apply(worker: &str, hook: impl Fn(&Engine)) -> Response {
-    apply_in(worker, false, hook)
+    apply_in(worker, false, |e| {
+        hook(e);
+        Ok(())
+    })
 }
 
-fn apply_in(worker: &str, drain: bool, hook: impl Fn(&Engine)) -> Response {
+fn apply_in(worker: &str, drain: bool, hook: impl Fn(&Engine) -> io::Result<()>) -> Response {
     match select_from(engine::fleet_engines(), worker, drain) {
         Ok(engines) => {
             for e in &engines {
-                hook(e);
+                if let Err(err) = hook(e) {
+                    return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+                }
             }
             let workers: Vec<Value> = engines.iter().map(status_json).collect();
             Json(json!({ "workers": workers })).into_response()
@@ -866,6 +854,9 @@ async fn truth_served() -> Json<Value> {
 }
 
 #[cfg(test)]
+mod fault_tests;
+
+#[cfg(test)]
 mod tests {
     use tokio::sync::{mpsc, oneshot};
 
@@ -926,7 +917,7 @@ mod tests {
         }
     }
 
-    fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pub(super) fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -1095,11 +1086,11 @@ mod tests {
         assert!(g0 > 0 && locked(ranks[1].controls()).group == g0);
     }
 
-    fn gen_of(e: &Engine) -> u64 {
+    pub(super) fn gen_of(e: &Engine) -> u64 {
         e.fault_status().generation
     }
 
-    fn spawn_reg(name: &str) -> Engine {
+    pub(super) fn spawn_reg(name: &str) -> Engine {
         Engine::spawn_named(Default::default(), name.into(), true)
     }
 
@@ -1146,7 +1137,7 @@ mod tests {
         r1.retire_from_oracle();
     }
 
-    async fn restart(worker: &str) -> (StatusCode, String) {
+    pub(super) async fn restart(worker: &str) -> (StatusCode, String) {
         response_parts(fault_restart_publisher(Path(worker.to_string())).await).await
     }
 
@@ -1305,7 +1296,7 @@ mod tests {
         draining.retire_from_oracle();
     }
 
-    async fn response_parts(answer: Response) -> (StatusCode, String) {
+    pub(super) async fn response_parts(answer: Response) -> (StatusCode, String) {
         let status = answer.status();
         let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
             .await
