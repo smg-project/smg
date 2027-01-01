@@ -286,6 +286,32 @@ fn a_decision_that_meets_a_conversion_under_way_converts_nothing_and_waits_for_n
     assert!(held(&pool).is_none() && pool.conversions() == 0);
 
     drop(claim);
+    let pub_claim = pool.publishing.try_lock().expect("publishing is free");
+    use std::{sync::mpsc, thread};
+    let (tx, rx) = mpsc::channel();
+    let result = thread::scope(|s| {
+        s.spawn(|| {
+            let mut other_rows = Vec::new();
+            let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let (written, facts) = pool.write(&workers, &live, &mut other_rows);
+            let _ = tx.send((
+                written[1].load.expect("a report").waiting_uncached_tokens,
+                facts.reported,
+            ));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        if got.is_err() {
+            drop(pub_claim);
+            panic!("decision blocked waiting on publishing lock");
+        }
+        let val = got.expect("received");
+        assert!(held(&pool).is_none() && pool.conversions() == 0);
+        assert!(pool.converting.try_lock().is_some(), "given back");
+        drop(pub_claim);
+        val
+    });
+    assert_eq!(result, (200, true));
+
     let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
     let _ = pool.write(&workers, &live, &mut rows);
     assert!(held(&pool).is_some_and(|converted| converted.is_of(&loads)));
@@ -488,75 +514,6 @@ async fn pool_cells_date_buffered_burst_signals_by_receipt_freshness() {
 }
 
 #[test]
-fn an_in_flight_decider_holding_the_previous_snapshot_hits_previous_reported_without_fallback() {
-    let spec = by_signals(true);
-    let clock = DecisionClock::new();
-    let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
-    let t0 = Instant::now();
-    let (snap1, _) = counts(&[100, 200, 300]);
-    let (snap2, _) = counts(&[700, 800, 900]);
-
-    pool.preconvert((&workers, &snap1), (&clock, clock.micros(t0)));
-    pool.preconvert(
-        (&workers, &snap2),
-        (&clock, clock.micros(t0 + Duration::from_millis(5))),
-    );
-    assert_eq!(pool.conversions(), 2);
-    assert!(held(&pool).is_some_and(|r| r.is_of(&snap2)));
-
-    let _ = take_on_path_conversions();
-    let live1 = Live::at(
-        spec.engine(),
-        &clock,
-        t0 + Duration::from_millis(2),
-        Some(&snap1),
-        None,
-    );
-    let mut rows = Vec::new();
-    let (written1, facts1) = pool.write(&workers, &live1, &mut rows);
-    assert!(facts1.reported);
-    assert_eq!(written1.len(), 3);
-    let cells1 = pool.cells(&workers, &live1).expect("snap1 signal cells");
-    assert_eq!(
-        counted(cells1.cells().expect("cells")),
-        [100.0, 200.0, 300.0].map(|used| Some((1_000.0, used)))
-    );
-    let mut kept = KeptRows::default();
-    let prep = pool.prepare_kept((&workers, &live1), (&mut kept, false, true));
-    let (_, kept_all) = pool.finish_kept((&workers, &live1), &mut kept, prep);
-    assert!(kept_all);
-    assert_eq!(
-        take_on_path_conversions(),
-        (0, 0),
-        "in-flight decider holding previous snapshot must hit previous_reported without fallback"
-    );
-    assert_eq!(pool.conversions(), 2);
-    assert!(held(&pool).is_some_and(|r| r.is_of(&snap2)));
-
-    let live2 = Live::at(
-        spec.engine(),
-        &clock,
-        t0 + Duration::from_millis(6),
-        Some(&snap2),
-        None,
-    );
-    let cells2 = pool.cells(&workers, &live2).expect("snap2 signal cells");
-    assert_eq!(
-        counted(cells2.cells().expect("cells")),
-        [700.0, 800.0, 900.0].map(|used| Some((1_000.0, used)))
-    );
-    assert_eq!(take_on_path_conversions(), (0, 0));
-
-    let weak1 = Arc::downgrade(&snap1);
-    drop(snap1);
-    assert!(
-        weak1.upgrade().is_none(),
-        "previous_reported must not retain LoadSnapshot"
-    );
-}
-
-#[test]
 fn preconverted_rows_match_stale_unreported_and_partial_workers_identically() {
     let spec = applied("least_load");
     let clock = DecisionClock::new();
@@ -717,7 +674,7 @@ async fn rapid_same_instant_snapshots_and_older_cursor_ordering() {
     let mut rows = Vec::new();
     let (w, _) = pool.write(&workers, &live_old, &mut rows);
     assert_eq!(w[0].load.expect("snap1").queued, 1);
-    assert_eq!(take_on_path_conversions(), (0, 0));
+    assert_eq!(take_on_path_conversions().0, 0);
     assert!(held(&pool).is_some_and(|r| r.is_of(&snap2)));
 
     // Stream-0 snapshots published sequentially at the same instant still advance via preconvert.
@@ -792,4 +749,58 @@ fn preconverted_rows_preserve_running_windows_and_signal_cells_without_on_path_w
     );
     let row0 = pre_cells.cells().expect("cells").row(0).expect("row 0");
     assert_eq!((row0[0].value, row0[1].value), (1_000.0, 250.0));
+}
+
+#[test]
+fn preconvert_replaces_reported_without_retaining_previous_snapshot_table() {
+    let spec = by_signals(true);
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let t0 = Instant::now();
+    let (snap1, _) = counts(&[100, 200, 300]);
+    let (snap2, _) = counts(&[700, 800, 900]);
+
+    pool.preconvert((&workers, &snap1), (&clock, clock.micros(t0)));
+    assert_eq!(Arc::weak_count(&snap1), 1);
+    pool.preconvert(
+        (&workers, &snap2),
+        (&clock, clock.micros(t0 + Duration::from_millis(5))),
+    );
+    assert_eq!(pool.conversions(), 2);
+    assert!(held(&pool).is_some_and(|r| r.is_of(&snap2)));
+    assert_eq!(
+        Arc::weak_count(&snap1),
+        0,
+        "replacing reported must drop the previous snapshot's converted table immediately"
+    );
+
+    let _ = take_on_path_conversions();
+    let live2 = Live::at(
+        spec.engine(),
+        &clock,
+        t0 + Duration::from_millis(6),
+        Some(&snap2),
+        None,
+    );
+    let cells2 = pool.cells(&workers, &live2).expect("snap2 signal cells");
+    assert_eq!(
+        counted(cells2.cells().expect("cells")),
+        [700.0, 800.0, 900.0].map(|used| Some((1_000.0, used)))
+    );
+    assert_eq!(take_on_path_conversions(), (0, 0));
+
+    let live1 = Live::at(
+        spec.engine(),
+        &clock,
+        t0 + Duration::from_millis(2),
+        Some(&snap1),
+        None,
+    );
+    let mut rows = Vec::new();
+    let (written1, facts1) = pool.write(&workers, &live1, &mut rows);
+    assert!(facts1.reported && written1.len() == 3);
+    assert_eq!(take_on_path_conversions().0, 0);
+    assert_eq!(pool.conversions(), 2);
+    assert!(held(&pool).is_some_and(|r| r.is_of(&snap2)));
 }

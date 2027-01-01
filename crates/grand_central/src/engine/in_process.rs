@@ -61,7 +61,7 @@ mod with_shadow;
 
 use std::{
     cell::{Cell, RefCell},
-    fmt,
+    fmt, mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     ptr,
     sync::{
@@ -1437,11 +1437,16 @@ impl InProcess {
             t.0.retain(|w| w.strong_count() > 0);
         }
         t.0.push(Arc::downgrade(made));
-        let last = t.1.upgrade();
-        drop(t);
-        if let (Some(loads), Some(r)) = (last, made.members.records.get()) {
+    }
+
+    pub(super) fn preconvert_member(&self, members: &PoolMembers) {
+        if members.workers().is_empty() {
+            return;
+        }
+        let last = self.tracked.lock().1.upgrade();
+        if let (Some(loads), Some(r)) = (last, members.records.get()) {
             let at = (&self.clock, self.clock.micros(Instant::now()));
-            let _ = self.held(|| r.preconvert((made.members.workers(), &loads), at));
+            let _ = self.held(|| r.preconvert((members.workers(), &loads), at));
         }
     }
 
@@ -1462,15 +1467,24 @@ impl InProcess {
     pub(crate) fn preconvert_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let doc = self.document.load();
         if !doc.wants_preconvert() {
+            let stale = mem::take(&mut *self.tracked.lock());
+            drop(stale);
             return;
         }
         let [live, retired] = self.collect_tracked(loads, doc.applied);
         drop(retired);
         let at = (&self.clock, self.clock.micros(now));
-        for m in &live {
-            if let Some(r) = m.members.records.get() {
-                let _ = self.held(|| r.preconvert((m.members.workers(), loads), at));
-            }
+        let staged: Vec<_> = live
+            .iter()
+            .filter_map(|m| {
+                let r = m.members.records.get()?;
+                self.held(|| r.build_preconvert((m.members.workers(), loads), at))
+                    .flatten()
+                    .map(|b| (r, b))
+            })
+            .collect();
+        for (r, b) in staged {
+            r.publish_preconvert(loads, b);
         }
     }
 

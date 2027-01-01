@@ -1111,3 +1111,109 @@ async fn preconvert_loads_covers_named_override_documents_and_drops_retired_outs
     drop(retired);
     task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn cold_round_robin_request_in_mixed_profile_spec_performs_zero_load_conversions() {
+    use smg_worker::runtime::PoolRoutingSummary;
+
+    use crate::engine::records::ON_PATH_WORK;
+
+    let raw = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "ll": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
+            "rr": { "filter": ["healthy"], "pick": "round-robin" },
+            "p2": { "filter": ["healthy"], "score": ["least-load"], "pick": "power-of-two" }
+        },
+        "bindings": [
+            { "match": { "model": "model-ll" }, "profile": "ll" },
+            { "match": { "model": "model-rr" }, "profile": "rr" },
+            { "match": { "model": "model-p2" }, "profile": "p2" }
+        ]
+    }"#;
+    let doc: PolicySpec = serde_json::from_str(raw).expect("valid mixed spec");
+    let spec = AppliedSpec::validate(&doc).expect("spec validates");
+    let engine = Arc::new(InProcess::new(spec));
+
+    let (_feed, channel) = monitor(&reports(64, 2));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.kept().is_some());
+
+    let rr_list: Arc<[Arc<dyn Worker>]> = (0..64)
+        .map(|at| ready_worker(&url(at), "model-rr"))
+        .collect();
+    let p2_list: Arc<[Arc<dyn Worker>]> = (0..64)
+        .map(|at| ready_worker(&url(at), "model-p2"))
+        .collect();
+    let rr_summary = PoolRoutingSummary::from_workers(&rr_list);
+    let p2_summary = PoolRoutingSummary::from_workers(&p2_list);
+    let rr_members = PublishedList::with_summary(rr_list, rr_summary);
+    let p2_members = PublishedList::with_summary(p2_list, p2_summary);
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    let rr_ask = Asks {
+        request: Request {
+            id: b"rr",
+            facts: RequestFacts {
+                model: "model-rr",
+                seed: 1,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        },
+        members: &rr_members,
+        loads: None,
+    };
+    let _ = picked(&engine, &rr_ask);
+    let p2_ask = Asks {
+        request: Request {
+            id: b"p2",
+            facts: RequestFacts {
+                model: "model-p2",
+                seed: 2,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        },
+        members: &p2_members,
+        loads: None,
+    };
+    let _ = picked(&engine, &p2_ask);
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "cold round-robin and power-of-two requests must not run convert_rows on the request path"
+    );
+    assert_eq!(engine.members_of(rr_members.lent()).conversions(), 0);
+    assert_eq!(engine.members_of(p2_members.lent()).conversions(), 0);
+    task.abort();
+}
+
+#[test]
+fn reloading_to_non_preconvert_spec_clears_tracked_lists_and_snapshot() {
+    let engine = preset("least_load");
+    let members = PublishedList::new(pool(4));
+    let _ = engine.members_of(members.lent());
+    let snap1 = LoadSnapshot::from_loads_for_test(vec![(url(0), one_rank_load(10, 0.1, 1_000.0))]);
+    engine.preconvert_loads(&snap1, Instant::now());
+    assert_eq!(engine.tracked.lock().0.len(), 1);
+
+    engine
+        .apply(stock("power_of_two", 2))
+        .expect("reload to power_of_two");
+    drop(members);
+    let snap2 = LoadSnapshot::from_loads_for_test(vec![(url(0), one_rank_load(20, 0.1, 1_000.0))]);
+    engine.preconvert_loads(&snap2, Instant::now());
+
+    assert!(
+        engine.tracked.lock().0.is_empty(),
+        "reloading to non-preconvert spec must prune tracked weak list entries"
+    );
+    assert_eq!(
+        Arc::weak_count(&snap1),
+        0,
+        "reloading to non-preconvert spec must drop the old snapshot weak ref"
+    );
+}

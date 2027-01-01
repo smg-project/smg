@@ -3554,3 +3554,280 @@ async fn keeps_loads_delivers_equal_sent_by_buffered_burst_via_revision() {
     assert_eq!(second[0].worker, id);
     assert_eq!(second[0].row.waiting_uncached_tokens, 25);
 }
+
+#[tokio::test(start_paused = true)]
+async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
+    use crate::{
+        document::spec::{AcrossRanks, PolicySpec, SignalSpec},
+        engine::view::WireModes,
+        service::controller::{
+            decision_slots::tests::{holder, written_ready},
+            warm_lists,
+        },
+        stages::StageRegistry,
+        store::WorkerFacts,
+    };
+
+    #[derive(Debug)]
+    struct CheckingKeeper {
+        store: Arc<MemoryStore>,
+        objects: Arc<Objects<Members>>,
+        column: SignalColumn,
+        expect_min: Arc<AtomicU64>,
+        expect_marker: Arc<AtomicU64>,
+        unconverted: Arc<AtomicUsize>,
+        seen: Arc<Notify>,
+    }
+
+    impl Lifecycle for CheckingKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            let Signal::Load { signals, .. } = *signal else {
+                return;
+            };
+            let marker = self
+                .column
+                .told(signals)
+                .map_or(0, |cell| cell.value as u64);
+            let want = self.expect_marker.load(Ordering::Acquire);
+            if marker == want && want != 0 {
+                let gen = self
+                    .objects
+                    .registry()
+                    .canonical_model_generation("m")
+                    .expect("model m generation");
+                let convs = self.store.deciding(|w| {
+                    w.front()
+                        .members_of(self.objects.lent(&gen, Role::Single))
+                        .conversions()
+                });
+                if convs < self.expect_min.load(Ordering::Acquire) {
+                    self.unconverted.fetch_add(1, Ordering::Relaxed);
+                }
+                self.seen.notify_waiters();
+            }
+        }
+    }
+
+    impl Scorer for CheckingKeeper {
+        fn name(&self) -> &'static str {
+            "checking-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                signal_cells: true,
+                ..Needs::default()
+            }
+        }
+    }
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let expect_min = Arc::new(AtomicU64::new(0));
+    let expect_marker = Arc::new(AtomicU64::new(0));
+    let unconverted = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Notify::new());
+
+    let mut catalog = StageRegistry::builtin();
+    let (k_store, k_objects, k_min, k_marker, k_unconv, k_seen) = (
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        Arc::clone(&expect_min),
+        Arc::clone(&expect_marker),
+        Arc::clone(&unconverted),
+        Arc::clone(&seen),
+    );
+    catalog
+        .scorer_with("checking-keeper", move |build| {
+            Ok(Box::new(CheckingKeeper {
+                store: Arc::clone(&k_store),
+                objects: Arc::clone(&k_objects),
+                column: build.signal_column("held")?,
+                expect_min: Arc::clone(&k_min),
+                expect_marker: Arc::clone(&k_marker),
+                unconverted: Arc::clone(&k_unconv),
+                seen: Arc::clone(&k_seen),
+            }))
+        })
+        .expect("free scorer");
+    let mut doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "score": ["checking-keeper"], "pick": "best" } },
+            "bindings": [{ "profile": "p" }]
+        }"#,
+    )
+    .expect("valid spec");
+    doc.signals.insert(
+        "held".into(),
+        SignalSpec {
+            unit: "tokens".into(),
+            max_age_ms: None,
+            across_ranks: AcrossRanks::default(),
+        },
+    );
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid keeper spec");
+    store.apply(spec).expect("apply spec");
+
+    let _w0 = register_worker(
+        &store,
+        &objects,
+        "http://keep-0:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+    warm_lists::warm_all(&store, &objects);
+
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut teller = JoinSet::new();
+    teller.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let t0 = Instant::now();
+    let snap_at = |marker: u64| {
+        LoadSnapshot::from_loads_for_test(vec![(
+            "http://keep-0:8000".to_owned(),
+            load_report(
+                t0 + Duration::from_millis(marker * 10),
+                marker as i32,
+                100.0,
+                0,
+                Some(marker as f64),
+            ),
+        )])
+    };
+
+    let convs_of = || {
+        let gen = objects
+            .registry()
+            .canonical_model_generation("m")
+            .expect("model m");
+        store.deciding(|w| {
+            w.front()
+                .members_of(objects.lent(&gen, Role::Single))
+                .conversions()
+        })
+    };
+
+    let s1 = snap_at(1);
+    raw_tx.send_replace(Arc::clone(&s1));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &s1)),
+    )
+    .await
+    .expect("s1 published")
+    .expect("open");
+
+    // Branch 1: membership event races a fresh LoadSnapshot publication.
+    for round in 2..=33u64 {
+        let before = convs_of();
+        expect_min.store(before + 1, Ordering::Release);
+        expect_marker.store(round, Ordering::Release);
+        let next = snap_at(round);
+        let aux_url = format!("http://aux-ev-{round}:8000");
+        let _aux = written_ready(
+            &store,
+            &objects,
+            WorkerFacts {
+                key: aux_url.clone(),
+                engine: aux_url,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::HTTP,
+                models: vec!["other".into()],
+                ..WorkerFacts::default()
+            },
+        );
+        raw_tx.send_replace(Arc::clone(&next));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dec_rx.wait_for(|s| Arc::ptr_eq(s, &next)),
+        )
+        .await
+        .expect("event round snapshot published")
+        .expect("open");
+    }
+    assert_eq!(
+        unconverted.load(Ordering::Relaxed),
+        0,
+        "membership-event branch must not install an unconverted snapshot into keepers"
+    );
+
+    // Branch 2: retry (yield_now) after an 8-pass revision burst races a fresh LoadSnapshot.
+    for round in 34..=65u64 {
+        let burst_snap = snap_at(round * 2);
+        let race_snap = snap_at(round * 2 + 1);
+        let before = convs_of();
+        expect_min.store(before + 2, Ordering::Release);
+        expect_marker.store(round * 2 + 1, Ordering::Release);
+        for pass in 0..8usize {
+            let (h_store, h_objects, h_tx, h_race) = (
+                Arc::clone(&store),
+                Arc::clone(&objects),
+                raw_tx.clone(),
+                Arc::clone(&race_snap),
+            );
+            let url = format!("http://aux-retry-{round}-{pass}:8000");
+            on_before_drain_events(&store, move || {
+                let _ = written_ready(
+                    &h_store,
+                    &h_objects,
+                    WorkerFacts {
+                        key: url.clone(),
+                        engine: url,
+                        incarnation: 1,
+                        role: Role::Single,
+                        wire_modes: WireModes::HTTP,
+                        models: vec!["other".into()],
+                        ..WorkerFacts::default()
+                    },
+                );
+                if pass == 7 {
+                    h_tx.send_replace(h_race);
+                }
+            });
+        }
+        raw_tx.send_replace(burst_snap);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dec_rx.wait_for(|s| Arc::ptr_eq(s, &race_snap)),
+        )
+        .await
+        .expect("retry round snapshot published")
+        .expect("open");
+    }
+    assert_eq!(
+        unconverted.load(Ordering::Relaxed),
+        0,
+        "retry branch must not install an unconverted snapshot into keepers"
+    );
+
+    stop_tx.send_replace(true);
+    let _ = teller.join_next().await;
+}

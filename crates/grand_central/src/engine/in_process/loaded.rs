@@ -169,6 +169,15 @@ impl Loaded<'_, '_> {
         members
     }
 
+    /// Off-path warm: fills the list cell and pre-converts from the standing snapshot when enabled.
+    pub(crate) fn warm_members<'a>(self, lent: LentList<'a>) -> &'a PoolMembers {
+        let members = self.members_of(lent);
+        if self.document.spec.engine().preconvert_loads {
+            self.object.preconvert_member(members);
+        }
+        members
+    }
+
     /// Probes only the first entry: a different document at the head yields `None`, even if this
     /// document appears later.
     #[inline]
@@ -270,10 +279,16 @@ fn ids_stand(facts: &[FixedFacts]) -> bool {
 impl InProcess {
     /// An apply between this call and a decision can change the document; inside a decision use
     /// [`Loaded::members_of`] under the decision's document.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn members_of<'a>(&self, lent: LentList<'a>) -> &'a PoolMembers {
         let document = self.in_force();
         self.under(&document).members_of(lent)
+    }
+
+    pub(super) fn warm_members<'a>(&self, lent: LentList<'a>) -> &'a PoolMembers {
+        let document = self.in_force();
+        self.under(&document).warm_members(lent)
     }
 }
 

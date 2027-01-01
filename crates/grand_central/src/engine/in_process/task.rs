@@ -336,8 +336,8 @@ impl InProcess {
         let uses = self.uses_loads();
         let tell = |newest: &Arc<LoadSnapshot>| {
             if uses {
-                self.preconvert_loads(newest, time::Instant::now().into_std());
                 self.tell_loads(members, told, newest);
+                self.preconvert_loads(newest, time::Instant::now().into_std());
             }
             if let Some(at) = newest.latest_complete_at() {
                 self.advance_latest_sample(self.clock.micros(at));
@@ -370,8 +370,8 @@ impl InProcess {
             self.keep_loads(members, told, *feed_gen, feed.as_mut());
         } else if again && self.uses_loads() {
             if let Some(newest) = self.loads.kept() {
-                self.preconvert_loads(&newest, now);
                 self.tell_loads(members, told, &newest);
+                self.preconvert_loads(&newest, now);
             }
         }
     }

@@ -66,7 +66,7 @@ use self::{
         election::ElectionObservation,
         standby::{Lag, LagWriter, Standby},
     },
-    service::{Service, Shared},
+    service::{LoadChannels, Service, Shared},
     workers::worker_objects,
 };
 #[doc(inline)]
@@ -409,7 +409,8 @@ impl Controller {
         let prober =
             worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
         let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
-        let (decider_loads_tx, decider_rx) = watch::channel(Arc::clone(&monitor.loads().borrow()));
+        let raw_loads = monitor.loads();
+        let (decider_loads_tx, decider_rx) = watch::channel(Arc::clone(&raw_loads.borrow()));
         // Under a shared lease, install the fence even without a spec source. Source writes
         // and the spec hook's worker status updates require this replica to lead.
         let shared = Shared::new(
@@ -422,7 +423,7 @@ impl Controller {
                 journal.1,
                 journal.2,
                 workers.holder(),
-                decider_rx,
+                LoadChannels(decider_rx, raw_loads),
             ),
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
@@ -641,8 +642,9 @@ impl Controller {
         Arc::clone(&self.fence)
     }
 
-    /// The receiver of the load monitor's snapshots, held by the deciding threads from bind
-    /// through [`Self::serve`].
+    /// The load snapshots the deciding threads read, held from bind through [`Self::serve`]:
+    /// the monitor's snapshots, republished by `serve`'s load task once standing lists are
+    /// pre-converted, so this channel does not advance before `serve` runs.
     pub fn loads(&self) -> LoadReceiver {
         self.shared.loads.clone()
     }

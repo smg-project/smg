@@ -90,20 +90,20 @@ pub(crate) async fn tell_engine(
     let LoadFeed(mut channel, publish) = channel.into();
     let (mut told, mut gens) = (ToldLoads::default(), store.generations());
     let _ = *gens.borrow_and_update();
-    let initial = Arc::clone(&channel.borrow_and_update());
+    let mut newest = Arc::clone(&channel.borrow_and_update());
     let mut retry = false;
     let send =
         |s: &Arc<LoadSnapshot>| _ = publish.as_ref().map(|tx| tx.send_replace(Arc::clone(s)));
-    if !initial.is_empty() {
-        store.deciding(|w| tell(w, &objects, &initial, Instant::now()));
-        retry = !told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
-        send(&initial);
+    if !newest.is_empty() {
+        store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
+        retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
+        send(&newest);
     }
     let mut open = [true; 2];
     loop {
         tokio::select! {
             ok = channel.changed(), if open[0] => if ok.is_ok() {
-                let newest = Arc::clone(&channel.borrow_and_update());
+                newest = Arc::clone(&channel.borrow_and_update());
                 store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
                 send(&newest);
@@ -112,7 +112,7 @@ pub(crate) async fn tell_engine(
             },
             ok = gens.changed(), if open[1] => if ok.is_ok() {
                 let _ = *gens.borrow_and_update();
-                let newest = Arc::clone(&channel.borrow());
+                newest = Arc::clone(&channel.borrow_and_update());
                 store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
                 send(&newest);
@@ -123,7 +123,6 @@ pub(crate) async fn tell_engine(
                 let mut pending = Vec::new();
                 let (full, changed) = told.apply_event(ev, &objects, &mut pending);
                 if full || changed || !pending.is_empty() {
-                    let newest = Arc::clone(&channel.borrow());
                     retry = !told.tell_keepers(
                         (&store, &objects, &gens),
                         &newest,
@@ -135,7 +134,6 @@ pub(crate) async fn tell_engine(
                 }
             }
             () = tokio::task::yield_now(), if retry => {
-                let newest = Arc::clone(&channel.borrow());
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), true);
             }
             _ = stop.wait_for(|stop| *stop) => break,

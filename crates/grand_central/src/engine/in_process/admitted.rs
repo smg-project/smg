@@ -1133,7 +1133,7 @@ impl InProcess {
                     return;
                 }
                 let _joined = self.held(|| {
-                    let pools: Vec<_> = lent.iter().map(|lent| own.members_of(*lent)).collect();
+                    let pools: Vec<_> = lent.iter().map(|lent| own.warm_members(*lent)).collect();
                     let stand = pools.iter().map(|of| (&of.workers, of.live()));
                     held.extend(stand.map(|(list, live)| (Arc::clone(list), Arc::clone(live))));
                     let place = ((&*model, phase), now);
