@@ -198,7 +198,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         Ok(receiver)
     }
 
-    fn handed(&mut self, request_id: &str, attempt: u64) {
+    fn handed(&mut self, request_id: &str, attempt: u64, prompt_tokens: Option<u64>) {
         let Some(entry) = self.requests.get_mut(request_id) else {
             return;
         };
@@ -206,13 +206,24 @@ impl<O: EngineOutput> RequestRegistry<O> {
             return;
         }
         entry.handed = true;
+        if let Some(tokens) = prompt_tokens {
+            entry.prompt_tokens = tokens;
+        }
         if entry.progress.started {
             return;
         }
         let prompt_tokens = entry.prompt_tokens;
         self.prefill_pending = self.prefill_pending.saturating_add(prompt_tokens);
         let allowance = self.prefill_allowance(prompt_tokens);
-        self.work_end = deadline(self.work_end.max(Instant::now()), allowance);
+        if !allowance.is_zero() {
+            let now = Instant::now();
+            if let Some(since) = self.in_flight_since.filter(|_| now > self.work_end) {
+                self.unanswered_before = self
+                    .unanswered_before
+                    .saturating_add(now.saturating_duration_since(since.max(self.work_end)));
+            }
+            self.work_end = deadline(self.work_end.max(now), allowance);
+        }
     }
 
     fn prefilled(&mut self, entry: &mut InFlight<O>) {
@@ -821,6 +832,12 @@ impl RoutingState {
         }
         (load, received.received_at)
     }
+
+    fn clear_active_kv_usage(&mut self, index: u32) {
+        if let Some(ReceivedLoad { load, .. }) = self.load.get_mut(&index) {
+            load.active_kv_usage = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1254,8 +1271,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         if zero_kv && !retains_kv {
             rank.release_leases();
         }
+        let mut cleared_idle = false;
         if retains_kv {
             rank.kv_pinned_by_transfer = true;
+            cleared_idle = rank.idle == Idle::Confirmed && raw_counts.is_none();
             rank.idle = Idle::Unknown;
         }
         if handed_empty && !live_aborted && (matched_finish || raw_counts == Some((0, 0))) {
@@ -1265,6 +1284,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&engine_index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(engine_index);
         }
     }
 
@@ -1282,8 +1304,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             return AbortRecorded::None;
         };
         let mut recorded = AbortRecorded::None;
+        let mut cleared_idle = false;
         if let Some(entry) = rank.inflight.remove(request_id) {
             if let Some(progress) = progress {
+                cleared_idle = rank.idle == Idle::Confirmed;
                 recorded = rank.record_abort(request_id, entry, progress, Instant::now());
             }
         }
@@ -1296,6 +1320,9 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
             }
+        }
+        if cleared_idle {
+            routing.clear_active_kv_usage(index);
         }
         recorded
     }
@@ -1365,6 +1392,9 @@ impl<P: EngineProtocol> ClientInner<P> {
                             rank.last_idle_report = None;
                         }
                     }
+                }
+                if cleared_idle {
+                    routing.clear_active_kv_usage(index);
                 }
             }
         }
@@ -2287,7 +2317,27 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            false,
+            SHARED,
+            at_send,
+            |req, layout, _| P::encode_add(req, layout),
+        )
+        .await
+    }
+
+    /// [`submit_with_aux_at_send`](Self::submit_with_aux_at_send) charging `prefill_tokens` for
+    /// the selected engine (`None` uses [`EngineProtocol::prompt_tokens`]) to
+    /// [`Self::prefill_pending_tokens`] and the silence-death prefill allowance.
+    pub async fn submit_with_prefill_tokens(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        prefill_tokens: impl FnOnce(&EngineId) -> Option<u64>,
+        at_send: AtSend<'_>,
+    ) -> Result<RequestStream<P>> {
+        self.submit_encoded(
+            request,
+            extra_aux_frames,
+            (false, prefill_tokens),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2304,7 +2354,7 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            owned_queue,
+            (owned_queue, |_| None),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2315,7 +2365,7 @@ impl<P: EngineProtocol> Client<P> {
         &self,
         mut request: P::Request,
         extra_aux_frames: Vec<Bytes>,
-        owned_queue: bool,
+        (owned_queue, prefill_tokens): (bool, impl FnOnce(&EngineId) -> Option<u64>),
         at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
@@ -2404,6 +2454,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             armed: true,
         };
+        let prefill = prefill_tokens(&guard.engine_id);
         self.inner.loads_moved();
         let (payload, mut aux_frames) = match encode(
             &request,
@@ -2437,7 +2488,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner
             .registry
             .lock()
-            .handed(&guard.request_id, attempt);
+            .handed(&guard.request_id, attempt, prefill);
         self.inner.loads_moved();
 
         if !owned_queue {
@@ -2552,7 +2603,7 @@ impl Client<TokenSpeedProtocol> {
         session_id: &str,
         at_send: AtSend<'_>,
     ) -> Result<TokenSpeedStream> {
-        self.submit_encoded(request, Vec::new(), false, at_send, |req, _, engine| {
+        self.submit_encoded(request, Vec::new(), SHARED, at_send, |req, _, engine| {
             if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
                 return Err(Error::UnsupportedField {
                     context: "the connected TokenSpeed engine's declared request layout",
@@ -2692,6 +2743,7 @@ fn far_future() -> Instant {
 pub const ENGINE_PREFILL_TOKENS_PER_SEC: u64 = 2_000;
 
 const DRAIN_REWAKES_PER_PROMPT: u8 = 3;
+const SHARED: (bool, fn(&EngineId) -> Option<u64>) = (false, |_| None);
 
 const ENGINE_INPUT_DEATH_TIMEOUT: Duration = ENGINE_SILENCE_DEATH_TIMEOUT;
 

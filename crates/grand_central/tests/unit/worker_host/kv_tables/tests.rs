@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, ops::Deref, sync::Arc};
 
 use kv_index::{chain_prefix_hash, ApplyError, ContentHash, GroupKind, ReferenceIndexer};
-use rustc_hash::FxHashMap;
 use smg_worker::kv_events::port::{
     BatchFacts, BatchOutcome, KvCursor, ResyncReason, SnapshotChunk,
 };
@@ -51,35 +50,6 @@ impl KvTables {
     #[cfg(feature = "controller")]
     pub(crate) fn finish_block_size_epoch_bump(&self) {
         self.block_sizes_epoch.fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {
-        let (index, rows) = {
-            let table = self.table.lock();
-            let Some(ModelIndex { index, .. }) = table.indexes.get(model) else {
-                return Vec::new();
-            };
-            let rows: FxHashMap<u32, WorkerId> = table
-                .lanes
-                .iter()
-                .filter(|(_, entry)| &*entry.model == model)
-                .filter_map(|(id, entry)| Some((entry.lane.lock().held.as_ref()?.worker, *id)))
-                .collect();
-            (Arc::clone(index), rows)
-        };
-        let mut held = Vec::new();
-        index.chain.score_into(
-            hashes,
-            |hash| *hash,
-            false,
-            |worker, blocks| {
-                if let Some(id) = rows.get(&worker) {
-                    held.push((*id, blocks));
-                }
-            },
-        );
-        held.sort_unstable();
-        held
     }
 
     fn indexes(&self) -> usize {

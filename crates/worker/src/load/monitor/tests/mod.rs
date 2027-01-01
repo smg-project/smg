@@ -2916,6 +2916,165 @@ async fn a_replaced_workers_late_eviction_leaves_its_successors_report() {
     assert_eq!(published_rows(&monitor), vec![(0, 9)]);
 }
 
+#[tokio::test]
+async fn a_departed_workers_late_eviction_leaves_a_polled_successors_dp_rank_loads() {
+    const BODY: &str = r#"{"dp_rank_count":2,"loads":[
+        {"dp_rank":0,"num_used_tokens":100,"max_total_num_tokens":1000},
+        {"dp_rank":1,"num_used_tokens":900,"max_total_num_tokens":1000}]}"#;
+    let app = axum::Router::new().route(
+        "/v1/loads",
+        axum::routing::get(|| async { (StatusCode::OK, BODY) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("stub serve");
+    });
+
+    let group = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+
+    for use_replace in [false, true] {
+        let (registry, monitor) = build_monitor();
+        let first = ready_worker(&url, "m");
+        let id = registry.register(Arc::clone(&first)).unwrap();
+        poll_group_once(&monitor, &group, Duration::from_secs(10), Instant::now()).await;
+        assert_eq!(
+            monitor
+                .worker_load_manager
+                .select_and_increment_lowest_dp_load(first.as_ref(), 0),
+            Some(0),
+            "first worker poll must lay rank loads (replace={use_replace})"
+        );
+
+        let next = ready_worker(&url, "m");
+        if use_replace {
+            assert!(registry.replace(&id, Arc::clone(&next)));
+        } else {
+            assert!(registry.remove(&id).is_some());
+            registry.register(Arc::clone(&next)).unwrap();
+        }
+        poll_group_once(&monitor, &group, Duration::from_secs(10), Instant::now()).await;
+        assert_eq!(
+            monitor
+                .worker_load_manager
+                .select_and_increment_lowest_dp_load(next.as_ref(), 0),
+            Some(0),
+            "successor worker poll must lay rank loads (replace={use_replace})"
+        );
+
+        monitor.evict_worker_loads(&first);
+
+        assert_eq!(
+            monitor
+                .worker_load_manager
+                .select_and_increment_lowest_dp_load(next.as_ref(), 0),
+            Some(0),
+            "late eviction of prior worker must preserve successor rank loads (replace={use_replace})"
+        );
+    }
+}
+
+#[test]
+fn a_departed_workers_late_empty_poll_leaves_a_successors_dp_rank_loads() {
+    let now = Instant::now();
+    let empty = WorkerLoadResponse::default();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let manager = Arc::new(WorkerLoadManager::new());
+    let sink = ClassicLoadSink::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        Arc::clone(&manager),
+    );
+    let first = ready_worker("http://w:1", "m");
+    let id = registry.register(Arc::clone(&first)).unwrap();
+    assert!(registry.remove(&id).is_some());
+    let next = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&next)).unwrap();
+    manager.update_dp_loads(vec![(&next, HashMap::from([(0, 100), (1, 900)]))]);
+
+    sink.report(
+        &[PolledMember {
+            worker: &first,
+            answer: Some(&empty),
+            on_file: None,
+        }],
+        now,
+    );
+    assert_eq!(
+        manager.select_and_increment_lowest_dp_load(next.as_ref(), 0),
+        Some(0),
+        "empty poll for departed worker must not clear successor rank loads"
+    );
+
+    let pinned_worker = |url: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let first_dp = pinned_worker("http://w-dp:1");
+    let dp_id = registry.register(Arc::clone(&first_dp)).unwrap();
+    assert!(registry.remove(&dp_id).is_some());
+    let next_dp = pinned_worker("http://w-dp:1");
+    registry.register(Arc::clone(&next_dp)).unwrap();
+    manager.update_dp_loads(vec![(&next_dp, HashMap::from([(0, 100), (1, 200)]))]);
+
+    sink.report(
+        &[PolledMember {
+            worker: &first_dp,
+            answer: Some(&empty),
+            on_file: None,
+        }],
+        now,
+    );
+    assert_eq!(
+        manager.select_and_increment_lowest_dp_load(next_dp.as_ref(), 0),
+        Some(1),
+        "empty poll for departed pinned worker must not clear successor rank"
+    );
+}
+
+#[test]
+fn a_departed_workers_forget_leaves_a_successors_pushed_receipt() {
+    let now = Instant::now();
+    let interval = Duration::from_secs(5);
+    let registry = Arc::new(WorkerRegistry::new());
+    let sink = ClassicLoadSink::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        Arc::new(WorkerLoadManager::new()),
+    );
+    let first = ready_worker("http://w:1", "m");
+    let id = registry.register(Arc::clone(&first)).unwrap();
+    assert!(registry.remove(&id).is_some());
+    let next = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&next)).unwrap();
+
+    sink.record(&next, 0, &WorkerLoadResponse::default(), now, now);
+    assert_eq!(sink.poll_mode(&next, now, interval), PollMode::Suppressed);
+
+    sink.forget(&first);
+
+    assert_eq!(
+        sink.poll_mode(&next, now, interval),
+        PollMode::Suppressed,
+        "forgetting a departed worker must not drop its successor's pushed receipt"
+    );
+}
+
 struct StoppedAtForget {
     classic: ClassicLoadSink<crate::test_support::Members>,
     entered: mpsc::Sender<()>,
