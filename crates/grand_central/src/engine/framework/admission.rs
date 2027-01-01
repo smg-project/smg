@@ -993,9 +993,13 @@ impl LoadLimits {
     }
 
     fn closed(&self) -> u64 {
+        self.closed_on(self.enforced_queue_pools())
+    }
+
+    pub(super) fn closed_on(&self, enforced: u8) -> u64 {
         let mut closed = 0;
         for (pool, room) in self.pools.iter().enumerate() {
-            if self.enforced_queue_pools() & (1 << pool) != 0 {
+            if enforced & (1 << pool) != 0 {
                 closed |= self.closed_by_pool(room, true);
             }
         }

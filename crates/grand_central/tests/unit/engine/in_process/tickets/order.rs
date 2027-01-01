@@ -918,8 +918,8 @@ impl Room for AgedRoom {
         self.0.arrives(part, pools, band)
     }
 
-    fn measure(&self, band: i32) -> Measure {
-        self.0.measure(band)
+    fn measure(&self, band: i32, pools: u8) -> Measure {
+        self.0.measure(band, pools)
     }
 
     fn unbook(&self, part: Part, pools: u8) {

@@ -47,8 +47,8 @@ impl Room for LoadLimits {
         Self::candidate_on(self, Under { part, level }, pools) && self.pass_first()
     }
 
-    fn measure(&self, band: i32) -> Measure {
-        Self::measure(self, self.hold().entries.level_of(band))
+    fn measure(&self, band: i32, pools: u8) -> Measure {
+        Self::measure_on(self, self.hold().entries.level_of(band), pools)
     }
 
     fn unbook(&self, _: Part, pools: u8) {

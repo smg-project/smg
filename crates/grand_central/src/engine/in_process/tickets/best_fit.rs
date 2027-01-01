@@ -9,6 +9,7 @@ use super::{
     order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
     Part, Room, Ticket,
 };
+use crate::engine::framework::admission::booked::{DECODES, FIRST, PREFILL_ONLY};
 
 #[derive(Clone, Copy)]
 struct Read {
@@ -117,13 +118,42 @@ impl Chooses for BestFit {
         if self.gone == REACH || (self.whole && self.held == self.gone) {
             return Look::End;
         }
-        let measure = room.measure(band);
-        if measure.full() {
-            return Look::End;
-        }
-        self.fill(order, tickets, asks);
+        let head_prefill = if self.held > 0 {
+            self.reach[0].pools & PREFILL_ONLY != 0
+        } else {
+            order
+                .first()
+                .and_then(|&(_, id)| tickets.get(&id))
+                .is_some_and(|t| t.pools & PREFILL_ONLY != 0)
+        };
+        let (measure, limit) = if head_prefill {
+            self.fill(order, tickets, asks);
+            let pair_at = self.reach[..self.held]
+                .iter()
+                .position(|r| r.pools & PREFILL_ONLY == 0);
+            let pair = pair_at.map(|_| room.measure(band, FIRST | DECODES));
+            let (measure, limit) = match (pair_at, pair) {
+                (Some(_), Some(m)) if !m.full() => (m, self.held),
+                (Some(0), _) => return Look::End,
+                (at, _) => (
+                    room.measure(band, FIRST | PREFILL_ONLY),
+                    at.unwrap_or(self.held),
+                ),
+            };
+            if measure.full() {
+                return Look::End;
+            }
+            (measure, limit)
+        } else {
+            let measure = room.measure(band, FIRST | DECODES);
+            if measure.full() {
+                return Look::End;
+            }
+            self.fill(order, tickets, asks);
+            (measure, self.held)
+        };
         let (mut least, mut best) = (f64::INFINITY, None);
-        for (at, read) in self.reach.iter().take(self.held).enumerate() {
+        for (at, read) in self.reach.iter().take(limit).enumerate() {
             if read.lost {
                 continue;
             }

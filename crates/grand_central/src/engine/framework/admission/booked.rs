@@ -588,12 +588,17 @@ impl LoadLimits {
         Some((most / mark, measure))
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
-        if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
+        self.measure_on(level, FIRST | DECODES)
+    }
+
+    #[inline(never)]
+    pub(crate) fn measure_on(&self, level: usize, pools: u8) -> Measure {
+        let enforced = self.checked_pools(pools);
+        if self.waiting_for_count() || self.closed_on(enforced) & crossed_for(level) != 0 {
             return Measure::FULL;
         }
-        let enforced = self.enforced_queue_pools();
         if self.checks_usable()
             && (0..self.pools.len())
                 .any(|pool| enforced & (1 << pool) != 0 && !self.usable_beyond_turns(pool, level))

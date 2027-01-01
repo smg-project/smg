@@ -86,7 +86,7 @@ pub(crate) trait Room {
     /// Whether a returning booked turn still sees an open worker beyond the other turns out.
     /// Sized bands also check usable workers and any maintained exact pool summary.
     fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
-    fn measure(&self, band: i32) -> Measure;
+    fn measure(&self, band: i32, pools: u8) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool;
@@ -158,8 +158,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).arrives(part, pools, band)
     }
 
-    fn measure(&self, band: i32) -> Measure {
-        (**self).measure(band)
+    fn measure(&self, band: i32, pools: u8) -> Measure {
+        (**self).measure(band, pools)
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -273,8 +273,8 @@ impl Room for Handed<'_> {
         self.left.get() && Room::arrives(self.room, part, pools, band)
     }
 
-    fn measure(&self, band: i32) -> Measure {
-        Room::measure(self.room, band)
+    fn measure(&self, band: i32, pools: u8) -> Measure {
+        Room::measure(self.room, band, pools)
     }
 
     fn unbook(&self, part: Part, pools: u8) {
