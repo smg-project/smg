@@ -702,3 +702,97 @@ fn a_controller_single_dispatch_converts_its_booking_in_place_without_closing_th
     lifecycle::released(&bed.0, &hand, &a_released(first.id.0)).expect("the frame reads");
     lifecycle::released(&bed.0, &hand, &a_released(second.id.0)).expect("the frame reads");
 }
+
+#[test]
+fn controller_single_reopened_worker_does_not_funnel_lower_band_burst() {
+    use smg_worker::load::state::one_rank_load;
+
+    let mut document = PolicySpec::preset("round_robin").expect("preset");
+    document.generation = 1;
+    let written = serde_json::json!({
+        "share": 1.0,
+        "load_limits": {
+            "single": [{
+                "limit": 112,
+                "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+            }]
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -100, "size": 32, "timeout_ms": 60_000, "limit_percent": 50 },
+                { "priority": 0, "size": 32, "timeout_ms": 60_000, "limit_percent": 100 },
+            ],
+        },
+    });
+    let admission = serde_json::from_value(written).expect("admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("spec validates");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("spec applies");
+    let ids: Vec<_> = (0..16).map(|i| member(&store, &objects, i)).collect();
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+
+    // Staff the pool before reporting loads.
+    let mut staff = frame_of(1, None);
+    staff.facts.as_mut().expect("facts").priority = 0;
+    assert!(answered(&bed, staff, GATEWAY, false).pick().is_some());
+
+    let mut now = Instant::now();
+    let mut report = |loads: &[i32; 16]| {
+        now += Duration::from_secs(1);
+        let entries = ids
+            .iter()
+            .zip(loads)
+            .map(|(&id, &running)| {
+                let row = bed.1.read_row(id).expect("row").facts;
+                let mut load = one_rank_load(0, 0.0, 0.0);
+                load.loads[0].dp_rank = i32::from(row.dp_rank);
+                load.loads[0].num_running_reqs = running;
+                load.sampled_at = Some(now);
+                (row.key, load)
+            })
+            .collect();
+        let snap = LoadSnapshot::from_loads_for_test(entries);
+        bed.0
+            .with_snapshot(|world| world.applied().reported(&snap, now));
+    };
+
+    report(&[56; 16]);
+    let t1 = ticket_of(&asked(&bed, (2, GATEWAY), None, false));
+    let t2 = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+
+    let mut one_open = [52; 16];
+    one_open[0] = 50;
+    report(&one_open);
+
+    let p1 = asked(&bed, (2, GATEWAY), Some(t1), false);
+    let picked1 = p1.pick().expect("T1 takes reopened W0");
+    assert_eq!(
+        picked1.targets.first().expect("target").id,
+        ids[0],
+        "T1 must land on reopened W0"
+    );
+    let still_held = asked(&bed, (3, GATEWAY), Some(t2), false);
+    assert_eq!(
+        ticket_of(&still_held),
+        t2,
+        "controller must not wake T2 onto single reopened worker W0 at 51"
+    );
+
+    let mut second_open = one_open;
+    second_open[1] = 50;
+    report(&second_open);
+    let p2 = asked(&bed, (3, GATEWAY), Some(t2), false);
+    let picked2 = p2.pick().expect("T2 wakes once W1 reopens at 50");
+    assert_eq!(
+        picked2.targets.first().expect("target").id,
+        ids[1],
+        "T2 must spread onto reopened W1"
+    );
+}

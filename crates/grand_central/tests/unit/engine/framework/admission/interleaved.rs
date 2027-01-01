@@ -205,7 +205,7 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark and kept it, and a clear ran before its exchange.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, (0, 0));
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -226,7 +226,7 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, (0, 0));
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -937,4 +937,138 @@ fn a_report_overloading_the_last_free_worker_closes_the_latch_before_restating_o
         !open && !open_at,
         "latch stayed open mid-report after the last free worker was marked overloaded"
     );
+}
+
+#[test]
+fn ceiling_reopen_marks_do_not_arm_narrow_reopen_tracking() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let make_rule = || LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            112.0,
+            Some(&tally),
+        )
+    };
+    let room = room_holding(hold, |_| vec![make_rule()], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 56), (1, 56)], start), start);
+    let at1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 55), (1, 56)], at1), &room.clock, at1);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 is counted");
+    let bit = over_bit(0, 1);
+    let was = member.load.over.load(SeqCst);
+    assert_ne!(was & bit, 0, "worker 0 stays closed at 55 above 50.4");
+
+    let rule = make_rule();
+    let mut ceiling_track = (0, 0);
+    let still = member.judge_level(
+        (was, 0, 1, 0),
+        (&rule, (56.0, 56.0), (55.0, 0.0), 0.0),
+        0,
+        &mut ceiling_track,
+    );
+    assert!(!still, "55 < 56 reopens under ceiling marks");
+    assert_eq!(
+        ceiling_track.0, 0,
+        "ceiling reopen (marks.1 == marks.0) must not arm narrow-reopen tracking"
+    );
+    let _ = member.restated(was, was & !bit, ceiling_track);
+    assert_eq!(
+        member.load.over.load(SeqCst) & bit,
+        0,
+        "ceiling-reopened worker stays open at 55 without immediate re-close"
+    );
+
+    let mut hyst_track = (0, 0);
+    let still_hyst = member.judge_level(
+        (was, 0, 1, 0),
+        (&rule, (56.0, 50.4), (50.0, 0.0), 0.0),
+        0,
+        &mut hyst_track,
+    );
+    assert!(!still_hyst, "50 <= 50.4 reopens under hysteresis marks");
+    assert_eq!(
+        hyst_track.0, bit,
+        "hysteresis reopen (marks.1 < marks.0) arms narrow-reopen tracking"
+    );
+}
+
+#[test]
+fn stabilize_recrosses_narrow_reopen_when_pick_lands_before_remark_below_near() {
+    use crate::engine::framework::admission::{BandEntries, BandTerms};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 50,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room = room_holding(hold, |_| vec![rule], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 40), (1, 50)], start), start);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 is counted");
+    let bit = over_bit(0, 1);
+
+    for seed in 1..=10 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    assert_ne!(member.load.over.load(SeqCst) & bit, 0, "W0 closed at 50");
+    for seed in 1..=4 {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+    assert_ne!(
+        member.load.over.load(SeqCst) & bit,
+        0,
+        "W0 stays closed at 46 > 45"
+    );
+
+    let racing = Arc::clone(&member);
+    at_the_rejudge(move || {
+        // Concurrent pick lands after rejudged_step reads on=5 and stays below near=10 (6 < 10).
+        racing.load.on.add(Part::default(), 0);
+    });
+    room.admitted.unbook(Key::Seed(5), FIRST);
+
+    assert_ne!(
+        member.load.over.load(SeqCst) & bit,
+        0,
+        "stabilize re-cross must re-close narrow reopen when concurrent pick raises load to 46 > 45"
+    );
+    assert!(
+        !room.load_limits.open_at(1),
+        "level-1 latch stays closed with W0 at 46 and W1 at 50"
+    );
+    for seed in 6..=10 {
+        room.admitted.unbook(Key::Seed(seed), FIRST);
+    }
+    member.load.on.less((1, 0, 0));
 }

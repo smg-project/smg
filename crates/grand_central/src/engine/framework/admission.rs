@@ -516,6 +516,10 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    /// Ready, counted workers participating in `queue_rules` on this pool (matches `free`).
+    counted: AtomicI32,
+    /// Bumped when a lowered level (`level - 1`) reaches wide-open capacity, expiring narrow reopens.
+    wide_gen: [AtomicU64; BandEntries::MOST],
     /// `free` without the workers that only a request limit refuses, where such a limit stands.
     usable: [AtomicI32; BandEntries::LEVELS],
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
@@ -1195,9 +1199,13 @@ pub(super) struct Since {
     load: Arc<WorkerLoad>,
     unobservable: bool,
     sizing_slot: AtomicU32,
+    /// Lower-band (`level > 0`) `over_bit` mask reopened from hysteresis while pool may be narrow.
+    reopened: AtomicU64,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    /// `PoolRoom::wide_gen[level - 1]` captured when `reopened` recorded a bit at `level`.
+    reopen_gen: [AtomicU64; BandEntries::MOST],
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -2198,6 +2206,7 @@ impl Held {
             load.near.state(near);
             let mut freed_sized_room = false;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
+            let (reopened, mut rtrack) = (since.reopened.load(SeqCst), (0, 0));
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends, _)) = *part else {
@@ -2264,12 +2273,8 @@ impl Held {
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
-                    let overloaded = if was & bit != 0 {
-                        !load_limits.is_back((over, back), held, added, 0.0)
-                    } else {
-                        load_limits.reaches(over, held, added)
-                    };
-                    if overloaded {
+                    let judge = (was, at, level, reopened);
+                    if since.judge_level(judge, (rule, (over, back), held, added), 0, &mut rtrack) {
                         is |= bit;
                     }
                 }
@@ -2310,7 +2315,7 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is);
+            let (mut cleared, mut gained) = since.restated(was, is, rtrack);
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2369,9 +2374,11 @@ impl Held {
     #[cold]
     fn mark_not_ready(&mut self) {
         for m in &mut self.of {
+            let _judging = m.since.load.judging.lock();
             m.parts.fill(None);
             let was = m.since.mark(NOT_READY);
             if was & NOT_READY == 0 {
+                m.since.reopened.store(0, SeqCst);
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
@@ -2486,6 +2493,8 @@ impl Held {
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
+                        reopened: AtomicU64::new(0),
+                        reopen_gen: Default::default(),
                     });
                     (since, None)
                 }

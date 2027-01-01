@@ -699,3 +699,487 @@ async fn a_starved_ticket_passes_over_the_highest_queues_limit_percent() {
     assert!(!engine.tickets.turned_for(high.id, MODEL, FIRST));
     drop((turned, placed));
 }
+
+fn narrow_reopen_doc(load_limits: Value) -> PolicySpec {
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 64,
+            "timeout_ms": 60_000,
+            "limit_percent": 50,
+        },
+        {
+            "priority": 0,
+            "size": 64,
+            "timeout_ms": 60_000,
+            "limit_percent": 100,
+        },
+    ]);
+    queued(holding(stock("round_robin"), 1, load_limits, 64), queues)
+}
+
+#[tokio::test]
+async fn single_reopened_worker_does_not_funnel_queued_lower_band_burst_and_preserves_liveness() {
+    let load_limits = json!({
+        "single": [{ "limit": 112, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let engine = hosted(&narrow_reopen_doc(load_limits));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let req = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, FIRST);
+
+    // Normal full-fleet open fill reaches every worker's 50% ceiling (56 * 16 = 896).
+    let mut by_worker: Vec<Vec<_>> = (0..16).map(|_| Vec::new()).collect();
+    for _ in 0..(16 * 56) {
+        let placed = place(-100, None).expect("open fleet fills to 50% ceiling");
+        let idx = list
+            .iter()
+            .position(|w| w.url() == placed.worker.url())
+            .expect("worker in pool");
+        by_worker[idx].push(placed);
+    }
+    assert!(
+        by_worker.iter().all(|picks| picks.len() == 56),
+        "each worker fills to 56"
+    );
+
+    let mut waiting = Vec::new();
+    for _ in 0..20 {
+        let Err(Unplaced::Held(ticket)) = place(-100, None) else {
+            panic!("all 16 workers closed at 56/112");
+        };
+        waiting.push(ticket);
+    }
+
+    // 15 workers sit closed in the hysteresis band [50.4, 56); W0 drops to 50 and reopens.
+    for picks in by_worker.iter_mut().skip(1) {
+        picks.truncate(52);
+    }
+    assert!(
+        !turned(waiting[0]),
+        "workers at 52 remain closed in hysteresis"
+    );
+    by_worker[0].truncate(50);
+    assert!(turned(waiting[0]), "W0 at 50 reopens for one ticket");
+    assert!(!turned(waiting[1]), "only one turn books while free == 1");
+
+    assert_eq!(engine.turn(waiting[0]).await, Turn::Now);
+    let p0 = place(-100, Some(waiting[0])).expect("first reopened ticket places");
+    assert_eq!(p0.worker.url(), list[0].url());
+    by_worker[0].push(p0);
+
+    assert!(
+        !turned(waiting[1]),
+        "single reopened worker must re-close at 51 above 50.4 without chaining wake_one"
+    );
+    engine.sweep(Instant::now());
+    assert!(
+        !turned(waiting[1]),
+        "sweep must not burst more tickets onto the single reopened worker at 51"
+    );
+
+    // Liveness and spread: W1 dropping to 50 wakes T1 onto W1, then W0 dropping 51 -> 50 wakes T2.
+    by_worker[1].truncate(50);
+    assert!(turned(waiting[1]), "W1 reopening wakes T1");
+    assert_eq!(engine.turn(waiting[1]).await, Turn::Now);
+    let p1 = place(-100, Some(waiting[1])).expect("T1 places on W1");
+    assert_eq!(p1.worker.url(), list[1].url());
+    by_worker[1].push(p1);
+    assert!(!turned(waiting[2]), "W1 re-closes at 51 after one ticket");
+
+    by_worker[0].truncate(50);
+    assert!(turned(waiting[2]), "W0 dropping back to 50 wakes T2");
+    assert_eq!(engine.turn(waiting[2]).await, Turn::Now);
+    let p2 = place(-100, Some(waiting[2])).expect("T2 places on W0");
+    assert_eq!(p2.worker.url(), list[0].url());
+    by_worker[0].push(p2);
+    assert!(!turned(waiting[3]), "W0 re-closes at 51 again");
+
+    // Genuine headroom below reopen mark (45 <= 50.4) fills 45 -> 51 (6 tickets) without stalling.
+    by_worker[0].truncate(45);
+    for &ticket in &waiting[3..9] {
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let placed = place(-100, Some(ticket)).expect("room below reopen mark");
+        assert_eq!(placed.worker.url(), list[0].url());
+        by_worker[0].push(placed);
+    }
+    assert!(
+        !turned(waiting[9]),
+        "W0 closes again once load crosses 50.4 at 51"
+    );
+
+    for ticket in &waiting[9..] {
+        engine.give_up(*ticket, ReleaseReason::ClientGone);
+    }
+    drop(by_worker);
+}
+
+#[tokio::test]
+async fn single_reopened_worker_does_not_funnel_unqueued_lower_band_arrivals() {
+    let load_limits = json!({
+        "single": [{ "limit": 112, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let engine = hosted(&narrow_reopen_doc(load_limits));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32| {
+        let req = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+
+    let mut by_worker: Vec<Vec<_>> = (0..16).map(|_| Vec::new()).collect();
+    for _ in 0..(16 * 56) {
+        let placed = place(-100).expect("open fleet fills to 56");
+        let idx = list
+            .iter()
+            .position(|w| w.url() == placed.worker.url())
+            .expect("worker in pool");
+        by_worker[idx].push(placed);
+    }
+    for picks in by_worker.iter_mut().skip(1) {
+        picks.truncate(52);
+    }
+    by_worker[0].truncate(50);
+
+    let first = place(-100).expect("first unqueued arrival takes reopened W0");
+    assert_eq!(first.worker.url(), list[0].url());
+    by_worker[0].push(first);
+
+    let second = place(-100);
+    let Err(Unplaced::Held(held_ticket)) = second else {
+        panic!("second unqueued lower-band arrival must hold instead of funneling onto W0");
+    };
+    engine.give_up(held_ticket, ReleaseReason::ClientGone);
+
+    // Top band (level 0, limit_percent 100) keeps its normal hysteresis band unchanged.
+    let top_needed = 16 * 112 - by_worker.iter().map(Vec::len).sum::<usize>();
+    for _ in 0..top_needed {
+        let placed = place(0).expect("top band fills all 16 workers to 112");
+        let idx = list
+            .iter()
+            .position(|w| w.url() == placed.worker.url())
+            .expect("worker in pool");
+        by_worker[idx].push(placed);
+    }
+    assert!(
+        by_worker.iter().all(|picks| picks.len() == 112),
+        "top band fills all 16 workers to 112"
+    );
+    for picks in by_worker.iter_mut().skip(1) {
+        picks.truncate(105);
+    }
+    by_worker[0].truncate(100);
+    let high1 = place(0).expect("top band takes 100 -> 101");
+    let high2 = place(0).expect("top band keeps open hysteresis band 101 -> 102");
+    assert_eq!(high1.worker.url(), list[0].url());
+    assert_eq!(high2.worker.url(), list[0].url());
+    drop((high1, high2, by_worker));
+}
+
+#[tokio::test]
+async fn multiple_reopened_workers_and_full_fleet_reopen_preserve_capacity() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 112,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    });
+    let engine = hosted(&narrow_reopen_doc(load_limits));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let req = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, FIRST);
+    let mut now = Instant::now();
+    let mut report = |loads: &[i32; 16]| {
+        now += Duration::from_secs(1);
+        let rows: Vec<_> = list.iter().zip(loads).map(|(w, &r)| (w, r)).collect();
+        engine.admitted_loads(&running_snapshot(&rows, now), now);
+    };
+
+    // Part A: normal uneven fill on a worker that never closed reaches full ceiling (52 -> 56).
+    let mut uneven = [56; 16];
+    uneven[15] = 52;
+    let first_staff = place(0, None).expect("staffs pool");
+    drop(first_staff);
+    report(&uneven);
+    let mut fill_w15 = Vec::new();
+    for _ in 0..4 {
+        let p = place(-100, None).expect("never-closed W15 fills all 4 slots to 56");
+        assert_eq!(p.worker.url(), list[15].url());
+        fill_w15.push(p);
+    }
+    let Err(Unplaced::Held(t_edge)) = place(-100, None) else {
+        panic!("W15 must close at 56");
+    };
+    engine.give_up(t_edge, ReleaseReason::ClientGone);
+    drop(fill_w15);
+
+    // Part B: 4 of 16 workers reopen together (narrow: 4 * 2 < 16) -> 4 tickets wake (1 each).
+    report(&[56; 16]);
+    let mut waiting = Vec::new();
+    for _ in 0..10 {
+        let Err(Unplaced::Held(t)) = place(-100, None) else {
+            panic!("all 16 closed at 56");
+        };
+        waiting.push(t);
+    }
+    let mut four_open = [52; 16];
+    four_open[..4].fill(50);
+    report(&four_open);
+    for (idx, &ticket) in waiting.iter().take(4).enumerate() {
+        assert!(turned(ticket), "reopened worker {idx} wakes one ticket");
+    }
+    assert!(
+        !turned(waiting[4]),
+        "at most 4 turns out for 4 open workers"
+    );
+    let mut four_placed = Vec::new();
+    for &ticket in &waiting[..4] {
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        four_placed.push(place(-100, Some(ticket)).expect("reopened ticket places"));
+    }
+    let urls: std::collections::HashSet<&str> =
+        four_placed.iter().map(|p| p.worker.url()).collect();
+    assert_eq!(urls.len(), 4, "4 tickets spread 1 each across 4 workers");
+    assert!(
+        !turned(waiting[4]),
+        "all 4 narrow-reopened workers re-close at 51 without waking T4"
+    );
+    for &t in &waiting[4..] {
+        engine.give_up(t, ReleaseReason::ClientGone);
+    }
+    drop(four_placed);
+    report(&[56; 16]);
+
+    // Part C: half the fleet (8 of 16) reopening together lifts narrow cap (8 * 6 = 48 slots).
+    let mut eight_open = [52; 16];
+    eight_open[..8].fill(50);
+    report(&eight_open);
+    let mut half_fleet = Vec::new();
+    for _ in 0..(8 * 6) {
+        half_fleet.push(place(-100, None).expect("8 reopened workers use full 50 -> 56 range"));
+    }
+    let Err(Unplaced::Held(t_half)) = place(-100, None) else {
+        panic!("8 reopened workers close at 56 after 48 placements");
+    };
+    engine.give_up(t_half, ReleaseReason::ClientGone);
+    drop(half_fleet);
+    report(&[56; 16]);
+
+    // Part D: all 16 workers reopen together (wide: 16 * 2 >= 16) -> full 50 -> 56 capacity (96).
+    report(&[50; 16]);
+    let mut full_fleet = Vec::new();
+    for _ in 0..(16 * 6) {
+        full_fleet.push(place(-100, None).expect("full-fleet reopen uses all 6 slots per worker"));
+    }
+    let Err(Unplaced::Held(t_full)) = place(-100, None) else {
+        panic!("full fleet closes at 56 after 96 placements");
+    };
+    engine.give_up(t_full, ReleaseReason::ClientGone);
+    drop(full_fleet);
+
+    // Part E: Held::restate closes a narrowly reopened worker when reported load rises without picks.
+    report(&[56; 16]);
+    let mut one_open = [52; 16];
+    one_open[0] = 50;
+    report(&one_open);
+    let mut rose_without_pick = one_open;
+    rose_without_pick[0] = 51;
+    report(&rose_without_pick);
+    let Err(Unplaced::Held(t_restate)) = place(-100, None) else {
+        panic!("Held::restate must re-close narrowly reopened W0 when report rises 50 -> 51");
+    };
+    engine.give_up(t_restate, ReleaseReason::ClientGone);
+}
+
+#[tokio::test]
+async fn single_worker_pool_and_multi_level_and_churn_behave_cleanly() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    });
+    // 1-worker pool keeps full [45, 50) reopen capacity (no narrow cap with counted == 1).
+    let solo = hosted(&narrow_reopen_doc(load_limits.clone()));
+    let solo_list = pool(1);
+    let solo_members = PublishedList::new(Arc::clone(&solo_list));
+    let solo_place = |p: i32| {
+        solo.place(&request(
+            p,
+            0,
+            None,
+            WorkerLists::Single(solo_members.lent()),
+        ))
+    };
+    drop(solo_place(0).expect("staffs solo worker"));
+    let t0 = Instant::now();
+    solo.admitted_loads(&running_snapshot(&[(&solo_list[0], 50)], t0), t0);
+    let t1 = t0 + Duration::from_secs(1);
+    solo.admitted_loads(&running_snapshot(&[(&solo_list[0], 45)], t1), t1);
+    let solo_picks: Vec<_> = (0..5)
+        .map(|_| solo_place(-100).expect("solo worker uses full 45 -> 50 range"))
+        .collect();
+    assert!(matches!(solo_place(-100), Err(Unplaced::Held(_))));
+    drop(solo_picks);
+
+    // 2-worker pool with 1 reopened (free == 1, counted == 2) is narrow via `free <= 1`.
+    let pair = hosted(&narrow_reopen_doc(load_limits.clone()));
+    let pair_list = pool(2);
+    let pair_members = PublishedList::new(Arc::clone(&pair_list));
+    let pair_place = |p: i32| {
+        pair.place(&request(
+            p,
+            0,
+            None,
+            WorkerLists::Single(pair_members.lent()),
+        ))
+    };
+    drop(pair_place(0).expect("staffs 2-worker pool"));
+    let p0 = Instant::now();
+    pair.admitted_loads(
+        &running_snapshot(&[(&pair_list[0], 50), (&pair_list[1], 50)], p0),
+        p0,
+    );
+    let p1 = p0 + Duration::from_secs(1);
+    pair.admitted_loads(
+        &running_snapshot(&[(&pair_list[0], 45), (&pair_list[1], 47)], p1),
+        p1,
+    );
+    let pair_first = pair_place(-100).expect("W0 reopens at 45 in 2-worker pool");
+    assert_eq!(pair_first.worker.url(), pair_list[0].url());
+    let Err(Unplaced::Held(t_pair)) = pair_place(-100) else {
+        panic!("1 of 2 reopened workers must re-close at 46 above 45");
+    };
+    pair.give_up(t_pair, ReleaseReason::ClientGone);
+    drop(pair_first);
+
+    // 3-tier bands (100% / 75% / 50%): narrow re-close at level 2 leaves level 1 open on all 16.
+    let queues = json!([
+        { "priority": -100, "size": 64, "timeout_ms": 60_000, "limit_percent": 50 },
+        { "priority": -10, "size": 64, "timeout_ms": 60_000, "limit_percent": 75 },
+        { "priority": 0, "size": 64, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let tiered = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 64),
+        queues,
+    ));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| tiered.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs tiered pool"));
+    let mut now = Instant::now();
+    let report = |now: &mut Instant, loads: &[i32; 16]| {
+        *now += Duration::from_secs(1);
+        let rows: Vec<_> = list.iter().zip(loads).map(|(w, &r)| (w, r)).collect();
+        tiered.admitted_loads(&running_snapshot(&rows, *now), *now);
+    };
+    report(&mut now, &[50; 16]);
+    let mut level2_one = [47; 16];
+    level2_one[0] = 45;
+    report(&mut now, &level2_one);
+
+    let low1 = place(-100).expect("W0 reopens at 45 for level 2");
+    assert_eq!(low1.worker.url(), list[0].url());
+    let Err(Unplaced::Held(t_low2)) = place(-100) else {
+        panic!("level 2 re-closes on W0 at 46");
+    };
+    tiered.give_up(t_low2, ReleaseReason::ClientGone);
+    let mid_picks: Vec<_> = (0..16)
+        .map(|_| place(-10).expect("level 1 (75%) stays open across all 16 workers"))
+        .collect();
+    drop((mid_picks, low1));
+
+    // Cancelled pick (unpicked) reopens W0 at 45 for another arrival.
+    let low_again = place(-100).expect("cancelled pick reopened W0 at 45");
+    assert_eq!(low_again.worker.url(), list[0].url());
+    drop(low_again);
+
+    // Readiness drop clears narrow-reopen state so recovery uses full [45, 50) room.
+    list[0].set_status(WorkerStatus::NotReady);
+    now += Duration::from_secs(1);
+    tiered.sweep(now);
+    list[0].set_status(WorkerStatus::Ready);
+    now += Duration::from_secs(1);
+    tiered.sweep(now);
+    let recovered: Vec<_> = (0..5)
+        .map(|_| place(-100).expect("recovered W0 fills 45 -> 50"))
+        .collect();
+    let Err(Unplaced::Held(t_rec)) = place(-100) else {
+        panic!("recovered W0 closes at 50");
+    };
+    tiered.give_up(t_rec, ReleaseReason::ClientGone);
+    drop(recovered);
+
+    // Departing closed workers (6 -> 4 with 2 open) bumps wide_gen so W0 keeps [45, 50) after W1 closes.
+    let shrink = hosted(&narrow_reopen_doc(json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    })));
+    let six = pool(6);
+    let six_members = PublishedList::new(Arc::clone(&six));
+    drop(
+        shrink
+            .place(&request(
+                0,
+                0,
+                None,
+                WorkerLists::Single(six_members.lent()),
+            ))
+            .expect("staffs 6-worker pool"),
+    );
+    let mut s_now = Instant::now();
+    let s_report = |now: &mut Instant, slice: &[Arc<dyn Worker>], loads: &[i32]| {
+        *now += Duration::from_secs(1);
+        let rows: Vec<_> = slice.iter().zip(loads).map(|(w, &r)| (w, r)).collect();
+        shrink.admitted_loads(&running_snapshot(&rows, *now), *now);
+    };
+    s_report(&mut s_now, &six, &[50, 50, 50, 50, 50, 50]);
+    s_report(&mut s_now, &six, &[45, 45, 47, 47, 47, 47]);
+    let four_slice: Arc<[Arc<dyn Worker>]> = six[..4].iter().cloned().collect();
+    let four_members = PublishedList::new(Arc::clone(&four_slice));
+    drop(
+        shrink
+            .place(&request(
+                0,
+                0,
+                None,
+                WorkerLists::Single(four_members.lent()),
+            ))
+            .expect("registers 4-worker list"),
+    );
+    drop(six_members);
+    s_now += Duration::from_secs(1);
+    shrink.sweep(s_now);
+    // Close W1 so pool is narrow again (1 of 4 open); W0's stale reopen_gen stays expired.
+    s_report(&mut s_now, &four_slice, &[45, 50, 47, 47]);
+    let mut survivor = Vec::new();
+    for _ in 0..5 {
+        let req = request(-100, 0, None, WorkerLists::Single(four_members.lent()));
+        let placed = shrink
+            .place(&req)
+            .expect("departure wide_gen bump lets W0 fill full 45 -> 50 range");
+        assert_eq!(placed.worker.url(), six[0].url());
+        survivor.push(placed);
+    }
+    let Err(Unplaced::Held(t_surv)) = shrink.place(&request(
+        -100,
+        0,
+        None,
+        WorkerLists::Single(four_members.lent()),
+    )) else {
+        panic!("W0 closes at 50 after filling all 5 slots");
+    };
+    shrink.give_up(t_surv, ReleaseReason::ClientGone);
+    drop(survivor);
+    drop(members);
+}

@@ -13213,3 +13213,77 @@ async fn unobservable_overflow_wake_recovers_deferred_eviction_cleared_before_st
     let _ = target_w;
     drop(entries);
 }
+
+#[tokio::test]
+async fn candidate_in_flight_single_reopened_worker_caps_lower_band_funnel() {
+    let load_limits = json!({
+        "single": [{ "limit": 112, "metrics": [{ "name": "candidate.in_flight" }] }],
+    });
+    let queues = json!([
+        { "priority": -100, "size": 32, "timeout_ms": 60_000, "limit_percent": 50 },
+        { "priority": 0, "size": 32, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 32), queues);
+    let engine = counting_hosted(&doc);
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+    let turned = |t: Ticket| engine.tickets.turned_for(t.id, MODEL, FIRST);
+
+    drop(place(0, None).expect("staffs 16 observable workers"));
+    let mut guards: Vec<Vec<_>> = list
+        .iter()
+        .map(|w| {
+            (0..56)
+                .map(|_| Placed::from(Arc::clone(w)).guard(None))
+                .collect()
+        })
+        .collect();
+    let mut waiting = Vec::new();
+    for _ in 0..4 {
+        let Err(Unplaced::Held(t)) = place(-100, None) else {
+            panic!("all 16 workers closed at 56/112");
+        };
+        waiting.push(t);
+    }
+
+    // 15 workers drop to 52 (still closed in [50.4, 56)); W0 drops to 50 and reopens.
+    for worker_guards in guards.iter_mut().skip(1) {
+        worker_guards.truncate(52);
+    }
+    assert!(!turned(waiting[0]));
+    guards[0].truncate(50);
+    assert!(turned(waiting[0]), "W0 at 50 reopens for T0");
+
+    assert_eq!(engine.turn(waiting[0]).await, Turn::Now);
+    let p0 = place(-100, Some(waiting[0])).expect("T0 places on W0");
+    assert_eq!(p0.worker.url(), list[0].url());
+    assert!(
+        !turned(waiting[1]),
+        "W0 re-closes at 51 above 50.4 instead of chaining T1 onto W0"
+    );
+    engine.sweep(Instant::now());
+    assert!(!turned(waiting[1]), "sweep keeps W0 closed at 51");
+
+    // Dropping W1 to 50 wakes T1 onto W1.
+    guards[1].truncate(51);
+    assert!(!turned(waiting[1]));
+    guards[1].truncate(50);
+    assert!(turned(waiting[1]), "W1 dropping to 50 wakes T1");
+    assert_eq!(engine.turn(waiting[1]).await, Turn::Now);
+    let p1 = place(-100, Some(waiting[1])).expect("T1 places on W1");
+    assert_eq!(p1.worker.url(), list[1].url());
+    assert!(!turned(waiting[2]));
+
+    for &t in &waiting[2..] {
+        engine.give_up(t, ReleaseReason::ClientGone);
+    }
+    drop((p0, p1, guards));
+}

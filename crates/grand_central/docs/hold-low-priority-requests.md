@@ -470,6 +470,7 @@ A worker's *load* is each metric's value times its multiplier, added up on that 
 Its *ceiling* is `(1 - headroom_percent / 100) × limit`.
 A worker is *overloaded* once its load reaches its ceiling.
 It *has capacity* again once its load falls to `reopen_at_percent` percent of the ceiling and under the ceiling itself.
+When one worker or fewer than half of a multi-worker pool is open under a lowered `limit_percent`, a reopened worker closes again above its reopen mark.
 
 For a queued band, each required pool needs a worker with room under all limits that count sends.
 One held request goes for each worker that has capacity, and the next once that one is placed or given up.
