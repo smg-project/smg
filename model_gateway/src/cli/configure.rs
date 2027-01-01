@@ -1537,7 +1537,7 @@ impl PolicySpecPrint {
         };
         let document = match config.policy_document_or_unread() {
             Ok(Ok(document)) => document,
-            Ok(Err(refusal)) => return PolicySpecPrint::Refused(refusal.to_string()),
+            Ok(Err(refusal)) => return PolicySpecPrint::Refused(config.settings_refusal(&refusal)),
             Err(unread) => return PolicySpecPrint::Refused(unread.to_string()),
         };
         let yaml = match serde_yaml::to_string(&document) {
@@ -1571,21 +1571,16 @@ impl PolicySpecPrint {
             }
             Ok(left) => {
                 let records: Vec<String> = left.iter().map(ToString::to_string).collect();
-                let joined = records.join("; ");
-                let suffix = if joined.contains("--grand-central off") {
-                    ""
-                } else {
-                    "; pass --grand-central off to keep the classic routing policies for this release"
-                };
-                let refusal = format!(
-                    "the policy spec these flags mean binds no plan for the requests that need these plans: {joined}; a start under `--grand-central on` refuses these flags{suffix}"
-                );
+                let refusal = config.with_classic_way_back(format!(
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` refuses these flags",
+                    records.join("; ")
+                ));
                 PolicySpecPrint::DocumentRefused {
                     document: yaml,
                     refusal,
                 }
             }
-            Err(refusal) => PolicySpecPrint::Refused(refusal.to_string()),
+            Err(refusal) => PolicySpecPrint::Refused(config.settings_refusal(&refusal)),
         }
     }
 }

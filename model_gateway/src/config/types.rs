@@ -705,8 +705,8 @@ pub struct RouterConfig {
     /// When set, wraps all storage backends with hook-based interceptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_hook_wasm_path: Option<String>,
-    /// Use Grand Central instead of the classic policies. Written only when switched off.
-    #[serde(default = "default_grand_central", skip_serializing_if = "is_true")]
+    /// Use Grand Central instead of the classic policies.
+    #[serde(default = "default_grand_central")]
     pub grand_central: bool,
     /// Policy file in place of the routing settings. Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -992,14 +992,6 @@ fn default_role_dp_aware() -> bool {
 
 fn default_grand_central() -> bool {
     true
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if passes field references"
-)]
-fn is_true(value: &bool) -> bool {
-    *value
 }
 
 fn default_worker_overload_protection() -> bool {
@@ -2522,11 +2514,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_written_where_it_is_off() {
+    fn the_switch_is_written_on_and_off() {
         let config = RouterConfig::default();
         assert!(config.grand_central);
         let form = serde_json::to_value(&config).expect("a config serializes");
-        assert!(form.get("grand_central").is_none());
+        assert_eq!(form["grand_central"], true);
         let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
         assert!(restored.grand_central);
 
@@ -2534,10 +2526,17 @@ mod tests {
             grand_central: false,
             ..config
         };
-        let form = serde_json::to_value(&config).expect("a config serializes");
+        let mut form = serde_json::to_value(&config).expect("a config serializes");
         assert_eq!(form["grand_central"], false);
-        let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
+        let restored: RouterConfig =
+            serde_json::from_value(form.clone()).expect("a config reads back");
         assert!(!restored.grand_central);
+
+        // A form written before the switch existed names none and reads as the default.
+        let object = form.as_object_mut().expect("a config is an object");
+        assert!(object.remove("grand_central").is_some());
+        let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
+        assert!(restored.grand_central);
     }
 
     #[test]

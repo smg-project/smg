@@ -77,8 +77,7 @@ fn refused_beside(blocks: usize) -> String {
     format!(
         "block_size = 16 and {blocks}: a prefix ring counts its key in the document's one \
          block size, and its depth or a cache boundary ends on no whole block of the size \
-         another binding's policy names, or holds more of those blocks than a request carries; \
-         pass --grand-central off to keep the classic routing policies for this release"
+         another binding's policy names, or holds more of those blocks than a request carries"
     )
 }
 

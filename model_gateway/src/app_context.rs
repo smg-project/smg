@@ -1157,7 +1157,7 @@ impl AppContextBuilder {
         let stages = stages.unwrap_or(&stock);
         let document = config
             .policy_document_in_force_over(stages, caps)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
+            .map_err(|refused| format!("Grand Central: {}", config.settings_refusal(&refused)))?;
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         let mut entries = document.index.values();
@@ -1174,18 +1174,17 @@ impl AppContextBuilder {
         }
         let left = config
             .left_out(&document, stages)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
+            .map_err(|refused| format!("Grand Central: {}", config.settings_refusal(&refused)))?;
         if !left.is_empty() {
-            if config.policy_spec.is_none() {
+            if config.classic_can_start() {
                 let records: Vec<String> = left.iter().map(ToString::to_string).collect();
-                let joined = records.join("; ");
-                let suffix = if joined.contains("--grand-central off") {
-                    ""
-                } else {
-                    "; pass --grand-central off to keep the classic routing policies for this release"
-                };
+                let refusal = format!(
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}",
+                    records.join("; ")
+                );
                 return Err(format!(
-                    "Grand Central: the policy spec these flags mean binds no plan for the requests that need these plans: {joined}{suffix}"
+                    "Grand Central: {}",
+                    config.with_classic_way_back(refusal)
                 ));
             }
             tracing::warn!("Grand Central: {}", left_out_line(&left));
@@ -2677,11 +2676,11 @@ mod tests {
         ));
         let refusal = refusal.to_string();
         assert!(
-            refusal.contains("x-smg-routing-key") && refusal.contains("--grand-central off"),
+            refusal.contains("x-smg-routing-key") && !refusal.contains("--grand-central off"),
             "{refusal}"
         );
         let said = format!(
-            "Grand Central: the policy spec these flags mean binds no plan for the requests that need these plans: {}, {} ({refusal})",
+            "Grand Central: the policy spec these flags mean binds no plan for the requests that need these plans: {}, {} ({refusal}); pass --grand-central off to keep the classic routing policies for this release",
             PlanName::Epd.name(),
             PlanName::Single.name()
         );
@@ -2703,10 +2702,22 @@ mod tests {
             "a start with no family left out said it"
         );
 
+        let controlled = RouterConfig {
+            grand_central_address: Some("ctrl:30100".to_owned()),
+            ..unnamed.clone()
+        };
         let refused = AppContext::from_config(unnamed, 30, None, None)
             .await
             .expect_err("the start is refused when flags leave a family unbound");
         assert_eq!(refused, said);
+
+        // Under a controller `--grand-central off` cannot start: the start warns instead.
+        let controlled_warn = left_out_line(&left_out(&controlled));
+        match AppContextBuilder::policy_in_force(&controlled, None, None) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the engine runs under a controller"),
+            Err(refused) => panic!("a gateway under a controller starts: {refused}"),
+        }
 
         let mut supplied = RouterConfig {
             enable_igw: true,
@@ -2714,7 +2725,7 @@ mod tests {
             ..RouterConfig::default()
         };
         supplied.health_check.disable_health_check = true;
-        let expected_warn = left_out_line(&left_out(&supplied));
+        let supplied_warn = left_out_line(&left_out(&supplied));
         let context = AppContext::from_config(supplied, 30, None, None)
             .await
             .expect("a supplied spec leaving a family unbound still starts");
@@ -2722,9 +2733,16 @@ mod tests {
         logs.assert(|lines: &[&str]| {
             let lines: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
             match lines.as_slice() {
-                [line] if line.contains("WARN") && line.contains(expected_warn.as_str()) => Ok(()),
+                [controller, spec]
+                    if controller.contains("WARN")
+                        && controller.contains(controlled_warn.as_str())
+                        && spec.contains("WARN")
+                        && spec.contains(supplied_warn.as_str()) =>
+                {
+                    Ok(())
+                }
                 other => Err(format!(
-                    "expected one warning matching {expected_warn}: {other:?}"
+                    "expected the controller's warning, then the supplied spec's: {other:?}"
                 )),
             }
         });

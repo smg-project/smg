@@ -143,7 +143,7 @@ async fn the_rank_option_beside_a_supplied_document_is_refused_by_name() {
     let ended = refusal(config, host).await;
     assert!(
         ended.starts_with("Grand Central: dp_minimum_tokens_scheduler = true: ")
-            && ended.contains("--grand-central off"),
+            && !ended.contains("--grand-central off"),
         "{ended}"
     );
 }

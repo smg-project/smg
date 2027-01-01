@@ -308,7 +308,7 @@ impl PolicySettings {
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RoutingSettingsError {
-    #[error("{setting} = {value}: {reason}; pass --grand-central off to keep the classic routing policies for this release")]
+    #[error("{setting} = {value}: {reason}")]
     UnsupportedSetting {
         setting: &'static str,
         value: String,
