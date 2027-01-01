@@ -17,7 +17,7 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
-    workflow::find_workers_by_url,
+    workflow::{find_workers_by_url, WorkerRemovalRequest},
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -791,12 +791,21 @@ impl JobHost for AppContext {
                 let registry = &context.worker_registry;
                 let marks = run.cancelled_before_start;
                 let pins = expected_revisions.as_ref().filter(|_| !marks.is_empty());
-                for (id, _) in pins.into_iter().flatten().filter(|(_, r)| r.is_none()) {
-                    marks.remove(&WorkerId::from_string(id.clone()));
+                for (pin, _) in pins.into_iter().flatten().filter(|(_, r)| r.is_none()) {
+                    let id = WorkerRemovalRequest::reservation_pin_id(pin).unwrap_or(pin);
+                    marks.remove(&WorkerId::from_string(id.to_owned()));
                 }
-                let pin = |id: &WorkerId| expected_revisions.as_ref()?.get(id.as_str()).copied();
+                let releases = |id: &WorkerId| {
+                    let pins = expected_revisions.as_ref()?;
+                    let own = pins.get(id.as_str()).copied() == Some(None);
+                    let reserved = pins
+                        .get(&WorkerRemovalRequest::reservation_pin(id))
+                        .copied()
+                        == Some(None);
+                    (own || reserved).then_some(())
+                };
                 let named = registry.get_id_by_url_or_reservation(url);
-                if let Some(id) = named.filter(|id| pin(id) == Some(None)) {
+                if let Some(id) = named.filter(|id| releases(id).is_some()) {
                     if find_workers_by_url(registry, url).is_empty() {
                         registry.release_reservation_if_id(url, &id);
                     }

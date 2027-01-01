@@ -3487,6 +3487,54 @@ async fn a_delete_of_a_queued_post_whose_entry_another_job_took_leaves_no_rank()
 }
 
 #[tokio::test]
+async fn a_delete_of_a_queued_plain_worker_post_whose_entry_another_job_took_still_removes_it() {
+    use http::StatusCode;
+    use serde_json::json;
+    use smg_worker::registry::event::WorkerEvent;
+
+    use crate::app_context::testing::live_app_context;
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let info = || (StatusCode::OK, json!({}));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+
+    let state = QueueTest::state(queue);
+    let permits = u32::try_from(state.concurrency_limit.available_permits()).unwrap();
+    let parked = state.concurrency_limit.acquire_many(permits).await.unwrap();
+    let service = &context.worker_service;
+    let posted = service.create_worker(WorkerSpec::new(base.as_str())).await;
+    let id = posted.expect("the POST is accepted").worker_id;
+    state.status_map.remove(&base);
+    let deleted = service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+
+    let mut events = context.worker_registry.subscribe_events();
+    drop(parked);
+
+    wait_for_the_jobs_at(&context, &base).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Registered { worker_id, .. } if worker_id == id => {
+                seen.push("registered");
+            }
+            WorkerEvent::Removed { worker_id, .. } if worker_id == id => {
+                seen.push("removed");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["registered", "removed"],
+        "the in-flight POST registered the plain worker and the kept DELETE removed it"
+    );
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+}
+
+#[tokio::test]
 async fn a_delete_before_the_job_reads_its_runs_end_removes_the_ranks_of_that_run_alone() {
     use crate::app_context::testing::live_app_context;
 

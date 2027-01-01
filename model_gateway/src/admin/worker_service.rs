@@ -963,7 +963,8 @@ impl WorkerService {
         // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
         // job, which releases the id and the URL when it ends.
         let mut in_flight = false;
-        if self.worker_registry.get(&worker_id).is_none() {
+        let has_worker = self.worker_registry.get(&worker_id).is_some();
+        if !has_worker {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
@@ -999,9 +1000,14 @@ impl WorkerService {
             entries.clear();
         }
         entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));
-        // The named worker's own id, not one read back through the URL: a registration landing at
-        // the URL between the two reads is not this request's to remove.
-        entries.insert(worker_id.as_str().to_string(), None);
+        // An id with no live worker and no registration in flight pins only its reservation so a
+        // later registration that adopts the reserved id stays alive.
+        let own_pin = if has_worker || in_flight {
+            worker_id.as_str().to_string()
+        } else {
+            WorkerRemovalRequest::reservation_pin(&worker_id)
+        };
+        entries.insert(own_pin, None);
         let job = Job::RemoveWorker {
             url: url.clone(),
             expected_revisions: Some(entries),

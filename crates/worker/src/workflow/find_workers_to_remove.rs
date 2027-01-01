@@ -10,25 +10,43 @@ use super::{
     removal::FIND_WORKERS_TO_REMOVE_STEP,
     select::find_workers_by_url,
 };
-use crate::identity::{
-    basic::{BasicWorker, ZmqRankDiscovery},
-    endpoint::Endpoint,
+use crate::{
+    identity::{
+        basic::{BasicWorker, ZmqRankDiscovery},
+        endpoint::Endpoint,
+    },
+    registry::WorkerId,
 };
+
+const GROUP_PIN_PREFIX: &str = "group:";
+const RESERVATION_PIN_PREFIX: &str = "reservation:";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
     /// mapped to `None` is removed at any revision, and a `None` map removes every match.
-    /// [`Self::group_pin`] pins a whole group.
+    /// [`Self::group_pin`] pins a whole group; [`Self::reservation_pin`] releases an unused
+    /// reservation without removing a worker registered under that id.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
 impl WorkerRemovalRequest {
     /// The pin that asks for a data-parallel group, whatever is pinned beside it: every worker at
     /// the URL goes if `id` names the URL when the removal runs and has no worker of its own.
-    pub fn group_pin(id: &crate::registry::WorkerId) -> String {
-        format!("group:{}", id.as_str())
+    pub fn group_pin(id: &WorkerId) -> String {
+        format!("{GROUP_PIN_PREFIX}{}", id.as_str())
+    }
+
+    /// The pin that only gives an unused reservation back once no worker stands at the URL,
+    /// without removing a worker registered under `id`.
+    pub fn reservation_pin(id: &WorkerId) -> String {
+        format!("{RESERVATION_PIN_PREFIX}{}", id.as_str())
+    }
+
+    /// Returns the worker id inside a [`Self::reservation_pin`] key, or `None` for any other pin.
+    pub fn reservation_pin_id(pin: &str) -> Option<&str> {
+        pin.strip_prefix(RESERVATION_PIN_PREFIX)
     }
 }
 
@@ -281,5 +299,27 @@ mod tests {
         remove_pinned(&registry, pins, || ()).await;
         assert_eq!(registry.len(), 1);
         assert!(registry.get(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reservation_pin_leaves_a_worker_registered_under_its_id_standing() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = BasicWorkerBuilder::new("http://group:8000").build();
+        let id = registry.register(Arc::new(worker)).unwrap();
+        let pin = WorkerRemovalRequest::reservation_pin(&id);
+        assert_eq!(
+            WorkerRemovalRequest::reservation_pin_id(&pin),
+            Some(id.as_str())
+        );
+        assert_eq!(WorkerRemovalRequest::reservation_pin_id(id.as_str()), None);
+        assert_eq!(
+            WorkerRemovalRequest::reservation_pin_id(&WorkerRemovalRequest::group_pin(&id)),
+            None
+        );
+
+        let pins = HashMap::from([(pin, None)]);
+        remove_pinned(&registry, pins, || ()).await;
+        assert!(registry.get(&id).is_some());
+        assert_eq!(registry.len(), 1);
     }
 }
