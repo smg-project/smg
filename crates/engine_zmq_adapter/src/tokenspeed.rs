@@ -14,7 +14,7 @@ use engine_zmq_client::{
                 mm_pad_value, EncodeHandshake, TokenSpeedWireMmInputs, TokenSpeedWireMmItem,
                 TokenSpeedWireModality,
             },
-            output::{SlimOutputLayout, TokenSpeedOutput},
+            output::{RequestTiming, SlimOutputLayout, TokenSpeedOutput},
             request::{TokenSpeedEncodeRequest, TokenizedGenerateReqInput},
             sampling::SamplingParams as TokenSpeedSamplingParams,
             TokenSpeedProtocol,
@@ -70,6 +70,8 @@ pub struct TokenSpeedGenerateStream {
     pending: Option<vllm::GenerateResponse>,
     /// The proto carries prompt logprobs on the first token-bearing chunk only.
     input_logprobs_emitted: bool,
+    prefill_sample: Option<(u32, f64, f64)>,
+    prefill_sampled: bool,
 }
 
 impl TokenSpeedGenerateStream {
@@ -87,7 +89,14 @@ impl TokenSpeedGenerateStream {
             index: index as u32,
             pending: None,
             input_logprobs_emitted: false,
+            prefill_sample: None,
+            prefill_sampled: false,
         }
+    }
+
+    /// Engine-timed `(computed_tokens, start_s, end_s)` prefill interval, emitted at most once.
+    pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+        self.prefill_sample.take()
     }
 
     /// The choice index this stream stamps on its responses.
@@ -235,17 +244,27 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             .finish_reason
             .as_deref()
             .map(|reason| (normalize_finish_reason(reason).to_string(), None));
+        let timing = output.request_timing;
         // The columns TokenSpeed shares with the other slim wires (counts,
         // sampled and ranked logprobs, prompt logprobs) are mapped once for
         // all of them.
-        Ok(map_slim_output(
+        let response = map_slim_output(
             &mut self.state,
             self.index,
             slim_record(output, self.requested_ranks),
             finish,
             &mut self.pending,
             &mut self.input_logprobs_emitted,
-        ))
+        );
+        if !self.prefill_sampled {
+            if let Some((start, end)) = timing.and_then(RequestTiming::prefill_interval_secs) {
+                self.prefill_sampled = true;
+                let s = &self.state;
+                let tokens = s.prompt_tokens.saturating_sub(s.cached_tokens);
+                self.prefill_sample = Some((tokens, start, end));
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -690,6 +709,7 @@ pub(crate) struct TokenSpeedHandshakes {
     pub(crate) can_tag_sessions: bool,
     pub(crate) takes_peer_holder: bool,
     pub(crate) takes_generate: bool,
+    pub(crate) carries_request_timing: bool,
     pub(crate) ranks: RankIndices,
     pub(crate) encoders: Vec<EngineId>,
     pub(crate) logprobs: LogprobColumns,
@@ -753,6 +773,14 @@ impl TokenSpeedHandshakes {
                     .iter()
                     .all(|engine| declares(&engine.ready_response))
         };
+        let layout =
+            |e: &ConnectedEngine| SlimOutputLayout::declared(&e.ready_response.positional_layouts);
+        let carries_request_timing = engines.first().map(layout).is_some_and(|first| {
+            first.request_timing.is_some()
+                && engines.iter().all(|e| {
+                    e.ready_response.disaggregation_role() != Some("prefill") && layout(e) == first
+                })
+        });
         Self {
             can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
             // A decode engine reads from no peer, and a pair sends it a copy of the prefill's
@@ -762,6 +790,7 @@ impl TokenSpeedHandshakes {
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
+            carries_request_timing,
             ranks,
             encoders,
             logprobs: LogprobColumns::of(engines),
@@ -1270,6 +1299,131 @@ pub(crate) mod tests {
         let declared = TokenSpeedHandshakes::declared(&ranks);
         assert!(declared.takes_generate);
         assert!(!declared.can_tag_sessions);
+        assert!(!declared.carries_request_timing);
+    }
+
+    #[test]
+    fn request_timing_capability_follows_layout_and_role() {
+        use engine_zmq_client::protocol::tokenspeed::output::{
+            BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, REQUEST_TIMING,
+        };
+        let ready_with = |with_timing: bool, role: Option<&str>| {
+            let mut ready = default_ready_response();
+            ready.disaggregation_mode = role.map(str::to_owned);
+            let mut cols: Vec<String> = BASE_COLUMN_NAMES.iter().map(|s| (*s).to_owned()).collect();
+            if with_timing {
+                cols.push(REQUEST_TIMING.to_owned());
+            }
+            ready
+                .positional_layouts
+                .insert(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols);
+            ConnectedEngine {
+                engine_id: EngineId::from_engine_index(0),
+                ready_response: ready,
+            }
+        };
+        assert!(TokenSpeedHandshakes::declared(&[ready_with(true, None)]).carries_request_timing);
+        assert!(
+            TokenSpeedHandshakes::declared(&[ready_with(true, Some("decode"))])
+                .carries_request_timing
+        );
+        assert!(
+            !TokenSpeedHandshakes::declared(&[ready_with(true, Some("prefill"))])
+                .carries_request_timing
+        );
+        assert!(!TokenSpeedHandshakes::declared(&[ready_with(false, None)]).carries_request_timing);
+
+        let mut shifted = ready_with(false, None);
+        shifted.engine_id = EngineId::from_engine_index(1);
+        shifted
+            .ready_response
+            .positional_layouts
+            .get_mut(BATCH_TOKEN_ID_OUT_SLIM_TAG)
+            .unwrap()
+            .extend(["unknown_col".to_owned(), REQUEST_TIMING.to_owned()]);
+        assert!(
+            !TokenSpeedHandshakes::declared(&[ready_with(true, None), shifted])
+                .carries_request_timing
+        );
+        let mut same_rank1 = ready_with(true, None);
+        same_rank1.engine_id = EngineId::from_engine_index(1);
+        assert!(
+            TokenSpeedHandshakes::declared(&[ready_with(true, None), same_rank1])
+                .carries_request_timing
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_stream_takes_prefill_sample_once_and_skips_errors_and_invalid_timing() {
+        let (client, _engine, _dir) = connected_pair(RuntimeType::TokenSpeed).await;
+        let timing = |a: Option<u64>, k: Option<u64>| {
+            Some(RequestTiming {
+                accepted_ns: a,
+                kv_ready_ns: k,
+                finished_ns: k.map(|v| v + 1_000_000),
+            })
+        };
+        let mut streams = client
+            .generate_tokenspeed_streams(ts_tokenized_req(Default::default()))
+            .await
+            .unwrap();
+        let stream = &mut streams[0];
+        stream
+            .map_output(TokenSpeedOutput {
+                request_id: "r1".into(),
+                output_ids: vec![10],
+                prompt_tokens: 100,
+                completion_tokens: 1,
+                cached_tokens: 25,
+                request_timing: None,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stream.take_prefill_sample(), None);
+        stream
+            .map_output(TokenSpeedOutput {
+                request_id: "r1".into(),
+                output_ids: vec![11],
+                finish_reason: Some("stop".into()),
+                prompt_tokens: 100,
+                completion_tokens: 2,
+                cached_tokens: 25,
+                request_timing: timing(Some(1_000_000_000), Some(1_050_000_000)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stream.take_prefill_sample(), Some((75, 1.0, 1.05)));
+        assert_eq!(stream.take_prefill_sample(), None);
+        stream
+            .map_output(TokenSpeedOutput {
+                request_id: "r1".into(),
+                output_ids: vec![12],
+                prompt_tokens: 100,
+                completion_tokens: 3,
+                cached_tokens: 25,
+                request_timing: timing(Some(2_000_000_000), Some(2_500_000_000)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stream.take_prefill_sample(), None);
+
+        let mut aborted = client
+            .generate_tokenspeed_streams(tokenspeed_proto::GenerateRequest {
+                request_id: "r2".into(),
+                ..ts_tokenized_req(Default::default())
+            })
+            .await
+            .unwrap();
+        assert!(aborted[0]
+            .map_output(TokenSpeedOutput {
+                request_id: "r2".into(),
+                finish_reason: Some("abort".into()),
+                prompt_tokens: 100,
+                request_timing: timing(Some(1_000_000_000), Some(1_050_000_000)),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(aborted[0].take_prefill_sample(), None);
     }
 
     #[tokio::test]

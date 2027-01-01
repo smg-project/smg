@@ -42,7 +42,11 @@ impl EngineChoice for VllmGenerateStream {
 
 impl EngineChoice for SglangGenerateStream {}
 
-impl EngineChoice for TokenSpeedGenerateStream {}
+impl EngineChoice for TokenSpeedGenerateStream {
+    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+        TokenSpeedGenerateStream::take_prefill_sample(self)
+    }
+}
 
 impl EngineChoice for TrtllmGenerateStream {}
 
@@ -125,7 +129,7 @@ impl<S: Shape> Plain<S> {
             .as_mut()
             .and_then(EngineChoice::take_prefill_sample)
         {
-            loads.prefill_computed(self.load.rank(), tokens, start, end);
+            self.load.prefill_computed(loads, (tokens, start, end));
         }
         if let Some(engine) = self.inner.as_mut() {
             self.shape.record_output(engine, item);

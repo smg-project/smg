@@ -1869,6 +1869,11 @@ impl ZmqEngineClient {
                 .all(|engine| wire_carries_control_calls(&engine.ready_response.positional_layouts))
     }
 
+    /// Whether every connected TokenSpeed rank declares `request_timing` with `kv_ready`.
+    pub fn tokenspeed_carries_request_timing(&self) -> bool {
+        self.meta.tokenspeed.carries_request_timing
+    }
+
     async fn control_calls(
         &self,
         rpc: &str,

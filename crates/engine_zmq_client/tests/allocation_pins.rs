@@ -129,6 +129,104 @@ const TOKENSPEED_SLIM_STEP_ALLOCATIONS: usize = 43;
 const SGLANG_SLIM_FINISHED_STEP_ALLOCATIONS: usize = 78;
 const TOKENSPEED_SLIM_FINISHED_STEP_ALLOCATIONS: usize = 76;
 
+#[test]
+fn decoding_tokenspeed_request_timing_allocates_zero_strings() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        SlimOutputLayout, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+    };
+
+    let outputs = 32;
+    let layout = SlimOutputLayout {
+        request_timing: Some(13),
+        ..Default::default()
+    };
+    let build_frame = |reason: &str, timing_col: serde_json::Value| -> Vec<Bytes> {
+        let rids: Vec<String> = (0..outputs)
+            .map(|i| format!("req-0123456789abcdef0123456789abcdef{i:06}"))
+            .collect();
+        let output_ids: Vec<Vec<u32>> = (0..outputs).map(|i| vec![100 + i as u32]).collect();
+        let reasons = vec![reason; outputs];
+        let zeros = vec![0u32; outputs];
+        let empty: Vec<Vec<u32>> = vec![Vec::new(); outputs];
+        let frame = serde_json::json!([
+            BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            rids,
+            output_ids,
+            reasons,
+            zeros,
+            zeros,
+            zeros,
+            empty,
+            empty,
+            0,
+            0,
+            0,
+            0,
+            0,
+            timing_col,
+        ]);
+        let bytes = rmp_serde::to_vec(&frame).expect("encode");
+        vec![Bytes::from(bytes)]
+    };
+
+    let timing_entry = || {
+        serde_json::json!({
+            "role": "plain",
+            "dp_rank": 0,
+            "tp_rank": 0,
+            "clock": {
+                "host_id": "worker-a",
+                "process_instance_id": "proc-a",
+                "clock_sync": "unknown",
+                "clock_uncertainty_ns": "17",
+            },
+            "events": {
+                "accepted": {"ts_unix_ns": "1700000000000000001", "ts_mono_ns": "9007199254740993"},
+                "kv_ready": {"ts_unix_ns": "1700000000200000002", "ts_mono_ns": "9007199454740994"},
+                "finished": {"ts_unix_ns": "1700000000500000003", "ts_mono_ns": "9007199754740995"},
+            },
+            "kv_output_tokens": 1,
+            "e2e_latency_s": 0.5,
+        })
+    };
+
+    let empty_frame = build_frame("", serde_json::json!([]));
+    let (decoded, empty_allocs) = decode_allocations::<TokenSpeedProtocol>(&empty_frame, &layout);
+    assert_eq!(decoded, outputs);
+    assert_eq!(
+        empty_allocs, TOKENSPEED_SLIM_STEP_ALLOCATIONS,
+        "empty request_timing column must allocate 0 extra blocks"
+    );
+
+    let one_col: Vec<serde_json::Value> = (0..outputs)
+        .map(|i| {
+            if i == 0 {
+                timing_entry()
+            } else {
+                serde_json::Value::Null
+            }
+        })
+        .collect();
+    let one_frame = build_frame("stop", serde_json::Value::Array(one_col));
+    let (decoded, one_allocs) = decode_allocations::<TokenSpeedProtocol>(&one_frame, &layout);
+    assert_eq!(decoded, outputs);
+    assert_eq!(
+        one_allocs,
+        TOKENSPEED_SLIM_FINISHED_STEP_ALLOCATIONS + 1,
+        "terminal request_timing must allocate only the column Vec and 0 Strings"
+    );
+
+    let all_col: Vec<serde_json::Value> = (0..outputs).map(|_| timing_entry()).collect();
+    let all_frame = build_frame("stop", serde_json::Value::Array(all_col));
+    let (decoded, all_allocs) = decode_allocations::<TokenSpeedProtocol>(&all_frame, &layout);
+    assert_eq!(decoded, outputs);
+    assert_eq!(
+        all_allocs,
+        TOKENSPEED_SLIM_FINISHED_STEP_ALLOCATIONS + 1,
+        "32 terminal request_timing rows must still allocate only 1 Vec and 0 Strings"
+    );
+}
+
 fn encode_allocations<P: EngineProtocol>(
     request: &P::Request,
     layout: &P::Layout,

@@ -60,8 +60,7 @@ pub(super) async fn generate(
     let subs = client
         .generate_tokenspeed_streams_for_model(req, state.model.grid_tensors())
         .await?;
-    // Prefill is sampled on the servicer's clock because this wire carries no engine timing.
-    let (probe, loads, metrics) = match origin {
+    let (mut probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
             let first = subs
@@ -94,6 +93,9 @@ pub(super) async fn generate(
             state.shared.metrics.uncounted(),
         ),
     };
+    if client.tokenspeed_carries_request_timing() {
+        probe = PrefillProbe::default();
+    }
     let mut choices = Choices::new();
     for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);

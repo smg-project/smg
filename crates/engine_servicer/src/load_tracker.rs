@@ -384,12 +384,14 @@ impl LoadTracker {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrefillProbe {
     started: Option<Instant>,
+    fired: bool,
 }
 
 impl PrefillProbe {
     pub(crate) fn armed(started: Instant) -> Self {
         Self {
             started: Some(started),
+            fired: false,
         }
     }
 
@@ -402,6 +404,7 @@ impl PrefillProbe {
         now: Instant,
     ) {
         if let Some(started) = self.started.take() {
+            self.fired = true;
             loads.prefill_observed(
                 rank,
                 prompt_tokens.saturating_sub(cached_tokens),
@@ -464,8 +467,16 @@ impl ChoiceLoad {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rank(&self) -> i32 {
         self.rank
+    }
+
+    pub(crate) fn prefill_computed(&mut self, loads: &LoadTracker, sample: (u32, f64, f64)) {
+        if self.counted && !self.probe.fired {
+            self.probe.started = None;
+            loads.prefill_computed(self.rank, sample.0, sample.1, sample.2);
+        }
     }
 
     pub(crate) fn count_prompt(
