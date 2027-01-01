@@ -1,0 +1,16 @@
+# As spec.yaml, but an explicit wildcard cap cuts interactive (100) to 0.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+tenants:
+  "*": { max_priority: 0 }
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", priority: { min: 100, max: 100 } }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: rr

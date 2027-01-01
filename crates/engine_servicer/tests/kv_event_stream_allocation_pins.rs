@@ -247,6 +247,22 @@ impl GrpcBed {
         bed
     }
 
+    /// Run blocking server shutdown off the single-threaded client runtime so open HTTP/2 tasks can
+    /// finish closing connections without stalling the 5 s drain grace.
+    async fn stop(self) {
+        let Self {
+            server,
+            _engine,
+            _dir,
+            ..
+        } = self;
+        tokio::task::spawn_blocking(move || server.stop(Duration::from_secs(5)).expect("stop"))
+            .await
+            .expect("stop task joined");
+        drop(_engine);
+        drop(_dir);
+    }
+
     async fn subscribe_raw(&self) -> Streaming<bytes::Bytes> {
         let channel = Channel::from_shared(format!("http://{}", self.server.address()))
             .expect("uri")
@@ -378,7 +394,7 @@ fn a_subscriber_stream_allocates_this_much_per_relayed_batch() {
             }
             let counts = grpc_window(&mut bed, &mut streams).await;
             drop(streams);
-            bed.server.stop(Duration::from_secs(5)).expect("stop");
+            bed.stop().await;
             counts
         });
         per_batch_calls.push(calls / BATCHES as usize);
@@ -517,6 +533,7 @@ fn expected_idle_vllm_load(
     sample: u64,
     age_ms: u32,
     engine_silence_ms: Option<u32>,
+    full_telemetry: bool,
 ) -> common_proto::EngineLoad {
     let mut record = common_proto::EngineLoad {
         running_requests: 0,
@@ -538,7 +555,7 @@ fn expected_idle_vllm_load(
         dp_rank_mask: Some(1),
         ..Default::default()
     };
-    if sample > 1 {
+    if !full_telemetry {
         smg_grpc_client::engine_load::core_only(&mut record);
     }
     record
@@ -578,31 +595,63 @@ fn grpc_wire_bytes_match_prost_for_1_2_and_8_subscribers_and_mid_batch_drop() {
                     common_proto::KvEventBatch::decode(frame.as_ref()).expect("valid KvEventBatch");
                 assert_ne!(decoded.publisher_incarnation, 0);
                 let inc = *expected_incarnation.get_or_insert(decoded.publisher_incarnation);
-                let expected_load = if let Some(ref actual_load) = decoded.load {
+                if let Some(ref actual_load) = decoded.load {
                     assert!(actual_load.age_ms <= 5_000, "unexpected queue age");
                     if let Some(silence) = actual_load.engine_silence_ms {
                         assert!(silence <= 30_000, "unexpected silence");
                     }
                     *sample_counter += 1;
-                    Some(expected_idle_vllm_load(
-                        *sample_counter,
-                        actual_load.age_ms,
-                        actual_load.engine_silence_ms,
-                    ))
+                    let full = expected_grpc_batch(
+                        seq,
+                        event_id,
+                        inc,
+                        replayed,
+                        Some(expected_idle_vllm_load(
+                            *sample_counter,
+                            actual_load.age_ms,
+                            actual_load.engine_silence_ms,
+                            true,
+                        )),
+                    )
+                    .encode_to_vec();
+                    if *sample_counter == 1 {
+                        assert_eq!(
+                            frame.as_ref(),
+                            full.as_slice(),
+                            "first stamped gRPC frame seq {seq} must carry full telemetry ({subscribers} subs)"
+                        );
+                    } else {
+                        let core = expected_grpc_batch(
+                            seq,
+                            event_id,
+                            inc,
+                            replayed,
+                            Some(expected_idle_vllm_load(
+                                *sample_counter,
+                                actual_load.age_ms,
+                                actual_load.engine_silence_ms,
+                                false,
+                            )),
+                        )
+                        .encode_to_vec();
+                        assert!(
+                            frame.as_ref() == core.as_slice() || frame.as_ref() == full.as_slice(),
+                            "gRPC wire bytes for seq {seq} must match core-only or 1 s full-telemetry prost reference ({subscribers} subs)"
+                        );
+                    }
                 } else {
                     assert!(
                         !must_have_load,
                         "seq {seq} must carry field 8 (load) on the wire ({subscribers} subs)"
                     );
-                    None
-                };
-                let expected = expected_grpc_batch(seq, event_id, inc, replayed, expected_load);
-                assert_eq!(
-                    frame.as_ref(),
-                    expected.encode_to_vec().as_slice(),
-                    "gRPC wire bytes for seq {seq} must match independent prost reference \
-                     ({subscribers} subs)"
-                );
+                    let expected = expected_grpc_batch(seq, event_id, inc, replayed, None);
+                    assert_eq!(
+                        frame.as_ref(),
+                        expected.encode_to_vec().as_slice(),
+                        "gRPC wire bytes for seq {seq} must match independent prost reference \
+                         ({subscribers} subs)"
+                    );
+                }
             };
 
             // Every subscriber receives seq 0 from initial history catch-up with field 8 (load)
@@ -672,7 +721,7 @@ fn grpc_wire_bytes_match_prost_for_1_2_and_8_subscribers_and_mid_batch_drop() {
 
             drop(fast);
             drop(slow);
-            bed.server.stop(Duration::from_secs(5)).expect("stop");
+            bed.stop().await;
         }
     });
 }
@@ -982,6 +1031,7 @@ fn large_8mib_subscribe_request_does_not_multiply_allocations() {
             "8 MiB SubscribeKvEvents request allocated {allocated} B (expected < 36 MiB)"
         );
         drop(stream);
-        bed.server.stop(Duration::from_secs(5)).expect("stop");
+        drop(grpc);
+        bed.stop().await;
     });
 }

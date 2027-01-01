@@ -805,10 +805,42 @@ enum WireUrl<'a> {
 impl<'a> WireUrl<'a> {
     fn build(&self) -> Cow<'a, str> {
         match self {
-            Self::AsWritten(url) => Cow::Borrowed(url),
+            Self::AsWritten(url) => canonicalize_data_url_markers(url),
             Self::Base64 { media_type, data } => Cow::Owned(data_url(media_type, data)),
         }
     }
+}
+
+fn canonicalize_data_url_markers(url: &str) -> Cow<'_, str> {
+    let Some((scheme, rest)) = url
+        .split_at_checked(5)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("data:"))
+    else {
+        return Cow::Borrowed(url);
+    };
+    let Some((metadata, payload)) = rest.split_once(',') else {
+        return Cow::Borrowed(url);
+    };
+    let base64_tail = metadata
+        .as_bytes()
+        .last_chunk::<7>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b";base64"));
+    let needs_scheme = scheme != "data:";
+    let needs_marker = base64_tail && !metadata.ends_with(";base64");
+    if !needs_scheme && !needs_marker {
+        return Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str("data:");
+    if base64_tail {
+        out.push_str(&metadata[..metadata.len() - 7]);
+        out.push_str(";base64");
+    } else {
+        out.push_str(metadata);
+    }
+    out.push(',');
+    out.push_str(payload);
+    Cow::Owned(out)
 }
 
 /// Empty for bare paths and for a url that begins with whitespace; `data` for data URLs.

@@ -505,26 +505,30 @@ impl StoreSnapshot {
     }
 }
 
+fn cardless_model(facts: &WorkerFacts) -> &str {
+    facts
+        .labels
+        .get("model_id")
+        .map_or(UNKNOWN_MODEL_ID, String::as_str)
+}
+
 /// Moves the left model names out of `old`, which its writer must not read again.
 pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
-    let left = |model: &mut String| moved || !new.models.contains(model);
+    let new_cardless = new.models.is_empty().then(|| cardless_model(new));
+    let kept_in_new = |model: &str| match new_cardless {
+        Some(new_m) => new_m == model,
+        None => new.models.iter().any(|m| m == model),
+    };
     if old.models.is_empty() {
-        let old_m = old
-            .labels
-            .get("model_id")
-            .map_or(UNKNOWN_MODEL_ID, String::as_str);
-        let new_m = new
-            .labels
-            .get("model_id")
-            .map_or(UNKNOWN_MODEL_ID, String::as_str);
-        let same =
-            new.models.iter().any(|m| m == old_m) || (new.models.is_empty() && new_m == old_m);
-        return (!moved && same)
+        let old_m = cardless_model(old);
+        return (!moved && kept_in_new(old_m))
             .then(Vec::new)
             .unwrap_or_else(|| vec![old_m.to_owned()]);
     }
-    old.models.extract_if(.., left).collect()
+    old.models
+        .extract_if(.., |model| moved || !kept_in_new(model))
+        .collect()
 }
 
 /// The store shows each world a write hands back under this same lock, so worlds reach the deciders

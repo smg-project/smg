@@ -3186,3 +3186,68 @@ fn resolve_mm_processing_ignores_alias_to_non_ref_worker() {
         "worker-side media ref check must ignore a replacement worker reached only via alias"
     );
 }
+
+#[test]
+fn assemble_canonicalizes_mixed_case_data_url_scheme_and_base64_marker() {
+    let media_plan = plan(vec![
+        image_url("DATA:image/png;BASE64,AAAA"),
+        image_url("Data:image/png;charset=utf-8;Base64, A+B/C= "),
+        MediaContentPart::VideoUrl {
+            url: "data:video/mp4;Base64,BBBB".to_string().into(),
+            detail: None,
+            uuid: None,
+            fps: None,
+            max_long_side_pixel: None,
+        },
+        MediaContentPart::AudioUrl {
+            url: "DATA:audio/wav;base64,CCCC".to_string().into(),
+            uuid: None,
+        },
+        image_url("data:image/png;base64,BASE64"),
+        image_url("https://example.com/1.png"),
+    ]);
+
+    check_forwarded_references(&media_plan).expect("RFC 2397 mixed-case data URLs pass door");
+    let refs = assemble_media_refs(&media_plan).expect("assembles forwarded refs");
+    let urls: Vec<&str> = refs.items.iter().map(|item| item.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "data:image/png;base64,AAAA",
+            "data:image/png;charset=utf-8;base64, A+B/C= ",
+            "data:video/mp4;base64,BBBB",
+            "data:audio/wav;base64,CCCC",
+            "data:image/png;base64,BASE64",
+            "https://example.com/1.png",
+        ]
+    );
+
+    // Already-canonical and non-data URLs borrow without allocating.
+    for borrowed in [
+        "data:image/png;base64,AAAA",
+        "data:text/plain,hello",
+        "data:image/png;base64,BASE64",
+        "data:no-comma",
+        "https://example.com/1.png",
+        "dat\u{e9}:image/png;base64,AAAA",
+        "",
+    ] {
+        assert!(
+            matches!(canonicalize_data_url_markers(borrowed), Cow::Borrowed(s) if s == borrowed),
+            "expected zero-alloc borrow for {borrowed:?}"
+        );
+    }
+
+    for (raw, want) in [
+        ("DATA:text/plain,hello", "data:text/plain,hello"),
+        ("data:;BASE64,AAAA", "data:;base64,AAAA"),
+        (
+            "data:text/plain;name=caf\u{e9};BASE64,AAAA",
+            "data:text/plain;name=caf\u{e9};base64,AAAA",
+        ),
+    ] {
+        let got = canonicalize_data_url_markers(raw);
+        assert!(matches!(got, Cow::Owned(_)), "{raw:?}");
+        assert_eq!(got.as_ref(), want, "{raw:?}");
+    }
+}
