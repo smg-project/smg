@@ -3631,6 +3631,83 @@ async fn realtime_session_holds_live_guard_across_shadow_swap() {
 }
 
 #[test]
+fn shadow_pause_and_resume_emit_info_logs() {
+    use crate::observability::logging::test_support::every_line;
+
+    let lines = every_line();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(lines.on_thread_start())
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (a, b, c) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let rt = |url: &str, lane: &str| built(url, lane).label("realtime", "true").build();
+        let lanes = &["a", "b", "c"];
+        let spec1 = shadow_doc(1, "a", Some("b"), lanes);
+        let spec2 = shadow_doc(2, "b", Some("a"), lanes);
+        let spec3 = shadow_doc(3, "c", Some("b"), lanes);
+        let router = router_under(
+            &spec1,
+            vec![rt(&a.url, "a"), rt(&b.url, "b"), rt(&c.url, "c")],
+        );
+
+        let s0 = router
+            .select_realtime_worker("m", None, || None)
+            .await
+            .expect("s0");
+        swap_spec(&router, spec2, || {}).await;
+        let s1 = router
+            .select_realtime_worker("m", None, || None)
+            .await
+            .expect("s1");
+        swap_spec(&router, spec3, || {}).await;
+
+        drop(s0);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !lines.contain("shadow copies resumed"),
+            "superseded epoch-1 task must not log resumed"
+        );
+
+        drop(s1);
+        wait_yield("copies resume and log after s1 drops", || {
+            copies_of(&router).is_active() && lines.contain("shadow copies resumed")
+        })
+        .await;
+    });
+    lines.assert(|all| {
+        let paused: Vec<_> = all
+            .iter()
+            .filter(|l| l.contains("shadow copies paused"))
+            .collect();
+        let resumed: Vec<_> = all
+            .iter()
+            .filter(|l| l.contains("shadow copies resumed"))
+            .collect();
+        if paused
+            .iter()
+            .any(|l| l.contains("epoch=1") && l.contains("pending=1"))
+            && paused
+                .iter()
+                .any(|l| l.contains("epoch=2") && l.contains("pending=2"))
+            && resumed.len() == 1
+            && resumed[0].contains("epoch=2")
+        {
+            Ok(())
+        } else {
+            Err(format!("paused={paused:?} resumed={resumed:?}"))
+        }
+    });
+}
+
+#[test]
 fn a_copy_that_times_out_counts_on_its_worker_as_a_timeout() {
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::NeverAnswers).await);

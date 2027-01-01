@@ -2977,6 +2977,7 @@ impl HandedBack {
         model: &str,
         outcome: HandedBackOutcome,
         paid_admission: Option<Arc<str>>,
+        live: Option<LiveGuard>,
     ) {
         let wait = matches!(outcome, HandedBackOutcome::Placed(_))
             .then(placement::take_preemptible)
@@ -2986,7 +2987,7 @@ impl HandedBack {
                 outcome: Some(outcome),
                 preemptible: wait,
                 paid_admission,
-                live: None,
+                live,
             };
             caller.insert_extension(Self {
                 model: model.into(),
@@ -2997,18 +2998,18 @@ impl HandedBack {
 
     fn carry_paid(req: &mut Request<Body>, model: &str, paid: Option<Arc<str>>) {
         if let Some(paid) = paid {
-            Self::carry(req, model, HandedBackOutcome::Paid, Some(paid));
+            Self::carry(req, model, HandedBackOutcome::Paid, Some(paid), None);
         }
     }
 
     #[cfg(all(test, feature = "gateway-api"))]
     fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
-        Self::carry(req, model, HandedBackOutcome::Placed(placed), None);
+        Self::carry(req, model, HandedBackOutcome::Placed(placed), None, None);
     }
 
     #[cfg(test)]
     fn carry_refusal(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
-        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None);
+        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None, None);
     }
 
     fn state_of(req: &Request<Body>) -> Option<Arc<parking_lot::Mutex<HandedBackState>>> {
@@ -3623,6 +3624,7 @@ impl Router {
             let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
             held_back || self.model_ambiguous(&fleet)
         };
+        use HandedBackOutcome as Out;
         if of_model || ambiguous {
             let reason = if of_model {
                 REASON_NO_AVAILABLE_WORKER
@@ -3632,11 +3634,10 @@ impl Router {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             match selected {
                 Ok(placed) if self.can_carry_placement(own, &placed) => {
-                    HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
-                    let _ = HandedBack::state_of(&req).map(|s| s.lock().live = live_guard);
+                    HandedBack::carry(&mut req, served, Out::Placed(placed), paid, live_guard);
                 }
                 Err(Some(refusal)) => {
-                    HandedBack::carry(&mut req, served, HandedBackOutcome::Refusal(refusal), paid);
+                    HandedBack::carry(&mut req, served, Out::Refusal(refusal), paid, None);
                 }
                 Ok(_) | Err(None) => HandedBack::carry_paid(&mut req, served, paid),
             }
@@ -3664,8 +3665,7 @@ impl Router {
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             if self.can_carry_placement(own, &placed) {
-                HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
-                let _ = HandedBack::state_of(&req).map(|s| s.lock().live = live_guard);
+                HandedBack::carry(&mut req, served, Out::Placed(placed), paid, live_guard);
             } else {
                 HandedBack::carry_paid(&mut req, served, paid);
             }

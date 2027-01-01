@@ -71,6 +71,7 @@ static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) & (LIVE_SHARDS - 1);
 }
+#[derive(Clone)]
 #[repr(align(64))]
 pub(crate) struct LiveShard {
     pub(crate) epoch: u64,
@@ -80,14 +81,11 @@ pub(crate) type LiveGuard = Arc<LiveShard>;
 type LiveTable = ([LiveGuard; LIVE_SHARDS], watch::Receiver<()>);
 fn live_table(epoch: u64) -> LiveTable {
     let (tx, rx) = watch::channel(());
-    let end = Arc::new(tx);
-    let shard = |_| {
-        Arc::new(LiveShard {
-            epoch,
-            _end: end.clone(),
-        })
+    let s = LiveShard {
+        epoch,
+        _end: tx.into(),
     };
-    (std::array::from_fn(shard), rx)
+    (std::array::from_fn(|_| Arc::new(s.clone())), rx)
 }
 
 pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
@@ -297,6 +295,11 @@ impl Copies {
         self.state.load(Acquire) >> 1
     }
 
+    /// Puts `next` in force for the copies around `apply_live`, which puts the live spec in force.
+    /// The paused state is stored before the drain, so a copy placed before it drains and one after
+    /// fails `send_to`'s check; the live table turns only after `apply_live`, so a guard of the new
+    /// epoch was placed under the new spec; copies resume by CAS once every older table's guards
+    /// drop, so a later swap's pause wins.
     pub(crate) async fn swap(
         &'static self,
         next: Option<PolicySpec>,
@@ -315,7 +318,7 @@ impl Copies {
             let _ = set.places.acquire_many(MAX_COPIES as u32).await;
         }
         let applied = apply_live();
-        let mut ok = applied.is_ok() && next.is_some() || applied.is_err() && locked.0.is_some();
+        let mut ok = applied.map_or_else(|_| locked.0.is_some(), |()| next.is_some());
         if applied.is_ok() {
             if let Some(doc) = &next {
                 for cur in sets.iter().filter_map(|s| s.engine.get()?.as_ref()) {
@@ -335,12 +338,17 @@ impl Copies {
         if ok && locked.1.is_empty() {
             let _ = self.state.compare_exchange(was, now, AcqRel, Acquire);
         } else if ok {
-            let pending = locked.1.clone();
+            let (pending, count) = (locked.1.clone(), locked.1.len());
+            tracing::info!(epoch = next_epoch, pending = count, "shadow copies paused");
+            // No shutdown waits for it: ends once prior live epochs drain or with the runtime.
             tokio::runtime::Handle::current().spawn(async move {
                 for mut rx in pending {
                     let _ = rx.changed().await;
                 }
-                let _ = self.state.compare_exchange(was, now, AcqRel, Acquire);
+                let resumed = self.state.compare_exchange(was, now, AcqRel, Acquire);
+                if resumed.is_ok() {
+                    tracing::info!(epoch = next_epoch, "shadow copies resumed");
+                }
             });
         }
         applied

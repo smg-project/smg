@@ -2994,6 +2994,7 @@ async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_
         "m",
         HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
         None,
+        None,
     );
     let caller_http = req_http
         .extensions()
@@ -3028,6 +3029,7 @@ async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_
         &mut req_igw,
         "m",
         HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+        None,
         None,
     );
     let caller_igw = req_igw
