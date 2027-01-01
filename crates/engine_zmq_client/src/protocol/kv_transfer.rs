@@ -140,7 +140,7 @@ impl KvTransferStats {
             })
             .sum();
         let expired = self.samples("num_kv_expired_reqs").map_or(0, <[f64]>::len);
-        let successful = durations.len();
+        let successful = durations.iter().filter(|v| v.is_finite()).count();
         if successful == 0 {
             return format!(
                 "Num successful transfers=0, Avg xfer time (ms)=0, P90 xfer time (ms)=0, \
@@ -148,11 +148,13 @@ impl KvTransferStats {
                  Num failed transfers={failed}, Num KV expired reqs={expired}"
             );
         }
-        let total_seconds: f64 = durations.iter().sum();
+        let total_seconds: f64 = durations.iter().copied().filter(|v| v.is_finite()).sum();
         let total_mib: f64 = self
             .samples("bytes_transferred")
             .unwrap_or(&[])
             .iter()
+            .copied()
+            .filter(|v| v.is_finite())
             .map(|bytes| bytes / MIB)
             .sum();
         let throughput = if total_seconds > 0.0 {
@@ -195,32 +197,48 @@ fn as_sample(value: &OpaqueValue) -> Option<f64> {
         OpaqueValue::F64(float) => Some(*float),
         _ => None,
     }
+    .filter(|sample| sample.is_finite())
 }
 
 fn mean(samples: &[f64]) -> f64 {
-    if samples.is_empty() {
+    let count = samples.iter().filter(|v| v.is_finite()).count();
+    if count == 0 {
         return 0.0;
     }
-    samples.iter().sum::<f64>() / samples.len() as f64
+    samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| v / count as f64)
+        .sum()
 }
 
 /// Linear interpolation between the two nearest ranks, as the engine's `percentile` default.
 fn percentile_90(samples: &[f64]) -> f64 {
-    if samples.is_empty() {
+    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
         return 0.0;
     }
-    let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     let rank = 0.9 * (sorted.len() - 1) as f64;
     let (low, high) = (rank.floor() as usize, rank.ceil() as usize);
-    sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
+    let weight = rank - low as f64;
+    sorted[low] * (1.0 - weight) + sorted[high] * weight
 }
 
 /// A zero is written unsigned, as the engine's frontend sums start from an unsigned zero (an empty
 /// `f64` sum here is `-0.0`).
 fn rounded(value: f64, places: i32) -> String {
+    if !value.is_finite() {
+        return "0.0".to_string();
+    }
     let scale = 10f64.powi(places);
-    let figure = (value * scale).round() / scale;
+    let scaled = value * scale;
+    let figure = if scaled.is_finite() {
+        scaled.round() / scale
+    } else {
+        value.round()
+    };
     format!("{:?}", if figure == 0.0 { 0.0 } else { figure })
 }
 
@@ -420,5 +438,100 @@ mod tests {
         assert_eq!(percentile_90(&[0.3, 0.1]), 0.1 + 0.2 * 0.9);
         assert_eq!(percentile_90(&[5.0]), 5.0);
         assert_eq!(mean(&[]), 0.0);
+    }
+
+    #[test]
+    fn wire_non_finite_samples_are_dropped_without_poisoning_summary() {
+        let wire = map(vec![
+            (
+                "transfer_duration",
+                OpaqueValue::Array(vec![
+                    OpaqueValue::F64(f64::NAN),
+                    OpaqueValue::F32(f32::INFINITY),
+                    OpaqueValue::F64(0.1),
+                    OpaqueValue::F32(f32::NEG_INFINITY),
+                    OpaqueValue::F32(f32::NAN),
+                    OpaqueValue::F64(0.3),
+                    OpaqueValue::F64(f64::INFINITY),
+                    OpaqueValue::F64(f64::NEG_INFINITY),
+                ]),
+            ),
+            (
+                "bytes_transferred",
+                OpaqueValue::Array(vec![
+                    OpaqueValue::F64(f64::INFINITY),
+                    OpaqueValue::F64(MIB),
+                    OpaqueValue::F64(f64::NAN),
+                    OpaqueValue::F64(3.0 * MIB),
+                ]),
+            ),
+            (
+                "num_descriptors",
+                OpaqueValue::Array(vec![OpaqueValue::F32(f32::NAN), OpaqueValue::from(4u64)]),
+            ),
+            ("scalar_nan", OpaqueValue::F64(f64::NAN)),
+            ("scalar_inf", OpaqueValue::F32(f32::INFINITY)),
+            ("scalar_ok", OpaqueValue::F32(2.5)),
+        ]);
+        let stats = KvTransferStats::from_wire(&wire);
+        assert_eq!(stats.samples("transfer_duration"), Some(&[0.1, 0.3][..]));
+        assert_eq!(
+            stats.samples("bytes_transferred"),
+            Some(&[MIB, 3.0 * MIB][..])
+        );
+        assert_eq!(stats.samples("num_descriptors"), Some(&[4.0][..]));
+        assert_eq!(stats.samples("scalar_nan"), None);
+        assert_eq!(stats.samples("scalar_inf"), None);
+        assert_eq!(stats.samples("scalar_ok"), Some(&[2.5][..]));
+        let line = stats.summary();
+        assert!(!line.contains("NaN") && !line.contains("inf"), "{line}");
+        assert_eq!(
+            line,
+            "Num successful transfers=2, Avg xfer time (ms)=200.0, P90 xfer time (ms)=280.0, \
+             Avg MB per transfer=2.0, Throughput (MB/s)=10.0, Avg number of descriptors=4.0, \
+             Num failed transfers=0, Num KV expired reqs=0"
+        );
+    }
+
+    #[test]
+    fn non_finite_and_extreme_samples_never_poison_stats_or_rounding() {
+        let mixed = KvTransferStats::default()
+            .with_samples("transfer_duration", vec![f64::NAN, 0.2, f64::INFINITY])
+            .with_samples("bytes_transferred", vec![f64::NEG_INFINITY, 2.0 * MIB])
+            .with_samples("num_descriptors", vec![f64::NAN, 3.0]);
+        assert_eq!(
+            mixed.summary(),
+            "Num successful transfers=1, Avg xfer time (ms)=200.0, P90 xfer time (ms)=200.0, \
+             Avg MB per transfer=2.0, Throughput (MB/s)=10.0, Avg number of descriptors=3.0, \
+             Num failed transfers=0, Num KV expired reqs=0"
+        );
+
+        let all_bad = KvTransferStats::default()
+            .with_samples("transfer_duration", vec![f64::NAN, f64::INFINITY])
+            .with_samples("num_failed_transfers", vec![1.0]);
+        assert_eq!(
+            all_bad.summary(),
+            "Num successful transfers=0, Avg xfer time (ms)=0, P90 xfer time (ms)=0, \
+             Avg MB per transfer=0, Throughput (MB/s)=0, Avg number of descriptors=0, \
+             Num failed transfers=1, Num KV expired reqs=0"
+        );
+
+        let overflow = KvTransferStats::default()
+            .with_samples("transfer_duration", vec![1e308, 1e308])
+            .with_samples("bytes_transferred", vec![1e308, 1e308]);
+        let line = overflow.summary();
+        assert!(!line.contains("NaN") && !line.contains("inf"), "{line}");
+
+        assert_eq!(mean(&[f64::NAN, f64::INFINITY]), 0.0);
+        assert_eq!(mean(&[1e308, 1e308]), 1e308);
+        assert_eq!(percentile_90(&[f64::NAN, f64::NEG_INFINITY]), 0.0);
+        assert!((percentile_90(&[1.0, 2.0, 3.0]) - 2.8).abs() < 1e-12);
+        let extreme_p90 = percentile_90(&[-1e308, 1e308]);
+        assert!(extreme_p90.is_finite() && (extreme_p90 - 0.8e308).abs() <= 1e294);
+        assert_eq!(rounded(1e308, 3), "1e308");
+        assert_eq!(rounded(-1e308, 3), "-1e308");
+        assert_eq!(rounded(f64::NAN, 3), "0.0");
+        assert_eq!(rounded(f64::INFINITY, 3), "0.0");
+        assert_eq!(rounded(f64::NEG_INFINITY, 3), "0.0");
     }
 }
