@@ -10,8 +10,6 @@ use http::{header::LOCATION, StatusCode};
 use tonic::service::Routes;
 
 use super::*;
-
-mod scheme_and_timeout;
 use crate::{
     connection::client_factory::worker_client_builder,
     test_support::{CountingConnector, RefusedAddress, ScriptedAnswers, ScriptedConnector},
@@ -21,6 +19,8 @@ use crate::{
         WorkflowHost,
     },
 };
+
+mod scheme_and_timeout;
 
 struct DropFlag(Arc<AtomicBool>);
 

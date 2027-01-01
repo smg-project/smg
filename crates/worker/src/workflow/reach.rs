@@ -27,14 +27,30 @@ fn probe_timeout(timeout_secs: u64) -> Duration {
     Duration::from_secs(timeout_secs.min(MAX_PROBE_TIMEOUT_SECS))
 }
 
-/// A `://` further in belongs to the path or query, and what stands before it may hold a userinfo,
-/// which a refusal would name.
-fn url_scheme(url: &str) -> Option<&str> {
-    let (word, _) = url.split_once("://")?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlScheme<'a> {
+    None,
+    Valid(&'a str),
+    Invalid,
+}
+
+/// A `://` after `/`, `?`, or `#` belongs to the path, query, or fragment; anything else before
+/// `://` must be a valid RFC 3986 scheme or is rejected as malformed.
+fn url_scheme(url: &str) -> UrlScheme<'_> {
+    let Some((word, _)) = url.split_once("://") else {
+        return UrlScheme::None;
+    };
+    if word.bytes().any(|b| matches!(b, b'/' | b'?' | b'#')) {
+        return UrlScheme::None;
+    }
     let mut bytes = word.bytes();
-    (bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
-    .then_some(word)
+    if bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        UrlScheme::Valid(word)
+    } else {
+        UrlScheme::Invalid
+    }
 }
 
 /// `url` with an HTTP(S) scheme: kept when it has one, else `http://` in place of a gRPC scheme or
@@ -52,24 +68,33 @@ pub fn http_base_url(url: &str) -> String {
     }
 }
 
-/// The URL of the worker's HTTP `/health` route, or an error when `url` has a non-HTTP scheme.
+/// The URL of the worker's HTTP `/health` route, or an error when `url` has a non-HTTP or
+/// malformed scheme.
 pub fn http_health_url(url: &str) -> Result<String, String> {
     match url_scheme(url) {
-        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
+        UrlScheme::Valid(s)
+            if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") =>
+        {
             Ok(http_route_url(url, "/health"))
         }
-        Some(s) if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") => {
+        UrlScheme::Valid(s)
+            if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") =>
+        {
             Err(format!(
                 "HTTP health check does not accept gRPC URL scheme: {}",
                 Endpoint::redacted_str(url)
             ))
         }
-        Some(scheme) => Err(format!(
+        UrlScheme::Valid(scheme) => Err(format!(
             "HTTP health check does not accept URL scheme '{}': {}",
             scheme.to_ascii_lowercase(),
             Endpoint::redacted_str(url)
         )),
-        None => Ok(http_route_url(&format!("http://{url}"), "/health")),
+        UrlScheme::Invalid => Err(format!(
+            "HTTP health check does not accept malformed URL scheme: {}",
+            Endpoint::redacted_str(url)
+        )),
+        UrlScheme::None => Ok(http_route_url(&format!("http://{url}"), "/health")),
     }
 }
 
@@ -77,21 +102,29 @@ pub fn http_health_url(url: &str) -> Result<String, String> {
 /// has none, else an error.
 pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     match url_scheme(url) {
-        Some(s) if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") => {
+        UrlScheme::Valid(s)
+            if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") =>
+        {
             Ok(url.trim_end_matches('/').to_string())
         }
-        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
+        UrlScheme::Valid(s)
+            if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") =>
+        {
             Err(format!(
                 "gRPC health check does not accept HTTP URL scheme: {}",
                 Endpoint::redacted_str(url)
             ))
         }
-        Some(scheme) => Err(format!(
+        UrlScheme::Valid(scheme) => Err(format!(
             "gRPC health check does not accept URL scheme '{}': {}",
             scheme.to_ascii_lowercase(),
             Endpoint::redacted_str(url)
         )),
-        None => Ok(format!("grpc://{}", url.trim_end_matches('/'))),
+        UrlScheme::Invalid => Err(format!(
+            "gRPC health check does not accept malformed URL scheme: {}",
+            Endpoint::redacted_str(url)
+        )),
+        UrlScheme::None => Ok(format!("grpc://{}", url.trim_end_matches('/'))),
     }
 }
 
