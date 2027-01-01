@@ -542,10 +542,10 @@ A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both sen
 A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
-The gateway's start refuses a written `scheduler` beside its priority scheduler, and refuses a pushed spec that states one too.
-With no controller it also refuses the admission at which the caps of the written schedulers sum to `--max-concurrent-requests` or more.
-Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
-It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+The gateway refuses a `scheduler` beside its priority scheduler, at start and on a push.
+Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled process-wide while any bound `scheduler` holds requests.
+With an explicit positive bound and no controller, it refuses the admission where written schedulers' caps reach that bound.
+Under a controller the cap is fleet-wide, so with an explicit positive bound each gateway keeps fewer held requests than that limit instead.
 
 The block, with every word of every entry written.
 A value shown is the default or an example, and an empty value has no default:

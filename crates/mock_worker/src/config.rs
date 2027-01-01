@@ -221,6 +221,7 @@ pub enum ZmqWire {
     #[default]
     Vllm,
     TokenSpeed,
+    Sglang,
 }
 
 impl std::str::FromStr for ZmqWire {
@@ -230,7 +231,10 @@ impl std::str::FromStr for ZmqWire {
         match raw {
             "vllm" => Ok(Self::Vllm),
             "tokenspeed" => Ok(Self::TokenSpeed),
-            other => Err(format!("--zmq-wire must be vllm|tokenspeed, got {other}")),
+            "sglang" => Ok(Self::Sglang),
+            other => Err(format!(
+                "--zmq-wire must be vllm|tokenspeed|sglang, got {other}"
+            )),
         }
     }
 }
@@ -880,27 +884,60 @@ impl Config {
                 role.as_str()
             ));
         }
-        if self.realistic
-            && (self.engine.request_overhead_ms > 0.0
-                || !self.engine.request_overhead_ms.is_finite())
-        {
+        Ok(())
+    }
+
+    pub(crate) fn check_sglang_zmq_rank(&self) -> Result<(), String> {
+        if self.zmq_count > 0 {
+            let last = u64::from(self.zmq_start_index) + u64::from(self.zmq_count) - 1;
+            if last > u64::from(u16::MAX) {
+                return Err(format!(
+                    "--zmq-start-index ({}) with --zmq-count ({}) exceeds u16::MAX ({}) on \
+                     --zmq-wire sglang",
+                    self.zmq_start_index,
+                    self.zmq_count,
+                    u16::MAX
+                ));
+            }
+        }
+        if self.zmq_lockstep {
             return Err(
-                "--request-overhead-ms above 0 is not served yet on --zmq-wire tokenspeed \
-                 --engine realistic"
+                "--zmq-lockstep is not served on --zmq-wire sglang: SGLang has no lockstep waves"
                     .into(),
             );
+        }
+        for (bad, flag) in [
+            (self.realistic, "--engine realistic"),
+            (self.zmq_step_ms > 0, "--zmq-step-ms"),
+            (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
+            (self.replay.script.is_some(), "--script"),
+            (
+                self.kv_events_zmq_base_port.is_some(),
+                "--kv-events-zmq-base-port",
+            ),
+        ] {
+            if bad {
+                return Err(format!("{flag} is not served yet on --zmq-wire sglang"));
+            }
+        }
+        if let Some(role) = self.role {
+            return Err(format!(
+                "--worker-type {} is not served yet on --zmq-wire sglang",
+                role.as_str()
+            ));
         }
         Ok(())
     }
 
     fn check_zmq_wire(&self) -> Result<(), String> {
-        if self.zmq_wire != ZmqWire::TokenSpeed {
-            return Ok(());
-        }
         if self.zmq_count == 0 && !self.zmq_lockstep {
             return Ok(());
         }
-        self.check_tokenspeed_zmq_rank()
+        match self.zmq_wire {
+            ZmqWire::Vllm => Ok(()),
+            ZmqWire::TokenSpeed => self.check_tokenspeed_zmq_rank(),
+            ZmqWire::Sglang => self.check_sglang_zmq_rank(),
+        }
     }
 
     fn check_load_values(&self) -> Result<(), String> {
@@ -1365,8 +1402,8 @@ pub fn usage() -> String {
        --grpc-kv-events <bool>  serve the gRPC subscription to KV-cache events (default true);\n\
                                 false refuses it as an engine without the call does, while the\n\
                                 engines keep their prefix cache and the load records stay served\n\
-       --zmq-wire <vllm|tokenspeed>  the engine wire the ZMQ ranks speak (default vllm;\n\
-                                tokenspeed serves canned whole-request ranks matching v0.1.1)\n\
+       --zmq-wire <vllm|tokenspeed|sglang>  the engine wire the ZMQ ranks speak (default vllm;\n\
+                                tokenspeed serves v0.1.1; sglang serves canned v0.5.21 ranks)\n\
        --zmq-handshake <addr>   frontend ipc:// handshake addr (required if --zmq-count > 0)\n\
        --zmq-count <n>          number of ZMQ mock EngineCore ranks (default 0)\n\
        --zmq-start-index <n>    engine index of the first ZMQ rank (default 0)\n\
@@ -4007,7 +4044,7 @@ mod tests {
             parse(&[&ts[..], &["--engine", "realistic"]].concat()).expect("realistic tokenspeed");
         assert_eq!(ts_real.zmq_wire, ZmqWire::TokenSpeed);
         assert!(ts_real.realistic);
-        let unknown = parse(&[&base[..], &["--zmq-wire", "sglang"]].concat())
+        let unknown = parse(&[&base[..], &["--zmq-wire", "trtllm"]].concat())
             .expect_err("unknown wire is refused");
         assert!(unknown.contains("--zmq-wire"), "{unknown}");
 
@@ -4038,15 +4075,19 @@ mod tests {
                 );
             }
         }
-        for overhead in ["5", "NaN", "inf"] {
+        let realistic_overhead =
+            parse(&[&ts_realistic[..], &["--request-overhead-ms", "5"]].concat())
+                .expect("realistic tokenspeed accepts --request-overhead-ms");
+        assert!(realistic_overhead.realistic);
+        assert_eq!(realistic_overhead.engine.request_overhead_ms, 5.0);
+        for bad_overhead in ["NaN", "inf", "-1"] {
             let overhead_err =
-                parse(&[&ts_realistic[..], &["--request-overhead-ms", overhead]].concat())
+                parse(&[&ts_realistic[..], &["--request-overhead-ms", bad_overhead]].concat())
                     .expect_err(&format!(
-                        "must refuse --request-overhead-ms {overhead} in realistic mode"
+                        "must refuse invalid --request-overhead-ms {bad_overhead}"
                     ));
             assert!(
-                overhead_err.contains("--request-overhead-ms")
-                    && overhead_err.contains("--zmq-wire tokenspeed"),
+                overhead_err.contains("--request-overhead-ms"),
                 "{overhead_err}"
             );
         }
@@ -4063,12 +4104,8 @@ mod tests {
         .expect("write timing file");
         let timing = format!("fit:{}", fit.display());
         let from_fit = parse(&[&ts_realistic[..], &["--timing", &timing]].concat())
-            .expect_err("must refuse timing file request_overhead_ms > 0 in realistic mode");
-        assert!(
-            from_fit.contains("--request-overhead-ms")
-                && from_fit.contains("--zmq-wire tokenspeed"),
-            "{from_fit}"
-        );
+            .expect("realistic tokenspeed accepts timing file request_overhead_ms > 0");
+        assert_eq!(from_fit.engine.request_overhead_ms, 5.0);
         let overridden = parse(
             &[
                 &ts_realistic[..],
@@ -4078,6 +4115,81 @@ mod tests {
         )
         .expect("explicit --request-overhead-ms 0 overrides timing file");
         assert_eq!(overridden.engine.request_overhead_ms, 0.0);
+    }
+
+    #[test]
+    fn zmq_wire_sglang_accepts_canned_and_refuses_unserved_settings() {
+        let base = [
+            "--zmq-handshake",
+            "ipc://unused",
+            "--zmq-count",
+            "1",
+            "--zmq-wire",
+            "sglang",
+        ];
+        assert_eq!(
+            parse(&base).expect("canned sglang").zmq_wire,
+            ZmqWire::Sglang
+        );
+        let refused_cases: &[(&[&str], &str)] = &[
+            (&["--zmq-lockstep"], "no lockstep waves"),
+            (&["--engine", "realistic"], "--engine realistic"),
+            (&["--zmq-step-ms", "5"], "--zmq-step-ms"),
+            (&["--zmq-add-delay-ms", "10"], "--zmq-add-delay-ms"),
+            (
+                &["--worker-type", "prefill", "--bootstrap-base-port", "9000"],
+                "--worker-type prefill",
+            ),
+            (&["--worker-type", "decode"], "--worker-type decode"),
+            (&["--worker-type", "encode"], "--worker-type encode"),
+            (&["--script", "answers.jsonl"], "--script"),
+            (
+                &["--kv-events-zmq-base-port", "5557"],
+                "--kv-events-zmq-base-port",
+            ),
+        ];
+        for (extra, needle) in refused_cases {
+            let args = [&base[..], extra].concat();
+            let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+            assert!(
+                err.contains(needle) && err.contains("--zmq-wire sglang"),
+                "expected {needle:?} and --zmq-wire sglang in {err:?}"
+            );
+        }
+
+        // Last valid and first invalid (start_index, count) pairs against u16::MAX.
+        for (start, count) in [("65534", "2"), ("65535", "1")] {
+            let ok = parse(&[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-wire",
+                "sglang",
+                "--zmq-start-index",
+                start,
+                "--zmq-count",
+                count,
+            ]);
+            assert!(ok.is_ok(), "pair ({start}, {count}) must succeed: {ok:?}");
+        }
+        for (start, count) in [("65535", "2"), ("65536", "1")] {
+            let err = parse(&[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-wire",
+                "sglang",
+                "--zmq-start-index",
+                start,
+                "--zmq-count",
+                count,
+            ])
+            .expect_err(&format!("pair ({start}, {count}) must be refused"));
+            assert!(
+                err.contains("--zmq-start-index")
+                    && err.contains("--zmq-count")
+                    && err.contains("--zmq-wire sglang"),
+                "expected both flags and wire name in {err:?}"
+            );
+        }
     }
 
     #[test]

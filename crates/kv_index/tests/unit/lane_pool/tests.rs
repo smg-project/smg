@@ -1,5 +1,8 @@
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex,
+    },
     time::Duration,
 };
 
@@ -157,17 +160,20 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     let lanes_own: Vec<u32> = order.iter().map(|(w, _)| *w).collect();
     assert_eq!(lanes_own, vec![0, 0, 1, 1, 0, 1]);
 
-    let blocked = AtomicBool::new(true);
-    let stolen = std::sync::Mutex::new(Vec::new());
+    let stolen = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        let (pool, blocked) = (&pool, &blocked);
+        let pool = &pool;
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         scope.spawn(move || {
+            let mut gate = Some((entered_tx, release_rx));
             pool.run_lane(
                 0,
                 &mut (
                     |claimed: Claimed<'_, Vec<u32>>, event: u32| {
-                        while blocked.load(Ordering::SeqCst) {
-                            std::thread::yield_now();
+                        if let Some((entered, release)) = gate.take() {
+                            let _ = entered.send(());
+                            let _ = release.recv();
                         }
                         claimed.state.get_or_insert_with(Vec::new).push(event);
                     },
@@ -176,9 +182,11 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
                 ),
             );
         });
-        while !pool.lanes[0].serving.load(Ordering::Relaxed) {
-            std::thread::yield_now();
-        }
+        // Lane 0 enters apply only after `serve` has set its stealable bit and unlocked its ready
+        // list, so lane 1 can steal once this wait returns; `serving` is stored before both.
+        entered_rx
+            .recv()
+            .expect("lane 0 exited before entering apply");
         pool.run_lane(
             1,
             &mut (
@@ -190,7 +198,11 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
                 || Control::Stop,
             ),
         );
-        blocked.store(false, Ordering::SeqCst);
+        assert!(
+            !pool.has_stealable(),
+            "stealing the last ready worker must clear the victim's stealable bit"
+        );
+        drop(release_tx);
     });
     let metrics = pool.metrics();
     assert_eq!(metrics.steals, 1, "{metrics:?}");

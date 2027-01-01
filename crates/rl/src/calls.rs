@@ -34,6 +34,19 @@ pub trait RlControlCalls: Send + Sync + fmt::Debug {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Vec<RankReply>, CallFailure>;
+
+    /// Like [`Self::call`], recording confirmed DP ranks into `ok` (`None` when unattributed).
+    async fn call_ranks(
+        &self,
+        method: &str,
+        body: Option<Value>,
+        timeout: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
+    ) -> Result<Vec<RankReply>, CallFailure> {
+        let replies = self.call(method, body, timeout).await?;
+        *ok = Some(replies.iter().filter(|r| r.success).map(|_| None).collect());
+        Ok(replies)
+    }
 }
 
 /// 200 with `success: true` when every rank succeeded, else 400 (the route's status for `success:

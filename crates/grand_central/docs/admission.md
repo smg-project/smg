@@ -1762,7 +1762,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
 | The prefill admission: a slot on a prefill worker, for every request. | Beside `--policy-spec` the start refuses its three flags: a load limit of the `prefill` role on `candidate.in_flight` and the hold take its place (decision 42). Under a controller with no `--policy-spec` it stays. The hold comes first there, and a request that had its turn takes its slot like any pair. |
-| The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit, one of the gateway's `--max-concurrent-requests` places. The time on a ticket does not count toward the queue timeout. |
+| The request queue (`--queue-size`, `--queue-timeout-secs`). | Under default `--max-concurrent-requests -1`, standing concurrency is bypassed process-wide while any bound `scheduler` holds requests (an explicit `--rate-limit-tokens-per-second` still applies). With an explicit positive `--max-concurrent-requests`, it stays and each held request keeps its permit; ticket wait time does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 
 - A tenant's charge falls in its request's route, ahead of its ticket.
@@ -1775,10 +1775,10 @@ Under `--grand-central on`, a spec that holds meets them so:
   The request is judged and charged once, and takes no turn at the later run.
   The gateway's one ask more for a pair whose side came free is such an ask too.
 
-- The start refuses a spec whose schedulers' caps do not sum under `--max-concurrent-requests`, where that bound is on.
+- The start refuses a spec whose schedulers' caps do not sum under an explicit positive `--max-concurrent-requests` (default `-1` disables the outer bound while an active `scheduler` holds requests).
 
 - Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
-  It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+  With an explicit positive `--max-concurrent-requests`, it keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
 - The gateway states the tenant and passes the request's headers to the engine.
   Its engine reads the priority header named by the spec.
@@ -2509,7 +2509,7 @@ They cover the class, a load limit's number in a spec, missing reports, a gatewa
 18. The start refuses a holding spec beside `--priority-scheduler-enabled`.
     Recommended: yes.
 
-19. The start refuses a spec whose schedulers' caps do not sum under `--max-concurrent-requests`.
+19. The start refuses a spec whose schedulers' caps do not sum under an explicit positive `--max-concurrent-requests` (default `-1` disables the outer bound beside an active `scheduler`).
     Recommended: yes.
 
 20. The time on a ticket leaves the gRPC routes' read of `--queue-timeout-secs`.

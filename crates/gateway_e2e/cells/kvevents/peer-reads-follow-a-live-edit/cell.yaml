@@ -1,4 +1,4 @@
-shows: A live spec edit that turns peer reads on opens the KV event streams of the gRPC workers that nothing read before, and the next request names the peer of its worker's own domain. A later edit that drops the domain lets every worker read from every other.
+shows: A live spec edit that turns peer reads on opens the KV event streams of the gRPC workers that nothing read before, and the next request names the peer of its worker's explicit domain. A later edit that drops the explicit domain falls back to pairing_protocol isolation.
 
 workers:
   - name: a
@@ -13,7 +13,9 @@ workers:
       - --server-arg
       - 'peer_prefix_endpoints=["a:7100"]'
       - --server-arg
-      - 'pairing_protocol=one'
+      - 'weight_version=one'
+      - --server-arg
+      - 'pairing_protocol=proto-a'
   - name: b
     wire: grpc
     args:
@@ -26,7 +28,9 @@ workers:
       - --server-arg
       - 'peer_prefix_endpoints=["b:7101"]'
       - --server-arg
-      - 'pairing_protocol=one'
+      - 'weight_version=one'
+      - --server-arg
+      - 'pairing_protocol=proto-b'
   - name: c
     wire: grpc
     args:
@@ -37,7 +41,9 @@ workers:
       - --server-arg
       - 'peer_prefix_endpoints=["c:7102"]'
       - --server-arg
-      - 'pairing_protocol=two'
+      - 'weight_version=two'
+      - --server-arg
+      - 'pairing_protocol=proto-a'
 
 script:
   - send:
@@ -55,11 +61,12 @@ script:
       headers: { x-pin: b }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
   - mark: before-apart
-  # `c` reads from no worker of `a`'s domain.
+  # `c` reads from no worker of `a`'s explicit domain.
   - send:
       as: apart
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
-  # No stream changes with this edit: `c` is only put beside `a` and `b`.
+  # No stream changes with this edit: dropping `domain_label` regroups by `pairing_protocol`,
+  # putting `c` beside `a` and isolating `b`.
   - spec: { file: spec-3.yaml }
   - send:
       as: prime-again
@@ -68,8 +75,15 @@ script:
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 20 }
   - mark: before-joined
+  # Run `joined` before `protocol-apart` so `a` is the only holder of `*back`.
   - send:
       as: joined
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *back }] }
+  - mark: before-protocol-apart
+  # `b` has a distinct `pairing_protocol` from `a` and `c`, so dropping `domain_label` isolates it.
+  - send:
+      as: protocol-apart
+      headers: { x-pin: b }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *back }] }
 
 expect:
@@ -78,9 +92,11 @@ expect:
   - answers: { of: apart, status: 200, worker: { c: 1 } }
   - answers: { of: prime-again, status: 200, worker: { a: 1 } }
   - answers: { of: joined, status: 200, worker: { c: 1 } }
-  - received: { a: 2, b: 1, c: 2 }
+  - answers: { of: protocol-apart, status: 200, worker: { b: 1 } }
+  - received: { a: 2, b: 2, c: 2 }
   - metric: { name: smg_peer_prefix_sources_total, since: before-read, until: before-apart, rose: 1 }
   - metric: { name: smg_peer_prefix_sources_total, since: before-apart, until: before-joined, rose: 0 }
-  - metric: { name: smg_peer_prefix_sources_total, since: before-joined, rose: 1 }
+  - metric: { name: smg_peer_prefix_sources_total, since: before-joined, until: before-protocol-apart, rose: 1 }
+  - metric: { name: smg_peer_prefix_sources_total, since: before-protocol-apart, rose: 0 }
   - metric: { name: smg_peer_prefix_source_tokens_total, is: 320 }
   - metric: { name: smg_policy_spec_apply_total, labels: { result: rejected }, is: 0 }

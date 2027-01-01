@@ -3488,6 +3488,81 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
 }
 
 #[tokio::test]
+async fn a_gateway_with_default_concurrency_bypasses_outer_gate_and_hold_room_when_controller_pushes_scheduler(
+) {
+    let spec = holding_spec(60_000, false);
+    let holding_digest = spec.digest().expect("holding digest");
+    let apart = Apart::serving(serde_json::to_vec(&spec).expect("holding json")).await;
+    let (url, _) = counting_worker().await;
+    tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
+
+    let settings = RouterConfig::default();
+    let size = settings.max_payload_size;
+    let context = gateway_of(settings, apart.address, &url).await;
+    let engine = context.policy_registry.engine().expect("the engine runs");
+    until("the controller's holding spec in force", || {
+        spec_applied(engine, |spec| spec.digest() == Some(holding_digest))
+    })
+    .await;
+
+    let bucket = context.rate_limiter.as_ref().expect("rate limiter");
+    until("outer gate bypassed after scheduler pushed", || {
+        bucket.is_fully_bypassed()
+    })
+    .await;
+    assert!(
+        context
+            .policy_registry
+            .wait_place()
+            .expect("wait_place succeeds")
+            .is_none(),
+        "hold_room must be bypassed while the outer gate is bypassed"
+    );
+    let drained = bucket.available_tokens();
+    assert!(bucket.try_acquire(drained).is_ok());
+    let app = front_door(&context, size).await;
+    let status = tokio::time::timeout(
+        WITHIN,
+        generate_at_the_front_door(&app, Some("interactive")),
+    )
+    .await
+    .expect("interactive request passes bypassed outer gate");
+    assert_eq!(status, StatusCode::OK);
+    bucket.return_tokens_sync(drained);
+
+    let mut plain = spec;
+    plain.generation = 2;
+    plain
+        .admissions
+        .get_mut("batch")
+        .expect("batch admission")
+        .scheduler = None;
+    let plain_digest = plain.digest().expect("plain digest");
+    let staged = apart._spec.path().with_extension("staged");
+    std::fs::write(&staged, serde_json::to_vec(&plain).expect("plain json"))
+        .expect("write plain spec");
+    std::fs::rename(&staged, apart._spec.path()).expect("swap plain spec");
+    until("the controller's non-holding spec in force", || {
+        spec_applied(engine, |spec| spec.digest() == Some(plain_digest))
+    })
+    .await;
+    until("outer gate restored after scheduler removed", || {
+        !bucket.is_bypassed()
+    })
+    .await;
+    assert!(
+        context
+            .policy_registry
+            .wait_place()
+            .expect("wait_place succeeds")
+            .is_some(),
+        "hold_room must resume once the outer gate is restored"
+    );
+
+    apart.stopped().await;
+}
+
+#[tokio::test]
 async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     let spec = holding_spec(60_000, false);
     let pushed = spec.digest().expect("the spec's digest");
