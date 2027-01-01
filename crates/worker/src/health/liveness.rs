@@ -692,7 +692,7 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
                 on_primary_transport(target, &rt, Some(contact), live);
             });
         }
-        None => clear_unreachable_on_contact(worker, None, || true),
+        None => clear_unreachable_on_contact(worker, None, || true, true),
     }
 }
 
@@ -706,7 +706,7 @@ pub(crate) fn on_primary_transport(
         return on_contact_failed_on(worker, Some(rt), "primary transport", thresholds().0, live);
     };
     if rt.note_contact_if_failure_seq(seq, ms, &live) {
-        clear_unreachable_on_contact(worker, Some(rt), live);
+        clear_unreachable_on_contact(worker, Some(rt), live, true);
     }
 }
 
@@ -732,10 +732,11 @@ fn clear_unreachable_on_contact(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
     still_live: impl FnOnce() -> bool,
+    apply_deferred: bool,
 ) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
-        |s| s.unreachable_or_provisional() || s.has_deferred_wedged_clear(),
+        |s| s.unreachable_or_provisional() || (apply_deferred && s.has_deferred_wedged_clear()),
     ) {
         return;
     }
@@ -752,7 +753,7 @@ fn clear_unreachable_on_contact(
         set(worker, state, None, "contact");
         drop(liveness);
         signal_if_demoted(worker);
-    } else if let Some(state) = state {
+    } else if let Some(state) = state.filter(|_| apply_deferred) {
         clear_deferred_wedged(worker, state);
     }
 }
@@ -773,62 +774,61 @@ pub(crate) fn on_sibling_record(worker: &Arc<dyn Worker>) {
         with_live_worker(&state, worker, true, |target| {
             state.note_sibling_contact();
             let live = || BasicWorker::slot_live(worker, &state);
-            clear_unreachable_on_contact(target, Some(&state), live);
+            clear_unreachable_on_contact(target, Some(&state), live, true);
         });
     }
 }
 
-pub(crate) fn on_load_record_contact(
-    worker: &Arc<dyn Worker>,
-    primary: bool,
-    engine_silence: Option<Duration>,
-    engine_reports_steps: bool,
-) {
-    let wedge = thresholds().1;
-    if !engine_stalled(
-        engine_silence,
-        engine_reports_steps,
-        wedge,
-        Some(wedge),
-        Duration::ZERO,
-    ) {
-        if primary {
-            on_contact(worker);
-        } else {
-            on_sibling_record(worker);
+std::thread_local! {
+    static LOAD_REPORT_GEN: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+struct LoadGuard<'a>(
+    &'a Arc<dyn Worker>,
+    Arc<dyn Worker>,
+    Arc<WorkerRuntime>,
+    (usize, u64),
+);
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        let _ = LOAD_REPORT_GEN.try_with(|s| s.set(self.3));
+        if self.2.leave_load_record() {
+            let _liveness = self.2.liveness_lock();
+            if is_of_same_engine(&self.1, &self.2) && BasicWorker::slot_live(self.0, &self.2) {
+                clear_deferred_wedged(&self.1, &self.2);
+            }
         }
-        return;
     }
-    let Some(rt) = worker.runtime_state() else {
-        clear_unreachable_on_contact(worker, None, || true);
-        return;
+}
+
+pub(crate) fn on_load_contact(w: &Arc<dyn Worker>, primary: bool) -> Option<impl Drop + '_> {
+    let Some(rt) = w.runtime_state() else {
+        if primary {
+            clear_unreachable_on_contact(w, None, || true, true);
+        }
+        return None;
     };
     let contact = primary.then(|| (rt.contact_failure_seq(), now_ms()));
-    with_live_worker(&rt, worker, true, |target| {
-        let live = || BasicWorker::slot_live(worker, &rt);
-        let liveness = rt.liveness_lock();
-        if !is_of_same_engine(target, &rt) || !live() {
-            return;
+    let mut guard = None;
+    with_live_worker(&rt, w, true, |target| {
+        let live = || BasicWorker::slot_live(w, &rt);
+        let pair = (Arc::as_ptr(&rt).addr(), rt.enter_load_record());
+        let prev = LOAD_REPORT_GEN.with(|s| s.replace(pair));
+        let g = LoadGuard(w, Arc::clone(target), Arc::clone(&rt), prev);
+        if let Some((seq, ms)) = contact {
+            if rt.note_contact_if_failure_seq(seq, ms, live) {
+                clear_unreachable_on_contact(target, Some(&rt), live, false);
+            } else if !live() {
+                return;
+            }
+        } else {
+            rt.note_sibling_contact();
+            clear_unreachable_on_contact(target, Some(&rt), live, false);
         }
-        let wedged = stall_reason_of(target, Some(&rt)) == Some(StallReason::Wedged);
-        if wedged && !is_superseded(worker) {
-            rt.note_engine_stall(true);
-            rt.set_deferred_wedged_clear(false);
-        }
-        match contact {
-            Some((seq, ms)) if !rt.note_contact_if_failure_seq(seq, ms, live) => return,
-            Some(_) => {}
-            None => rt.note_sibling_contact(),
-        }
-        if !wedged
-            && stall_reason_of(target, Some(&rt)) == Some(StallReason::Unreachable)
-            && !rt.contact_failure_active()
-        {
-            set(target, Some(&rt), None, "contact");
-            drop(liveness);
-            signal_if_demoted(target);
-        }
+        guard = Some(g);
     });
+    guard
 }
 
 /// The engine refused the sibling's stream that the worker's records come on: the sweep vetoes the
@@ -1184,13 +1184,11 @@ pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, n
 /// Record primary-transport contact and stall recovery for a stream whose own [`EngineActivity`]
 /// was already stamped at `now_ms`.
 pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
-    let stall_gen = runtime.engine_stall_gen();
+    let stall_gen = runtime.load_report_seq();
     let seq = runtime.contact_failure_seq();
     let mut ok = false;
     if !with_live_worker(runtime, worker, false, |_| {
-        ok = runtime.note_token_contact_if_failure_seq(seq, now_ms, || {
-            BasicWorker::slot_live(worker, runtime)
-        });
+        ok = runtime.note_token_seq(seq, now_ms, || BasicWorker::slot_live(worker, runtime));
     }) {
         return;
     }
@@ -1204,21 +1202,19 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
         if !is_of_same_engine(target, runtime) || !BasicWorker::slot_live(worker, runtime) {
             return;
         }
+        let (newer, settled) = runtime.token_stall_state(stall_gen);
+        let hot = ok || !runtime.contact_failure_active() || runtime.contact_age() < thresholds().0;
         match runtime.liveness_veto() {
             Some(StallReason::Unreachable) if ok && !runtime.contact_failure_active() => {
                 set(target, Some(runtime), None, "contact");
                 drop(liveness);
                 signal_if_demoted(target);
             }
-            Some(StallReason::Wedged) if runtime.engine_stall_gen() != stall_gen => {}
-            Some(StallReason::Wedged)
-                if ok
-                    || !runtime.contact_failure_active()
-                    || runtime.contact_age() < thresholds().0 =>
-            {
+            Some(StallReason::Wedged) if newer => {}
+            Some(StallReason::Wedged) if settled && hot => {
                 set(target, Some(runtime), None, "progress");
             }
-            Some(StallReason::Wedged) => runtime.set_deferred_wedged_clear(true),
+            Some(StallReason::Wedged) => runtime.set_deferred_wedged_clear(Some(stall_gen)),
             Some(StallReason::Unreachable) | None => {}
         }
     });
@@ -1379,10 +1375,11 @@ fn on_load_report_on(
         if let Some(state) = state {
             state.note_pushed_load_report();
             if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
-                state.note_engine_stall(engine_stalled);
-                if engine_stalled {
-                    state.set_deferred_wedged_clear(false);
-                }
+                let gen = LOAD_REPORT_GEN
+                    .try_with(std::cell::Cell::get)
+                    .ok()
+                    .and_then(|(a, g)| (a == std::ptr::from_ref(state).addr()).then_some(g));
+                state.commit_engine_stall(engine_stalled, gen);
             }
         }
     }
@@ -1562,7 +1559,7 @@ pub(crate) mod tests {
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum LivenessHook {
+    pub(crate) enum LivenessHook {
         SweepSelectedUnreachable,
         ContactBeforeLivenessLock,
         FailureBeforeQueue,
@@ -1574,7 +1571,7 @@ pub(crate) mod tests {
     type LivenessHookFn = Box<dyn FnMut(LivenessHook)>;
 
     std::thread_local! {
-        static LIVENESS_HOOK: std::cell::RefCell<Option<LivenessHookFn>> =
+        pub(crate) static LIVENESS_HOOK: std::cell::RefCell<Option<LivenessHookFn>> =
             const { std::cell::RefCell::new(None) };
     }
 
