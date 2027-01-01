@@ -2171,6 +2171,11 @@ def test_the_launcher_names_the_bootstrap_port_bound_beside_the_engine(mode, por
     assert rust.TokenSpeedLauncher().listener_ports(args) == ports
 
 
+# Fake host rank pids sit above Linux's PID_MAX_LIMIT (2^22), and the stub also
+# disables /proc scanning so fake ranks can never map to real host processes.
+_FAKE_HOST_PID = 4_194_304 + 3000
+
+
 class _FakeHostProcess:
     """``tokenspeed.runtime.engine.rust_host.HostProcess`` surface for tests."""
 
@@ -2208,6 +2213,8 @@ def _stub_host_rank_launch(
     include_encode_ranks: bool = True,
     include_optional_hooks: bool = True,
     ready_report: dict | None = None,
+    relay_close_error: Exception | None = None,
+    service_close_error: Exception | None = None,
 ) -> dict:
     """Stub ``tokenspeed.runtime.entrypoints.engine`` as shipped by
     ``tokenspeed >= 0.1.1.post20261231`` (``ts-host`` without ``run_event_loop``)."""
@@ -2238,6 +2245,8 @@ def _stub_host_rank_launch(
 
         def close(self, timeout: float = 2.0):
             recorded["calls"].append(f"metrics_service.close:{timeout}")
+            if service_close_error is not None:
+                raise service_close_error
 
     class MetricsServer:
         def __init__(self) -> None:
@@ -2261,6 +2270,8 @@ def _stub_host_rank_launch(
 
         def close(self, timeout: float = 2.0):
             recorded["calls"].append(f"metrics_relay.close:{timeout}")
+            if relay_close_error is not None:
+                raise relay_close_error
 
     def launch_metrics_server(server_args):
         recorded["calls"].append("launch_metrics_server")
@@ -2301,7 +2312,7 @@ def _stub_host_rank_launch(
                 raise start_error
             procs, readers = [], []
             for rank in range(ranks):
-                proc = _FakeHostProcess(3000 + rank, stubborn=rank in stubborn_ranks)
+                proc = _FakeHostProcess(_FAKE_HOST_PID + rank, stubborn=rank in stubborn_ranks)
                 reader, writer = _fake_pipe()
                 writer.send(ready_report or {"status": "ready", "pid": proc.pid})
                 procs.append(proc)
@@ -2335,6 +2346,11 @@ def _stub_host_rank_launch(
         attrs["_start_encode_ranks"] = _make_starter("_start_encode_ranks")
 
     _install(monkeypatch, "tokenspeed.runtime.entrypoints.engine", **attrs)
+    monkeypatch.setattr(
+        rust_lifecycle,
+        "ProcessTree",
+        lambda: SimpleNamespace(descendants=lambda pid: [], start_time=lambda pid: None),
+    )
     monkeypatch.setattr(
         rust_lifecycle.multiprocessing, "get_start_method", lambda allow_none=False: "spawn"
     )
@@ -2372,11 +2388,11 @@ def test_launch_scheduler_ranks_starts_modern_ts_host_ranks_in_process(
     )
     headless = rust.headless_server_args(args, handshake_port=24321)
 
-    with caplog.at_level("INFO"):
-        engine = rust.launch_scheduler_ranks(headless)
+    caplog.set_level("INFO")
+    engine = rust.launch_scheduler_ranks(headless)
 
     assert isinstance(engine, rust_lifecycle.EngineProcessGroup)
-    assert engine.pids == [3000, 3001] and engine.poll() is None
+    assert engine.pids == [_FAKE_HOST_PID, _FAKE_HOST_PID + 1] and engine.poll() is None
     assert recorded["calls"] == [
         "configure_logger",
         "set_envs_and_config",
@@ -2421,7 +2437,7 @@ def test_launch_scheduler_ranks_modern_host_handles_minimal_hooks_and_failed_rea
     engine = rust.launch_scheduler_ranks(
         rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
     )
-    assert isinstance(engine, rust_lifecycle.EngineProcessGroup) and engine.pids == [3000]
+    assert isinstance(engine, rust_lifecycle.EngineProcessGroup) and engine.pids == [_FAKE_HOST_PID]
     assert recorded["starts"][0]["metrics_relay"] is None
     _wait_until(
         lambda: all(reader.closed for reader in recorded["readers"]),
@@ -2469,7 +2485,7 @@ def test_launch_scheduler_ranks_starts_modern_encode_ranks_and_skips_refusals(
     engine = rust.launch_scheduler_ranks(headless)
 
     assert isinstance(engine, rust_lifecycle.EngineProcessGroup)
-    assert engine.pids == [3000]
+    assert engine.pids == [_FAKE_HOST_PID]
     assert "rust_host_refusals" not in recorded["calls"]
     assert recorded["starts"][0]["kind"] == "_start_encode_ranks"
     assert recorded["starts"][0]["metrics_relay"] is None
@@ -2662,6 +2678,12 @@ def test_launch_scheduler_ranks_self_exit_of_all_ranks_closes_metrics_resources(
         "ready pipe readers were not closed",
     )
 
+    monkeypatch.setattr(
+        rust_lifecycle.os,
+        "kill",
+        lambda pid, sig: pytest.fail(f"unexpected os.kill({pid}, {sig}) on fake host pid"),
+    )
+
     for proc in recorded["procs"]:
         proc.exitcode = 1
 
@@ -2714,3 +2736,156 @@ def test_launch_scheduler_ranks_cleans_up_host_ranks_on_post_spawn_error(
         "metrics_server.should_exit:True",
         "metrics_service.close:2.0",
     ]
+
+
+def test_engine_metrics_port_is_excluded_from_kv_events_and_handshake_draws(monkeypatch, tmp_path):
+    """When TokenSpeed's own Prometheus metrics server is enabled on a fixed
+    ``--metrics-port``, ``TokenSpeedLauncher.listener_ports`` includes it so
+    neither the KV publisher/replay draw nor the handshake port draw can
+    collide with it."""
+
+    @dataclasses.dataclass
+    class _MetricsServerArgs(FakeServerArgs):
+        enable_metrics: bool = False
+        metrics_port: int | None = None
+        metrics_reporters: list[str] | None = None
+
+    launcher = rust.TokenSpeedLauncher()
+    assert (
+        launcher.listener_ports(_MetricsServerArgs(enable_metrics=False, metrics_port=29100)) == ()
+    )
+    assert launcher.listener_ports(_MetricsServerArgs(enable_metrics=True, metrics_port=29100)) == (
+        29100,
+    )
+    assert launcher.listener_ports(
+        _MetricsServerArgs(
+            enable_metrics=True, metrics_port=29100, metrics_reporters=["prometheus", "custom"]
+        )
+    ) == (29100,)
+    assert (
+        launcher.listener_ports(
+            _MetricsServerArgs(
+                enable_metrics=True, metrics_port=29100, metrics_reporters=["custom"]
+            )
+        )
+        == ()
+    )
+    assert launcher.listener_ports(_MetricsServerArgs(enable_metrics=True, metrics_port=0)) == ()
+    assert launcher.listener_ports(_MetricsServerArgs(enable_metrics=True, metrics_port=None)) == ()
+    assert launcher.listener_ports(
+        _MetricsServerArgs(
+            disaggregation_mode="prefill",
+            disaggregation_bootstrap_port=20000,
+            enable_metrics=True,
+            metrics_port=29100,
+        )
+    ) == (20000, 29100)
+
+    # End-to-end through serve_rust: both the KV-events draw and the handshake
+    # free_port draw receive 29100 in their exclusion sets.
+    kv_excludes: list[set[int | None]] = []
+    handshake_excludes: list[set[int | None]] = []
+
+    def fake_kv_pair(ranks=1, exclude=()):
+        kv_excludes.append(set(exclude))
+        return "tcp://*:29200", "tcp://*:29300"
+
+    def fake_free_port(exclude=()):
+        handshake_excludes.append(set(exclude))
+        return 24321
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            self.address = kwargs["bind_address"]
+
+        def set_ready(self, ready: bool) -> None:
+            pass
+
+    _install_fake_servicer(monkeypatch, FakeServer)
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.delenv(rust.HANDSHAKE_PORT_ENV, raising=False)
+    monkeypatch.delenv(rust.METRICS_PORT_ENV, raising=False)
+    monkeypatch.setenv(rust.WARMUP_ENV, "off")
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", fake_kv_pair)
+    monkeypatch.setattr(rust_lifecycle, "free_port", fake_free_port)
+    monkeypatch.setattr(rust_lifecycle, "default_socket_dir", lambda: str(tmp_path / "sockets"))
+    monkeypatch.setattr(rust, "_model_config", lambda args: SimpleNamespace(hf_config=None))
+    monkeypatch.setattr(
+        rust, "model_facts", lambda args, model_config=None: {"model_path": args.model}
+    )
+    monkeypatch.setattr(
+        rust,
+        "server_facts",
+        lambda args: {
+            "server_args_json": "{}",
+            "data_parallel_size": 1,
+            "kv_events_endpoint": "tcp://*:29200",
+            "kv_events_replay_endpoint": "tcp://*:29300",
+        },
+    )
+    monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: str(tmp_path))
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", lambda headless: "engine-handle")
+
+    async def fake_supervise(*_args, **_kwargs):
+        return 0
+
+    monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
+
+    metrics_args = _MetricsServerArgs(port=50123, enable_metrics=True, metrics_port=29100)
+    assert asyncio.run(rust.serve_rust(metrics_args)) == 0
+    assert len(kv_excludes) == 1 and 29100 in kv_excludes[0]
+    assert len(handshake_excludes) == 1 and 29100 in handshake_excludes[0]
+
+
+def test_launch_scheduler_ranks_cleanup_failure_logs_and_preserves_launch_error(
+    monkeypatch, caplog, restore_fault_signals
+):
+    """A failing metrics close callback logs its failure rather than masking
+    the original launch exception on startup errors or disappearing silently
+    during normal shutdown."""
+    recorded_err = _stub_host_rank_launch(
+        monkeypatch,
+        ranks=1,
+        producer_configs={"plugin": {}},
+        start_error=RuntimeError("ts-host spawn failed"),
+        relay_close_error=OSError("relay close failed"),
+        service_close_error=OSError("service close failed"),
+    )
+    monkeypatch.setattr(
+        rust,
+        "launch_headless_scheduler",
+        lambda args: pytest.fail("fell back to spawned headless launcher"),
+    )
+    with caplog.at_level("ERROR", logger=rust.logger.name):
+        with pytest.raises(RuntimeError, match="ts-host spawn failed"):
+            rust.launch_scheduler_ranks(
+                rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+            )
+    assert recorded_err["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+    assert "Failed to close TokenSpeed metrics relay" in caplog.text
+    assert "Failed to close TokenSpeed metrics service" in caplog.text
+
+    caplog.clear()
+    recorded_stop = _stub_host_rank_launch(
+        monkeypatch,
+        ranks=1,
+        producer_configs={"plugin": {}},
+        relay_close_error=OSError("relay shutdown failed"),
+        service_close_error=OSError("service shutdown failed"),
+    )
+    engine = rust.launch_scheduler_ranks(
+        rust.headless_server_args(FakeServerArgs(), handshake_port=24321)
+    )
+    with caplog.at_level("ERROR", logger=rust.logger.name):
+        engine.terminate()
+    assert recorded_stop["calls"][-3:] == [
+        "metrics_relay.close:2.0",
+        "metrics_server.should_exit:True",
+        "metrics_service.close:2.0",
+    ]
+    assert "Failed to close TokenSpeed metrics relay" in caplog.text
+    assert "Failed to close TokenSpeed metrics service" in caplog.text

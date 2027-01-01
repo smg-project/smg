@@ -624,6 +624,13 @@ def _host_rank_starter(launcher: Any, server_args: Any) -> tuple[Any, str]:
     return starter, ""
 
 
+def _close_host_resource(what: str, close: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    try:
+        close(*args, **kwargs)
+    except Exception:
+        logger.exception("Failed to close TokenSpeed %s", what)
+
+
 def _launch_host_ranks(launcher: Any, host_starter: Any, server_args: Any) -> EngineProcessGroup:
     refusals_fn: Any = getattr(launcher, "rust_host_refusals", None)
     if getattr(server_args, "disaggregation_mode", None) != "encode" and callable(refusals_fn):
@@ -636,10 +643,14 @@ def _launch_host_ranks(launcher: Any, host_starter: Any, server_args: Any) -> En
     try:
         if (metrics_service := getattr(launcher, "metrics_service", None)) is not None:
             metrics_service.prepare(server_args)
-            cleanup.callback(metrics_service.close, timeout=2.0)
+            cleanup.callback(
+                _close_host_resource, "metrics service", metrics_service.close, timeout=2.0
+            )
         launch_metrics: Any = getattr(launcher, "launch_metrics_server", None)
         if callable(launch_metrics) and (server := launch_metrics(server_args)) is not None:
-            cleanup.callback(setattr, server, "should_exit", True)
+            cleanup.callback(
+                _close_host_resource, "metrics server", setattr, server, "should_exit", True
+            )
         port_args = launcher.PortArgs.init_new(server_args)
         prepare = launcher.prepare_model_and_tokenizer
         server_args.model, server_args.tokenizer = prepare(server_args.model, server_args.tokenizer)
@@ -651,7 +662,7 @@ def _launch_host_ranks(launcher: Any, host_starter: Any, server_args: Any) -> En
         configs = getattr(port_args, "metrics_producer_configs", None)
         relay: Any = relay_cls(configs) if callable(relay_cls) and configs else None
         if relay is not None:
-            cleanup.callback(relay.close, timeout=2.0)
+            cleanup.callback(_close_host_resource, "metrics relay", relay.close, timeout=2.0)
         processes, readers = host_starter(server_args, port_args, relay, True)
         rank_procs = list(processes)
         rank_readers = list(readers)
@@ -674,7 +685,7 @@ def _launch_host_ranks(launcher: Any, host_starter: Any, server_args: Any) -> En
                 reader.close()
         try:
             if rank_procs:
-                SchedulerProcesses(rank_procs).shutdown()
+                _close_host_resource("scheduler ranks", SchedulerProcesses(rank_procs).shutdown)
         finally:
             cleanup.close()
         raise
@@ -843,6 +854,21 @@ def bootstrap_ports(server_args: Any) -> tuple[int, ...]:
     if args.disaggregation_mode != "prefill" or not args.disaggregation_bootstrap_port:
         return ()
     return (args.disaggregation_bootstrap_port,)
+
+
+def engine_metrics_ports(server_args: Any) -> tuple[int, ...]:
+    """The fixed Prometheus port TokenSpeed's own launcher binds
+    (``--enable-metrics --metrics-port N``); none when Prometheus metrics are
+    off or the port is ephemeral."""
+    if not getattr(server_args, "enable_metrics", False):
+        return ()
+    reporters = getattr(server_args, "metrics_reporters", None)
+    if reporters is not None and "prometheus" not in reporters:
+        return ()
+    port = getattr(server_args, "metrics_port", None)
+    if isinstance(port, bool) or not isinstance(port, int) or port <= 0:
+        return ()
+    return (port,)
 
 
 def kv_bootstrap_server(server_args: Any) -> Any | None:
@@ -1020,7 +1046,7 @@ class TokenSpeedLauncher(RustLauncher):
         return self._cached_model_config
 
     def listener_ports(self, args: Any) -> tuple[int, ...]:
-        return bootstrap_ports(args)
+        return (*bootstrap_ports(args), *engine_metrics_ports(args))
 
     def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # An encode worker runs the vision tower only, with no KV cache to
