@@ -638,6 +638,7 @@ pub(crate) struct LoadLimits {
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
     pools: [PoolRoom; POOLS],
+    exact_rule: [Option<usize>; POOLS],
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
@@ -711,9 +712,27 @@ impl LoadLimits {
             }
             queue_pools |= pool;
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
-            if hold.entries.sizes_tickets() {
-                let slot = &mut pools[rule.pool].sizing;
-                slot.get_or_insert_with(Sizing::new);
+        }
+        let mut exact_rule = [None; POOLS];
+        if hold.entries.sizes_tickets() {
+            for (pool, slot) in pools.iter_mut().enumerate() {
+                if queue_pools & (1 << pool) == 0 {
+                    continue;
+                }
+                let mut pr = rules.iter().enumerate().filter(|(_, r)| r.pool == pool);
+                exact_rule[pool] = pr
+                    .next()
+                    .filter(|(_, r)| {
+                        pr.next().is_none()
+                            && r.reads_sends()
+                            && !r.reads_request()
+                            && r.terms.in_flight == 0.0
+                            && r.capacity.is_none()
+                            && r.bound.is_finite()
+                    })
+                    .map(|(i, _)| i);
+                let levels = exact_rule[pool].map_or(0, |_| hold.entries.levels());
+                slot.sizing = Some(Sizing::with_summary(levels));
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -731,6 +750,7 @@ impl LoadLimits {
             bands,
             rules: Arc::clone(rules),
             pools,
+            exact_rule,
             filtered_pools,
             local_pools,
             queue_pools,
@@ -2110,6 +2130,7 @@ impl Held {
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            sized_pool.then(|| since.mark_sizing_dirty());
             let at = report
                 .filter(|(r, _)| r.row.source != SignalSource::None)
                 .map_or(0, |(_, a)| a);
@@ -2341,7 +2362,7 @@ impl Held {
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
             }
             if let Some(sizing) = load_limits.sizing(pool) {
-                sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
+                sizing.refresh_slot_in(since.sizing_slot.load(Acquire), load, (load_limits, pool));
             }
             if (cleared
                 || gained
@@ -2371,6 +2392,7 @@ impl Held {
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.mark(NOT_READY);
+            m.since.mark_sizing_dirty();
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
@@ -2996,6 +3018,12 @@ pub(crate) type JoinList<'a> = (
 
 pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
 
+enum RetireStaffed<'a> {
+    All,
+    Keep,
+    Asked(&'a FxHashSet<u64>),
+}
+
 enum Update<'a> {
     Join(
         Option<&'a Arc<LoadSnapshot>>,
@@ -3007,8 +3035,8 @@ enum Update<'a> {
     Publication,
     /// A named value aged out: restate those workers alone.
     Refresh,
-    /// `true` for the early check.
-    Sweep(bool),
+    /// `true` for the early check; `Some` holds staffed room numbers snapshotted before `pools_of`.
+    Sweep(bool, Option<&'a FxHashSet<u64>>),
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -3583,10 +3611,19 @@ impl Admitted {
         (0..self.admissions.len()).any(|admission| self.schedules(admission))
     }
 
-    /// The models that requests asked load limits of.
-    pub(crate) fn models(&self) -> FxHashSet<Arc<str>> {
+    /// The models that requests asked load limits of, and when `staffed` is `true`, the room
+    /// numbers already staffed at this snapshot.
+    pub(crate) fn models(&self, staffed: bool) -> (FxHashSet<Arc<str>>, FxHashSet<u64>) {
         let kept = self.kept.lock();
-        kept.known.iter().map(|of| Arc::clone(&of.model)).collect()
+        let mut models = FxHashSet::default();
+        let mut rooms = FxHashSet::default();
+        for of in &kept.known {
+            models.insert(Arc::clone(&of.model));
+            if staffed && of.load_limits.was_staffed() {
+                rooms.insert(of.load_limits.number());
+            }
+        }
+        (models, rooms)
     }
 
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
@@ -3935,16 +3972,19 @@ impl Admitted {
         faults
     }
 
-    /// Once a second, refresh health and list membership. Sweep ended eviction entries after
-    /// restating, even for lists nobody visits. The early check calls [`Self::swept_as`].
+    #[cfg(test)]
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
-        self.swept_as(false, clock, now)
+        self.swept_as(false, None, clock, now)
     }
 
+    /// Refresh health and list membership and sweep ended eviction entries after restating.
     /// `early` leaves to the upkeep the turn that asks a pool's next list, with nothing booked.
+    /// `asked` holds rooms [`Self::models`] found staffed ahead of `pools_of`: rooms outside it
+    /// wait one sweep (`Some(&empty)` keeps every staffed room), while `None` retires them all.
     pub(crate) fn swept_as(
         &self,
         early: bool,
+        asked: Option<&FxHashSet<u64>>,
         clock: &DecisionClock,
         now: Instant,
     ) -> (DeferredDrops, u64) {
@@ -3963,7 +4003,7 @@ impl Admitted {
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
-                Update::Sweep(early),
+                Update::Sweep(early, asked),
                 Some((workers, reopened, (rooms, listings), &mut lists.0)),
                 defer.sink(),
                 clock,
@@ -4113,14 +4153,21 @@ impl Admitted {
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
-        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
-        let upkeep = matches!(update, Update::Sweep(false));
-        let defer_staffed = matches!(update, Update::Join(.., true));
+        debug_assert_eq!(
+            whole,
+            matches!(update, Update::Join(..) | Update::Sweep(..))
+        );
+        let upkeep = matches!(update, Update::Sweep(false, _));
+        let retire_staffed = match update {
+            Update::Join(.., true) => RetireStaffed::Keep,
+            Update::Sweep(_, Some(asked)) => RetireStaffed::Asked(asked),
+            _ => RetireStaffed::All,
+        };
         let (given, published, is_sweep, mut first_panic) = match update {
             Update::Join(loads, panic, _) => (loads, latest, false, Some(panic)),
             Update::Publication => (None, latest, false, None),
             Update::Refresh => (None, None, false, None),
-            Update::Sweep(_) => (None, None, true, None),
+            Update::Sweep(..) => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _, deferred_lists)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -4435,7 +4482,7 @@ impl Admitted {
         }
         *latch_all = false;
         if let Some((_, _, (rooms, listings), _)) = deferred.as_mut() {
-            self.retire_quiescent(known, known_by_number, rooms, listings, defer_staffed);
+            self.retire_quiescent(known, known_by_number, rooms, listings, retire_staffed);
         }
         self.valid_through.store(through, Release);
         for key in cleared {
@@ -4458,7 +4505,7 @@ impl Admitted {
         known_by_number: &mut FxHashMap<u64, usize>,
         deferred_rooms: &mut Vec<RetiredRoom>,
         deferred_listings: &mut Vec<Arc<put_out::Listed>>,
-        defer_staffed: bool,
+        retire_staffed: RetireStaffed<'_>,
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
@@ -4468,7 +4515,12 @@ impl Admitted {
             {
                 continue;
             }
-            if defer_staffed && entry.load_limits.was_staffed() {
+            let defer = match retire_staffed {
+                RetireStaffed::All => false,
+                RetireStaffed::Keep => true,
+                RetireStaffed::Asked(asked) => !asked.contains(&entry.load_limits.number()),
+            };
+            if defer && entry.load_limits.was_staffed() {
                 // Kept for the sweep: take its ended listings now, or a request reusing the room
                 // before then drops their host wakers in `List::list_as` under `shard.listed`.
                 entry.load_limits.sweep_put_out(deferred_listings, false);

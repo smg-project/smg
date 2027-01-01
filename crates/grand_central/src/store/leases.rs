@@ -177,6 +177,7 @@ impl PickRecord {
 #[cfg(feature = "controller")]
 impl PickRecord {
     const RESTORED: u8 = 1 << 4;
+    const MIRROR: u8 = 1 << 5;
 
     pub(crate) const fn restored(&self) -> bool {
         self.marks & Self::RESTORED != 0
@@ -185,6 +186,18 @@ impl PickRecord {
     #[must_use]
     pub(crate) const fn as_restored(mut self) -> Self {
         self.marks |= Self::RESTORED;
+        self
+    }
+
+    pub(crate) const fn is_mirror(&self) -> bool {
+        self.marks & Self::MIRROR != 0
+    }
+
+    #[must_use]
+    pub(crate) const fn with_mirror(mut self, mirror: bool) -> Self {
+        if mirror {
+            self.marks |= Self::MIRROR;
+        }
         self
     }
 
@@ -205,12 +218,13 @@ impl PickRecord {
 
 #[cfg(feature = "controller")]
 const _: () = {
-    const MARKS: [u8; 5] = [
+    const MARKS: [u8; 6] = [
         PickRecord::BOOKED,
         PickRecord::UNTAKEN,
         PickRecord::ISSUE_COUNTED,
         PickRecord::REPLAYED,
         PickRecord::RESTORED,
+        PickRecord::MIRROR,
     ];
     let (mut seen, mut at) = (0_u8, 0);
     while at < MARKS.len() {

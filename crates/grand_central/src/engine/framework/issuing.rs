@@ -374,6 +374,12 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn keeper_profile_names(&self) -> impl Iterator<Item = &str> {
+        let p = &self.profiles;
+        self.keepers.iter().map(|s| p[s.profile()].name.as_ref())
+    }
+
     /// Profile send counts that track ended requests, paired with this generation's report delay
     /// in microseconds ([`Self::sent_settings`]).
     #[cfg(feature = "in-process")]

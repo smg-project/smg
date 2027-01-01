@@ -231,6 +231,7 @@ fn an_estimate_elsewhere_leaves_a_half_measured_pair_of_decoders_as_it_was() {
         pages: &pages,
         mean_active_tokens: 60_000,
         pool_rows: 2,
+        unread: None,
         covered: false,
     };
     let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
