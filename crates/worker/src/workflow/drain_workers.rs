@@ -39,9 +39,13 @@ pub fn pin<G: Generation>(
     // Read revision before generation (paired with replace_as) so gen == g never sees a newer rev.
     let revision = worker.revision();
     if let Some(pins) = pins {
-        let gen_pin = pins.get(&WorkerRemovalRequest::generation_pin(&id));
-        if gen_pin.is_some_and(|g| g.is_none_or(|g| g == worker.registration_generation())) {
-            return Pin::Held { id, revision };
+        if let Some(expected_gen) = pins.get(&WorkerRemovalRequest::generation_pin(&id)) {
+            match (expected_gen, registry.registration_generation(&id)) {
+                (None, _) => return Pin::Held { id, revision },
+                (Some(g), Some(cur)) if cur == *g => return Pin::Held { id, revision },
+                (Some(_), None) if registry.get(&id).is_none() => return Pin::Absent,
+                _ => {}
+            }
         }
         match pins.get(id.as_str()) {
             None => return Pin::LeftAlone,
@@ -93,6 +97,25 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for SettleDrain
     }
 }
 
+fn drain_one<G: Generation>(
+    registry: &WorkerRegistry<G>,
+    pins: Option<&HashMap<String, Option<u64>>>,
+    id: &WorkerId,
+) -> Option<(Arc<dyn Worker>, WorkerStatus)> {
+    // Mark Pending alongside Ready so a PATCH or probe cannot promote it before removal.
+    registry
+        .transition_under_lock(id, None, |w| {
+            let status = w.status();
+            let keep = pins.is_none_or(|p| pin_matches(registry, p, id, w.as_ref()));
+            let mark = keep && matches!(status, WorkerStatus::Ready | WorkerStatus::Pending);
+            (
+                keep.then(|| (Arc::clone(w), status)),
+                mark.then_some(WorkerStatus::Draining),
+            )
+        })
+        .and_then(|(hit, _)| hit)
+}
+
 #[async_trait]
 impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorkersStep {
     async fn execute(
@@ -114,6 +137,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
         let registry = host.worker_registry();
         let pins = context.data.config.expected_revisions.as_ref();
         let mut kept: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_remove.len());
+        let mut unsettled: Vec<usize> = Vec::new();
 
         for snapshot in &workers_to_remove {
             // Resolve against the live registry: a worker that became `Ready` after
@@ -137,21 +161,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 }
                 Pin::Held { id, .. } => id,
             };
-            // Check Ready under the same lock as the write so a probe's demotion stands.
-            let drained = registry.transition_under_lock(&worker_id, None, |worker| {
-                let status = worker.status();
-                let keep = pins.is_none_or(|p| pin_matches(p, &worker_id, worker.as_ref()));
-                (
-                    keep.then(|| (Arc::clone(worker), status == WorkerStatus::Draining)),
-                    (keep && status == WorkerStatus::Ready).then_some(WorkerStatus::Draining),
-                )
-            });
-            match drained.and_then(|(hit, t)| hit.map(|h| (h, t))) {
-                Some(((worker, draining), transition)) => {
+            match drain_one(registry, pins, &worker_id) {
+                Some((worker, status)) => {
                     // Another removal may already be settling this worker; waiting keeps this job
                     // from removing it inside that removal's drain window.
-                    if transition.is_some() || draining {
+                    if matches!(status, WorkerStatus::Ready | WorkerStatus::Draining) {
                         context.data.drained_workers.push(worker);
+                    } else if status != WorkerStatus::Pending {
+                        unsettled.push(kept.len());
                     }
                     kept.push(Arc::clone(snapshot));
                 }
@@ -174,11 +191,38 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
             }
         }
 
+        let (mut settle_from, mut dropped) = (0, Vec::new());
+        while settle_from < context.data.drained_workers.len() {
+            settle_drained_workers(&context.data.drained_workers[settle_from..]).await;
+            settle_from = context.data.drained_workers.len();
+            unsettled.retain(|&idx| match pin(registry, pins, kept[idx].url()) {
+                Pin::Held { id, .. } => match drain_one(registry, pins, &id) {
+                    Some((w, WorkerStatus::Ready | WorkerStatus::Draining)) => {
+                        context.data.drained_workers.push(w);
+                        false
+                    }
+                    Some((_, WorkerStatus::Pending)) => false,
+                    Some(_) => true,
+                    None => {
+                        let replaced = pins.is_some() && registry.get(&id).is_some();
+                        dropped.extend(replaced.then_some(idx));
+                        false
+                    }
+                },
+                found => {
+                    dropped.extend(matches!(found, Pin::LeftAlone).then_some(idx));
+                    false
+                }
+            });
+        }
+        dropped.sort_unstable();
+        dropped.into_iter().rev().for_each(|i| {
+            kept.remove(i);
+        });
         if kept.len() != workers_to_remove.len() {
             context.data.keep_only(kept);
         }
 
-        settle_drained_workers(&context.data.drained_workers).await;
         Ok(StepResult::Success)
     }
 
@@ -320,19 +364,19 @@ mod tests {
             runtime::WorkerRuntime,
         };
 
-        struct ReplaceOnGenRead {
+        struct ReplaceOnRevisionRead {
             inner: Arc<dyn Worker>,
-            on_gen_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            on_revision_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         }
 
-        impl std::fmt::Debug for ReplaceOnGenRead {
+        impl std::fmt::Debug for ReplaceOnRevisionRead {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 std::fmt::Debug::fmt(&self.inner, f)
             }
         }
 
         #[async_trait]
-        impl Worker for ReplaceOnGenRead {
+        impl Worker for ReplaceOnRevisionRead {
             fn as_any(&self) -> &dyn std::any::Any {
                 self.inner.as_any()
             }
@@ -352,14 +396,10 @@ mod tests {
                 self.inner.status()
             }
             fn revision(&self) -> u64 {
-                self.inner.revision()
-            }
-            fn registration_generation(&self) -> u64 {
-                let before = self.inner.registration_generation();
-                if let Some(hook) = self.on_gen_read.lock().unwrap().take() {
+                if let Some(hook) = self.on_revision_read.lock().unwrap().take() {
                     hook();
                 }
-                before
+                self.inner.revision()
             }
             fn set_status(&self, status: WorkerStatus) {
                 self.inner.set_status(status);
@@ -429,9 +469,9 @@ mod tests {
         let race_url = "http://worker-toctou:8000";
         let race_registry = Arc::new(WorkerRegistry::new());
         let reg_for_hook = Arc::clone(&race_registry);
-        let wrapped: Arc<dyn Worker> = Arc::new(ReplaceOnGenRead {
+        let wrapped: Arc<dyn Worker> = Arc::new(ReplaceOnRevisionRead {
             inner: build_worker(race_url, 0, WorkerStatus::Ready),
-            on_gen_read: Mutex::new(Some(Box::new(move || {
+            on_revision_read: Mutex::new(Some(Box::new(move || {
                 reg_for_hook.register_or_replace_clearing_drain(build_worker(
                     race_url,
                     0,
@@ -443,13 +483,11 @@ mod tests {
         let race_pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&race_id), Some(0))]);
         assert_eq!(
             pin(&race_registry, Some(&race_pins), race_url),
-            Pin::Held {
-                id: race_id.clone(),
-                revision: 0,
-            },
-            "pin must not re-read a concurrent upsert's revision after checking generation"
+            Pin::LeftAlone,
+            "pin must reject a concurrent upsert whose revision became visible"
         );
         assert_eq!(race_registry.get(&race_id).unwrap().revision(), 1);
+        assert_eq!(race_registry.registration_generation(&race_id), Some(1));
     }
 
     fn build_worker(url: &str, drain_secs: u64, status: WorkerStatus) -> Arc<dyn Worker> {
@@ -838,7 +876,11 @@ mod tests {
             let current = registry.get(&worker_id).expect("rebuilt worker stands");
             assert_eq!(current.revision(), 1, "{label}");
             if is_registration {
-                assert_eq!(current.registration_generation(), 1, "{label}");
+                assert_eq!(
+                    registry.registration_generation(&worker_id),
+                    Some(1),
+                    "{label}"
+                );
                 assert_eq!(current.status(), WorkerStatus::Ready, "{label}");
                 assert!(ctx.data.drained_workers.is_empty(), "{label}");
                 assert!(
@@ -849,7 +891,11 @@ mod tests {
                     "{label}"
                 );
             } else {
-                assert_eq!(current.registration_generation(), 0, "{label}");
+                assert_eq!(
+                    registry.registration_generation(&worker_id),
+                    Some(0),
+                    "{label}"
+                );
                 assert_eq!(current.status(), WorkerStatus::Draining, "{label}");
                 assert_eq!(ctx.data.drained_workers.len(), 1, "{label}");
                 assert_eq!(
@@ -1096,6 +1142,170 @@ mod tests {
 
             assert_eq!(first_step.await.unwrap().unwrap(), StepResult::Success);
             assert_eq!(second_step.await.unwrap().unwrap(), StepResult::Success);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_or_unready_target_cannot_bypass_drain_via_patch_during_sibling_settle() {
+        use crate::workflow::RemoveFromWorkerRegistryStep;
+
+        let patch_disable_health = |url: &str, drain_secs: u64| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .status(WorkerStatus::Ready)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        drain_settle_secs: drain_secs,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+
+        // 1. Pending rank + Ready sibling with nonzero settle: PATCH(disable_health_check=true)
+        // during the sibling's settle window must not promote the Pending rank to Ready.
+        {
+            let r0_url = "http://dp-pending:8000@0";
+            let r1_url = "http://dp-pending:8000@1";
+            let r0 = build_worker(r0_url, 5, WorkerStatus::Ready);
+            let r1 = build_worker(r1_url, 5, WorkerStatus::Pending);
+            let host = make_host(&[Arc::clone(&r0), Arc::clone(&r1)]);
+            let registry = Arc::clone(&host.worker_registry);
+            let r0_id = registry.get_id_by_url(r0_url).expect("r0 registered");
+            let r1_id = registry.get_id_by_url(r1_url).expect("r1 registered");
+            let mut ctx = make_pinned_context(
+                Arc::clone(&host),
+                vec![Arc::clone(&r0), Arc::clone(&r1)],
+                HashMap::from([
+                    (WorkerRemovalRequest::generation_pin(&r0_id), Some(0)),
+                    (WorkerRemovalRequest::generation_pin(&r1_id), Some(0)),
+                ]),
+            );
+
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only spawn awaited via the JoinHandle below"
+            )]
+            let step_handle = tokio::spawn(async move {
+                let res = DrainWorkersStep.execute(&mut ctx).await;
+                (res, ctx)
+            });
+
+            tokio::task::yield_now().await;
+            assert_eq!(
+                registry.get(&r0_id).unwrap().status(),
+                WorkerStatus::Draining
+            );
+            assert!(
+                !step_handle.is_finished(),
+                "sibling settle window is running"
+            );
+
+            assert!(registry.replace_claiming_local(&r1_id, patch_disable_health(r1_url, 5), 0));
+            let patched_r1 = registry.get(&r1_id).expect("r1 stands");
+            assert_eq!(patched_r1.revision(), 1);
+            assert_eq!(
+                patched_r1.status(),
+                WorkerStatus::Draining,
+                "PATCH(disable_health_check=true) must not promote a Pending rollback target to Ready"
+            );
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let (res, mut ctx) = step_handle.await.unwrap();
+            assert_eq!(res.unwrap(), StepResult::Success);
+            assert_eq!(
+                RemoveFromWorkerRegistryStep
+                    .execute(&mut ctx)
+                    .await
+                    .unwrap(),
+                StepResult::Success
+            );
+            assert!(registry.get(&r0_id).is_none());
+            assert!(registry.get(&r1_id).is_none());
+        }
+
+        // 2. NotReady rank + Ready sibling with nonzero settle: if PATCH promotes NotReady to
+        // Ready during the sibling's settle window, DrainWorkersStep drains and settles it too.
+        {
+            let r0_url = "http://dp-unready:8000@0";
+            let r1_url = "http://dp-unready:8000@1";
+            let r0 = build_worker(r0_url, 5, WorkerStatus::Ready);
+            let r1 = build_worker(r1_url, 5, WorkerStatus::NotReady);
+            let host = make_host(&[Arc::clone(&r0), Arc::clone(&r1)]);
+            let registry = Arc::clone(&host.worker_registry);
+            let r0_id = registry.get_id_by_url(r0_url).expect("r0 registered");
+            let r1_id = registry.get_id_by_url(r1_url).expect("r1 registered");
+            let mut ctx = make_pinned_context(
+                Arc::clone(&host),
+                vec![Arc::clone(&r0), Arc::clone(&r1)],
+                HashMap::from([
+                    (WorkerRemovalRequest::generation_pin(&r0_id), Some(0)),
+                    (WorkerRemovalRequest::generation_pin(&r1_id), Some(0)),
+                ]),
+            );
+
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only spawn awaited via the JoinHandle below"
+            )]
+            let step_handle = tokio::spawn(async move {
+                let res = DrainWorkersStep.execute(&mut ctx).await;
+                (res, ctx)
+            });
+
+            tokio::task::yield_now().await;
+            assert!(!step_handle.is_finished());
+            assert!(registry.replace_claiming_local(&r1_id, patch_disable_health(r1_url, 5), 0));
+            assert_eq!(registry.get(&r1_id).unwrap().status(), WorkerStatus::Ready);
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !step_handle.is_finished(),
+                "newly Ready rank 1 must settle its own 5s drain window before removal"
+            );
+            assert_eq!(
+                registry.get(&r1_id).unwrap().status(),
+                WorkerStatus::Draining
+            );
+
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let (res, mut ctx) = step_handle.await.unwrap();
+            assert_eq!(res.unwrap(), StepResult::Success);
+            assert_eq!(
+                RemoveFromWorkerRegistryStep
+                    .execute(&mut ctx)
+                    .await
+                    .unwrap(),
+                StepResult::Success
+            );
+            assert!(registry.get(&r0_id).is_none());
+            assert!(registry.get(&r1_id).is_none());
+        }
+
+        // 3. Standalone Pending target marks Draining with no sleep, preventing promotion before
+        // removal without adding latency.
+        {
+            let url = "http://dp-pending-only:8000@0";
+            let w = build_worker(url, 5, WorkerStatus::Pending);
+            let host = make_host(&[Arc::clone(&w)]);
+            let registry = Arc::clone(&host.worker_registry);
+            let id = registry.get_id_by_url(url).expect("registered");
+            let mut ctx = make_pinned_context(
+                Arc::clone(&host),
+                vec![Arc::clone(&w)],
+                HashMap::from([(WorkerRemovalRequest::generation_pin(&id), Some(0))]),
+            );
+            let start = tokio::time::Instant::now();
+            assert_eq!(
+                DrainWorkersStep.execute(&mut ctx).await.unwrap(),
+                StepResult::Success
+            );
+            assert!(start.elapsed() < Duration::from_millis(1));
+            assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+            assert!(registry.replace_claiming_local(&id, patch_disable_health(url, 5), 0));
+            assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
         }
     }
 }

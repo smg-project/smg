@@ -824,6 +824,8 @@ pub struct WorkerRegistry<G> {
 
     worker_origins: Arc<DashMap<WorkerId, WorkerOrigin>>,
 
+    registration_generations: Arc<DashMap<WorkerId, u64>>,
+
     import_records: Arc<DashMap<WorkerId, ImportRecord>>,
 
     event_tx: broadcast::Sender<WorkerEvent>,
@@ -906,6 +908,7 @@ impl<G: Generation> WorkerRegistry<G> {
             retry_overrides_allowing: AtomicUsize::new(0),
             retry_overrides_stored: AtomicUsize::new(0),
             worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            registration_generations: Arc::new(DashMap::with_shard_amount(capped_shards)),
             import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
             // A lagged subscriber forces a full state resync, so the capacity should comfortably
             // exceed realistic worker counts.
@@ -931,6 +934,11 @@ impl<G: Generation> WorkerRegistry<G> {
     /// imported from a peer's published state.
     pub fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
         self.worker_origins.get(worker_id).map(|entry| *entry)
+    }
+
+    /// Monotonic count of full registrations under `worker_id` (`None` when absent).
+    pub fn registration_generation(&self, worker_id: &WorkerId) -> Option<u64> {
+        self.registration_generations.get(worker_id).map(|e| *e)
     }
 
     /// Whether a worker this node owns serves the canonical model `model_id`.
@@ -2205,23 +2213,18 @@ impl<G: Generation> WorkerRegistry<G> {
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
         let prepare = || {
-            let bumped = (replacement == Replacement::Registration)
-                .then(|| old_worker.runtime_state())
-                .flatten()
-                .inspect(|state| state.bump_registration_generation());
+            if replacement == Replacement::Registration {
+                *self
+                    .registration_generations
+                    .entry(worker_id.clone())
+                    .or_default() += 1;
+            }
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
-            }
-            if let Some(state) = (replacement == Replacement::Registration)
-                .then(|| new_worker.runtime_state())
-                .flatten()
-                .filter(|s| !bumped.as_ref().is_some_and(|old| Arc::ptr_eq(old, s)))
-            {
-                state.bump_registration_generation();
             }
             let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {
@@ -2975,6 +2978,7 @@ impl<G: Generation> WorkerRegistry<G> {
             #[cfg(feature = "workflow")]
             self.release_empty_zmq_group(&worker, &update);
             self.worker_origins.remove(worker_id);
+            self.registration_generations.remove(worker_id);
             self.import_records.remove(worker_id);
 
             #[cfg(test)]
@@ -3232,6 +3236,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
         // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
+        self.registration_generations.insert(worker_id.clone(), 0);
         self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.

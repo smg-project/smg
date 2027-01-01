@@ -57,11 +57,11 @@ pub fn registered_entries<D: WorkerRegistrationData>(
             return ids
                 .iter()
                 .filter_map(|id| {
-                    let entry = registry.get(id)?;
+                    registry.get(id)?;
                     if is_api {
                         Some((id.as_str().to_string(), None))
                     } else {
-                        (entry.registration_generation() == 0)
+                        (registry.registration_generation(id) == Some(0))
                             .then(|| (WorkerRemovalRequest::generation_pin(id), Some(0)))
                     }
                 })

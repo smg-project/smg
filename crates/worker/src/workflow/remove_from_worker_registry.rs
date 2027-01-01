@@ -69,20 +69,22 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                             Some(Some(_)) => {
                                 let pinned = pins.get(worker_id.as_str()).copied().flatten();
                                 let removed = registry.remove_if(&worker_id, |worker| {
-                                    pin_matches(pins, &worker_id, worker.as_ref())
+                                    pin_matches(registry, pins, &worker_id, worker.as_ref())
                                         || (worker.status() == WorkerStatus::Draining
-                                            && pinned.is_some()
-                                            && worker
-                                                .as_any()
-                                                .downcast_ref::<BasicWorker>()
-                                                .is_none_or(|basic| {
-                                                    Some(basic.drained_at()) <= pinned
-                                                }))
+                                            && pinned.is_some_and(|rev| {
+                                                worker
+                                                    .as_any()
+                                                    .downcast_ref::<BasicWorker>()
+                                                    .is_none_or(|b| b.drained_at() <= rev)
+                                            }))
                                 });
                                 if removed.is_none() && registry.get(&worker_id).is_some() {
+                                    let gen_key = WorkerRemovalRequest::generation_pin(&worker_id);
                                     debug!(
                                         worker_url = %Endpoint::redacted_str(worker_url),
-                                        pinned_revision = ?pinned,
+                                        pinned_revision = pinned,
+                                        pinned_generation = pins.get(&gen_key).copied().flatten(),
+                                        current_generation = registry.registration_generation(&worker_id),
                                         "Worker was replaced after the removal's selection and stands on its own, left alone"
                                     );
                                     standing.push(worker_url);

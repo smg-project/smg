@@ -37,7 +37,8 @@ impl WorkerRemovalRequest {
     }
 }
 
-pub(super) fn pin_matches(
+pub(super) fn pin_matches<G: crate::registry::Generation>(
+    registry: &crate::registry::WorkerRegistry<G>,
     pins: &HashMap<String, Option<u64>>,
     id: &crate::registry::WorkerId,
     worker: &dyn Worker,
@@ -46,7 +47,7 @@ pub(super) fn pin_matches(
         .is_some_and(|e| e.is_none_or(|r| r == worker.revision()))
         || pins
             .get(&WorkerRemovalRequest::generation_pin(id))
-            .is_some_and(|e| e.is_none_or(|g| g == worker.registration_generation()))
+            .is_some_and(|e| e.is_none_or(|g| registry.registration_generation(id) == Some(g)))
 }
 
 /// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping
@@ -96,9 +97,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
             // An id absent from the map or a moved revision means a different worker, skipped until
             // the next reconcile pass.
             workers_to_remove.retain(|worker| {
-                registry
-                    .get_id_by_url(worker.url())
-                    .is_some_and(|id| pin_matches(expected_revisions, &id, worker.as_ref()))
+                registry.get_id_by_url(worker.url()).is_some_and(|id| {
+                    pin_matches(registry, expected_revisions, &id, worker.as_ref())
+                })
             });
             if workers_to_remove.is_empty() {
                 debug!(
@@ -320,5 +321,13 @@ mod tests {
         ]);
         remove_pinned(&registry, merged, || ()).await;
         assert!(registry.get(&r1).is_none(), "merged revision pin matches");
+
+        let orphan = rank(0);
+        let absent_id = crate::registry::WorkerId::new();
+        let guarded = HashMap::from([(WorkerRemovalRequest::generation_pin(&absent_id), Some(0))]);
+        assert!(
+            !pin_matches(&registry, &guarded, &absent_id, orphan.as_ref()),
+            "guarded generation pin rejects when generation is unavailable"
+        );
     }
 }
