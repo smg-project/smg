@@ -610,7 +610,7 @@ async fn capturing_worker(status: StatusCode) -> (String, Arc<parking_lot::Mutex
     (format!("http://{address}"), seen)
 }
 
-async fn holding_rpm_on(router: &Router, rpm: u32) {
+pub(super) async fn holding_rpm_on(router: &Router, rpm: u32) {
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,

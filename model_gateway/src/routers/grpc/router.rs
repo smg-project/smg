@@ -17,8 +17,7 @@ use openai_protocol::{
     generate::GenerateRequest,
     messages::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
-        MessageDelta, MessageDeltaUsage, MessageStreamEvent, OutputConfig, StopReason, ToolChoice,
-        Usage,
+        MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
     profile::ProviderProfile,
     responses::ResponsesRequest,
@@ -60,7 +59,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, lora, placement,
+            header_utils, json_response, lora, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -641,34 +640,20 @@ impl GrpcRouter {
         Ok(())
     }
 
-    /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
-    /// On refusal, `check_scope` runs first so a missing worker or model wins.
-    fn settle_messages_effort(
-        config: &mut Option<Box<OutputConfig>>,
-        requested: &str,
-        canonical: Option<&str>,
+    /// Runs resolved-profile Messages control validation/normalization, letting `check_scope` win on refusal.
+    fn settle_messages_controls(
+        result: Result<(), Response>,
         check_scope: impl FnOnce() -> Result<(), Response>,
     ) -> Result<(), Response> {
-        let Some(effort) = config.as_mut().and_then(|config| config.effort.as_mut()) else {
-            return Ok(());
-        };
-        let provider = ProviderProfile::for_resolved_model(requested, canonical);
-        match provider.validate_messages_effort(requested, canonical, effort) {
-            Ok(level) if level == effort.as_str() => Ok(()),
-            Ok(level) => {
-                *effort = level.to_owned();
-                Ok(())
-            }
-            Err(error) => check_scope().and_then(|()| {
-                Err(openai_protocol::validated::validation_error_response(
-                    &error,
-                ))
-            }),
+        match result {
+            Ok(()) => Ok(()),
+            Err(refusal) => check_scope().and(Err(refusal)),
         }
     }
 
     fn messages_request_for_pipeline(
         &self,
+        headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
         mut body: Arc<CreateMessageRequest>,
         model_id: &str,
@@ -676,28 +661,44 @@ impl GrpcRouter {
         debug!("Processing messages request for model: {}", model_id);
 
         let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let pinned = canonical
+            .is_none()
+            .then(|| self.worker_registry.pinned_alias_canonical(model_id))
+            .flatten();
+        let profile_canonical = canonical.as_deref().or(pinned.as_deref());
+        let provider = ProviderProfile::for_resolved_model(model_id, profile_canonical)
+            .effective_dispatch_profile(model_id, profile_canonical);
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_owned();
         // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
+        let betas = header_utils::messages_betas(headers);
+        let controls = provider
+            .prepare_resolved_messages(canonical_body, model_id, profile_canonical, betas)
+            .and_then(|()| {
+                if provider.mutates_messages() {
+                    return Ok(());
+                }
+                provider.normalize_messages_effort(
+                    &mut canonical_body.output_config,
+                    model_id,
+                    profile_canonical,
+                )
+            })
+            .map_err(|err| openai_protocol::validated::validation_error_response(&err));
         let local = canonical_body.max_tokens == 0;
         let messages = &canonical_body.messages;
-        if let Err(refusal) = Self::settle_messages_effort(
-            &mut canonical_body.output_config,
-            model_id,
-            canonical.as_deref(),
-            || {
-                if local {
-                    self.check_local_messages_scope(tenant_meta, &model_id_cloned)
-                } else {
-                    self.pipeline.check_validation_scope(
-                        tenant_meta,
-                        &model_id_cloned,
-                        &self.shared_components,
-                        || !media_plan_messages(messages).is_empty(),
-                    )
-                }
-            },
-        ) {
+        if let Err(refusal) = Self::settle_messages_controls(controls, || {
+            if local {
+                self.check_local_messages_scope(tenant_meta, &model_id_cloned)
+            } else {
+                self.pipeline.check_validation_scope(
+                    tenant_meta,
+                    &model_id_cloned,
+                    &self.shared_components,
+                    || !media_plan_messages(messages).is_empty(),
+                )
+            }
+        }) {
             const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
             let stream = canonical_body.stream.unwrap_or(false);
             self.messages_pipeline
@@ -720,9 +721,31 @@ impl GrpcRouter {
         model_id: &str,
     ) -> Result<(), Response> {
         let canonical = self.worker_registry.resolve_model_alias(model_id);
-        let canonical = canonical.as_deref();
-        canonical.unwrap_or(model_id).clone_into(&mut body.model);
-        Self::settle_messages_effort(&mut body.output_config, model_id, canonical, || {
+        let pinned = canonical
+            .is_none()
+            .then(|| self.worker_registry.pinned_alias_canonical(model_id))
+            .flatten();
+        let profile_canonical = canonical.as_deref().or(pinned.as_deref());
+        let provider = ProviderProfile::for_resolved_model(model_id, profile_canonical)
+            .effective_dispatch_profile(model_id, profile_canonical);
+        canonical
+            .as_deref()
+            .unwrap_or(model_id)
+            .clone_into(&mut body.model);
+        let controls = provider
+            .prepare_resolved_messages_count_tokens(body, model_id, profile_canonical)
+            .and_then(|()| {
+                if provider.mutates_messages() {
+                    return Ok(());
+                }
+                provider.normalize_messages_effort(
+                    &mut body.output_config,
+                    model_id,
+                    profile_canonical,
+                )
+            })
+            .map_err(|err| openai_protocol::validated::validation_error_response(&err));
+        Self::settle_messages_controls(controls, || {
             self.check_local_messages_scope(tenant_meta, &body.model)
         })?;
         self.pipeline
@@ -1250,7 +1273,7 @@ impl RouterTrait for GrpcRouter {
         model_id: &str,
     ) -> Response {
         let (body, model_id, tools) =
-            match self.messages_request_for_pipeline(tenant_meta, body, model_id) {
+            match self.messages_request_for_pipeline(headers, tenant_meta, body, model_id) {
                 Ok(ready) => ready,
                 Err(refusal) => return refusal,
             };

@@ -74,6 +74,8 @@ struct SnapshotInner {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Canonical `model_index` key on per-model generations; `None` on fleet/empty generations.
+    model_id: Option<Arc<str>>,
     /// Whether the registry published this fleet with an active model alias; `false` on per-model
     /// generations.
     aliased: bool,
@@ -106,6 +108,7 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            model_id: None,
             aliased: false,
             transcription_family: None,
             served_models: None,
@@ -169,6 +172,15 @@ impl ModelWorkerSnapshot {
 
     pub(crate) fn aliased(&self) -> bool {
         self.0.aliased
+    }
+
+    pub(crate) fn model_id(&self) -> Option<&Arc<str>> {
+        self.0.model_id.as_ref()
+    }
+
+    fn with_model_id(mut self, model_id: Arc<str>) -> Self {
+        self.0.model_id = Some(model_id);
+        self
     }
 
     pub(crate) fn transcription_family(&self) -> Option<u8> {
@@ -315,8 +327,12 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
-    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(
+            Self::new(Arc::clone(members))
+                .with_model_id(Arc::from(model_id))
+                .with_family(family_for_members(members)),
+        )
     }
 
     fn of_fleet(
@@ -355,12 +371,30 @@ impl Generation for ModelWorkerSnapshot {
         self.0.routing.members()
     }
 
-    fn again_model(&self, _model_id: &str) -> Option<Self> {
-        Some(self.again().with_family(self.0.transcription_family))
+    fn again_model(&self, model_id: &str) -> Option<Self> {
+        Some(
+            self.again()
+                .with_model_id(
+                    self.0
+                        .model_id
+                        .clone()
+                        .unwrap_or_else(|| Arc::from(model_id)),
+                )
+                .with_family(self.0.transcription_family),
+        )
     }
 
-    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
-        Some(Self::new(Arc::clone(self.members())).with_family(self.0.transcription_family))
+    fn refreshed_model(&self, model_id: &str) -> Option<Self> {
+        Some(
+            Self::new(Arc::clone(self.members()))
+                .with_model_id(
+                    self.0
+                        .model_id
+                        .clone()
+                        .unwrap_or_else(|| Arc::from(model_id)),
+                )
+                .with_family(self.0.transcription_family),
+        )
     }
 }
 
@@ -384,6 +418,9 @@ pub(crate) trait WorkerRegistryExt {
     fn get_canonical_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot>;
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
+
+    /// Canonical target of an alias pinned to a deferred generation (for profile resolution only).
+    fn pinned_alias_canonical(&self, model_id: &str) -> Option<Arc<str>>;
 
     /// Published model entries for `/v1/models` and `/v1/models/{id}`; pins no worker.
     fn served_models(&self) -> Arc<ServedModels>;
@@ -420,6 +457,18 @@ impl WorkerRegistryExt for WorkerRegistry {
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]> {
         Arc::clone(self.global_generation().members())
+    }
+
+    fn pinned_alias_canonical(&self, model_id: &str) -> Option<Arc<str>> {
+        if model_id == UNKNOWN_MODEL_ID {
+            return None;
+        }
+        self.model_generation(model_id).and_then(|snapshot| {
+            snapshot
+                .model_id()
+                .filter(|id| id.as_ref() != model_id)
+                .cloned()
+        })
     }
 
     fn served_models(&self) -> Arc<ServedModels> {

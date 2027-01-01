@@ -32,6 +32,7 @@ use crate::{
         kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
         ProviderExt,
     },
+    messages::{CountMessageTokensRequest, CreateMessageRequest, MessagesBetas, OutputConfig},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -478,15 +479,97 @@ impl ProviderProfile {
         self.prompt_effort("reasoning.effort", requested, canonical, effort)
     }
 
-    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal, by the rule
-    /// of [`Self::validate_responses_reasoning_effort`].
+    /// Whether this profile relaxes and normalizes Messages controls (`thinking.budget_tokens`,
+    /// `top_k`, and `output_config.effort`), requiring buffered HTTP handling.
+    pub const fn mutates_messages(self) -> bool {
+        matches!(self, Self::DeepSeek)
+    }
+
+    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal.
     pub fn validate_messages_effort<'a>(
         self,
         requested: &str,
         canonical: Option<&str>,
         effort: &'a str,
     ) -> Result<&'a str, validator::ValidationError> {
+        if self == Self::DeepSeek {
+            return deepseek::canonical_effort(effort).ok_or_else(|| {
+                crate::common::on_field(deepseek::invalid_effort(), "output_config.effort")
+            });
+        }
         self.prompt_effort("output_config.effort", requested, canonical, effort)
+    }
+
+    fn ingress_relaxed_messages(requested: &str, body_model: &str) -> bool {
+        Self::for_model(requested).mutates_messages()
+            || Self::for_model(body_model).mutates_messages()
+    }
+
+    /// Validates and normalizes `output_config.effort` in place for this profile.
+    pub fn normalize_messages_effort(
+        self,
+        output_config: &mut Option<Box<OutputConfig>>,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> Result<(), validator::ValidationError> {
+        if let Some(effort) = output_config.as_mut().and_then(|c| c.effort.as_mut()) {
+            let level = self.validate_messages_effort(requested, canonical, effort)?;
+            if level != effort.as_str() {
+                let mapped = level.to_owned();
+                *effort = mapped;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates and normalizes resolved-profile Messages controls (clearing ignored `top_k` and
+    /// normalizing DeepSeek `output_config.effort` while keeping `thinking.budget_tokens` verbatim
+    /// and leaving non-DeepSeek effort handling unchanged, re-checking strict Anthropic bounds
+    /// only when ingress relaxed them for a DeepSeek-named request).
+    pub fn prepare_resolved_messages(
+        self,
+        req: &mut CreateMessageRequest,
+        requested: &str,
+        canonical: Option<&str>,
+        betas: MessagesBetas,
+    ) -> Result<(), validator::ValidationError> {
+        if self.mutates_messages() {
+            self.normalize_messages_effort(&mut req.output_config, requested, canonical)?;
+            req.top_k = None;
+            return Ok(());
+        }
+        if Self::ingress_relaxed_messages(requested, &req.model) {
+            crate::messages_validation::validate_thinking_budget_for(
+                req.thinking.as_ref(),
+                Some(req.max_tokens),
+                betas,
+                false,
+            )?;
+            crate::messages_validation::validate_top_k(req.top_k, false)?;
+        }
+        Ok(())
+    }
+
+    /// Validates and normalizes resolved-profile `count_tokens` controls (`budget_tokens` presence
+    /// on non-DeepSeek aliases of DeepSeek names, and DeepSeek `output_config.effort`).
+    pub fn prepare_resolved_messages_count_tokens(
+        self,
+        req: &mut CountMessageTokensRequest,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> Result<(), validator::ValidationError> {
+        if self.mutates_messages() {
+            return self.normalize_messages_effort(&mut req.output_config, requested, canonical);
+        }
+        if Self::ingress_relaxed_messages(requested, &req.model) {
+            crate::messages_validation::validate_thinking_budget_for(
+                req.thinking.as_ref(),
+                None,
+                MessagesBetas::default(),
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     fn prompt_effort<'a>(

@@ -3308,3 +3308,199 @@ async fn unsupported_chat_and_responses_scopes_never_reserve_tenant_quota() {
     assert_eq!(quota.0.load(AtomicOrdering::SeqCst), 1);
     assert!(prompt_sent(&seen).is_none());
 }
+
+#[tokio::test]
+async fn deepseek_messages_controls_follow_resolved_profile() {
+    const DS_STARTUP: &str = "served-beside-an-alias-of-deepseek";
+    const DS_CARD: &str = "fast";
+    const DS_LIVE: &str = "deepseek-v4-pro";
+    const OPAQUE_ALIAS: &str = "deepseek-v4.1-flash";
+    const OPAQUE_CKPT: &str = "card-alias/served-two";
+    const GLM_SHADOW: &str = "card-alias/deepseek-v4-pro";
+    const GLM_LIVE: &str = "glm-5.2";
+    ProviderProfile::register_model_aliases([(DS_STARTUP, DS_LIVE)]);
+
+    let msg_json = |model, mut extra: serde_json::Value| {
+        extra["model"] = json!(model);
+        extra["messages"] = json!([{"role": "user", "content": "hi"}]);
+        if extra.get("max_tokens").is_none() {
+            extra["max_tokens"] = json!(64);
+        }
+        extra
+    };
+    let cnt_json = |model, mut extra: serde_json::Value| {
+        extra["model"] = json!(model);
+        extra["messages"] = json!([{"role": "user", "content": "hi"}]);
+        extra
+    };
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    let ds_card = ModelCard::new(DS_LIVE)
+        .with_alias(DS_STARTUP)
+        .with_alias(DS_CARD);
+    serve(&ctx, &seen, ds_card).await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new(OPAQUE_CKPT).with_alias(OPAQUE_ALIAS),
+    )
+    .await;
+    serve(&ctx, &seen, ModelCard::new(GLM_LIVE).with_alias(GLM_SHADOW)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for model in [DS_STARTUP, OPAQUE_ALIAS] {
+        for (effort, expected) in [("minimal", LOW_ID), ("medium", HIGH_ID), ("ultra", MAX_ID)] {
+            let body: CreateMessageRequest = validated(msg_json(
+                model,
+                json!({"thinking": {"type": "enabled", "budget_tokens": 0}, "top_k": 0, "output_config": {"effort": effort}}),
+            )).await;
+            let resp = router
+                .route_messages(None, &tenant, Arc::new(body), model)
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{model} {effort}");
+            let req = seen.lock().unwrap().take().expect("engine");
+            assert_eq!(
+                (
+                    req.tokenized.unwrap().input_ids,
+                    req.sampling_params.unwrap().top_k
+                ),
+                (vec![EFFORT_ID, expected], Some(-1))
+            );
+        }
+        let bad: CreateMessageRequest = validated(msg_json(
+            model,
+            json!({"output_config": {"effort": "extreme"}}),
+        ))
+        .await;
+        assert_refused_before_dispatch(
+            router
+                .route_messages(None, &tenant, Arc::new(bad), model)
+                .await,
+            &seen,
+            "reasoning_effort_not_allowed",
+        )
+        .await;
+
+        let cnt_ok: CountMessageTokensRequest = validated(cnt_json(
+            model,
+            json!({"thinking": {"type": "enabled"}, "output_config": {"effort": "ultra"}}),
+        ))
+        .await;
+        assert_eq!(
+            router
+                .route_messages_count_tokens(None, &tenant, cnt_ok, model)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let cnt_bad: CountMessageTokensRequest = validated(cnt_json(
+            model,
+            json!({"output_config": {"effort": "extreme"}}),
+        ))
+        .await;
+        assert_refused_before_dispatch(
+            router
+                .route_messages_count_tokens(None, &tenant, cnt_bad, model)
+                .await,
+            &seen,
+            "reasoning_effort_not_allowed",
+        )
+        .await;
+    }
+
+    // Unregistered worker-card alias passes ingress-valid requests and clears top_k / maps effort.
+    let card_ok: CreateMessageRequest = validated(msg_json(DS_CARD, json!({"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 40, "output_config": {"effort": "ultra"}}))).await;
+    assert_eq!(
+        router
+            .route_messages(None, &tenant, Arc::new(card_ok), DS_CARD)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let card_req = seen.lock().unwrap().take().expect("engine");
+    assert_eq!(
+        (
+            card_req.tokenized.unwrap().input_ids,
+            card_req.sampling_params.unwrap().top_k
+        ),
+        (vec![EFFORT_ID, MAX_ID], Some(-1))
+    );
+    let card_bad: CreateMessageRequest = validated(msg_json(
+        DS_CARD,
+        json!({"output_config": {"effort": "extreme"}}),
+    ))
+    .await;
+    assert_refused_before_dispatch(
+        router
+            .route_messages(None, &tenant, Arc::new(card_bad), DS_CARD)
+            .await,
+        &seen,
+        "reasoning_effort_not_allowed",
+    )
+    .await;
+
+    // GLM shadowing enforces strict Anthropic budget/top_k and honors interleaved-thinking beta.
+    let mut beta = HeaderMap::new();
+    beta.insert(
+        "anthropic-beta",
+        "interleaved-thinking-2025-05-14".parse().unwrap(),
+    );
+    for (extra, code) in [
+        (
+            json!({"thinking": {"type": "enabled"}}),
+            "missing_required_parameter",
+        ),
+        (json!({"top_k": 0}), "value_out_of_range"),
+        (
+            json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+            "thinking_budget_exceeds_max_tokens",
+        ),
+    ] {
+        let req: CreateMessageRequest = validated(msg_json(GLM_SHADOW, extra)).await;
+        assert_refused_before_dispatch(
+            router
+                .route_messages(None, &tenant, Arc::new(req), GLM_SHADOW)
+                .await,
+            &seen,
+            code,
+        )
+        .await;
+    }
+    let ok_glm: CreateMessageRequest = validated(msg_json(GLM_SHADOW, json!({"thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 40, "output_config": {"effort": "minimal"}}))).await;
+    assert_eq!(
+        router
+            .route_messages(Some(&beta), &tenant, Arc::new(ok_glm), GLM_SHADOW)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .sampling_params
+            .unwrap()
+            .top_k,
+        Some(40)
+    );
+
+    // PD missing-decode 503 precedence over GLM-shadowed 400.
+    let pd_ctx = grpc_ctx(pd_routing_mode()).await;
+    serve_role(
+        &pd_ctx,
+        &Seen::default(),
+        ModelCard::new(GLM_LIVE).with_alias(GLM_SHADOW),
+        WorkerType::Prefill,
+    )
+    .await;
+    let pd_router = GrpcRouter::new(&pd_ctx, Mode::PrefillDecode).expect("pd router");
+    let bad_pd: CreateMessageRequest = validated(msg_json(GLM_SHADOW, json!({"top_k": 0}))).await;
+    let resp = pd_router
+        .route_messages(None, &tenant, Arc::new(bad_pd), GLM_SHADOW)
+        .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().contains_key(RETRY_AFTER));
+}

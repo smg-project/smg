@@ -1314,3 +1314,45 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
 fn snapshot_keeps_cache_line_alignment() {
     assert!(align_of::<ModelWorkerSnapshot>() >= 128);
 }
+
+#[test]
+fn pinned_alias_canonical_reads_model_index_key_even_on_partial_alias_pools() {
+    let registry = WorkerRegistry::new();
+    let worker = |url, role, card| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(card)
+                .worker_type(role)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let aliased = worker(
+        "http://127.0.0.1:8499",
+        WorkerType::Prefill,
+        ModelCard::new("deepseek-v4-pro").with_alias("fast"),
+    );
+    let canonical_only = worker(
+        "http://127.0.0.1:8500",
+        WorkerType::Decode,
+        ModelCard::new("deepseek-v4-pro"),
+    );
+    registry.register(Arc::clone(&aliased)).expect("prefill");
+    registry.register(canonical_only).expect("decode");
+    registry.publish_again();
+    assert!(registry.refresh_models(
+        &aliased,
+        vec![ModelCard::new("deepseek-v4-pro")
+            .with_alias("fast")
+            .with_context_length(4_096)],
+    ));
+    assert_eq!(
+        registry.pinned_alias_canonical("fast").as_deref(),
+        Some("deepseek-v4-pro")
+    );
+    assert_eq!(registry.pinned_alias_canonical("deepseek-v4-pro"), None);
+    assert_eq!(registry.pinned_alias_canonical(UNKNOWN_MODEL_ID), None);
+    assert_eq!(registry.pinned_alias_canonical("missing"), None);
+}

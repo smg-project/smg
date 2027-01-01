@@ -59,6 +59,15 @@ pub fn extract_routing_key_hint(headers: Option<&HeaderMap>) -> Option<&str> {
     extract_routing_key_hint_named(headers, &HEADER_ROUTING_KEY)
 }
 
+/// Parses `anthropic-beta` headers into [`MessagesBetas`].
+pub fn messages_betas(headers: Option<&HeaderMap>) -> MessagesBetas {
+    MessagesBetas::from_header_values(headers.into_iter().flat_map(|h| {
+        h.get_all("anthropic-beta")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+    }))
+}
+
 /// Look for an exact `name-YYYY-MM-DD` match across repeated, comma-separated `anthropic-beta`
 /// values. [`MessagesBetas`] treats longer names with the same prefix as distinct.
 pub fn anthropic_beta_named(headers: &HeaderMap, name: &str) -> bool {

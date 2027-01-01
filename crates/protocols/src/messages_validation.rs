@@ -14,6 +14,7 @@ use crate::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool, ToolUseBlock,
     },
+    profile::ProviderProfile,
 };
 
 /// Custom-tool fields the public API accepts that the typed definition does not model; they pass
@@ -79,6 +80,53 @@ pub fn validate_with_betas(
     validate_thread_beta(req, betas)
 }
 
+/// Validates `thinking.enabled.budget_tokens` (`None` max_tokens checks presence only for `count_tokens`).
+pub(crate) fn validate_thinking_budget_for(
+    thinking: Option<&ThinkingConfig>,
+    max_tokens: Option<u32>,
+    betas: MessagesBetas,
+    ignored: bool,
+) -> Result<(), ValidationError> {
+    let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = thinking else {
+        return Ok(());
+    };
+    if ignored {
+        return Ok(());
+    }
+    let Some(budget) = *budget_tokens else {
+        return Err(invalid(
+            "missing_required_parameter",
+            "thinking.enabled.budget_tokens: Field required",
+        ));
+    };
+    if let Some(max_tokens) = max_tokens {
+        if budget < 1024 {
+            return Err(invalid(
+                "thinking_budget_too_small",
+                "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024",
+            ));
+        }
+        if !betas.interleaved_thinking() && budget >= max_tokens {
+            return Err(invalid(
+                "thinking_budget_exceeds_max_tokens",
+                "`max_tokens` must be greater than `thinking.budget_tokens`",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `top_k` (`1..=i32::MAX` unless the model profile ignores `top_k`).
+pub(crate) fn validate_top_k(top_k: Option<u32>, ignored: bool) -> Result<(), ValidationError> {
+    if !ignored && top_k.is_some_and(|k| !(1..=i32::MAX as u32).contains(&k)) {
+        return Err(invalid(
+            "value_out_of_range",
+            "top_k: range: 1..2147483647".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Under the interleaved-thinking beta the budget covers every thinking block of the turn, and the
 /// public API takes a budget at or above `max_tokens`.
 fn validate_thinking_budget(
@@ -88,7 +136,10 @@ fn validate_thinking_budget(
     let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &req.thinking else {
         return Ok(());
     };
-    if betas.interleaved_thinking() || *budget_tokens < req.max_tokens {
+    if betas.interleaved_thinking()
+        || budget_tokens.is_none_or(|b| b < req.max_tokens)
+        || ProviderProfile::for_model(&req.model).mutates_messages()
+    {
         Ok(())
     } else {
         Err(invalid(
@@ -134,10 +185,10 @@ fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> 
         .top_k
         .is_some_and(|k| !(1..=i32::MAX as u32).contains(&k))
     {
-        return Err(invalid(
-            "value_out_of_range",
-            "top_k: range: 1..2147483647".to_owned(),
-        ));
+        validate_top_k(
+            req.top_k,
+            ProviderProfile::for_model(&req.model).mutates_messages(),
+        )?;
     }
     Ok(())
 }
@@ -829,12 +880,15 @@ fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationEr
 #[inline(never)]
 fn validate_thinking(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     match &req.thinking {
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) if *budget_tokens < 1024 => {
-            Err(invalid(
-                "thinking_budget_too_small",
-                "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
-                    .to_owned(),
-            ))
+        Some(ThinkingConfig::Enabled { budget_tokens, .. })
+            if budget_tokens.is_none_or(|b| b < 1024) =>
+        {
+            validate_thinking_budget_for(
+                req.thinking.as_ref(),
+                Some(u32::MAX),
+                MessagesBetas::default(),
+                ProviderProfile::for_model(&req.model).mutates_messages(),
+            )
         }
         Some(ThinkingConfig::BetweenTools { other }) if !other.is_empty() => {
             let mut fields: Vec<&str> = other.keys().map(String::as_str).collect();
@@ -1745,5 +1799,239 @@ mod tests {
             {"role": "user", "content": [tool_result("orphan")]}
         ]}))
         .contains("messages.4.content.0: unexpected `tool_use_id`"));
+    }
+
+    #[test]
+    fn deepseek_messages_controls_budget_top_k_and_effort() {
+        use crate::{
+            messages::{MessagesBetas, ThinkingConfig},
+            profile::ProviderProfile,
+        };
+
+        const STARTUP_ALIAS: &str = "ds-ctrl-test/fast";
+        const WORKER_ALIAS: &str = "ds-ctrl-test/worker-alias";
+        const OPAQUE_CKPT: &str = "ds-ctrl-test/opaque-ckpt";
+        const GLM_SHADOW: &str = "ds-ctrl-test/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(STARTUP_ALIAS, "deepseek-v4-pro")]);
+
+        let betas = MessagesBetas::default();
+        let interleaved = MessagesBetas::from_header_values(["interleaved-thinking-2025-05-14"]);
+        let count_req = |body: Value| {
+            serde_json::from_value::<CountMessageTokensRequest>(body).expect("count_tokens")
+        };
+
+        for bad in [json!(-1), json!("1024"), json!(1.5), json!(true)] {
+            let body = json!({
+                "model": "deepseek-v4-pro", "max_tokens": 64,
+                "thinking": {"type": "enabled", "budget_tokens": bad},
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            assert!(serde_json::from_value::<CreateMessageRequest>(body).is_err());
+        }
+
+        // Ingress-identifiable DeepSeek targets pass ingress with omitted/null/any u32 budget and
+        // top_k: 0, keep budget verbatim, clear top_k, and normalize all 8 efforts.
+        for (requested, canonical) in [
+            ("deepseek-v4-pro", None),
+            ("deepseek-v4.1-flash", None),
+            (STARTUP_ALIAS, None),
+            ("deepseek-v4-pro", Some(OPAQUE_CKPT)),
+        ] {
+            let provider = ProviderProfile::for_resolved_model(requested, canonical);
+            assert!(provider.mutates_messages());
+            for (thinking, expected_budget) in [
+                (json!({"type": "enabled"}), None),
+                (json!({"type": "enabled", "budget_tokens": null}), None),
+                (json!({"type": "enabled", "budget_tokens": 0}), Some(0)),
+                (json!({"type": "enabled", "budget_tokens": 128}), Some(128)),
+                (
+                    json!({"type": "enabled", "budget_tokens": u32::MAX}),
+                    Some(u32::MAX),
+                ),
+            ] {
+                let mut req = request(json!({
+                    "model": requested, "max_tokens": 64, "thinking": thinking, "top_k": 0,
+                }));
+                req.validate().expect("ingress");
+                validate_with_betas(&req, betas).expect("beta ingress");
+                provider
+                    .prepare_resolved_messages(&mut req, requested, canonical, betas)
+                    .expect("resolved DeepSeek");
+                assert!(matches!(
+                    req.thinking,
+                    Some(ThinkingConfig::Enabled { budget_tokens, .. }) if budget_tokens == expected_budget
+                ));
+                assert_eq!(req.top_k, None);
+            }
+            for (raw, mapped) in [
+                ("none", "none"),
+                ("minimal", "low"),
+                ("low", "low"),
+                ("medium", "high"),
+                ("high", "high"),
+                ("xhigh", "high"),
+                ("ultra", "max"),
+                ("max", "max"),
+            ] {
+                let mut req = request(
+                    json!({"model": requested, "top_k": 40, "output_config": {"effort": raw}}),
+                );
+                req.validate().expect("effort ingress");
+                provider
+                    .prepare_resolved_messages(&mut req, requested, canonical, betas)
+                    .expect("official effort");
+                assert_eq!((req.top_k, req.reasoning_effort()), (None, Some(mapped)));
+            }
+            let mut bad_effort =
+                request(json!({"model": requested, "output_config": {"effort": "extreme"}}));
+            let err = provider
+                .prepare_resolved_messages(&mut bad_effort, requested, canonical, betas)
+                .expect_err("unknown effort");
+            assert_eq!(err.code.as_ref(), "reasoning_effort_not_allowed");
+            assert_eq!(
+                err.params.get("field").and_then(Value::as_str),
+                Some("output_config.effort")
+            );
+            for (thinking, expected_budget) in [
+                (json!({"type": "enabled"}), None),
+                (json!({"type": "enabled", "budget_tokens": 0}), Some(0)),
+            ] {
+                let mut count = count_req(json!({
+                    "model": requested, "messages": [{"role": "user", "content": "hi"}],
+                    "thinking": thinking, "output_config": {"effort": "ultra"},
+                }));
+                count.validate().expect("count_tokens ingress");
+                provider
+                    .prepare_resolved_messages_count_tokens(&mut count, requested, canonical)
+                    .expect("count_tokens prepare");
+                assert!(matches!(
+                    count.thinking,
+                    Some(ThinkingConfig::Enabled { budget_tokens, .. }) if budget_tokens == expected_budget
+                ));
+                assert_eq!(count.reasoning_effort(), Some("max"));
+            }
+        }
+
+        // Unregistered opaque worker-card alias keeps strict ingress bounds while dispatch clears
+        // in-range top_k and validates/maps DeepSeek effort.
+        assert!(request(json!({"model": WORKER_ALIAS, "top_k": 0}))
+            .validate()
+            .is_err());
+        assert!(request(
+            json!({"model": WORKER_ALIAS, "max_tokens": 2048, "thinking": {"type": "enabled"}})
+        )
+        .validate()
+        .is_err());
+        let mut card_req = request(json!({
+            "model": WORKER_ALIAS, "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "top_k": 40, "output_config": {"effort": "ultra"},
+        }));
+        card_req.validate().expect("ingress");
+        validate_with_betas(&card_req, betas).expect("beta");
+        let card_provider =
+            ProviderProfile::for_resolved_model(WORKER_ALIAS, Some("deepseek-v4-pro"));
+        card_provider
+            .prepare_resolved_messages(&mut card_req, WORKER_ALIAS, Some("deepseek-v4-pro"), betas)
+            .expect("worker alias prepare");
+        assert_eq!(
+            (card_req.top_k, card_req.reasoning_effort()),
+            (None, Some("max"))
+        );
+        let mut card_bad =
+            request(json!({"model": WORKER_ALIAS, "output_config": {"effort": "extreme"}}));
+        assert!(card_provider
+            .prepare_resolved_messages(&mut card_bad, WORKER_ALIAS, Some("deepseek-v4-pro"), betas)
+            .is_err());
+
+        // Non-DeepSeek ingress and GLM shadowing preserve strict Anthropic rules & interleaved beta.
+        for (requested, canonical) in [("claude-sonnet-4-5", None), (GLM_SHADOW, Some("glm-5.2"))] {
+            let provider = ProviderProfile::for_resolved_model(requested, canonical);
+            assert!(!provider.mutates_messages());
+            for bad in [
+                json!({"model": requested, "max_tokens": 2048, "thinking": {"type": "enabled"}}),
+                json!({"model": requested, "max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": null}}),
+                json!({"model": requested, "max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": 512}}),
+                json!({"model": requested, "top_k": 0}),
+                json!({"model": requested, "top_k": u32::MAX}),
+            ] {
+                let mut req = request(bad);
+                if canonical.is_none() {
+                    assert!(req.validate().is_err());
+                } else {
+                    assert!(req.validate().is_ok());
+                    assert!(provider
+                        .prepare_resolved_messages(&mut req, requested, canonical, betas)
+                        .is_err());
+                }
+            }
+            let mut over_max = request(json!({
+                "model": requested, "max_tokens": 64,
+                "thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 40,
+            }));
+            if canonical.is_none() {
+                assert!(validate_with_betas(&over_max, betas).is_err());
+                validate_with_betas(&over_max, interleaved).expect("interleaved beta");
+            } else {
+                assert!(provider
+                    .prepare_resolved_messages(&mut over_max, requested, canonical, betas)
+                    .is_err());
+            }
+            provider
+                .prepare_resolved_messages(&mut over_max, requested, canonical, interleaved)
+                .expect("interleaved beta");
+            assert_eq!(over_max.top_k, Some(40));
+
+            let mut missing_cnt = count_req(json!({
+                "model": requested, "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled"},
+            }));
+            if canonical.is_none() {
+                assert!(missing_cnt.validate().is_err());
+            } else {
+                assert!(provider
+                    .prepare_resolved_messages_count_tokens(&mut missing_cnt, requested, canonical)
+                    .is_err());
+            }
+            let mut small_cnt = count_req(json!({
+                "model": requested, "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 512},
+            }));
+            small_cnt.validate().expect("count_tokens allows <1024");
+            provider
+                .prepare_resolved_messages_count_tokens(&mut small_cnt, requested, canonical)
+                .expect("count_tokens prepare");
+        }
+
+        // Non-DeepSeek GLM-5.3 leaves output_config.effort untouched in prepare_resolved_messages.
+        let mut glm53 = request(json!({"model": "glm-5.3", "output_config": {"effort": "none"}}));
+        ProviderProfile::for_resolved_model("glm-5.3", None)
+            .prepare_resolved_messages(&mut glm53, "glm-5.3", None, betas)
+            .expect("non-DeepSeek leaves GLM effort untouched");
+        assert_eq!(glm53.reasoning_effort(), Some("none"));
+
+        // Direct startup alias stays DeepSeek while a directly served vendor name shadows it.
+        const SHADOW_GLM: &str = "ds-msg-shadow/glm-5.2";
+        ProviderProfile::register_model_aliases([(SHADOW_GLM, "deepseek-v4-pro")]);
+        assert_eq!(
+            ProviderProfile::for_resolved_model(STARTUP_ALIAS, None)
+                .effective_dispatch_profile(STARTUP_ALIAS, None),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model(SHADOW_GLM, None)
+                .effective_dispatch_profile(SHADOW_GLM, None),
+            ProviderProfile::Zai
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model(STARTUP_ALIAS, Some(OPAQUE_CKPT))
+                .effective_dispatch_profile(STARTUP_ALIAS, Some(OPAQUE_CKPT)),
+            ProviderProfile::Generic
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model(GLM_SHADOW, Some("glm-5.2"))
+                .effective_dispatch_profile(GLM_SHADOW, Some("glm-5.2")),
+            ProviderProfile::Zai
+        );
     }
 }

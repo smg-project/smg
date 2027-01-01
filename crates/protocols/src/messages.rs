@@ -3740,8 +3740,9 @@ impl From<&ToolChoice> for common::ToolChoice {
 pub enum ThinkingConfig {
     /// Enable extended thinking
     Enabled {
-        /// Budget in tokens for thinking (minimum 1024)
-        budget_tokens: u32,
+        /// Budget in tokens for thinking (minimum 1024; optional and ignored on DeepSeek)
+        #[serde(default)]
+        budget_tokens: Option<u32>,
         /// How thinking content is returned in the response.
         display: Option<ThinkingDisplay>,
     },
@@ -5030,7 +5031,12 @@ fn validate_count_message_tokens_request(
             "thread: count_tokens takes no thread; count the whole conversation, with its system and tools",
         ));
     }
-    Ok(())
+    crate::messages_validation::validate_thinking_budget_for(
+        req.thinking.as_ref(),
+        None,
+        MessagesBetas::default(),
+        ProviderProfile::for_model(&req.model).mutates_messages(),
+    )
 }
 
 impl CountMessageTokensRequest {
@@ -7466,7 +7472,7 @@ mod tests {
         assert!(matches!(
             cfg,
             ThinkingConfig::Enabled {
-                budget_tokens: 1024,
+                budget_tokens: Some(1024),
                 display: None
             }
         ));
@@ -7486,7 +7492,7 @@ mod tests {
                 budget_tokens,
                 display,
             } => {
-                assert_eq!(budget_tokens, 2048);
+                assert_eq!(budget_tokens, Some(2048));
                 assert_eq!(display, Some(ThinkingDisplay::Summarized));
             }
             other => panic!("expected Enabled, got {other:?}"),
@@ -7496,7 +7502,7 @@ mod tests {
     #[test]
     fn test_thinking_config_enabled_round_trip_omits_null_display() {
         let cfg = ThinkingConfig::Enabled {
-            budget_tokens: 1024,
+            budget_tokens: Some(1024),
             display: None,
         };
         let json = serde_json::to_string(&cfg).unwrap();
