@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod application;
+mod block_size_groups;
 mod feeds_and_block_size;
 mod ranks;
 #[cfg(feature = "controller")]
