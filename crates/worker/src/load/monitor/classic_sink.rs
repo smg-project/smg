@@ -123,7 +123,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         rank: i32,
         report: &WorkerLoadResponse,
         received_at: Instant,
-        version: Option<(u64, u64)>,
+        (version, demoted_survivors): (Option<(u64, u64)>, bool),
     ) {
         let url = worker.url();
         // The receipt proves the stream works regardless of the engine's clock.
@@ -141,7 +141,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
         if !report.loads.iter().any(|row| row.dp_rank == rank)
             && (self.load_consumer.overload_writer().is_some()
-                || worker.metadata().overload.is_overloaded(report))
+                || (demoted_survivors && worker.metadata().overload.is_overloaded(report)))
         {
             return;
         }
@@ -156,15 +156,14 @@ impl<G: Generation> ClassicLoadSink<G> {
         report: &WorkerLoadResponse,
         file: Option<&PushedFile>,
         merged: &MergedPoll,
-        (version, remap_at): (Option<(u64, u64)>, Option<Instant>),
-        clear_only: bool,
-    ) {
+        (version, remap_at, demoted_entry): (Option<(u64, u64)>, Option<Instant>, bool),
+    ) -> bool {
         if !worker.metadata().overload.is_enabled() {
-            return;
+            return false;
         }
         let versioned = self.load_consumer.overload_writer().is_some();
         if versioned && (version.is_none() || merged.pushed == report.loads.len()) {
-            return;
+            return false;
         }
         let remap_stamp = remap_at.map(|asked| (version, asked));
         let mut reading = match file {
@@ -172,20 +171,26 @@ impl<G: Generation> ClassicLoadSink<G> {
             _ => Cow::Borrowed(report),
         };
         if versioned
-            && !reading
+            && reading
                 .loads
                 .iter()
-                .any(|row| !merged.pushed_ranks.contains(&row.dp_rank))
+                .all(|r| merged.pushed_ranks.contains(&r.dp_rank))
         {
-            return;
+            return false;
         }
+        let has_unpub = merged
+            .unpublished_ranks
+            .iter()
+            .any(|&rank| reading.loads.iter().any(|r| r.dp_rank == rank));
+        let demoted = demoted_entry && merged.placeholder_preserved && !has_unpub;
         if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
             reading.to_mut().loads.sort_by_key(|row| row.dp_rank);
         }
-        if clear_only && worker.metadata().overload.is_overloaded(&reading) {
-            return;
+        if demoted && (versioned || worker.metadata().overload.is_overloaded(&reading)) {
+            return false;
         }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
+        has_unpub
     }
 
     /// A missing report clears the default sink's veto. A host that writes
@@ -378,7 +383,7 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
         received_at: Instant,
         _sampled_at: Instant,
     ) {
-        self.record_at(worker, rank, report, received_at, self.version());
+        self.record_at(worker, rank, report, received_at, (self.version(), false));
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, now: Instant, interval: Duration) -> PollMode {
