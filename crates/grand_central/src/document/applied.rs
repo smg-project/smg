@@ -14,7 +14,7 @@ use crate::document::spec::{
     PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::{sticky_sessions::SessionTable, Refusals};
+use crate::engine::{framework::Profile, sticky_sessions::SessionTable, Refusals};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -122,7 +122,7 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
     #[cfg(feature = "in-process")]
-    non_prefill_buckets: Box<[(u32, &'static str)]>,
+    unordering_scorers: Box<[(u32, &'static str, &'static str)]>,
     #[cfg(feature = "in-process")]
     unreached_preemptible: Box<[Box<str>]>,
     #[cfg(feature = "in-process")]
@@ -289,7 +289,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
-            non_prefill_buckets: non_prefill_buckets(document),
+            unordering_scorers: Box::default(),
             #[cfg(feature = "in-process")]
             unreached_preemptible: document.unreached_preemptible(),
             #[cfg(feature = "in-process")]
@@ -345,6 +345,7 @@ impl AppliedSpec {
             }
         }
         self.named = named.into_boxed_slice();
+        self.unordering_scorers = unordering_scorers(document, &self.engine, &self.named);
         self
     }
 
@@ -376,7 +377,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
             #[cfg(feature = "in-process")]
-            non_prefill_buckets: Box::default(),
+            unordering_scorers: Box::default(),
             #[cfg(feature = "in-process")]
             unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
@@ -709,10 +710,10 @@ impl AppliedSpec {
         &self.keyless_rings
     }
 
-    /// `bucket` scores `prefill` alone and returns `0.0` for every worker elsewhere.
+    /// Bindings and sides whose scorer returns `false` from `Scorer::orders_at` for that phase.
     #[cfg(feature = "in-process")]
-    pub(crate) fn non_prefill_buckets(&self) -> &[(u32, &'static str)] {
-        &self.non_prefill_buckets
+    pub(crate) fn unordering_scorers(&self) -> &[(u32, &'static str, &'static str)] {
+        &self.unordering_scorers
     }
 
     #[cfg(feature = "in-process")]
@@ -908,56 +909,69 @@ fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> B
 }
 
 #[cfg(feature = "in-process")]
-fn non_prefill_buckets(document: &PolicySpec) -> Box<[(u32, &'static str)]> {
-    let has_bucket = |profile: &ProfileSpec| profile.score.iter().any(|s| s.name() == "bucket");
-    if document.is_for_copies() || !document.profiles.values().any(has_bucket) {
+fn unordering_scorers(
+    document: &PolicySpec,
+    engine: &Engine,
+    named: &[NamedProfile],
+) -> Box<[(u32, &'static str, &'static str)]> {
+    const SIDES: [(&str, Phase); 4] = [
+        ("single", Phase::Single),
+        ("prefill", Phase::Prefill),
+        ("decode", Phase::Decode),
+        ("encode", Phase::Encode),
+    ];
+    let profiles = engine.profiles();
+    let inert = |p: &Arc<Profile>| {
+        p.scorers
+            .iter()
+            .any(|s| SIDES.iter().any(|&(_, phase)| !s.scorer.orders_at(phase)))
+    };
+    if document.is_for_copies() || !profiles.iter().any(inert) {
         return Box::default();
     }
-    if document.bindings.is_empty() {
-        return Box::from([(0, "single")]);
-    }
-    let uses_bucket = |name: &str| document.profiles.get(name).is_some_and(has_bucket);
     let mut places = Vec::new();
-    for (at, binding) in document.bindings.iter().enumerate() {
+    let mut push = |at: u32, side: &'static str, phase: Phase, p: &Profile| {
+        for s in p.scorers.iter().filter(|s| !s.scorer.orders_at(phase)) {
+            places.push((at, side, s.scorer.name()));
+        }
+    };
+    if document.bindings.is_empty() {
+        if let Some(p) = profiles.first() {
+            push(0, "single", Phase::Single, p);
+        }
+    }
+    let by_name = |name: &str| profiles.iter().find(|p| p.name == name);
+    for (at, b) in document.bindings.iter().enumerate() {
         let Ok(at) = u32::try_from(at) else { break };
-        let (mut single, mut decode, mut encode) = (false, false, false);
         let mut mark = |side: &str, name: &str| {
-            if uses_bucket(name) {
-                match side {
-                    "single" => single = true,
-                    "decode" => decode = true,
-                    "encode" => encode = true,
-                    _ => {}
-                }
+            let found = SIDES.into_iter().find(|&(s, _)| s == side);
+            if let (Some((side, phase)), Some(p)) = (found, by_name(name)) {
+                push(at, side, phase, p);
             }
         };
-        for names in binding
-            .profile
-            .iter()
-            .chain(binding.canary.iter().map(|canary| &canary.profile))
-        {
-            if let Some(name) = names.one() {
-                mark("single", name);
-            }
-            for (side, name) in names.sides() {
-                mark(side, name);
-            }
+        for names in b.profile.iter().chain(b.canary.iter().map(|c| &c.profile)) {
+            names.one().into_iter().for_each(|n| mark("single", n));
+            names.sides().for_each(|(s, n)| mark(s, n));
         }
-        match &binding.compare {
+        match &b.compare {
             Some(ShadowSpec::Profile(name)) => mark("single", name),
-            Some(ShadowSpec::Sides(sides)) => {
-                for (side, name) in sides {
-                    mark(side, name);
-                }
-            }
+            Some(ShadowSpec::Sides(sides)) => sides.iter().for_each(|(s, n)| mark(s, n)),
             None => {}
         }
-        for (hit, side) in [(single, "single"), (decode, "decode"), (encode, "encode")] {
-            if hit {
-                places.push((at, side));
+        let first = named.partition_point(|e| e.binding < at);
+        let sides: &[&str] = if b.plan.unwrap_or_default() == PlanName::Single {
+            &["single"]
+        } else {
+            &["prefill", "decode"]
+        };
+        for entry in named[first..].iter().take_while(|e| e.binding == at) {
+            if entry.spec.is_some() {
+                sides.iter().for_each(|side| mark(side, &entry.name));
             }
         }
     }
+    places.sort_unstable();
+    places.dedup();
     places.into_boxed_slice()
 }
 

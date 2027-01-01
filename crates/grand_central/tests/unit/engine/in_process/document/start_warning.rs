@@ -502,6 +502,11 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
             .map(|line| line.split_once(" WARN ").map_or(line, |(_, row)| row))
             .collect()
     }
+    fn one_bucket_row<'a>(said: &'a str, label: &str) -> &'a str {
+        let rows = bucket_rows(said);
+        assert_eq!(rows.len(), 1, "{label}: {said}");
+        rows[0]
+    }
     let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
     let parse = |json: &str| serde_json::from_str::<PolicySpec>(json).expect("a valid document");
     let validated = |mut document: PolicySpec, number: u64| {
@@ -512,19 +517,20 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
 
     let mut spec = None;
     let said = logged(|| spec = Some(validated(preset("bucket"), 1)));
-    assert_eq!(bucket_rows(&said).len(), 0, "validation is silent: {said}");
+    assert!(
+        bucket_rows(&said).is_empty(),
+        "validation is silent: {said}"
+    );
     let spec = spec.expect("validated bucket preset");
     let at_door = logged(|| InProcess::warn_of_start(&spec));
-    assert_eq!(bucket_rows(&at_door).len(), 1, "warn_of_start: {at_door}");
-    for expected in [
-        "WARN",
-        "generation=1",
-        "bindings=0 (single)",
-        "0.0",
-        "random routing",
-    ] {
-        assert!(at_door.contains(expected), "{expected}: {at_door}");
+    let door_row = one_bucket_row(&at_door, "warn_of_start");
+    for expected in ["outside `prefill`", "0.0", "random routing", "generation=1"] {
+        assert!(door_row.contains(expected), "{expected}: {door_row}");
     }
+    assert!(
+        door_row.ends_with("bindings=0 (single)"),
+        "exact bindings: {door_row}"
+    );
     let mut engine = None;
     let at_start = logged(|| engine = Some(InProcess::new(spec)));
     assert_eq!(bucket_rows(&at_door), bucket_rows(&at_start));
@@ -534,15 +540,17 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
             .apply(validated(preset("bucket"), 2))
             .expect("higher generation applies");
     });
-    assert_eq!(bucket_rows(&on_apply).len(), 1, "apply: {on_apply}");
-    assert!(on_apply.contains("generation=2"), "{on_apply}");
+    let apply_row = one_bucket_row(&on_apply, "apply");
+    assert!(apply_row.contains("generation=2"), "{apply_row}");
+    assert!(apply_row.ends_with("bindings=0 (single)"), "{apply_row}");
     let store = MemoryStore::new();
     let on_store = logged(|| {
         store
             .apply(validated(preset("bucket"), 1))
             .expect("store applies generation 1");
     });
-    assert_eq!(bucket_rows(&on_store).len(), 1, "store apply: {on_store}");
+    let store_row = one_bucket_row(&on_store, "store apply");
+    assert!(store_row.ends_with("bindings=0 (single)"), "{store_row}");
 
     for implicit in [
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -555,8 +563,8 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
             "profiles":{"b":{"filter":["healthy"],"score":["bucket","least-load"],"pick":"best"}}}"#,
     ] {
         let said = started(parse(implicit));
-        assert_eq!(bucket_rows(&said).len(), 1, "{implicit}: {said}");
-        assert!(said.contains("bindings=0 (single)"), "{said}");
+        let row = one_bucket_row(&said, implicit);
+        assert!(row.ends_with("bindings=0 (single)"), "{row}");
     }
 
     let with_bucket = |mut document: PolicySpec| {
@@ -577,14 +585,12 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     let mut compare_single = with_bucket(preset("round_robin"));
     compare_single.bindings[0].compare = Some(ShadowSpec::Profile("b".into()));
     let said = started(compare_single);
-    assert_eq!(bucket_rows(&said).len(), 1, "single compare: {said}");
-    assert!(said.contains("bindings=0 (single)"), "{said}");
+    assert!(one_bucket_row(&said, "single compare").ends_with("bindings=0 (single)"));
 
     let mut canary_single = with_bucket(preset("round_robin"));
     canary_single.bindings[0].canary = Some(canary("b"));
     let said = started(canary_single);
-    assert_eq!(bucket_rows(&said).len(), 1, "single canary: {said}");
-    assert!(said.contains("bindings=0 (single)"), "{said}");
+    assert!(one_bucket_row(&said, "single canary").ends_with("bindings=0 (single)"));
 
     let mut all_three = with_bucket(preset("bucket"));
     let cmp_profile = all_three.profiles["b"].clone();
@@ -592,55 +598,42 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     all_three.bindings[0].compare = Some(ShadowSpec::Profile("b_cmp".into()));
     all_three.bindings[0].canary = Some(canary("b"));
     let said = started(all_three);
-    assert_eq!(bucket_rows(&said).len(), 1, "dedup single: {said}");
-    assert!(said.contains("bindings=0 (single)"), "{said}");
-    assert!(!said.contains("0 (single), 0 (single)"), "{said}");
+    let row = one_bucket_row(&said, "dedup single");
+    assert!(row.ends_with("bindings=0 (single)"), "{row}");
 
     let pair = |p, d| PolicySpec::pair_presets(p, d).expect("pair presets");
     let epd = |e, p, d| PolicySpec::epd_presets(e, p, d).expect("epd presets");
     let prefill_pair = validated(pair("bucket", "round_robin"), 1);
-    assert_eq!(
-        bucket_rows(&logged(|| InProcess::warn_of_start(&prefill_pair))).len(),
-        0,
+    assert!(
+        bucket_rows(&logged(|| InProcess::warn_of_start(&prefill_pair))).is_empty(),
         "pd-pair prefill emits zero warnings via warn_of_start"
     );
-    assert_eq!(
-        bucket_rows(&logged(|| _ = InProcess::new(prefill_pair))).len(),
-        0,
+    assert!(
+        bucket_rows(&logged(|| _ = InProcess::new(prefill_pair))).is_empty(),
         "pd-pair prefill emits zero warnings at start"
     );
-    assert_eq!(
-        bucket_rows(&started(epd("round_robin", "bucket", "round_robin"))).len(),
-        0,
+    assert!(
+        bucket_rows(&started(epd("round_robin", "bucket", "round_robin"))).is_empty(),
         "epd prefill emits zero warnings"
     );
 
     let said = started(pair("round_robin", "bucket"));
-    assert_eq!(bucket_rows(&said).len(), 1, "pd-pair decode: {said}");
-    assert!(said.contains("bindings=0 (decode)"), "{said}");
+    assert!(one_bucket_row(&said, "pd-pair decode").ends_with("bindings=0 (decode)"));
 
     let said = started(pair("bucket", "bucket"));
-    assert_eq!(bucket_rows(&said).len(), 1, "pd-pair both sides: {said}");
-    assert!(said.contains("bindings=0 (decode)"), "{said}");
-    assert!(!said.contains("0 (prefill)"), "{said}");
+    assert!(one_bucket_row(&said, "pd-pair both sides").ends_with("bindings=0 (decode)"));
 
     let side_map = |side: &str| BTreeMap::from([(side.to_owned(), "b".to_owned())]);
     let mut compare_prefill = with_bucket(pair("round_robin", "round_robin"));
     compare_prefill.bindings[0].compare = Some(ShadowSpec::Sides(side_map("prefill")));
-    assert_eq!(
-        bucket_rows(&started(compare_prefill)).len(),
-        0,
+    assert!(
+        bucket_rows(&started(compare_prefill)).is_empty(),
         "pd-pair compare prefill emits zero warnings"
     );
     let mut compare_decode = with_bucket(pair("round_robin", "round_robin"));
     compare_decode.bindings[0].compare = Some(ShadowSpec::Sides(side_map("decode")));
     let said = started(compare_decode);
-    assert_eq!(
-        bucket_rows(&said).len(),
-        1,
-        "pd-pair compare decode: {said}"
-    );
-    assert!(said.contains("bindings=0 (decode)"), "{said}");
+    assert!(one_bucket_row(&said, "pd-pair compare decode").ends_with("bindings=0 (decode)"));
 
     let follow = StageRegistry::builtin().following_first_decisions();
     let mut canary_prefill = with_bucket(pair("round_robin", "round_robin"));
@@ -649,9 +642,8 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
             .expect("prefill canary"),
     );
     let applied = AppliedSpec::validate_in(&canary_prefill, &follow, &[]).expect("valid");
-    assert_eq!(
-        bucket_rows(&logged(|| InProcess::warn_of_start(&applied))).len(),
-        0,
+    assert!(
+        bucket_rows(&logged(|| InProcess::warn_of_start(&applied))).is_empty(),
         "pd-pair canary prefill emits zero warnings"
     );
     let mut canary_decode = with_bucket(pair("round_robin", "round_robin"));
@@ -660,19 +652,14 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     );
     let applied = AppliedSpec::validate_in(&canary_decode, &follow, &[]).expect("valid");
     let said = logged(|| InProcess::warn_of_start(&applied));
-    assert_eq!(bucket_rows(&said).len(), 1, "pd-pair canary decode: {said}");
-    assert!(said.contains("bindings=0 (decode)"), "{said}");
+    assert!(one_bucket_row(&said, "pd-pair canary decode").ends_with("bindings=0 (decode)"));
 
     let said = started(epd("bucket", "round_robin", "round_robin"));
-    assert_eq!(bucket_rows(&said).len(), 1, "epd encode: {said}");
-    assert!(said.contains("bindings=0 (encode)"), "{said}");
+    assert!(one_bucket_row(&said, "epd encode").ends_with("bindings=0 (encode)"));
     let said = started(epd("round_robin", "round_robin", "bucket"));
-    assert_eq!(bucket_rows(&said).len(), 1, "epd decode: {said}");
-    assert!(said.contains("bindings=0 (decode)"), "{said}");
+    assert!(one_bucket_row(&said, "epd decode").ends_with("bindings=0 (decode)"));
     let said = started(epd("bucket", "bucket", "bucket"));
-    assert_eq!(bucket_rows(&said).len(), 1, "epd encode+decode: {said}");
-    assert!(said.contains("bindings=0 (decode), 0 (encode)"), "{said}");
-    assert!(!said.contains("0 (prefill)"), "{said}");
+    assert!(one_bucket_row(&said, "epd encode+decode").ends_with("bindings=0 (decode), 0 (encode)"));
 
     let mixed = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -686,16 +673,72 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
             ]}"#,
     );
     let said = started(mixed);
-    assert_eq!(bucket_rows(&said).len(), 1, "mixed bindings: {said}");
-    assert!(said.contains("bindings=1 (single)"), "{said}");
-    assert!(!said.contains("0 ("), "{said}");
+    let row = one_bucket_row(&said, "mixed bindings");
+    assert!(row.ends_with("bindings=1 (single)"), "{row}");
+
+    let both_warn = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+              "rr":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[
+              {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"b","decode":"b"}},
+              {"match":{"model":"*"},"profile":"b"}
+            ]}"#,
+    );
+    let said = started(both_warn);
+    let row = one_bucket_row(&said, "two bindings both warn");
+    assert!(row.ends_with("bindings=0 (decode), 1 (single)"), "{row}");
 
     let unreferenced = with_bucket(preset("round_robin"));
-    assert_eq!(
-        bucket_rows(&started(unreferenced)).len(),
-        0,
-        "unreferenced bucket profile emits zero warnings"
+    assert!(
+        bucket_rows(&started(unreferenced)).is_empty(),
+        "unreferenced bucket profile under override: locked emits zero warnings"
     );
+
+    let naming = StageRegistry::builtin().naming_profiles();
+    for (label, json, expected) in [
+        (
+            "override allowed on single",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"profile":"rr","override":"allowed"}]}"#,
+            "bindings=0 (single)",
+        ),
+        (
+            "override allowed on pd-pair",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                             "profile":{"prefill":"rr","decode":"rr"},"override":"allowed"}]}"#,
+            "bindings=0 (decode)",
+        ),
+        (
+            "override allowed on epd leaves encode alone",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"plan":"epd",
+                             "profile":{"encode":"rr","prefill":"rr","decode":"rr"},
+                             "override":"allowed"}]}"#,
+            "bindings=0 (decode)",
+        ),
+    ] {
+        let doc = parse(json);
+        let applied = AppliedSpec::validate_in(&doc, &naming, &[]).expect("valid override spec");
+        let said = logged(|| InProcess::warn_of_start(&applied));
+        let row = one_bucket_row(&said, label);
+        assert!(row.ends_with(expected), "{label}: {row}");
+    }
 
     let shadowed = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -706,16 +749,98 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     );
     let copy_catalog = StageRegistry::builtin().holding_labels().sending_copies();
     let live = AppliedSpec::validate_in(&shadowed, &copy_catalog, &[]).expect("live shadow spec");
-    assert_eq!(
-        bucket_rows(&logged(|| InProcess::warn_of_start(&live))).len(),
-        1,
-        "live shadow spec warns once"
+    assert!(
+        one_bucket_row(&logged(|| InProcess::warn_of_start(&live)), "live shadow")
+            .ends_with("bindings=0 (single)")
     );
     let copies = shadowed.for_copies().expect("derived copy spec");
     let copies = AppliedSpec::validate_in(&copies, &copy_catalog, &[]).expect("copy spec");
-    assert_eq!(
-        bucket_rows(&logged(|| InProcess::warn_of_start(&copies))).len(),
-        0,
+    assert!(
+        bucket_rows(&logged(|| InProcess::warn_of_start(&copies))).is_empty(),
         "derived copy spec suppresses duplicate warning"
+    );
+}
+
+#[test]
+fn a_host_scorer_that_does_not_order_a_phase_is_warned_of_at_its_start() {
+    use crate::{
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, Phase, RequestFacts},
+        },
+        stages::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct DecodeInert;
+
+    impl Lifecycle for DecodeInert {}
+
+    impl Scorer for DecodeInert {
+        fn name(&self) -> &'static str {
+            "decode-inert"
+        }
+
+        fn orders_at(&self, phase: Phase) -> bool {
+            phase != Phase::Decode
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("decode-inert", || Box::new(DecodeInert))
+        .expect("free scorer name");
+    let warn_rows = |json: &str| {
+        let doc: PolicySpec = serde_json::from_str(json).expect("valid spec");
+        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let said = logged(|| InProcess::warn_of_start(&applied));
+        said.lines()
+            .filter(|line| line.contains("orders_at"))
+            .map(|line| {
+                line.split_once(" WARN ")
+                    .map_or(line, |(_, row)| row)
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let single = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
+    assert!(warn_rows(single).is_empty(), "single orders cleanly");
+
+    let prefill = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"},
+          "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                     "profile":{"prefill":"p","decode":"rr"}}]}"#;
+    assert!(warn_rows(prefill).is_empty(), "prefill orders cleanly");
+
+    let decode = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"},
+          "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                     "profile":{"prefill":"rr","decode":"p"}}]}"#;
+    let rows = warn_rows(decode);
+    assert_eq!(rows.len(), 1, "decode warns once: {rows:?}");
+    assert!(
+        rows[0].ends_with("bindings=0 (decode: decode-inert)"),
+        "{}",
+        rows[0]
     );
 }

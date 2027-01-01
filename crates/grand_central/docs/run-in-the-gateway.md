@@ -253,7 +253,7 @@ Another is for [values of the priority table that stand above every cap](policy-
 
 Another names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
 
-Another is for a non-prefill binding or side naming a [`bucket`](stages.md#bucket) scorer: `bucket` only scores `prefill` and returns `0.0` elsewhere.
+Another is for a binding or side whose scorer does not order that phase, such as [`bucket`](stages.md#bucket) outside `prefill`, where it returns `0.0`.
 
 ## Edit the file while the gateway runs
 

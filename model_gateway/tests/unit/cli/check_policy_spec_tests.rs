@@ -157,11 +157,16 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
         result.expect("the supplied document passes");
         capture.text()
     };
-    let bucket_warnings = |said: &str| {
+    fn bucket_rows(said: &str) -> Vec<&str> {
         said.lines()
             .filter(|line| line.contains("only scores `prefill`"))
-            .count()
-    };
+            .collect()
+    }
+    fn one_bucket_row<'a>(said: &'a str, label: &str) -> &'a str {
+        let rows = bucket_rows(said);
+        assert_eq!(rows.len(), 1, "{label}: {said}");
+        rows[0]
+    }
     let parse = |json: &str| serde_json::from_str::<PolicySpec>(json).expect("a valid document");
     let regular = RoutingMode::Regular {
         worker_urls: Vec::new(),
@@ -179,28 +184,21 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
             "bindings":[{"match":{"model":"*"},"profile":"b"}]}"#,
     );
     let said = check(single, regular.clone());
-    assert_eq!(bucket_warnings(&said), 1, "single warns once: {said}");
-    for expected in [
-        "WARNING:",
-        "generation=1",
-        "bindings=0 (single)",
-        "0.0",
-        "random routing",
-    ] {
-        assert!(said.contains(expected), "{expected}: {said}");
+    let row = one_bucket_row(&said, "single warns once");
+    assert!(row.starts_with("WARNING:"), "{row}");
+    for expected in ["outside `prefill`", "0.0", "random routing"] {
+        assert!(row.contains(expected), "{expected}: {row}");
     }
+    assert!(row.ends_with("generation=1 bindings=0 (single)"), "{row}");
 
     let implicit = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{"b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}}}"#,
     );
     let said = check(implicit, regular);
-    assert_eq!(
-        bucket_warnings(&said),
-        1,
-        "implicit single warns once: {said}"
-    );
-    assert!(said.contains("bindings=0 (single)"), "{said}");
+    let row = one_bucket_row(&said, "implicit single warns once");
+    assert!(row.starts_with("WARNING:"), "{row}");
+    assert!(row.ends_with("generation=1 bindings=0 (single)"), "{row}");
 
     let decode_bucket = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -212,12 +210,9 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
                          "profile":{"prefill":"rr","decode":"b"}}]}"#,
     );
     let said = check(decode_bucket, pair_mode.clone());
-    assert_eq!(
-        bucket_warnings(&said),
-        1,
-        "pd-pair decode warns once: {said}"
-    );
-    assert!(said.contains("bindings=0 (decode)"), "{said}");
+    let row = one_bucket_row(&said, "pd-pair decode warns once");
+    assert!(row.starts_with("WARNING:"), "{row}");
+    assert!(row.ends_with("generation=1 bindings=0 (decode)"), "{row}");
 
     let prefill_bucket = parse(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -229,9 +224,8 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
                          "profile":{"prefill":"b","decode":"rr"}}]}"#,
     );
     let said = check(prefill_bucket, pair_mode);
-    assert_eq!(
-        bucket_warnings(&said),
-        0,
+    assert!(
+        bucket_rows(&said).is_empty(),
         "pd-pair prefill emits zero warnings: {said}"
     );
 }
