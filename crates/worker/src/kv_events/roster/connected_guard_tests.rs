@@ -1,9 +1,10 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Barrier,
+        mpsc, Arc, Barrier,
     },
     thread,
+    time::Duration,
 };
 
 use arc_swap::ArcSwap;
@@ -163,6 +164,7 @@ fn concurrent_batch_delivery_and_disconnect_reconnect_preserve_connected_visibil
     let deliveries = AtomicUsize::new(0);
     let reconnects = AtomicUsize::new(0);
     let witnessed_connected = AtomicUsize::new(0);
+    let (first_delivery_tx, first_delivery_rx) = mpsc::sync_channel::<()>(1);
     let start = Barrier::new(4);
 
     struct StopOnDrop<'a>(&'a AtomicBool);
@@ -178,6 +180,7 @@ fn concurrent_batch_delivery_and_disconnect_reconnect_preserve_connected_visibil
             let witnesses = &witnesses;
             let stop = &stop;
             let deliveries = &deliveries;
+            let first_delivery_tx = first_delivery_tx.clone();
             let start = &start;
             scope.spawn(move || {
                 start.wait();
@@ -187,13 +190,15 @@ fn concurrent_batch_delivery_and_disconnect_reconnect_preserve_connected_visibil
                     let snap = shared_roster.load();
                     if snap.for_rank_connected(rank as i32, |_| {
                         witnesses[rank].fetch_add(1, Ordering::Release);
-                    }) {
-                        deliveries.fetch_add(1, Ordering::Relaxed);
+                    }) && deliveries.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        let _ = first_delivery_tx.try_send(());
                     }
                     step = step.wrapping_add(1);
                 }
             });
         }
+        drop(first_delivery_tx);
 
         {
             let shared_roster = &shared_roster;
@@ -211,8 +216,12 @@ fn concurrent_batch_delivery_and_disconnect_reconnect_preserve_connected_visibil
         let _stop_on_exit = StopOnDrop(&stop);
         start.wait();
         let mut prev_witness = [0usize; RANKS];
-        for _ in 0..ROUNDS {
-            for _ in 0..8 {
+        for round in 0..ROUNDS {
+            if round == 0 {
+                first_delivery_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("delivery thread must run at least once before closing initial gates");
+            } else {
                 thread::yield_now();
             }
             for gate in &active_gates {

@@ -276,6 +276,6 @@ fn folded_entries_are_copy_and_hold_no_per_metric_heap_buffer() {
     let text_range = body.as_bytes().as_ptr_range();
     for (name, entry) in &scraped.samples {
         assert!(text_range.contains(&name.as_ptr()));
-        assert_eq!(size_of_val(entry), size_of::<f64>() + size_of::<usize>());
+        assert_eq!(size_of_val(entry), size_of::<(f64, usize)>());
     }
 }
