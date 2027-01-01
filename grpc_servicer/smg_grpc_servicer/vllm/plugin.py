@@ -167,6 +167,19 @@ def launches_engine(parser: argparse.ArgumentParser, parsed: Any) -> bool:
     return bool(getattr(parsed, "grpc", False) or getattr(parsed, "headless", False))
 
 
+def handoff_start_defaults(parser: Any, parsed: Any, args: Any = None, *, explicit: bool = False):
+    if not launches_engine(parser, parsed):
+        return None
+    from smg_grpc_servicer.vllm.start_defaults import apply_start_defaults
+
+    argv = sys.argv[1:] if args is None else args
+    stated = explicit or getattr(parsed, "max_num_seqs", None) != parser.get_default("max_num_seqs")
+    try:
+        return apply_start_defaults(parsed, argv=argv, explicit=stated)
+    except ValueError as error:
+        parser.error(str(error))
+
+
 def handoff_capture_cap(parser: argparse.ArgumentParser, parsed: Any) -> Any | None:
     """After a parse that launches an engine for gRPC: the CUDA-graph capture
     cap derived from the admission step joins the namespace where the
@@ -444,7 +457,21 @@ def register() -> None:
         add_servicer_impl_argument(self)
         add_metrics_arguments(self)
         add_mm_arguments_to_grpc_parser(self)
-        parsed, extras = original(self, args, namespace)
+        k, unset, prev = "max_num_seqs", object(), getattr(namespace, "max_num_seqs", None)
+        had = namespace is not None and hasattr(namespace, k)
+        track = serves_grpc(self) and prev is None and any(a.dest == k for a in self._actions)  # noqa: SLF001
+        ns = (argparse.Namespace() if namespace is None else namespace) if track else namespace
+        if track:
+            setattr(ns, k, unset)
+        args = None if args is None else list(args)
+        try:
+            parsed, extras = original(self, args, ns)
+        finally:
+            wrote = track and getattr(ns, k, unset) is not unset
+            if track and not wrote:
+                setattr(ns, k, prev) if had else delattr(ns, k)
+        if track and not (wrote or had) and (dflt := self.get_default(k)) is not argparse.SUPPRESS:
+            setattr(parsed, k, dflt)
         impl = getattr(parsed, "servicer_impl", None)
         if impl:
             # The Python servicer's guard reads only the environment: carry the
@@ -461,6 +488,7 @@ def register() -> None:
         # process (so a flag stays `source=flag`), and the set values go into
         # the environment too; on every gRPC parse, the flags' origin aside.
         handoff_mm_flags(self, parsed)
+        handoff_start_defaults(self, parsed, args, explicit=prev is not None or wrote)
         # A launch that builds an engine for gRPC: the capture cap the
         # engine would default below the admission step is derived here.
         handoff_capture_cap(self, parsed)
