@@ -37,7 +37,9 @@ use crate::{
 };
 
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
-pub(crate) const PREFILL_ONLY: u8 = 1 << 3;
+/// A flag beside the pool bits, never a pool: a single list placed under `Phase::Prefill`.
+pub(crate) const PREFILL_ONLY: u8 = 1 << super::POOLS;
+const _: () = assert!(super::POOLS < u8::BITS as usize);
 
 /// Shared across the gateway's documents. Zero is available, a room number
 /// reserves the pass for a turn, and the maximum marks a request that passed.

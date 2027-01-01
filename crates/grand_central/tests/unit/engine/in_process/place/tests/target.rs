@@ -652,3 +652,96 @@ fn the_target_header_is_read_once_a_call_and_only_where_the_document_names_it() 
         assert_eq!((read, placed.is_ok()), (0, true), "{name}");
     }
 }
+
+#[test]
+fn prefill_only_single_honors_prefill_target_and_ignores_decode_only_target() {
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let at_of = |engine: &'static InProcess, prefill_only: bool, number: &str| {
+        let headers = [(TARGET, number)];
+        let request = PlaceRequest {
+            headers: &headers,
+            prefill_only,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).map(|placed| {
+            let pos = list
+                .iter()
+                .position(|w| Arc::ptr_eq(w, &placed.worker))
+                .expect("worker in list");
+            (placed.profile, pos)
+        })
+    };
+
+    // 1) pd-pair where prefill names a target (`ring`) and single does not (`turns`):
+    //    `prefill_only: true` enters `target::single` -> `number` (`target.rs:193`), while
+    //    `prefill_only: false` stays on `single` (`turns`) and ignores the target header.
+    let pf_target_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},
+          {"header":"x-smg-target-worker","target":true}]}},
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"ring","decode":"turns"}},
+          {"match":{"model":"*"},"profile":"turns"}]}"#;
+    let pf_doc: PolicySpec = serde_json::from_str(pf_target_spec).expect("valid pd-pair spec");
+    let pf_engine = hosted(engine_of(&pf_doc));
+    assert!(pf_engine.spec().names_target());
+    for idx in [2, 0, 3, 1, 2] {
+        assert_eq!(
+            at_of(pf_engine, true, &idx.to_string()),
+            Ok(("ring", idx)),
+            "prefill_only must place on target prefill worker {idx}"
+        );
+    }
+    assert_eq!(at_of(pf_engine, true, "9"), Err(MISSED));
+    assert_eq!(
+        at_of(pf_engine, false, "9").map(|(profile, _)| profile),
+        Ok("turns"),
+        "regular single binding without target must ignore out-of-range target header"
+    );
+
+    // 2) pd-pair where only decode names a target (`sides == [false, true]`):
+    //    `holds_under` (`target.rs:319`) returns `NumberHolds::No` for `prefill_only: true`,
+    //    so out-of-range and in-range target headers are ignored and round-robin turns apply.
+    let dc_only_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},
+          {"header":"x-smg-target-worker","target":true}]}},
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"}}]}"#;
+    let dc_doc: PolicySpec = serde_json::from_str(dc_only_spec).expect("valid decode-target spec");
+    let dc_engine = hosted(engine_of(&dc_doc));
+    assert!(dc_engine.spec().names_target());
+    assert_eq!(
+        at_of(dc_engine, true, "9").map(|(profile, _)| profile),
+        Ok("turns"),
+        "prefill_only must ignore target header when only decode side names a target"
+    );
+    let first = at_of(dc_engine, true, "2").expect("first turn");
+    let second = at_of(dc_engine, true, "2").expect("second turn");
+    assert_eq!((first.0, second.0), ("turns", "turns"));
+    assert_ne!(
+        first.1, second.1,
+        "prefill_only must rotate rather than pinning worker 2 when only decode names a target"
+    );
+
+    // 3) epd binding where prefill names a target (`ring`) with zero encode/decode workers.
+    let epd_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},
+          {"header":"x-smg-target-worker","target":true}]}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*"},"plan":"epd","profile":{"encode":"turns","prefill":"ring","decode":"turns"}}]}"#;
+    let epd_doc: PolicySpec = serde_json::from_str(epd_spec).expect("valid epd spec");
+    let epd_engine = hosted(engine_of(&epd_doc));
+    assert_eq!(at_of(epd_engine, true, "1"), Ok(("ring", 1)));
+    assert_eq!(at_of(epd_engine, true, "9"), Err(MISSED));
+}
