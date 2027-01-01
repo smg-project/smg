@@ -127,7 +127,6 @@ use crate::{
     },
     stages::pickers::draw_alone_by,
     store::GatewayId,
-    sync_barrier::SyncBox,
     tracking::{
         lease::{EventKind, LeaseId, Membership, Said, Side},
         placement::Followed,
@@ -194,7 +193,7 @@ impl fmt::Debug for InFlightWakeFn {
 /// workers.
 #[derive(Debug)]
 pub struct InProcess {
-    document: SyncBox<Arc<ArcSwap<InForce>>>,
+    document: Arc<ArcSwap<InForce>>,
     /// Usually published after the spec; see `number_first` in Self::apply for the lease exception.
     applied: AtomicU64,
     /// [`Self::apply`] enables `candidate.in_flight` with Release before publishing the spec. Guard
@@ -205,12 +204,12 @@ pub struct InProcess {
     /// call so stages hear changes outside replacement. Decisions take no such lock.
     telling: Mutex<()>,
     #[cfg(feature = "controller")]
-    keeper_dispatch: SyncBox<told_loads::KeeperDispatch>,
+    keeper_dispatch: told_loads::KeeperDispatch,
     epochs: AtomicU64,
     clock: DecisionClock,
     held: HeldFaults,
     band_cuts: AtomicU64,
-    spec_applies: SyncBox<series::SpecApplies>,
+    spec_applies: series::SpecApplies,
     /// Set permanently under `telling` after notifying the current spec. A controller client hears
     /// no load reports, so [`Self::apply`] must notify each new spec before publication.
     asks: AtomicBool,
@@ -220,29 +219,29 @@ pub struct InProcess {
     hosts_generation: Mutex<u64>,
     first: FirstPass,
     /// Shared booking tables across documents; set when a document with an admission is installed.
-    bookings: SyncBox<OnceLock<Arc<booked::ActiveBookings>>>,
+    bookings: OnceLock<Arc<booked::ActiveBookings>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
     /// Each spec shares the same table so pins survive reloads.
-    sessions: SyncBox<Arc<SessionTable>>,
-    affinity: SyncBox<Affinity>,
-    loads: SyncBox<task::Loads>,
-    members: SyncBox<membership::Handed>,
+    sessions: Arc<SessionTable>,
+    affinity: Affinity,
+    loads: task::Loads,
+    members: membership::Handed,
     lists: HandedLists,
-    tickets: SyncBox<Arc<tickets::Tickets>>,
+    tickets: Arc<tickets::Tickets>,
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
-    listings: SyncBox<put_out::Listings>,
+    listings: put_out::Listings,
     #[cfg(feature = "follower")]
-    placed_by_host: SyncBox<series::PlacedByHost>,
+    placed_by_host: series::PlacedByHost,
     #[cfg(feature = "follower")]
-    followed: SyncBox<Mutex<series::Followed>>,
+    followed: Mutex<series::Followed>,
     #[cfg(feature = "follower")]
     digest: Arc<DigestInForce>,
-    sheds: SyncBox<Box<sheds::Sheds>>,
+    sheds: Box<sheds::Sheds>,
     found_seen: AtomicU64,
-    found: SyncBox<Mutex<found_share::FoundShare>>,
+    found: Mutex<found_share::FoundShare>,
 }
 
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
@@ -697,39 +696,39 @@ impl InProcess {
             applied: AtomicU64::new(applied),
             reads_in_flight: AtomicBool::new(reads_in_flight),
             words: AtomicU8::new(words),
-            tickets: SyncBox::new(tickets),
+            tickets,
             in_flight_wake,
-            listings: SyncBox::new(put_out::Listings::default()),
-            document: SyncBox::new(document),
+            listings: put_out::Listings::default(),
+            document,
             telling: Mutex::new(()),
             #[cfg(feature = "controller")]
-            keeper_dispatch: SyncBox::new(told_loads::KeeperDispatch::default()),
+            keeper_dispatch: told_loads::KeeperDispatch::default(),
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
             band_cuts: AtomicU64::new(0),
-            spec_applies: SyncBox::new(series::SpecApplies::at_start()),
+            spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
             #[cfg(feature = "follower")]
             hosts_generation: Mutex::new(0),
             first,
-            bookings: SyncBox::new(bookings),
+            bookings,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
-            sessions: SyncBox::new(sessions),
-            affinity: SyncBox::new(Affinity::default()),
-            loads: SyncBox::new(task::Loads::default()),
-            members: SyncBox::new(membership::Handed::default()),
+            sessions,
+            affinity: Affinity::default(),
+            loads: task::Loads::default(),
+            members: membership::Handed::default(),
             lists: HandedLists::default(),
             #[cfg(feature = "follower")]
-            placed_by_host: SyncBox::new(series::PlacedByHost::default()),
+            placed_by_host: series::PlacedByHost::default(),
             #[cfg(feature = "follower")]
-            followed: SyncBox::new(Mutex::default()),
+            followed: Mutex::default(),
             #[cfg(feature = "follower")]
             digest,
-            sheds: SyncBox::new(sheds::Sheds::new()),
+            sheds: sheds::Sheds::new(),
             found_seen: AtomicU64::new(task::UNSEEN),
-            found: SyncBox::new(Mutex::default()),
+            found: Mutex::default(),
         };
         engine.keep_bookings(&engine.document.load());
         engine
