@@ -10,7 +10,6 @@ use axum::{
 use futures::{stream, StreamExt};
 use openai_protocol::rl::{RlFailedCall, RlFanoutResponse};
 use serde::Deserialize;
-use tokio::runtime::Handle;
 use tracing::info;
 
 use crate::{
@@ -19,7 +18,7 @@ use crate::{
     metrics::record_fanout,
     proxy::{call_worker_matching, flushes_cache, ProxyRequest},
     selector::Selector,
-    state::{FlushKey, RlState},
+    state::{FlushCollector, RlState},
     view::{RlWorkerInfo, RlWorkerView},
 };
 
@@ -55,14 +54,6 @@ pub async fn run_fanout(
     run_fanout_with_selector(state, targets, req, None).await
 }
 
-struct FlushOnDrop<'a>(&'a RlState, Vec<FlushKey>, Option<Handle>);
-impl Drop for FlushOnDrop<'_> {
-    fn drop(&mut self) {
-        let keys = std::mem::take(&mut self.1);
-        let _ = self.0.spawn_flush(keys, self.2.as_ref());
-    }
-}
-
 /// The selector is re-evaluated against each live worker at concurrency-slot admission.
 pub async fn run_fanout_with_selector(
     state: &RlState,
@@ -71,12 +62,14 @@ pub async fn run_fanout_with_selector(
     selector: Option<&Selector>,
 ) -> RlFanoutResponse {
     let total = targets.len();
-    let should_flush = flushes_cache(req);
-    let mut pending = FlushOnDrop(state, Vec::new(), Handle::try_current().ok());
+    let collector = flushes_cache(req).then(|| FlushCollector::new(state));
     let mut outcomes = stream::iter(targets)
-        .map(|w| async move {
-            let r = call_worker_matching(state, &w, req, selector).await;
-            (w, r)
+        .map(|w| {
+            let collector = collector.as_ref();
+            async move {
+                let r = call_worker_matching(state, &w, req, selector, collector).await;
+                (w, r)
+            }
         })
         .buffer_unordered(state.config.fanout_concurrency.max(1));
 
@@ -87,11 +80,6 @@ pub async fn run_fanout_with_selector(
     while let Some((w, r)) = outcomes.next().await {
         match r {
             Ok(o) if o.is_success() => {
-                if should_flush && o.body["success"] != false {
-                    pending
-                        .1
-                        .push((w.id.clone(), w.url, w.is_dp_aware.then_some(w.base_url)));
-                }
                 report.succeeded += 1;
                 report.results.insert(w.id, o);
             }
@@ -124,7 +112,10 @@ pub async fn run_fanout_with_selector(
             }
         }
     }
-    state.finish_flush(std::mem::take(&mut pending.1)).await;
+    drop(outcomes);
+    if let Some(collector) = collector {
+        collector.finish().await;
+    }
     report.failed.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     report
 }

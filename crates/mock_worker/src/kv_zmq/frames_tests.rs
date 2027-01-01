@@ -44,7 +44,6 @@ fn hybrid() -> EngineParams {
 fn config(wire: Wire) -> KvZmqConfig {
     KvZmqConfig {
         topic: "kv".to_string(),
-        buffer_steps: 32,
         wire,
         ..KvZmqConfig::default()
     }
@@ -231,22 +230,34 @@ async fn frames_equal_the_socket_publishers_on_both_wires() {
 
 #[tokio::test(start_paused = true)]
 async fn what_came_before_the_first_poll_is_served() {
-    let engine = Engine::spawn(params());
-    let mut broadcast = engine.subscribe_published();
-    let (mut bed, publisher) = open(engine, Wire::Vllm);
-    bed.request(0).await;
-    broadcast.next().await.expect("the batch is out");
-    let asked = bed.ask(0);
+    for wire in WIRES {
+        let engine = Engine::spawn(params());
+        let mut broadcast = engine.subscribe_published();
+        let (mut bed, publisher) = open(engine, wire);
+        bed.request(0).await;
+        broadcast.next().await.expect("the batch is out");
+        let first = first_seq(wire);
+        let asked = bed.ask(first);
 
-    let script = async move {
-        let page = asked.await.expect("an answered request");
-        assert_eq!(seqs(&page), [0, END]);
-        let live = bed.until(0).await;
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0], page[0][1..]);
-        assert_eq!(live[0][0], "kv");
-    };
-    drive(publisher, script).await;
+        let script = async move {
+            let page = asked.await.expect("an answered request");
+            assert_eq!(seqs(&page), [first, END]);
+            assert_eq!(page[0].len(), 4 - first as usize);
+            let live = bed.until(first).await;
+            assert_eq!(seqs(&live), (0..=first).collect::<Vec<_>>());
+            assert!(live.iter().all(|message| message[0] == "kv"));
+            let batch = &live[first as usize];
+            assert!(stores(batch, 0));
+            assert_eq!(&batch[1..], &page[0][page[0].len() - 2..]);
+            if wire == Wire::Sglang {
+                let clear = b"AllBlocksCleared";
+                assert!(live[0][2].windows(clear.len()).any(|at| at == clear));
+            } else {
+                assert_eq!(page[0][1], "kv");
+            }
+        };
+        drive(publisher, script).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

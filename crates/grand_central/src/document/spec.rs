@@ -645,8 +645,7 @@ pub struct PrioritySpec {
     pub values: BTreeMap<String, i32>,
     /// The priority of a request that states none: no listed value in its
     /// header, no number other than 0 from its host, and none under its
-    /// tenant. Also the cap of a tenant for which neither its entry nor
-    /// that of `"*"` writes a `max_priority`. Unwritten: 0.
+    /// tenant. Unwritten: 0.
     pub default: i32,
 }
 
@@ -1255,8 +1254,8 @@ impl Default for OverloadSpec {
     }
 }
 
-/// The standalone controller reads one switch for its default thresholds
-/// ([`AppliedSpec::overload_switch`]). A binding with no block says on.
+/// Binding-level `overload.enabled` summary; controllers and followers read the
+/// role-scoped [`AppliedSpec::overload_roles`] derived from it. A binding with no block says on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverloadSwitch {
@@ -3036,15 +3035,14 @@ pub struct TenantSpec {
     /// The tenant's cap: the engine cuts the priority that a request of
     /// the tenant asks to it, ahead of every match. A request may lower
     /// its priority freely, and is raised no higher than the cap. Absent:
-    /// that of the `"*"` entry, and with none there
-    /// `view.priority.default`.
+    /// that of the `"*"` entry, and with none there no cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_priority: Option<i32>,
     /// The priority of a request of the tenant that states none: no listed
     /// value in its header, and no number other than 0 from its host.
-    /// One written above the tenant's cap is refused. The cap is the first
-    /// that is written of three: the entry's `max_priority`, that of the
-    /// `"*"` entry, `view.priority.default`. An entry that writes none
+    /// One written above the tenant's cap is refused. The cap is the
+    /// entry's `max_priority`, or that of the `"*"` entry where absent;
+    /// with neither written there is no cap. An entry that writes none
     /// reads that of the `"*"` entry, which is cut to the entry's own cap
     /// and never refused by it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3052,14 +3050,12 @@ pub struct TenantSpec {
 }
 
 impl TenantSpec {
-    /// The tenant's cap: the first that is written of the entry's own
-    /// `max_priority`, that of `every_other`, the `"*"` entry, and
-    /// `default`, the default of `view.priority`. The one statement of the
-    /// rule: the check of a written `priority` and the engine's table both
-    /// read it.
-    pub(crate) fn cap(&self, every_other: &Self, default: i32) -> i32 {
-        let written = self.max_priority.or(every_other.max_priority);
-        written.unwrap_or(default)
+    /// The tenant's cap: the entry's own `max_priority`, or that of
+    /// `every_other`, the `"*"` entry; `None` where neither writes one.
+    /// The check of a written `priority` and the engine's table both read
+    /// this one rule.
+    pub(crate) fn cap(&self, every_other: &Self) -> Option<i32> {
+        self.max_priority.or(every_other.max_priority)
     }
 
     /// Whether the entry states a priority: its own, or its cap. An entry
