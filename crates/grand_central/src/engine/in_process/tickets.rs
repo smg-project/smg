@@ -3446,18 +3446,18 @@ impl Tickets {
                         }
                     }
                     if matches!(outcome, PutOut::Reopened(_)) {
-                        let next = {
-                            let mut file = self.file.lock();
-                            let prev = file.head_of(&adm, &model);
-                            file.wake(&adm, &model, room, room.entries().passes(), lent, now);
-                            file.arm_promoted_for(&adm, &model, prev, lent);
-                            let n = file.deferred_for(&adm, &model, room, lent, now);
-                            n.and_then(|n| {
+                        let mut file = self.file.lock();
+                        let prev = file.head_of(&adm, &model);
+                        file.wake(&adm, &model, room, room.entries().passes(), lent, now);
+                        file.arm_promoted_for(&adm, &model, prev, lent);
+                        let next = file
+                            .deferred_for(&adm, &model, room, lent, now)
+                            .and_then(|n| {
                                 file.claim_deferred_seek(n, lent, room, now).map(|s| (n, s))
-                            })
-                        };
-                        if let Some((next_id, next_seeker)) = next {
-                            (id, seeker) = (next_id, next_seeker);
+                            });
+                        drop(file);
+                        if let Some(next) = next {
+                            (id, seeker) = next;
                             continue;
                         }
                     }

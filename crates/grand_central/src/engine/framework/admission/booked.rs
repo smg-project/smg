@@ -368,8 +368,9 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
-    /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
-    /// restate to recheck on exit and retries if it already finished.
+    /// Checks `part` against `load` on a steady restate turn. Without `drift`, asks an in-flight
+    /// restate to recheck on exit, retrying if it already finished. With `drift`, answers `false`
+    /// and raises it to 1 for a member with room that restated, 2 for one still restating.
     #[inline(always)]
     fn takes(
         &self,

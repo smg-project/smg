@@ -1153,28 +1153,27 @@ impl LoadLimits {
         arrival: Option<(Part, u8)>,
         evict: bool,
     ) -> Result<Seen, u8> {
-        let (mut seen, mut drift) = ([None, None], 0);
+        let (mut seen, mut drift, mut failed) = ([None, None], 0_u8, false);
         for (pool, slot) in seen.iter_mut().enumerate() {
             let lacks = lacking & (1 << pool) != 0;
             if !lacks && untaken & (1 << pool) == 0 {
                 continue;
             }
-            let ([requests, tokens, left], on) = self.frees_on(listed, pool);
+            let ([r, t, l], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
-            let off = if evict {
-                (requests, tokens, left)
-            } else {
-                (0, 0, 0)
-            };
-            let on = on.filter(|_| requests != 0).ok_or(0_u8)?;
-            match self.reopens(&on.load, level, listed, off, asked) {
-                Ok(turn) => *slot = Some((Arc::downgrade(&on), turn)),
-                Err(0) => return Err(0),
-                Err(d) => drift = drift.max(d),
+            let off = if evict { (r, t, l) } else { (0, 0, 0) };
+            match on.filter(|_| r != 0) {
+                Some(on) => match self.reopens(&on.load, level, listed, off, asked) {
+                    Ok(turn) => *slot = Some((Arc::downgrade(&on), turn)),
+                    Err(0) => failed = true,
+                    Err(d) => drift = drift.max(d),
+                },
+                None if lacks => return Err(0),
+                None => failed = true,
             }
         }
-        (drift == 0).then_some(seen).ok_or(drift)
+        (drift == 0 && !failed).then_some(seen).ok_or(drift)
     }
 
     pub(crate) fn sought(&self, band: i32) -> (bool, bool) {
@@ -1226,8 +1225,7 @@ impl LoadLimits {
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
                 pools.fold((0, 0), |(m, dr), pool| {
                     let mut d = 0;
-                    let ok = self.taken_on(pool, (level, part), Some(&mut d));
-                    if ok {
+                    if self.taken_on(pool, (level, part), Some(&mut d)) {
                         (m, dr)
                     } else {
                         (m | 1 << pool, dr.max(d))
@@ -1236,25 +1234,26 @@ impl LoadLimits {
             })
         };
         let off_path = Cell::new(false);
-        let mut first = untaken();
-        for _ in 0..3 {
-            first = if first.1 == 1 { untaken() } else { break };
-        }
+        let first = (0..3).fold(untaken(), |f, _| if f.1 == 1 { untaken() } else { f });
         (first.1 != 0).then(|| off_path.set(true));
-        let first = first.0;
-        let free = RefCell::new(None);
+        let (free, unsure, more) = (RefCell::new(None), RefCell::new(None), Cell::new(false));
         let serves = |listed: &Arc<Listed>| {
-            let ask = |ev| self.gives(listed, (lacking, first), level, arrival, ev);
+            let ask = |ev| self.gives(listed, (lacking, first.0), level, arrival, ev);
             let res = ask(true);
-            matches!(res, Err(1..)).then(|| off_path.set(true));
-            if res.is_ok() && free.borrow().is_none() && ask(false).is_ok() {
+            let free_res = (res.is_ok() && free.borrow().is_none()).then(|| ask(false));
+            let drifted = matches!(res, Err(1..)) || matches!(free_res, Some(Err(1..)));
+            drifted.then(|| off_path.set(true));
+            if matches!(free_res, Some(Ok(_))) {
                 *free.borrow_mut() = Some(Arc::clone(listed));
+            } else if drifted && unsure.borrow().is_none() {
+                *unsure.borrow_mut() = Some(Arc::clone(listed));
+            } else if drifted {
+                more.set(true);
             }
             res.is_ok()
         };
         let deferred = Cell::new(false);
-        let armed_pools = Cell::new(0_u8);
-        let reopened = Cell::new(false);
+        let (armed_pools, reopened) = (Cell::new(0_u8), Cell::new(false));
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();
@@ -1286,11 +1285,11 @@ impl LoadLimits {
                 (ok && d == 2).then(|| off_path.set(true));
                 ok && d == 1
             };
-            let check_seen = |l: &Listed, seen: &Seen, pools: u8| {
+            let check = |seen: &Seen, pools: u8| {
                 let mut drift = 0_u8;
                 for pool in (0..2).filter(|p| pools & (1 << p) != 0) {
                     let (w, turn) = seen[pool].as_ref()?;
-                    let ([req, ..], on) = self.frees_on(l, pool);
+                    let ([req, ..], on) = self.frees_on(listed, pool);
                     let s = on.filter(|s| req != 0 && std::ptr::eq(Arc::as_ptr(s), w.as_ptr()))?;
                     let now = s.load.restating.load(SeqCst);
                     let d = self.restate_drift(&s.load, level, lacking & (1 << pool) != 0, now);
@@ -1299,8 +1298,9 @@ impl LoadLimits {
                 }
                 Some(drift)
             };
-            let mut hit = free.take();
-            for attempt in 0..4 {
+            let guards = || (listed.sent_on(0), listed.live_guards());
+            let (mut hit, mut backup) = (free.take(), unsure.take());
+            'attempt: for attempt in 0..4 {
                 if attempt > 0 {
                     (now_untaken, scan_drift) = untaken();
                     if !still_lacking() {
@@ -1320,7 +1320,8 @@ impl LoadLimits {
                     false
                 };
                 if scan_drift == 2 {
-                    for l in hit.as_deref().into_iter().chain(Some(listed)) {
+                    let cands = [hit.as_deref(), backup.as_deref(), Some(listed)];
+                    for l in cands.into_iter().flatten() {
                         if probe(l, false).is_ok() {
                             return reopen(l);
                         }
@@ -1331,46 +1332,41 @@ impl LoadLimits {
                     off_path.set(true);
                     return false;
                 }
-                if let Some(l) = hit.take() {
+                while let Some(l) = hit.take().or_else(|| backup.take()) {
                     match probe(&l, false) {
                         Ok(_) => return reopen(&l),
                         Err(0) if still_lacking() => {}
                         Err(d) if settle(d) => {
                             hit = Some(l);
-                            continue;
+                            continue 'attempt;
                         }
                         Err(_) => return false,
                     }
                 }
-                let guard_state = (listed.sent_on(0), listed.live_guards());
+                let guard_state = guards();
                 let seen = match probe(listed, true) {
                     Ok(seen) => seen,
                     Err(d) if settle(d) => continue,
                     Err(_) => return false,
                 };
-                let free_res = probe(listed, false);
-                if free_res.is_ok() {
+                let Err(f_drift) = probe(listed, false) else {
                     return reopen(listed);
-                }
+                };
                 // The last look can close a pool by panic, drop a worker, or overlap a restate.
-                let Some(d) = still_lacking()
-                    .then(|| check_seen(listed, &seen, pools))
-                    .flatten()
-                else {
+                let Some(d) = still_lacking().then(|| check(&seen, pools)).flatten() else {
                     return false;
                 };
-                let moved = matches!(free_res, Err(1..))
-                    || (pools & FIRST != 0
-                        && (listed.sent_on(0), listed.live_guards()) != guard_state);
-                let d = d.max(u8::from(moved));
-                if d == 2 {
-                    off_path.set(true);
-                    return false;
-                }
-                if d == 0 {
+                let d = d.max(u8::from(
+                    f_drift != 0 || (pools & FIRST != 0 && guards() != guard_state),
+                ));
+                if d == 0 && !more.get() {
                     off_path.set(false);
                     armed_pools.set(pools);
                     return true;
+                }
+                if d != 1 {
+                    off_path.set(true);
+                    return false;
                 }
             }
             still_lacking().then(|| off_path.set(true));

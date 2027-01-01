@@ -390,13 +390,11 @@ impl LoadLimits {
     }
 
     pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, preempt: u16, over: u64) {
+        if preempt == 0 {
+            return;
+        }
         let word = over & self.queue_rules;
-        let levels = if preempt == 0 {
-            0
-        } else {
-            self.hold.entries.levels()
-        };
-        let done = (0..levels)
+        let done = (0..self.hold.entries.levels())
             .filter(|&level| preempt & (1 << level) != 0 && has_room(word, level))
             .fold(0_u16, |bits, level| bits | (1 << level));
         if done != 0 {
