@@ -111,6 +111,7 @@ def _mock_cuda_platform(
         pkg = types.ModuleType("vllm")
         pkg.__path__ = []
         monkeypatch.setitem(sys.modules, "vllm", pkg)
+    monkeypatch.setattr(sys.modules["vllm"], "platforms", plat_mod, raising=False)
     monkeypatch.setitem(sys.modules, "vllm.platforms", plat_mod)
 
 
@@ -143,6 +144,7 @@ def _mock_runner_resolver(monkeypatch, resolver):
 def _reset_logged(monkeypatch):
     monkeypatch.setattr(start_defaults, "_logged", set())
     monkeypatch.delenv(START_DEFAULTS_ENV, raising=False)
+    _mock_cuda_platform(monkeypatch)
     _mock_runner_resolver(monkeypatch, lambda _args: "generate")
 
 
@@ -391,6 +393,18 @@ def test_none_default_uses_platform_inference_and_never_raises(monkeypatch):
         {"compilation_config": '{"cudagraph_mode": "NONE"}'},
         {"cudagraph_mode": "NONE"},
         {"cudagraph_mode": _CUDAGraphMode.NONE},
+        {
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "compilation_config": _CompilationConfig(cudagraph_mode="NONE"),
+        },
+        {
+            "cudagraph_mode": _CUDAGraphMode.FULL_AND_PIECEWISE,
+            "compilation_config": _CompilationConfig(cudagraph_mode=_CUDAGraphMode.NONE),
+        },
+        {
+            "cudagraph_mode": "NONE",
+            "compilation_config": _CompilationConfig(cudagraph_mode="FULL_AND_PIECEWISE"),
+        },
         {"pipeline_parallel_size": 2},
         {"runner": "pooling"},
         {"task": "embed"},
@@ -778,7 +792,10 @@ def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch):
     assert worker.max_num_seqs is None
     assert grpc_leader.max_num_seqs is None
 
-    # Multi-node DP (no --nnodes): leader and --headless worker both stay uncapped under auto.
+    # Multi-node DP (no --nnodes), including API-only head (--data-parallel-size-local 0).
+    dp_api_head = _serve_parser(parser_class).parse_args(
+        ["--grpc", "m", "-dp", "16", "--data-parallel-size-local", "0"]
+    )
     dp_leader = _serve_parser(parser_class).parse_args(
         ["--grpc", "m", "-dp", "16", "--data-parallel-size-local", "8"]
     )
@@ -794,6 +811,8 @@ def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch):
             "8",
         ]
     )
+    assert dp_api_head.max_num_seqs is None
+    assert dp_api_head.max_cudagraph_capture_size is None
     assert dp_leader.max_num_seqs is None
     assert dp_worker.max_num_seqs is None
 
@@ -889,3 +908,114 @@ def test_plugin_sentinel_restores_caller_namespace_on_parse_exit(parser_class):
     with pytest.raises(SystemExit):
         parser.parse_known_args(["--grpc", "--max-num-seqs", "notanint"], namespace=none_ns)
     assert none_ns.max_num_seqs is None
+
+
+def test_platform_import_oserror_does_not_abort_and_logs_warning(parser_class, monkeypatch, caplog):
+    class _BrokenPlatforms(types.ModuleType):
+        def __getattr__(self, name):
+            if name == "current_platform":
+                raise OSError("libcuda.so missing")
+            raise AttributeError(name)
+
+    monkeypatch.setitem(sys.modules, "vllm.platforms", _BrokenPlatforms("vllm.platforms"))
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert detect_engine_default_max_num_seqs() is None
+        parsed = _serve_parser(parser_class, seq_default=1024).parse_args(["--grpc", "m"])
+        ns_none = _ns(max_num_seqs=None, tensor_parallel_size=1)
+        assert apply_start_defaults(ns_none, environ={}) == {}
+    assert parsed.max_num_seqs == 1024
+    assert ns_none.max_num_seqs is None
+    assert any("libcuda.so missing" in r.getMessage() for r in caplog.records)
+
+
+def test_missing_or_non_cuda_platform_does_not_cap_concrete_default(monkeypatch, caplog):
+    monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
+    pkg = types.ModuleType("vllm")
+    pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "vllm", pkg)
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        unknown = _ns(max_num_seqs=1024, tensor_parallel_size=1)
+        assert apply_start_defaults(unknown, environ={}) == {}
+    assert unknown.max_num_seqs == 1024
+    assert any("probe failed" in r.getMessage() for r in caplog.records)
+
+    _mock_cuda_platform(monkeypatch, is_cuda=False)
+    non_cuda = _ns(max_num_seqs=1024, tensor_parallel_size=1)
+    assert apply_start_defaults(non_cuda, environ={}) == {}
+    assert non_cuda.max_num_seqs == 1024
+
+
+def test_plugin_opted_in_multinode_rejects_indeterminate_probes(parser_class, monkeypatch, capsys):
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    flags = ["m", "-tp", "16", "--nnodes", "2"]
+
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    leader = _serve_parser(parser_class, seq_default=1024).parse_args(
+        ["--grpc", *flags, "--node-rank", "0"]
+    )
+    assert leader.max_num_seqs == 256
+
+    # Worker-only capability failure must exit 2 instead of leaving 1024 while leader uses 256.
+    _mock_cuda_platform(
+        monkeypatch, memory=80 * GIB, capability=RuntimeError("cc-err"), capability_family_100=False
+    )
+    with pytest.raises(SystemExit) as exc:
+        _serve_parser(parser_class, seq_default=1024).parse_args(
+            [*flags, "--node-rank", "1", "--headless"]
+        )
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "cc-err" in err
+    assert "--max-num-seqs" in err
+    assert START_DEFAULTS_ENV in err
+
+    # Worker where is_device_capability_family returns False because capability is None.
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=None, capability_family_100=False)
+    sys.modules["vllm.platforms"].current_platform.is_device_capability_family = lambda _f: False
+    with pytest.raises(SystemExit) as exc_none_cc:
+        _serve_parser(parser_class, seq_default=1024).parse_args(
+            [*flags, "--node-rank", "1", "--headless"]
+        )
+    assert exc_none_cc.value.code == 2
+    assert "--max-num-seqs" in capsys.readouterr().err
+
+    # Worker memory failure with seq_default=None also fails fast.
+    _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
+    with pytest.raises(SystemExit) as exc_mem:
+        _serve_parser(parser_class, seq_default=None).parse_args(
+            [*flags, "--node-rank", "1", "--headless"]
+        )
+    assert exc_mem.value.code == 2
+    assert "nvml" in capsys.readouterr().err
+
+    # Worker runner probe failure with --runner auto also fails fast.
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    _mock_runner_resolver(monkeypatch, lambda _args: RuntimeError("hf-offline"))
+    with pytest.raises(SystemExit) as exc_run:
+        _serve_parser(parser_class, seq_default=1024).parse_args(
+            [*flags, "--node-rank", "1", "--headless"]
+        )
+    assert exc_run.value.code == 2
+    assert "hf-offline" in capsys.readouterr().err
+
+    # Worker with missing vllm.platforms also fails fast.
+    monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
+    with pytest.raises(SystemExit) as exc_imp:
+        _serve_parser(parser_class, seq_default=1024).parse_args(
+            [*flags, "--node-rank", "1", "--headless"]
+        )
+    assert exc_imp.value.code == 2
+    assert "--max-num-seqs" in capsys.readouterr().err
+
+    # Explicit shared --max-num-seqs bypasses probing and succeeds on the failing worker.
+    explicit = _serve_parser(parser_class, seq_default=1024).parse_args(
+        [*flags, "--node-rank", "1", "--headless", "--max-num-seqs", "256"]
+    )
+    assert explicit.max_num_seqs == 256
+
+    # Default auto mode leaves multi-node launches untouched without probing.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "auto")
+    auto_worker = _serve_parser(parser_class, seq_default=1024).parse_args(
+        [*flags, "--node-rank", "1", "--headless"]
+    )
+    assert auto_worker.max_num_seqs == 1024

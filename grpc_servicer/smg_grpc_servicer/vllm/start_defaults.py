@@ -24,10 +24,10 @@ def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
     raise ServicerConfigError(f"{START_DEFAULTS_ENV}={raw!r}: expected auto, on, off, or engine")
 
 
-def _pi(val: Any, attr: str | None = None) -> int | None:
+def _pi(val: Any, attr: str | None = None, zero: bool = False) -> int | None:
     with suppress(TypeError, ValueError):
         v: Any = val if attr is None else getattr(val, attr, None)
-        return n if not isinstance(v, bool) and (n := int(v)) > 0 else None
+        return n if not isinstance(v, bool) and (n := int(v)) >= (0 if zero else 1) else None
     return None
 
 
@@ -41,29 +41,39 @@ def _attr(parsed: Any, attr: str, key: str | None = None) -> str:
     return "" if o is None or isinstance(v, bool) or isinstance(o, bool) else str(o).strip().lower()
 
 
-def detect_engine_default_max_num_seqs(*, _sm10x: bool = False) -> Any:
-    p: Any = None
-    with suppress(ImportError):
-        from vllm.platforms import current_platform as p
-    try:
-        if p is None or not p.is_cuda():
-            return False if _sm10x else None
-        if _sm10x:
-            if callable(fam := getattr(p, "is_device_capability_family", None)):
-                return bool(fam(100))
+def _probe_platform(res: int | None, *, check_sm10x: bool = True) -> int | None:
+    from vllm.platforms import current_platform as p
+
+    if not p.is_cuda():
+        return None
+    if check_sm10x:
+        if callable(fam := getattr(p, "is_device_capability_family", None)):
+            if fam(100):
+                return None
+            if callable(gc := getattr(p, "get_device_capability", None)) and gc() is None:
+                raise ValueError("unusable CUDA device capability")
+        else:
             cc = p.get_device_capability()
-            return int(cc.major if hasattr(cc, "major") else cc[0]) == 10
-        if not (mem := _pi(p.get_device_total_memory())):
-            raise ValueError("unusable CUDA device memory")
-        if mem >= 160 * 1024**3 or mem < 70 * 1024**3:
-            return 1024 if mem >= 160 * 1024**3 else 256
-        if not isinstance(name := p.get_device_name(), str) or not name.strip():
-            raise ValueError(f"unusable CUDA device name {name!r}")
-        return 256 if "a100" in name.lower() else 1024
+            if int(cc.major if hasattr(cc, "major") else cc[0]) == 10:
+                return None
+    if res is not None:
+        return res
+    if not (mem := _pi(p.get_device_total_memory())):
+        raise ValueError("unusable CUDA device memory")
+    if mem >= 160 * 1024**3 or mem < 70 * 1024**3:
+        return 1024 if mem >= 160 * 1024**3 else 256
+    if not isinstance(name := p.get_device_name(), str) or not name.strip():
+        raise ValueError(f"unusable CUDA device name {name!r}")
+    return 256 if "a100" in name.lower() else 1024
+
+
+def detect_engine_default_max_num_seqs() -> int | None:
+    try:
+        return _probe_platform(None, check_sm10x=False)
     except Exception as exc:
         attach_vllm_logging()
         logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
-        return True if _sm10x else None
+        return None
 
 
 def default_max_num_seqs_cap(parsed: Any) -> int:
@@ -82,9 +92,11 @@ def apply_start_defaults(
     if not start_defaults_enabled(env) or cur is _MISSING or isinstance(cur, bool) or explicit:
         return {}
     auto = (env.get(START_DEFAULTS_ENV) or "").strip().lower() in ("", "auto")
-    dp, d = _pi(parsed, "data_parallel_size") or 1, _pi(parsed, "data_parallel_size_local")
-    multi = getattr(parsed, "headless", False) or (_pi(parsed, "nnodes") or 1) > 1 or (d or dp) < dp
-    if auto and (multi or _pi(parsed, "node_rank") or _pi(parsed, "data_parallel_start_rank")):
+    dp, d = _pi(parsed, "data_parallel_size") or 1, _pi(parsed, "data_parallel_size_local", True)
+    multi = getattr(parsed, "headless", False) or (_pi(parsed, "nnodes") or 1) > 1
+    multi = multi or bool(_pi(parsed, "node_rank") or _pi(parsed, "data_parallel_start_rank"))
+    multi = multi or (d is not None and d < dp)
+    if auto and multi:
         return {}
     for a in argv or ():
         if a == "--":
@@ -95,26 +107,33 @@ def apply_start_defaults(
     cap_raw = _attr(parsed, k := "max_cudagraph_capture_size") or _attr(parsed, cc, k)
     r, t, c = _attr(parsed, "runner"), _attr(parsed, "task"), _attr(parsed, "convert")
     bad = getattr(parsed, "enforce_eager", False) or getattr(parsed, "speculative_config", None)
-    bad = bad or (_attr(parsed, m) or _attr(parsed, cc, m)) in ("0", "none")
+    bad = bad or _attr(parsed, m) in ("0", "none") or _attr(parsed, cc, m) in ("0", "none")
     bad = bad or (cap_raw and not _pi(cap_raw)) or (_pi(parsed, "pipeline_parallel_size") or 1) != 1
     bad = bad or (_pi(parsed, "max_num_batched_tokens") or cap + 1) <= cap
     bad = bad or c not in ("", "auto", "none") or bool({r, t} - {"", "auto", "generate"})
     bad = bad or _attr(parsed, "kv_transfer_config", "kv_role") == "kv_producer"
     bad = bad or _attr(parsed, "ec_transfer_config", "ec_role") == "ec_producer"
-    res = None if bad else (_pi(cur) if cur is not None else detect_engine_default_max_num_seqs())
-    if not res or res <= cap or detect_engine_default_max_num_seqs(_sm10x=True):
+    res = _pi(cur) if cur is not None else None
+    if bad or (cur is not None and (not res or res <= cap)):
         return {}
-    if not (rt := _attr(parsed, "runner_type") or (r if r == "generate" else "")):
-        try:
+    try:
+        if not (res := _probe_platform(res)) or res <= cap:
+            return {}
+        if not (rt := _attr(parsed, "runner_type") or (r if r == "generate" else "")):
             from vllm.engine.arg_utils import AsyncEngineArgs
 
             ns = argparse.Namespace(**vars(parsed))
             ns.model = getattr(ns, "model_tag", None) or getattr(ns, "model", None)
-            rt = _attr(AsyncEngineArgs.from_cli_args(ns).create_model_config(), "runner_type")
-        except Exception as exc:
-            if not isinstance(exc, ImportError):
-                attach_vllm_logging()
-                logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
+            cfg = AsyncEngineArgs.from_cli_args(ns).create_model_config()
+            if not (rt := _attr(cfg, "runner_type")):
+                raise ValueError("unusable runner_type")
+    except Exception as exc:
+        if multi:
+            msg = f"Multi-node start default probe failed ({exc}); pass shared {_FLAG} on every pod"
+            raise ServicerConfigError(f"{msg} or set {START_DEFAULTS_ENV}=off") from exc
+        attach_vllm_logging()
+        logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
+        return {}
     if rt != "generate":
         return {}
     try:
