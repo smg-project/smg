@@ -2110,8 +2110,8 @@ async fn execute_parallel_pd(
         Box::pin(async move {
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
-            let mut stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
-            prefill_shm.disarm();
+            let mut stream =
+                cool_down_stream(prefill_shm.guard(sent).await, prefill_cooled.as_ref())?;
             if let Some(tx) = prepared_prefill {
                 relay_prefill_layout(stream.next(), tx).await?;
             }
@@ -2198,9 +2198,7 @@ async fn execute_parallel_pd(
         }
         let count = decode_count.unwrap_or_default();
         let sent = decode_client.generate_with_cache_session(decode_request, None, count);
-        let stream = cool_down_stream(sent.await, decode_cooled.as_ref())?;
-        decode_shm.disarm();
-        Ok(stream)
+        cool_down_stream(decode_shm.guard(sent).await, decode_cooled.as_ref())
     });
 
     let handoff_to = bound.as_ref().and(prefill_worker);
@@ -2744,11 +2742,14 @@ impl Retirement {
     }
 }
 
+pub(crate) const RETIRE_DISPATCH_MAX_WAIT: Duration = Duration::from_secs(30);
+
 /// Dropping the abandoned side's stream as soon as it arrives is the only thing that releases its
-/// engine-side room early.
+/// engine-side room early; a stalled dispatch is cancelled after [`RETIRE_DISPATCH_MAX_WAIT`] so
+/// neither the task nor any SHM guard it carries can pin resources forever.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the abandoned PD side is retired off the request path; its dispatch is bounded by the engine's own deadline"
+    reason = "the abandoned PD side is retired off the request path and bounded by RETIRE_DISPATCH_MAX_WAIT"
 )]
 pub(crate) fn retire_pd_side(
     side: PdSide,
@@ -2758,7 +2759,17 @@ pub(crate) fn retire_pd_side(
     retirement: Retirement,
 ) {
     tokio::spawn(async move {
-        let result = dispatch.await;
+        let outcome = tokio::time::timeout(RETIRE_DISPATCH_MAX_WAIT, dispatch).await;
+        let Ok(result) = outcome else {
+            warn!(
+                side = side.name(),
+                worker = worker.redacted_url(),
+                cause = retirement.cause(),
+                bound_ms = u64::try_from(RETIRE_DISPATCH_MAX_WAIT.as_millis()).unwrap_or(u64::MAX),
+                "Abandoned PD side dispatch did not settle within its retirement bound; cancelling"
+            );
+            return;
+        };
         if let (Some(charges), Some(status)) = (
             retirement.charges(),
             result.breaker_status().filter(|_| result.is_err()),
@@ -3553,6 +3564,347 @@ pub(crate) mod tests {
             !decode.circuit_breaker_can_execute(),
             "the retired side's late failure was charged once: the next request's opens the breaker"
         );
+    }
+
+    #[tokio::test]
+    async fn retire_pd_side_bounds_stalled_queued_dispatch_and_cancels_send_before_shm_cleanup() {
+        use std::{
+            path::{Path, PathBuf},
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            task::{Context, Poll},
+        };
+
+        use smg_grpc_client::{
+            common_proto as common,
+            vllm_proto::{
+                self,
+                generate_response::Response as VllmResponse,
+                tensor_data::Payload,
+                vllm_engine_server::{VllmEngine, VllmEngineServer},
+            },
+        };
+        use tokio::sync::Notify;
+        use tonic::{
+            transport::Server, Request as TonicRequest, Response as TonicResponse, Status,
+        };
+
+        use crate::routers::grpc::{
+            client::GrpcClient,
+            proto_wrapper::{mm_shm_dev_writable, write_tokenspeed_shm_with},
+            test_engine::serve_on_loopback,
+        };
+
+        type GenStream =
+            Pin<Box<dyn Stream<Item = Result<vllm_proto::GenerateResponse, Status>> + Send>>;
+        type KvStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
+        type TokStream =
+            Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
+
+        #[derive(Clone)]
+        struct SingleSlotVllmStub {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            hits: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl VllmEngine for SingleSlotVllmStub {
+            type GenerateStream = GenStream;
+            type SubscribeKvEventsStream = KvStream;
+            type GetTokenizerStream = TokStream;
+
+            async fn generate(
+                &self,
+                _: TonicRequest<vllm_proto::GenerateRequest>,
+            ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                let done = vllm_proto::GenerateResponse {
+                    response: Some(VllmResponse::Complete(vllm_proto::GenerateComplete {
+                        output_ids: vec![7],
+                        finish_reason: "stop".to_owned(),
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        ..Default::default()
+                    })),
+                };
+                Ok(TonicResponse::new(Box::pin(futures::stream::iter([Ok(
+                    done,
+                )]))))
+            }
+
+            async fn embed(
+                &self,
+                _: TonicRequest<vllm_proto::EmbedRequest>,
+            ) -> Result<TonicResponse<vllm_proto::EmbedResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn health_check(
+                &self,
+                _: TonicRequest<vllm_proto::HealthCheckRequest>,
+            ) -> Result<TonicResponse<vllm_proto::HealthCheckResponse>, Status> {
+                Ok(TonicResponse::new(vllm_proto::HealthCheckResponse {
+                    healthy: true,
+                    message: "ok".to_owned(),
+                }))
+            }
+
+            async fn abort(
+                &self,
+                _: TonicRequest<vllm_proto::AbortRequest>,
+            ) -> Result<TonicResponse<vllm_proto::AbortResponse>, Status> {
+                Ok(TonicResponse::new(vllm_proto::AbortResponse {}))
+            }
+
+            async fn flush_cache(
+                &self,
+                _: TonicRequest<common::FlushCacheRequest>,
+            ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn start_profile(
+                &self,
+                _: TonicRequest<common::StartProfileRequest>,
+            ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn stop_profile(
+                &self,
+                _: TonicRequest<common::StopProfileRequest>,
+            ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn get_model_info(
+                &self,
+                _: TonicRequest<vllm_proto::GetModelInfoRequest>,
+            ) -> Result<TonicResponse<vllm_proto::GetModelInfoResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn get_server_info(
+                &self,
+                _: TonicRequest<vllm_proto::GetServerInfoRequest>,
+            ) -> Result<TonicResponse<vllm_proto::GetServerInfoResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn get_loads(
+                &self,
+                _: TonicRequest<vllm_proto::GetLoadsRequest>,
+            ) -> Result<TonicResponse<vllm_proto::GetLoadsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn get_tokenizer(
+                &self,
+                _: TonicRequest<common::GetTokenizerRequest>,
+            ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn subscribe_kv_events(
+                &self,
+                _: TonicRequest<common::SubscribeKvEventsRequest>,
+            ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        struct CleanupOnPanic(Option<PathBuf>);
+        impl Drop for CleanupOnPanic {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        struct PendingSendDropOrder {
+            shm_path: PathBuf,
+            dropped: Arc<AtomicBool>,
+            saw_shm_on_drop: Arc<AtomicBool>,
+        }
+
+        impl Future for PendingSendDropOrder {
+            type Output = StreamResult;
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        impl Drop for PendingSendDropOrder {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                self.saw_shm_on_drop
+                    .store(self.shm_path.exists(), Ordering::SeqCst);
+            }
+        }
+
+        if !mm_shm_dev_writable() {
+            return;
+        }
+
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode:30009")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+
+        let vllm_req_with_shm = |id: &str, handle: Option<common::ShmHandle>| {
+            ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
+                request_id: id.to_owned(),
+                mm_inputs: handle.map(|h| vllm_proto::MultimodalInputs {
+                    pixel_values: Some(vllm_proto::TensorData {
+                        payload: Some(Payload::Shm(h)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stub = SingleSlotVllmStub {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            hits: Arc::clone(&hits),
+        };
+        let (addr, server) = serve_on_loopback(
+            Server::builder()
+                .max_concurrent_streams(1)
+                .add_service(VllmEngineServer::new(stub)),
+        )
+        .await;
+        let url = format!("http://{addr}");
+        let mut blocker_client = GrpcClient::connect(&url, "vllm")
+            .await
+            .expect("connect blocker client");
+        let mut queued_client = blocker_client.clone();
+
+        let blocker_req = vllm_req_with_shm("blocker", None);
+        #[expect(clippy::disallowed_methods, reason = "test-only HTTP/2 slot occupier")]
+        let blocker_task = tokio::spawn(async move { blocker_client.generate(blocker_req).await });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("blocker RPC occupied the single HTTP/2 stream slot");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let handle1 = write_tokenspeed_shm_with(4, |b| {
+            b.copy_from_slice(&[5, 6, 7, 8]);
+            Ok(())
+        })
+        .expect("stage queued /dev/shm");
+        let shm_path1 = Path::new("/dev/shm").join(&handle1.name);
+        let mut panic_guard1 = CleanupOnPanic(Some(shm_path1.clone()));
+        let queued_req = vllm_req_with_shm("queued-decode", Some(handle1));
+        let shm_guard1 = ShmCleanupGuard::collect(std::iter::once(&queued_req));
+        let send_shm1 = shm_guard1.track_send(&queued_req);
+
+        tokio::time::pause();
+
+        let dispatch1: SideDispatch =
+            Box::pin(send_shm1.guard(async move { queued_client.generate(queued_req).await }));
+        retire_pd_side(
+            PdSide::Decode,
+            "grpc",
+            Arc::clone(&decode),
+            dispatch1,
+            Retirement::HandoffSilent,
+        );
+        drop(shm_guard1);
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            shm_path1.exists(),
+            "retired dispatch holds /dev/shm until retirement settles or times out"
+        );
+
+        tokio::time::advance(RETIRE_DISPATCH_MAX_WAIT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !shm_path1.exists(),
+            "stalled queued retired dispatch must cancel and reclaim /dev/shm within bound"
+        );
+        panic_guard1.0 = None;
+
+        tokio::time::resume();
+        release.notify_one();
+        let blocker_stream = tokio::time::timeout(Duration::from_secs(5), blocker_task)
+            .await
+            .expect("blocker task joined")
+            .expect("blocker task did not panic")
+            .expect("live HTTP/2 connection still completes blocker RPC");
+        drop(blocker_stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "cancelled queued RPC must never be transmitted after the stream slot reopens"
+        );
+        server.abort();
+
+        tokio::time::pause();
+        let handle2 = write_tokenspeed_shm_with(4, |b| {
+            b.copy_from_slice(&[1, 3, 5, 7]);
+            Ok(())
+        })
+        .expect("stage drop-order /dev/shm");
+        let shm_path2 = Path::new("/dev/shm").join(&handle2.name);
+        let mut panic_guard2 = CleanupOnPanic(Some(shm_path2.clone()));
+        let order_req = vllm_req_with_shm("drop-order", Some(handle2));
+        let shm_guard2 = ShmCleanupGuard::collect(std::iter::once(&order_req));
+        let send_shm2 = shm_guard2.track_send(&order_req);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let saw_shm_on_drop = Arc::new(AtomicBool::new(false));
+        let drop_check = PendingSendDropOrder {
+            shm_path: shm_path2.clone(),
+            dropped: Arc::clone(&dropped),
+            saw_shm_on_drop: Arc::clone(&saw_shm_on_drop),
+        };
+        let dispatch2: SideDispatch = Box::pin(send_shm2.guard(drop_check));
+        retire_pd_side(
+            PdSide::Decode,
+            "grpc",
+            Arc::clone(&decode),
+            dispatch2,
+            Retirement::HandoffSilent,
+        );
+        drop(shm_guard2);
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(RETIRE_DISPATCH_MAX_WAIT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "pending send must be dropped"
+        );
+        assert!(
+            saw_shm_on_drop.load(Ordering::SeqCst),
+            "outstanding send must be cancelled before ShmSendGuard unlinks /dev/shm"
+        );
+        assert!(
+            !shm_path2.exists(),
+            "/dev/shm must be unlinked once the cancelled send releases ShmSendGuard"
+        );
+        panic_guard2.0 = None;
     }
 
     fn tokenspeed_request(n: u32, seed: Option<u64>) -> ProtoGenerateRequest {

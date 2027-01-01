@@ -5522,6 +5522,7 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
         reject_immediately: bool,
         release: Arc<Notify>,
         done: Arc<Notify>,
+        aborted: Arc<Notify>,
         hits: Arc<AtomicUsize>,
         shm_bytes_read: Arc<Mutex<Vec<Vec<u8>>>>,
     }
@@ -5564,6 +5565,7 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
                     return Err(Status::unavailable("prefill failed after retirement"));
                 }
                 PrefillBehavior::QueuedUnreadOkStream => {
+                    self.release.notified().await;
                     self.done.notify_one();
                 }
             }
@@ -5585,6 +5587,7 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
             &self,
             _: TonicRequest<ts::AbortRequest>,
         ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            self.aborted.notify_one();
             Ok(TonicResponse::new(ts::AbortResponse {
                 success: true,
                 message: String::new(),
@@ -5735,11 +5738,13 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
     ] {
         let release = Arc::new(Notify::new());
         let done = Arc::new(Notify::new());
+        let aborted = Arc::new(Notify::new());
         let prefill_stub = ShmTokenSpeedStub {
             behavior,
             reject_immediately: false,
             release: Arc::clone(&release),
             done: Arc::clone(&done),
+            aborted: Arc::clone(&aborted),
             hits: Arc::new(AtomicUsize::new(0)),
             shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
         };
@@ -5748,6 +5753,7 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
             reject_immediately: true,
             release: Arc::new(Notify::new()),
             done: Arc::new(Notify::new()),
+            aborted: Arc::new(Notify::new()),
             hits: Arc::new(AtomicUsize::new(0)),
             shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
         };
@@ -5858,7 +5864,9 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
                 tokio::time::timeout(Duration::from_secs(5), done.notified())
                     .await
                     .expect("retired prefill completed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::timeout(Duration::from_secs(5), aborted.notified())
+                    .await
+                    .expect("retire_pd_side aborted retired prefill stream");
                 assert_eq!(
                     *prefill_stub
                         .shm_bytes_read
@@ -5889,10 +5897,13 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
                 );
             }
             PrefillBehavior::QueuedUnreadOkStream => {
+                release.notify_one();
                 tokio::time::timeout(Duration::from_secs(5), done.notified())
                     .await
-                    .expect("prefill returned ok stream");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                    .expect("retired prefill returned ok stream");
+                tokio::time::timeout(Duration::from_secs(5), aborted.notified())
+                    .await
+                    .expect("retire_pd_side aborted late unread prefill stream");
                 assert!(
                     shm_path.exists(),
                     "{label}: gateway must not unlink /dev/shm after prefill accepted RPC"
@@ -5906,6 +5917,237 @@ async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired
             }
         }
         panic_guard.0 = None;
+    }
+}
+
+#[tokio::test]
+async fn vllm_sequential_pd_bare_http_503_prefill_reclaims_shm() {
+    use std::{
+        convert::Infallible,
+        path::{Path, PathBuf},
+    };
+
+    use axum::http::StatusCode;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::{server::conn::http2, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use openai_protocol::worker::WorkerStatus;
+    use serde_json::json;
+    use smg_grpc_client::common_proto as common;
+    use smg_worker::identity::basic::NIXL_CONNECTOR;
+    use tokio::net::TcpListener;
+    use vllm_proto::tensor_data::Payload;
+
+    use crate::routers::{
+        common::placement::tests::{engine_registry, stock_engine_on},
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            proto_wrapper::{mm_shm_dev_writable, write_tokenspeed_shm_with, ProtoGenerateRequest},
+            regular::symphony::template::Templates,
+            utils,
+        },
+    };
+
+    const MODEL: &str = "vllm-pd-bare-http-503-shm-model";
+
+    struct AttachVllmShmStage {
+        inner: Box<dyn BuildStage>,
+        handle: common::ShmHandle,
+    }
+
+    #[async_trait::async_trait]
+    impl BuildStage for AttachVllmShmStage {
+        async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+            let mut build = self.inner.build(ctx).await?;
+            for req in build.plan.generate_requests_mut() {
+                if let ProtoGenerateRequest::Vllm(vllm_req) = req {
+                    vllm_req.mm_inputs = Some(vllm_proto::MultimodalInputs {
+                        pixel_values: Some(vllm_proto::TensorData {
+                            payload: Some(Payload::Shm(self.handle.clone())),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok(build)
+        }
+
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn signature(&self) -> String {
+            self.inner.signature()
+        }
+    }
+
+    struct CleanupOnPanic(Option<PathBuf>);
+    impl Drop for CleanupOnPanic {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    if !mm_shm_dev_writable() {
+        return;
+    }
+
+    for (label, body_bytes) in [
+        ("bare HTTP 503 empty body", Bytes::new()),
+        (
+            "bare HTTP 503 plain text body",
+            Bytes::from_static(b"503 Service Unavailable"),
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy listener");
+        let prefill_port = listener.local_addr().expect("proxy addr").port();
+        #[expect(clippy::disallowed_methods, reason = "test-only bare HTTP 503 proxy")]
+        let proxy = tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                let body_bytes = body_bytes.clone();
+                #[expect(clippy::disallowed_methods, reason = "test-only HTTP/2 connection")]
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: http::Request<hyper::body::Incoming>| {
+                        let body = Full::new(body_bytes.clone());
+                        async move {
+                            Ok::<_, Infallible>(
+                                http::Response::builder()
+                                    .status(503)
+                                    .header("content-type", "text/plain")
+                                    .body(body)
+                                    .expect("503 response"),
+                            )
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(io), svc)
+                        .await;
+                });
+            }
+        });
+
+        let decode_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind unused decode port");
+        let decode_port = decode_listener.local_addr().expect("decode addr").port();
+
+        let make_worker =
+            |port: u16, role: WorkerType, connector: Option<&str>| -> Arc<dyn Worker> {
+                let mut b = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .bootstrap_port(Some(8998))
+                    .model(ModelCard::new(MODEL))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    });
+                if let Some(c) = connector {
+                    b = b.kv_connector(c);
+                }
+                let w = b.build();
+                w.set_status(WorkerStatus::Ready);
+                Arc::new(w)
+            };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(make_worker(
+            prefill_port,
+            WorkerType::Prefill,
+            Some(NIXL_CONNECTOR),
+        ));
+        registry.register(make_worker(decode_port, WorkerType::Decode, None));
+
+        let handle = write_tokenspeed_shm_with(4, |bytes| {
+            bytes.copy_from_slice(&[4, 3, 2, 1]);
+            Ok(())
+        })
+        .expect("stage /dev/shm segment");
+        let shm_path = Path::new("/dev/shm").join(&handle.name);
+        let mut panic_guard = CleanupOnPanic(Some(shm_path.clone()));
+        assert!(shm_path.exists(), "{label}: segment staged");
+
+        let policies = Arc::new(engine_registry());
+        stock_engine_on(&policies, "round_robin");
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let mut pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("sequential PD completion pipeline");
+        let mut stages = Arc::into_inner(pipeline.stages).expect("unique stages");
+        stages.request_building = Box::new(AttachVllmShmStage {
+            inner: stages.request_building,
+            handle,
+        });
+        pipeline.stages = Arc::new(stages);
+
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        let tokenizer = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        tokenizer_registry
+            .load("tok", MODEL, "test", || async move { Ok(tokenizer) })
+            .await
+            .expect("load mock tokenizer");
+        let components = Arc::new(SharedComponents {
+            templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+            tokenizer_registry,
+            worker_registry: Arc::clone(&registry),
+            parser_resolver: utils::ParserResolver::disabled(),
+            multimodal: None,
+            tokenizer_autoload: true,
+            tokenizer_load_failures: Arc::default(),
+        });
+
+        let request: Arc<CompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL,
+                "prompt": "hello world",
+                "max_tokens": 4,
+                "n": 1,
+                "stream": false,
+            }))
+            .expect("valid completion request"),
+        );
+        let retry = RetryConfig {
+            max_retries: 1,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        };
+        let response = pipeline
+            .execute_completion(
+                request,
+                None,
+                MODEL.to_owned(),
+                components,
+                None,
+                None,
+                Some(&retry),
+            )
+            .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label}"
+        );
+        assert!(
+            !shm_path.exists(),
+            "{label}: unread /dev/shm segment must be reclaimed on bare HTTP 503 prefill rejection"
+        );
+        panic_guard.0 = None;
+        proxy.abort();
+        drop(decode_listener);
     }
 }
 

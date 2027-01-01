@@ -705,9 +705,7 @@ pub(crate) async fn execute_sequential_pd(
             let prefill_cooled = workers.prefill_worker().cloned();
             async move {
                 let sent = client.generate_with_cache_session(prefill_request, None, count);
-                let stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
-                prefill_shm.disarm();
-                Ok(stream)
+                cool_down_stream(prefill_shm.guard(sent).await, prefill_cooled.as_ref())
             }
         }),
         prefill_guard,
@@ -1164,14 +1162,8 @@ async fn sequential_decode_side(
     let decode_stream = dispatch_decode_within(
         decode_bound,
         Box::pin(async move {
-            let stream = cool_down_stream(
-                decode_client
-                    .generate_with_cache_session(decode_request, None, count)
-                    .await,
-                decode_cooled.as_ref(),
-            )?;
-            decode_shm.disarm();
-            Ok(stream)
+            let sent = decode_client.generate_with_cache_session(decode_request, None, count);
+            cool_down_stream(decode_shm.guard(sent).await, decode_cooled.as_ref())
         }),
         decode_worker.clone(),
         sides.decode_label,

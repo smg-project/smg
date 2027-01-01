@@ -614,7 +614,8 @@ fn call_request<B>(
 }
 
 /// A status in the headers is a trailers-only response: the error it names, or an empty stream when
-/// OK.
+/// OK. A non-200 HTTP response without a gRPC status fails immediately so callers never treat a
+/// proxy rejection as an accepted stream.
 fn response_stream<B, R>(
     response: http::Response<B>,
     max_decoding_message_size: Option<usize>,
@@ -630,7 +631,12 @@ where
         if status.code() != tonic::Code::Ok {
             return Err(status);
         }
+        if head.status != http::StatusCode::OK {
+            return Err(http_status_error(head.status, head.headers, false));
+        }
         Streaming::new_empty(decoder, body)
+    } else if head.status != http::StatusCode::OK {
+        return Err(http_status_error(head.status, head.headers, true));
     } else {
         Streaming::new_response(decoder, body, head.status, None, max_decoding_message_size)
     };
@@ -639,6 +645,32 @@ where
         stream,
         head.extensions,
     ))
+}
+
+fn http_status_error(
+    status: http::StatusCode,
+    headers: http::HeaderMap,
+    missing_grpc_status: bool,
+) -> Status {
+    use http::StatusCode as S;
+    use tonic::Code;
+    let code = match status {
+        S::BAD_REQUEST => Code::Internal,
+        S::UNAUTHORIZED => Code::Unauthenticated,
+        S::FORBIDDEN => Code::PermissionDenied,
+        S::NOT_FOUND => Code::Unimplemented,
+        S::TOO_MANY_REQUESTS | S::BAD_GATEWAY | S::SERVICE_UNAVAILABLE | S::GATEWAY_TIMEOUT => {
+            Code::Unavailable
+        }
+        _ => Code::Unknown,
+    };
+    let n = status.as_u16();
+    let msg = if missing_grpc_status {
+        format!("grpc-status header missing, mapped from HTTP status code {n}")
+    } else {
+        format!("unexpected HTTP status code {n}")
+    };
+    Status::with_metadata(code, msg, MetadataMap::from_headers(headers))
 }
 
 #[cfg(test)]
@@ -939,6 +971,65 @@ mod tests {
         .expect_err("the status in the headers");
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "engine away");
+    }
+
+    #[test]
+    fn non_200_response_without_grpc_status_is_rejected_at_headers() {
+        for (http_status, expected_code) in [
+            (http::StatusCode::BAD_REQUEST, tonic::Code::Internal),
+            (http::StatusCode::UNAUTHORIZED, tonic::Code::Unauthenticated),
+            (http::StatusCode::FORBIDDEN, tonic::Code::PermissionDenied),
+            (http::StatusCode::NOT_FOUND, tonic::Code::Unimplemented),
+            (
+                http::StatusCode::TOO_MANY_REQUESTS,
+                tonic::Code::Unavailable,
+            ),
+            (http::StatusCode::BAD_GATEWAY, tonic::Code::Unavailable),
+            (
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                tonic::Code::Unavailable,
+            ),
+            (http::StatusCode::GATEWAY_TIMEOUT, tonic::Code::Unavailable),
+            (
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                tonic::Code::Unknown,
+            ),
+        ] {
+            let wire = http::Response::builder()
+                .status(http_status)
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+                .expect_err("non-200 HTTP response without grpc-status must fail at headers");
+            assert_eq!(err.code(), expected_code, "status {http_status}");
+            assert_eq!(
+                err.message(),
+                format!(
+                    "grpc-status header missing, mapped from HTTP status code {}",
+                    http_status.as_u16()
+                )
+            );
+        }
+
+        let with_grpc_err = http::Response::builder()
+            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .header("grpc-status", "8")
+            .header("grpc-message", "quota")
+            .body(tonic::body::Body::empty())
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(with_grpc_err, None)
+            .expect_err("non-OK grpc-status takes precedence on non-200 HTTP");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(err.message(), "quota");
+
+        let bogus_ok = http::Response::builder()
+            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .header("grpc-status", "0")
+            .body(tonic::body::Body::empty())
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(bogus_ok, None)
+            .expect_err("non-200 HTTP with grpc-status 0 must not return an OK stream");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
     }
 
     #[tokio::test]

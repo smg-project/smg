@@ -6,18 +6,22 @@
 
 use std::{
     fs::{read_dir, remove_file, OpenOptions},
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
+    pin::Pin,
     process,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
+    task::{Context, Poll},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use memmap2::MmapOptions;
 use parking_lot::Mutex;
+use pin_project_lite::pin_project;
 #[cfg(target_os = "linux")]
 use rustix::fs::FallocateFlags;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto as tokenspeed, vllm_proto as vllm};
@@ -277,13 +281,11 @@ pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
     cleanup_mm_shm_handles(&generate_request_shm_handles(request));
 }
 
-struct ShmCleanupInner {
-    handles: Mutex<Vec<common::ShmHandle>>,
-}
+struct ShmCleanupInner(Mutex<Vec<common::ShmHandle>>);
 
 impl Drop for ShmCleanupInner {
     fn drop(&mut self) {
-        cleanup_mm_shm_handles(self.handles.get_mut());
+        cleanup_mm_shm_handles(self.0.get_mut());
     }
 }
 
@@ -300,13 +302,7 @@ pub(crate) struct ShmSendGuard(Option<Box<ShmSendInner>>);
 impl ShmCleanupGuard {
     pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
         let handles: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
-        if handles.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Arc::new(ShmCleanupInner {
-                handles: Mutex::new(handles),
-            })))
-        }
+        Self((!handles.is_empty()).then(|| Arc::new(ShmCleanupInner(Mutex::new(handles)))))
     }
 
     pub(crate) fn track_send(&self, request: &ProtoGenerateRequest) -> ShmSendGuard {
@@ -324,12 +320,43 @@ impl ShmCleanupGuard {
     }
 }
 
+pin_project! {
+    /// Field order guarantees a cancelled `send` drops before `guard` can unlink `/dev/shm`.
+    pub(crate) struct GuardedSend<F> {
+        #[pin]
+        send: F,
+        guard: Option<ShmSendGuard>,
+    }
+}
+
+impl<F: Future<Output = Result<T, E>>, T, E> Future for GuardedSend<F> {
+    type Output = Result<T, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let Poll::Ready(output) = this.send.poll(cx) else {
+            return Poll::Pending;
+        };
+        if let Some(guard) = this.guard.take().filter(|_| output.is_ok()) {
+            guard.disarm();
+        }
+        Poll::Ready(output)
+    }
+}
+
 impl ShmSendGuard {
+    pub(crate) fn guard<F>(self, send: F) -> GuardedSend<F> {
+        GuardedSend {
+            send,
+            guard: Some(self),
+        }
+    }
+
     pub(crate) fn disarm(self) {
         if let Some(inner) = self.0 {
             inner
                 .guard
-                .handles
+                .0
                 .lock()
                 .retain(|h| !inner.sent.iter().any(|s| s.name == h.name));
         }
