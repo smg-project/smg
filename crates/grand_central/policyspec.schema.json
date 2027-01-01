@@ -397,7 +397,7 @@
           "default": 2048
         },
         "domain_label": {
-          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, all workers of one cache identity and one `InferencePool` do.",
+          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, workers with a `pairing_protocol` read within their own protocol,\nand workers without one share a group.",
           "type": [
             "string",
             "null"

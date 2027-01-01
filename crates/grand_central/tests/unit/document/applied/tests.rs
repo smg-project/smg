@@ -2102,3 +2102,48 @@ fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
         .collect();
     assert_eq!(shared, [true], "the one other profile's generation");
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn unordering_scorers_stores_validated_profile_indices_and_deduplicates() {
+    let long_name = "b".repeat(32 * 1024);
+    let scorers = vec!["\"bucket\""; 4_096].join(",");
+    let json = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,"profiles":{{"{long_name}":{{"filter":["healthy"],"score":[{scorers}],"pick":"best"}}}}}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&json).expect("a valid document");
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    assert_eq!(
+        applied.unordering_scorers(),
+        [UnorderingScorer {
+            binding: 0,
+            phase: Phase::Single,
+            profile: 0,
+            scorer: "bucket",
+            by_override: false,
+        }]
+    );
+    assert_eq!(applied.engine().profiles()[0].name, long_name);
+
+    let two: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "a":{"filter":["healthy"],"pick":"round-robin"},
+              "z":{"filter":["healthy"],"score":["bucket","bucket"],"pick":"best"}
+            },
+            "bindings":[{"match":{"model":"*"},"profile":"z"}]}"#,
+    )
+    .expect("a valid document");
+    let applied = AppliedSpec::validate(&two).expect("the document validates");
+    assert_eq!(
+        applied.unordering_scorers(),
+        [UnorderingScorer {
+            binding: 0,
+            phase: Phase::Single,
+            profile: 1,
+            scorer: "bucket",
+            by_override: false,
+        }]
+    );
+    assert_eq!(applied.engine().profiles()[1].name, "z");
+}
