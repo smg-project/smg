@@ -220,16 +220,26 @@ impl AdmissionQueue {
             return None;
         }
         let queue_size = config.effective_queue_size();
-        if queue_size == 0 {
-            info!("Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once");
-            return None;
+        (queue_size > 0).then(|| {
+            Arc::new(Self::new(
+                queue_size,
+                Duration::from_secs(config.queue_timeout_secs),
+            ))
+        })
+    }
+
+    /// Log the active legacy admission queue state once `AdmissionMode::Legacy` is selected.
+    pub fn log_state(queue: Option<&Self>) {
+        match queue {
+            Some(q) => info!(
+                "Admission queue enabled (size: {}, timeout: {}s)",
+                q.slots.available_permits(),
+                q.queue_timeout.as_secs()
+            ),
+            None => info!(
+                "Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once"
+            ),
         }
-        let timeout = Duration::from_secs(config.queue_timeout_secs);
-        info!(
-            "Admission queue enabled (size: {queue_size}, timeout: {}s)",
-            config.queue_timeout_secs
-        );
-        Some(Arc::new(Self::new(queue_size, timeout)))
     }
 }
 

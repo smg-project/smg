@@ -1379,8 +1379,10 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
     let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
     wait_for_tokens(bucket, 9.0).await;
 
-    let queue = AdmissionQueue::for_config(&ctx.router_config, ctx.rate_limiter.is_some());
-    let app = echo_app(app_state_for(&ctx, queue.clone()));
+    let queue = AdmissionQueue::for_config(&ctx.router_config, ctx.rate_limiter.is_some())
+        .expect("auto-bound default queue");
+    assert_eq!(queue.slots.available_permits(), 10);
+    let app = echo_app(app_state_for(&ctx, Some(Arc::clone(&queue))));
     let held: Vec<_> = (0..9)
         .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("auto-bound permit"))
         .collect();
@@ -1392,7 +1394,12 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
             app.clone()
                 .oneshot(echo_request(Body::from(format!("w{i}")))),
         );
-        wait_for_bucket_waiters(bucket, i + 1).await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_bucket_waiters(bucket, i + 1),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("waiter {i} did not enter the bucket wait queue"));
         waiters.push(task);
     }
 
@@ -1414,7 +1421,7 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
         let resp = waiter.await.unwrap().unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "waiter {i}");
     }
-    wait_for_slots(queue.as_ref().expect("auto-bound queue"), 10).await;
+    wait_for_slots(&queue, 10).await;
 
     let mut zero_cfg = RouterConfig {
         queue_size: Some(0),
@@ -1465,4 +1472,155 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
         ..RouterConfig::default()
     };
     assert!(AdmissionQueue::for_config(&disabled, false).is_none());
+}
+
+#[test]
+fn admission_queue_log_emits_only_in_legacy_mode() {
+    use std::{
+        io::{self, Write},
+        sync::Mutex,
+    };
+
+    use tokio::runtime::Builder;
+    use tracing_subscriber::{filter::LevelFilter, Layer};
+
+    use crate::{
+        middleware::AuthConfig, observability::logging::test_support::test_subscriber,
+        server::build_app,
+    };
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let capture = Capture(Arc::clone(&bytes));
+    let _subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(move || capture.clone())
+            .with_filter(LevelFilter::INFO),
+    );
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let run_startup = |mut config: RouterConfig| {
+            let bytes = Arc::clone(&bytes);
+            async move {
+                config.health_check.disable_health_check = true;
+                bytes.lock().unwrap().clear();
+                let context = Arc::new(
+                    AppContext::from_config(config, 30, None, None)
+                        .await
+                        .expect("app context"),
+                );
+                let admission_queue = AdmissionQueue::for_config(
+                    &context.router_config,
+                    context.rate_limiter.is_some(),
+                );
+                let state = Arc::new(AppState {
+                    secret_sources: Default::default(),
+                    secrets: None,
+                    router: Arc::new(Gateway::new(context.worker_registry.clone())),
+                    probe_state: ProbeState::new(context.inflight_tracker.clone()),
+                    context,
+                    admission_queue,
+                    gateway: None,
+                    mesh_handler: None,
+                    mesh_adapters: None,
+                });
+                let _ = build_app(
+                    state,
+                    AuthConfig::new(None),
+                    AuthConfig::new(None),
+                    None,
+                    1024,
+                    vec![],
+                    vec![],
+                )
+                .expect("app");
+                String::from_utf8(bytes.lock().unwrap().clone()).unwrap()
+            }
+        };
+
+        let prio_zero = run_startup(RouterConfig {
+            priority_scheduler_enabled: true,
+            queue_size: Some(0),
+            ..RouterConfig::default()
+        })
+        .await;
+        assert!(
+            !prio_zero.contains("Admission queue"),
+            "priority mode with queue_size=0 must not log legacy queue state; got:\n{prio_zero}"
+        );
+
+        let prio_default = run_startup(RouterConfig {
+            priority_scheduler_enabled: true,
+            ..RouterConfig::default()
+        })
+        .await;
+        assert!(
+            !prio_default.contains("Admission queue"),
+            "priority mode must not log legacy queue state; got:\n{prio_default}"
+        );
+
+        let fallback_default = run_startup(RouterConfig {
+            priority_scheduler_enabled: true,
+            priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+            ..RouterConfig::default()
+        })
+        .await;
+        assert!(
+            fallback_default.contains("Admission queue enabled (size: 100, timeout: 60s)"),
+            "scheduler fallback must log legacy queue size; got:\n{fallback_default}"
+        );
+
+        let fallback_zero = run_startup(RouterConfig {
+            priority_scheduler_enabled: true,
+            queue_size: Some(0),
+            priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+            ..RouterConfig::default()
+        })
+        .await;
+        assert!(
+            fallback_zero.contains("Admission queue disabled (queue_size = 0)"),
+            "scheduler fallback with queue_size=0 must log disabled queue; got:\n{fallback_zero}"
+        );
+
+        let legacy_default = run_startup(RouterConfig::default()).await;
+        assert!(
+            legacy_default.contains("Admission queue enabled (size: 10, timeout: 60s)"),
+            "legacy auto-bound must log size 10; got:\n{legacy_default}"
+        );
+
+        let legacy_zero = run_startup(RouterConfig {
+            queue_size: Some(0),
+            ..RouterConfig::default()
+        })
+        .await;
+        assert!(
+            legacy_zero.contains("Admission queue disabled (queue_size = 0)"),
+            "legacy queue_size=0 must log disabled queue; got:\n{legacy_zero}"
+        );
+
+        let disabled = run_startup(RouterConfig {
+            max_concurrent_requests: 0,
+            ..RouterConfig::default()
+        })
+        .await;
+        assert!(
+            !disabled.contains("Admission queue"),
+            "disabled admission control must not log queue state; got:\n{disabled}"
+        );
+    });
 }

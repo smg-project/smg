@@ -1437,6 +1437,7 @@ pub fn build_apps(
         middleware::scheduler::AdmissionMode::Legacy
             if app_state.context.rate_limiter.is_some() =>
         {
+            AdmissionQueue::log_state(app_state.admission_queue.as_deref());
             (
                 None,
                 Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
