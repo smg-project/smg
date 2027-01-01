@@ -88,3 +88,53 @@ def test_server_info_reports_the_engines_constrained_decoding_policy(
     assert silent.constrained_decoding == ""
     unknown = _server_info(tokenspeed_servicer_mod, monkeypatch, constrained_decoding="sometimes")
     assert unknown.constrained_decoding == ""
+
+
+@pytest.mark.parametrize(
+    ("mode", "max_num_seqs", "extra_slots", "dp_size", "expected"),
+    [
+        ("decode", 160, 160, 1, 320),
+        ("decode", 160, 80, 2, 320),
+        ("decode", 160, 0, 1, 160),
+        ("decode", 160, None, 1, 160),
+        ("prefill", 160, 160, 1, 160),
+        ("null", 160, 160, 1, 160),
+        (None, 160, 160, 1, 160),
+    ],
+)
+def test_server_info_advertises_decode_extra_slots_in_running_window(
+    tokenspeed_servicer_mod, monkeypatch, mode, max_num_seqs, extra_slots, dp_size, expected
+):
+    monkeypatch.setattr(tokenspeed_servicer_mod, "_engine_supports_dp_rank_pin", lambda: False)
+    monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
+    cls = tokenspeed_servicer_mod.TokenSpeedSchedulerServicer
+    servicer = cls.__new__(cls)
+    servicer.server_args = SimpleNamespace(
+        model="m",
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=dp_size)),
+        disaggregation_mode=mode,
+        max_num_seqs=max_num_seqs,
+        disaggregation_decode_extra_slots=extra_slots,
+    )
+    servicer.scheduler_info = {}
+    servicer.start_time = 0.0
+    servicer.async_llm = SimpleNamespace(rid_to_state={})
+    info = asyncio.run(
+        servicer.GetServerInfo(tokenspeed_scheduler_pb2.GetServerInfoRequest(), None)
+    )
+    assert info.server_args["max_num_seqs"] == expected
+    assert servicer.server_args.max_num_seqs == max_num_seqs
+
+
+def test_server_info_decode_extra_slots_update_max_running_requests_spelling(
+    tokenspeed_servicer_mod, monkeypatch
+):
+    args = _server_info(
+        tokenspeed_servicer_mod,
+        monkeypatch,
+        disaggregation_mode="decode",
+        max_running_requests=160,
+        disaggregation_decode_extra_slots=160,
+    ).server_args
+    assert args["max_running_requests"] == 320
+    assert "max_num_seqs" not in args

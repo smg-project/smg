@@ -432,6 +432,60 @@ def test_server_facts_carry_labels_window_and_kv_events(monkeypatch):
 
 
 @dataclasses.dataclass
+class _DecodeExtraSlotsServerArgs(FakeServerArgs):
+    disaggregation_decode_extra_slots: int | None = None
+
+
+@pytest.mark.parametrize(
+    ("mode", "max_num_seqs", "extra_slots", "dp_size", "want_per_rank", "want_label"),
+    [
+        ("decode", 160, 160, 1, 320, 320),
+        ("decode", 160, 80, 2, 160, 320),
+        ("decode", 160, 0, 1, 160, 160),
+        ("decode", 160, None, 1, 160, 160),
+        ("decode", None, 160, 1, 0, None),
+        ("prefill", 160, 160, 1, 160, 160),
+        ("null", 160, 160, 1, 160, 160),
+    ],
+)
+def test_server_facts_include_decode_extra_slots_in_window_and_labels(
+    monkeypatch, mode, max_num_seqs, extra_slots, dp_size, want_per_rank, want_label
+):
+    _stub_servicer_module(monkeypatch)
+    monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
+    args = _DecodeExtraSlotsServerArgs(
+        disaggregation_mode=mode,
+        max_num_seqs=max_num_seqs,
+        disaggregation_decode_extra_slots=extra_slots,
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=dp_size, has_dp=dp_size > 1)),
+    )
+    facts = rust.server_facts(args)
+    advertised = json.loads(facts["server_args_json"])
+    assert facts["max_running_requests"] == want_per_rank
+    assert advertised["max_num_seqs"] == want_label
+    # Caller's ServerArgs stays unmutated so the engine does not double-count extra slots.
+    assert args.max_num_seqs == max_num_seqs
+
+
+def test_server_facts_decode_extra_slots_update_max_running_requests_spelling(monkeypatch):
+    _stub_servicer_module(monkeypatch)
+    monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
+    args = SimpleNamespace(
+        model="org/m",
+        disaggregation_mode="decode",
+        max_running_requests=160,
+        disaggregation_decode_extra_slots=160,
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=1)),
+    )
+    facts = rust.server_facts(args)
+    advertised = json.loads(facts["server_args_json"])
+    assert facts["max_running_requests"] == 320
+    assert advertised["max_running_requests"] == 320
+    assert "max_num_seqs" not in advertised
+    assert args.max_running_requests == 160
+
+
+@dataclasses.dataclass
 class _ReasoningServerArgs(FakeServerArgs):
     reasoning_parser: str | None = None
 
