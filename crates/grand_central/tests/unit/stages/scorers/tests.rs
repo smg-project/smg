@@ -10,6 +10,8 @@ use crate::{
     Draw,
 };
 
+mod cost_bounds;
+
 impl ResidentWork {
     fn reported_cost(
         &self,
