@@ -2186,7 +2186,7 @@ bindings:
             .expect("ok")
             .expect("frame");
         assert!(
-            matches!(w.frame, Some(controller_frame::Frame::Welcome(ref wel)) if wel.leases_restored == 2),
+            matches!(w.frame, Some(controller_frame::Frame::Welcome(ref welcome)) if welcome.leases_restored == 2),
             "expected leases_restored == 2, got {w:?}"
         );
         assert!(matches!(
