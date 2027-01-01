@@ -8,7 +8,7 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
     time::Instant,
@@ -1346,7 +1346,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 }
 
 /// An immutable point-in-time view of every published worker load.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
     scored_rows: ScoredRows,
@@ -1360,6 +1360,29 @@ pub struct LoadSnapshot {
     sequence: u64,
     delta_len: u8,
     deltas: [ChangedKeys; DELTA_HISTORY],
+    /// Strong refs held internally by overflow views for feedless retry discovery, discounted
+    /// when checking whether external callers still hold this generation.
+    internal_pins: AtomicUsize,
+}
+
+impl Clone for LoadSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            scored_rows: self.scored_rows.clone(),
+            counts: self.counts.clone(),
+            placeholder_waiting: self.placeholder_waiting,
+            prefill_pending: self.prefill_pending,
+            unread: self.unread.clone(),
+            baselines: self.baselines.clone(),
+            latest_complete_at: self.latest_complete_at,
+            stream: self.stream,
+            sequence: self.sequence,
+            delta_len: self.delta_len,
+            deltas: self.deltas.clone(),
+            internal_pins: AtomicUsize::new(0),
+        }
+    }
 }
 
 fn advance_complete(slot: &mut Option<Instant>, sample: Option<&Reading>) {
@@ -1380,6 +1403,21 @@ impl LoadSnapshot {
     #[inline]
     pub(crate) const fn stream_sequence(&self) -> (u64, u64) {
         (self.stream, self.sequence)
+    }
+
+    #[inline]
+    pub(crate) fn add_internal_pin(&self) {
+        self.internal_pins.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn sub_internal_pin(&self) {
+        self.internal_pins.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn internal_pins(&self) -> usize {
+        self.internal_pins.load(Ordering::Acquire)
     }
 
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {

@@ -42,6 +42,24 @@ impl Bed {
     }
 
     fn under_pool(document: &PolicySpec, prefills: usize, decodes: usize) -> Self {
+        Self::under_pool_inner(document, prefills, decodes, false).0
+    }
+
+    fn under_pool_with_extra(
+        document: &PolicySpec,
+        prefills: usize,
+        decodes: usize,
+    ) -> (Self, Arc<dyn Worker>) {
+        let (bed, extra) = Self::under_pool_inner(document, prefills, decodes, true);
+        (bed, extra.expect("extra worker"))
+    }
+
+    fn under_pool_inner(
+        document: &PolicySpec,
+        prefills: usize,
+        decodes: usize,
+        with_extra: bool,
+    ) -> (Self, Option<Arc<dyn Worker>>) {
         let registry = Arc::new(WorkerRegistry::new());
         let side = |name: &str, worker_type, count| -> Arc<[Arc<dyn Worker>]> {
             let made = (0..count).map(|at| {
@@ -63,12 +81,16 @@ impl Bed {
         };
         let prefills = side("prefill", WorkerType::Prefill, prefills);
         let decodes = side("decode", WorkerType::Decode, decodes);
+        let extra = with_extra.then(|| side("unrelated", WorkerType::Decode, 1)[0].clone());
         let spec = AppliedSpec::validate(document).expect("a valid document");
         let aware = Arc::new(LoadReaders::Aware);
-        Self {
-            host: Host::over((spec, Arc::default()), prefills, decodes),
-            monitor: Arc::new(WorkerMonitor::new(registry, aware, 1, false, false)),
-        }
+        (
+            Self {
+                host: Host::over((spec, Arc::default()), prefills, decodes),
+                monitor: Arc::new(WorkerMonitor::new(registry, aware, 1, false, false)),
+            },
+            extra,
+        )
     }
 
     /// Publishes the decode's record and the prefills' as one report.
@@ -370,36 +392,36 @@ async fn an_unpolled_feed_keeps_a_covered_interior_match_when_sources_are_full()
         .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
     bed.monitor.flush_pushed_for_test();
     let mut pinned = vec![bed.monitor.load_snapshot()];
-    for step in 1..15u16 {
+    for step in 1..33u16 {
         bed.monitor
             .apply_pushed_load(&bed.host.prefills[0], 0, &load(100 + step, 0), now);
         bed.monitor.flush_pushed_for_test();
         pinned.push(bed.monitor.load_snapshot());
     }
-    let gen16 = {
+    let gen_mid = {
         bed.monitor
-            .apply_pushed_load(&bed.host.prefills[0], 0, &load(120, 0), now);
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(150, 0), now);
         bed.monitor.flush_pushed_for_test();
         bed.monitor.load_snapshot()
     };
-    let gen17 = {
+    let gen_tail = {
         bed.monitor
-            .apply_pushed_load(&bed.host.prefills[0], 0, &load(121, 0), now);
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(151, 0), now);
         bed.monitor.flush_pushed_for_test();
         bed.monitor.load_snapshot()
     };
     let decodes = bed.index(PairSide::Decode);
-    for g in pinned.iter().chain(std::iter::once(&gen17)) {
+    for g in pinned.iter().chain(std::iter::once(&gen_tail)) {
         assert!(decodes.snapshot_for(&bed.host.decodes, Some(g)).is_some());
     }
 
-    let decision = bed.decide(&gen16, None, now);
+    let decision = bed.decide(&gen_mid, None, now);
     assert_eq!(
         taken(&decision),
         (Some(PairSide::Prefill), 0),
-        "covered interior gen16 must match instead of retiring when the feed cannot retry"
+        "covered interior generation must match instead of retiring when the feed cannot retry"
     );
-    drop((pinned, gen16, gen17));
+    drop((pinned, gen_mid, gen_tail));
 }
 
 #[tokio::test]
@@ -436,4 +458,49 @@ async fn a_retired_pair_retries_on_the_newest_mutually_usable_generation() {
         "retry must pick mutually usable gen2 instead of decode-skipped gen3"
     );
     drop((gen1, gen2, gen3));
+}
+
+#[tokio::test]
+async fn a_retired_pair_retries_after_source_truncation_drops_newer_handles() {
+    let (bed, extra) = Bed::under_pool_with_extra(&overflowing("round_robin", |_| {}), 1, 33);
+    let now = Instant::now();
+    for worker in bed.host.decodes.iter() {
+        bed.monitor.apply_pushed_load(worker, 0, &load(800, 0), now);
+    }
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
+    bed.monitor.flush_pushed_for_test();
+    let gen1 = bed.monitor.load_snapshot();
+
+    // Advance past gen1 on both pools, then pin and index G2..=G35 via unrelated updates.
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[0], 0, &load(110, 0), now);
+    bed.monitor.flush_pushed_for_test();
+    let mut gens = vec![bed.monitor.load_snapshot()];
+    for step in 1..=33u16 {
+        bed.monitor
+            .apply_pushed_load(&extra, 0, &load(100 + step, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        gens.push(bed.monitor.load_snapshot());
+    }
+    let prefills = bed.index(PairSide::Prefill);
+    let decodes = bed.index(PairSide::Decode);
+    for g in &gens {
+        assert!(prefills.snapshot_for(&bed.host.prefills, Some(g)).is_some());
+        assert!(decodes.snapshot_for(&bed.host.decodes, Some(g)).is_some());
+    }
+    // Advance publisher without indexing G36, then drop G2 and G4..=G35 (keeping only G3).
+    bed.monitor.apply_pushed_load(&extra, 0, &load(500, 0), now);
+    bed.monitor.flush_pushed_for_test();
+    let _gen36 = bed.monitor.load_snapshot();
+    let gen3 = gens.swap_remove(1);
+    drop(gens);
+
+    let decision = bed.decide(&gen1, None, now);
+    assert_eq!(
+        taken(&decision),
+        (Some(PairSide::Prefill), 0),
+        "feedless retry must detect 33-decode surge even after source truncation drops newer handles"
+    );
+    drop((gen1, gen3));
 }
