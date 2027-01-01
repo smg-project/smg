@@ -275,3 +275,50 @@ fn an_unwatched_driven_body_keeps_the_original_boxed_reading() {
         "unwatched DrivenBody must not re-box Reading"
     );
 }
+
+#[tokio::test]
+async fn a_requeued_driven_body_drops_its_reading_without_spawning_even_after_first_frame_out() {
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    for payload in [Bytes::new(), frame("first")] {
+        let (tx, rx) = driven_channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ran_after_drop = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Notify::new());
+        let reading = {
+            let flag = SetOnDrop(Arc::clone(&dropped));
+            let ran = Arc::clone(&ran_after_drop);
+            let gate = Arc::clone(&gate);
+            let payload = payload.clone();
+            async move {
+                let _flag = flag;
+                let _ = tx.send(Ok(payload)).await;
+                gate.notified().await;
+                ran.store(true, Ordering::SeqCst);
+                ReadingEnd::Complete
+            }
+        };
+        let mut body = DrivenBody::new(Box::pin(reading), rx);
+        let first = body.next().await.expect("a frame").expect("a frame");
+        assert_eq!(first, payload);
+        assert!(body.first_frame_out, "hand_out marked first_frame_out");
+        body.relay_slot = Some(placement::tests::requeued_relay_slot());
+
+        drop(body);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "requeued DrivenBody must drop reading inline instead of spawning it"
+        );
+        gate.notify_one();
+        tokio::task::yield_now().await;
+        assert!(
+            !ran_after_drop.load(Ordering::SeqCst),
+            "requeued DrivenBody must never resume reading on a detached task"
+        );
+    }
+}

@@ -2453,3 +2453,316 @@ async fn a_post_dropped_in_its_wait_leaves_no_id_to_a_delete_or_a_retry() {
         assert_ne!(retry.expect("the retry is accepted").worker_id, id);
     }
 }
+
+#[tokio::test]
+async fn a_kept_delete_of_an_absent_id_keeps_a_single_worker_registered_under_it_and_releases_when_empty(
+) {
+    use std::sync::atomic::AtomicBool;
+
+    use dashmap::DashSet;
+    use smg_worker::jobs::queue::{JobHost, JobRun};
+
+    use crate::workflow::WorkflowEngines;
+
+    let url = "http://10.0.0.9:8000";
+    for holder in ["RemoveWorker", "UpdateWorker"] {
+        let case = format!("absent id deferred behind {holder}");
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, holder);
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("the DELETE is admitted");
+        assert!(QueueTest::kept_for(&queue, url), "{case}");
+
+        let adopted = registry
+            .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+            .expect("single worker adopts reserved id");
+        assert_eq!(adopted, id, "{case}");
+
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(
+            registry.get(&id).is_some(),
+            "{case}: new single worker must stay alive"
+        );
+        assert_eq!(registry.get_id_by_url(url), Some(id.clone()), "{case}");
+        assert!(
+            service.get_worker(id.as_str()).is_ok(),
+            "{case}: GET still returns the live worker"
+        );
+
+        // A later DELETE targeting the now-live worker removes it cleanly.
+        QueueTest::hold_url_for_tests(&queue, url, holder);
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("live DELETE is admitted");
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(
+            registry.get(&id).is_none(),
+            "{case}: live DELETE removes the worker"
+        );
+        assert!(
+            registry.get_url_by_id(&id).is_none(),
+            "{case}: live DELETE unbinds the id"
+        );
+    }
+
+    // Direct queued removal (no holder) followed by single-worker registration before execution.
+    {
+        let registry = Arc::new(WorkerRegistry::new());
+        let router_config = RouterConfig::default();
+        let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+        assert!(context
+            .workflow_engines
+            .set(WorkflowEngines::new(&router_config))
+            .is_ok());
+        let (queue, mut next_job) = recording_for_tests(&context);
+        let held = Arc::new(std::sync::OnceLock::new());
+        assert!(held.set(Arc::clone(&queue)).is_ok());
+        let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+
+        let id = registry.reserve_id_for_url(url);
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("direct DELETE is admitted");
+        let removal = next_job();
+        let adopted = registry
+            .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+            .expect("single worker adopts reserved id");
+        assert_eq!(adopted, id);
+
+        let marks = DashSet::new();
+        let ended_by_delete = AtomicBool::new(false);
+        let run = JobRun {
+            cancelled_before_start: &marks,
+            own_id: None,
+            ended_by_delete: &ended_by_delete,
+        };
+        context
+            .execute(&removal, &run)
+            .await
+            .expect("queued removal completes");
+        assert!(
+            registry.get(&id).is_some(),
+            "direct queued DELETE must keep new single worker"
+        );
+        assert_eq!(registry.get_id_by_url(url), Some(id));
+    }
+
+    // Absent id that stays empty releases its reservation.
+    {
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("empty DELETE is admitted");
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(registry.get_url_by_id(&id).is_none());
+        assert!(matches!(
+            service.get_worker(id.as_str()),
+            Err(WorkerServiceError::NotFound { .. })
+        ));
+        assert!(matches!(
+            service.delete_worker(id.as_str()).await,
+            Err(WorkerServiceError::NotFound { .. })
+        ));
+    }
+
+    // Standing DP group: normal DELETE removes ranks and releases id; if ranks leave and a
+    // single worker adopts the id before the kept removal runs, the new worker stays alive.
+    for ranks_replaced in [false, true] {
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        register_ranks(&registry, url, 2);
+        QueueTest::hold_url_for_tests(&queue, url, "RemoveWorker");
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("group DELETE is admitted");
+        if ranks_replaced {
+            for rank in find_workers_by_url(&registry, url) {
+                registry.remove_by_url(rank.url());
+            }
+            let adopted = registry
+                .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+                .expect("single worker adopts group id");
+            assert_eq!(adopted, id);
+        }
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        if ranks_replaced {
+            assert!(
+                registry.get(&id).is_some(),
+                "deferred group DELETE must keep single worker that adopted its id"
+            );
+            assert_eq!(registry.get_id_by_url(url), Some(id));
+        } else {
+            assert!(find_workers_by_url(&registry, url).is_empty());
+            assert!(registry.get_url_by_id(&id).is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_deletes_of_an_absent_id_preserve_a_later_worker_and_a_live_delete_removes_it() {
+    let url = "http://10.0.0.10:8000";
+
+    // Two concurrent DELETEs of the same absent id merge without matching a later single worker.
+    {
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("first DELETE is admitted");
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("second DELETE is admitted");
+        let state = QueueTest::state(&queue);
+        assert_eq!(state.kept.get(url).map(|kept| kept.removals.len()), Some(1));
+
+        let adopted = registry
+            .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+            .expect("single worker adopts reserved id");
+        assert_eq!(adopted, id);
+
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(
+            registry.get(&id).is_some(),
+            "merged absent-id DELETEs must keep new single worker"
+        );
+    }
+
+    // Absent-id DELETE followed by single-worker registration and a live DELETE merges to remove.
+    {
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("absent DELETE is admitted");
+
+        let adopted = registry
+            .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+            .expect("single worker adopts reserved id");
+        assert_eq!(adopted, id);
+
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("live DELETE is admitted");
+        let state = QueueTest::state(&queue);
+        assert_eq!(state.kept.get(url).map(|kept| kept.removals.len()), Some(1));
+
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(
+            registry.get(&id).is_none(),
+            "live DELETE merged after absent DELETE must remove the live worker"
+        );
+        assert!(registry.get_url_by_id(&id).is_none());
+    }
+
+    // Panicked AddWorker status (mark set while in_flight is false) clears its mark either way.
+    for worker_registered in [false, true] {
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, Job::REGISTRATION_TYPE);
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("DELETE behind panicked entry is admitted");
+        let state = QueueTest::state(&queue);
+        assert!(state.cancelled_before_start.contains(&id));
+        if worker_registered {
+            let adopted = registry
+                .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+                .expect("single worker adopts reserved id");
+            assert_eq!(adopted, id);
+        }
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(
+            !marks.contains(&id),
+            "worker_registered={worker_registered}: cancel mark must not leak"
+        );
+        assert_eq!(
+            registry.get(&id).is_some(),
+            worker_registered,
+            "worker_registered={worker_registered}: worker presence"
+        );
+        assert_eq!(
+            registry.get_url_by_id(&id).is_some(),
+            worker_registered,
+            "worker_registered={worker_registered}: reservation presence"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reservation_only_delete_keeps_a_worker_that_adopts_its_id_during_admission() {
+    use std::time::Duration;
+
+    let url = "http://10.0.0.11:8000";
+    for hold_prefix in ["", "cancel:"] {
+        for ranks in [0, 2] {
+            let case = format!("hold_prefix={hold_prefix:?}, standing ranks={ranks}");
+            let (context, queue, registry, service) = service_that_runs_no_job(10);
+            let id = registry.reserve_id_for_url(url);
+            register_ranks(&registry, url, ranks);
+            QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+            let hold = registration_hold::place(&format!("{hold_prefix}{}", id.as_str()));
+            let adopt_during_admission = async {
+                tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+                    .await
+                    .expect("the DELETE reaches registration_hold before scanning the URL");
+                let adopted = registry
+                    .register(Arc::new(BasicWorkerBuilder::new(url).build()))
+                    .expect("single worker adopts reserved id during admission");
+                assert_eq!(adopted, id, "{case}");
+                hold.release.notify_one();
+            };
+            let (deleted, ()) =
+                tokio::join!(service.delete_worker(id.as_str()), adopt_during_admission);
+            deleted.expect("the DELETE is admitted");
+
+            let state = QueueTest::state(&queue);
+            state.status_map.remove(url);
+            let marks = state.cancelled_before_start;
+            QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+            assert!(
+                registry.get(&id).is_some(),
+                "{case}: worker adopting reserved id during admission must stay alive"
+            );
+            assert_eq!(
+                find_workers_by_url(&registry, url).len(),
+                1,
+                "{case}: standing ranks are removed while the adopting worker stays"
+            );
+            assert_eq!(registry.get_id_by_url(url), Some(id), "{case}");
+        }
+    }
+}
