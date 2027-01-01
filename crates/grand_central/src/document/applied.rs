@@ -40,11 +40,11 @@ struct BuiltFrom {
 }
 
 #[cfg(feature = "in-process")]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnorderingScorer {
     pub(crate) binding: u32,
     pub(crate) phase: Phase,
-    pub(crate) profile: Box<str>,
+    pub(crate) profile: u16,
     pub(crate) scorer: &'static str,
     pub(crate) by_override: bool,
 }
@@ -925,6 +925,12 @@ fn unordering_scorers(
     named: &[NamedProfile],
 ) -> Box<[UnorderingScorer]> {
     const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    let phase_slot = |phase: Phase| match phase {
+        Phase::Single => 0,
+        Phase::Prefill => 1,
+        Phase::Decode => 2,
+        Phase::Encode => 3,
+    };
     let profiles = engine.profiles();
     let inert = |p: &Arc<Profile>| {
         p.scorers
@@ -934,19 +940,41 @@ fn unordering_scorers(
     if document.is_for_copies() || !profiles.iter().any(inert) {
         return Box::default();
     }
+    let mut scratch = Vec::new();
+    let mut by_name = BTreeMap::new();
+    for (idx, p) in profiles.iter().enumerate() {
+        let Ok(idx) = u16::try_from(idx) else { break };
+        if !inert(p) {
+            continue;
+        }
+        let per_phase: [Box<[&'static str]>; 4] = PHASES.map(|phase| {
+            scratch.clear();
+            scratch.extend(
+                p.scorers
+                    .iter()
+                    .filter(|s| !s.scorer.orders_at(phase))
+                    .map(|s| s.scorer.name()),
+            );
+            scratch.sort_unstable();
+            scratch.dedup();
+            scratch.as_slice().into()
+        });
+        by_name.insert(p.name.as_str(), (idx, per_phase));
+    }
     let mut places = Vec::new();
     let side_phase = |side: &str| PHASES.into_iter().find(|phase| phase.name() == side);
     let mut mark = |binding: u32, phase: Phase, name: &str, by_override: bool| {
-        if let Some(p) = profiles.iter().find(|p| p.name == name) {
-            for s in p.scorers.iter().filter(|s| !s.scorer.orders_at(phase)) {
-                places.push(UnorderingScorer {
-                    binding,
-                    phase,
-                    profile: p.name.as_str().into(),
-                    scorer: s.scorer.name(),
-                    by_override,
-                });
-            }
+        let Some((profile, per_phase)) = by_name.get(name) else {
+            return;
+        };
+        for &scorer in &per_phase[phase_slot(phase)] {
+            places.push(UnorderingScorer {
+                binding,
+                phase,
+                profile: *profile,
+                scorer,
+                by_override,
+            });
         }
     };
     if document.bindings.is_empty() {
@@ -985,18 +1013,15 @@ fn unordering_scorers(
             }
         }
     }
-    fn order_key(h: &UnorderingScorer) -> (u32, &'static str, &str, &'static str, bool) {
-        (
-            h.binding,
-            h.phase.name(),
-            &h.profile,
-            h.scorer,
-            h.by_override,
-        )
-    }
+    let order_key = |h: &UnorderingScorer| {
+        let name = profiles
+            .get(usize::from(h.profile))
+            .map_or("", |p| p.name.as_str());
+        (h.binding, h.phase.name(), name, h.scorer, h.by_override)
+    };
     places.sort_unstable_by(|a, b| order_key(a).cmp(&order_key(b)));
     places.dedup_by(|a, b| {
-        (a.binding, a.phase, &a.profile, a.scorer) == (b.binding, b.phase, &b.profile, b.scorer)
+        (a.binding, a.phase, a.profile, a.scorer) == (b.binding, b.phase, b.profile, b.scorer)
     });
     places.into_boxed_slice()
 }

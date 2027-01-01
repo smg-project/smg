@@ -46,6 +46,8 @@ fn frees() -> usize {
 thread_local! {
     static ASKED: Cell<usize> = const { Cell::new(0) };
     static GIVEN: Cell<usize> = const { Cell::new(0) };
+    static BASE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Net bytes requested by this thread, excluding allocator size-class rounding.
@@ -56,6 +58,25 @@ fn bytes_held() -> usize {
 #[cfg(feature = "in-process")]
 fn bytes_asked() -> usize {
     ASKED.with(Cell::get)
+}
+
+#[cfg(feature = "in-process")]
+fn peak_bytes_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    BASE.with(|base| base.set(bytes_held()));
+    PEAK.with(|peak| peak.set(0));
+    let out = work();
+    (out, PEAK.with(Cell::get))
+}
+
+fn note_peak() {
+    let delta = bytes_held().wrapping_sub(BASE.with(Cell::get));
+    if delta < usize::MAX / 2 {
+        PEAK.with(|peak| {
+            if delta > peak.get() {
+                peak.set(delta);
+            }
+        });
+    }
 }
 
 fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {
@@ -71,12 +92,14 @@ struct CountingFrees(Counting);
 unsafe impl GlobalAlloc for CountingFrees {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         stepped(&ASKED, layout.size());
+        note_peak();
         // SAFETY: the same layout contract as the caller's, forwarded to the allocator counted over.
         unsafe { self.0.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         stepped(&ASKED, layout.size());
+        note_peak();
         // SAFETY: the same layout contract as the caller's.
         unsafe { self.0.alloc_zeroed(layout) }
     }
@@ -91,6 +114,7 @@ unsafe impl GlobalAlloc for CountingFrees {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         stepped(&ASKED, new_size);
         stepped(&GIVEN, layout.size());
+        note_peak();
         // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
         unsafe { self.0.realloc(ptr, layout, new_size) }
     }

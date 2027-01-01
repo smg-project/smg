@@ -199,18 +199,21 @@ impl InForce {
     }
 
     fn warn_of_unordering_scorers(spec: &AppliedSpec) {
+        let profiles = spec.engine().profiles();
         let mut bucket = Vec::new();
         let mut other = Vec::new();
         for hit in spec.unordering_scorers() {
-            let at = hit.binding;
-            let side = hit.phase.name();
+            let Some(profile) = profiles.get(usize::from(hit.profile)) else {
+                continue;
+            };
+            let (at, side, profile) = (hit.binding, hit.phase.name(), profile.name.as_str());
             let tag = if hit.by_override { ", override" } else { "" };
             if hit.scorer == "bucket" && hit.phase != Phase::Prefill {
-                bucket.push(format!("{at} ({side}{tag}: {})", hit.profile));
+                bucket.push(format!("{at} ({side}{tag}, profile {profile})"));
             } else {
+                let scorer = hit.scorer;
                 other.push(format!(
-                    "{at} ({side}{tag}: {} via {})",
-                    hit.scorer, hit.profile
+                    "{at} ({side}{tag}, profile {profile}, scorer {scorer})"
                 ));
             }
         }

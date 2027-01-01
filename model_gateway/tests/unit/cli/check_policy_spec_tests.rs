@@ -190,7 +190,7 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
         assert!(row.contains(expected), "{expected}: {row}");
     }
     assert!(
-        row.ends_with("generation=1 bindings=0 (single: b)"),
+        row.ends_with("generation=1 bindings=0 (single, profile b)"),
         "{row}"
     );
 
@@ -202,7 +202,7 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
     let row = one_bucket_row(&said, "implicit single warns once");
     assert!(row.starts_with("WARNING:"), "{row}");
     assert!(
-        row.ends_with("generation=1 bindings=0 (single: b)"),
+        row.ends_with("generation=1 bindings=0 (single, profile b)"),
         "{row}"
     );
 
@@ -219,7 +219,7 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
     let row = one_bucket_row(&said, "pd-pair decode warns once");
     assert!(row.starts_with("WARNING:"), "{row}");
     assert!(
-        row.ends_with("generation=1 bindings=0 (decode: b)"),
+        row.ends_with("generation=1 bindings=0 (decode, profile b)"),
         "{row}"
     );
 
