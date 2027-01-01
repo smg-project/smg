@@ -180,3 +180,51 @@ fn unbroken_after_rejects_suffixes_with_holes_but_allows_earlier_holes() {
     assert_eq!(small.unbroken_after(0), None);
     assert_eq!(seqs(&small.unbroken_after(1).unwrap()), vec![2, 3]);
 }
+
+#[test]
+fn hole_heavy_history_bounds_deque_slot_capacity_near_max_bytes() {
+    let slots = 64usize;
+    let max_bytes = slots * ENTRY_OVERHEAD;
+    let mut history = History::new(100_000, max_bytes);
+
+    for seq in 0..1_000u64 {
+        history.push_lost(seq);
+    }
+    assert_eq!(history.len(), slots);
+    assert_eq!(history.holes(), slots);
+    assert_eq!(history.bytes(), max_bytes);
+    assert_eq!(history.oldest(), Some(1_000 - slots as u64));
+    assert_eq!(history.newest(), Some(999));
+    assert_eq!(
+        history.entries.capacity(),
+        slots,
+        "pre-evicting before push_back must keep deque capacity pinned at {slots} without doubling"
+    );
+    assert!(history.entries.capacity() * size_of::<Entry>() <= max_bytes);
+
+    let mut ranged = History::new(100_000, max_bytes);
+    ranged.push_lost_range(0, 100_000);
+    assert_eq!(ranged.len(), slots);
+    assert_eq!(ranged.holes(), slots);
+    assert_eq!(ranged.oldest(), Some(100_001 - slots as u64));
+    assert_eq!(ranged.newest(), Some(100_000));
+    assert_eq!(ranged.entries.capacity(), slots);
+
+    // Byte-bounded `push_lost_range` resets stale non-contiguous state once the span exceeds
+    // `max_bytes / ENTRY_OVERHEAD` (even when `max_batches` is much larger).
+    let mut byte_capped = History::new(100_000, 4 * ENTRY_OVERHEAD);
+    byte_capped.push(0, EncodedBatch::new(&batch(0, 1)));
+    byte_capped.push_lost_range(10, 14);
+    assert_eq!(
+        (byte_capped.oldest(), byte_capped.newest()),
+        (Some(11), Some(14))
+    );
+    assert_eq!((byte_capped.len(), byte_capped.holes()), (4, 4));
+
+    // A single entry larger than `max_bytes` evicts all prior entries and spares the newest one.
+    let mut tiny = History::new(10, 1);
+    tiny.push(0, EncodedBatch::new(&batch(0, 1)));
+    tiny.push(1, EncodedBatch::new(&batch(1, 1)));
+    assert_eq!(tiny.len(), 1);
+    assert_eq!((tiny.oldest(), tiny.newest()), (Some(1), Some(1)));
+}
