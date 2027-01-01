@@ -389,6 +389,14 @@ vllm:num_requests_waiting_by_reason{model_name="llama" engine="0",reason="deferr
 vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
 "#;
         assert_eq!(vllm(malformed_deferred).unwrap().num_waiting_reqs, 5);
+
+        let malformed_waiting = r#"
+vllm:num_requests_waiting{model_name="llama" engine="0"} 5.0
+vllm:num_requests_waiting{model_name="llama" engine="1"} -2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} 3.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
+"#;
+        assert_eq!(vllm(malformed_waiting).unwrap().num_waiting_reqs, 5);
     }
 }
 
