@@ -3030,3 +3030,85 @@ async fn pre_registration_sibling_panic_preserves_revived_parked_unsent_booking(
         .kept();
     drop((placed, la2, w_bad, w_a));
 }
+
+#[tokio::test]
+async fn short_lived_republication_preserves_parked_unsent_booking() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::Ordering::SeqCst,
+        task::{Context, Poll},
+    };
+
+    fn ask(l: &PublishedList, t: Option<Ticket>) -> PlaceRequest<'_> {
+        request(-100, 0, t, WorkerLists::Single(l.lent()))
+    }
+
+    let one_limit = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, one_limit, 8));
+    let url = "http://short-lived-repub:8000";
+    let w_a = ready_worker(url, MODEL);
+    let retained_a = Arc::from([Arc::clone(&w_a)]);
+    let r_a = {
+        let pub_a = PublishedList::new(Arc::clone(&retained_a));
+        engine.place(&ask(&pub_a, None)).expect("book on A").kept()
+    };
+    engine.upkeep(Instant::now());
+
+    {
+        let transient_a = PublishedList::new(Arc::from([Arc::clone(&w_a)]));
+        let Err(Unplaced::Held(t_tmp)) = engine.place(&ask(&transient_a, None)) else {
+            panic!("transient slice must revive parked booking on A");
+        };
+        engine.give_up(t_tmp, ReleaseReason::ClientGone);
+    }
+    engine.upkeep(Instant::now());
+
+    let repub_a = PublishedList::new(Arc::clone(&retained_a));
+    let Err(Unplaced::Held(t_a)) = engine.place(&ask(&repub_a, None)) else {
+        panic!("republishing original retained slice must preserve unsent booking after transient slice dropped");
+    };
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn_a = pin!(engine.turn(t_a));
+    assert_eq!(turn_a.as_mut().poll(&mut cx), Poll::Pending);
+    drop(r_a);
+    assert!(woke.0.load(SeqCst));
+    assert_eq!(turn_a.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let placed = engine
+        .place(&ask(&repub_a, Some(t_a)))
+        .expect("second request places once unsent booking cancels")
+        .kept();
+    drop((placed, repub_a, retained_a, w_a));
+
+    // Subcase B: retained slice expires while overlapping transient slice keeps member standing.
+    let eng_ov = hosted(&holding(
+        stock("round_robin"),
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] }),
+        8,
+    ));
+    let w_ov = ready_worker("http://short-lived-overlap:8000", MODEL);
+    let retained_ov = Arc::from([Arc::clone(&w_ov)]);
+    let pub_ov = PublishedList::new(Arc::clone(&retained_ov));
+    let r_ov = eng_ov
+        .place(&ask(&pub_ov, None))
+        .expect("book on ov")
+        .kept();
+    {
+        let transient_ov = PublishedList::new(Arc::from([Arc::clone(&w_ov)]));
+        let Err(Unplaced::Held(t_tmp)) = eng_ov.place(&ask(&transient_ov, None)) else {
+            panic!("overlapping transient slice must see live booking");
+        };
+        eng_ov.give_up(t_tmp, ReleaseReason::ClientGone);
+        drop(pub_ov);
+        eng_ov.upkeep(Instant::now());
+    }
+    eng_ov.upkeep(Instant::now());
+    let repub_ov = PublishedList::new(Arc::clone(&retained_ov));
+    let Err(Unplaced::Held(t_ov)) = eng_ov.place(&ask(&repub_ov, None)) else {
+        panic!("republishing retained slice after overlapping transient slice dropped must preserve booking");
+    };
+    eng_ov.give_up(t_ov, ReleaseReason::ClientGone);
+    drop((r_ov, repub_ov, retained_ov, w_ov));
+}

@@ -502,6 +502,11 @@ impl DispatchCredit {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn takes_end_for(&self, rank: (WorkerId, u16), at: (u64, u64)) -> bool {
+        self.takes_ends() && at.0 >= self.ends_since() && self.credits().takes_end_for(rank, at.1)
+    }
+
+    #[cfg(feature = "in-process")]
     pub(crate) fn flying_live(
         &self,
         (id, first, ranks): (WorkerId, u16, u16),

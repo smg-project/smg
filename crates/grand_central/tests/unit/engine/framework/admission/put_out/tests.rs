@@ -42,7 +42,8 @@ impl List {
     fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
         self.list_as(
             (part, pools, band),
-            ([None, None], (WorkerId(0), 0)),
+            [None, None],
+            ((WorkerId(0), 0), None, None, false),
             Mark::new(),
             Some(carried),
             |_| {},
@@ -410,7 +411,8 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     let listed = list
         .list_as(
             (PART, 1, -50),
-            ([None, None], (WorkerId(0), 0)),
+            [None, None],
+            ((WorkerId(0), 0), None, None, false),
             Mark::waking(waker),
             None,
             before,
@@ -2038,4 +2040,93 @@ fn put_out_held_prev_panic_after_sweeping_best_contains_best_waker_panic() {
     assert!(best_dropped.load(SeqCst));
     assert!(!saw_locked.load(SeqCst));
     assert!(list.is_quiescent());
+}
+
+#[test]
+fn list_placed_does_not_lock_list_live_for_in_flight_rules() {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    use crate::{
+        engine::{
+            decision::Target,
+            framework::admission::{
+                booked::FIRST, Admitted, BandEntries, Hold, LoadLimitRule, Part,
+            },
+            records::{worker_id, DecisionClock},
+        },
+        stages::cost_terms::{Coefficients, CostTerm},
+    };
+
+    const MODEL: &str = "model-if";
+    let rule = LoadLimitRule {
+        role: "single",
+        index: 0,
+        pool: 0,
+        terms: Coefficients::of(&[(CostTerm::InFlight, 1.0)]),
+        request_terms: Default::default(),
+        loads: false,
+        bound: 1.0,
+        rest: 100,
+        reopen: 100,
+        sent: None,
+        untold: None,
+        uncached: 0.0,
+        left: None,
+        signals: Box::default(),
+        capacity: None,
+    };
+    let hold = Hold {
+        enforce: true,
+        entries: BandEntries::of([entry(0, 99), entry(-100, -1)]).putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..Hold::NONE
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("load limits");
+    let workers: Arc<[Arc<dyn Worker>]> = [ready_worker("http://if-lock:8000", MODEL)].into();
+    let id = worker_id(&*workers[0]);
+    let clock = DecisionClock::new();
+    admitted.staffed(
+        &limits,
+        0,
+        (&workers, &[id], None),
+        None,
+        &clock,
+        Instant::now(),
+    );
+
+    let live_guard = limits.put_out_list().expect("list").live.lock();
+    let (tx, rx) = mpsc::channel();
+    let admitted_bg = Arc::clone(&admitted);
+    let limits_bg = Arc::clone(&limits);
+    let handle = thread::spawn(move || {
+        let target = Target {
+            id,
+            ..Target::default()
+        };
+        let listed = admitted_bg
+            .list_placed(
+                &limits_bg,
+                (Part::default(), FIRST, -50),
+                &target,
+                Carried::default(),
+            )
+            .expect("listed");
+        let _ = tx.send(listed);
+    });
+    let res = rx.recv_timeout(Duration::from_millis(200));
+    drop(live_guard);
+    handle.join().expect("thread finished");
+    let listed = res.expect("list_placed must not lock List::live on candidate.in_flight listings");
+    let _ = limits.put_out_list().expect("list").ended(&listed);
 }

@@ -183,9 +183,10 @@ impl Drop for OutWord<'_> {
             return;
         }
         let sent = |dispatch| sent_on_file(found, said, dispatch);
+        let decided = (record.lease.generation, record.lease.issued_micros);
         world
             .front()
-            .lease_said(lease, &said, || stood_on(found, said), sent);
+            .lease_said(lease, decided, &said, || stood_on(found, said), sent);
     }
 }
 

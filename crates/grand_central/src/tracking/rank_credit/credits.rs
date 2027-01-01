@@ -272,6 +272,14 @@ impl Credits {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn takes_end_for(&self, rank: RankKey, issued_micros: u64) -> bool {
+        match self.tally.load().get(&rank) {
+            Some(row) => issued_micros > row.ended_since(),
+            None => issued_micros > self.dropped.lock().behind(rank.0),
+        }
+    }
+
+    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(in crate::tracking) fn unmarked(&self) -> bool {
         self.copied.load(Ordering::Relaxed) == 0

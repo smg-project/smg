@@ -5427,3 +5427,254 @@ fn relinked_preemption_does_not_drop_departed_worker_or_call_runtime_state_under
     assert_eq!(counted_out(engine_p), Some(1));
     drop((guard_p, victim_p, wait_p, members_pb, members_pa));
 }
+
+#[test]
+fn dispatched_victim_relinks_on_evaluation_after_gap() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let engine = engine_of_two(4);
+    let (mut victim, wait) = {
+        let members_a = PublishedList::new(pool(1));
+        let (v, w) =
+            engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+        (v.expect("worker A admits victim"), w.expect("listed"))
+    };
+    engine.upkeep(Instant::now());
+    victim.sent(Side::Single);
+
+    let members_b = PublishedList::new(pool(1));
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "re-added B must count the dispatch credit that landed in the gap"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "preemption evaluation must retry relinking a dispatch that landed before B joined"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((victim, wait, members_b));
+}
+
+#[test]
+fn dispatched_victim_relinks_back_to_restored_worker_after_subsequent_rebind() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let document = holding(
+        stock("round_robin"),
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    );
+    let eng_if = in_flight::counting_hosted(&putting_out(document));
+    let url = "http://rebind-aba:8000";
+    let members_a = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+    let (victim_a, wait_a) =
+        eng_if.preemptible(|| eng_if.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim_a = victim_a.expect("worker A admits victim");
+    let wait_a = wait_a.expect("listed");
+
+    let (victim_guard, members_b) = {
+        let members_b = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+        members_b.workers()[0].set_status(WorkerStatus::NotReady);
+        assert!(eng_if.place(&ask(&members_b, -100)).is_err());
+        members_b.workers()[0].set_status(WorkerStatus::Ready);
+        eng_if.sweep(Instant::now());
+
+        let unrelated_b = WorkerLoadGuard::with_key(Arc::clone(&members_b.workers()[0]), None);
+        let victim_guard = victim_a.guard(None);
+        victim_a.sent(Side::Single);
+        let Err(Unplaced::Held(t_b)) = eng_if.place(&ask(&members_b, -5)) else {
+            panic!(
+                "distinct-runtime B must hold high-priority arrival while unrelated guard fills it"
+            );
+        };
+        assert!(
+            put_out(&wait_a).is_none(),
+            "distinct-runtime B must not evict victim whose guard is on A"
+        );
+        eng_if.give_up(t_b, ReleaseReason::ClientGone);
+        drop(unrelated_b);
+        (victim_guard, members_b)
+    };
+    drop(members_b);
+    eng_if.upkeep(Instant::now());
+
+    let arrival_a = eng_if.place(&ask(&members_a, -5));
+    assert!(
+        matches!(arrival_a.map(|_| ()), Err(Unplaced::Held(_))),
+        "restored A must stay full while victim's guard is still held"
+    );
+    assert!(
+        put_out(&wait_a).is_some(),
+        "preemption evaluation must relink stale dispatched listing back to restored A"
+    );
+    assert_eq!(counted_out(eng_if), Some(1));
+    drop((victim_guard, victim_a, wait_a, members_a));
+}
+
+#[test]
+fn guard_ownership_stays_with_placed_worker_when_rebound_before_listing() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    fn in_flight_engine() -> &'static InProcess {
+        let document = holding(
+            stock("round_robin"),
+            1,
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            4,
+        );
+        in_flight::counting_hosted(&putting_out(document))
+    }
+
+    // Subcase A: distinct B replaces A between place() and listed(), then C shares B's runtime.
+    let engine = in_flight_engine();
+    let url = "http://rebind-before-list:8000";
+    let members_a = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+    let members_b = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+    let (victim, wait) = engine.preemptible(|| {
+        let placed = engine.place(&ask(&members_a, -100)).map(Placement::kept);
+        members_b.workers()[0].set_status(WorkerStatus::NotReady);
+        assert!(engine.place(&ask(&members_b, -100)).is_err());
+        members_b.workers()[0].set_status(WorkerStatus::Ready);
+        engine.sweep(Instant::now());
+        placed
+    });
+    let mut victim = victim.expect("worker A admits victim");
+    let wait = wait.expect("listed");
+
+    let unrelated_b = WorkerLoadGuard::with_key(Arc::clone(&members_b.workers()[0]), None);
+    let Err(Unplaced::Held(t_unsent)) = engine.place(&ask(&members_b, -5)) else {
+        panic!("unrelated guard must fill B before victim sends");
+    };
+    assert!(
+        put_out(&wait).is_none(),
+        "unsent victim placed on A must not be credited against unrelated load on B"
+    );
+    engine.give_up(t_unsent, ReleaseReason::ClientGone);
+
+    let victim_guard = victim.guard(None);
+    victim.sent(Side::Single);
+    let Err(Unplaced::Held(t_b)) = engine.place(&ask(&members_b, -5)) else {
+        panic!("unrelated guard must keep B full after victim sends");
+    };
+    assert!(
+        put_out(&wait).is_none(),
+        "victim guard on A must not be credited against distinct runtime B after pre-listing rebind"
+    );
+    engine.give_up(t_b, ReleaseReason::ClientGone);
+
+    let worker_c = ready_worker(url, MODEL);
+    assert!(worker_c.inherit_shared_state_from(&*members_b.workers()[0]));
+    let members_c = PublishedList::new(Arc::from([worker_c]));
+    members_c.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_c, -100)).is_err());
+    members_c.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    let Err(Unplaced::Held(t_c)) = engine.place(&ask(&members_c, -5)) else {
+        panic!("unrelated guard on B's runtime must keep C full");
+    };
+    assert!(
+        put_out(&wait).is_none(),
+        "victim guard on A must not be credited against C sharing B's runtime"
+    );
+    engine.give_up(t_c, ReleaseReason::ClientGone);
+    assert_eq!(counted_out(engine), None);
+    drop((
+        victim_guard,
+        victim,
+        wait,
+        unrelated_b,
+        members_c,
+        members_b,
+        members_a,
+    ));
+
+    // Subcase B: B sharing A's runtime replaces A between place() and listed().
+    let shared_engine = in_flight_engine();
+    let shared_url = "http://rebind-before-list-shared:8000";
+    let shared_a = PublishedList::new(Arc::from([ready_worker(shared_url, MODEL)]));
+    let shared_b_worker = ready_worker(shared_url, MODEL);
+    assert!(shared_b_worker.inherit_shared_state_from(&*shared_a.workers()[0]));
+    let shared_b = PublishedList::new(Arc::from([shared_b_worker]));
+    let (shared_victim, shared_wait) = shared_engine.preemptible(|| {
+        let placed = shared_engine
+            .place(&ask(&shared_a, -100))
+            .map(Placement::kept);
+        shared_b.workers()[0].set_status(WorkerStatus::NotReady);
+        assert!(shared_engine.place(&ask(&shared_b, -100)).is_err());
+        shared_b.workers()[0].set_status(WorkerStatus::Ready);
+        shared_engine.sweep(Instant::now());
+        placed
+    });
+    let mut shared_victim = shared_victim.expect("worker A admits victim");
+    let shared_wait = shared_wait.expect("listed");
+
+    let shared_guard = shared_victim.guard(None);
+    shared_victim.sent(Side::Single);
+    let shared_arrival = shared_engine.place(&ask(&shared_b, -5));
+    assert!(matches!(shared_arrival.map(|_| ()), Err(Unplaced::Held(_))));
+    assert!(
+        put_out(&shared_wait).is_some(),
+        "shared-runtime replacement after pre-listing rebind must still evict victim"
+    );
+    assert_eq!(counted_out(shared_engine), Some(1));
+    drop((shared_guard, shared_victim, shared_wait, shared_b, shared_a));
+}
+
+#[test]
+fn relinked_dispatch_after_forget_and_joined_is_not_evicted_when_end_cannot_free_slot() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let engine = engine_of_two(4);
+    let members_a = PublishedList::new(pool(1));
+    let url = members_a.workers()[0].url().to_owned();
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits low-priority victim");
+    let wait = wait.expect("low-priority victim is listed");
+
+    let issued_at = Instant::now();
+    while Instant::now().saturating_duration_since(issued_at) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    engine.forget(&url);
+    engine.joined(&url);
+
+    let members_b = PublishedList::new(pool(1));
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    victim.sent(Side::Single);
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "dispatch after forget+joined fills replacement B"
+    );
+    assert!(
+        put_out(&wait).is_none(),
+        "relinked dispatch whose pre-join end cannot free B's slot must not be evicted"
+    );
+    assert_eq!(counted_out(engine), None);
+    drop((victim, wait, members_b, members_a));
+}

@@ -1276,6 +1276,12 @@ impl Admitted {
         booking
     }
 
+    pub(super) fn booked_members(&self, key: Key) -> Option<[Option<Weak<WorkerLoad>>; 2]> {
+        let b = self.bookings.of(key).lock();
+        let on = &b.booked.get(&key)?.on;
+        Some([0, 1].map(|i| on[i].as_ref().map(|s| Arc::downgrade(&s.load))))
+    }
+
     pub(super) fn members_of(
         &self,
         load_limits: &Arc<LoadLimits>,

@@ -1064,6 +1064,11 @@ impl RankCredit {
         row
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ended_since(&self) -> u64 {
+        self.ended().since.load(Ordering::SeqCst)
+    }
+
     /// The end reads the instant, `takes` and the mark and adds its part under the first lane's
     /// lock, which a release and a load limit's read hold too.
     #[cfg(feature = "in-process")]
