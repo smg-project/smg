@@ -70,5 +70,13 @@ harness = false
 name = "applies"
 harness = false
 
+[[test]]
+name = "deep_paths"
+path = "tests/trees/deep_paths.rs"
+
+[[test]]
+name = "tree_walk_linearizability"
+path = "tests/trees/tree_walk_linearizability.rs"
+
 [lints]
 workspace = true
