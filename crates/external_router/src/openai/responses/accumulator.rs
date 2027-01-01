@@ -64,6 +64,23 @@ impl StreamingResponseAccumulator {
         self.process_block(block);
     }
 
+    /// Ingest an unterminated EOF remainder, validating its JSON even for untracked event names
+    /// since the passthrough rewriter never sees it.
+    pub fn ingest_remaining_block(&mut self, block: &str) {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (event_name, data) = parse_sse_block(trimmed);
+        if data.trim().is_empty() {
+            return;
+        }
+        match serde_json::from_str::<Value>(&data) {
+            Ok(parsed) => self.record_event(event_name, Cow::Owned(parsed)),
+            Err(err) => warn!("Failed to parse streaming event JSON: {err}"),
+        }
+    }
+
     pub fn ingest_event(&mut self, event_name: Option<&str>, data: &str) {
         if data.trim().is_empty() {
             return;

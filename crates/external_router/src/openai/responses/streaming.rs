@@ -724,7 +724,7 @@ pub(super) async fn handle_simple_streaming_passthrough(
 
         if should_store && !upstream_failed {
             if chunk_processor.has_remaining() {
-                accumulator.ingest_block(&chunk_processor.take_remaining());
+                accumulator.ingest_remaining_block(&chunk_processor.take_remaining());
             }
             let encountered_error = accumulator.encountered_error().cloned();
             if let Some(mut response_json) = accumulator.into_final_response() {

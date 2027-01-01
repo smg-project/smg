@@ -444,6 +444,85 @@ async fn the_streamed_answer_keeps_every_value_of_a_repeated_upstream_header() {
     assert_eq!(cookies, ["a=1", "b=2"]);
 }
 
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn passthrough_eof_truncated_named_delta_emits_parse_warning() {
+    use std::sync::Arc;
+
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+        ResponseId, ResponseStorage,
+    };
+
+    use crate::{
+        openai::context::StorageHandles,
+        test_support::{answering, http_client, StubWorker},
+    };
+
+    const TRUNCATED: &str = "event: response.created\n\
+        data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_trunc\"}}\n\n\
+        event: response.output_text.delta\n\
+        data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel";
+
+    let provider = answering(200, TRUNCATED, false).await;
+    let worker_url = format!("http://{provider}");
+    let response_store = Arc::new(MemoryResponseStorage::new());
+    let request: ResponsesRequest =
+        serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
+            .expect("a request");
+    let req = StreamingRequest {
+        url: format!("{worker_url}/v1/responses"),
+        payload: json!({}),
+        original_body: request,
+        previous_response_id: None,
+        existing_mcp_list_tools_labels: Vec::new(),
+        storage: StorageHandles {
+            response: Arc::clone(&response_store) as Arc<dyn ResponseStorage>,
+            conversation: Arc::new(MemoryConversationStorage::new()),
+            conversation_item: Arc::new(MemoryConversationItemStorage::new()),
+            request_context: None,
+            tenant: None,
+        },
+        usage: None,
+    };
+
+    let response = handle_simple_streaming_passthrough(
+        &http_client(),
+        &StubWorker::at(&worker_url),
+        None,
+        req,
+    )
+    .await;
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream body drained");
+
+    let target = ResponseId::from("resp_trunc");
+    for _ in 0..1_000 {
+        if response_store
+            .get_response(&target)
+            .await
+            .expect("storage lookup")
+            .is_some()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        response_store
+            .get_response(&target)
+            .await
+            .expect("storage lookup")
+            .is_some(),
+        "relay task must finish persisting before checking logs"
+    );
+    assert!(
+        logs_contain("Failed to parse streaming event JSON"),
+        "truncated named delta at EOF must emit a parse warning"
+    );
+}
+
 #[tokio::test]
 async fn a_client_reads_a_rewritten_answer_whole_where_the_provider_declared_its_length() {
     use axum::{routing::any, Router};
