@@ -2043,7 +2043,11 @@ fn grpc_copy_cancels_on_shadow_swap_without_breaker_charge() {
             ..Default::default()
         };
         let h = setup_transport(trial.clone(), None).await;
-        let trial_url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
         let trial_w = h.registry.get_by_url(&trial_url).expect("trial worker");
         let _live = start_copy(
             &h,
@@ -2060,17 +2064,18 @@ fn grpc_copy_cancels_on_shadow_swap_without_breaker_charge() {
 
         let check_w = Arc::clone(&trial_w);
         let copies = h.copies;
-        copies
-            .swap(None, move || {
-                assert_eq!(
-                    check_w.load(),
-                    0,
-                    "running gRPC copy must cancel and release load before apply_live"
-                );
-                assert_eq!(free(copies).0, 1024);
-                Ok(())
-            })
+        let swap = copies.swap(None, move || {
+            assert_eq!(
+                check_w.load(),
+                0,
+                "running gRPC copy must cancel and release load before apply_live"
+            );
+            assert_eq!(free(copies).0, 1024);
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(10), swap)
             .await
+            .expect("the swap cancels the copy rather than wait out its 30 s deadline")
             .expect("swap succeeds");
         assert!(trial_w.is_available());
     });
