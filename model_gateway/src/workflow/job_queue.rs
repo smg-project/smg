@@ -795,17 +795,14 @@ impl JobHost for AppContext {
                     let id = WorkerRemovalRequest::reservation_pin_id(pin).unwrap_or(pin);
                     marks.remove(&WorkerId::from_string(id.to_owned()));
                 }
+                let unguarded = |pin: &str| {
+                    expected_revisions.as_ref().and_then(|pins| pins.get(pin)) == Some(&None)
+                };
                 let releases = |id: &WorkerId| {
-                    let pins = expected_revisions.as_ref()?;
-                    let own = pins.get(id.as_str()).copied() == Some(None);
-                    let reserved = pins
-                        .get(&WorkerRemovalRequest::reservation_pin(id))
-                        .copied()
-                        == Some(None);
-                    (own || reserved).then_some(())
+                    unguarded(id.as_str()) || unguarded(&WorkerRemovalRequest::reservation_pin(id))
                 };
                 let named = registry.get_id_by_url_or_reservation(url);
-                if let Some(id) = named.filter(|id| releases(id).is_some()) {
+                if let Some(id) = named.filter(releases) {
                     if find_workers_by_url(registry, url).is_empty() {
                         registry.release_reservation_if_id(url, &id);
                     }

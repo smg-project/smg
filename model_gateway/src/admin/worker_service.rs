@@ -1002,12 +1002,12 @@ impl WorkerService {
         entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));
         // An id with no live worker and no registration in flight pins only its reservation so a
         // later registration that adopts the reserved id stays alive.
-        let own_pin = if has_worker || in_flight {
-            worker_id.as_str().to_string()
+        if has_worker || in_flight {
+            entries.insert(worker_id.as_str().to_string(), None);
         } else {
-            WorkerRemovalRequest::reservation_pin(&worker_id)
-        };
-        entries.insert(own_pin, None);
+            entries.remove(worker_id.as_str());
+            entries.insert(WorkerRemovalRequest::reservation_pin(&worker_id), None);
+        }
         let job = Job::RemoveWorker {
             url: url.clone(),
             expected_revisions: Some(entries),

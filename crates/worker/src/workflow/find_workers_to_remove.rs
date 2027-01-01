@@ -26,8 +26,8 @@ pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
     /// mapped to `None` is removed at any revision, and a `None` map removes every match.
-    /// [`Self::group_pin`] pins a whole group; [`Self::reservation_pin`] releases an unused
-    /// reservation without removing a worker registered under that id.
+    /// [`Self::group_pin`] pins a whole group; [`Self::reservation_pin`] marks an unused
+    /// reservation for the host's removal job to release without matching any worker.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
@@ -38,8 +38,8 @@ impl WorkerRemovalRequest {
         format!("{GROUP_PIN_PREFIX}{}", id.as_str())
     }
 
-    /// The pin that only gives an unused reservation back once no worker stands at the URL,
-    /// without removing a worker registered under `id`.
+    /// The pin that matches no worker, so one registered under `id` stays; the host's removal job,
+    /// not this crate, gives the unused reservation back once no worker stands at the URL.
     pub fn reservation_pin(id: &WorkerId) -> String {
         format!("{RESERVATION_PIN_PREFIX}{}", id.as_str())
     }
