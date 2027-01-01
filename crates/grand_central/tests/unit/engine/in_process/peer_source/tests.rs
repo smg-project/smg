@@ -901,7 +901,7 @@ fn unset_domain_label_keeps_mixed_pairing_protocol_and_unlabelled_workers_apart(
         Holds("peer-a", 60, &[("pairing_protocol", "machine-a")]),
         Holds("bare-reader", 0, &[]),
         Holds("bare-peer", 40, &[]),
-        Holds("blank-peer", 48, &[("pairing_protocol", "   ")]),
+        Holds("blank-peer", 0, &[("pairing_protocol", "   ")]),
         Holds(
             "cleared-peer",
             52,
@@ -922,8 +922,8 @@ fn unset_domain_label_keeps_mixed_pairing_protocol_and_unlabelled_workers_apart(
     );
     assert_eq!(
         bed.peer_for("blank-peer", &prompt()),
-        None,
-        "blank pairing_protocol shares only the unlabelled group, not deeper peer-a"
+        named("cleared-peer:7100", 52),
+        "blank pairing_protocol reads in the unlabelled group, not from deeper peer-a"
     );
     let only_labelled_deep = Bed::new(
         None,
@@ -958,10 +958,11 @@ fn explicit_domain_label_overrides_pairing_protocol() {
             &[("pairing_protocol", "machine-a"), ("rack", "two")],
         ),
         Holds("no-rack", 60, &[("pairing_protocol", "machine-a")]),
+        Holds("no-rack-reader", 0, &[("pairing_protocol", "machine-a")]),
     ];
     let bed = Bed::new(Some(reads), &holds);
     assert_eq!(bed.peer(), named("cross-proto:7100", 40));
-    assert_eq!(bed.peer_for("no-rack", &prompt()), None);
+    assert_eq!(bed.peer_for("no-rack-reader", &prompt()), None);
 }
 
 #[test]

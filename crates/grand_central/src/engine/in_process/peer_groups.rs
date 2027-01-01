@@ -201,6 +201,7 @@ pub(super) fn is_up(worker: &dyn Worker) -> bool {
 
 /// `None` where `worker` states no peer endpoint or lacks `domain_label`, or reads are off.
 /// Unset `domain_label` groups by `pairing_protocol` when stated, else one shared default group.
+/// The workers of an `InferencePool` read from each other alone, as its requests stay in it.
 pub(super) fn key_of<'a>(
     reads: &'a PeerReadSpec,
     worker: &'a dyn Worker,
