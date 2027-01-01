@@ -1428,6 +1428,11 @@ fn read_live_load(
 }
 
 impl WorkerLoad {
+    pub(super) fn live_for(&self, (id, rank): (WorkerId, u16)) -> bool {
+        let (w, f, n) = self.worker;
+        w == id && rank >= f && rank - f < n && self.over.load(SeqCst) & RETIRED == 0
+    }
+
     /// When moving live load, surround the transfer with [`defer_in_flight_observers`].
     #[inline(always)]
     pub(super) fn begin_in_flight_tx(&self) -> InFlightTx<'_> {
@@ -2422,13 +2427,15 @@ impl Held {
         new: Self,
         key: Key,
         wake: Option<&InFlightWake>,
+        parked: &mut ParkedMap,
     ) -> (Arc<dyn Worker>, bool) {
         let old = std::mem::replace(self, new);
         let mut reopened = false;
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
-            let _ = self.join(&member.load_limits, member.pool, key, wake, None);
+            park_member(parked, &old.worker, key, &member);
+            let _ = self.join(&member.load_limits, member.pool, key, wake, Some(parked));
         }
         (old.worker, reopened)
     }
@@ -2439,25 +2446,17 @@ impl Held {
         pool: usize,
         key: Key,
         unobservable: bool,
-        rejoin: Option<(&Workers, &ParkedMap)>,
+        rejoin: Option<&ParkedMap>,
     ) -> Option<(Arc<Since>, ParkedKey)> {
-        let (workers, parked) = rejoin?;
-        let pk = (
-            load_limits.number(),
-            pool,
-            key,
-            list_addr(Arc::as_ptr(workers)),
-        );
+        let parked = rejoin.filter(|p| !p.is_empty())?;
+        let pk = (load_limits.number(), pool, key, self.object() as usize);
         let entry = parked.get(&pk)?;
-        let same_list = entry
-            .list
-            .upgrade()
-            .is_some_and(|l| Arc::ptr_eq(&l, workers));
         // No handle: it could be the worker's last. The weak one keeps the address from reuse.
         let same_worker = entry.worker.as_ptr().cast::<()>() == self.object();
         let since = entry.since.upgrade()?;
         let retired = since.load.over.load(SeqCst) & RETIRED != 0;
-        (same_list && same_worker && retired && since.unobservable == unobservable)
+        let same_ranks = since.worker.2 == self.ranks && entry.worker.strong_count() != 0;
+        (same_ranks && same_worker && retired && since.unobservable == unobservable)
             .then_some((since, pk))
     }
 
@@ -2467,7 +2466,7 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-        rejoin: Option<(&Workers, &ParkedMap)>,
+        rejoin: Option<&ParkedMap>,
     ) -> Option<Option<ParkedKey>> {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
@@ -2512,7 +2511,7 @@ impl Held {
                     (since, None)
                 }
             };
-            let observer = runtime.map(|runtime| {
+            let observer = runtime.as_ref().map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
                     wake: wake.cloned(),
@@ -2520,9 +2519,10 @@ impl Held {
                 runtime.register_load_observer(obs)
             });
             // Ahead of its publication, for a verdict reads these marks until its first judgment.
-            load_limits.moved_over(pool, RETIRED, UNCOUNTED | UNREPORTED);
             if resumed_key.is_some() {
                 since.reactivate();
+            } else {
+                load_limits.moved_over(pool, RETIRED, UNCOUNTED | UNREPORTED);
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 let slot = sizing.register(&since.load, unobservable);
@@ -2530,6 +2530,9 @@ impl Held {
             }
             if unobservable {
                 load_limits.unobservable_joined();
+            }
+            if let Some(list) = load_limits.put_out_list().filter(|_| pool == 0) {
+                list.track((id, first), &since.load, runtime.as_ref());
             }
             self.of.push(Member {
                 load_limits: Arc::clone(load_limits),
@@ -2622,25 +2625,17 @@ fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
     workers.upgrade()
 }
 
-type WeakWorkers = Weak<[Arc<dyn Worker>]>;
-
-fn list_addr(ptr: *const [Arc<dyn Worker>]) -> usize {
-    ptr.cast::<()>() as usize
-}
-
 type ParkedKey = (u64, usize, Key, usize);
 
 #[derive(Debug)]
 struct ParkedSince {
-    list: WeakWorkers,
     worker: Weak<dyn Worker>,
     since: Weak<Since>,
 }
 
 impl ParkedSince {
     fn live(&self) -> bool {
-        self.list.strong_count() != 0
-            && self.worker.strong_count() != 0
+        self.worker.strong_count() != 0
             && self
                 .since
                 .upgrade()
@@ -2649,6 +2644,12 @@ impl ParkedSince {
 }
 
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
+
+fn park_member(parked: &mut ParkedMap, worker: &Arc<dyn Worker>, key: Key, m: &Member) {
+    let pk = (m.load_limits.number(), m.pool, key, object(worker) as usize);
+    let (worker, since) = (Arc::downgrade(worker), Arc::downgrade(&m.since));
+    parked.insert(pk, ParkedSince { worker, since });
+}
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
 
 fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
@@ -2910,6 +2911,7 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
+    parked: &mut ParkedMap,
 ) -> (Arc<dyn Worker>, bool) {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
@@ -2922,7 +2924,7 @@ fn rebind_held(
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    held.stand_as(incoming, key, wake, parked)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -3854,7 +3856,8 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let (old, woke) =
+                            rebind_held(held, worker, key, wake, by_url, expiries, parked);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3870,8 +3873,7 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
-            {
+            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some(parked)) {
                 mark_dirty(dirty, key, held.ranks);
                 if let Some(pk) = resumed {
                     resumed_parked.push(pk);
@@ -4171,8 +4173,7 @@ impl Admitted {
         };
         if let Some((deferred_workers, deferred_reopened, _, deferred_lists)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
-            let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
-                FxHashMap::default();
+            let mut expired_lists = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -4186,10 +4187,7 @@ impl Admitted {
                         }
                         if entry.0.strong_count() != 0 {
                             for &(_, key) in &entry.3 {
-                                expired_lists
-                                    .entry((number, pool, key))
-                                    .or_default()
-                                    .push(Weak::clone(&entry.0));
+                                expired_lists.insert((number, pool, key));
                             }
                         }
                         false
@@ -4231,17 +4229,8 @@ impl Admitted {
                         unindex_unobservable(unobservable, number, *key);
                     }
                     member.since.gone();
-                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
-                        for list in lists {
-                            parked.insert(
-                                (number, member.pool, *key, list_addr(list.as_ptr())),
-                                ParkedSince {
-                                    list: Weak::clone(list),
-                                    worker: Arc::downgrade(&held.worker),
-                                    since: Arc::downgrade(&member.since),
-                                },
-                            );
-                        }
+                    if expired_lists.contains(&(number, member.pool, *key)) {
+                        park_member(parked, &held.worker, *key, &member);
                     }
                 }
                 if held.in_a_pool() && !named.contains(&held.object()) {
@@ -4274,6 +4263,7 @@ impl Admitted {
                             self.in_flight_wake.get(),
                             by_url,
                             expiries,
+                            parked,
                         );
                         if is_sweep {
                             retry.insert(*key, None);

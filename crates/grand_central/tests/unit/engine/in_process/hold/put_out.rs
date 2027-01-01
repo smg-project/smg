@@ -5089,3 +5089,341 @@ async fn handed_room_taking_behind_head_does_not_arm_unchanged_head() {
     assert_eq!(counted_out(engine), Some(2));
     drop((stays0, v_bystander, w_bystander));
 }
+
+#[test]
+fn replaced_worker_preemption_follows_dispatched_victim() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    // Subcase A: in-place replacement A -> B, victim dispatched after replacement.
+    let engine = engine_of_two(4);
+    let members_a = PublishedList::new(pool(1));
+    let members_b = PublishedList::new(pool(1));
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits low-priority victim");
+    let wait = wait.expect("low-priority victim is listed");
+
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+    assert!(put_out(&wait).is_none());
+
+    victim.sent(Side::Single);
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "high-priority arrival must queue against full replacement worker B"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "preemption must evict dispatched victim after replacement"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((victim, wait, members_b, members_a));
+
+    // Subcase B: removal of A + later re-add of B, fallback dispatch counts on B and relinks.
+    let engine_readd = engine_of_two(4);
+    let (mut victim_r, wait_r) = {
+        let readd_a = PublishedList::new(pool(1));
+        let (v, w) = engine_readd.preemptible(|| {
+            engine_readd
+                .place(&ask(&readd_a, -100))
+                .map(Placement::kept)
+        });
+        (v.expect("worker A admits victim"), w.expect("listed"))
+    };
+    engine_readd.upkeep(Instant::now());
+    let readd_b = PublishedList::new(pool(1));
+    readd_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine_readd.place(&ask(&readd_b, -100)).is_err());
+    readd_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine_readd.sweep(Instant::now());
+
+    victim_r.sent(Side::Single);
+    let arrival_r = engine_readd.place(&ask(&readd_b, -5));
+    assert!(
+        matches!(arrival_r.map(|_| ()), Err(Unplaced::Held(_))),
+        "fallback dispatch must fill re-added worker B's only slot"
+    );
+    assert!(
+        put_out(&wait_r).is_some(),
+        "fallback dispatch after removal and re-add must relink preemption listing to B"
+    );
+    assert_eq!(counted_out(engine_readd), Some(1));
+    drop((victim_r, wait_r, readd_b));
+}
+
+#[test]
+fn relinked_dispatch_respects_in_flight_guard_ownership_across_replacement() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    fn in_flight_engine() -> &'static InProcess {
+        let document = holding(
+            stock("round_robin"),
+            1,
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            4,
+        );
+        in_flight::counting_hosted(&putting_out(document))
+    }
+
+    let engine = in_flight_engine();
+    let members_a = PublishedList::new(pool(1));
+    let members_b = PublishedList::new(pool(1));
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits low-priority victim");
+    let wait = wait.expect("low-priority victim is listed");
+
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    let unrelated_b = WorkerLoadGuard::with_key(Arc::clone(&members_b.workers()[0]), None);
+    let victim_guard = victim.guard(None);
+    victim.sent(Side::Single);
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "high-priority arrival must queue while unrelated guard fills replacement B"
+    );
+    assert!(
+        put_out(&wait).is_none(),
+        "relinked listing must not credit worker A's in-flight guard against distinct runtime B"
+    );
+    assert_eq!(counted_out(engine), None);
+    drop((
+        victim_guard,
+        victim,
+        wait,
+        unrelated_b,
+        members_b,
+        members_a,
+    ));
+
+    let shared_engine = in_flight_engine();
+    let shared_a = PublishedList::new(pool(1));
+    let shared_b = PublishedList::new(pool(1));
+    let (shared_victim, shared_wait) = shared_engine.preemptible(|| {
+        shared_engine
+            .place(&ask(&shared_a, -100))
+            .map(Placement::kept)
+    });
+    let mut shared_victim = shared_victim.expect("worker A admits low-priority victim");
+    let shared_wait = shared_wait.expect("low-priority victim is listed");
+
+    assert!(shared_b.workers()[0].inherit_shared_state_from(&*shared_a.workers()[0]));
+    shared_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(shared_engine.place(&ask(&shared_b, -100)).is_err());
+    shared_b.workers()[0].set_status(WorkerStatus::Ready);
+    shared_engine.sweep(Instant::now());
+
+    let shared_guard = shared_victim.guard(None);
+    shared_victim.sent(Side::Single);
+    let shared_arrival = shared_engine.place(&ask(&shared_b, -5));
+    assert!(
+        matches!(shared_arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "high-priority arrival must queue against full shared-runtime replacement B"
+    );
+    assert!(
+        put_out(&shared_wait).is_some(),
+        "replacement sharing A's runtime must evict victim whose guard frees it"
+    );
+    assert_eq!(counted_out(shared_engine), Some(1));
+    drop((shared_guard, shared_victim, shared_wait, shared_b, shared_a));
+}
+
+#[test]
+fn relinked_preemption_does_not_drop_departed_worker_or_call_runtime_state_under_shard_lock() {
+    use std::sync::{atomic::Ordering::SeqCst, Weak};
+
+    use smg_worker::{
+        identity::basic::{RequestCompletionSink, WorkerLoadGuard},
+        test_support::on_runtime_state,
+    };
+
+    use crate::engine::framework::admission::LoadLimits;
+
+    #[derive(Debug)]
+    struct DropOrderSink {
+        room: Arc<OnceLock<Weak<LoadLimits>>>,
+        dropped_under_listed_lock: Arc<AtomicBool>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+
+    impl RequestCompletionSink for DropOrderSink {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for DropOrderSink {
+        fn drop(&mut self) {
+            if self
+                .room
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|r| r.listed_locked())
+            {
+                self.dropped_under_listed_lock.store(true, SeqCst);
+            } else {
+                self.dropped_unlocked.store(true, SeqCst);
+            }
+        }
+    }
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    fn in_flight_engine() -> &'static InProcess {
+        let document = holding(
+            stock("round_robin"),
+            1,
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            4,
+        );
+        in_flight::counting_hosted(&putting_out(document))
+    }
+
+    // Subcase A: departed Worker A must never drop under shard.listed.lock() during put_out_held.
+    let engine = in_flight_engine();
+    let url = "http://shard-lock-drop:8000";
+    let raw_a = ready_worker(url, MODEL);
+    let worker_b = ready_worker(url, MODEL);
+    assert!(worker_b.inherit_shared_state_from(&*raw_a));
+
+    let room_slot: Arc<OnceLock<Weak<LoadLimits>>> = Arc::new(OnceLock::new());
+    let dropped_under_listed_lock = Arc::new(AtomicBool::new(false));
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    raw_a.set_completion_sink(Some(Arc::new(DropOrderSink {
+        room: Arc::clone(&room_slot),
+        dropped_under_listed_lock: Arc::clone(&dropped_under_listed_lock),
+        dropped_unlocked: Arc::clone(&dropped_unlocked),
+    })));
+
+    let holders: Arc<Mutex<Option<(Placement<'static>, WorkerLoadGuard)>>> =
+        Arc::new(Mutex::new(None));
+    let runtime_state_under_lock = Arc::new(AtomicBool::new(false));
+    let hook_room = Arc::clone(&room_slot);
+    let hook_holders = Arc::clone(&holders);
+    let hook_rt_locked = Arc::clone(&runtime_state_under_lock);
+    let worker_a = on_runtime_state(
+        raw_a,
+        Arc::new(move || {
+            if hook_room
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|r| r.listed_locked())
+            {
+                hook_rt_locked.store(true, SeqCst);
+                drop(hook_holders.lock().take());
+            }
+        }),
+    );
+
+    let (mut victim, wait) = {
+        let members_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let (v, w) =
+            engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+        (v.expect("worker A admits victim"), w.expect("listed"))
+    };
+    drop(worker_a);
+    let room = Rooms::room(&*engine.in_force(), "batch", MODEL, FIRST).expect("room");
+    let _ = room_slot.set(Arc::downgrade(&room));
+
+    let members_b = PublishedList::new(Arc::from([worker_b]));
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine.place(&ask(&members_b, -100)).is_err());
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    let victim_guard = victim.guard(None);
+    victim.sent(Side::Single);
+    *holders.lock() = Some((victim, victim_guard));
+
+    let evicted = room.put_out(-5, None);
+    let held_after = holders.lock().take();
+    assert!(
+        !dropped_under_listed_lock.load(SeqCst),
+        "put_out_held must not drop departed Worker A while holding shard.listed.lock() \
+         (runtime_state_under_lock={})",
+        runtime_state_under_lock.load(SeqCst),
+    );
+    assert!(
+        !runtime_state_under_lock.load(SeqCst),
+        "put_out_held must not call Worker::runtime_state() while holding shard.listed.lock()"
+    );
+    assert_eq!(
+        evicted,
+        Some(-100),
+        "shared-runtime replacement must still evict victim"
+    );
+    assert!(put_out(&wait).is_some());
+    assert!(
+        !dropped_unlocked.load(SeqCst),
+        "departed Worker A must still be alive until its external handles drop after put_out_held"
+    );
+    assert!(!room.listed_locked());
+    drop(held_after);
+    assert!(
+        dropped_unlocked.load(SeqCst),
+        "departed Worker A must drop strictly after shard.listed.lock() is released"
+    );
+    assert!(!dropped_under_listed_lock.load(SeqCst));
+    drop((wait, members_b));
+
+    // Subcase B: a runtime_state() that panics after join must not unwind out of put_out_held.
+    let engine_p = in_flight_engine();
+    let url_p = "http://shard-lock-panic:8000";
+    let raw_pa = ready_worker(url_p, MODEL);
+    let raw_pb = ready_worker(url_p, MODEL);
+    assert!(raw_pb.inherit_shared_state_from(&*raw_pa));
+    let panic_armed = Arc::new(AtomicBool::new(false));
+    let arm_a = Arc::clone(&panic_armed);
+    let arm_b = Arc::clone(&panic_armed);
+    let pa = on_runtime_state(
+        raw_pa,
+        Arc::new(move || {
+            assert!(
+                !arm_a.load(SeqCst),
+                "A.runtime_state() must not be called after join"
+            );
+        }),
+    );
+    let pb = on_runtime_state(
+        raw_pb,
+        Arc::new(move || {
+            assert!(
+                !arm_b.load(SeqCst),
+                "B.runtime_state() must not be called after join"
+            );
+        }),
+    );
+    let members_pa = PublishedList::new(Arc::from([pa]));
+    let (victim_p, wait_p) =
+        engine_p.preemptible(|| engine_p.place(&ask(&members_pa, -100)).map(Placement::kept));
+    let mut victim_p = victim_p.expect("A admits victim");
+    let wait_p = wait_p.expect("victim listed");
+
+    let members_pb = PublishedList::new(Arc::from([pb]));
+    members_pb.workers()[0].set_status(WorkerStatus::NotReady);
+    assert!(engine_p.place(&ask(&members_pb, -100)).is_err());
+    members_pb.workers()[0].set_status(WorkerStatus::Ready);
+    engine_p.sweep(Instant::now());
+
+    panic_armed.store(true, SeqCst);
+    let guard_p = victim_p.guard(None);
+    victim_p.sent(Side::Single);
+    let arrival_p = engine_p.place(&ask(&members_pb, -5));
+    assert!(matches!(arrival_p.map(|_| ()), Err(Unplaced::Held(_))));
+    assert!(put_out(&wait_p).is_some());
+    assert_eq!(counted_out(engine_p), Some(1));
+    drop((guard_p, victim_p, wait_p, members_pb, members_pa));
+}

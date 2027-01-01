@@ -42,7 +42,7 @@ impl List {
     fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
         self.list_as(
             (part, pools, band),
-            [None, None],
+            ([None, None], (WorkerId(0), 0)),
             Mark::new(),
             Some(carried),
             |_| {},
@@ -410,7 +410,7 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     let listed = list
         .list_as(
             (PART, 1, -50),
-            [None, None],
+            ([None, None], (WorkerId(0), 0)),
             Mark::waking(waker),
             None,
             before,
@@ -588,7 +588,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     let worker_a = on_a.as_ref().and_then(Weak::upgrade).expect("worker A");
     let worker_b = on_b.as_ref().and_then(Weak::upgrade).expect("worker B");
     let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
-        let (frees, on) = limits.frees_on(item, 1);
+        let (frees, on, _) = limits.frees_on(item, 1);
         assert_eq!(frees, [1, tokens, 0], "{msg}");
         assert!(
             on.as_ref().is_some_and(|on| Arc::ptr_eq(on, expected)),

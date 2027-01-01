@@ -16,6 +16,8 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use rustc_hash::FxHashMap;
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
@@ -24,7 +26,7 @@ use super::{
 };
 use crate::{
     document::spec::QueuePreemptible,
-    engine::decision::Target,
+    engine::{decision::Target, view::WorkerId},
     tracking::{lease::Side, rank_credit::SendSize},
 };
 
@@ -185,6 +187,14 @@ pub(crate) enum Handoff {
 }
 
 #[derive(Debug)]
+struct FirstState {
+    on: Option<Weak<WorkerLoad>>,
+    owns_guards: bool,
+}
+
+type LiveEntry = (Weak<WorkerLoad>, Option<Weak<WorkerRuntime>>);
+
+#[derive(Debug)]
 struct DecodeState {
     on: Option<Weak<WorkerLoad>>,
     tokens: Option<u32>,
@@ -202,9 +212,12 @@ pub(crate) struct Listed {
     holding: AtomicU8,
     sent: AtomicU8,
     live_guards: AtomicU32,
+    target: (WorkerId, u16),
+    guard_owner: Option<Weak<dyn Worker>>,
+    guard_runtime: Option<Weak<WorkerRuntime>>,
     handoff: Mutex<Handoff>,
     /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
-    on: Option<Weak<WorkerLoad>>,
+    on: Mutex<FirstState>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -340,6 +353,21 @@ impl Listed {
         }
     }
 
+    fn owns_guards_on(&self, load: &WorkerLoad, runtime: Option<&Weak<WorkerRuntime>>) -> bool {
+        let same_worker = matches!(
+            (&self.guard_owner, &load.live_worker),
+            (Some(a), Some(b))
+                if a.strong_count() != 0
+                    && b.strong_count() != 0
+                    && a.as_ptr().cast::<()>() == b.as_ptr().cast::<()>()
+        );
+        let same_runtime = matches!(
+            (self.guard_runtime.as_ref(), runtime),
+            (Some(a), Some(b)) if a.strong_count() != 0 && Weak::ptr_eq(a, b)
+        );
+        same_worker || same_runtime
+    }
+
     fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
         let decode = self.decode.lock();
         let Some(tokens) = decode.tokens else {
@@ -433,6 +461,7 @@ pub(crate) struct List {
     listings: AtomicU64,
     owed: AtomicU32,
     shards: [Shard; SHARDS],
+    live: Mutex<FxHashMap<(WorkerId, u16), LiveEntry>>,
     model: Box<str>,
 }
 
@@ -451,8 +480,46 @@ impl List {
             listings: AtomicU64::new(0),
             owed: AtomicU32::new(0),
             shards: Default::default(),
+            live: Mutex::default(),
             model: model.into(),
         }))
+    }
+
+    pub(super) fn track(
+        &self,
+        key: (WorkerId, u16),
+        load: &Arc<WorkerLoad>,
+        runtime: Option<&Arc<WorkerRuntime>>,
+    ) {
+        let entry = (Arc::downgrade(load), runtime.map(Arc::downgrade));
+        self.live.lock().insert(key, entry);
+    }
+
+    fn live_for(
+        &self,
+        at: (WorkerId, u16),
+    ) -> Option<(Arc<WorkerLoad>, Option<Weak<WorkerRuntime>>)> {
+        let m = self.live.lock();
+        let find = |k| {
+            let (w, rt) = m.get(&k)?;
+            let load = w.upgrade().filter(|l| l.live_for(at))?;
+            Some((load, rt.clone()))
+        };
+        find(at).or_else(|| find((at.0, 0)))
+    }
+
+    fn runtime_of(
+        &self,
+        at: (WorkerId, u16),
+        load: &Weak<WorkerLoad>,
+    ) -> Option<Weak<WorkerRuntime>> {
+        let m = self.live.lock();
+        let hit = |(w, _): &&LiveEntry| w.ptr_eq(load);
+        let entry = m
+            .get(&at)
+            .filter(hit)
+            .or_else(|| m.get(&(at.0, 0)).filter(hit));
+        entry.and_then(|(_, rt)| rt.clone())
     }
 
     pub(crate) fn model(&self) -> &str {
@@ -487,7 +554,7 @@ impl List {
     fn list_as(
         &self,
         (part, pools, band): (Part, u8, i32),
-        on: [Option<Weak<WorkerLoad>>; 2],
+        ([first, decode], target): ([Option<Weak<WorkerLoad>>; 2], (WorkerId, u16)),
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -503,7 +570,14 @@ impl List {
         let at = usize::try_from(turn % SHARDS as u64).unwrap_or(0);
         let shard = self.shards.get(at)?;
         let live = shard.live.get(class)?;
-        let [first, decode] = on;
+        let guard_owner = first
+            .as_ref()
+            .and_then(|w| w.upgrade()?.live_worker.clone());
+        let guard_runtime = first
+            .as_ref()
+            .filter(|_| guard_owner.is_some())
+            .and_then(|w| self.runtime_of(target, w));
+        let owns_guards = first.is_some();
         let listed = Arc::new(Listed {
             mark,
             band,
@@ -513,12 +587,18 @@ impl List {
             holding: AtomicU8::new(pools & FIRST),
             sent: AtomicU8::new(pools & DECODES),
             live_guards: AtomicU32::new(0),
+            target,
+            guard_owner,
+            guard_runtime,
             handoff: Mutex::new(Handoff::Pending),
             decode: Mutex::new(DecodeState {
                 on: decode,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
-            on: first,
+            on: Mutex::new(FirstState {
+                on: first,
+                owns_guards,
+            }),
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
@@ -702,6 +782,11 @@ impl List {
                 }
             }
         }
+        let mut live = self.live.lock();
+        live.retain(|&k, (w, _)| w.upgrade().is_some_and(|l| l.live_for(k)));
+        if live.is_empty() {
+            *live = FxHashMap::default();
+        }
     }
 
     pub(super) fn is_quiescent(&self) -> bool {
@@ -772,7 +857,7 @@ impl LoadLimits {
         load: &WorkerLoad,
         level: usize,
         listed: &Listed,
-        off: (i64, i64, i64),
+        (off, owns_guards): ((i64, i64, i64), bool),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
         let turn = load.restating.load(SeqCst);
@@ -795,14 +880,12 @@ impl LoadLimits {
         } else {
             0
         };
-        let off_if = if pool != 0 {
+        let off_if = if pool != 0 || !owns_guards {
             0
-        } else if dispatched {
+        } else if dispatched || live_guards > 0 {
             live_guards
         } else {
-            // An unsent placement may already hold several `ahead` / `guard_ahead` guards; evicting
-            // it releases all of them, or its unsent booking unit when no guard exists yet.
-            off.0.max(live_guards)
+            off.0
         };
         let entries = &self.hold.entries;
         let on = load.on.read();
@@ -953,27 +1036,44 @@ impl LoadLimits {
             uncached,
             output: 0,
         });
+        let mut slot = listed.on.lock();
+        let cur = slot.on.as_ref().and_then(Weak::upgrade);
+        if !cur.is_some_and(|l| l.live_for(listed.target)) {
+            if let Some((found, found_rt)) =
+                self.outs.as_deref().and_then(|l| l.live_for(listed.target))
+            {
+                slot.owns_guards = listed.owns_guards_on(&found, found_rt.as_ref());
+                slot.on = Some(Arc::downgrade(&found));
+            }
+        }
         listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
     }
 
-    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>, bool) {
         if pool != 0 {
-            return listed.decode_frees();
+            let (frees, on) = listed.decode_frees();
+            return (frees, on, false);
         }
         if listed.holding.load(Acquire) & FIRST == 0 {
-            return ([0; 3], None);
+            return ([0; 3], None, false);
         }
-        let on = listed.on.as_ref().and_then(Weak::upgrade);
-        let part = listed.first_part();
+        let (on, owns_guards, part) = {
+            let slot = listed.on.lock();
+            (
+                slot.on.as_ref().and_then(Weak::upgrade),
+                slot.owns_guards,
+                listed.first_part(),
+            )
+        };
         let frees = if self.sized() {
             let whole = Left(part).whole();
             [1, whole.tokens.into(), whole.uncached.into()]
         } else {
             [1, part.tokens.into(), 0]
         };
-        (frees, on)
+        (frees, on, owns_guards)
     }
 
     #[cfg(test)]
@@ -993,11 +1093,12 @@ impl LoadLimits {
             if !lacks && untaken & (1 << pool) == 0 {
                 return true;
             }
-            let ([requests, tokens, left], on) = self.frees_on(listed, pool);
+            let ([requests, tokens, left], on, owns_guards) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let off = (requests, tokens, left);
-            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
+            requests != 0
+                && on.is_some_and(|on| self.reopens(&on, level, listed, (off, owns_guards), asked))
         })
     }
 
@@ -1122,7 +1223,8 @@ impl Admitted {
         carried: Carried,
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
+        let at = (placed.id, placed.dp_rank);
+        let on = (self.members_of(room, pools, placed), at);
         list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
     }
 
@@ -1136,7 +1238,8 @@ impl Admitted {
         sent: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
+        let at = (placed.id, placed.dp_rank);
+        let on = (self.members_of(room, pools, placed), at);
         list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
     }
 }
