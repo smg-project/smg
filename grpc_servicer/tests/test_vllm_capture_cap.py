@@ -498,6 +498,12 @@ def _serve_parser(parser_class, with_top_level_flag: bool = True) -> argparse.Ar
     parser.add_argument("model", nargs="?")
     parser.add_argument("--grpc", action="store_true", default=False)
     parser.add_argument("--headless", action="store_true", default=False)
+    parser.add_argument("--nnodes", type=int, default=1)
+    parser.add_argument("--node-rank", type=int, default=0)
+    parser.add_argument("--data-parallel-size", type=int, default=None)
+    parser.add_argument("--data-parallel-size-local", type=int, default=None)
+    parser.add_argument("--data-parallel-start-rank", type=int, default=None)
+    parser.add_argument("--distributed-executor-backend", default=None)
     parser.add_argument("--max-num-seqs", type=int, default=None)
     parser.add_argument("--max-num-batched-tokens", type=int, default=None)
     parser.add_argument("--enforce-eager", action="store_true", default=False)
@@ -813,10 +819,10 @@ class CompilationConfigV035:
     cudagraph_capture_sizes: list | None = None
     max_cudagraph_capture_size: int | None = None
     prefill_cudagraph_capture_token_sizes: list | None = None
-    max_prefill_cudagraph_capture_tokens: int | None = None
+    max_prefill_cudagraph_capture_tokens: object = None
     decode_cudagraph_capture_request_sizes: list | None = None
-    max_decode_cudagraph_capture_requests: int | None = None
-    max_decode_cudagraph_capture_tokens: int | None = None
+    max_decode_cudagraph_capture_requests: object = None
+    max_decode_cudagraph_capture_tokens: object = None
 
 
 @dataclasses.dataclass
@@ -836,7 +842,6 @@ class CompilationConfigSplitOnly:
         ((9, 0), None, None, None, 1024, "derived"),
         ((9, 0), None, 16384, None, 1024, "derived"),
         ((9, 0), None, None, "auto", 1024, "derived"),
-        ((10, 0), None, None, None, 1024, "derived"),
         ((12, 0), None, 16384, None, 1024, "derived"),
         ((9, 0), None, 768, None, 768, "derived"),
         ((9, 0), None, 300, None, None, "window"),
@@ -973,7 +978,7 @@ def test_detect_compute_capability_falls_back_to_loaded_torch_cuda_excluding_roc
     assert capture_cap.detect_compute_capability() is None
 
 
-@pytest.mark.parametrize("capability", [(9, 0), (10, 0)])
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
 def test_sm90_parse_derives_1024_without_max_num_seqs_and_respects_opt_outs(
     parser_class, monkeypatch, capability
 ):
@@ -983,7 +988,7 @@ def test_sm90_parse_derives_1024_without_max_num_seqs_and_respects_opt_outs(
     assert grpc_parsed.max_cudagraph_capture_size == 1024
 
     headless_parsed = _serve_parser(parser_class).parse_args(["--headless", "m"])
-    assert headless_parsed.max_cudagraph_capture_size == 1024
+    assert headless_parsed.max_cudagraph_capture_size is None
 
     http_parsed = _serve_parser(parser_class).parse_args(["m"])
     assert http_parsed.max_cudagraph_capture_size is None
@@ -1012,10 +1017,7 @@ def test_pre_sm90_parse_keeps_512_ceiling_and_leaves_unstated_window_to_engine(
 
 def test_vllm_035_compilation_config_sets_split_fields_without_deprecated_cap(monkeypatch):
     monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
-    default_v035 = CompilationConfigV035(
-        prefill_cudagraph_capture_token_sizes=[],
-        decode_cudagraph_capture_request_sizes=[],
-    )
+    default_v035 = CompilationConfigV035()
     parsed = _namespace(
         max_num_seqs=None, max_num_batched_tokens=None, compilation_config=default_v035
     )
@@ -1127,3 +1129,319 @@ def test_sm90_never_overrides_explicit_legacy_or_vllm_035_operator_settings(
     decision = apply_capture_cap(parsed, environ={})
     assert decision.cap is None
     assert vars(parsed) == before
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize(
+    ("max_num_seqs", "step", "setting", "expected_cap", "expected_source"),
+    [
+        (None, None, None, None, "window"),
+        (None, 16384, None, None, "window"),
+        (32, 16384, None, None, "default"),
+        (2048, 16384, None, None, "default"),
+        (32, 512, None, None, "default"),
+        (None, 16384, "2048", None, "window"),
+        (None, 16384, "8192", None, "window"),
+        (16384, 16384, "10000", None, "default"),
+        (None, 16384, "16384", 16384, "derived"),
+        (2048, 16384, "16384", 16384, "derived"),
+    ],
+)
+def test_sm10x_vllm_035_split_config_never_lowers_engine_default(
+    monkeypatch, capability, max_num_seqs, step, setting, expected_cap, expected_source
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: capability, raising=False)
+    default_v035 = CompilationConfigV035()
+    parsed = _namespace(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=step,
+        compilation_config=default_v035,
+    )
+    environ = {} if setting is None else {CAPTURE_CAP_ENV: setting}
+    decision = apply_capture_cap(parsed, environ=environ)
+    assert decision.cap == expected_cap
+    assert decision.source == expected_source
+    assert parsed.compilation_config.max_prefill_cudagraph_capture_tokens == expected_cap
+    assert parsed.compilation_config.max_decode_cudagraph_capture_requests == expected_cap
+    assert parsed.max_cudagraph_capture_size is None
+    if expected_cap is None:
+        assert parsed.compilation_config is default_v035
+
+
+def test_sm10x_legacy_config_keeps_engine_default_when_window_covers_1024():
+    unset = derive_capture_cap(
+        max_num_seqs=None, max_num_batched_tokens=None, compute_capability=(10, 0)
+    )
+    assert unset.cap is None and unset.source == "window"
+    wide = derive_capture_cap(
+        max_num_seqs=512, max_num_batched_tokens=16384, compute_capability=(10, 0)
+    )
+    assert wide.cap is None and wide.source == "default"
+    small = derive_capture_cap(
+        max_num_seqs=32, max_num_batched_tokens=16384, compute_capability=(10, 0)
+    )
+    assert small.cap == 1024 and small.source == "derived"
+
+
+@pytest.mark.parametrize(
+    ("leader_argv", "follower_argv", "env", "expected_cap"),
+    [
+        (
+            ["--grpc", "m", "--nnodes", "2", "--node-rank", "0", "--max-num-seqs", "256"],
+            ["--headless", "m", "--nnodes", "2", "--node-rank", "1", "--max-num-seqs", "256"],
+            {},
+            None,
+        ),
+        (
+            ["--grpc", *DRILL, "--nnodes", "2", "--node-rank", "0"],
+            ["--headless", *DRILL, "--nnodes", "2", "--node-rank", "1"],
+            {},
+            512,
+        ),
+        (
+            [
+                "--grpc",
+                "m",
+                "--data-parallel-size",
+                "16",
+                "--data-parallel-size-local",
+                "8",
+                "--max-num-seqs",
+                "256",
+            ],
+            [
+                "--headless",
+                "m",
+                "--data-parallel-size",
+                "16",
+                "--data-parallel-size-local",
+                "8",
+                "--data-parallel-start-rank",
+                "8",
+                "--max-num-seqs",
+                "256",
+            ],
+            {},
+            None,
+        ),
+        (
+            ["--grpc", "m", "--distributed-executor-backend", "external_launcher"],
+            ["--grpc", "m", "--distributed-executor-backend", "external_launcher"],
+            {},
+            None,
+        ),
+        (
+            ["--grpc", "m", "--nnodes", "2", "--node-rank", "0", "--max-num-seqs", "256"],
+            ["--headless", "m", "--nnodes", "2", "--node-rank", "1", "--max-num-seqs", "256"],
+            {CAPTURE_CAP_ENV: "1024"},
+            1024,
+        ),
+    ],
+)
+def test_multinode_asymmetric_gpu_probes_derive_identical_capture_grids(
+    parser_class, monkeypatch, leader_argv, follower_argv, env, expected_cap
+):
+    for key, val in env.items():
+        monkeypatch.setenv(key, val)
+
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    leader = _serve_parser(parser_class).parse_args(leader_argv)
+
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: None, raising=False)
+    follower = _serve_parser(parser_class).parse_args(follower_argv)
+
+    assert leader.max_cudagraph_capture_size == expected_cap
+    assert follower.max_cudagraph_capture_size == expected_cap
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_field"),
+    [
+        (
+            {"compilation_config": CompilationConfigV035(max_prefill_cudagraph_capture_tokens=-1)},
+            "max_prefill_cudagraph_capture_tokens=-1",
+        ),
+        (
+            {"compilation_config": CompilationConfigV035(max_decode_cudagraph_capture_requests=0)},
+            "max_decode_cudagraph_capture_requests=0",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    max_decode_cudagraph_capture_requests=False
+                )
+            },
+            "max_decode_cudagraph_capture_requests=False",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    max_prefill_cudagraph_capture_tokens=True
+                )
+            },
+            "max_prefill_cudagraph_capture_tokens=True",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    max_prefill_cudagraph_capture_tokens="bad"
+                )
+            },
+            "max_prefill_cudagraph_capture_tokens='bad'",
+        ),
+        (
+            {"compilation_config": CompilationConfigV035(max_prefill_cudagraph_capture_tokens=1.5)},
+            "max_prefill_cudagraph_capture_tokens=1.5",
+        ),
+        (
+            {
+                "compilation_config": {
+                    "max_prefill_cudagraph_capture_tokens": -1,
+                    "max_decode_cudagraph_capture_requests": None,
+                }
+            },
+            "max_prefill_cudagraph_capture_tokens=-1",
+        ),
+        (
+            {"compilation_config": '{"max_prefill_cudagraph_capture_tokens": -1}'},
+            "max_prefill_cudagraph_capture_tokens=-1",
+        ),
+        (
+            {
+                "max_prefill_cudagraph_capture_tokens": -1,
+                "max_decode_cudagraph_capture_requests": None,
+                "compilation_config": CompilationConfigV035(),
+            },
+            "max_prefill_cudagraph_capture_tokens=-1",
+        ),
+        (
+            {"max_cudagraph_capture_size": -1},
+            "max_cudagraph_capture_size=-1",
+        ),
+    ],
+)
+def test_invalid_explicit_split_and_legacy_caps_are_preserved_for_validation(
+    monkeypatch, values, expected_field
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    parsed = _namespace(max_num_seqs=None, max_num_batched_tokens=None, **values)
+    before = dict(vars(parsed))
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert decision.source == "operator"
+    assert expected_field in decision.detail
+    assert vars(parsed) == before
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_field"),
+    [
+        (
+            {"compilation_config": CompilationConfigV035(prefill_cudagraph_capture_token_sizes=[])},
+            "prefill_cudagraph_capture_token_sizes=[]",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    decode_cudagraph_capture_request_sizes=[]
+                )
+            },
+            "decode_cudagraph_capture_request_sizes=[]",
+        ),
+    ],
+)
+def test_vllm_035_empty_split_size_lists_are_kept_as_explicit_operator_settings(
+    monkeypatch, values, expected_field
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    parsed = _namespace(max_num_seqs=None, max_num_batched_tokens=None, **values)
+    before = dict(vars(parsed))
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert decision.source == "operator"
+    assert expected_field in decision.detail
+    assert vars(parsed) == before
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_label"),
+    [
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    max_decode_cudagraph_capture_requests=128
+                )
+            },
+            "max_decode_cudagraph_capture_requests=128",
+        ),
+        (
+            {"compilation_config": CompilationConfigV035(max_prefill_cudagraph_capture_tokens=256)},
+            "max_prefill_cudagraph_capture_tokens=256",
+        ),
+        (
+            {"compilation_config": CompilationConfigV035(max_decode_cudagraph_capture_tokens=512)},
+            "max_decode_cudagraph_capture_tokens=512",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    prefill_cudagraph_capture_token_sizes=[8, 1, 4]
+                )
+            },
+            "prefill_cudagraph_capture_token_sizes=[1, 4, 8]",
+        ),
+        (
+            {
+                "compilation_config": CompilationConfigV035(
+                    decode_cudagraph_capture_request_sizes=[4, 2]
+                )
+            },
+            "decode_cudagraph_capture_request_sizes=[2, 4]",
+        ),
+        (
+            {"cudagraph_capture_sizes": [8, 2]},
+            "cudagraph_capture_sizes=[2, 8]",
+        ),
+        (
+            {"max_cudagraph_capture_size": 128},
+            "max_cudagraph_capture_size=128",
+        ),
+    ],
+)
+def test_explicit_split_cap_and_size_field_names_are_preserved_in_decision_log(
+    monkeypatch, values, expected_label
+):
+    monkeypatch.setattr(capture_cap, "detect_compute_capability", lambda: (9, 0), raising=False)
+    parsed = _namespace(max_num_seqs=32, max_num_batched_tokens=16384, **values)
+    decision = apply_capture_cap(parsed, environ={})
+    assert decision.cap is None
+    assert decision.source == "operator"
+    assert f"the operator's {expected_label} is kept" == decision.detail
+
+
+def test_detect_compute_capability_logs_exception_and_startup_distinguishes_probe_failure(
+    monkeypatch, caplog
+):
+    _install_fake_vllm_platform(
+        monkeypatch, is_cuda=True, capability=None, error=RuntimeError("nvml failed")
+    )
+    with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer.vllm.capture_cap"):
+        failed = apply_capture_cap(_namespace(), environ={})
+    assert failed.cap == 512
+    assert "GPU probe failed (RuntimeError: nvml failed)" in failed.detail
+    debug_records = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any(
+        "nvml failed" in r.getMessage() and "512" in r.getMessage() and r.exc_info is not None
+        for r in debug_records
+    )
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=(8, 0))
+    sm80 = apply_capture_cap(_namespace(), environ={})
+    assert sm80.cap == 512
+    assert "SM 8.0" in sm80.detail
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=None)
+    undetected = apply_capture_cap(_namespace(), environ={})
+    assert undetected.cap == 512
+    assert "GPU capability undetected" in undetected.detail
+    assert len({failed.detail, sm80.detail, undetected.detail}) == 3

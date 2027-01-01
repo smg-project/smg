@@ -15,7 +15,7 @@ grows with the number of running requests instead of staying GPU-bound.
 A gRPC launch derives the cap from what the scheduler can admit per step
 instead, where the operator set none: ``--max-num-batched-tokens`` (unset:
 unbounded, the engine's own step-size defaults are 2048 or more), at most a
-ceiling of 512, the engine's own default ceiling, so the capture cost stays
+ceiling of 512 (1024 on single-node SM 9.0+ CUDA GPUs), so capture stays
 within what the engine chooses for itself at a large window (51 sizes at 512
 against 11 at 64; each size costs capture time at start and graph memory per
 rank). The derived cap applies only where it raises the engine's default. An
@@ -25,12 +25,12 @@ is kept as given, and the engine's default stays where it is the better one:
 ``--enforce-eager`` (no graphs), a ``cudagraph_mode`` of NONE, speculative
 decoding (the engine's default adds the uniform-decode sizes an explicit cap
 drops), or no ``--max-num-seqs`` (the engine's own window defaults reach the
-default ceiling already; a ceiling of 1024 or more, set in the knob, still
-applies: it raises the engine's default on every platform).
+512 ceiling already; 1024+ from the knob or single-node SM 9.0+ default still
+applies where it raises the engine's default, keeping SM 10.x split 8192).
 
 :data:`CAPTURE_CAP_ENV` is the knob: ``auto`` (the default), ``engine`` (the
 opt-out: the engine's default, as before this derivation), or a positive
-integer, the ceiling in place of 512, rounded down to the engine's capture
+integer, the ceiling in place of the default, rounded down to the capture
 grid (1, 2, 4, multiples of 8 up to 248, multiples of 16 from 256).
 
 The rule and the grid are the engine's (``vllm/config/vllm.py``,
@@ -64,41 +64,38 @@ ENGINE = "engine"
 # 1024 one (a knob ceiling between the two is kept out where it could), see
 # `derive_capture_cap`.
 DEFAULT_CEILING = 512
+# Single-node SM 9.0+ defaults to 1024; SM 10.x split configs default to 8192.
 DEFAULT_CEILING_SM90 = 1024
-SM90_MIN_CAPABILITY = (9, 0)
 ENGINE_DEFAULT_CEILING = 512
 ENGINE_PLATFORM_CEILING = 1024
-_SPLIT_CAP_FIELDS = (
-    "max_prefill_cudagraph_capture_tokens",
-    "max_decode_cudagraph_capture_requests",
-)
-_EXTRA_CAP_FIELDS = (*_SPLIT_CAP_FIELDS, "max_decode_cudagraph_capture_tokens")
-_EXTRA_SIZE_FIELDS = (
-    "prefill_cudagraph_capture_token_sizes",
-    "decode_cudagraph_capture_request_sizes",
-)
+_SPLIT_CAP = ("max_prefill_cudagraph_capture_tokens", "max_decode_cudagraph_capture_requests")
+_EXTRA_CAP = (*_SPLIT_CAP, "max_decode_cudagraph_capture_tokens")
+_EXTRA_SIZES = ("prefill_cudagraph_capture_token_sizes", "decode_cudagraph_capture_request_sizes")
+_MN_FLAGS = ("headless", "data_parallel_hybrid_lb", "data_parallel_external_lb")
+_MN_RANKS = ("node_rank", "data_parallel_start_rank")
+_probe_err: list[str | None] = [None]
 # The engine's flags that set the cap outright, for the messages.
 CAP_FLAGS = "--max-cudagraph-capture-size / --cudagraph-capture-sizes (or --compilation-config)"
 
 
 def detect_compute_capability() -> tuple[int, int] | None:
+    """Fork-safe CUDA capability probe before workers start; ``None`` falls back to 512."""
+    _probe_err[0] = None
     try:
         try:
             from vllm.platforms import current_platform
         except ImportError:
-            torch = sys.modules.get("torch")
-            cuda = getattr(torch, "cuda", None)
-            if cuda is None or getattr(getattr(torch, "version", None), "hip", None) is not None:
-                return None
-            cap = cuda.get_device_capability() if cuda.is_available() else None
+            t = sys.modules.get("torch")
+            c, hip = getattr(t, "cuda", None), getattr(getattr(t, "version", None), "hip", None)
+            cap = c.get_device_capability() if c and hip is None and c.is_available() else None
         else:
             cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
-        if cap is None:
-            return None
-        if hasattr(cap, "major") and hasattr(cap, "minor"):
+        if cap is not None and hasattr(cap, "major") and hasattr(cap, "minor"):
             return (int(cap.major), int(cap.minor))
         return (int(cap[0]), int(cap[1])) if isinstance(cap, tuple) and len(cap) >= 2 else None
-    except Exception:
+    except Exception as err:
+        _probe_err[0] = f"GPU probe failed ({type(err).__name__}{f': {err}' if str(err) else ''})"
+        logger.debug("%s; fallback %d", _probe_err[0], DEFAULT_CEILING, exc_info=True)
         return None
 
 
@@ -143,15 +140,12 @@ class CaptureCap:
         return self.cap is not None
 
 
-def ceiling_from_setting(
-    setting: str | None, *, compute_capability: tuple[int, int] | None = None
-) -> int | None:
+def ceiling_from_setting(setting: str | None, *, compute_capability: Any = None) -> int | None:
     """The derivation's ceiling for a value of :data:`CAPTURE_CAP_ENV`:
-    ``None`` for ``engine`` (the opt-out), :data:`DEFAULT_CEILING` for
+    ``None`` for ``engine`` (opt-out), 1024 on SM 9.0+ else :data:`DEFAULT_CEILING` for
     ``auto`` or unset, an integer rounded down to the grid; ``ValueError``
     names the variable and the value for anything else."""
-    is_sm90 = compute_capability is not None and compute_capability >= SM90_MIN_CAPABILITY
-    default = DEFAULT_CEILING_SM90 if is_sm90 else DEFAULT_CEILING
+    default = DEFAULT_CEILING_SM90 if (compute_capability or ()) >= (9, 0) else DEFAULT_CEILING
     text = (setting or "").strip().lower()
     if text in ("", AUTO):
         return default
@@ -177,6 +171,9 @@ def derive_capture_cap(
     speculative: bool = False,
     setting: str | None = None,
     compute_capability: tuple[int, int] | None = None,
+    explicit_name: str | None = None,
+    capability_note: str | None = None,
+    split_fields: bool = False,
 ) -> CaptureCap:
     """The capture cap for a launch, from the scheduler's two sizes and the
     settings that make the engine's default the better one (the module's
@@ -190,11 +187,12 @@ def derive_capture_cap(
             f"the engine's own default ({CAPTURE_CAP_ENV}={ENGINE}: twice --max-num-seqs, at "
             f"most {ENGINE_DEFAULT_CEILING})",
         )
-    if explicit_cap is not None or explicit_sizes:
+    if explicit_cap is not None or explicit_sizes is not None:
+        s = sorted(set(explicit_sizes)) if isinstance(explicit_sizes, list) else explicit_sizes
         given = (
-            f"max_cudagraph_capture_size={explicit_cap}"
+            f"{explicit_name or 'max_cudagraph_capture_size'}={explicit_cap!r}"
             if explicit_cap is not None
-            else f"cudagraph_capture_sizes={sorted(set(explicit_sizes or []))}"
+            else f"{explicit_name or 'cudagraph_capture_sizes'}={s!r}"
         )
         return CaptureCap(None, "operator", f"the operator's {given} is kept")
     if enforce_eager:
@@ -210,6 +208,14 @@ def derive_capture_cap(
         )
     cap = ceiling if max_num_batched_tokens is None else min(max_num_batched_tokens, ceiling)
     step = "unset" if max_num_batched_tokens is None else str(max_num_batched_tokens)
+    sm = f"SM {compute_capability[0]}.{compute_capability[1]}" if compute_capability else None
+    cap_label = capability_note or sm or "GPU capability undetected"
+    if compute_capability and compute_capability[0] == 10:
+        raw10 = 8192 if split_fields else min(2 * max_num_seqs, 1024) if max_num_seqs else 1024
+        sm100 = _engine_default(raw10, max_num_batched_tokens)
+        if cap <= sm100 or (split_fields and max_num_seqs is not None and cap < max_num_seqs):
+            msg = f"{cap_label} default ({sm100}) kept (--max-num-batched-tokens {step}, ceiling {ceiling})"
+            return CaptureCap(None, "window" if max_num_seqs is None else "default", msg)
     # The engine's own default is twice the window, at most 512, or at most
     # 1024 on one platform the launch cannot tell apart, each as the engine's
     # list ends it (the step size where that fits under it, else the grid): a
@@ -244,7 +250,7 @@ def derive_capture_cap(
             None,
             source,
             f"the engine's own default {engine_default} covers the admission step "
-            f"(--max-num-batched-tokens {step}, ceiling {ceiling})",
+            f"(--max-num-batched-tokens {step}, ceiling {ceiling}); {cap_label}",
         )
     if cap < high:
         return CaptureCap(
@@ -252,7 +258,7 @@ def derive_capture_cap(
             source,
             f"the engine's own default {engine_default} is kept: a cap of {cap} "
             f"(--max-num-batched-tokens {step}, ceiling {ceiling}) could lower it on the platform "
-            f"whose default ceiling is {ENGINE_PLATFORM_CEILING}",
+            f"whose default ceiling is {ENGINE_PLATFORM_CEILING}; {cap_label}",
         )
     return CaptureCap(
         cap,
@@ -260,7 +266,7 @@ def derive_capture_cap(
         f"{cap}, derived from the admission step (--max-num-batched-tokens {step}, ceiling "
         f"{ceiling}); the engine's own default was {engine_default}. {CAPTURE_CAP_ENV}={ENGINE} "
         f"keeps the engine's default, a number is another ceiling, {CAP_FLAGS} set the cap "
-        "outright",
+        f"outright ({cap_label})",
     )
 
 
@@ -289,6 +295,8 @@ def _is_none_mode(mode: Any) -> bool:
 def _positive_int_from_text(value: Any) -> int | None:
     """``value`` (text or a number, as argparse hands it over) as a count above
     zero, else ``None``; unlike :func:`config_view.positive_int`, text is read."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -316,11 +324,22 @@ def _field(config: Any, name: str) -> Any:
     return getattr(config, name, None)
 
 
-def _first_setting(parsed: Any, config: Any, names: tuple[str, ...], *, positive: bool) -> Any:
-    for name in names:
-        for raw in (getattr(parsed, name, None), _field(config, name)):
-            if val := (_positive_int_from_text(raw) if positive else raw):
-                return val
+def _is_multinode(p: Any) -> bool:
+    pos, g = _positive_int_from_text, getattr
+    dp, loc = pos(g(p, "data_parallel_size", None)), pos(g(p, "data_parallel_size_local", None))
+    if any(g(p, a, False) for a in _MN_FLAGS) or any(pos(g(p, a, None)) for a in _MN_RANKS):
+        return True
+    if (pos(g(p, "nnodes", None)) or 1) > 1 or g(p, "data_parallel_rank", None) is not None:
+        return True
+    be = str(g(p, "distributed_executor_backend", None) or "").strip().lower()
+    return bool(loc and loc < (dp or 1)) or be == "external_launcher"
+
+
+def _split_target(parsed: Any, config: Any) -> Any:
+    for t in (parsed, config):
+        m = t is config and isinstance(t, Mapping)
+        if all((k in t) if m else hasattr(t, k) for k in _SPLIT_CAP):
+            return t
     return None
 
 
@@ -333,42 +352,33 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
     explicit_cap = getattr(parsed, "max_cudagraph_capture_size", None)
     if explicit_cap is None:
         explicit_cap = _field(config, "max_cudagraph_capture_size")
-    if _positive_int_from_text(explicit_cap) is None:
-        explicit_cap = _first_setting(parsed, config, _EXTRA_CAP_FIELDS, positive=True)
+    cap_name = sizes_name = None
+    if explicit_cap is None:
+        hits = ((n, v) for n in _EXTRA_CAP for v in (getattr(parsed, n, None), _field(config, n)))
+        cap_name, explicit_cap = next(((n, v) for n, v in hits if v is not None), (None, None))
     explicit_sizes = getattr(parsed, "cudagraph_capture_sizes", None)
     if not explicit_sizes:
         explicit_sizes = _field(config, "cudagraph_capture_sizes")
     if not explicit_sizes:
-        explicit_sizes = _first_setting(parsed, config, _EXTRA_SIZE_FIELDS, positive=False)
+        hits = ((n, v) for n in _EXTRA_SIZES for v in (getattr(parsed, n, None), _field(config, n)))
+        sizes_name, explicit_sizes = next(((n, v) for n, v in hits if v is not None), (None, None))
+    _probe_err[0], multinode = None, _is_multinode(parsed)
     return {
         "max_num_seqs": _positive_int_from_text(getattr(parsed, "max_num_seqs", None)),
         "max_num_batched_tokens": _positive_int_from_text(
             getattr(parsed, "max_num_batched_tokens", None)
         ),
-        "explicit_cap": _positive_int_from_text(explicit_cap),
-        "explicit_sizes": list(explicit_sizes) if explicit_sizes else None,
+        "explicit_cap": _positive_int_from_text(explicit_cap) or explicit_cap,
+        "explicit_sizes": explicit_sizes,
+        "explicit_name": cap_name if explicit_cap is not None else sizes_name,
         "enforce_eager": bool(getattr(parsed, "enforce_eager", False)),
         "cudagraph_mode": _field(config, "cudagraph_mode"),
         "speculative": bool(getattr(parsed, "speculative_config", None)),
         "setting": environ.get(CAPTURE_CAP_ENV),
-        "compute_capability": detect_compute_capability(),
+        "compute_capability": None if multinode else detect_compute_capability(),
+        "capability_note": "multi-node default" if multinode else _probe_err[0],
+        "split_fields": _split_target(parsed, config) is not None,
     }
-
-
-def _apply_split_cap(parsed: Any, value: int) -> bool:
-    config = _compilation_config(parsed)
-    for target, is_cfg in ((parsed, False), (config, True)):
-        if is_cfg and isinstance(target, Mapping) and all(k in target for k in _SPLIT_CAP_FIELDS):
-            parsed.compilation_config = {**target, **{k: value for k in _SPLIT_CAP_FIELDS}}
-            return True
-        if not isinstance(target, Mapping) and all(hasattr(target, k) for k in _SPLIT_CAP_FIELDS):
-            if is_cfg:
-                target = copy.deepcopy(target)
-                parsed.compilation_config = target
-            for k in _SPLIT_CAP_FIELDS:
-                setattr(target, k, value)
-            return True
-    return False
 
 
 def apply_capture_cap(parsed: Any, environ: Mapping[str, str] = os.environ) -> CaptureCap:
@@ -382,7 +392,14 @@ def apply_capture_cap(parsed: Any, environ: Mapping[str, str] = os.environ) -> C
     cap = derive_capture_cap(**launch_settings(parsed, environ))
     if cap.cap is None:
         return cap
-    if _apply_split_cap(parsed, cap.cap):
+    if (target := _split_target(parsed, _compilation_config(parsed))) is not None:
+        if target is not parsed and isinstance(target, Mapping):
+            parsed.compilation_config = {**target, **{k: cap.cap for k in _SPLIT_CAP}}
+        else:
+            if target is not parsed:
+                target = parsed.compilation_config = copy.deepcopy(target)
+            for k in _SPLIT_CAP:
+                setattr(target, k, cap.cap)
         return cap
     if hasattr(parsed, "max_cudagraph_capture_size"):
         parsed.max_cudagraph_capture_size = cap.cap

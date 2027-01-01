@@ -1001,13 +1001,19 @@ every admission. A gRPC launch (`vllm serve --grpc`, the stock launcher, and
 `vllm serve --headless` for the engine-only ranks of a multi-node engine)
 therefore derives the cap from the admission step when the operator set none:
 `--max-num-batched-tokens` (unset: unbounded, the engine's own step-size
-defaults are 2048 or more), at most 1024 on SM 9.0+ CUDA GPUs and 512 on
-pre-SM 9.0 or undetected GPUs, applied only where it raises the
-engine's default, for both servicer implementations, and logged once at start
-(`CUDA-graph capture cap: ...`). On vLLM releases that expose split
-`max_prefill_cudagraph_capture_tokens` and
+defaults are 2048 or more), at most 1024 on single-node SM 9.0+ CUDA GPUs and
+512 on pre-SM 9.0, multi-node, or undetected GPUs, applied only where it raises
+the engine's default, for both servicer implementations, and logged once at
+start (`CUDA-graph capture cap: ...`). Multi-node launches (`--nnodes > 1`,
+`--headless`, multi-node DP, or `external_launcher`) skip per-process GPU
+probing and keep the deterministic 512 default so ranks never diverge on
+asymmetric probes; pass `--max-cudagraph-capture-size N` or set
+`SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together. On
+vLLM releases that expose split `max_prefill_cudagraph_capture_tokens` and
 `max_decode_cudagraph_capture_requests` fields, the launch writes both instead
-of the deprecated `max_cudagraph_capture_size`. The engine's rule is kept: the value is the
+of the deprecated `max_cudagraph_capture_size`, and keeps the engine's own SM
+10.x split defaults (8192 prefill tokens, `--max-num-seqs` decode requests)
+unless the knob asks for more. The engine's rule is kept: the value is the
 step size itself or a value of the engine's capture grid (1, 2, 4, multiples
 of 8 to 248, multiples of 16 from 256), which the engine neither clamps nor
 truncates.
@@ -1031,7 +1037,8 @@ the same keys of `--compilation-config`;
 explicit cap drops); an HTTP `vllm serve`, which is not this package's launch.
 
 `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP` is the knob: `auto` (the default: 1024 on
-SM 9.0+ CUDA GPUs, 512 otherwise), `engine`
+single-node SM 9.0+ CUDA GPUs, 512 on pre-SM 9.0, multi-node, or undetected
+GPUs), `engine`
 (the opt-out: the engine's own default, as before this derivation), or a
 positive integer, the ceiling in place of the default, rounded down to the capture
 grid. A ceiling applies only where it does not lower the engine's default on
@@ -1083,9 +1090,10 @@ times `--max-num-seqs` on these three), not one ceiling: with a window of 128,
 needs 2048; with 32 nothing above the launch default buys anything (on the
 128-window recipe, 8k prompts at a 94 % cache hit held the ramp's top on 512
 and 2048 alike: that shape's knee lay above the ramp, which is why the wide
-shape is the one in the table). On pre-SM 9.0 or undetected GPUs the launch
-default therefore stays at the memory-neutral 512, while SM 9.0+ CUDA GPUs
-default to 1024, and a recipe whose class gains further sets its own cap: the
+shape is the one in the table). On pre-SM 9.0, multi-node, or undetected GPUs
+the launch default therefore stays at the memory-neutral 512, while single-node
+SM 9.0+ CUDA GPUs default to 1024 (keeping SM 10.x vLLM 0.35.0 split defaults
+of 8192), and a recipe whose class gains further sets its own cap: the
 engine's own `--max-cudagraph-capture-size N` among the recipe's flags (it
 travels with the command line to every rank of a multi-node engine), or
 `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` in the environment of every rank's process,
