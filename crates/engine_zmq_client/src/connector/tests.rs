@@ -1137,7 +1137,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
     assert_eq!((aborted.num_running, aborted.num_waiting), (0, 0));
     assert_eq!(
         (aborted.kv_cache_usage, aborted.active_kv_usage),
-        (0.45, None),
+        (0.45, Some(0.45)),
         "a local drop awaits engine cancellation and does not claim zero active KV"
     );
 
@@ -1162,7 +1162,8 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
     )
     .await;
     assert_eq!(
-        unacked.active_kv_usage, None,
+        unacked.active_kv_usage,
+        Some(0.55),
         "a nonterminal batch without finished ids must not zero active KV"
     );
 
@@ -1181,7 +1182,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
             .engine_load(0)
             .expect("post-commit nonzero running count")
             .active_kv_usage,
-        None,
+        Some(0.49),
         "vLLM post-commit running=1 must not reconcile an unacked local abort"
     );
 
@@ -1224,7 +1225,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
             .engine_load(0)
             .expect("nonterminal output for aborted id")
             .active_kv_usage,
-        None,
+        Some(0.47),
         "a nonterminal output for a pending abort must block idle reconciliation"
     );
 
@@ -1372,7 +1373,7 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
     assert_eq!((pinned.num_running, pinned.num_waiting), (0, 0));
     assert_eq!(
         (pinned.kv_cache_usage, pinned.active_kv_usage),
-        (0.72, None),
+        (0.72, Some(0.72)),
         "transfer-backed prefill preserves measured KV occupancy even after racing cancel and concurrent reservation"
     );
 
@@ -1382,6 +1383,14 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
         (0.0, Some(0.0)),
         "zero KV occupancy clears kv_pinned_by_transfer and restores idle active KV"
     );
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            !rank.kv_pinned_by_transfer && rank.idle == Idle::Confirmed,
+            "zero KV occupancy clears kv_pinned_by_transfer and restores idle"
+        );
+    }
 
     for (id, dropped) in [("pd-live", false), ("pd-dropped", true)] {
         let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();
@@ -1449,13 +1458,16 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     send_finish_with_kv(&mut engines[0], "older-b", 1, 0, 0.0).await;
     while b.next().await.is_some() {}
     client.inner.release_one(&engine_id, "pd-a", None);
+    assert!(
+        client.inner.routing.lock().ranks[&0].idle == Idle::Unknown,
+        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+    );
     assert_eq!(
         client
             .engine_load(0)
-            .expect("older (0, 0) must not confirm idle on rollback")
+            .expect("older (0, 0) snapshot stored")
             .active_kv_usage,
-        None,
-        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+        Some(0.0),
     );
     client.inner.select_engine(Some(0), "pd-a", PLAIN).unwrap();
 
@@ -1483,7 +1495,8 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     )
     .await;
     assert_eq!(
-        a_done.active_kv_usage, None,
+        a_done.active_kv_usage,
+        Some(0.62),
         "an older completion must not erase a cancelled prefill's transfer marker"
     );
     assert!(client
@@ -1495,7 +1508,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         .is_some_and(|r| r.inflight.contains_key("pd-a")));
     client.inner.release_one(&engine_id, "pd-a", None);
 
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, Some(0.62));
 
     let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
     let cancelled = client
@@ -1568,7 +1581,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
             .engine_load(0)
             .expect("unhanded reservation pending")
             .active_kv_usage,
-        None,
+        Some(0.55),
         "idle confirmation must stay deferred while an unhanded reservation is still in flight"
     );
     client.inner.release_one(&engine_id, "req-b", None);
@@ -1624,7 +1637,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     let _ = engines[0].recv_request().await.unwrap();
     let still_unqueued = send_idle_kv(&mut engines[0], &client, 0.53).await;
     assert_eq!(
-        still_unqueued.active_kv_usage, None,
+        still_unqueued.active_kv_usage,
+        Some(0.53),
         "unrelated late abort must not stamp pending_aborts_overflow"
     );
 
@@ -1637,7 +1651,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         .mark_abort_admitted(&engine_id, "ovf-a", rec_a, now);
     let one_still_unqueued = send_idle_kv(&mut engines[0], &client, 0.525).await;
     assert_eq!(
-        one_still_unqueued.active_kv_usage, None,
+        one_still_unqueued.active_kv_usage,
+        Some(0.525),
         "first of two concurrent overflow aborts must not stamp overflow while second is unqueued"
     );
 
@@ -2164,14 +2179,15 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
     tokio::time::timeout(TIMEOUT, gate.wait()).await.unwrap();
     let pre_admit = send_idle_kv(&mut engines[0], &client, 0.45).await;
     assert_eq!(
-        pre_admit.active_kv_usage, None,
+        pre_admit.active_kv_usage,
+        Some(0.45),
         "stats-only (0, 0) must not reconcile an abort still blocked in the writer"
     );
     gate.wait().await;
     abort_fut.await.unwrap();
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
-        None,
+        Some(0.45),
         "a snapshot received inside send_message predates admission"
     );
     match tokio::time::timeout(TIMEOUT, engines[0].recv())
@@ -2310,7 +2326,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     );
     let admitted_at = Instant::now();
     let racing_idle = send_idle_kv(&mut engines[0], &client, 0.22).await;
-    assert_eq!(racing_idle.active_kv_usage, None);
+    assert_eq!(racing_idle.active_kv_usage, Some(0.22));
     client.inner.release_finished(
         BatchAccounting {
             engine_index: 0,
@@ -2373,7 +2389,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             "delayed finish of cancelled X must leave unadmitted retry X queued"
         );
     }
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, Some(0.29));
 
     drop(hold_writer);
     let mut x2_stream = tokio::time::timeout(TIMEOUT, retry_x2)
@@ -2551,6 +2567,110 @@ async fn clear_confirmed_idle_ignores_a_request_that_already_finished() {
         "an in-flight request handed to the engine clears the confirmed-idle override"
     );
     client.inner.release_one(&engine_id, "live", None);
+}
+
+#[tokio::test]
+async fn leaving_confirmed_idle_does_not_resurrect_stale_active_kv_usage() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+
+    let mut fast = client.submit(request_for("fast", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "fast", 7, 1, 0.65).await;
+    while fast.next().await.is_some() {}
+    let idle = client.engine_load(0).expect("confirmed idle snapshot");
+    assert_eq!(
+        (idle.kv_cache_usage, idle.active_kv_usage),
+        (0.65, Some(0.0))
+    );
+
+    let mut live = client.submit(request_for("live", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let after_admit = client.engine_load(0).expect("load after mark_admitted");
+    assert_eq!(
+        (after_admit.kv_cache_usage, after_admit.active_kv_usage),
+        (0.65, None),
+        "mark_admitted leaving Idle::Confirmed must not resurrect stale pre-idle active KV"
+    );
+
+    let post_step = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: 0.22,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.22,
+    )
+    .await;
+    assert_eq!(post_step.active_kv_usage, Some(0.22));
+
+    send_finish_with_kv(&mut engines[0], "live", 8, 1, 0.65).await;
+    while live.next().await.is_some() {}
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("re-confirmed idle")
+            .active_kv_usage,
+        Some(0.0)
+    );
+
+    {
+        let registry = client.inner.registry.lock();
+        client.inner.release_finished(
+            BatchAccounting {
+                engine_index: 0,
+                held: true,
+                raw_counts: None,
+                received_at: Instant::now(),
+            },
+            &registry,
+            [("handoff-oob", true, true)],
+            std::iter::empty(),
+        );
+    }
+    let after_handoff = client
+        .engine_load(0)
+        .expect("load after stats-less handoff");
+    assert_eq!(
+        (after_handoff.kv_cache_usage, after_handoff.active_kv_usage),
+        (0.65, None),
+        "stats-less handoff leaving Idle::Confirmed must not resurrect stale active KV"
+    );
+
+    let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
+    let mid_idle = send_idle_kv(&mut engines[0], &client, 0.65).await;
+    assert_eq!(mid_idle.active_kv_usage, Some(0.0));
+
+    client
+        .inner
+        .select_engine(Some(0), "queued-abort", PLAIN)
+        .unwrap();
+    client
+        .inner
+        .select_engine(Some(0), "queued-peer", PLAIN)
+        .unwrap();
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("still confirmed idle")
+            .active_kv_usage,
+        Some(0.0)
+    );
+    client
+        .inner
+        .release_one(&engine_id, "queued-abort", Some(RequestProgress::default()));
+    let after_abort = client.engine_load(0).expect("load after pre-admit abort");
+    assert_eq!(
+        (after_abort.kv_cache_usage, after_abort.active_kv_usage),
+        (0.65, None),
+        "release_one abort leaving Idle::Confirmed must not resurrect stale active KV"
+    );
+    client.inner.release_one(&engine_id, "queued-peer", None);
 }
 
 #[tokio::test]
