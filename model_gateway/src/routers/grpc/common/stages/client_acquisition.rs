@@ -11,7 +11,10 @@ use smg_worker::{
 use tracing::error;
 
 use crate::routers::{
-    common::{attempt_ledger::mark_pending_failure, overload},
+    common::{
+        attempt_ledger::{mark_pending_failure, mark_uncontacted_decode},
+        overload,
+    },
     error,
     grpc::{
         backend_client::{get_backend_client, BackendClient},
@@ -58,7 +61,13 @@ pub(crate) async fn acquire_clients(
             {
                 return Err(shed);
             }
-            let prefill_client = get_backend_client_from_worker(prefill).await?;
+            let prefill_client =
+                get_backend_client_from_worker(prefill)
+                    .await
+                    .map_err(|mut failure| {
+                        mark_uncontacted_decode(&mut failure);
+                        failure
+                    })?;
             let decode_client = get_backend_client_from_worker(decode.worker()).await?;
 
             Ok(ClientSelection::Disaggregated {
