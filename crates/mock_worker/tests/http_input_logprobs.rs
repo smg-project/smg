@@ -19,19 +19,24 @@ use tokio::{net::TcpListener, sync::oneshot};
 fn sse_chunks(raw: &str) -> anyhow::Result<Vec<Value>> {
     let normalized = raw.replace("\r\n", "\n");
     let mut events = Vec::new();
-    for block in normalized.split("\n\n") {
+    let mut rest = normalized.as_str();
+    while let Some((block, tail)) = rest.split_once("\n\n") {
         let data_lines: Vec<&str> = block
             .lines()
             .filter_map(|line| {
                 line.strip_prefix("data:")
-                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+                    .map(|part| part.strip_prefix(' ').unwrap_or(part))
             })
             .collect();
-        if data_lines.is_empty() {
-            continue;
+        if !data_lines.is_empty() {
+            events.push(data_lines.join("\n"));
         }
-        events.push(data_lines.join("\n"));
+        rest = tail;
     }
+    anyhow::ensure!(
+        rest.is_empty(),
+        "SSE stream has unterminated final event: {raw}"
+    );
     let Some(last) = events.pop() else {
         anyhow::bail!("SSE stream has no events: {raw}");
     };
@@ -61,12 +66,23 @@ fn sse_chunks_requires_event_boundaries_and_terminal_done() -> anyhow::Result<()
     let good = sse_chunks("data: {\"a\":1}\n\ndata: {\"b\":2}\n\ndata: [DONE]\n\n")?;
     assert_eq!(good, vec![json!({"a": 1}), json!({"b": 2})]);
 
+    let with_comment = sse_chunks(": keepalive\n\ndata: {}\n\ndata: [DONE]\n\n")?;
+    assert_eq!(with_comment, vec![json!({})]);
+
     let crlf = sse_chunks("data: {\"a\":1}\r\n\r\ndata: [DONE]\r\n\r\n")?;
     assert_eq!(crlf, vec![json!({"a": 1})]);
 
     let no_space = sse_chunks("data:{\"a\":1}\n\ndata:[DONE]\n\n")?;
     assert_eq!(no_space, vec![json!({"a": 1})]);
 
+    assert!(
+        err_of("data: {}\n\ndata: [DONE]").contains("unterminated final event"),
+        "missing trailing newlines after [DONE]"
+    );
+    assert!(
+        err_of("data: {}\n\ndata: [DONE]\n").contains("unterminated final event"),
+        "only one trailing newline after [DONE]"
+    );
     assert!(
         err_of("data: {}\ndata: [DONE]\n\n").contains("missing terminal [DONE] event"),
         "missing blank line before [DONE]"
