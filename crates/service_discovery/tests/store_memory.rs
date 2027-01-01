@@ -40,7 +40,7 @@ use tempfile::NamedTempFile;
 use tokio::{
     net::TcpListener,
     sync::{watch, Mutex, Notify},
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
     time,
 };
 
@@ -262,7 +262,7 @@ impl DiscoveryHost for CountingHost {
     fn stamp(&self, _spec: &mut WorkerSpec) {}
 
     fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
-        // Reconcile calls `workers()` first, then `jobs()` on every pass including empty state.
+        // A pass calls `jobs()`, `workers()`, then `jobs()` again, even on empty state.
         if self.passes.load(Ordering::SeqCst) >= 1
             && self.finished_passes.fetch_add(1, Ordering::SeqCst) == 0
         {
@@ -346,6 +346,10 @@ impl ScriptedApiServer {
         self.state.watches_opened.load(Ordering::SeqCst)
     }
 
+    fn active_watches(&self) -> usize {
+        self.state.active_watches.load(Ordering::SeqCst)
+    }
+
     async fn wait_for_watch(&self, expected: usize) {
         time::timeout(SYNC_TIMEOUT, async {
             loop {
@@ -383,9 +387,16 @@ impl ScriptedApiServer {
     async fn stop(self) {
         self.close_active_watches().await;
         self.task.abort();
-        let _ = self.task.await;
+        assert_aborted(self.task.await, "scripted API server task");
         drop(self._kubeconfig);
     }
+}
+
+fn assert_aborted(result: Result<(), JoinError>, task_name: &str) {
+    assert!(
+        matches!(&result, Err(err) if err.is_cancelled()),
+        "{task_name} teardown expected cancellation, got {result:?}"
+    );
 }
 
 async fn pods_handler(State(state): State<ServerState>, RawQuery(query): RawQuery) -> Response {
@@ -512,6 +523,11 @@ async fn measure_live_bytes(
         0,
         "first reconcile pass must not remove workers from an empty host"
     );
+    assert_eq!(
+        server.active_watches(),
+        1,
+        "watch stream must remain open immediately before sampling live heap bytes"
+    );
 
     let after = counting_alloc::LIVE.load(Ordering::SeqCst);
     assert!(
@@ -521,7 +537,7 @@ async fn measure_live_bytes(
     let held = after - before;
 
     handle.abort();
-    let _ = handle.await;
+    assert_aborted(handle.await, "Kubernetes discovery task");
     server.close_active_watches().await;
     drain_runtime_tasks().await;
     held
