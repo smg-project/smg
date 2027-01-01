@@ -1136,6 +1136,7 @@ fn decode_holds<G: Generation>(
         objects,
         link,
         list: lists.decode,
+        model: request.model,
     };
     let sent = || match link {
         Some(link) => sends(found(link), request, row, decode.as_ref()),

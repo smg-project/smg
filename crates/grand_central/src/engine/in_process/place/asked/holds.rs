@@ -48,6 +48,7 @@ pub(super) struct Found<'a, G> {
     pub(super) objects: &'a Objects<G>,
     pub(super) link: &'a Link,
     pub(super) list: LentList<'a>,
+    pub(super) model: &'a str,
 }
 
 impl<G> Clone for Found<'_, G> {
@@ -93,18 +94,11 @@ fn stands_beside<G: Generation>(
         objects,
         link,
         list,
+        model,
     } = found;
     // Without a welcome subject, gateway zero admits only workers reachable by all gateways.
     let gateway = gateway.unwrap_or(GatewayId::LOCAL);
-    let pick = |g: &Vec<WorkerId>| g.iter().copied().find(|&id| !link.vetoed(id));
-    for limit in [2, 18] {
-        let (g, more) = objects.peer_candidates((row, worker, list), (gateway, limit))?;
-        let beside: Option<Vec<_>> = g.iter().map(pick).collect();
-        if beside.is_some() || !more {
-            return beside;
-        }
-    }
-    None
+    objects.standing_peers((row, worker, list, model), gateway, |id| link.vetoed(id))
 }
 
 /// Only `BasicWorker` supplies a window here. Peek without advancing the breaker.
@@ -191,6 +185,7 @@ pub(super) fn holds<G: Generation>(
         objects,
         link,
         list,
+        model: request.model,
     };
     pick.targets.iter().enumerate().find_map(|(index, target)| {
         if target.pair.is_some() {
@@ -244,6 +239,7 @@ pub(super) fn pair_holds<G: Generation>(
         objects,
         link,
         list,
+        model: request.model,
     };
     let (prefills, decodes) = (found(lists.prefill), found(lists.decode));
     let mut full = [None; MAX_TARGETS];
@@ -366,6 +362,7 @@ pub(super) fn encoders_hold<G: Generation>(
             objects,
             link,
             list,
+            model: request.model,
         };
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)

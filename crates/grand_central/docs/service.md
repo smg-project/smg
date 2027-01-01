@@ -751,8 +751,8 @@ It builds the protocol and the clients, and no part of the controller.
 - Another worker stands where the service can still answer it to this gateway.
   It is ready by its status, the gateway dials it, it states every wire the refused worker states, and it bears no veto of this gateway.
 
-- The request's own list is read.
-  For a worker of several models, so are each model's workers of its role.
+- The gateway checks a bounded advancing window of its peer index for the request's list, and for each live registered model of a multi-model worker's role.
+  A standing peer outside that window may leave the veto unsaid on that request.
 
 - A worker the veto would leave alone says nothing: the service answers it on, and the gateway passes it over as before.
 
@@ -1865,8 +1865,8 @@ let placement = asked.place(&request)?;
 - Another worker stands where it is ready by its status and the host dials it.
   It states every wire the refused worker states, and the link holds no veto of any kind on it.
 
-- The list the target was found in is read.
-  For a worker of several models, so are each model's workers of its role in the holder's registry.
+- The host checks a bounded advancing window of its peer index for the target's list, and for each live registered model of a multi-model worker's role.
+  A standing peer outside that window may leave the veto unsaid on that request.
 
 - A veto the host says itself can land on the other worker while the breaker's stands.
   The list is then empty for the host, and the controller sheds its requests of the list until a veto ends.
