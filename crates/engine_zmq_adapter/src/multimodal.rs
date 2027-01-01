@@ -34,13 +34,28 @@ impl Decoded {
     }
 
     fn row_nbytes(&self) -> Result<usize, String> {
-        let inner: usize = self.shape.iter().skip(1).product();
-        Ok(inner * self.elem_size()?)
+        self.shape
+            .iter()
+            .skip(1)
+            .try_fold(self.elem_size()?, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                format!(
+                    "tensor row byte size overflows usize for shape {:?} of dtype {:?}",
+                    self.shape, self.dtype
+                )
+            })
     }
 
     fn slice_rows(&self, start: usize, stop: usize) -> Result<WireTensor, String> {
+        if self.shape.is_empty() {
+            return Err("cannot slice rows of a 0-D tensor".to_string());
+        }
         let row = self.row_nbytes()?;
-        let (lo, hi) = (start * row, stop * row);
+        let (Some(lo), Some(hi)) = (start.checked_mul(row), stop.checked_mul(row)) else {
+            return Err(format!(
+                "row slice {start}..{stop} byte offset overflows usize for row size {row}"
+            ));
+        };
         if hi > self.bytes.len() || start > stop {
             return Err(format!(
                 "row slice {start}..{stop} out of bounds for tensor of {} bytes",
@@ -1085,5 +1100,72 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[test]
+    fn rejects_row_nbytes_and_slice_rows_overflow_without_panicking() {
+        for model_dtype in [ModelDtype::Float32, ModelDtype::BFloat16] {
+            let mut mm = base_inputs();
+            mm.mm_placeholders = placeholders(&[(0, 1)]);
+            mm.mm_hashes = vec!["h0".to_string()];
+            mm.pixel_values = Some(inline_tensor(
+                vec![0, u32::MAX, u32::MAX, 2],
+                "float32",
+                vec![],
+            ));
+            mm.batched_keys = vec!["sizes".to_string()];
+            mm.flat_keys = [("pixel_values".to_string(), "sizes".to_string())].into();
+            mm.model_specific_tensors = [(
+                "sizes".to_string(),
+                inline_tensor(vec![1], "int64", i64_bytes(&[0])),
+            )]
+            .into();
+
+            let err = build_mm_features(mm, &[0; 2], model_dtype)
+                .expect_err("overflowing row_nbytes must return Err");
+            assert!(err.contains("overflows"), "{model_dtype:?}: {err}");
+        }
+
+        let crafted = decoded(vec![0, u32::MAX, u32::MAX, 2], "float32", vec![]);
+        assert!(crafted
+            .slice_rows(0, 0)
+            .expect_err("overflowing row_nbytes")
+            .contains("overflows"));
+
+        let small = decoded(vec![2, 4], "float32", f32_bytes(&[0.0; 8]));
+        assert_eq!(
+            small.slice_rows(0, 0).expect("empty slice").shape,
+            vec![0, 4]
+        );
+        assert_eq!(
+            small.slice_rows(0, 2).expect("full slice").shape,
+            vec![2, 4]
+        );
+        assert!(small
+            .slice_rows(0, 3)
+            .expect_err("past end")
+            .contains("out of bounds"));
+        assert!(small
+            .slice_rows(2, 1)
+            .expect_err("inverted range")
+            .contains("out of bounds"));
+        assert!(small
+            .slice_rows(usize::MAX, usize::MAX)
+            .expect_err("lo/hi overflow")
+            .contains("overflows"));
+        assert!(small
+            .slice_rows(0, usize::MAX)
+            .expect_err("hi overflow")
+            .contains("overflows"));
+
+        let scalar = Decoded {
+            dtype: "float32".to_string(),
+            shape: vec![],
+            bytes: Bytes::from_static(&[0; 4]),
+        };
+        assert!(scalar
+            .slice_rows(0, 1)
+            .expect_err("0-D slice")
+            .contains("0-D"));
     }
 }
