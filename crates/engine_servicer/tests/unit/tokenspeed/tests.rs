@@ -6204,122 +6204,53 @@ async fn fan_out_early_choice_response_keeps_fallback_sample_when_later_choice_b
 
 #[tokio::test]
 async fn fallback_prefill_excludes_shared_input_writer_stall() {
-    use zeromq::{
-        prelude::{SocketRecv, SocketSend},
-        ZmqMessage,
-    };
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let held = h
+        .server
+        .state
+        .shared
+        .engine()
+        .unwrap()
+        .hold_tokenspeed_input_credit()
+        .await
+        .expect("TokenSpeed backend");
 
-    let mut p = start_proxied_prefill_servicer().await;
-    let loads = &p.server.state.shared.loads;
-    let mut s_sync = generate::generate(
-        &p.server.state,
-        generate_request("stall_sync", false, Vec::new()),
-        servicer::RequestOrigin::HealthProbe,
-    )
-    .bounded()
-    .await
-    .unwrap();
-    let sync_frames = p.engine_in.recv().bounded().await.unwrap().into_vec();
-    let sync_add: TokenizedGenerateReqInput = decode_msgpack(sync_frames[1].as_ref()).unwrap();
-    assert_eq!(sync_add.rid, "stall_sync");
-
-    p.budget.store(0, Ordering::Release);
-    let mut blocker_head = generate_request("stall_head", false, Vec::new());
-    blocker_head.mm_inputs = Some(inline_mm_inputs(1 << 20));
-    let mut s_head = generate::generate(
-        &p.server.state,
-        blocker_head,
-        servicer::RequestOrigin::HealthProbe,
-    )
-    .bounded()
-    .await
-    .unwrap();
-    let mut blocker_tail = generate_request("stall_tail", false, Vec::new());
-    blocker_tail.mm_inputs = Some(inline_mm_inputs(33 << 20));
-    let mut s_tail = generate::generate(
-        &p.server.state,
-        blocker_tail,
-        servicer::RequestOrigin::HealthProbe,
-    )
-    .bounded()
-    .await
-    .unwrap();
-
-    let state = Arc::clone(&p.server.state);
+    let state = Arc::clone(&h.server.state);
     let mut measured_req = generate_request("stall_measured", false, Vec::new());
     measured_req.sampling_params.as_mut().unwrap().n = 2;
     #[expect(clippy::disallowed_methods, reason = "awaited by the test")]
-    let mut measured_task = Some(tokio::spawn(async move {
+    let measured_task = tokio::spawn(async move {
         generate::generate(&state, measured_req, servicer::RequestOrigin::Client).await
-    }));
-    let mut measured_stream = None;
+    });
 
     tokio::time::sleep(Duration::from_millis(200)).await;
-    if measured_task
-        .as_ref()
-        .is_some_and(|handle| handle.is_finished())
-    {
-        let res = measured_task
-            .take()
-            .unwrap()
-            .bounded()
-            .await
-            .unwrap()
-            .map(|_| "Ok(stream)");
+    if measured_task.is_finished() {
+        let res = measured_task.bounded().await.unwrap().map(|_| "Ok(stream)");
         panic!("measured request did not stall in reserve_input: res={res:?}");
     }
 
     let before_release = Instant::now();
-    p.budget.store(usize::MAX, Ordering::Release);
-    p.resume.notify_one();
+    drop(held);
 
-    for expected_rid in [
-        "stall_head",
-        "stall_tail",
-        "stall_measured-0",
-        "stall_measured-1",
-    ] {
-        let frames = recv_frame_with_task(
-            &mut p.engine_in,
-            &mut measured_task,
-            &mut measured_stream,
-            expected_rid,
-        )
-        .await;
-        let add: TokenizedGenerateReqInput = decode_msgpack(frames[1].as_ref()).unwrap();
-        assert_eq!(add.rid, expected_rid);
+    let mut s_measured = measured_task.bounded().await.unwrap().unwrap();
+    for expected_rid in ["stall_measured-0", "stall_measured-1"] {
+        assert_eq!(recv_add(&mut h.engine_in).bounded().await.rid, expected_rid);
     }
 
-    let mut s_measured = match measured_stream {
-        Some(s) => s,
-        None => measured_task
-            .take()
-            .unwrap()
-            .bounded()
-            .await
-            .unwrap()
-            .unwrap(),
-    };
     tokio::time::sleep(Duration::from_millis(20)).await;
-    p.engine_out
-        .send(ZmqMessage::from(encode_raw_timing_batch(
-            &[
-                ("stall_measured-0", vec![10], "length", 200, 1, 0),
-                ("stall_measured-1", vec![11], "length", 200, 1, 0),
-                ("stall_head", vec![12], "length", 1, 1, 0),
-                ("stall_tail", vec![13], "length", 1, 1, 0),
-                ("stall_sync", vec![14], "length", 1, 1, 0),
-            ],
-            serde_json::json!([]),
-        )))
-        .bounded()
-        .await
-        .unwrap();
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("stall_measured-0", vec![10], "length", 200, 1, 0),
+            ("stall_measured-1", vec![11], "length", 200, 1, 0),
+        ],
+        serde_json::json!([]),
+    )
+    .bounded()
+    .await;
     while s_measured.next().bounded().await.is_some() {}
     let after_receipt = Instant::now();
-    while s_head.next().bounded().await.is_some() {}
-    while s_tail.next().bounded().await.is_some() {}
-    while s_sync.next().bounded().await.is_some() {}
 
     assert_eq!(loads.prefill_samples(0), 2);
     let rate = loads
@@ -6332,8 +6263,7 @@ async fn fallback_prefill_excludes_shared_input_writer_stall() {
         "shared input-writer stall must not deflate fallback prefill throughput: \
          got {rate}, expected >= {post_release_floor}"
     );
-    p.proxy_task.abort();
-    p.server.stop(Duration::from_secs(5)).expect("clean stop");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
 #[tokio::test]

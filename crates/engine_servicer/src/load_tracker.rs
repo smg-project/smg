@@ -28,7 +28,6 @@ const PENDING_COMPACT_SLACK: usize = 64;
 const _: () =
     assert!(PREFILL_ENTRIES as u64 * PREFILL_ENTRY_SPAN.as_secs() >= PREFILL_SAMPLE_TTL.as_secs());
 
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PrefillSample {
     /// Engine monotonic `(tokens, start, end)` seconds (vLLM).
     EngineInterval(u32, f64, f64),
@@ -255,8 +254,7 @@ impl LoadTracker {
             |d| d.as_secs_f64(),
         );
         let start = end - prefill_secs;
-        let valid = start.is_finite() && end.is_finite() && start < end;
-        valid && self.retain_prefill(rank, tokens, start, end, at)
+        start.is_finite() && start < end && self.retain_prefill(rank, tokens, start, end, at)
     }
 
     pub(crate) fn prefill_observed(
@@ -289,14 +287,13 @@ impl LoadTracker {
         let mut inner = self.lock();
         let figures = inner.ranks.entry(rank).or_default();
         let p = &mut figures.prefills;
-        if let Some(entry) = p.iter_mut().rev().find(|e| {
+        if let Some(e) = p.iter_mut().rev().find(|e| {
             let (lo, hi) = (e.opened.min(now), e.observed.max(now));
             hi.saturating_duration_since(lo) < PREFILL_ENTRY_SPAN && e.overlaps(start, end)
         }) {
-            (entry.opened, entry.observed) = (entry.opened.min(now), entry.observed.max(now));
-            (entry.start, entry.end) = (entry.start.min(start), entry.end.max(end));
-            entry.samples = entry.samples.saturating_add(1);
-            entry.tokens += u64::from(tokens);
+            (e.opened, e.observed) = (e.opened.min(now), e.observed.max(now));
+            (e.start, e.end) = (e.start.min(start), e.end.max(end));
+            (e.samples, e.tokens) = (e.samples.saturating_add(1), e.tokens + u64::from(tokens));
             drop(inner);
             self.signal.bump();
             return true;
@@ -425,6 +422,8 @@ impl LoadTracker {
 /// reading is low, never high.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrefillProbe {
+    /// `None`: not armed. `Some(None)`: armed; its start is the writer's admission of the request,
+    /// set from the first output (`ChoiceLoad::admitted_at`). `Some(Some(at))`: armed from `at`.
     started: Option<Option<Instant>>,
     deferred: bool,
     provisional: Option<(u32, Instant, Instant)>,
@@ -524,21 +523,18 @@ impl ChoiceLoad {
         if !self.counted || self.probe.fired {
             return;
         }
-        let now = Instant::now();
-        match sample {
-            PrefillSample::EngineInterval(tokens, start, end) => {
-                loads.prefill_computed(self.rank, tokens, start, end);
+        if let PrefillSample::Anchored(tokens, prefill, tail, at) = sample {
+            if !loads.prefill_anchored_at(self.rank, tokens, prefill, tail, at, Instant::now()) {
+                self.probe.started = self.probe.started.filter(|_| self.probe.deferred);
+                return;
             }
-            PrefillSample::Anchored(tokens, prefill, tail, at) => {
-                if !loads.prefill_anchored_at(self.rank, tokens, prefill, tail, at, now) {
-                    self.probe.started = self.probe.started.filter(|_| self.probe.deferred);
-                    return;
-                }
-            }
+        } else if let PrefillSample::EngineInterval(tokens, start, end) = sample {
+            loads.prefill_computed(self.rank, tokens, start, end);
         }
         (self.probe.started, self.probe.provisional, self.probe.fired) = (None, None, true);
     }
 
+    /// Fills an armed probe's start from the writer's admission instant, if none is set yet.
     pub(crate) fn admitted_at(&mut self, at: Instant) {
         if let Some(slot @ None) = &mut self.probe.started {
             *slot = Some(at);

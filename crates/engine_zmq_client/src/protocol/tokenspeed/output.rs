@@ -184,59 +184,36 @@ impl RequestTiming {
         let kv_ready = self.kv_ready_ns?;
         let prefill = kv_ready.checked_sub(self.accepted_ns?).filter(|&n| n > 0)? as f64 / 1e9;
         let tail = self.finished_ns.map_or(0, |f| f.saturating_sub(kv_ready)) as f64 / 1e9;
-        (prefill.is_finite() && prefill > 0.0).then_some((prefill, tail))
+        Some((prefill, tail))
     }
 }
 
 type DeResult<T, E> = std::result::Result<T, E>;
-
 macro_rules! timing_seed {
     (@skip $v:ty; $($m:ident($($a:ty)?)),*) => { $(fn $m<E: DeError>(self $(, _: $a)?) -> DeResult<$v, E> { Ok(Default::default()) })* };
-    ($n:ident => $v:ty, $($b:tt)*) => {
-        struct $n;
+    ($n:ident => $v:ty, $($b:tt)*) => { struct $n;
         impl<'de> DeserializeSeed<'de> for $n { type Value = $v; fn deserialize<D: Deserializer<'de>>(self, d: D) -> DeResult<$v, D::Error> { d.deserialize_any(self) } }
-        impl<'de> Visitor<'de> for $n {
-            type Value = $v;
+        impl<'de> Visitor<'de> for $n { type Value = $v;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(stringify!($n)) }
             timing_seed!(@skip $v; visit_bool(bool), visit_f64(f64), visit_bytes(&[u8]), visit_none(), visit_unit());
             fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> DeResult<$v, D::Error> { IgnoredAny::deserialize(d)?; Ok(Default::default()) }
             fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> DeResult<$v, A::Error> { while s.next_element::<IgnoredAny>()?.is_some() {} Ok(Default::default()) }
-            $($b)*
-        }
-    };
+            $($b)* } };
     (scalar $n:ident => $v:ty, $($b:tt)*) => { timing_seed!($n => Option<$v>, fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> DeResult<Option<$v>, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) } $($b)*); };
-    (map $n:ident => $v:ty, |$o:ident, $m:ident| { $($p:pat => $e:expr),+ $(,)? }) => {
+    (map $n:ident => $v:ty, |$o:ident, $m:ident| { $($p:pat => $e:expr),+ } $(; $d:ty)?) => {
         timing_seed!($n => $v, timing_seed!(@skip $v; visit_i64(i64), visit_u64(u64), visit_str(&str));
-            fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> DeResult<$v, A::Error> {
-                let mut $o = <$v>::default();
-                while let Some(k) = $m.next_key_seed(KeySeed)? { match k { $($p => $e,)+ _ => drop($m.next_value::<IgnoredAny>()?) } }
-                Ok($o)
-            });
-    };
+            fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> DeResult<$v, A::Error> { let mut $o = <$v>::default();
+                while let Some(k) = $m.next_key_seed(KeySeed)? { match k { $($p => $e,)+ _ => drop($m.next_value::<IgnoredAny>()?) } } Ok($o) });
+        $(impl<'de> Deserialize<'de> for $d { fn deserialize<D: Deserializer<'de>>(d: D) -> DeResult<Self, D::Error> { $n.deserialize(d) } })? };
 }
-
-timing_seed!(scalar KeySeed => &'static str,
-    timing_seed!(@skip Option<&'static str>; visit_i64(i64), visit_u64(u64));
-    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<&'static str>, E> { Ok(["events", "accepted", "kv_ready", "finished", "ts_mono_ns"].into_iter().find(|&k| k == v)) }
-);
-timing_seed!(scalar NanosSeed => u64,
-    fn visit_i64<E: DeError>(self, v: i64) -> DeResult<Option<u64>, E> { Ok(u64::try_from(v).ok()) }
-    fn visit_u64<E: DeError>(self, v: u64) -> DeResult<Option<u64>, E> { Ok(Some(v)) }
-    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<u64>, E> { Ok(v.parse().ok()) }
-);
+timing_seed!(scalar KeySeed => &'static str, timing_seed!(@skip Option<&'static str>; visit_i64(i64), visit_u64(u64));
+    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<&'static str>, E> { Ok(["events", "accepted", "kv_ready", "finished", "ts_mono_ns"].into_iter().find(|&k| k == v)) });
+timing_seed!(scalar NanosSeed => u64, fn visit_i64<E: DeError>(self, v: i64) -> DeResult<Option<u64>, E> { Ok(u64::try_from(v).ok()) }
+    fn visit_u64<E: DeError>(self, v: u64) -> DeResult<Option<u64>, E> { Ok(Some(v)) } fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<u64>, E> { Ok(v.parse().ok()) });
 timing_seed!(map StampSeed => Option<u64>, |ts, m| { Some("ts_mono_ns") => ts = m.next_value_seed(NanosSeed)? });
-timing_seed!(map EventsSeed => RequestTiming, |out, m| {
-    Some("accepted") => out.accepted_ns = m.next_value_seed(StampSeed)?,
-    Some("kv_ready") => out.kv_ready_ns = m.next_value_seed(StampSeed)?,
-    Some("finished") => out.finished_ns = m.next_value_seed(StampSeed)?,
-});
-timing_seed!(map EntrySeed => RequestTiming, |out, m| { Some("events") => out = m.next_value_seed(EventsSeed)? });
-
-impl<'de> Deserialize<'de> for RequestTiming {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> DeResult<Self, D::Error> {
-        EntrySeed.deserialize(d)
-    }
-}
+timing_seed!(map EventsSeed => RequestTiming, |out, m| { Some("accepted") => out.accepted_ns = m.next_value_seed(StampSeed)?,
+    Some("kv_ready") => out.kv_ready_ns = m.next_value_seed(StampSeed)?, Some("finished") => out.finished_ns = m.next_value_seed(StampSeed)? });
+timing_seed!(map EntrySeed => RequestTiming, |out, m| { Some("events") => out = m.next_value_seed(EventsSeed)? }; RequestTiming);
 
 #[derive(Debug, Deserialize)]
 struct FinishDetails {
@@ -677,7 +654,6 @@ impl BatchTokenIDOutSlim {
             LOGGED.call_once(|| tracing::warn!(rids = n, len, "dropping misaligned timing (once)"));
             request_timing.clear();
         }
-
         let mut statuses = finished_status_codes.into_iter();
         let mut messages = finished_messages.into_iter();
         let mut input_val = input_logprobs_val.into_iter();

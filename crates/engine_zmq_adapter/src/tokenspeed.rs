@@ -19,7 +19,6 @@ use engine_zmq_client::{
             sampling::SamplingParams as TokenSpeedSamplingParams,
             TokenSpeedProtocol,
         },
-        EngineProtocol,
     },
     ConnectedEngine, EngineId,
 };
@@ -72,8 +71,7 @@ pub struct TokenSpeedGenerateStream {
     pending: Option<vllm::GenerateResponse>,
     /// The proto carries prompt logprobs on the first token-bearing chunk only.
     input_logprobs_emitted: bool,
-    prefill_sample: Option<(u32, f64, f64, Instant)>,
-    prefill_sampled: bool,
+    prefill_sample: Option<Option<(u32, f64, f64, Instant)>>,
 }
 
 impl TokenSpeedGenerateStream {
@@ -92,13 +90,12 @@ impl TokenSpeedGenerateStream {
             pending: None,
             input_logprobs_emitted: false,
             prefill_sample: None,
-            prefill_sampled: false,
         }
     }
 
     /// Engine-timed `(computed_tokens, prefill_secs, decode_tail_secs, received_at)`, once.
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64, Instant)> {
-        self.prefill_sample.take()
+        self.prefill_sample.as_mut().and_then(Option::take)
     }
 
     /// `(admitted_at, received_at)` captured on the input writer and PULL socket for the last output.
@@ -263,13 +260,12 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             &mut self.pending,
             &mut self.input_logprobs_emitted,
         );
-        if !self.prefill_sampled {
+        if self.prefill_sample.is_none() {
             if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
-                self.prefill_sampled = true;
                 let state = &self.state;
                 let computed = state.prompt_tokens.saturating_sub(state.cached_tokens);
                 let at = self.output_window().map_or_else(Instant::now, |w| w.1);
-                self.prefill_sample = Some((computed, prefill, tail, at));
+                self.prefill_sample = Some(Some((computed, prefill, tail, at)));
             }
         }
         Ok(response)
@@ -586,9 +582,9 @@ impl LogprobColumns {
     pub(crate) fn of(engines: &[ConnectedEngine]) -> (Self, SlimOutputLayout) {
         let layouts: Vec<SlimOutputLayout> = engines
             .iter()
-            .map(|engine| TokenSpeedProtocol::read_layout(&engine.ready_response))
+            .map(|engine| SlimOutputLayout::declared(&engine.ready_response.positional_layouts))
             .collect();
-        let shared = TokenSpeedProtocol::shared_layout(&layouts);
+        let shared = SlimOutputLayout::shared(&layouts);
         let prompt = shared.carries_prompt_logprobs();
         let top = shared.carries_top_logprobs();
         (Self { prompt, top }, shared)

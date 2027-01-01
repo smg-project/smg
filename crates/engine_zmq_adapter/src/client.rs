@@ -2060,6 +2060,14 @@ impl ZmqEngineClient {
         }
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_tokenspeed_input_credit(&self) -> Option<Arc<dyn Send + Sync>> {
+        match &self.backend {
+            ZmqBackend::TokenSpeed(c) => Some(c.hold_input_credit().await),
+            _ => None,
+        }
+    }
+
     /// Health as an RPC-shaped response, derived from local liveness.
     pub fn health_check(&self) -> vllm::HealthCheckResponse {
         let alive = self.is_alive();

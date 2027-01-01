@@ -2551,6 +2551,12 @@ impl<P: EngineProtocol> Client<P> {
         }
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_input_credit(&self) -> Arc<dyn Send + Sync> {
+        self.set_input_queue_limit(1, usize::MAX);
+        self.inner.reserve_input(1).await
+    }
+
     /// Send one engine a message under the protocol's add frame that the engine consumes itself:
     /// nothing answers it, and no stream or in-flight slot is taken.
     pub async fn notify(&self, engine_id: &EngineId, payload: Vec<u8>) -> Result<()> {
