@@ -32,7 +32,7 @@ use crate::workflow::steps::shared::registration_hold;
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
-        CircuitBreakerConfig, RouterConfig,
+        CircuitBreakerConfig, RetryConfig, RouterConfig,
     },
     routers::{
         common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
@@ -132,7 +132,7 @@ pub(crate) fn control_character_refusal<'a>(
 /// probe interval and a probe timeout the health schedule can hold; breaker and
 /// retry overrides at the floors of the global settings. A violation is a
 /// `400 Bad Request` naming the field.
-fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
+fn validate_spec(spec: &WorkerSpec, base_retry: &RetryConfig) -> Result<(), WorkerServiceError> {
     if spec.url.len() > MAX_WORKER_URL_BYTES {
         return Err(bad_request(format!(
             "url is {} bytes long; at most {MAX_WORKER_URL_BYTES} are accepted",
@@ -151,7 +151,7 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     validate_labels(&spec.labels)?;
     validate_cost(spec.cost)?;
     validate_health(&spec.health)?;
-    validate_resilience(&spec.resilience)?;
+    validate_resilience(&spec.resilience, base_retry)?;
     if spec.kv_block_size == Some(0) {
         return Err(bad_request(
             "kv_block_size must be at least 1 (tokens per KV block)".to_string(),
@@ -197,7 +197,10 @@ fn validate_cost(cost: f32) -> Result<(), WorkerServiceError> {
     Ok(())
 }
 
-fn validate_resilience(resilience: &ResilienceUpdate) -> Result<(), WorkerServiceError> {
+fn validate_resilience(
+    resilience: &ResilienceUpdate,
+    base_retry: &RetryConfig,
+) -> Result<(), WorkerServiceError> {
     // A given zero is refused whatever the breaker's switches say; an override left out passes.
     ConfigValidator::validate_circuit_breaker(
         [
@@ -214,6 +217,11 @@ fn validate_resilience(resilience: &ResilienceUpdate) -> Result<(), WorkerServic
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
+    if resilience.max_retries == Some(0) {
+        return Err(bad_request(
+            "resilience.max_retries must be at least 1 (set to 1 to disable retries)".to_string(),
+        ));
+    }
     if resilience.initial_backoff_ms == Some(0) {
         return Err(bad_request(
             "resilience.initial_backoff_ms must be greater than 0".to_string(),
@@ -224,7 +232,13 @@ fn validate_resilience(resilience: &ResilienceUpdate) -> Result<(), WorkerServic
             "resilience.max_backoff_ms must be greater than 0".to_string(),
         ));
     }
-    if let (Some(initial), Some(max)) = (resilience.initial_backoff_ms, resilience.max_backoff_ms) {
+    if resilience.initial_backoff_ms.is_some() || resilience.max_backoff_ms.is_some() {
+        let initial = resilience
+            .initial_backoff_ms
+            .unwrap_or(base_retry.initial_backoff_ms);
+        let max = resilience
+            .max_backoff_ms
+            .unwrap_or(base_retry.max_backoff_ms);
         if max < initial {
             return Err(bad_request(format!(
                 "resilience.max_backoff_ms ({max}) must be >= resilience.initial_backoff_ms ({initial})"
@@ -693,7 +707,7 @@ impl WorkerService {
         &self,
         config: WorkerSpec,
     ) -> Result<CreateWorkerResult, WorkerServiceError> {
-        validate_spec(&config)?;
+        validate_spec(&config, &self.router_config.effective_retry_config())?;
         validate_worker_url_request(&config.url)?;
         Self::require_provider_router(&config)?;
 
@@ -823,7 +837,7 @@ impl WorkerService {
         refuse_discovery_owned(existing.as_ref())?;
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
-        validate_spec(&config)?;
+        validate_spec(&config, &self.router_config.effective_retry_config())?;
         self.check_key_for(&url, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 

@@ -46,6 +46,15 @@ pub fn live_holders_in<R>(
     ttl: Duration,
     with: impl FnOnce(&[PlacementHolder]) -> R,
 ) -> Option<R> {
+    {
+        let holders = map.get(&key)?;
+        if holders
+            .iter()
+            .all(|h| now.duration_since(h.last_touch) <= ttl)
+        {
+            return Some(with(&holders));
+        }
+    }
     let mut holders = map.get_mut(&key)?;
     holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
     Some(with(&holders))

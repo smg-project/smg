@@ -247,3 +247,73 @@ async fn a_header_naming_an_unsupported_critical_member_is_refused() {
         "expected InvalidToken, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_far_future_exp_does_not_panic_and_still_blocks_jti_replay() {
+    let validator = test_support::validator_with_jti_check().await;
+
+    for (exp, jti) in [
+        (u64::MAX, "jti-u64-max"),
+        (i64::MAX as u64, "jti-i64-max"),
+        (now() + 3600, "jti-normal"),
+    ] {
+        let tok = test_support::token_with_exp_and_jti(exp, jti);
+        let validated = validator.validate(&tok).await.unwrap();
+        assert_eq!(validated.subject, "alice");
+
+        let replay = validator.validate(&tok).await.unwrap_err();
+        assert!(
+            matches!(&replay, JwtValidatorError::TokenReplay(seen) if seen == jti),
+            "expected TokenReplay({jti}), got {replay:?}"
+        );
+    }
+}
+
+#[test]
+fn jti_expiry_uses_checked_addition_and_preserves_boundaries() {
+    let now = Instant::now();
+    let now_unix = Duration::from_secs(1_700_000_000);
+
+    assert_eq!(
+        jti_expires_at(now, Some(1_700_000_120), now_unix),
+        Some(now + Duration::from_secs(120))
+    );
+    assert_eq!(
+        jti_expires_at(now, Some(1_700_000_000), now_unix),
+        Some(now + Duration::from_secs(60))
+    );
+    assert_eq!(
+        jti_expires_at(now, Some(1_699_999_990), now_unix),
+        Some(now + Duration::from_secs(60))
+    );
+    assert_eq!(
+        jti_expires_at(now, None, now_unix),
+        Some(now + Duration::from_secs(3600))
+    );
+    assert_eq!(jti_expires_at(now, Some(u64::MAX), now_unix), None);
+
+    assert!(is_jti_active(None, now));
+    assert!(is_jti_active(Some(now + Duration::from_nanos(1)), now));
+    assert!(!is_jti_active(Some(now), now));
+}
+
+#[tokio::test]
+async fn an_expired_jti_cache_entry_is_replaced_and_subsequent_replay_is_blocked() {
+    let validator = test_support::validator_with_jti_check().await;
+    let expired_at = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    validator.jti_cache.as_ref().unwrap().lock().put(
+        "reusable-jti".to_string(),
+        JtiCacheEntry {
+            expires_at: Some(expired_at),
+        },
+    );
+
+    let tok = test_support::token_with_exp_and_jti(now() + 3600, "reusable-jti");
+    assert!(validator.validate(&tok).await.is_ok());
+    assert!(matches!(
+        validator.validate(&tok).await,
+        Err(JwtValidatorError::TokenReplay(ref seen)) if seen == "reusable-jti"
+    ));
+}

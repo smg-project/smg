@@ -993,6 +993,10 @@ async fn create_worker_validates_resilience_retry_overrides() {
             "resilience.jitter_factor",
         ),
         (
+            json!({"url": url, "resilience": {"max_retries": 0}}),
+            "resilience.max_retries",
+        ),
+        (
             json!({"url": url, "resilience": {"initial_backoff_ms": 0}}),
             "resilience.initial_backoff_ms",
         ),
@@ -1002,6 +1006,14 @@ async fn create_worker_validates_resilience_retry_overrides() {
         ),
         (
             json!({"url": url, "resilience": {"initial_backoff_ms": 500, "max_backoff_ms": 100}}),
+            "resilience.max_backoff_ms",
+        ),
+        (
+            json!({"url": url, "resilience": {"max_backoff_ms": 10}}),
+            "resilience.max_backoff_ms",
+        ),
+        (
+            json!({"url": url, "resilience": {"initial_backoff_ms": 30_001}}),
             "resilience.max_backoff_ms",
         ),
     ];
@@ -1048,10 +1060,12 @@ async fn create_worker_validates_resilience_retry_overrides() {
     // Valid, boundary, single-sided, and omitted retry overrides pass validate_spec.
     let accepted = [
         json!({"url": url}),
-        json!({"url": url, "resilience": {"backoff_multiplier": 1.0, "jitter_factor": 0.0, "initial_backoff_ms": 1, "max_backoff_ms": 1}}),
+        json!({"url": url, "resilience": {"max_retries": 1, "backoff_multiplier": 1.0, "jitter_factor": 0.0, "initial_backoff_ms": 1, "max_backoff_ms": 1}}),
         json!({"url": url, "resilience": {"backoff_multiplier": 2.5, "jitter_factor": 1.0, "initial_backoff_ms": 50, "max_backoff_ms": 500}}),
         json!({"url": url, "resilience": {"initial_backoff_ms": 500}}),
-        json!({"url": url, "resilience": {"max_backoff_ms": 10}}),
+        json!({"url": url, "resilience": {"initial_backoff_ms": 30_000}}),
+        json!({"url": url, "resilience": {"max_backoff_ms": 50}}),
+        json!({"url": url, "resilience": {"max_backoff_ms": 100}}),
     ];
     for body in accepted {
         let spec: WorkerSpec = serde_json::from_value(body.clone()).expect("valid JSON spec");
@@ -1064,6 +1078,55 @@ async fn create_worker_validates_resilience_retry_overrides() {
                 WorkerServiceError::QueueNotInitialized
             ),
             "{body} should pass validate_spec"
+        );
+    }
+
+    // Single-sided overrides validate against the service's configured router retry bounds.
+    let custom_router = RouterConfig {
+        retry: RetryConfig {
+            initial_backoff_ms: 200,
+            max_backoff_ms: 1_000,
+            ..RetryConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let custom_service = WorkerService::new(
+        Arc::new(WorkerRegistry::new()),
+        Arc::new(std::sync::OnceLock::new()),
+        custom_router,
+    );
+    for body in [
+        json!({"url": url, "resilience": {"max_backoff_ms": 150}}),
+        json!({"url": url, "resilience": {"initial_backoff_ms": 1_500}}),
+    ] {
+        let spec: WorkerSpec = serde_json::from_value(body.clone()).expect("valid JSON spec");
+        let err = custom_service
+            .create_worker(spec)
+            .await
+            .expect_err(&body.to_string());
+        assert!(
+            matches!(err, WorkerServiceError::BadRequest { .. }),
+            "{body}: {err}"
+        );
+        assert!(
+            err.to_string().contains("resilience.max_backoff_ms"),
+            "{body}: {err}"
+        );
+    }
+    for body in [
+        json!({"url": url, "resilience": {"max_backoff_ms": 200}}),
+        json!({"url": url, "resilience": {"initial_backoff_ms": 1_000}}),
+    ] {
+        let spec: WorkerSpec = serde_json::from_value(body.clone()).expect("valid JSON spec");
+        assert!(
+            matches!(
+                custom_service
+                    .create_worker(spec)
+                    .await
+                    .expect_err("queue is uninitialized"),
+                WorkerServiceError::QueueNotInitialized
+            ),
+            "{body} should pass validate_spec against custom router retry bounds"
         );
     }
 }

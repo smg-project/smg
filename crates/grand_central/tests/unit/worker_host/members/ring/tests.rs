@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
-use super::{carried, merged, point_of, MembersRing, GONE, MARKED_IN_PLACE, POINTS};
+use super::{carried, merged, point_of, MembersRing, GONE, MARKED_IN_PLACE, POINTS, SMALL_WALK};
 use crate::{
     engine::{FixedFacts, PublishedList, WorkerId},
     policies::consistent_hashing::LentRing,
@@ -331,4 +331,68 @@ fn lists_key_matches_ring_key_across_rotations() {
         fleet.key(),
         "subset has a distinct key"
     );
+}
+
+fn reference_walk_ids(ring: &MembersRing, position: u64) -> Vec<WorkerId> {
+    let start = ring.points.partition_point(|&(at, _)| at < position);
+    let mut visited = vec![false; ring.workers.len()];
+    let mut order = Vec::with_capacity(ring.workers.len());
+    for &(_, worker) in ring.points[start..].iter().chain(&ring.points[..start]) {
+        let idx = worker as usize;
+        if !visited[idx] {
+            visited[idx] = true;
+            order.push(ring.workers[idx].1);
+        }
+    }
+    order
+}
+
+#[test]
+fn walk_from_matches_reference_order_across_sizes_and_early_stops() {
+    assert_eq!(SMALL_WALK, 8);
+    assert_eq!(MARKED_IN_PLACE, 1024);
+
+    let max_workers = 2048;
+    let pool: Vec<String> = (0..max_workers)
+        .map(|at| format!("http://pool-{at}:8000"))
+        .collect();
+    let pool_refs: Vec<&str> = pool.iter().map(String::as_str).collect();
+
+    for count in [0, 1, 7, 8, 9, 256, 257, 512, 1024, 2048] {
+        let ring = ring_over(&pool_refs[..count]);
+        let mut positions = vec![0_u64, SESSION_A, u64::MAX];
+        if !ring.points.is_empty() {
+            positions.push(ring.points[ring.points.len() / 2].0);
+        }
+        for position in positions {
+            let expected = reference_walk_ids(&ring, position);
+            assert_eq!(expected.len(), count);
+            for limit in [1_usize, 4, 8, 9, 20, usize::MAX] {
+                let mut got = Vec::new();
+                ring.walk_ids(position, &mut |id| {
+                    got.push(id);
+                    got.len() == limit
+                });
+                let want_len = limit.min(count);
+                assert_eq!(
+                    got.as_slice(),
+                    &expected[..want_len],
+                    "count={count} pos={position:#x} limit={limit}"
+                );
+            }
+        }
+        let urls = walk(&ring, SESSION_A);
+        let expected_urls: Vec<&str> = reference_walk_ids(&ring, SESSION_A)
+            .into_iter()
+            .map(|id| {
+                ring.workers
+                    .iter()
+                    .find(|(_, w)| *w == id)
+                    .expect("worker id present")
+                    .0
+                    .as_ref()
+            })
+            .collect();
+        assert_eq!(urls, expected_urls, "walk URLs count={count}");
+    }
 }

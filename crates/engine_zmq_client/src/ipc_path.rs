@@ -103,18 +103,21 @@ async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let mut guard = lock(path, || tokio::time::sleep(PAUSE)).await?;
-    let (mut last, mut swept, mut sweep_err) = (Error::from(AddrInUse), false, None);
+    let (mut last, mut swept, mut dir_err) = (Error::from(AddrInUse), false, None);
+    let (mut tried, mut side_errs) = (Vec::new(), Vec::new());
     for _ in 0..MAX_SIDE_ATTEMPTS {
         let side = side_fn()?;
         let mut res = listen_by(side.clone(), path, |p| fs::remove_file(p));
         if !swept && matches!(&res, Err(e) if e.kind() == AddrInUse) {
             drop(guard);
-            let (d, s) = (dir.to_path_buf(), side.clone());
-            let h = tokio::task::spawn_blocking(move || sweep_dir(&d, Some(&s)));
-            let (done, err) = h.await.unwrap_or_default();
-            (swept, sweep_err) = (done, sweep_err.or(err));
+            let (d, s, warn) = (dir.to_path_buf(), side.clone(), dir_err.is_none());
+            let h = tokio::task::spawn_blocking(move || sweep_dir(&d, Some((&s, warn))));
+            let sw = h.await.unwrap_or_default();
+            swept = sw.done;
+            dir_err = dir_err.or(sw.dir_err);
+            side_errs.extend(sw.side_errs);
             guard = lock(path, || tokio::time::sleep(PAUSE)).await?;
-            res = listen_by(side, path, |p| fs::remove_file(p));
+            res = listen_by(side.clone(), path, |p| fs::remove_file(p));
         }
         match res {
             Ok(bound) => {
@@ -122,12 +125,22 @@ async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path
                 (!swept).then(|| spawn_bg_sweep(dir.to_path_buf()));
                 return Ok(bound);
             }
-            Err(e) if matches!(e.kind(), AddrInUse | NotFound) => last = e,
+            Err(e) if matches!(e.kind(), AddrInUse | NotFound) => {
+                tried.push(side);
+                last = e;
+            }
             Err(e) if e.kind() == AlreadyExists => return Err(AddrInUse.into()),
             Err(e) => return Err(e),
         }
     }
-    Err(sweep_err.unwrap_or(last))
+    let side_err = side_errs.into_iter().find_map(|(s, e)| {
+        let name = s.file_name()?;
+        tried
+            .iter()
+            .any(|t| t.file_name() == Some(name))
+            .then_some(e)
+    });
+    Err(side_err.or(dir_err).unwrap_or(last))
 }
 
 fn listen_by(side: PathBuf, path: &Path, unlink: impl Fn(&Path) -> Result<()>) -> Result<Bound> {
@@ -207,40 +220,71 @@ fn probe_dead(p: &Path, res: Result<Result<()>>) -> Result<bool> {
     }
 }
 
-fn sweep_dir(d: &Path, col: Option<&Path>) -> (bool, Option<Error>) {
+#[derive(Default, Debug)]
+struct Sweep {
+    done: bool,
+    dir_err: Option<Error>,
+    side_errs: Vec<(PathBuf, Error)>,
+}
+
+fn sweep_dir(d: &Path, col: Option<(&Path, bool)>) -> Sweep {
     let rd: DirRead = |p| Ok(Box::new(fs::read_dir(p)?.map(|r| r.map(|e| e.path()))));
     match tokio::net::UnixStream::pair().and_then(|(s, _)| s.peer_cred()) {
         Ok(c) => sweep_dir_with(d, col, c.uid(), rd),
-        Err(e) => (false, Some(warn_err(d, e))),
+        Err(e) => Sweep {
+            done: false,
+            dir_err: Some(warn_err(d, e)),
+            side_errs: Vec::new(),
+        },
     }
 }
 
-fn sweep_dir_with(d: &Path, col: Option<&Path>, u: u32, read: DirRead) -> (bool, Option<Error>) {
+fn sweep_dir_with(d: &Path, col: Option<(&Path, bool)>, u: u32, read: DirRead) -> Sweep {
     let ok_dir = fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && m.uid() == u);
     let entries = match ok_dir.then(|| read(d)) {
-        None => return (false, None),
+        None => return Sweep::default(),
         Some(Ok(entries)) => entries,
-        Some(Err(dir_err)) => match col.map(|s| (s, reclaim_dead_side(s, &[], u))) {
-            Some((_, Err(e))) => return (false, Some(e)),
-            Some((s, Ok(r))) if r || matches!(dead_id(s, u), Ok(None)) => return (false, None),
-            _ => return (false, Some(warn_err(d, dir_err))),
-        },
+        Some(Err(dir_err)) => {
+            let Some((s, warn)) = col else {
+                return Sweep::default();
+            };
+            return match reclaim_dead_side(s, &[], u) {
+                Err(e) => Sweep {
+                    side_errs: vec![(s.to_path_buf(), e)],
+                    ..Sweep::default()
+                },
+                Ok(true) => Sweep::default(),
+                Ok(false) if matches!(dead_id(s, u), Ok(None)) => Sweep::default(),
+                Ok(false) => Sweep {
+                    dir_err: Some(if warn { warn_err(d, dir_err) } else { dir_err }),
+                    ..Sweep::default()
+                },
+            };
+        }
     };
-    let (mut sides, mut pubs, mut err) = (Vec::new(), std::collections::HashMap::new(), None);
+    let (mut sides, mut pubs) = (Vec::new(), std::collections::HashMap::new());
+    let mut out = Sweep {
+        done: true,
+        ..Sweep::default()
+    };
     let ok = |n: &std::ffi::OsStr| !n.as_encoded_bytes().starts_with(OWN_NAME.as_bytes());
-    let mut put = |e| err = err.take().or(Some(e));
     for entry in entries {
         match entry.map(|p| (own_socket(&p, u), p.file_name().is_some_and(ok), p)) {
-            Err(e) => put(warn_err(d, e)),
+            Err(e) => {
+                let e = warn_err(d, e);
+                out.dir_err.get_or_insert(e);
+            }
             Ok((Some(s), _, p)) if p.file_name().is_some_and(is_side_name) => sides.push((p, s.0)),
             Ok((Some((i, 2..)), true, p)) => Vec::push(pubs.entry(i).or_default(), p),
             Ok(_) => {}
         }
     }
     for (s, i) in sides {
-        let _ = reclaim_dead_side(&s, pubs.get(&i).map_or(&[], Vec::as_slice), u).map_err(&mut put);
+        if let Err(e) = reclaim_dead_side(&s, pubs.get(&i).map_or(&[], Vec::as_slice), u) {
+            out.side_errs.push((s, e));
+        }
     }
-    (true, err)
+    out
 }
 
 fn reclaim_dead_side(side: &Path, siblings: &[PathBuf], uid: u32) -> Result<bool> {

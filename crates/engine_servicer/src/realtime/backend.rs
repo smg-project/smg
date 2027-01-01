@@ -89,14 +89,23 @@ struct CreditsInner {
     notify: Notify,
 }
 
+/// Matches `RealtimeDriverConfig::default().max_pending_commits + 4`.
+const DEFAULT_MAX_CREDIT_ENTRIES: usize = 12;
+
 /// Bounded, non-blocking sideband for reporting consumed PCM independently of `events`.
 ///
 /// Aggregates `(bytes, audio_ms)` per `utterance_generation` so credits stay bounded to active and
 /// queued generations even when transcript backpressure fills `events`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RealtimeAudioCredits {
     inner: Arc<CreditsInner>,
     max_entries: usize,
+}
+
+impl Default for RealtimeAudioCredits {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_CREDIT_ENTRIES)
+    }
 }
 
 impl fmt::Debug for RealtimeAudioCredits {
@@ -506,3 +515,7 @@ pub trait RealtimeSessionBackend: Send + Sync + 'static {
         events: RealtimeEventSender,
     ) -> BoxFuture<'_, Result<Arc<dyn RealtimeSessionHandle>, RealtimeBackendError>>;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/realtime/backend/tests.rs"]
+mod tests;
