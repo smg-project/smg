@@ -164,6 +164,58 @@ def test_the_running_window_takes_either_spelling_and_reads_zero_when_unset():
     assert EngineConfigView(SimpleNamespace(max_num_seqs=None)).server_args.running_window == 0
 
 
+@pytest.mark.parametrize(
+    ("mode", "window_kwargs", "extra_slots", "dp_size", "expected"),
+    [
+        ("decode", {"max_num_seqs": 160}, 160, 1, 320),
+        ("decode", {"max_num_seqs": 160}, 80, 2, 320),
+        ("decode", {"max_num_seqs": 160}, 16, 2, 192),
+        ("decode", {"max_num_seqs": 163}, 40, 4, 320),
+        ("decode", {"max_num_seqs": 163}, 0, 4, 163),
+        ("decode", {"max_running_requests": 160}, 160, 1, 320),
+        ("decode", {"max_num_seqs": 160}, 0, 1, 160),
+        ("decode", {"max_num_seqs": 160}, None, 1, 160),
+        ("decode", {"max_num_seqs": 160}, -16, 1, 160),
+        ("decode", {"max_num_seqs": 160}, True, 1, 160),
+        ("decode", {"max_num_seqs": None}, 160, 1, 0),
+        ("decode", {"max_num_seqs": 0}, 160, 1, 0),
+        ("prefill", {"max_num_seqs": 160}, 160, 1, 160),
+        ("null", {"max_num_seqs": 160}, 160, 1, 160),
+        (None, {"max_num_seqs": 160}, 160, 1, 160),
+        ("encode", {"max_num_seqs": 160}, 160, 1, 160),
+    ],
+)
+def test_decode_extra_slots_widen_only_disaggregated_decode_running_window(
+    mode, window_kwargs, extra_slots, dp_size, expected
+):
+    args = SimpleNamespace(
+        disaggregation_mode=mode,
+        disaggregation_decode_extra_slots=extra_slots,
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=dp_size)),
+        **window_kwargs,
+    )
+    assert EngineConfigView(args).server_args.running_window == expected
+
+
+def test_sglang_and_vllm_running_windows_ignore_tokenspeed_decode_extra_slots():
+    from smg_grpc_servicer.sglang.config_view import EngineConfigView as SglangConfigView
+    from smg_grpc_servicer.vllm.config_view import EngineConfigView as VllmConfigView
+
+    sglang_args = SimpleNamespace(
+        disaggregation_mode="decode",
+        max_running_requests=160,
+        disaggregation_decode_extra_slots=160,
+    )
+    assert SglangConfigView(sglang_args).server_args.max_running_requests == 160
+
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=160),
+        disaggregation_mode="decode",
+        disaggregation_decode_extra_slots=160,
+    )
+    assert VllmConfigView(vllm_config).max_num_seqs == 160
+
+
 def test_the_model_section_degrades_without_an_hf_config_and_requires_the_vocabulary():
     bare = ModelConfigSection.read(SimpleNamespace(vocab_size=100))
     assert (bare.hf_config, bare.eos_token_ids, bare.model_type, bare.architectures) == (

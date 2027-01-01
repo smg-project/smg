@@ -993,3 +993,24 @@ def test_vllm_snapshot_conversion_failure_on_one_rank_preserves_siblings_and_avo
     assert len(warnings) == 1
     assert "rank 1" in warnings[0]
     assert infos == []
+
+
+def test_pushed_vllm_records_carry_active_token_usage():
+    """Pushed vLLM EngineLoad records populate active_token_usage across idle, pull, and busy."""
+    from types import SimpleNamespace
+
+    from smg_grpc_proto import vllm_engine_pb2
+    from smg_grpc_servicer.vllm.scheduler_loads import load_record_lookup
+
+    has_active = "active_token_usage" in vllm_engine_pb2.SchedulerLoad.DESCRIPTOR.fields_by_name
+    raw = {0: _stats(0, 0, 0.0), 1: _stats(0, 1, 0.25), 2: _stats(3, 0, 0.5)}
+    servicer = _servicer_over(SimpleNamespace(last_scheduler_stats_dict=raw), managed=(0, 1, 2))
+    lookup = load_record_lookup(servicer.engine, trackers=servicer._loads)
+    for rank, expected in ((0, 0.0), (1, 0.25), (2, 0.5)):
+        for record in (servicer._load_record(rank), lookup(rank)):
+            assert record is not None
+            if has_active:
+                assert record.HasField("active_token_usage")
+                assert record.active_token_usage == expected
+            elif "active_token_usage" in record.DESCRIPTOR.fields_by_name:
+                assert not record.HasField("active_token_usage")
