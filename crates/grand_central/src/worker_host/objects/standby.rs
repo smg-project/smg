@@ -1,7 +1,7 @@
 //! The applier releases the log lock before the holder takes its turn, and the store's write
 //! returns first, so no store lock spans a registry write.
 
-use std::sync::{atomic::Ordering::Release, Arc};
+use std::sync::Arc;
 
 use smg_worker::{identity::basic::BasicWorker, registry::Generation};
 
@@ -35,7 +35,7 @@ impl<G: Generation> Objects<G> {
             (MembershipChange::Removed { id }, None) => {
                 let mut before = self.row_before(id);
                 let told = || store.follow_landed(at, epoch, change, None, before.as_mut());
-                let landed = leave_whole(store, &self.leaving, id, told, || self.end(id));
+                let landed = leave_whole(store, self, id, told, || self.end(id));
                 if landed {
                     self.resume_followed_overload_locked(store);
                 }
@@ -78,17 +78,16 @@ impl<G: Generation> Objects<G> {
                 } else {
                     OldLife::Ends
                 };
-                if next_life {
-                    self.leaving.fetch_add(1, Release);
-                }
+                let _leaving = match change {
+                    MembershipChange::Replaced { old, .. } => Some(self.leave(store, &[old])),
+                    _ => None,
+                };
                 let landed = store.follow_landed(at, epoch, change, told, before.as_mut());
                 let resumed = landed && self.mark_followed_live();
                 if landed {
                     self.put(&row, built, old);
                 }
-                if next_life {
-                    self.leaving.fetch_sub(1, Release);
-                }
+                drop(_leaving);
                 if resumed {
                     self.reconcile_followed_overload(store, true);
                 } else if landed {
@@ -206,13 +205,12 @@ impl<G: Generation> Objects<G> {
         let gone = self.dropped_by(&rows);
         let dropped = gone.iter().filter_map(|id| self.row_before(*id));
         let dropped = dropped.collect();
-        self.leaving.fetch_add(1, Release);
+        let _leaving = self.leave(store, &gone);
         if !door(store, cut, dropped) {
-            self.leaving.fetch_sub(1, Release);
             return false;
         }
         self.reconcile(&rows, gone, old);
-        self.leaving.fetch_sub(1, Release);
+        drop(_leaving);
         for row in rows {
             self.copy_status_dated(store, row.id, Since::anew);
         }
