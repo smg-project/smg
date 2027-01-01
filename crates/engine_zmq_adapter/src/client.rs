@@ -2238,6 +2238,17 @@ impl ZmqEngineClient {
         }
     }
 
+    /// When the engine last sent a scheduler output batch, `None` before the first; dispatches
+    /// and control-only frames (utility replies, DP wave notices) never move it.
+    pub fn last_scheduler_output_at(&self) -> Option<Instant> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.last_scheduler_output_at(),
+            ZmqBackend::TokenSpeed(client) => client.last_scheduler_output_at(),
+            ZmqBackend::Sglang(client) => client.last_scheduler_output_at(),
+            ZmqBackend::Trtllm(client) => client.last_scheduler_output_at(),
+        }
+    }
+
     /// Whether the engine's wire has shown a scheduler step without any token, so its silence is
     /// the scheduler's own (the ZMQ client's `reports_steps`).
     pub fn reports_steps(&self) -> bool {
