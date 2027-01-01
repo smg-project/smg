@@ -1,6 +1,7 @@
 use super::*;
 use crate::reference::request_prefix_hashes;
 
+mod inferred;
 mod reset;
 
 fn contents(blocks: usize) -> Vec<ContentHash> {

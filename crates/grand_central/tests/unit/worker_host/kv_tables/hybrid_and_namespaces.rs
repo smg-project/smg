@@ -1087,3 +1087,124 @@ fn single_dp_rank_restart_preserves_sibling_ranks_lora_and_salted_namespaces() {
     assert_eq!(rig.raw_overlaps(&h_c), BTreeMap::from([(r1, 4)]));
     assert_eq!(rig.raw_overlaps(&h_plain), BTreeMap::from([(r0, 1)]));
 }
+
+#[test]
+fn sglang_recurrent_state_worker_caps_groupless_overlaps_across_dp_ranks() {
+    let store = Arc::new(MemoryStore::new());
+    let tables = Arc::new(KvTables::default());
+    let objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::<Members>::new()))
+            .with_kv_tables(Arc::clone(&tables)),
+    );
+    let mut labels = BTreeMap::new();
+    labels.insert("uses_mamba_radix_cache".to_owned(), "true".to_owned());
+
+    let mut ranks = Vec::new();
+    for rank in 0..2u16 {
+        let key = if rank == 0 {
+            ENGINE_URL.to_owned()
+        } else {
+            format!("{ENGINE_URL}#{rank}")
+        };
+        let mut facts = rank_facts(key, rank, 2);
+        facts.labels = labels.clone();
+        ranks.push(
+            objects
+                .upsert(&store, facts, Registrant::Control)
+                .expect("hybrid row upsert")
+                .id(),
+        );
+    }
+    let plain_url = "http://plain:8000";
+    let mut plain_facts = rank_facts(plain_url.to_owned(), 0, 1);
+    plain_facts.engine = plain_url.to_owned();
+    let plain_row = objects
+        .upsert(&store, plain_facts, Registrant::Control)
+        .expect("plain row upsert")
+        .id();
+
+    let host = KvHost::new(Arc::clone(&objects));
+    let w_hybrid = objects.registry().get_by_url(ENGINE_URL).expect("hybrid");
+    let (sink_h, stream_h) = host
+        .open(host.enroll(&w_hybrid, MODEL), &w_hybrid, MODEL)
+        .expect("hybrid feed");
+    let w_plain = objects.registry().get_by_url(plain_url).expect("plain");
+    let (sink_p, stream_p) = host
+        .open(host.enroll(&w_plain, MODEL), &w_plain, MODEL)
+        .expect("plain feed");
+
+    let groupless = |parent: Option<i64>, pairs: &[(i64, u32)]| {
+        Data::Stored(KvBlocksStored {
+            blocks: pairs
+                .iter()
+                .map(|&(hash, block_id)| KvBlock {
+                    block_hash: hash,
+                    token_ids: tokens_for(block_id).to_vec(),
+                    block_size: BLOCK_SIZE as i32,
+                    ..KvBlock::default()
+                })
+                .collect(),
+            parent_block_hash: parent,
+            ..KvBlocksStored::default()
+        })
+    };
+
+    let b_r0 = make_batch(
+        1,
+        0,
+        None,
+        [groupless(None, &[(10, 1), (11, 2), (12, 3), (13, 4)])],
+    );
+    let b_r1 = make_batch(
+        1,
+        1,
+        None,
+        [groupless(None, &[(20, 1), (21, 2), (22, 3), (23, 4)])],
+    );
+    let b_plain = make_batch(
+        1,
+        0,
+        None,
+        [groupless(None, &[(30, 1), (31, 2), (32, 3), (33, 4)])],
+    );
+    assert_eq!(
+        sink_h.admit(stream_h, 0, batch_facts(&b_r0), &b_r0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sink_h.admit(stream_h, 1, batch_facts(&b_r1), &b_r1),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sink_p.admit(stream_p, 0, batch_facts(&b_plain), &b_plain),
+        BatchOutcome::Applied
+    );
+
+    let rig = Rig {
+        tables: Arc::clone(&tables),
+        sink: Arc::clone(&sink_h),
+        stream: stream_h,
+        ranks: vec![ranks[0], ranks[1], plain_row],
+    };
+    let interior = prompt_hashes(&[1, 2], NS_PLAIN);
+    let full = prompt_hashes(&[1, 2, 3, 4], NS_PLAIN);
+
+    assert!(
+        rig.worker_view(plain_row).is_none(),
+        "plain worker gets no view"
+    );
+    assert_eq!(rig.capped_overlap(ranks[0], &interior).depth, 0);
+    assert_eq!(rig.capped_overlap(ranks[1], &interior).depth, 0);
+    assert_eq!(rig.capped_overlap(ranks[0], &full).depth, 4);
+    assert_eq!(rig.capped_overlap(ranks[1], &full).depth, 4);
+    assert_eq!(rig.raw_overlaps(&interior).get(&plain_row), Some(&2));
+
+    // Branch off block 11 on rank 0 -> rank 0 becomes usable at depth 2 while rank 1 stays 0.
+    let branch = make_batch(2, 0, None, [groupless(Some(11), &[(14, 99)])]);
+    assert_eq!(
+        sink_h.admit(stream_h, 0, batch_facts(&branch), &branch),
+        BatchOutcome::Applied
+    );
+    assert_eq!(rig.capped_overlap(ranks[0], &interior).depth, 2);
+    assert_eq!(rig.capped_overlap(ranks[1], &interior).depth, 0);
+}

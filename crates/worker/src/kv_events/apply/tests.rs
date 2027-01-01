@@ -2542,3 +2542,126 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+#[test]
+fn inferred_state_caps_groupless_stores_and_defers_to_explicit_cache_groups() {
+    let indexer = KvIndex::chain();
+    let w_sglang = indexer.intern_worker("http://sglang-mamba:8000").unwrap();
+    let w_plain = indexer.intern_worker("http://plain:8000").unwrap();
+    let w_grouped = indexer.intern_worker("http://vllm-mamba:8000").unwrap();
+
+    let mut wb_sglang = WorkerIndexState::default();
+    wb_sglang.set_inferred_state(true);
+    let mut wb_plain = WorkerIndexState::default();
+    let mut wb_grouped = WorkerIndexState::default();
+    wb_grouped.set_inferred_state(true);
+
+    let chain_blocks = vec![
+        block(10, &[1, 2, 3, 4]),
+        block(11, &[5, 6, 7, 8]),
+        block(12, &[9, 10, 11, 12]),
+        block(13, &[13, 14, 15, 16]),
+    ];
+    let store_chain = |blocks: Vec<KvBlock>, parent: Option<i64>, tier: Option<i32>| {
+        store_event(KvBlocksStored {
+            blocks,
+            parent_block_hash: parent,
+            tier,
+            ..Default::default()
+        })
+    };
+    let all_tokens: Vec<u32> = (1..=16).collect();
+    let content = compute_request_content_hashes(&all_tokens, 4);
+    let prefixes = request_prefix_hashes(&content);
+
+    apply_events(
+        &[store_chain(chain_blocks.clone(), None, None)],
+        w_sglang,
+        &indexer,
+        &mut wb_sglang,
+    );
+    apply_events(
+        &[store_chain(chain_blocks.clone(), None, None)],
+        w_plain,
+        &indexer,
+        &mut wb_plain,
+    );
+
+    assert!(indexer.groups().get(w_plain).is_none());
+    let view = indexer.groups().get(w_sglang).expect("inferred view");
+    assert!(view.is_complete());
+    assert_eq!(view.cap(&prefixes, 2, 4).depth, 0);
+    assert_eq!(view.cap(&prefixes, 4, 4).depth, 4);
+
+    // Host copy of the same chain must not create false branch checkpoints.
+    apply_events(
+        &[store_chain(
+            chain_blocks,
+            None,
+            Some(KvCacheTier::Host as i32),
+        )],
+        w_sglang,
+        &indexer,
+        &mut wb_sglang,
+    );
+    assert_eq!(view.cap(&prefixes, 2, 4).depth, 0);
+
+    // Second request branches off block 11 (depth 2): block 11 gains a state checkpoint.
+    apply_events(
+        &[store_chain(
+            vec![block(20, &[99, 98, 97, 96])],
+            Some(11),
+            None,
+        )],
+        w_sglang,
+        &indexer,
+        &mut wb_sglang,
+    );
+    assert_eq!(view.cap(&prefixes, 2, 4).depth, 2);
+    assert_eq!(view.cap(&prefixes, 3, 4).depth, 2);
+    assert_eq!(view.cap(&prefixes, 4, 4).depth, 4);
+
+    // index_emptied_in after a fresh view is installed restores inferred state.
+    indexer.groups().remove(w_sglang);
+    indexer.apply_cleared(w_sglang, &mut wb_sglang.blocks);
+    wb_sglang.index_emptied_in(&indexer, w_sglang);
+    apply_events(
+        &[store_chain(
+            vec![
+                block(30, &[1, 2, 3, 4]),
+                block(31, &[5, 6, 7, 8]),
+                block(32, &[9, 10, 11, 12]),
+            ],
+            None,
+            None,
+        )],
+        w_sglang,
+        &indexer,
+        &mut wb_sglang,
+    );
+    let fresh = indexer.groups().get(w_sglang).expect("restored view");
+    assert_eq!(fresh.cap(&prefixes, 2, 4).depth, 0);
+    assert_eq!(fresh.cap(&prefixes, 3, 4).depth, 3);
+
+    // Explicit mamba cache group takes precedence even when infer_state is enabled.
+    let explicit_main = store_event(KvBlocksStored {
+        blocks: vec![
+            block(40, &[1, 2, 3, 4]),
+            block(41, &[5, 6, 7, 8]),
+            block(42, &[9, 10, 11, 12]),
+            block(43, &[13, 14, 15, 16]),
+        ],
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        ..Default::default()
+    });
+    apply_events(
+        &[explicit_main, group_store(2, Some("mamba"), None, &[41])],
+        w_grouped,
+        &indexer,
+        &mut wb_grouped,
+    );
+    let grouped_view = indexer.groups().get(w_grouped).expect("explicit view");
+    assert_eq!(grouped_view.cap(&prefixes, 4, 4).depth, 2);
+    assert_eq!(grouped_view.cap(&prefixes, 2, 4).depth, 2);
+}

@@ -50,6 +50,9 @@ def copy_resolved(target: dict[str, Any], server_args: Any) -> None:
         val = getattr(res, field, None)
         if val is not None and target.get(field) != val:
             target[field] = val
+    uses_mamba = getattr(res, "uses_mamba_radix_cache", None)
+    if isinstance(uses_mamba, bool) and target.get("uses_mamba_radix_cache") != uses_mamba:
+        target["uses_mamba_radix_cache"] = uses_mamba
 
 
 def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging.Logger) -> bool:

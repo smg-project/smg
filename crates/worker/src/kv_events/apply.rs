@@ -147,6 +147,8 @@ pub fn apply_events<I: BlockIndex>(
             );
         }
         worker_blocks.view(indexer, worker_id).created_over(indexed);
+    } else if let Some(view) = worker_blocks.groups.as_ref().filter(|_| hybrid) {
+        view.set_inferred_state(false);
     }
     let mut deferred = Vec::new();
     for event in events {
@@ -351,6 +353,16 @@ fn apply_stored<I: BlockIndex>(
             }
         }
     };
+    if placed_after.is_some()
+        && worker_blocks.infer_state
+        && !worker_blocks.shown.has_non_main()
+        && (stored.group_idx, stored.kv_cache_spec_kind.as_deref()) == (None, None)
+        && (worker_blocks.groups.is_none() || !had_blocks)
+    {
+        let view = worker_blocks.view(indexer, worker_id);
+        view.created_over(usize::from(had_blocks));
+        view.set_inferred_state(true);
+    }
     if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
         let named: Vec<(SequenceHash, ContentHash)> = blocks
             .iter()
@@ -858,6 +870,14 @@ impl GroupsShown {
                 .is_some_and(|ov| !ov.main_signal.is_empty())
     }
 
+    fn has_non_main(&self) -> bool {
+        self.non_main_groups != 0
+            || self
+                .overflow
+                .as_deref()
+                .is_some_and(|o| !o.non_main.is_empty())
+    }
+
     fn main_signal(&mut self, group: u32) {
         if !self.has_main_signal() {
             self.main_signal_first = group;
@@ -966,6 +986,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
+    infer_state: bool,
     /// 0 until a store names a width.
     block_of_record: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
@@ -980,6 +1001,14 @@ pub struct WorkerIndexState<H: HeldBlocks> {
 const SCRATCH_CAP: usize = 1024;
 
 impl<H: HeldBlocks> WorkerIndexState<H> {
+    /// Infer recurrent-state checkpoints from the main-lane tree while events carry no cache group.
+    pub fn set_inferred_state(&mut self, infer: bool) {
+        self.infer_state = infer;
+        if let Some(view) = self.groups.as_ref().filter(|_| !infer) {
+            view.set_inferred_state(false);
+        }
+    }
+
     /// Resets the worker's copies, group view and block of record after the index dropped all its
     /// blocks, at a clear of its stream or on its own.
     pub fn index_emptied(&mut self) {
@@ -996,7 +1025,11 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     pub fn index_emptied_in<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) {
         self.index_emptied();
         if self.groups.is_some() {
-            self.groups = Some(indexer.groups(worker_id));
+            let view = indexer.groups(worker_id);
+            if self.infer_state && !self.shown.has_non_main() {
+                view.set_inferred_state(true);
+            }
+            self.groups = Some(view);
         }
     }
 

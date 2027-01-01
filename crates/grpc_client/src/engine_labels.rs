@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use openai_protocol::worker::ConstrainedDecoding;
 use smg_worker::{
-    labels::{flat_labels, SUPPORTS_VISION_LABEL},
+    labels::{flat_labels, SUPPORTS_VISION_LABEL, USES_MAMBA_RADIX_CACHE_LABEL},
     pd::prepared_input,
 };
 
@@ -150,6 +150,7 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     // `GetModelInfo.supports_vision` bool.
     "supports_vision",
     "cache_partition_fields",
+    USES_MAMBA_RADIX_CACHE_LABEL,
 ];
 
 /// TokenSpeed spells its parallelism `attn_tp_size` / `pipeline_parallel_size` /
@@ -949,5 +950,35 @@ mod tests {
         assert_eq!(labels.get("unset"), None);
         assert_eq!(labels.get("whole").map(String::as_str), Some("8"));
         assert_eq!(labels.get("part").map(String::as_str), Some("0.5"));
+    }
+
+    #[test]
+    fn server_info_to_labels_sglang_carries_uses_mamba_radix_cache() {
+        let bool_value = |b: bool| prost_types::Value {
+            kind: Some(prost_types::value::Kind::BoolValue(b)),
+        };
+        let hybrid = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(prost_types::Struct {
+                fields: BTreeMap::from([("uses_mamba_radix_cache".to_string(), bool_value(true))]),
+            }),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert_eq!(
+            hybrid.get("uses_mamba_radix_cache").map(String::as_str),
+            Some("true")
+        );
+
+        let plain = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(prost_types::Struct {
+                fields: BTreeMap::from([("uses_mamba_radix_cache".to_string(), bool_value(false))]),
+            }),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert_eq!(
+            plain.get("uses_mamba_radix_cache").map(String::as_str),
+            Some("false")
+        );
     }
 }

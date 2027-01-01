@@ -18,6 +18,7 @@ use smg_worker::{
         apply::{store_width, WorkerIndexCounters, WorkerIndexState},
         MemberEnroll,
     },
+    labels::uses_mamba_radix_cache,
     metrics::writers::Metrics,
 };
 use tokio::sync::watch;
@@ -319,15 +320,19 @@ impl IndexSink {
             }
         };
         self.join_peers(&index, worker.as_ref());
+        let infer_state = uses_mamba_radix_cache(worker.as_ref());
         let mut state = WorkerStreamState::of_rank(rank);
+        state.index.set_inferred_state(infer_state);
         if let Some(dp_rank) = state.rank.filter(|_| pending.is_some()) {
+            let mut target_index = WorkerIndexState::default();
+            target_index.set_inferred_state(infer_state);
             state.targets = Some(HashMap::from([(
                 dp_rank,
                 RankTarget {
                     worker_id,
                     worker_url: worker_url.to_string(),
                     worker,
-                    index: WorkerIndexState::default(),
+                    index: target_index,
                 },
             )]));
         } else {
@@ -400,11 +405,15 @@ impl IndexSink {
         let Some(targets) = &mut state.targets else {
             return (MemberEnroll::Unavailable, None);
         };
+        let infer_state = uses_mamba_radix_cache(worker.as_ref());
         if let Some(existing) = targets
             .get_mut(&dp_rank)
             .filter(|e| e.worker_url == worker_url)
         {
             self.join_peers(&row.index, worker.as_ref());
+            if existing.index.blocks.is_empty() {
+                existing.index.set_inferred_state(infer_state);
+            }
             existing.worker = worker;
             return (MemberEnroll::Attached, None);
         }
@@ -416,13 +425,15 @@ impl IndexSink {
         };
         self.join_peers(&row.index, worker.as_ref());
         let seen = state.ranks.contains_key(&dp_rank);
+        let mut target_index = WorkerIndexState::default();
+        target_index.set_inferred_state(infer_state);
         let old = targets.insert(
             dp_rank,
             RankTarget {
                 worker_id,
                 worker_url: worker_url.to_string(),
                 worker,
-                index: WorkerIndexState::default(),
+                index: target_index,
             },
         );
         if seen {

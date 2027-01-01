@@ -27,7 +27,7 @@ use crate::{
         test_support::make_workers, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy,
         SelectWorkerInfo,
     },
-    routers::common::cache_namespace::CacheNamespace,
+    routers::{common::cache_namespace::CacheNamespace, grpc::backend_client::BasicWorkerBuilder},
 };
 
 const BLOCK_SIZE: usize = 4;
@@ -1460,4 +1460,153 @@ fn window_only_backfilled_snapshot_replay_matches_live_application() {
         Some(1)
     );
     assert_eq!(replay_index.debug_blocks(), live_index.debug_blocks());
+}
+
+fn open_labeled_worker(
+    sink: &Arc<IndexSink>,
+    index: &Arc<KvIndex>,
+    url: &str,
+    uses_mamba: Option<&str>,
+) -> (Arc<OpenRow>, RowId, u32) {
+    let mut builder = BasicWorkerBuilder::new(url);
+    if let Some(value) = uses_mamba {
+        builder = builder.label("uses_mamba_radix_cache", value);
+    }
+    let worker: Arc<dyn Worker> = Arc::new(builder.build());
+    let row = sink
+        .open_with_worker(Arc::clone(index), UNKNOWN_MODEL_ID, url, None, worker, None)
+        .expect("worker interned in index");
+    let (feed, id) = row.into_feed();
+    let worker_id = index.worker_id(url).expect("interned worker id");
+    (feed, id, worker_id)
+}
+
+#[test]
+fn sglang_recurrent_state_without_cache_groups_caps_to_leaves_and_branches() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (feed_a, id_a, w_a) = open_labeled_worker(&sink, &index, W1_URL, Some("true"));
+    let (feed_b, id_b, w_b) = open_labeled_worker(&sink, &index, W2_URL, Some("true"));
+    let plain_url = "grpc://w3:9000";
+    let (feed_plain, id_plain, w_plain) =
+        open_labeled_worker(&sink, &index, plain_url, Some("false"));
+
+    let full = tokens_for(6, 100);
+    let prefix = &full[..3 * BLOCK_SIZE];
+    let branch_tail = tokens_for(2, 900);
+
+    assert_eq!(
+        admit(
+            &feed_a,
+            id_a,
+            &live_batch(1, vec![stored_in_ns(NS_BASE, None, &full, 10)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(
+            &feed_b,
+            id_b,
+            &live_batch(1, vec![stored_in_ns(NS_BASE, None, prefix, 100)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(
+            &feed_plain,
+            id_plain,
+            &live_batch(1, vec![stored_in_ns(NS_BASE, None, &full, 200)])
+        ),
+        BatchOutcome::Applied
+    );
+
+    assert!(
+        index.groups().get(w_plain).is_none(),
+        "plain transformer without cache groups creates no group view"
+    );
+
+    assert_eq!(
+        capped_depths(&index, w_a, &full, NS_BASE),
+        (6, 6),
+        "exact match at request end hits leaf state"
+    );
+    assert_eq!(
+        capped_depths(&index, w_a, prefix, NS_BASE),
+        (3, 0),
+        "interior prefix without a branch has no usable recurrent state"
+    );
+    assert_eq!(
+        capped_depths(&index, w_b, prefix, NS_BASE),
+        (3, 3),
+        "worker whose request ended at prefix has a usable leaf state"
+    );
+
+    let hashes = namespaced_request_content_hashes(prefix, BLOCK_SIZE, None, None);
+    let mut overlap = index.find_matches(&hashes, false);
+    let _ = index.cap_by_groups(&hashes, BLOCK_SIZE, &mut overlap);
+    assert_eq!(overlap.scores.get(&w_a).copied(), None);
+    assert_eq!(overlap.scores.get(&w_b).copied(), Some(3));
+    assert_eq!(overlap.scores.get(&w_plain).copied(), Some(3));
+
+    let (policy, workers) = policy_for(&index, 0);
+    assert_eq!(
+        route_ns(&policy, &workers, prefix, NS_BASE),
+        1,
+        "classic cache_aware picks worker B with usable state over worker A with unbranched text"
+    );
+
+    let mask = (1u64 << w_a) | (1u64 << w_b);
+    assert_eq!(
+        deepest_in(&index, prefix, NS_BASE, mask),
+        vec![(w_b, 3)],
+        "Grand Central deepest_within_groups picks worker B with usable state"
+    );
+
+    // Second request branches off at block 2 (seq 12): block 2 gains a recurrent state.
+    assert_eq!(
+        admit(
+            &feed_a,
+            id_a,
+            &live_batch(2, vec![stored_in_ns(NS_BASE, Some(12), &branch_tail, 20)])
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        capped_depths(&index, w_a, prefix, NS_BASE),
+        (3, 3),
+        "after a second request branches off, the branch point becomes usable"
+    );
+    assert_eq!(
+        capped_depths(&index, w_a, &full[..5 * BLOCK_SIZE], NS_BASE),
+        (5, 3),
+        "longer unbranched prefix caps back to the rightmost branch checkpoint"
+    );
+
+    // Explicit mamba cache group preserves valid hits even on a worker with uses_mamba_radix_cache.
+    let grouped_url = "grpc://w4:9000";
+    let (feed_g, id_g, w_g) = open_labeled_worker(&sink, &index, grouped_url, Some("true"));
+    assert_eq!(
+        admit(
+            &feed_g,
+            id_g,
+            &live_batch(
+                1,
+                vec![
+                    full_attention_store(NS_BASE, 0, None, &full, 300),
+                    state_group_store(2, &[302]),
+                ],
+            )
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        capped_depths(&index, w_g, prefix, NS_BASE),
+        (3, 3),
+        "explicit mamba cache group keeps its checkpoint hit"
+    );
+    assert_eq!(
+        capped_depths(&index, w_g, &full, NS_BASE),
+        (6, 3),
+        "explicit mamba cache group still caps past its rightmost checkpoint"
+    );
 }

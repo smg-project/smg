@@ -99,6 +99,95 @@ struct Named {
     mask: u16,
 }
 
+#[derive(Clone, Copy)]
+struct InferredBlock {
+    prefix: SequenceHash,
+    parent: Option<(SequenceHash, u64)>,
+    children: u32,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct InferredState {
+    blocks: KeyedMap<SequenceHash, InferredBlock>,
+    checkpoints: KeyedMap<SequenceHash, u32>,
+    placed: bool,
+    next_epoch: u64,
+}
+
+impl InferredState {
+    fn mark(&mut self, prefix: SequenceHash, add: bool) {
+        if add {
+            *self.checkpoints.entry(prefix).or_insert(0) += 1;
+        } else if let Some(count) = self.checkpoints.get_mut(&prefix) {
+            *count -= 1;
+            if *count == 0 {
+                self.checkpoints.remove(&prefix);
+            }
+        }
+    }
+
+    fn adjust(&mut self, link: Option<(SequenceHash, u64)>, delta: i32) {
+        let Some((h, e)) = link else { return };
+        let Some(p) = self.blocks.get_mut(&h).filter(|p| p.epoch == e) else {
+            return;
+        };
+        let (was, prefix) = (p.children != 1, p.prefix);
+        p.children = p.children.saturating_add_signed(delta);
+        let now = p.children != 1;
+        if was != now {
+            self.mark(prefix, now);
+        }
+    }
+
+    fn stored(&mut self, parent: Option<SequenceHash>, hash: SequenceHash, prefix: SequenceHash) {
+        let link = parent
+            .filter(|&p| p != hash)
+            .and_then(|p| self.blocks.get(&p).map(|b| (p, b.epoch)));
+        if let Some(old) = self.blocks.get(&hash).copied() {
+            if old.parent != link {
+                self.adjust(old.parent, -1);
+                self.adjust(link, 1);
+            }
+            if old.prefix != prefix && old.children != 1 {
+                self.mark(old.prefix, false);
+                self.mark(prefix, true);
+            }
+            if let Some(e) = self.blocks.get_mut(&hash) {
+                (e.parent, e.prefix) = (link, prefix);
+            }
+            return;
+        }
+        self.adjust(link, 1);
+        let epoch = self.next_epoch;
+        self.next_epoch = epoch.wrapping_add(1);
+        let block = InferredBlock {
+            prefix,
+            parent: link,
+            children: 0,
+            epoch,
+        };
+        self.blocks.insert(hash, block);
+        self.mark(prefix, true);
+        self.placed = true;
+    }
+
+    fn removed(&mut self, hash: SequenceHash) {
+        if let Some(b) = self.blocks.remove(&hash) {
+            if b.children != 1 {
+                self.mark(b.prefix, false);
+            }
+            self.adjust(b.parent, -1);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.checkpoints.clear();
+        self.placed = false;
+    }
+}
+
 #[derive(Default)]
 struct Memberships {
     groups: Vec<Group>,
@@ -113,6 +202,7 @@ struct Memberships {
     extra_copies: KeyedMap<(SequenceHash, u8), u8>,
     /// Extra worker hashes beyond the first retaining a group at the same prefix.
     shared_holders: KeyedMap<(SequenceHash, u8), usize>,
+    inferred_state: Option<InferredState>,
 }
 
 impl Memberships {
@@ -248,6 +338,17 @@ impl WorkerGroups {
             .any(|group| group.index == index)
     }
 
+    /// Track leaves and branch points as state checkpoints when events carry no cache group.
+    pub fn set_inferred_state(&self, enabled: bool) {
+        let inner = &mut *self.inner.write();
+        if enabled {
+            inner.incomplete |= !inner.by_engine.is_empty() && inner.inferred_state.is_none();
+            inner.inferred_state.get_or_insert_with(Default::default);
+        } else {
+            inner.inferred_state = None;
+        }
+    }
+
     /// A parent missing from the view makes the whole store unnamed and the view incomplete;
     /// starting at the root would give wrong prefixes.
     pub fn main_stored(
@@ -267,6 +368,7 @@ impl WorkerGroups {
             },
             None => None,
         };
+        let mut parent_hash = parent;
         let mut placed = 0;
         for &(hash, content) in blocks {
             let prefix = match prev {
@@ -288,6 +390,9 @@ impl WorkerGroups {
                 None => 0,
             };
             inner.by_engine.insert(hash, Named { prefix, mask });
+            if let Some(inferred) = &mut inner.inferred_state {
+                inferred.stored(parent_hash, hash, prefix);
+            }
             if let Some(pending) = inner.pending.remove(&hash) {
                 inner.place_mask(hash, pending);
                 for group in bits(pending) {
@@ -297,6 +402,7 @@ impl WorkerGroups {
                 placed += 1;
             }
             prev = Some(prefix);
+            parent_hash = Some(hash);
         }
         placed
     }
@@ -309,6 +415,9 @@ impl WorkerGroups {
                 if named.mask != 0 {
                     inner.lingering.insert(hash, named);
                 }
+            }
+            if let Some(inferred) = &mut inner.inferred_state {
+                inferred.removed(hash);
             }
         }
     }
@@ -392,6 +501,9 @@ impl WorkerGroups {
         inner.pending.clear();
         inner.extra_copies.clear();
         inner.shared_holders.clear();
+        if let Some(inferred) = &mut inner.inferred_state {
+            inferred.clear();
+        }
         inner.incomplete = false;
     }
 
@@ -410,6 +522,9 @@ impl WorkerGroups {
         inner.retained.clear();
         inner.extra_copies.clear();
         inner.shared_holders.clear();
+        if let Some(inferred) = &mut inner.inferred_state {
+            inferred.clear();
+        }
         inner.incomplete = false;
     }
 
@@ -531,6 +646,19 @@ impl WorkerGroups {
                     if cur == 0 {
                         break;
                     }
+                }
+            }
+            if let Some(s) = inner
+                .inferred_state
+                .as_ref()
+                .filter(|s| cur > 0 && s.placed)
+            {
+                let hit = (0..cur)
+                    .rev()
+                    .find(|&j| s.checkpoints.contains_key(&prefixes[j]))
+                    .map_or(0, |j| j + 1);
+                if hit < cur {
+                    (cur, by) = (hit, None);
                 }
             }
             if cur == start || cur == 0 {

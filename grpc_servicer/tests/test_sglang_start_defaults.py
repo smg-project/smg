@@ -673,3 +673,13 @@ def test_native_server_args_pickle_preserves_refused_decision_with_sglang_instal
         published[0]["prefill_decode_interval"],
         published[0]["mamba_radix_cache_strategy"],
     ) == (0, "extra_buffer")
+
+
+def test_server_facts_advertises_uses_mamba_radix_cache_for_hybrid_and_plain(monkeypatch):
+    hybrid = _setup_env(monkeypatch, resolved_overrides={"uses_mamba_radix_cache": True})
+    hybrid_advertised = json.loads(rust.server_facts(hybrid)["server_args_json"])
+    assert hybrid_advertised["uses_mamba_radix_cache"] is True
+
+    plain = _setup_env(monkeypatch, resolved_overrides={"uses_mamba_radix_cache": False})
+    plain_advertised = json.loads(rust.server_facts(plain)["server_args_json"])
+    assert plain_advertised["uses_mamba_radix_cache"] is False

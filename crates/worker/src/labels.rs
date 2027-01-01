@@ -48,6 +48,17 @@ pub fn shadow_set(worker: &dyn Worker) -> Option<&str> {
 /// kept. An absent label reads as unknown, never as a refusal.
 pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
 
+/// Whether the worker runs a recurrent-state radix cache whose KV events carry no cache group.
+pub const USES_MAMBA_RADIX_CACHE_LABEL: &str = "uses_mamba_radix_cache";
+
+#[cfg(feature = "runtime")]
+pub fn uses_mamba_radix_cache(worker: &dyn Worker) -> bool {
+    let labels = &worker.metadata().spec.labels;
+    labels
+        .get(USES_MAMBA_RADIX_CACHE_LABEL)
+        .is_some_and(|v| v == "true")
+}
+
 /// The value is comma-separated, for example `cache_salt,extra_key`; an absent label means none.
 pub const CACHE_PARTITION_FIELDS_LABEL: &str = "cache_partition_fields";
 

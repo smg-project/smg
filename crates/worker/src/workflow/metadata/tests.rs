@@ -382,6 +382,33 @@ fn the_server_info_surfaces_pd_pairing_metadata() {
     );
 }
 
+#[test]
+fn the_server_info_surfaces_uses_mamba_radix_cache() {
+    let hybrid: ServerInfo = serde_json::from_value(serde_json::json!({
+        "model_path": "Qwen/Qwen4-35B-A3B-FP8",
+        "uses_mamba_radix_cache": true,
+    }))
+    .expect("deserialize hybrid ServerInfo");
+    assert_eq!(
+        flat_labels(&hybrid)
+            .get("uses_mamba_radix_cache")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    let plain: ServerInfo = serde_json::from_value(serde_json::json!({
+        "model_path": "meta-llama/Llama-3.1-8B",
+        "uses_mamba_radix_cache": false,
+    }))
+    .expect("deserialize plain ServerInfo");
+    assert_eq!(
+        flat_labels(&plain)
+            .get("uses_mamba_radix_cache")
+            .map(String::as_str),
+        Some("false")
+    );
+}
+
 #[tokio::test]
 async fn the_info_routes_read_uses_the_model_lists_identity() {
     use http::StatusCode;
