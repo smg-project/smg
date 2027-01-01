@@ -1059,6 +1059,8 @@ impl CliArgs {
             .connection_mode(connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .policy(self.routing_policy())
+            .grand_central(self.routing.grand_central == "on")
+            .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.routing.grand_central_answer_wait_ms)
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
@@ -1100,6 +1102,9 @@ impl CliArgs {
                 ),
                 headers: self.routing.routing_key_headers.clone(),
             })
+            .prefill_dp_aware(self.routing.prefill_dp_aware)
+            .decode_dp_aware(self.routing.decode_dp_aware)
+            .encode_dp_aware(self.routing.encode_dp_aware)
             .dp_minimum_tokens_scheduler(self.routing.dp_minimum_tokens_scheduler))
     }
 
@@ -1305,8 +1310,6 @@ impl CliArgs {
             .maybe_reasoning_parser(self.model.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.model.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
-            .grand_central(self.routing.grand_central == "on")
-            .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(
                 self.routing.grand_central_client_cert_path.as_ref(),
@@ -1535,7 +1538,7 @@ impl PolicySpecPrint {
         };
         let document = match config.policy_document_or_unread() {
             Ok(Ok(document)) => document,
-            Ok(Err(refusal)) => return PolicySpecPrint::Refused(refusal.to_string()),
+            Ok(Err(refusal)) => return PolicySpecPrint::Refused(config.settings_refusal(&refusal)),
             Err(unread) => return PolicySpecPrint::Refused(unread.to_string()),
         };
         let yaml = match serde_yaml::to_string(&document) {
@@ -1569,16 +1572,22 @@ impl PolicySpecPrint {
             }
             Ok(left) => {
                 let records: Vec<String> = left.iter().map(ToString::to_string).collect();
-                let refusal = format!(
-                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` answers each such request 501 {NO_PLAN_BOUND_CODE}",
-                    records.join("; ")
-                );
+                let joined = records.join("; ");
+                let refusal = if config.grand_central_address.is_some() {
+                    format!(
+                        "the policy spec these flags mean binds no plan for the requests that need these plans: {joined}; a start under a controller warns once and answers each such request 501 {NO_PLAN_BOUND_CODE} until the controller's first spec arrives"
+                    )
+                } else {
+                    config.with_classic_way_back(format!(
+                        "the policy spec these flags mean binds no plan for the requests that need these plans: {joined}; a start under `--grand-central on` refuses these flags"
+                    ))
+                };
                 PolicySpecPrint::DocumentRefused {
                     document: yaml,
                     refusal,
                 }
             }
-            Err(refusal) => PolicySpecPrint::Refused(refusal.to_string()),
+            Err(refusal) => PolicySpecPrint::Refused(config.settings_refusal(&refusal)),
         }
     }
 }

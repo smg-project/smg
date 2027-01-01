@@ -6,8 +6,8 @@
 apiVersion: smg.policy/v1
 tenants:
   "header:gold": { priority: 100, max_priority: 100 }
-  # Every other caller keeps the default cap, 0.
-  "*": {}
+  # Every other caller is capped at band 0.
+  "*": { max_priority: 0 }
 profiles:
   raised:
     pick: round-robin

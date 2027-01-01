@@ -3222,10 +3222,10 @@ impl EncoderService {
     fn load(&self) -> sg::SchedulerLoad {
         let (running, waiting) = self.runtime.loads();
         sg::SchedulerLoad {
-            num_running_reqs: running as i32,
-            num_waiting_reqs: waiting as i32,
-            num_total_reqs: (running + waiting) as i32,
-            max_running_requests: self.runtime.config.max_active as i32,
+            num_running_reqs: i32::try_from(running).unwrap_or(i32::MAX),
+            num_waiting_reqs: i32::try_from(waiting).unwrap_or(i32::MAX),
+            num_total_reqs: i32::try_from(running.saturating_add(waiting)).unwrap_or(i32::MAX),
+            max_running_requests: i32::try_from(self.runtime.config.max_active).unwrap_or(i32::MAX),
             ..Default::default()
         }
     }
@@ -3280,11 +3280,11 @@ impl crate::load_stream::RankedLoads for EncoderService {
         if rank != 0 {
             return None;
         }
-        let load = self.load();
+        let (running, waiting) = self.runtime.loads();
         Some(common::EngineLoad {
-            running_requests: load.num_running_reqs as u32,
-            waiting_requests: load.num_waiting_reqs as u32,
-            max_running_requests: load.max_running_requests as u32,
+            running_requests: u32::try_from(running).unwrap_or(u32::MAX),
+            waiting_requests: u32::try_from(waiting).unwrap_or(u32::MAX),
+            max_running_requests: u32::try_from(self.runtime.config.max_active).unwrap_or(u32::MAX),
             dp_rank_mask: smg_grpc_client::engine_load::dp_rank_mask(1),
             ..Default::default()
         })
@@ -3368,8 +3368,14 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
 
     async fn get_loads(
         &self,
-        _: Request<sg::GetLoadsRequest>,
+        request: Request<sg::GetLoadsRequest>,
     ) -> Result<Response<sg::GetLoadsResponse>, Status> {
+        if request.into_inner().dp_rank.is_some_and(|rank| rank != 0) {
+            return Ok(Response::new(sg::GetLoadsResponse {
+                aggregate: Some(sg::AggregateMetrics::default()),
+                ..Default::default()
+            }));
+        }
         let load = self.load();
         Ok(Response::new(sg::GetLoadsResponse {
             dp_rank_count: 1,
@@ -3511,11 +3517,11 @@ impl EncoderServer {
         }
         let (tx, rx) = sync_channel(1);
         let (done_tx, done_rx) = oneshot::channel();
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let runtime = self.runtime.clone();
         self.handle.spawn(async move {
             let outcome = runtime
-                .prepare_warmup_image_with_deadline(image_url, Some(deadline))
+                .prepare_warmup_image_with_deadline(image_url, deadline)
                 .await;
             let _ = done_tx.send(outcome);
         });

@@ -45,6 +45,7 @@ struct BoundInputs {
     window_sum: Option<u64>,
     gateways: NonZeroU32,
     spec_holds: bool,
+    labeled_pools: bool,
     applied: usize,
 }
 
@@ -58,14 +59,16 @@ pub(crate) struct AutoAdmissionBound {
 
 impl AutoAdmissionBound {
     pub(crate) fn new(bucket: Arc<TokenBucket>, fallback: usize) -> Arc<Self> {
+        let spec_holds = bucket.is_bypassed();
         Arc::new(Self {
             bucket,
             fallback,
             state: Mutex::new(BoundInputs {
                 window_sum: None,
                 gateways: NonZeroU32::MIN,
-                spec_holds: false,
-                applied: fallback,
+                spec_holds,
+                labeled_pools: false,
+                applied: if spec_holds { 0 } else { fallback },
             }),
             capacity: OnceLock::new(),
         })
@@ -85,16 +88,20 @@ impl AutoAdmissionBound {
         self.update(|s| s.gateways = gateways);
     }
 
-    pub(crate) fn set_spec_holds(&self, spec_holds: bool) {
-        self.update(|s| s.spec_holds = spec_holds);
+    pub(crate) fn set_spec(&self, spec_holds: bool, labeled_pools: bool) {
+        self.update(|s| {
+            s.spec_holds = spec_holds;
+            s.labeled_pools = labeled_pools;
+        });
     }
 
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
-        let (old, next, sum, gateways) = {
+        let (old, next, sum, gateways, spec_holds, labeled_pools) = {
             let mut s = self.state.lock();
             mutate(&mut s);
             let next = match s.window_sum {
-                Some(sum) if !s.spec_holds && sum > 0 => usize::try_from(
+                _ if s.spec_holds => 0,
+                Some(sum) if !s.labeled_pools && sum > 0 => usize::try_from(
                     ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
                 )
                 .unwrap_or(usize::MAX),
@@ -104,11 +111,19 @@ impl AutoAdmissionBound {
                 return;
             }
             let old = std::mem::replace(&mut s.applied, next);
-            self.bucket.set_capacity(next);
+            let cap = if next == 0 { self.fallback } else { next };
+            let _ = self.bucket.set_bound(cap, Some(next == 0));
             Metrics::set_admission_inflight_limit(next);
-            (old, next, s.window_sum, s.gateways.get())
+            (
+                old,
+                next,
+                s.window_sum,
+                s.gateways.get(),
+                s.spec_holds,
+                s.labeled_pools,
+            )
         };
-        info!(old, new = next, reported_window_sum = ?sum, gateways, "Admission bound updated");
+        info!(old, new = next, reported_window_sum = ?sum, gateways, spec_holds, labeled_pools, "Admission bound updated");
     }
 }
 
@@ -203,7 +218,8 @@ impl AdmissionQueue {
 }
 
 /// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
-/// the bucket is empty; with no bucket configured, requests pass through.
+/// the bucket is empty; with no bucket configured, or bypassed beside a scheduler with no rate
+/// limit, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,
@@ -251,6 +267,11 @@ where
                 inner: self.inner.call(request),
             };
         };
+        if token_bucket.is_fully_bypassed() {
+            return ConcurrencyLimitFuture::Through {
+                inner: self.inner.call(request),
+            };
+        }
         if let Ok(permit) = TokenPermit::try_acquire(Arc::clone(token_bucket), 1.0) {
             debug!("Acquired token immediately");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);

@@ -5,7 +5,7 @@ Sections 9 and 11 of [the design](design.md), on a page of their own: sections 9
 ## 9. The gateway as a host **[partly]**
 
 After stage 0 the gateway did not call the engine.
-This section is the one change that brought it back, behind an option that is off by default (section 9.3).
+This section is the one change that brought it back, behind an option that is now on by default (section 9.3).
 
 ### 9.1 Where classic chooses a worker
 
@@ -181,9 +181,9 @@ request ──> route (HTTP or gRPC, any family)
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
   The start refuses a written `scheduler` beside the priority scheduler, at `admissions.NAME.scheduler`: a request waits for its class in one hold alone.
-  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight.
+  With no controller it also refuses the admission at which the caps of such admissions reach an explicit positive `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight (default `-1` disables the outer bound while an active `scheduler` holds requests).
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
-  It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+  With an explicit positive `max_concurrent_requests`, it keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   Beside a supplied spec the start refuses the prefill admission's three flags, so a pair waits for no prefill slot there.
   Under a controller with no supplied spec a pair that had its turn takes its prefill slot like any pair.
@@ -421,7 +421,7 @@ request ──> route (HTTP or gRPC, any family)
   A rank is chosen behind the pick in two places, each by classic's own code, with the engine on as under classic, and each inside a worker registered once for all its ranks: on the HTTP pair route, under a connector that holds both sides of a pair to one rank, the route's own turn names the rank both sides are sent to; and under the gateway's `--grouped-dp-sticky hash`, the gRPC dispatch pins a single request that has a sticky key, and where the runtime allows it a pair's prefill side, to that key's rank.
   That option is refused beside a supplied document.
 
-  The gateway's rank option (`dp_minimum_tokens_scheduler`) is refused at the start beside the engine, under the settings' own document and under a supplied one.
+  The gateway's rank option (`dp_minimum_tokens_scheduler`) warns when every role is DP-aware, and refuses at the start for grouped roles (`*_dp_aware = false`) under either document.
   A worker object that stands for several ranks states no rank, and outside those two places its request is sent with none.
   A route that can name no rank to its worker, the multipart transcription, sends with none to the engine of the record picked, a rank's record included: the engine places the request among its ranks, and the record's count holds it.
 
@@ -463,7 +463,7 @@ The bar for that change:
 
 | Option | Meaning |
 |---|---|
-| `--grand-central on\|off` | who decides, for the whole process; default `off` |
+| `--grand-central on\|off` | who decides, for the whole process; default `on` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
 | `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
 | `--check-policy-spec` | Checks `--policy-spec FILE` as startup would, lists each profile's stages on success, then exits. |
@@ -747,7 +747,7 @@ A push holds neither refusal: such a document goes in force.
 Where its bindings differ on the shed word the routes steer, and one warning line a push names the first binding that differs.
 The engine still sheds by each binding's own word, so no request is refused against its binding: a binding that sheds loses the routes' re-check of the chosen worker alone.
 Under a controller the gateway polls no load and builds a followed worker with no overload threshold.
-Instead it copies the controller's published overload bit onto each followed worker object while the controller session stands, gated for default-judged workers by the pushed document's `overload.enabled` switch (a worker whose registration states its own thresholds keeps its published verdict while `enabled` is false).
+Instead it copies the controller's published overload bit onto each followed worker object while the controller session stands, gated for default-judged workers by the pushed document's role-scoped `overload.enabled` switch (a worker whose registration states its own thresholds keeps its published verdict while defaults are off for its role).
 When the session ends, the gateway lowers those copied flags so an outage never leaves stale vetoes stuck.
 It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 Routes under a controller skip the post-selection dispatch re-check against the raw copied bit because `Decide` and `WatchWorkers` ride separate streams and a binding's load limits can admit a worker whose published default bit is set; selection enforces each binding's overload verdict on both the controller and local fallback.

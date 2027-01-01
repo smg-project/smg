@@ -851,8 +851,15 @@ impl RequestPipeline {
                         *encode_assignments = None;
                     }
                 } else if let Some(workers) = dctx.workers.take() {
-                    for engine in workers.engines() {
-                        placement::note_tried(&mut dctx.tried, engine);
+                    match (&workers, attempt_ledger::is_uncontacted_decode(&failure)) {
+                        (WorkerSelection::Disaggregated { prefill, .. }, true) => {
+                            placement::note_tried(&mut dctx.tried, prefill.base_url());
+                        }
+                        _ => {
+                            for engine in workers.engines() {
+                                placement::note_tried(&mut dctx.tried, engine);
+                            }
+                        }
                     }
                     if let Some(decode) = workers.decode() {
                         dctx.pd_stated = decode.stated();

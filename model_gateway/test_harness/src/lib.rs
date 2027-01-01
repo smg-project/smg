@@ -442,8 +442,16 @@ pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Outp
 
 pub const GRAND_CENTRAL_ENV: &str = "SMG_TEST_GRAND_CENTRAL";
 
+pub fn grand_central_override() -> Option<bool> {
+    match std::env::var(GRAND_CENTRAL_ENV).ok().as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
 pub fn grand_central_forced() -> bool {
-    std::env::var(GRAND_CENTRAL_ENV).is_ok_and(|value| value == "on")
+    grand_central_override() == Some(true)
 }
 
 #[expect(
@@ -479,8 +487,12 @@ async fn build_test_app_context(
 ) -> Arc<AppContext> {
     use smg_mcp::McpOrchestrator;
 
-    if grand_central_forced() {
-        config.grand_central = true;
+    match grand_central_override() {
+        Some(true) => config.grand_central = true,
+        Some(false) if config.policy_spec.is_none() && config.grand_central_address.is_none() => {
+            config.grand_central = false;
+        }
+        _ => {}
     }
 
     let client = smg::server::http_client_builder()

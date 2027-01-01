@@ -62,7 +62,7 @@ This table says what each section of this page means for such a gateway:
 - The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
 - Such a gateway polls no load and runs no health check.
 - A worker's status there is the one that the controller's list last told.
-- While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's `overload.enabled` switch.
+- While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's role-scoped overload switch.
 - When the link ends, the gateway clears those copied overload flags so workers are not left shed through a controller outage.
   It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 - So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
@@ -279,8 +279,8 @@ The controller tells the gateway when a request's turn has come, and the gateway
 - The hold's cap is the most requests that it keeps: the admission's `scheduler.size`, or the sum of its queues' sizes where the spec writes none.
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
-- Each held request uses one of its gateway's `--max-concurrent-requests` places.
-- A gateway under a controller keeps at most one request fewer than that limit waiting: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
+- When an explicit positive `--max-concurrent-requests` is set, each held request uses one of those places; default `-1` disables that outer bound while an active `scheduler` holds requests.
+- Under a controller with an explicit positive `--max-concurrent-requests`, a gateway keeps at most one request fewer than that limit waiting: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
 
 ## A worker fails
 

@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 use axum::{body::Body, http::StatusCode};
+use engine_zmq_client::{mock_engine::MockEngine, protocol::handshake::EngineCoreReadyResponse};
 use llm_tokenizer::registry::TokenizerRegistry;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use openai_protocol::{
@@ -13,6 +14,7 @@ use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
 };
 use smg_worker::{
+    connection::engine::EngineConnection,
     identity::basic::{Worker, WorkerType},
     worker::FlushCacheResult,
 };
@@ -1232,7 +1234,10 @@ async fn spawn_rl_stub(status: StatusCode) -> String {
     let app = Router::new()
         .route("/flush_cache", get(reply).post(reply))
         .route("/update_weights_from_disk", post(reply))
-        .route("/update_weights_from_distributed", post(reply));
+        .route("/update_weights_from_distributed", post(reply))
+        .route("/release_memory_occupation", post(reply))
+        .route("/sleep", post(reply))
+        .route("/reset_prefix_cache", post(reply));
     #[expect(clippy::disallowed_methods, reason = "test stub server")]
     spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1416,6 +1421,183 @@ async fn rl_update_weights_clears_targeted_worker_unless_flush_cache_false() {
     );
 }
 
+#[tokio::test]
+async fn rl_release_sleep_and_reset_clear_grand_central_and_classic_caches() {
+    let ok_url = spawn_rl_stub(StatusCode::OK).await;
+    let peer_url = spawn_rl_stub(StatusCode::OK).await;
+    let fail_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let (gc, tok_a) = seed_gc_pair(&ok_url, &peer_url).await;
+    let tree = gc.policy_registry.lent_trees().unwrap().token_tree("llama");
+    let peer_before = tree.get_tenant_token_counts()[&peer_url];
+    let id_a = gc.worker_registry.get_id_by_url(&ok_url).unwrap();
+    let rel_uri = format!(
+        "/v1/rl/workers/{}/engine/release_memory_occupation",
+        id_a.as_str()
+    );
+    assert_eq!(
+        post_rl(app_of(Arc::clone(&gc)), &rel_uri, r#"{"tags":["weights"]}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pick_tokens(&gc, &tok_a),
+        ok_url,
+        "weights-only release_memory_occupation must keep prefix affinity"
+    );
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc)),
+            &rel_uri,
+            r#"{"tags":["kv_cache"]}"#,
+        )
+        .await,
+        StatusCode::OK
+    );
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "kv_cache release_memory_occupation must clear targeted worker"
+    );
+    assert_eq!(
+        counts.get(&peer_url),
+        Some(&peer_before),
+        "untargeted worker must retain its exact token count"
+    );
+    assert_eq!(
+        pick_tokens(&gc, &tok_a),
+        peer_url,
+        "release_memory_occupation must drop targeted worker affinity"
+    );
+
+    let (gc_sleep, tok_sleep) = seed_gc_pair(&ok_url, &fail_url).await;
+    let sleep_tree = gc_sleep
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let fail_before = sleep_tree.get_tenant_token_counts()[&fail_url];
+    let id_sleep = gc_sleep.worker_registry.get_id_by_url(&ok_url).unwrap();
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc_sleep)),
+            &format!("/v1/rl/workers/{}/engine/sleep?level=0", id_sleep.as_str()),
+            "",
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        pick_tokens(&gc_sleep, &tok_sleep),
+        ok_url,
+        "sleep level=0 must keep prefix affinity"
+    );
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc_sleep)),
+            "/v1/rl/engine/sleep?selector=model%3Dllama&level=1",
+            "",
+        )
+        .await,
+        StatusCode::MULTI_STATUS
+    );
+    let counts = sleep_tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "sleep level=1 fan-out must clear succeeded worker"
+    );
+    assert_eq!(
+        counts.get(&fail_url),
+        Some(&fail_before),
+        "failed worker must retain its exact token count on partial sleep fan-out"
+    );
+    assert_eq!(pick_tokens(&gc_sleep, &tok_sleep), fail_url);
+
+    let (gc_reset, tok_reset) = seed_gc_pair(&ok_url, &peer_url).await;
+    let reset_tree = gc_reset
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let reset_peer_before = reset_tree.get_tenant_token_counts()[&peer_url];
+    let id_reset = gc_reset.worker_registry.get_id_by_url(&ok_url).unwrap();
+    assert_eq!(
+        post_rl(
+            app_of(Arc::clone(&gc_reset)),
+            &format!(
+                "/v1/rl/workers/{}/engine/reset_prefix_cache",
+                id_reset.as_str()
+            ),
+            "",
+        )
+        .await,
+        StatusCode::OK
+    );
+    let counts = reset_tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "reset_prefix_cache must clear targeted Grand Central worker"
+    );
+    assert_eq!(counts.get(&peer_url), Some(&reset_peer_before));
+    assert_eq!(pick_tokens(&gc_reset, &tok_reset), peer_url);
+
+    for (route, body) in [
+        ("release_memory_occupation", "{}"),
+        ("sleep?level=2", ""),
+        ("reset_prefix_cache", ""),
+    ] {
+        let reg = Arc::new(PolicyRegistry::new(gc_cache_aware_policy(
+            CacheIndexKind::Tree,
+            16,
+            Vec::new(),
+            0,
+        )));
+        let classic = context_with_policy_rl(Arc::clone(&reg), true);
+        let (w_a, w_b) = (
+            http_worker(&ok_url, "llama", WorkerType::Regular),
+            http_worker(&peer_url, "llama", WorkerType::Regular),
+        );
+        classic.worker_registry.register(Arc::clone(&w_a)).unwrap();
+        classic.worker_registry.register(Arc::clone(&w_b)).unwrap();
+        let policy = reg.get_default_policy();
+        policy.select_worker(
+            &[w_a],
+            &SelectWorkerInfo {
+                request_text: Some("classic a"),
+                ..Default::default()
+            },
+        );
+        policy.select_worker(
+            &[w_b],
+            &SelectWorkerInfo {
+                request_text: Some("classic b"),
+                ..Default::default()
+            },
+        );
+        let id_c = classic.worker_registry.get_id_by_url(&ok_url).unwrap();
+        let uri = format!("/v1/rl/workers/{}/engine/{route}", id_c.as_str());
+        assert_eq!(
+            post_rl(app_of(Arc::clone(&classic)), &uri, body).await,
+            StatusCode::OK,
+            "{route}"
+        );
+        let tree = policy
+            .as_any()
+            .downcast_ref::<CacheAwarePolicy>()
+            .unwrap()
+            .string_tree("llama")
+            .unwrap();
+        let counts = tree.get_tenant_char_count();
+        assert!(
+            !counts.contains_key(&ok_url),
+            "classic worker must be cleared by {route}"
+        );
+        assert!(
+            counts.contains_key(&peer_url),
+            "untargeted classic worker must stay cached after {route}"
+        );
+    }
+}
+
 async fn spawn_parking_rl_stub() -> (String, Arc<tokio::sync::Notify>) {
     use std::future::pending;
 
@@ -1523,6 +1705,476 @@ async fn rl_inflight_cancel_clears_grand_central_prefix_tree_for_single_and_fano
         pick_tokens(&gc_fan, &tok_f),
         b_url,
         "cancelled fan-out RL flush must drop dispatched worker's Grand Central prefix affinity"
+    );
+}
+
+fn tokenspeed_control_ready(dp_rank: u32) -> EngineCoreReadyResponse {
+    use std::collections::BTreeMap;
+
+    use engine_zmq_client::mock_engine::default_ready_response;
+
+    EngineCoreReadyResponse {
+        data_parallel_rank: dp_rank,
+        positional_layouts: BTreeMap::from([(
+            "ControlReplySlim".to_string(),
+            ["call_id", "success", "message", "engine_index"]
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        )]),
+        ..default_ready_response()
+    }
+}
+
+async fn connect_tokenspeed_two_rank_swapped(
+    dir: &std::path::Path,
+) -> (Arc<dyn EngineConnection>, Vec<MockEngine>, String) {
+    use std::time::Duration;
+
+    use engine_zmq_client::{mock_engine::connect_to_frontend, EngineId};
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::routers::grpc::{
+        backend_client::BackendClient,
+        zmq_client::{EosTokenIds, ZmqEngineClient},
+    };
+
+    let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
+    let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let base = ep("ts.ipc");
+    let (client, engines) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &input,
+            &output,
+            2,
+            "llama".to_string(),
+            EosTokenIds::default(),
+            RuntimeType::TokenSpeed,
+            Duration::from_secs(10),
+        ),
+        futures::future::join_all([
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(0),
+                tokenspeed_control_ready(1)
+            ),
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(1),
+                tokenspeed_control_ready(0)
+            ),
+        ]),
+    );
+    let conn: Arc<dyn EngineConnection> =
+        Arc::new(BackendClient::Zmq(client.expect("adapter connect")));
+    let engines = engines
+        .into_iter()
+        .map(|e| e.expect("mock engine"))
+        .collect();
+    (conn, engines, base)
+}
+
+fn zmq_tokenspeed_worker(
+    base: &str,
+    dp_rank: Option<(usize, usize)>,
+    conn: &Arc<dyn EngineConnection>,
+) -> Arc<dyn Worker> {
+    use std::sync::atomic::Ordering;
+
+    use openai_protocol::worker::RuntimeType;
+
+    let mut builder = BasicWorkerBuilder::new(base)
+        .model(ModelCard::new("llama"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Zmq)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    if let Some((rank, size)) = dp_rank {
+        builder = builder.dp_config(rank, size);
+    } else {
+        builder = builder.zmq_engine_group(2);
+    }
+    let worker = builder.build();
+    worker
+        .engine_connection
+        .load_full()
+        .set(Arc::clone(conn))
+        .ok()
+        .expect("connection cell empty");
+    worker.zmq_connect_started.store(true, Ordering::SeqCst);
+    Arc::new(worker)
+}
+
+async fn answer_tokenspeed_control_ranks(
+    engines: &mut [MockEngine],
+    replies: &[Option<(bool, Option<&str>)>],
+) {
+    use engine_zmq_client::{
+        codec::{decode_msgpack, encode_msgpack, OpaqueValue},
+        protocol::{control::ControlReplySlim, tokenspeed::request::TokenSpeedRequestType},
+    };
+
+    let calls: Vec<i64> = futures::future::join_all(engines.iter_mut().map(|engine| async move {
+        let frames = engine.recv_request().await.expect("control frame");
+        assert_eq!(
+            TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+            Some(TokenSpeedRequestType::Control)
+        );
+        let (call_id, _method, _args): (i64, String, Vec<OpaqueValue>) =
+            decode_msgpack(frames[1].as_ref()).expect("control payload");
+        call_id
+    }))
+    .await;
+    for (idx, ((engine, call_id), reply)) in engines
+        .iter_mut()
+        .zip(calls)
+        .zip(replies.iter())
+        .enumerate()
+    {
+        if let Some((success, message)) = *reply {
+            let wire = ControlReplySlim {
+                call_id,
+                success,
+                message: message.map(str::to_string),
+                engine_index: idx as u32,
+            };
+            engine
+                .send_output(vec![bytes::Bytes::from(encode_msgpack(&wire).unwrap())])
+                .await
+                .unwrap();
+        }
+    }
+}
+
+fn pick_zmq_tokens(context: &AppContext, tokens: &[u32]) -> String {
+    select_single(
+        &context.worker_registry,
+        &context.policy_registry,
+        "llama",
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            tokens: Some(tokens),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("selected zmq worker")
+    .into_worker()
+    .url()
+    .to_owned()
+}
+
+fn seed_zmq_rank_trees(
+    ctx: &AppContext,
+    w0: &Arc<dyn Worker>,
+    w1: &Arc<dyn Worker>,
+    tok0: &[u32],
+    tok1: &[u32],
+) {
+    for _ in 0..2 {
+        w1.increment_load();
+    }
+    assert_eq!(pick_zmq_tokens(ctx, tok0), w0.url());
+    for _ in 0..2 {
+        w1.decrement_load();
+        w0.increment_load();
+    }
+    assert_eq!(pick_zmq_tokens(ctx, tok1), w1.url());
+    for _ in 0..2 {
+        w0.decrement_load();
+    }
+    assert_eq!(pick_zmq_tokens(ctx, tok0), w0.url());
+    assert_eq!(pick_zmq_tokens(ctx, tok1), w1.url());
+}
+
+async fn post_json(app: Router, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    let req = http::Request::post(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .expect("request");
+    let resp = app.oneshot(req).await.expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    let json = serde_json::from_slice(&bytes).unwrap_or_default();
+    (status, json)
+}
+
+#[tokio::test]
+async fn tokenspeed_zmq_multi_rank_admin_flush_cache_clears_only_succeeded_ranks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (conn, mut engines, base) = connect_tokenspeed_two_rank_swapped(dir.path()).await;
+    let policy = gc_cache_aware_policy(CacheIndexKind::Tree, 16, Vec::new(), 0);
+    let mode = RoutingMode::Regular {
+        worker_urls: vec![],
+    };
+    let ctx = gc_context(mode.clone(), policy.clone()).await;
+    let w0 = zmq_tokenspeed_worker(&base, Some((0, 2)), &conn);
+    let w1 = zmq_tokenspeed_worker(&base, Some((1, 2)), &conn);
+    let (url0, url1) = (w0.url().to_owned(), w1.url().to_owned());
+    ctx.worker_registry.register(Arc::clone(&w0)).unwrap();
+    ctx.worker_registry.register(Arc::clone(&w1)).unwrap();
+    settle_engine_membership().await;
+    let tree = ctx
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let (tok0, tok1): (Vec<u32>, Vec<u32>) = ((0..32).collect(), (1000..1032).collect());
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), "/flush_cache", ""),
+        answer_tokenspeed_control_ranks(&mut engines, &[Some((true, None)), Some((true, None))]),
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["workers_flushed"], 2);
+    let counts = tree.get_tenant_token_counts();
+    assert!(!counts.contains_key(&url0) && !counts.contains_key(&url1));
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let rank1_before = tree.get_tenant_token_counts()[&url1];
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), "/flush_cache", ""),
+        answer_tokenspeed_control_ranks(
+            &mut engines,
+            &[Some((false, Some("rank 1 busy"))), Some((true, None))],
+        ),
+    );
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body["workers_flushed"], 1);
+    assert_eq!(body["successful"], serde_json::json!([url0]));
+    assert_eq!(body["failed"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["failed"][0]["worker"], url1);
+    assert!(
+        body["failed"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("rank 1 busy")),
+        "{body}"
+    );
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&url0),
+        "flushed DP rank 0 must leave prefix tree"
+    );
+    assert_eq!(
+        counts.get(&url1),
+        Some(&rank1_before),
+        "failed DP rank 1 must retain its prefix tree"
+    );
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let before = tree.get_tenant_token_counts();
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), "/flush_cache", ""),
+        answer_tokenspeed_control_ranks(
+            &mut engines,
+            &[Some((false, Some("busy 1"))), Some((false, Some("busy 0")))],
+        ),
+    );
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body["workers_flushed"], 0);
+    assert_eq!(
+        tree.get_tenant_token_counts(),
+        before,
+        "all-failed flush must not clear any rank"
+    );
+
+    let unranked_dir = tempfile::tempdir().unwrap();
+    let (u_conn, mut u_engines, u_base) =
+        connect_tokenspeed_two_rank_swapped(unranked_dir.path()).await;
+    let u_ctx = gc_context(mode, policy).await;
+    let u_worker = zmq_tokenspeed_worker(&u_base, None, &u_conn);
+    u_ctx
+        .worker_registry
+        .register(Arc::clone(&u_worker))
+        .unwrap();
+    settle_engine_membership().await;
+    assert_eq!(pick_zmq_tokens(&u_ctx, &tok0), u_base);
+    let u_tree = u_ctx
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let u_before = u_tree.get_tenant_token_counts()[&u_base];
+
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&u_ctx)), "/flush_cache", ""),
+        answer_tokenspeed_control_ranks(
+            &mut u_engines,
+            &[Some((false, Some("err 1"))), Some((false, Some("err 0")))],
+        ),
+    );
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body["workers_flushed"], 0);
+    assert_eq!(
+        u_tree.get_tenant_token_counts().get(&u_base),
+        Some(&u_before)
+    );
+
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&u_ctx)), "/flush_cache", ""),
+        answer_tokenspeed_control_ranks(
+            &mut u_engines,
+            &[Some((false, Some("err 1"))), Some((true, None))],
+        ),
+    );
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body["workers_flushed"], 0);
+    assert!(
+        !u_tree.get_tenant_token_counts().contains_key(&u_base),
+        "unranked multi-rank ZMQ worker must clear prefix cache when any rank flushes"
+    );
+}
+
+#[tokio::test]
+async fn tokenspeed_zmq_multi_rank_rl_flush_clears_only_succeeded_ranks_preserving_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (conn, mut engines, base) = connect_tokenspeed_two_rank_swapped(dir.path()).await;
+    let mut config = RouterConfig {
+        mode: RoutingMode::Regular {
+            worker_urls: vec![],
+        },
+        policy: gc_cache_aware_policy(CacheIndexKind::Tree, 16, Vec::new(), 0),
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    config.rl.enabled = true;
+    config.rl.control_timeout_secs = 1;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let w0 = zmq_tokenspeed_worker(&base, Some((0, 2)), &conn);
+    let w1 = zmq_tokenspeed_worker(&base, Some((1, 2)), &conn);
+    let (url0, url1) = (w0.url().to_owned(), w1.url().to_owned());
+    let id0 = ctx.worker_registry.register(Arc::clone(&w0)).unwrap();
+    let id1 = ctx.worker_registry.register(Arc::clone(&w1)).unwrap();
+    settle_engine_membership().await;
+    let tree = ctx
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let (tok0, tok1): (Vec<u32>, Vec<u32>) = ((0..32).collect(), (1000..1032).collect());
+    let uri0 = format!("/v1/rl/workers/{}/engine/flush_cache", id0.as_str());
+    let uri1 = format!("/v1/rl/workers/{}/engine/flush_cache", id1.as_str());
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), &uri0, "{}"),
+        answer_tokenspeed_control_ranks(&mut engines, &[Some((true, None)), Some((true, None))]),
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["body"]["success"], true);
+    let counts = tree.get_tenant_token_counts();
+    assert!(!counts.contains_key(&url0) && !counts.contains_key(&url1));
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let rank1_before = tree.get_tenant_token_counts()[&url1];
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), &uri1, "{}"),
+        answer_tokenspeed_control_ranks(
+            &mut engines,
+            &[Some((false, Some("refused"))), Some((true, None))],
+        ),
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["body"],
+        serde_json::json!({"success": false, "message": "refused"})
+    );
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&url0),
+        "partial RL proxy flush must clear succeeded DP rank 0"
+    );
+    assert_eq!(
+        counts.get(&url1),
+        Some(&rank1_before),
+        "partial RL proxy flush targeting rank 1 must keep failed DP rank 1"
+    );
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let rank1_before = tree.get_tenant_token_counts()[&url1];
+    let ((status, body), ()) = tokio::join!(
+        post_json(
+            app_of(Arc::clone(&ctx)),
+            "/v1/rl/engine/update_weights_from_disk?selector=model%3Dllama",
+            r#"{"model_path":"/m"}"#,
+        ),
+        answer_tokenspeed_control_ranks(
+            &mut engines,
+            &[Some((false, Some("refit failed"))), Some((true, None))],
+        ),
+    );
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(body["succeeded"], 0);
+    assert_eq!(body["failed"].as_array().map(Vec::len), Some(1));
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&url0),
+        "partial RL fan-out refit must clear succeeded DP rank 0"
+    );
+    assert_eq!(counts.get(&url1), Some(&rank1_before));
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let ((status, body), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), &uri0, "{}"),
+        answer_tokenspeed_control_ranks(&mut engines, &[None, Some((true, None))]),
+    );
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body["error"], "upstream_timeout");
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&url0),
+        "partial RL timeout must clear succeeded DP rank 0"
+    );
+    assert!(
+        !counts.contains_key(&url1),
+        "in-flight RL timeout conservatively clears timed-out DP rank 1"
+    );
+
+    seed_zmq_rank_trees(&ctx, &w0, &w1, &tok0, &tok1);
+    let before = tree.get_tenant_token_counts();
+    let ((status, _), ()) = tokio::join!(
+        post_json(app_of(Arc::clone(&ctx)), &uri0, "{}"),
+        answer_tokenspeed_control_ranks(
+            &mut engines,
+            &[Some((false, Some("e1"))), Some((false, Some("e0")))],
+        ),
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(tree.get_tenant_token_counts(), before);
+
+    let no_flush_uri = format!(
+        "/v1/rl/workers/{}/engine/update_weights_from_disk",
+        id0.as_str()
+    );
+    let ((status, _), ()) = tokio::join!(
+        post_json(
+            app_of(Arc::clone(&ctx)),
+            &no_flush_uri,
+            r#"{"model_path":"/m","flush_cache":false}"#,
+        ),
+        answer_tokenspeed_control_ranks(
+            &mut engines,
+            &[Some((false, Some("e1"))), Some((true, None))],
+        ),
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        tree.get_tenant_token_counts(),
+        before,
+        "flush_cache: false must not clear even succeeded ranks"
     );
 }
 
@@ -2254,6 +2906,74 @@ mod remote_controller_flush {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].worker_urls, vec![park_url]);
         assert!(calls[0].model.is_empty());
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_zmq_multi_rank_partial_flush_notifies_remote_controller_for_succeeded_rank_only(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, mut engines, base) = connect_tokenspeed_two_rank_swapped(dir.path()).await;
+        let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
+        let (context, keeper) = context_under_controller_rl(&addr, true).await;
+        let w0 = zmq_tokenspeed_worker(&base, Some((0, 2)), &conn);
+        let w1 = zmq_tokenspeed_worker(&base, Some((1, 2)), &conn);
+        let url0 = w0.url().to_owned();
+        let id0 = context.worker_registry.register(Arc::clone(&w0)).unwrap();
+        context.worker_registry.register(Arc::clone(&w1)).unwrap();
+
+        let ((status, _), ()) = tokio::join!(
+            post_json(app_of(Arc::clone(&context)), "/flush_cache", ""),
+            answer_tokenspeed_control_ranks(
+                &mut engines,
+                &[Some((false, Some("busy"))), Some((true, None))],
+            ),
+        );
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        let calls = std::mem::take(&mut *recorded.lock().expect("recorded"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].worker_urls, vec![url0.clone()]);
+
+        let rl_uri = format!("/v1/rl/workers/{}/engine/flush_cache", id0.as_str());
+        let ((status, _), ()) = tokio::join!(
+            post_json(app_of(Arc::clone(&context)), &rl_uri, "{}"),
+            answer_tokenspeed_control_ranks(
+                &mut engines,
+                &[Some((false, Some("busy"))), Some((true, None))],
+            ),
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let calls = std::mem::take(&mut *recorded.lock().expect("recorded"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].worker_urls, vec![url0]);
+
+        let ((status, _), ()) = tokio::join!(
+            post_json(app_of(Arc::clone(&context)), "/flush_cache", ""),
+            answer_tokenspeed_control_ranks(
+                &mut engines,
+                &[Some((false, Some("e1"))), Some((false, Some("e0")))],
+            ),
+        );
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert!(
+            recorded.lock().expect("recorded").is_empty(),
+            "all-failed flush must not notify remote controller"
+        );
+
+        let ((status, _), ()) = tokio::join!(
+            post_json(app_of(Arc::clone(&context)), &rl_uri, "{}"),
+            answer_tokenspeed_control_ranks(
+                &mut engines,
+                &[Some((false, Some("e1"))), Some((false, Some("e0")))],
+            ),
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            recorded.lock().expect("recorded").is_empty(),
+            "all-refused RL flush must not notify remote controller"
+        );
 
         keeper.stop().await;
         server.abort();

@@ -518,10 +518,12 @@ fn write_policy<'a>(
             mean_prefill_tokens,
             default_throughput,
         } => {
+            let kv_pressure_weight = narrow_f32("kv_pressure_weight", *kv_pressure_weight)?;
+            let default_throughput = narrow_f32("default_throughput", *default_throughput)?;
             let written = LeastLoadParams {
-                kv_pressure_weight: unless(*kv_pressure_weight as f32, DEFAULT_KV_PRESSURE_WEIGHT),
+                kv_pressure_weight: unless(kv_pressure_weight, DEFAULT_KV_PRESSURE_WEIGHT),
                 mean_prefill_tokens: unless(*mean_prefill_tokens, DEFAULT_MEAN_PREFILL_TOKENS),
-                default_throughput: unless(*default_throughput as f32, DEFAULT_THROUGHPUT),
+                default_throughput: unless(default_throughput, DEFAULT_THROUGHPUT),
                 ..LeastLoadParams::default()
             };
             if written != LeastLoadParams::default() {
@@ -766,18 +768,58 @@ pub(super) fn refuse_non_finite(config: &RoutingSettings) -> Result<(), RoutingS
         mode.decode_policy(main),
         mode.encode_policy(main),
     ];
-    let fin = |name, value: f32| value.is_finite().then_some(()).ok_or((name, value));
-    fin("worker_warmup_share", config.worker_warmup_share)
-        .and_then(|()| fin("worker_warmup_thin_ratio", config.worker_warmup_thin_ratio))
-        .and_then(|()| {
-            policies.into_iter().try_for_each(|policy| match policy {
-                PolicySettings::CacheAware {
-                    cache_threshold, ..
-                } => fin("cache_threshold", *cache_threshold),
-                _ => Ok(()),
-            })
-        })
-        .map_err(|(name, value)| unsupported(name, value, "must be a finite number"))
+    fin("worker_warmup_share", config.worker_warmup_share)?;
+    fin("worker_warmup_thin_ratio", config.worker_warmup_thin_ratio)?;
+    let usage = config.worker_overload_token_usage.unwrap_or(0.0);
+    fin("worker_overload_token_usage", usage)?;
+    policies.into_iter().try_for_each(|policy| match policy {
+        PolicySettings::CacheAware {
+            cache_threshold,
+            balance_rel_threshold,
+            balance_token_usage_threshold: bal_usage,
+            overload_token_usage_threshold: ovl_usage,
+            overlap_decay,
+            selection_temperature,
+            ..
+        } => {
+            fin("cache_threshold", *cache_threshold)?;
+            fin("balance_rel_threshold", *balance_rel_threshold)?;
+            fin("balance_token_usage_threshold", *bal_usage)?;
+            fin("overload_token_usage_threshold", *ovl_usage)?;
+            fin("overlap_decay", *overlap_decay)?;
+            fin("selection_temperature", *selection_temperature)
+        }
+        PolicySettings::LeastLoad {
+            kv_pressure_weight,
+            default_throughput,
+            ..
+        } => {
+            narrow_f32("kv_pressure_weight", *kv_pressure_weight)?;
+            narrow_f32("default_throughput", *default_throughput).map(|_| ())
+        }
+        PolicySettings::Bucket {
+            balance_rel_threshold,
+            ..
+        } => fin("balance_rel_threshold", *balance_rel_threshold),
+        PolicySettings::PrefixHash { load_factor, .. } => fin("load_factor", *load_factor),
+        _ => Ok(()),
+    })
+}
+
+fn fin(setting: &'static str, value: impl Into<f64>) -> Result<(), RoutingSettingsError> {
+    let value = value.into();
+    value
+        .is_finite()
+        .then_some(())
+        .ok_or_else(|| unsupported(setting, value, "must be a finite number"))
+}
+
+fn narrow_f32(setting: &'static str, value: f64) -> Result<f32, RoutingSettingsError> {
+    fin(setting, value)?;
+    let narrowed = value as f32;
+    (narrowed.is_finite() && (value == 0.0 || narrowed != 0.0))
+        .then_some(narrowed)
+        .ok_or_else(|| unsupported(setting, value, "past the document's range"))
 }
 
 /// `silent` is the value implied by omitting the field.
@@ -1160,7 +1202,7 @@ fn key_sources(
             return Err(unsupported(
                 "routing_key_override.headers",
                 spelled(&config.routing_key_override.headers),
-                "under the override the routing key header is read as sent behind these headers, and a spec strips every source or none",
+                "under the override the routing key header is read as sent behind these headers, and a spec strips every source or none; include x-smg-routing-key in the list",
             ));
         }
         sources.push(header(MANUAL_SESSION_HEADER, false));

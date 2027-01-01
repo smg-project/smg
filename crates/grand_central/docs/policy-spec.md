@@ -542,10 +542,10 @@ A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both sen
 A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
-The gateway's start refuses a written `scheduler` beside its priority scheduler, and refuses a pushed spec that states one too.
-With no controller it also refuses the admission at which the caps of the written schedulers sum to `--max-concurrent-requests` or more.
-Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
-It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+The gateway refuses a `scheduler` beside its priority scheduler, at start and on a push.
+Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled process-wide while any bound `scheduler` holds requests.
+With an explicit positive bound and no controller, it refuses the admission where written schedulers' caps reach that bound.
+Under a controller the cap is fleet-wide, so with an explicit positive bound each gateway keeps fewer held requests than that limit instead.
 
 The block, with every word of every entry written.
 A value shown is the default or an example, and an empty value has no default:
@@ -1069,16 +1069,17 @@ With the table, the engine takes the first number stated in this order.
 
 4. Use `view.priority.default`.
 
-The engine then cuts that number to the tenant's cap.
-The cap is the first written of the tenant's own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+The engine then cuts that number to the tenant's cap, if one is written.
+The cap is the tenant's own `max_priority`, or the `"*"` entry's `max_priority` where absent, with no cap when neither is written.
 Listing a tenant without `max_priority` leaves its cap unchanged.
 A request may lower its priority freely and may raise it only as far as its cap.
 A binding's `match.priority`, an admission's queues and counts, a plugin's view and a gateway's own ticket under a controller all use the cut number.
 
 With `view.priority` unwritten, the header is `x-smg-priority` and the default is 0.
 The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
-With no `max_priority` anywhere, the table's default caps every request, so the header can only lower a request from that default.
-To allow both `interactive` and `system`, write `tenants: { "*": { max_priority: 200 } }` for all tenants, or give named tenants the caps they need.
+With no `max_priority` anywhere, every value in the table can be claimed without writing `tenants`.
+To cap all tenants at a lower ceiling, write `tenants: { "*": { max_priority: 0 } }`, and give named tenants higher caps where needed.
+A named cap binds only requests of that tenant, so also set a `"*"` cap at or below it if a caller can drop its tenant identity.
 
 At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
 No request can claim those numbers.
@@ -1099,7 +1100,7 @@ tenants:
     max_priority: 100
 ```
 
-The wildcard cap lets `rush` reach 100 for tenants without a cap of their own.
+The wildcard cap holds tenants without a cap of their own to 100, while still allowing `rush` to reach 100.
 For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and `batch` keeps -20.
 
 - List every id a binding names in `match.tenant` or `canary.tenants` under its own key.
@@ -1404,8 +1405,8 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 
 A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
 
-With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests whose cap is at least 100.
-Write `tenants: { "*": { max_priority: 200 } }` to let requests reach both bands.
+With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests unless a tenant cap lowers them below 100.
+Write `tenants: { "*": { max_priority: 0 } }` to cap unlisted callers below 100, and raise named tenants' `max_priority` where needed.
 
 The gateway refuses two kinds of tenant key, at its start and in a spec its controller pushes.
 Each refusal names the field's path, its value and the reason.
@@ -1850,8 +1851,8 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
-| A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
+| A gateway under a controller | The shed word and the role-scoped switch, from its start spec and each pushed spec; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
+| A standalone controller | The switch, scoped by role on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
 
@@ -1861,6 +1862,8 @@ A standalone controller builds its workers with one default set of thresholds, s
   `PolicySpec::shed_word` returns their common value or the position and value of the first binding that differs from the first.
 
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
+
+- Where a pair binding carries load limits beside a `single` binding with none, `single` workers take no default threshold while pair roles keep them.
 
 - A standalone controller's decision reads the verdict its load monitor writes on the worker.
   Its overload series count that monitor's verdicts.
@@ -2815,7 +2818,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
 
-- A standalone controller requires `labels` on a `shadow` and refuses one whose profile runs a stage that keeps worker load reports.
+- A standalone controller requires `labels` on a `shadow`.
 
 **What a gateway does with a copy.**
 

@@ -152,7 +152,6 @@ fn run(ranks: usize, pinned: Option<usize>, steps: &[Step]) -> Vec<Option<usize>
         .register(Arc::clone(&worker))
         .expect("the worker registers");
     let cache = &monitor.worker_load_manager;
-    let url = worker.url().to_string();
     steps
         .iter()
         .filter_map(|step| {
@@ -161,13 +160,13 @@ fn run(ranks: usize, pinned: Option<usize>, steps: &[Step]) -> Vec<Option<usize>
                     let load = answer(ranks, figures);
                     if load.loads.is_empty() {
                         match worker.dp_rank() {
-                            Some(rank) => cache.remove_rank(&url, rank),
-                            None => cache.remove_worker(&url),
+                            Some(rank) => cache.remove_rank_for(worker.as_ref(), rank, |_| false),
+                            None => cache.remove_worker_for(worker.as_ref(), |_| false),
                         }
                     } else if load.has_absolute_token_data() && load.ranks_are_dp_ranks() {
                         cache.update_dp_loads(vec![(&worker, dp_rank_token_loads(&load))]);
                     } else {
-                        cache.remove_workers(std::slice::from_ref(&url));
+                        cache.remove_workers_for(&[&worker], |_| false);
                     }
                 }
                 Step::Failed => {}
