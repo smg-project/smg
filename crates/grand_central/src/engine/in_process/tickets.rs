@@ -3482,7 +3482,7 @@ impl Tickets {
             }
             ticket.seek = Seek::Deferred;
             if notify_upkeep {
-                file.turned.defer_ticket(ticket);
+                (!scan_open).then(|| file.turned.defer_ticket(ticket));
                 return;
             }
             let Some(next) = file.claim_deferred_seek(id, lent, room, now) else {

@@ -1721,3 +1721,165 @@ fn stale_all_overflow_enqueues_observable_deferred_seek_only_once() {
         "stale_all overflow must enqueue observable deferred seek only once"
     );
 }
+
+#[test]
+fn upkeep_off_path_busy_restate_leaves_seek_deferred_without_self_notifying() {
+    struct BusyRoom<'a> {
+        pool: &'a Pool,
+        busy: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+        last_scan: &'a Cell<Option<bool>>,
+    }
+
+    impl Room for BusyRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(part, pools, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), scan_open: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            self.last_scan.set(Some(scan_open));
+            if self.busy.get() {
+                return PutOut::OffPath;
+            }
+            self.pool.free.set(1);
+            PutOut::Reopened(None)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct BusySpec {
+        pool: Pool,
+        busy: Cell<bool>,
+        calls: Cell<usize>,
+        last_scan: Cell<Option<bool>>,
+    }
+
+    impl Rooms for BusySpec {
+        type Room<'a>
+            = BusyRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION && model == MODEL).then_some(BusyRoom {
+                pool: &self.pool,
+                busy: &self.busy,
+                calls: &self.calls,
+                last_scan: &self.last_scan,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    for via_sweep in [false, true] {
+        let spec = BusySpec {
+            pool: Pool {
+                terms: Terms {
+                    queue_size: 8,
+                    ..TERMS
+                },
+                ..Pool::with_room(0)
+            },
+            busy: Cell::new(true),
+            calls: Cell::new(0),
+            last_scan: Cell::new(None),
+        };
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let wake_orders = tickets.orders_wake();
+        let room = spec.room(ADMISSION, MODEL, 1).expect("room");
+        let id = held(tickets.admit(&asked(-10, 1), &room, &spec, now));
+        tickets.sought(id, &room, -10, now);
+        assert_eq!(spec.calls.get(), 1);
+        assert_eq!(spec.last_scan.get(), Some(false));
+        assert!(
+            take_wake(&wake_orders),
+            "request-path OffPath (!scan_open) must notify upkeep once"
+        );
+
+        // Upkeep retries with scan_open = true while the restate is still odd: must NOT self-notify.
+        tickets.wake_deferred_orders(&spec, now + Duration::from_millis(1));
+        assert_eq!(spec.calls.get(), 2);
+        assert_eq!(spec.last_scan.get(), Some(true));
+        assert!(
+            !take_wake(&wake_orders),
+            "via_sweep={via_sweep}: upkeep OffPath (scan_open=true) must not immediately re-notify orders"
+        );
+
+        // Without another event, an extra wake_deferred_orders call must not rerun the busy seek.
+        tickets.wake_deferred_orders(&spec, now + Duration::from_millis(2));
+        assert_eq!(
+            spec.calls.get(),
+            2,
+            "via_sweep={via_sweep}: deferred order must not stay queued in owed after upkeep OffPath"
+        );
+
+        // Once the restate ends, report completion or the periodic sweep retries the deferred seek.
+        spec.busy.set(false);
+        if via_sweep {
+            tickets.sweep(&spec, now + Duration::from_millis(100));
+        } else {
+            tickets.reported(&spec, now + Duration::from_millis(10));
+        }
+        assert_eq!(spec.calls.get(), 3);
+        assert_eq!(
+            stands(&tickets, id),
+            Some(Wait::Now),
+            "via_sweep={via_sweep}: ticket seek stayed Deferred and woke once restate settled"
+        );
+    }
+}

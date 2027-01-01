@@ -591,7 +591,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     assert!(
         limits
             .gives(&listed, (DECODES, 0), level, None, true)
-            .is_none(),
+            .is_err(),
         "initial (A, 90) listing cannot reopen B"
     );
 
@@ -614,13 +614,13 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     assert!(
         limits
             .gives(&listed, (DECODES, 0), level, None, true)
-            .is_some(),
+            .is_ok(),
         "mismatched (B, 90) state leaves 30 < 100 and reopens B"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
     assert!(limits
         .gives(&listed, (DECODES, 0), level, None, true)
-        .is_none());
+        .is_err());
     assert_decode(&listed, &worker_a, 90, "set_decode returns to (A, 90)");
 
     listed.set_decode(Some(&admitted), &limits, &target_b, 20);
@@ -633,7 +633,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     assert!(
         limits
             .gives(&listed, (DECODES, 0), level, None, true)
-            .is_none(),
+            .is_err(),
         "consistent (B, 20) leaves 100 >= 100 tokens on B"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
@@ -658,7 +658,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     assert!(
         limits
             .gives(&mirror, (DECODES, 0), level, None, true)
-            .is_none(),
+            .is_err(),
         "initial (B, 20) listing leaves 100 >= 100 tokens on B"
     );
     mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
@@ -671,7 +671,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     assert!(
         limits
             .gives(&mirror, (DECODES, 0), level, None, true)
-            .is_none(),
+            .is_err(),
         "moved (A, 90) listing cannot reopen B"
     );
     mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
@@ -688,10 +688,10 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
             while !stop.load(Acquire) {
                 if limits
                     .gives(&listed, (DECODES, 0), level, None, true)
-                    .is_some()
+                    .is_ok()
                     || limits
                         .gives(&mirror, (DECODES, 0), level, None, true)
-                        .is_some()
+                        .is_ok()
                 {
                     saw_bad.store(true, Ordering::Release);
                     break;
@@ -1128,7 +1128,7 @@ fn put_out_held_replaces_best_outside_shard_lock() {
     let (tx, rx) = mpsc::channel();
     let bg = Arc::clone(&list);
     let handle = thread::spawn(move || {
-        let holder = std::cell::RefCell::new(Some(victim_a));
+        let holder = RefCell::new(Some(victim_a));
         let out = bg
             .put_out(100, 0, |listed| {
                 if std::ptr::eq(listed, &*victim_b) {
@@ -1709,7 +1709,7 @@ fn put_out_held_replacing_best_during_unwind_contains_panicking_waker() {
     }
     impl Drop for EvictOnUnwind {
         fn drop(&mut self) {
-            let holder = std::cell::RefCell::new(self.victim_a.take());
+            let holder = RefCell::new(self.victim_a.take());
             let out = self
                 .list
                 .put_out(100, 0, |listed| {
@@ -2042,7 +2042,7 @@ fn put_out_held_prev_panic_after_sweeping_best_contains_best_waker_panic() {
     drop(wa);
 
     let err = catch_unwind(AssertUnwindSafe(|| {
-        let holder = std::cell::RefCell::new(Some(victim_a));
+        let holder = RefCell::new(Some(victim_a));
         let _ = list.put_out(100, 0, |listed| {
             if listed.turn == victim_b_turn {
                 if let Some(a) = holder.borrow_mut().take() {

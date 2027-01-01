@@ -1114,3 +1114,555 @@ fn hysteresis_reopen_survives_overlapping_restate_without_evicting() {
         "drop to 54/60 reopens normally under reopen_at_percent: 90"
     );
 }
+
+#[test]
+fn an_unstable_open_pool_scan_on_retry_defers_seek_instead_of_stranding() {
+    use crate::engine::framework::admission::put_out::PutOut;
+
+    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
+        bands,
+        queue_order: QueueOrder::BestFit,
+        ..BandTerms::default()
+    });
+    let words = [
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ];
+    let hold = Hold {
+        entries: BandEntries::of(entries).putting_out(words),
+        ..putting_out()
+    };
+    let tallies = [0, 1].map(|_| Arc::new(DispatchCredit::new(SentSettings::default())));
+    let rule = |pool: usize, role| LoadLimitRule {
+        role,
+        index: pool,
+        pool,
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tallies[pool]))
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        hold,
+        |_| vec![rule(0, "prefill"), rule(1, "decode")],
+        3,
+    )));
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0), (1, 0), (2, 0)], start);
+    let prefill_workers: &'static Arc<[Arc<dyn Worker>]> =
+        Box::leak(Box::new(Arc::from(&room.workers[0..1])));
+    let decode_workers: &'static Arc<[Arc<dyn Worker>]> =
+        Box::leak(Box::new(Arc::from(&room.workers[1..3])));
+    let limits = &room.load_limits;
+    room.admitted.staffed(
+        limits,
+        0,
+        (prefill_workers, &room.ids[0..1], None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    room.admitted.staffed(
+        limits,
+        1,
+        (decode_workers, &room.ids[1..3], None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        pair: Some(Pair {
+            decode_id: room.ids[2],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert!(room
+        .admitted
+        .record(Key::Seed(1), limits, victim, FIRST | DECODES, &target));
+    let listed = room
+        .admitted
+        .list_placed(
+            limits,
+            (victim, FIRST | DECODES, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("victim listed");
+    let sent = start + Duration::from_secs(1);
+    room.send(&tallies[0], 0, 9, sent);
+    room.send(&tallies[1], 1, 7, sent);
+    room.send(&tallies[1], 2, 8, sent);
+    assert_eq!(limits.lacking_checked(0), (FIRST, false));
+
+    let d0 = room
+        .admitted
+        .member_of(limits, 1, (room.ids[1], 0))
+        .expect("d0");
+    let arrival = Some((
+        Part {
+            tokens: 3,
+            uncached: 0,
+            output: 0,
+        },
+        DECODES,
+    ));
+
+    // Case 1: decode d0 (7/10) starts restating right when a prefill restate triggers a holds retry.
+    let d0_cb = Arc::clone(&d0);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            at_the_reopen(move || {
+                room.admitted
+                    .swept(&room.clock, sent + Duration::from_secs(1));
+                d0_cb.load.restating.fetch_add(1, SeqCst);
+                mark.set(true);
+            });
+        });
+    });
+    let retry_outcome = limits.put_out_checked((0, false), arrival, true);
+    d0.load.restating.fetch_add(1, SeqCst);
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(fired.get(), "retry hook must run inside final holds probe");
+    assert_eq!(
+        retry_outcome,
+        PutOut::OffPath,
+        "an unstable open-pool scan on retry must defer instead of consuming the seek as PutOut::None"
+    );
+
+    // Case 2: decode d0 (7/10) is already mid-restate during the initial scan.
+    d0.load.restating.fetch_add(1, SeqCst);
+    let initial_outcome = limits.put_out_checked((0, false), arrival, true);
+    d0.load.restating.fetch_add(1, SeqCst);
+    assert_eq!(
+        initial_outcome,
+        PutOut::OffPath,
+        "an unstable initial open-pool scan must defer instead of returning PutOut::None"
+    );
+
+    // Case 3: once d0's restate finishes, the seek evicts the victim cleanly.
+    assert_eq!(
+        limits.put_out_checked((0, false), arrival, true),
+        PutOut::Evicted(-50),
+        "steady retry after decode restate ends must evict the prefill victim"
+    );
+    assert!(
+        !limits.put_out_list().expect("list").commit(&listed),
+        "victim was evicted once d0 settled"
+    );
+}
+
+#[test]
+fn a_busy_no_eviction_candidate_defers_instead_of_evicting_full_worker() {
+    use crate::{engine::framework::admission::put_out::PutOut, stages::cost_terms::LoadField};
+
+    let tallies = [0, 1].map(|_| Arc::new(DispatchCredit::new(SentSettings::default())));
+    let prefill = LoadLimitRule {
+        role: "prefill",
+        index: 0,
+        pool: 0,
+        reopen: 50,
+        ..load_limit(
+            &[
+                (CostTerm::Load(LoadField::Queued), 1.0),
+                (CostTerm::SentRequests, 1.0),
+            ],
+            3.0,
+            Some(&tallies[0]),
+        )
+    };
+    let decode = LoadLimitRule {
+        role: "decode",
+        index: 1,
+        pool: 1,
+        reopen: 50,
+        ..load_limit(
+            &[
+                (CostTerm::Load(LoadField::Queued), 1.0),
+                (CostTerm::SentRequests, 1.0),
+            ],
+            6.0,
+            Some(&tallies[1]),
+        )
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        putting_out(),
+        |_| vec![prefill, decode],
+        3,
+    )));
+    let start = Instant::now();
+    let initial = room.loads(&[(0, 0), (1, 0), (2, 0)], start);
+    let prefill_workers: &'static Arc<[Arc<dyn Worker>]> =
+        Box::leak(Box::new(Arc::from(&room.workers[0..2])));
+    let decode_workers: &'static Arc<[Arc<dyn Worker>]> =
+        Box::leak(Box::new(Arc::from(&room.workers[2..3])));
+    let limits = &room.load_limits;
+    room.admitted.staffed(
+        limits,
+        0,
+        (prefill_workers, &room.ids[0..2], None),
+        Some(&initial),
+        &room.clock,
+        start,
+    );
+    room.admitted.staffed(
+        limits,
+        1,
+        (decode_workers, &room.ids[2..3], None),
+        Some(&initial),
+        &room.clock,
+        start,
+    );
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target_a = Target {
+        id: room.ids[0],
+        pair: Some(Pair {
+            decode_id: room.ids[2],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let target_b = Target {
+        id: room.ids[1],
+        pair: Some(Pair {
+            decode_id: room.ids[2],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert!(room
+        .admitted
+        .record(Key::Seed(1), limits, part, FIRST | DECODES, &target_a));
+    let listed_a = room
+        .admitted
+        .list_placed(
+            limits,
+            (part, FIRST | DECODES, -50),
+            &target_a,
+            Carried::default(),
+        )
+        .expect("A listed");
+    assert!(room
+        .admitted
+        .record(Key::Seed(2), limits, part, FIRST | DECODES, &target_b));
+    let listed_b = room
+        .admitted
+        .list_placed(
+            limits,
+            (part, FIRST | DECODES, -50),
+            &target_b,
+            Carried::default(),
+        )
+        .expect("B listed");
+
+    // Close all three workers (P0 3/3, P1 3/3, D 6/6), then drop P0 to 2/3 and D to 5/6 in hysteresis.
+    let t1 = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 2), (1, 2), (2, 4)], t1), &room.clock, t1);
+    assert_eq!(limits.lacking_checked(0), (FIRST | DECODES, false));
+    let t2 = t1 + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 1), (1, 2), (2, 3)], t2), &room.clock, t2);
+    assert_eq!(limits.lacking_checked(0), (FIRST | DECODES, false));
+
+    let d = room
+        .admitted
+        .member_of(limits, 1, (room.ids[2], 0))
+        .expect("shared decode");
+    let d_odd = Rc::new(Cell::new(false));
+    let d_cb1 = Arc::clone(&d);
+    let d_cb2 = Arc::clone(&d);
+    let odd_cb1 = Rc::clone(&d_odd);
+    let odd_cb2 = Rc::clone(&d_odd);
+    at_the_look(move || {
+        d_cb1.load.restating.fetch_add(1, SeqCst);
+        odd_cb1.set(true);
+        // If `holds` falls through from busy `hit` (A) to B's eviction probe, finish D's restate there.
+        at_the_reopen(move || {
+            at_the_reopen(move || {
+                at_the_reopen(move || {
+                    at_the_reopen(move || {
+                        d_cb2.load.restating.fetch_add(1, SeqCst);
+                        odd_cb2.set(false);
+                    });
+                });
+            });
+        });
+    });
+    let outcome = limits.put_out_checked((0, false), None, true);
+    if d_odd.get() {
+        d.load.restating.fetch_add(1, SeqCst);
+    }
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert_eq!(
+        outcome,
+        PutOut::OffPath,
+        "a busy no-eviction hit must defer immediately instead of discarding A and evicting B"
+    );
+
+    // Once D's restate finishes, the next seek reopens A's workers without evicting A or B.
+    assert_eq!(
+        limits.put_out_checked((0, false), None, true),
+        PutOut::Reopened(None),
+        "steady retry must reopen P0 (2/3) and D (5/6) without evicting B"
+    );
+    assert_eq!(limits.lacking_checked(0), (0, false));
+    let list = limits.put_out_list().expect("list");
+    assert!(list.commit(&listed_a), "A stayed listed");
+    assert!(list.commit(&listed_b), "B was never evicted");
+}
+
+#[test]
+fn a_partial_guard_release_during_final_probe_reopens_without_evicting() {
+    use crate::{engine::framework::admission::put_out::PutOut, tracking::Placed};
+
+    let rule = LoadLimitRule {
+        reopen: 25,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None)
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let g1 = Rc::new(RefCell::new(Some(
+        Placed::from(Arc::clone(&room.workers[0])).guard(None),
+    )));
+    let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.swept(&room.clock, t1);
+    assert!(
+        !room.load_limits.open_at(0),
+        "worker closed at 2/2 candidate.in_flight"
+    );
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("victim listed");
+    listed.guard_added();
+    listed.guard_added();
+    room.load_limits
+        .sent_listed(&listed, Side::Single, Some((1, 1)));
+
+    let g1_cb = Rc::clone(&g1);
+    let listed_cb = Arc::clone(&listed);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    let t2 = t1 + Duration::from_secs(1);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            at_the_reopen(move || {
+                drop(g1_cb.borrow_mut().take());
+                listed_cb.guard_removed();
+                let _ = room.admitted.restated_of(&target, &room.clock, t2);
+                mark.set(true);
+            });
+        });
+    });
+    let outcome = room.load_limits.put_out_checked((0, false), None, true);
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(
+        fired.get(),
+        "partial guard release must run inside final holds probe"
+    );
+    assert_eq!(
+        outcome,
+        PutOut::Reopened(None),
+        "dropping 1 of 2 guards during final probe (leaving 1/2 closed under 25% mark) must retry and reopen without evicting"
+    );
+    assert!(
+        room.load_limits.open_at(0),
+        "worker must reopen at 1/2 below ceiling 2"
+    );
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "victim stayed listed"
+    );
+    drop((g1, g2));
+}
+
+#[test]
+fn a_dispatch_between_holds_looks_retries_instead_of_stranding() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::{
+        engine::framework::admission::put_out::PutOut,
+        stages::cost_terms::LoadField,
+        tracking::{lease::Lease, Placed},
+    };
+
+    // Part 1: same-size dispatch between holds looks retries (evicting under default TTL, keeping under finite TTL).
+    for (ttl_ms, expected) in [(None, PutOut::Evicted(-50)), (Some(60_000), PutOut::None)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings {
+            ttl_ms,
+            ..SentSettings::default()
+        }));
+        let terms: &[(CostTerm, f64)] = if ttl_ms.is_some() {
+            &[(CostTerm::SentRequests, 1.0), (CostTerm::InFlight, 1.0)]
+        } else {
+            &[(CostTerm::SentRequests, 1.0)]
+        };
+        let rule = LoadLimitRule {
+            reopen: 90,
+            ..load_limit(terms, 60.0, Some(&tally))
+        };
+        let room: &'static Room =
+            Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let sent = start + Duration::from_secs(1);
+        let victim = Part {
+            tokens: 1,
+            uncached: 0,
+            output: 0,
+        };
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let fill_guard = ttl_ms.map(|_| Placed::from(Arc::clone(&room.workers[0])).guard(None));
+        let prefill_count = if ttl_ms.is_some() { 58 } else { 59 };
+        for _ in 0..prefill_count {
+            room.send(&tally, 0, 1, sent);
+        }
+        assert!(room.load_limits.open_at(0), "open at 59/60");
+        assert!(room.pick(60, 0, victim), "unsent victim fills 60/60");
+        assert!(!room.load_limits.open_at(0), "closed at 60/60");
+        let listed = room
+            .admitted
+            .list_placed(
+                &room.load_limits,
+                (victim, FIRST, -50),
+                &target,
+                Carried::default(),
+            )
+            .expect("victim listed");
+        let tally_cb = Arc::clone(&tally);
+        let listed_cb = Arc::clone(&listed);
+        let fired = Rc::new(Cell::new(false));
+        let mark = Rc::clone(&fired);
+        let dispatch_at = sent + Duration::from_secs(1);
+        at_the_look(move || {
+            at_the_reopen(move || {
+                at_the_reopen(move || {
+                    let lease = Lease {
+                        issued_micros: room.clock.micros(dispatch_at),
+                        tokens: 1,
+                        ..Lease::default()
+                    };
+                    tally_cb.dispatched(&lease, &target, Side::Single, 0, || true);
+                    assert!(room.admitted.sent_booked(
+                        (0, Key::Seed(60)),
+                        FIRST,
+                        (room.ids[0], 0),
+                        (victim, Some(1)),
+                    ));
+                    room.load_limits
+                        .sent_listed(&listed_cb, Side::Single, Some((1, 1)));
+                    mark.set(true);
+                });
+            });
+        });
+        let outcome = room.load_limits.put_out_checked((0, false), None, true);
+        drop(AT_THE_LOOK.with(RefCell::take));
+        drop(AT_THE_REOPEN.with(RefCell::take));
+        assert!(fired.get(), "dispatch hook must fire ({ttl_ms:?})");
+        assert_eq!(
+            outcome, expected,
+            "same-size dispatch between holds looks must retry ({ttl_ms:?})"
+        );
+        drop(fill_guard);
+    }
+
+    // Part 2: a restate completing inside `serves` defers instead of stranding as PutOut::None.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ],
+        4.0,
+        Some(&tally),
+    );
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    let mut initial = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial.loads[0].num_running_reqs = 3;
+    initial.sampled_at = Some(start);
+    let initial_snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), initial)]);
+    room.staffed(&initial_snapshot, start);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, victim), "victim fills 4/4");
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let t1 = start + Duration::from_secs(1);
+    let mut same = one_rank_load_reqs_only(0, 0.0, 0.0);
+    same.loads[0].num_running_reqs = 3;
+    same.sampled_at = Some(t1);
+    let snap = LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), same)]);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_reopen(move || {
+        room.admitted.reported(&snap, &room.clock, t1);
+        mark.set(true);
+    });
+    let outcome = room.load_limits.put_out_checked((0, false), None, true);
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(fired.get(), "restate hook must fire inside serves");
+    assert_eq!(
+        outcome,
+        PutOut::OffPath,
+        "a completed restate during serves must defer instead of stranding as PutOut::None"
+    );
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "victim stayed listed"
+    );
+}

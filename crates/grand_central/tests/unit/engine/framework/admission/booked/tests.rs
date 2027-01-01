@@ -18,7 +18,8 @@ impl LoadLimits {
         rejudge: bool,
         plain: Option<u64>,
     ) -> bool {
-        self.takes(load, pool, asked, rejudge, plain)
+        let mut drift = 0;
+        self.takes(load, pool, asked, plain, (!rejudge).then_some(&mut drift))
     }
 }
 

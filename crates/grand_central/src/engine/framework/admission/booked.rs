@@ -376,11 +376,11 @@ impl LoadLimits {
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
-        rejudge: bool,
         plain: Option<u64>,
+        drift: Option<&mut u8>,
     ) -> bool {
         #[cfg(test)]
-        if !rejudge {
+        if drift.is_some() {
             tests::visited_for_preemption();
         }
         let turn = load.restating.load(SeqCst);
@@ -389,15 +389,26 @@ impl LoadLimits {
         if !has_room(word, level) {
             return false;
         }
+        let finish = |next: u32| {
+            if let Some(d) = drift {
+                let over = load.over.load(SeqCst);
+                let word = plain.map_or_else(|| self.usable_word(over), |m| over & m);
+                if has_room(word, level) {
+                    *d = (*d).max(1 + u8::from(next & 1 != 0));
+                }
+                return false;
+            }
+            self.takes_after_restate(load, pool, (level, part), next)
+        };
         if turn & 1 != 0 {
-            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
+            return finish(load.restating.load(SeqCst));
         }
         let takes = self.takes_rules(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {
             return takes;
         }
-        rejudge && self.takes_after_restate(load, pool, (level, part), next)
+        finish(next)
     }
 
     #[inline(always)]
@@ -579,7 +590,7 @@ impl LoadLimits {
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| usable(pool) && self.taken_on(pool, asked, true) && usable(pool))
+                .all(|pool| usable(pool) && self.taken_on(pool, asked, None) && usable(pool))
     }
 
     #[inline(always)]
@@ -646,20 +657,21 @@ impl LoadLimits {
         })
     }
 
-    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
+    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), d: Option<&mut u8>) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        if rejudge {
+        if d.is_none() {
             if let Some(fits) = self.exact_summary_fits(pool, asked.0, asked.1) {
                 return fits;
             }
         }
+        let mut d = d;
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
         sizing
             .members(Some((self, pool)))
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge, plain))
+            .any(|member| self.takes(member, pool, asked, plain, d.as_deref_mut()))
     }
 }
 
