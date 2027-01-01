@@ -30,7 +30,9 @@ const _: () =
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PrefillSample {
+    /// Engine monotonic `(tokens, start, end)` seconds (vLLM).
     EngineInterval(u32, f64, f64),
+    /// `(tokens, prefill_secs, decode_tail_secs, received_at)` anchored onto [`LoadTracker::epoch`].
     Anchored(u32, f64, f64, Instant),
 }
 
@@ -256,6 +258,7 @@ impl LoadTracker {
         let valid = start.is_finite() && end.is_finite() && start < end;
         valid && self.retain_prefill(rank, tokens, start, end, at)
     }
+
     pub(crate) fn prefill_observed(
         &self,
         rank: i32,
@@ -264,9 +267,8 @@ impl LoadTracker {
         ended: Instant,
     ) -> bool {
         let seconds = |at: Instant| at.saturating_duration_since(self.epoch).as_secs_f64();
-        let (s, e) = (seconds(started), seconds(ended));
-        let valid = tokens > 0 && s.is_finite() && e.is_finite() && e - s >= 0.001;
-        valid && self.retain_prefill(rank, tokens, s, e, ended)
+        let (start, end) = (seconds(started), seconds(ended));
+        tokens > 0 && end - start >= 0.001 && self.retain_prefill(rank, tokens, start, end, ended)
     }
 
     /// A start clipped to the newest entry's end would drop idle seconds yet keep the tokens, and
@@ -300,11 +302,10 @@ impl LoadTracker {
             return true;
         }
         if p.len() >= PREFILL_ENTRIES {
-            let min = p.iter().enumerate().min_by_key(|(_, e)| e.observed);
-            let Some((idx, _)) = min.filter(|(_, e)| now >= e.observed) else {
-                return false;
-            };
-            p.remove(idx);
+            match p.iter().enumerate().min_by_key(|(_, e)| e.observed) {
+                Some((idx, e)) if now >= e.observed => drop(p.remove(idx)),
+                _ => return false,
+            }
         }
         figures.prefills.push_back(PrefillEntry {
             opened: now,
@@ -437,6 +438,7 @@ impl PrefillProbe {
             ..Self::default()
         }
     }
+
     pub(crate) fn defer(mut self) -> Self {
         self.deferred = self.started.is_some();
         self
@@ -527,12 +529,18 @@ impl ChoiceLoad {
             PrefillSample::EngineInterval(tokens, start, end) => {
                 loads.prefill_computed(self.rank, tokens, start, end);
             }
-            PrefillSample::Anchored(tokens, prefill, tail, at)
-                if loads.prefill_anchored_at(self.rank, tokens, prefill, tail, at, now) => {}
-            PrefillSample::Anchored(..) => return,
+            PrefillSample::Anchored(tokens, prefill, tail, at) => {
+                if !loads.prefill_anchored_at(self.rank, tokens, prefill, tail, at, now) {
+                    if !self.probe.deferred {
+                        self.probe.started = None;
+                    }
+                    return;
+                }
+            }
         }
         (self.probe.started, self.probe.provisional, self.probe.fired) = (None, None, true);
     }
+
     pub(crate) fn commit_provisional(&mut self, loads: &LoadTracker) {
         if let Some((tokens, start, end)) = self.probe.provisional.take().filter(|_| self.counted) {
             self.probe.fired = loads.prefill_observed(self.rank, tokens, start, end);

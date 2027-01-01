@@ -60,13 +60,13 @@ pub(super) async fn generate(
     let subs = client
         .generate_tokenspeed_streams_for_model(req, state.model.grid_tensors())
         .await?;
-    let (mut probe, loads, metrics) = match origin {
+    let (_probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
-            let at = Instant::now();
             let first = subs
                 .iter()
                 .find(|sub| sub.index() == 0)
                 .or_else(|| subs.first());
+            let at = first.map_or_else(Instant::now, TokenSpeedGenerateStream::submitted_at);
             let rank = first.map_or(0, |sub| {
                 state.shared.engine.rank_for_engine(sub.engine_id())
             });
@@ -93,11 +93,12 @@ pub(super) async fn generate(
             state.shared.metrics.uncounted(),
         ),
     };
-    if client.tokenspeed_carries_request_timing() {
-        probe = stop_rules
-            .as_ref()
-            .map_or_else(PrefillProbe::default, |_| probe.defer());
-    }
+    let timing = client.tokenspeed_carries_request_timing();
+    let choice_probe = |at| match (timing, stop_rules.is_some()) {
+        (false, _) => PrefillProbe::armed(at),
+        (true, true) => PrefillProbe::armed(at).defer(),
+        (true, false) => PrefillProbe::default(),
+    };
     let mut choices = Choices::new();
     for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
@@ -107,7 +108,7 @@ pub(super) async fn generate(
             RequestOrigin::Client => ChoiceLoad::new(
                 state.shared.engine.rank_for_engine(sub.engine_id()),
                 sub.index(),
-                probe,
+                choice_probe(sub.submitted_at()),
             ),
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };

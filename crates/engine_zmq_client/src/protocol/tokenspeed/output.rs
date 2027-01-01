@@ -189,13 +189,6 @@ impl RequestTiming {
 }
 
 type DeResult<T, E> = std::result::Result<T, E>;
-enum TimingKey {
-    Events,
-    Accepted,
-    KvReady,
-    Finished,
-    TsMonoNs,
-}
 
 macro_rules! timing_seed {
     (@skip $v:ty; $($m:ident($($a:ty)?)),*) => { $(fn $m<E: DeError>(self $(, _: $a)?) -> DeResult<$v, E> { Ok(Default::default()) })* };
@@ -222,28 +215,22 @@ macro_rules! timing_seed {
     };
 }
 
-timing_seed!(scalar KeySeed => TimingKey,
-    timing_seed!(@skip Option<TimingKey>; visit_i64(i64), visit_u64(u64));
-    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<TimingKey>, E> {
-        Ok(match v {
-            "events" => Some(TimingKey::Events), "accepted" => Some(TimingKey::Accepted),
-            "kv_ready" => Some(TimingKey::KvReady), "finished" => Some(TimingKey::Finished),
-            "ts_mono_ns" => Some(TimingKey::TsMonoNs), _ => None,
-        })
-    }
+timing_seed!(scalar KeySeed => &'static str,
+    timing_seed!(@skip Option<&'static str>; visit_i64(i64), visit_u64(u64));
+    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<&'static str>, E> { Ok(["events", "accepted", "kv_ready", "finished", "ts_mono_ns"].into_iter().find(|&k| k == v)) }
 );
 timing_seed!(scalar NanosSeed => u64,
     fn visit_i64<E: DeError>(self, v: i64) -> DeResult<Option<u64>, E> { Ok(u64::try_from(v).ok()) }
     fn visit_u64<E: DeError>(self, v: u64) -> DeResult<Option<u64>, E> { Ok(Some(v)) }
     fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<u64>, E> { Ok(v.parse().ok()) }
 );
-timing_seed!(map StampSeed => Option<u64>, |ts, m| { Some(TimingKey::TsMonoNs) => ts = m.next_value_seed(NanosSeed)? });
+timing_seed!(map StampSeed => Option<u64>, |ts, m| { Some("ts_mono_ns") => ts = m.next_value_seed(NanosSeed)? });
 timing_seed!(map EventsSeed => RequestTiming, |out, m| {
-    Some(TimingKey::Accepted) => out.accepted_ns = m.next_value_seed(StampSeed)?,
-    Some(TimingKey::KvReady) => out.kv_ready_ns = m.next_value_seed(StampSeed)?,
-    Some(TimingKey::Finished) => out.finished_ns = m.next_value_seed(StampSeed)?,
+    Some("accepted") => out.accepted_ns = m.next_value_seed(StampSeed)?,
+    Some("kv_ready") => out.kv_ready_ns = m.next_value_seed(StampSeed)?,
+    Some("finished") => out.finished_ns = m.next_value_seed(StampSeed)?,
 });
-timing_seed!(map EntrySeed => RequestTiming, |out, m| { Some(TimingKey::Events) => out = m.next_value_seed(EventsSeed)? });
+timing_seed!(map EntrySeed => RequestTiming, |out, m| { Some("events") => out = m.next_value_seed(EventsSeed)? });
 
 impl<'de> Deserialize<'de> for RequestTiming {
     fn deserialize<D: Deserializer<'de>>(d: D) -> DeResult<Self, D::Error> {
@@ -443,9 +430,8 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         } else if Some(index) == layout.estimated_prefill_token_rate {
             column!(batch.estimated_prefill_token_rate);
         } else if Some(index) == layout.request_timing {
-            let Some(column) = seq.next_element::<Option<Vec<Option<RequestTiming>>>>()? else {
-                break;
-            };
+            let column: Option<Vec<Option<RequestTiming>>>;
+            column!(column);
             batch.request_timing = column.unwrap_or_default();
         } else if Some(index) == layout.finish_details {
             let Some(details) = seq.next_element::<Vec<Option<FinishDetails>>>()? else {
@@ -686,16 +672,9 @@ impl BatchTokenIDOutSlim {
         } = self;
 
         if detail_ragged(request_timing.len()) {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                let timing = request_timing.len();
-                tracing::warn!(
-                    rids = n,
-                    timing,
-                    "discarding misaligned request_timing (once)"
-                );
-            }
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            let timing = request_timing.len();
+            LOGGED.call_once(|| tracing::warn!(rids = n, timing, "misaligned request_timing"));
             request_timing.clear();
         }
 

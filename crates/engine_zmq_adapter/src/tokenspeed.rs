@@ -100,6 +100,12 @@ impl TokenSpeedGenerateStream {
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64, Instant)> {
         self.prefill_sample.take()
     }
+
+    /// Monotonic instant captured when this sub-request entered the input queue.
+    pub fn submitted_at(&self) -> Instant {
+        self.inner.submitted_at()
+    }
+
     /// Batch receipt instant captured on the PULL socket for the last yielded output.
     pub fn last_received_at(&self) -> Option<Instant> {
         self.inner.last_received_at()
@@ -265,10 +271,10 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
         if !self.prefill_sampled {
             if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
                 self.prefill_sampled = true;
-                let s = &self.state;
+                let state = &self.state;
                 let at = self.last_received_at().unwrap_or_else(Instant::now);
-                let computed_tokens = s.prompt_tokens.saturating_sub(s.cached_tokens);
-                self.prefill_sample = Some((computed_tokens, prefill, tail, at));
+                let computed = state.prompt_tokens.saturating_sub(state.cached_tokens);
+                self.prefill_sample = Some((computed, prefill, tail, at));
             }
         }
         Ok(response)

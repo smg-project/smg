@@ -1841,16 +1841,18 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     let Some(first) = layouts.first() else {
         return P::Layout::default();
     };
-    let shared = P::shared_layout(layouts);
-    if !layouts.iter().all(|layout| layout == first) {
+    if layouts.iter().all(|layout| layout == first) {
+        first.clone()
+    } else {
+        let shared = P::shared_layout(layouts);
         warn!(
             ?shared,
             "the engines of this connection declare different layouts: each is sent its \
              requests in the form it declared, and every output is read in the `shared` form \
              logged here; an engine whose outputs are laid out otherwise is not read"
         );
+        shared
     }
-    shared
 }
 
 /// Direct ZMQ connection to a same-host engine (one or more DP ranks behind one shared transport),
@@ -2448,6 +2450,7 @@ impl<P: EngineProtocol> Client<P> {
             }
         };
         aux_frames.extend(extra_aux_frames);
+        let submitted_at = Instant::now();
         if let Err(error) = self
             .inner
             .send_add_to_engine(
@@ -2486,6 +2489,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             receiver,
             abort_tx: self.inner.abort_tx.clone(),
+            submitted_at,
             last_received_at: None,
             finished: false,
         })
@@ -3175,6 +3179,7 @@ pub struct RequestStream<P: EngineProtocol> {
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
     abort_tx: mpsc::UnboundedSender<AbortWork>,
+    submitted_at: Instant,
     last_received_at: Option<Instant>,
     finished: bool,
 }
@@ -3194,6 +3199,11 @@ impl<P: EngineProtocol> RequestStream<P> {
     /// The ZMQ identity of the engine serving this request.
     pub fn engine_id(&self) -> &EngineId {
         &self.engine_id
+    }
+
+    /// Monotonic instant captured when this request entered the input queue.
+    pub fn submitted_at(&self) -> Instant {
+        self.submitted_at
     }
 
     /// Batch receipt instant captured on the PULL socket for the last yielded output.

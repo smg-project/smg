@@ -726,3 +726,65 @@ fn rejected_engine_timing_preserves_provisional_fallback_for_matched_stop() {
         "rejected 200 us engine sample must not erase provisional fallback"
     );
 }
+
+#[test]
+fn rejected_engine_timing_disarms_immediate_fallback_on_prefill_role() {
+    let loads = LoadTracker::default();
+    let origin = loads.epoch;
+    let at = |s: f64| origin + Duration::from_secs_f64(s);
+
+    let mut expired = ChoiceLoad::new(0, 0, PrefillProbe::armed(at(10.0)));
+    expired.prefill_computed(&loads, PrefillSample::Anchored(200, 0.02, 90.0, at(10.02)));
+    expired.count_prompt(&loads, "exp", 200, 0, at(10.02));
+    assert_eq!(
+        loads.prefill_samples(0),
+        0,
+        "expired engine timing must disarm immediate fallback on prefill role"
+    );
+
+    for i in 0..PREFILL_ENTRIES {
+        let end = 50.0 + (i as f64) * 0.01;
+        assert!(loads.prefill_anchored_at(1, 100, 0.002, 0.0, at(end), at(end)));
+    }
+    let baseline = loads
+        .estimate_at(1, 0, at(55.0))
+        .prefill_throughput
+        .expect("full ring rate");
+    let mut rejected = ChoiceLoad::new(1, 0, PrefillProbe::armed(at(55.0)));
+    rejected.prefill_computed(
+        &loads,
+        PrefillSample::Anchored(50_000, 0.02, 20.0, at(55.02)),
+    );
+    rejected.count_prompt(&loads, "hist", 50_000, 0, at(55.02));
+    let after = loads
+        .estimate_at(1, 0, at(55.02))
+        .prefill_throughput
+        .expect("rate after history rejection");
+    assert!(
+        (after - baseline).abs() < 1e-6,
+        "history-rejected engine timing must not fall back to a fresh 50k-token sample: before={baseline}, after={after}"
+    );
+}
+
+#[test]
+fn mixed_batch_receipt_anchored_and_fallback_samples_merge_at_exact_rate() {
+    let loads = LoadTracker::default();
+    let origin = loads.epoch;
+    let at = |s: f64| origin + Duration::from_secs_f64(s);
+
+    let receipt = at(10.0);
+    let poll = at(10.045);
+    assert!(loads.prefill_anchored_at(0, 200, 0.1, 0.0, receipt, poll));
+    assert!(loads.prefill_observed(0, 200, at(9.98), receipt));
+    assert!(loads.prefill_observed(0, 200, at(9.98), receipt));
+    assert_eq!(loads.prefill_samples(0), 3);
+    assert_eq!(loads.prefill_entries(0), 1);
+    let rate = loads
+        .estimate_at(0, 0, poll)
+        .prefill_throughput
+        .expect("merged mixed batch rate");
+    assert!(
+        (rate - 6_000.0).abs() < 1e-6,
+        "expected exact 6000 tok/s with controlled timestamps, got {rate}"
+    );
+}
