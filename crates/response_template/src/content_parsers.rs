@@ -3,6 +3,8 @@
 //! read: shapes transformers would only fail on while parsing, or read
 //! through Python's dynamic typing, are refused as `Unsupported::ContentArgs`.
 
+use std::fmt::Write as _;
+
 use serde_json::{Map, Value};
 
 #[cfg(feature = "symphony")]
@@ -356,7 +358,7 @@ fn value_parser(value: Option<&Value>) -> Result<Option<Box<Content>>, Unsupport
 /// `re.sub(re.escape(open) + "(.*?)" + re.escape(close), ...)`: each span
 /// becomes the sentinel `\x01<index>\x02` and its body is kept in `captured`.
 fn cut_delimited(text: &str, open: &str, close: &str, captured: &mut Vec<String>) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(open) {
         let body = at + open.len();
@@ -364,7 +366,7 @@ fn cut_delimited(text: &str, open: &str, close: &str, captured: &mut Vec<String>
             break;
         };
         out.push_str(&rest[..at]);
-        out.push_str(&format!("\x01{}\x02", captured.len()));
+        let _ = write!(out, "\x01{}\x02", captured.len());
         captured.push(rest[body..body + len].to_owned());
         rest = &rest[body + len + close.len()..];
     }
@@ -372,33 +374,39 @@ fn cut_delimited(text: &str, open: &str, close: &str, captured: &mut Vec<String>
     out
 }
 
+fn parse_sentinel_index(digits: &str) -> Option<usize> {
+    match digits.as_bytes() {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', ..] => digits.parse().ok(),
+        _ => None,
+    }
+}
+
 /// The sentinels are disjoint and a dumped span holds no `\x01` or `\x02`, so one pass gives the
 /// same result as replacing each in turn.
 fn restore_delimited(text: &str, captured: &[String]) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = Vec::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('\x01') {
-        out.push_str(&rest[..at]);
+        out.extend_from_slice(&rest.as_bytes()[..at]);
         let after = &rest[at + 1..];
         let span = after.find('\x02').and_then(|end| {
-            let digits = &after[..end];
-            let i: usize = digits.parse().ok()?;
-            let span = captured.get(i).filter(|_| i.to_string() == digits)?;
-            Some((span, end))
+            let i = parse_sentinel_index(&after[..end])?;
+            Some((captured.get(i)?, end))
         });
         match span {
             Some((span, end)) => {
-                out.push_str(&serde_json::to_string(span).unwrap_or_default());
+                let _ = serde_json::to_writer(&mut out, span);
                 rest = &after[end + 1..];
             }
             None => {
-                out.push('\x01');
+                out.push(b'\x01');
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
-    out
+    out.extend_from_slice(rest.as_bytes());
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// `re.sub(r"(?<=[{,])(\w+):", r'"\1":', text)`.
@@ -599,3 +607,7 @@ pub(crate) fn process_field(
         .collect::<PyResult<_>>()
         .map(Value::Array)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/content_parsers/tests.rs"]
+mod tests;
