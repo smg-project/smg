@@ -488,6 +488,9 @@ fn convert_system_message(index: usize, content: &InputContent) -> Result<Value,
             for (position, block) in blocks.iter().enumerate() {
                 match block {
                     InputContentBlock::Text(t) => texts.push(t.text.as_str()),
+                    InputContentBlock::ToolResult(_) => {
+                        return Err(user_turn_only_refusal("tool_result", index, position));
+                    }
                     InputContentBlock::Image(_) => {
                         return Err(user_turn_only_refusal("image", index, position));
                     }
@@ -753,7 +756,7 @@ fn tool_use_call(tool_use: &messages::ToolUseBlock, arguments_as_objects: bool) 
     Value::Object(call)
 }
 
-/// The public API accepts image and document blocks only in user turns.
+/// Image, document and client tool result blocks belong in user turns.
 fn user_turn_only_refusal(kind: &str, index: usize, position: usize) -> PromptError {
     PromptError::Refused(format!(
         "messages.{index}.content.{position}: {kind} blocks are supported in user messages only"
@@ -798,6 +801,9 @@ fn convert_assistant_message(
             InputContentBlock::Text(t) => text_parts.push(t.text.clone()),
             InputContentBlock::ToolUse(tu) => {
                 tool_calls.push(tool_use_call(tu, arguments_as_objects));
+            }
+            InputContentBlock::ToolResult(_) => {
+                return Err(user_turn_only_refusal("tool_result", index, position));
             }
             InputContentBlock::Thinking(t) => thinking_parts.push(t.thinking.clone()),
             InputContentBlock::Image(_) => {
