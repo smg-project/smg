@@ -73,6 +73,15 @@ class _SlottedServerArgs:
     prefill_decode_interval: int = 0
 
 
+@dataclasses.dataclass(slots=True)
+class _SlottedValidatingArgs:
+    """Stand-in for a slotted ``ServerArgs`` carrying a custom ``validate_prefill_delay``."""
+
+    disaggregation_mode: str = "null"
+    prefill_decode_interval: object = 0
+    validate_prefill_delay: object = None
+
+
 @dataclasses.dataclass
 class _NullableIntervalArgs(_ServerArgs):
     """Stand-in for a TokenSpeed ``ServerArgs`` whose field default is ``None``."""
@@ -782,16 +791,28 @@ def test_nested_launch_context_preserves_outer_provenance_and_shares_decision(
 
 
 @pytest.mark.parametrize(
-    "args_factory",
+    ("args_factory", "validating_factory"),
     [
-        lambda interval: SimpleNamespace(
-            disaggregation_mode="null", prefill_decode_interval=interval
+        (
+            lambda interval: SimpleNamespace(
+                disaggregation_mode="null", prefill_decode_interval=interval
+            ),
+            lambda interval, validator: SimpleNamespace(
+                disaggregation_mode="null",
+                prefill_decode_interval=interval,
+                validate_prefill_delay=validator,
+            ),
         ),
-        lambda interval: _SlottedServerArgs(prefill_decode_interval=interval),
+        (
+            lambda interval: _SlottedServerArgs(prefill_decode_interval=interval),
+            lambda interval, validator: _SlottedValidatingArgs(
+                prefill_decode_interval=interval, validate_prefill_delay=validator
+            ),
+        ),
     ],
 )
 def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenance(
-    monkeypatch, args_factory
+    monkeypatch, args_factory, validating_factory
 ):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
@@ -852,15 +873,11 @@ def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenan
     assert start_defaults.apply_start_defaults(pre_explicit, state=state) == {}
     assert pre_explicit.prefill_decode_interval == 0
 
-    # Validation failure inside launch_context leaves supplied state undecided and unscoped.
-    def fail_once() -> None:
+    # Validation failure inside launch_context leaves supplied state unscoped and undecided.
+    def always_fail() -> None:
         raise RuntimeError("boom")
 
-    failing = SimpleNamespace(
-        disaggregation_mode="null",
-        prefill_decode_interval=0,
-        validate_prefill_delay=fail_once,
-    )
+    failing = validating_factory(0, always_fail)
     with (
         start_defaults.launch_context(failing, ["--model", "org/m"]),
         pytest.raises(RuntimeError, match="boom"),
@@ -869,6 +886,27 @@ def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenan
     assert failing.prefill_decode_interval == 0
     assert start_defaults.apply_start_defaults(failing, state=state) == {}
     assert failing.prefill_decode_interval == 0
+
+    calls = 0
+
+    def fail_once() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+
+    retried = validating_factory(None, fail_once)
+    with (
+        start_defaults.launch_context(retried, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        start_defaults.apply_start_defaults(retried, state=state)
+    assert retried.prefill_decode_interval is None
+    assert start_defaults.apply_start_defaults(retried, state=state) == {
+        "prefill_decode_interval": 2
+    }
+    assert retried.prefill_decode_interval == 2
+    assert calls == 2
 
     # Weakrefable args never populate StartDefaultsState.
     weak_state = start_defaults.StartDefaultsState()
@@ -879,6 +917,121 @@ def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenan
         }
     assert weak_state._entries == {}
     assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize(
+    "args_factory",
+    [
+        lambda: _ServerArgs(prefill_decode_interval=0),
+        lambda: SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0),
+        lambda: _SlottedServerArgs(prefill_decode_interval=0),
+    ],
+)
+def test_remember_cli_argv_inside_launch_context_targets_active_frame(monkeypatch, args_factory):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state = start_defaults.StartDefaultsState()
+    preserved = args_factory()
+    start_defaults.remember_cli_argv(preserved, ["--prefill-decode-interval=0"], state=state)
+    with start_defaults.launch_context(preserved, state=state):
+        start_defaults.remember_cli_argv(preserved, [], state=state)
+    assert start_defaults.apply_start_defaults(preserved, state=state) == {}
+    assert preserved.prefill_decode_interval == 0
+
+    applied_inside = args_factory()
+    start_defaults.remember_cli_argv(applied_inside, ["--prefill-decode-interval=0"], state=state)
+    with start_defaults.launch_context(applied_inside, state=state):
+        start_defaults.remember_cli_argv(applied_inside, [], state=state)
+        assert start_defaults.apply_start_defaults(applied_inside, state=state) == {
+            "prefill_decode_interval": 2
+        }
+    assert applied_inside.prefill_decode_interval == 2
+
+    nested = args_factory()
+    with start_defaults.launch_context(nested, ["--prefill-decode-interval=0"], state=state):
+        with start_defaults.launch_context(nested, state=state):
+            start_defaults.remember_cli_argv(nested, [], state=state)
+        assert start_defaults.apply_start_defaults(nested, state=state) == {}
+    assert nested.prefill_decode_interval == 0
+
+    fresh_state = start_defaults.StartDefaultsState()
+    unpinned = args_factory()
+    with start_defaults.launch_context(unpinned):
+        start_defaults.remember_cli_argv(unpinned, [], state=fresh_state)
+    assert fresh_state._entries == {}
+    assert start_defaults.apply_start_defaults(unpinned, state=fresh_state) == {}
+    assert unpinned.prefill_decode_interval == 0
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "weakref",
+        "state",
+        "launch_context_state",
+        "unscoped_to_state",
+        "slotted_launch_context_state",
+    ],
+)
+def test_reentrant_validator_does_not_suppress_retry_after_failure(monkeypatch, mode):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    calls = 0
+    reentrant_results: list[dict[str, object]] = []
+    other = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    state = None if mode == "weakref" else start_defaults.StartDefaultsState()
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            reentrant_results.append(start_defaults.apply_start_defaults(args, state=state))
+            assert start_defaults.apply_start_defaults(other, state=state) == {
+                "prefill_decode_interval": 2
+            }
+            raise RuntimeError("transient validation error")
+
+    if mode == "weakref":
+
+        @dataclasses.dataclass
+        class _ReentrantArgs(_NullableIntervalArgs):
+            def validate_prefill_delay(self) -> None:
+                validate()
+
+        args: object = _ReentrantArgs(prefill_decode_interval=None)
+    elif mode == "slotted_launch_context_state":
+        args = _SlottedValidatingArgs(prefill_decode_interval=None, validate_prefill_delay=validate)
+    else:
+        args = SimpleNamespace(
+            disaggregation_mode="null",
+            prefill_decode_interval=None,
+            validate_prefill_delay=validate,
+        )
+
+    with pytest.raises(RuntimeError, match="transient validation error"):
+        if mode == "launch_context_state":
+            with start_defaults.launch_context(args):
+                start_defaults.apply_start_defaults(args)
+        elif mode == "slotted_launch_context_state":
+            with start_defaults.launch_context(args, state=state):
+                start_defaults.apply_start_defaults(args, state=state)
+        elif mode == "unscoped_to_state":
+            start_defaults.apply_start_defaults(args)
+        else:
+            start_defaults.apply_start_defaults(args, state=state)
+
+    assert args.prefill_decode_interval is None
+    assert reentrant_results == [{}]
+    assert start_defaults.apply_start_defaults(args, state=state) == {"prefill_decode_interval": 2}
+    assert args.prefill_decode_interval == 2
+    assert calls == 2
+    assert start_defaults.apply_start_defaults(args, state=state) == {}
+    assert calls == 2
+    assert start_defaults._ACTIVE.ids == set()
 
 
 @pytest.mark.parametrize("mode", ["weakref", "state", "cross_scope"])

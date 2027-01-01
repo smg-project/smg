@@ -30,11 +30,17 @@ class _Entry:
     lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
 
 
+class _ActiveArgs(threading.local):
+    def __init__(self) -> None:
+        self.ids: set[int] = set()
+
+
 _STATE_LOCK = threading.RLock()
 _WEAK_STATE: dict[int, tuple[weakref.ref[Any], _Entry]] = {}
 _LAUNCH_STATE: ContextVar[tuple[tuple[Any, _Entry, _Entry | None], ...]] = ContextVar(
     "_LAUNCH_STATE", default=()
 )
+_ACTIVE = _ActiveArgs()
 
 
 class StartDefaultsState:
@@ -141,13 +147,13 @@ def remember_cli_argv(
 ) -> None:
     if (weak := _weak_entry(server_args)) is not None:
         target: _Entry | None = weak
-    elif state is not None:
-        target = state._for_args(server_args)
     else:
         target = next(
             (frame for obj, frame, _ in reversed(_LAUNCH_STATE.get()) if obj is server_args),
             None,
         )
+        if target is None and state is not None:
+            target = state._for_args(server_args)
     if target is not None:
         stated = _argv_states_flag(argv)
         with _STATE_LOCK:
@@ -184,7 +190,10 @@ def apply_start_defaults(
     log: logging.Logger = logger,
     state: StartDefaultsState | None = None,
 ) -> dict[str, Any]:
-    enabled, entries = start_defaults_enabled(environ), _tracked_entries(args, state)
+    enabled = start_defaults_enabled(environ)
+    if (arg_id := id(args)) in _ACTIVE.ids:
+        return {}
+    entries = _tracked_entries(args, state)
     with ExitStack() as stack:
         for entry in sorted(entries, key=id):
             stack.enter_context(entry.lock)
@@ -194,29 +203,37 @@ def apply_start_defaults(
                     entry.decided = True
                 return {}
             stated = next((entry.stated for entry in entries if entry.stated is not None), None)
-        cur, applied = getattr(args, "prefill_decode_interval", False), {}
-        if enabled and _should_default_interval(args, cur, stated):
-            val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
-            try:
-                args.prefill_decode_interval = val
-            except (AttributeError, TypeError):
-                cls = type(args).__name__
-                log.warning(
-                    "Start default %s %s cannot be set on %s; keeping %r", _FLAG, val, cls, cur
-                )
-            else:
+        _ACTIVE.ids.add(arg_id)
+        try:
+            cur, applied = getattr(args, "prefill_decode_interval", False), {}
+            if enabled and _should_default_interval(args, cur, stated):
+                val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
                 try:
-                    if callable(validate := getattr(args, "validate_prefill_delay", None)):
-                        validate()
-                except BaseException as error:
-                    args.prefill_decode_interval = cur
-                    if not isinstance(error, ValueError):
-                        raise
-                    log.info("Skipping start default %s %s: %s", _FLAG, val, error)
+                    args.prefill_decode_interval = val
+                except (AttributeError, TypeError):
+                    cls = type(args).__name__
+                    log.warning(
+                        "Start default %s %s cannot be set on %s; keeping %r",
+                        _FLAG,
+                        val,
+                        cls,
+                        cur,
+                    )
                 else:
-                    opt = f"pass {_FLAG} {kept} to override or {START_DEFAULTS_ENV}=off to opt out"
-                    log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
-                    applied["prefill_decode_interval"] = val
+                    try:
+                        if callable(validate := getattr(args, "validate_prefill_delay", None)):
+                            validate()
+                    except BaseException as error:
+                        args.prefill_decode_interval = cur
+                        if not isinstance(error, ValueError):
+                            raise
+                        log.info("Skipping start default %s %s: %s", _FLAG, val, error)
+                    else:
+                        opt = f"pass {_FLAG} {kept} to override or {START_DEFAULTS_ENV}=off to opt out"
+                        log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
+                        applied["prefill_decode_interval"] = val
+        finally:
+            _ACTIVE.ids.discard(arg_id)
         with _STATE_LOCK:
             for entry in entries:
                 entry.decided = True
