@@ -1,8 +1,10 @@
 use std::{cell::Cell, sync::Arc};
 
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::{DecodeActiveKvMean, DecodeSlot};
+use smg_worker::load::state::{DecodeActiveKvMean, DecodeSlot, UnreadWork};
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::{Phase, UnreadView};
 use crate::{
     document::spec::{Needs, ProfileSpec},
     engine::{
@@ -280,14 +282,14 @@ impl LeastLoad {
         (c, r): (&Candidate, &LoadRow),
         in_flight: u32,
         entry: Option<(&RankCredit, u64)>,
-        (stated, lead_ms): (u32, u8),
+        (stated, lead_us): (u32, u32),
         mean: f32,
     ) -> f32 {
         let (s, prev_t, prev_u) = match entry {
             None => (SentCredit::default(), 0, 0),
             Some((since, at)) => {
                 let (sampled, delay) = (c.load_sampled_at_micros, self.sent.report_delay_micros);
-                let hi = sampled.saturating_add(u64::from(lead_ms) * 1_000);
+                let hi = sampled.saturating_add(u64::from(lead_us));
                 let hi = u64::from(sampled != 0) * hi.saturating_sub(delay).max(at);
                 since.partition_unread(at, hi, delay > 0)
             }
@@ -301,7 +303,12 @@ impl LeastLoad {
             .max(tok(prev_t, prev_u))
             .saturating_add(tok(s.tokens - prev_t, s.unsized_requests - prev_u));
         let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(s.requests);
-        let extra = u64::from(in_flight).saturating_sub(seen) + u64::from(r.running);
+        let run = if c.role == Role::Single {
+            u64::from(r.running)
+        } else {
+            0
+        };
+        let extra = u64::from(in_flight).saturating_sub(seen) + run;
         work as f32 + extra as f32 * mean
     }
 
@@ -410,7 +417,7 @@ impl LeastLoad {
         entry: Option<(&RankCredit, u64)>,
         mean: f32,
         active: Option<(u32, u32)>,
-        unread: Option<(u32, u8)>,
+        unread: Option<(u32, u32)>,
     ) -> Result<f32, f32> {
         if let Some(u) = unread.filter(|_| ESTIMATES) {
             if let Some((since, at)) = entry.filter(|(s, at)| s.reaches(*at)) {
@@ -447,7 +454,7 @@ impl LeastLoad {
         (c, r): (&Candidate, &LoadRow),
         since: &RankCredit,
         at: u64,
-        unread: Option<(u32, u8)>,
+        unread: Option<(u32, u32)>,
     ) -> Option<f32> {
         let ended = since.release_counting(at, c.load_publication, self.sent.report_delay_micros);
         if ended == 0 || !Self::uses_default_rate(c.role) {
@@ -530,17 +537,33 @@ impl LeastLoad {
         let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
         let mut deferred = None;
         #[cfg(feature = "in-process")]
-        let unread_on = KV
-            && facts
-                .decode_kv
-                .is_some_and(|v| v.unread.is_some_and(|(_, c)| c));
-        #[cfg(not(feature = "in-process"))]
-        let unread_on = false;
+        let (unread_joined, unread_drawn) =
+            if KV && matches!(facts.phase, Phase::Single | Phase::Prefill) {
+                match facts.decode_kv.and_then(|v| v.unread) {
+                    Some((UnreadView::Joined(rows), true)) => (Some(rows), false),
+                    Some((_, true)) => (None, true),
+                    _ => (None, false),
+                }
+            } else {
+                (None, false)
+            };
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {
                 Some(report) => 'row: {
-                    let unread = unread_on.then(|| facts.unread_at(c)).flatten();
+                    #[cfg(feature = "in-process")]
+                    let unread = if let Some(urows) = unread_joined {
+                        matches!(c.role, Role::Single | Role::Prefill)
+                            .then(|| urows.get(c.position as usize).copied().flatten())
+                            .flatten()
+                            .map(UnreadWork::parts)
+                    } else if unread_drawn {
+                        facts.unread_at(c)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "in-process"))]
+                    let unread = None;
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
@@ -756,7 +779,7 @@ impl LeastLoad {
             .then(|| facts.unread_at(c0).zip(facts.unread_at(c1)))
             .flatten()
             .unzip();
-        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u8)>| {
+        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u32)>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
             self.owed_for::<ESTIMATES>(
                 facts,

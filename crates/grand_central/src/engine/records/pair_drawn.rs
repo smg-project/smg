@@ -57,8 +57,9 @@ impl PoolRecords {
         output: (&mut Scratch, &mut Decision),
     ) -> Result<(), PairFallback> {
         let [(p, (w, prefill_live, ..)), _] = &lists;
-        let pv = prefill_live.unread_loads(p);
-        let pv = pv.and_then(|l| prefill_live.pair_unread::<true>((engine, p, w), l, facts));
+        let ul = prefill_live.unread_loads(p);
+        let uh = ul.and_then(|l| Live::unread_hold::<true>((engine, p, w), l, facts));
+        let pv = ul.zip(uh.as_ref()).map(|(l, h)| h.kv(p, w, l, facts));
         let pf = pv.as_ref().map(|kv| kv.on(facts));
         let facts = pf.as_ref().unwrap_or(facts);
         if prefill_live.rest {

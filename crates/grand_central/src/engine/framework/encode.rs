@@ -763,6 +763,7 @@ impl Engine {
             ring_positions: &[],
             decode_ring_positions: None,
             session_key_from_rid: false,
+            decode_kv: None,
             ..*facts
         };
         let wanted = Wanted::of(&items, pixels, encode_cx, &encode);

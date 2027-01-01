@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
 use smg_worker::{
     identity::basic::Worker,
-    load::state::{DecodeSlot, UnreadTable},
+    load::state::{DecodeSlot, UnreadTable, UnreadWork},
     runtime::WorkerRuntime,
 };
 
@@ -1265,7 +1265,7 @@ pub(crate) const DECODE_PAGE: usize = 256;
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum UnreadView<'a> {
-    Joined(&'a [Option<(u32, u8)>]),
+    Joined(&'a [Option<UnreadWork>]),
     Drawn(
         UnreadTable<'a>,
         &'a [std::sync::Arc<WorkerRuntime>],
@@ -1599,15 +1599,19 @@ impl<'a> RequestFacts<'a> {
         self.decode_kv.filter(|v| !v.pages.is_empty())
     }
 
-    /// Eligible `(unread_tokens, observe_lead_ms)` for `Single` or `Prefill` worker `c` in O(1).
+    /// Eligible `(unread_tokens, observe_lead_us)` for `Single` or `Prefill` worker `c` in O(1).
     #[inline(always)]
-    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u8)> {
+    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u32)> {
         #[cfg(feature = "in-process")]
-        if self.phase != Phase::Decode && matches!(c.role, Role::Single | Role::Prefill) {
+        if matches!(self.phase, Phase::Single | Phase::Prefill)
+            && matches!(c.role, Role::Single | Role::Prefill)
+        {
             let at = c.position as usize;
             return match self.decode_kv?.unread?.0 {
-                UnreadView::Joined(rows) => rows.get(at).copied().flatten(),
-                UnreadView::Drawn(t, s, w) => t.get(s.get(at)?.load_key(), w.get(at)?.as_ref()),
+                UnreadView::Joined(rows) => rows.get(at).copied().flatten().map(UnreadWork::parts),
+                UnreadView::Drawn(t, s, w) => {
+                    t.get_micros(s.get(at)?.load_key(), w.get(at)?.as_ref())
+                }
             };
         }
         #[cfg(not(feature = "in-process"))]

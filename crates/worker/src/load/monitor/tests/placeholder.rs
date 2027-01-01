@@ -2806,7 +2806,7 @@ async fn unread_index_scopes_shadow_workers_label_only_workers_and_duplicate_tes
 
 #[tokio::test]
 async fn prefill_unread_column_indexes_estimated_running_and_pending_while_excluding_decode() {
-    use crate::common_proto::EngineLoad;
+    use crate::{common_proto::EngineLoad, load::state::UnreadWork, runtime::PoolRoutingSummary};
 
     let (registry, monitor) = build_monitor();
     let make = |url: &str, wt: WorkerType, model: &str| -> Arc<dyn Worker> {
@@ -2870,10 +2870,25 @@ async fn prefill_unread_column_indexes_estimated_running_and_pending_while_exclu
     monitor.flush_pushed();
 
     let snap = monitor.load_snapshot();
-    assert_eq!(snap.unread_for(p_ts.as_ref()), Some((32_000, 0)));
+    let margin_us = u32::from(margin) * 1_000;
+    assert_eq!(snap.unread_for(p_ts.as_ref()), Some((32_000, margin)));
+    assert_eq!(
+        snap.unread_micros_for(p_ts.as_ref()),
+        Some((32_000, margin_us))
+    );
     assert_eq!(snap.unread_for(p_sg.as_ref()), Some((24_000, margin)));
     assert!(snap.has_unread_for_model("m-pd-ts"));
     assert!(snap.has_unread_for_model("m-pd-sg"));
+    assert!(snap.all_unread_covered());
+    // Worker-owned pool-aligned unread projection updates across load-before-pool and pool-before-load.
+    let ts_summary = PoolRoutingSummary::from_workers(&[Arc::clone(&p_ts)]).expect("ts summary");
+    {
+        let g = ts_summary.load_unread(&snap).expect("load-before-pool hit");
+        assert_eq!(
+            g.parts(),
+            (&[Some(UnreadWork::new(32_000, margin_us))][..], true)
+        );
+    }
     assert_eq!(snap.unread_for(d_ts.as_ref()), None);
     assert!(!snap.has_unread_for_model("m-pd-dec"));
 
@@ -2897,7 +2912,17 @@ async fn prefill_unread_column_indexes_estimated_running_and_pending_while_exclu
     );
     assert_eq!(
         monitor.load_snapshot().unread_for(p_ts.as_ref()),
-        Some((16_000, 0))
+        Some((16_000, margin))
+    );
+    // Pool-before-load: refresh updates summary projection and rejects older snapshots (no tearing).
+    let snap_after = monitor.load_snapshot();
+    assert!(ts_summary.load_unread(&snap).is_none());
+    assert_eq!(
+        ts_summary
+            .load_unread(&snap_after)
+            .expect("refreshed projection")
+            .parts(),
+        (&[Some(UnreadWork::new(16_000, margin_us))][..], true)
     );
 
     // Adding waiting_uncached_tokens sums with estimated_running_prefill_tokens.
@@ -2911,7 +2936,7 @@ async fn prefill_unread_column_indexes_estimated_running_and_pending_while_exclu
     monitor.flush_pushed();
     assert_eq!(
         monitor.load_snapshot().unread_for(p_ts.as_ref()),
-        Some((26_000, 0))
+        Some((26_000, margin))
     );
 
     // Negative estimated_running_prefill_tokens falls back cleanly to prefill_pending_tokens.
@@ -2962,7 +2987,11 @@ async fn prefill_unread_column_indexes_estimated_running_and_pending_while_exclu
     monitor.apply_pushed_load(&p_dp, 1, &dp_r1, t1);
     monitor.flush_pushed();
     let dp_snap = monitor.load_snapshot();
-    assert_eq!(dp_snap.unread_for(p_dp.as_ref()), Some((29_000, 0)));
+    assert_eq!(
+        dp_snap.unread_micros_for(p_dp.as_ref()),
+        Some((29_000, 1_000_000 + margin_us))
+    );
+    assert_eq!(dp_snap.unread_for(p_dp.as_ref()), Some((29_000, u8::MAX)));
     assert!(dp_snap.has_unread_for_model("m-pd-dp"));
 
     // Replayed multi-rank push changing only estimated_prefill_token_rate must publish.
@@ -2989,8 +3018,8 @@ async fn prefill_unread_column_indexes_estimated_running_and_pending_while_exclu
         0
     );
     assert_eq!(
-        monitor.load_snapshot().unread_for(p_dp.as_ref()),
-        Some((35_000, 0))
+        monitor.load_snapshot().unread_micros_for(p_dp.as_ref()),
+        Some((35_000, 1_000_000 + margin_us))
     );
 }
 
@@ -3053,7 +3082,7 @@ async fn idle_zero_running_estimate_falls_back_to_prefill_pending_while_running_
         monitor.flush_pushed();
         assert_eq!(
             monitor.load_snapshot().unread_for(w.as_ref()),
-            Some((0, 0)),
+            Some((0, margin)),
             "{wt:?}: running 0.0 estimate must stay 0 for cache-hit prompts"
         );
 
@@ -3066,7 +3095,7 @@ async fn idle_zero_running_estimate_falls_back_to_prefill_pending_while_running_
         monitor.flush_pushed();
         assert_eq!(
             monitor.load_snapshot().unread_for(w.as_ref()),
-            Some((0, 0)),
+            Some((0, margin)),
             "{wt:?}: truly idle worker reports 0"
         );
     }

@@ -224,7 +224,8 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 - Workers are compared by it only if each reporting worker in the pool states it, or if both do when a draw or pass keeps two.
   Otherwise all of them are priced as if none stated it.
 
-- To that work each running request and each unaccounted local request adds a quarter of `mean_prefill_tokens` on `single` workers, or all of it on `prefill` workers.
+- To that work each running and unaccounted local request adds a quarter of `mean_prefill_tokens` on `single` workers.
+  On `prefill` workers only unaccounted local requests add `mean_prefill_tokens`, since the unread total covers running prefill work.
 
 - `prefill_pending_tokens` counts whole prompts, their cached part too, so no other stage reads these unread figures.
   To score by the queue's tokens alone, use `least-cost` over `load.waiting_uncached_tokens`.
