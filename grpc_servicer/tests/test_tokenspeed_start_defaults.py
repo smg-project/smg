@@ -597,82 +597,181 @@ def test_non_weakref_idempotency_survives_many_intervening_preparations(monkeypa
 
     monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
 
+    state = start_defaults.StartDefaultsState()
     args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
-    with start_defaults.launch_context(args):
-        assert (
-            start_defaults.apply_start_defaults(
-                args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
-            )
-            == {}
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
         )
-        assert args.prefill_decode_interval is None
+        == {}
+    )
+    assert args.prefill_decode_interval is None
 
-        # 70 ephemeral SimpleNamespace calls neither evict launch state nor retain global entries.
-        for _ in range(70):
-            assert start_defaults.apply_start_defaults(
-                SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
-            ) == {"prefill_decode_interval": 2}
-
-        assert (
-            start_defaults.apply_start_defaults(
-                args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
-            )
-            == {}
-        )
-        assert args.prefill_decode_interval is None
-        assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
-        assert len(start_defaults._LAUNCH_STATE.get()) == 1
-
-        # 70 simultaneously live SimpleNamespace objects also keep the earlier decision intact.
-        live_others = [
+    # 70 ephemeral SimpleNamespace calls neither evict caller-owned state nor retain global entries.
+    for _ in range(70):
+        assert start_defaults.apply_start_defaults(
             SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
-            for _ in range(70)
-        ]
-        for other in live_others:
-            assert start_defaults.apply_start_defaults(other) == {"prefill_decode_interval": 2}
-        assert (
-            start_defaults.apply_start_defaults(
-                args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
-            )
-            == {}
+        ) == {"prefill_decode_interval": 2}
+
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
         )
-        assert args.prefill_decode_interval is None
-        live_others.clear()
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+    assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
     assert start_defaults._LAUNCH_STATE.get() == ()
 
-    # CLI provenance on a live SimpleNamespace and idempotency on slotted args survive 70 launches.
+    # 70 simultaneously live SimpleNamespace objects also keep the earlier decision intact.
+    live_others = [
+        SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None) for _ in range(70)
+    ]
+    for other in live_others:
+        assert start_defaults.apply_start_defaults(other) == {"prefill_decode_interval": 2}
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+    live_others.clear()
+
+    # Unscoped CLI provenance and slotted idempotency survive 70 intervening preparations.
     remembered = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0)
     slotted = _SlottedServerArgs(prefill_decode_interval=0)
-    with (
-        start_defaults.launch_context(remembered, ["--model", "org/m"]),
-        start_defaults.launch_context(slotted, ["--model", "org/m"]),
-    ):
+    start_defaults.remember_cli_argv(remembered, ["--model", "org/m"], state=state)
+    start_defaults.remember_cli_argv(slotted, ["--model", "org/m"], state=state)
+    assert (
+        start_defaults.apply_start_defaults(
+            slotted, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+        )
+        == {}
+    )
+    for _ in range(70):
+        other_slot = _SlottedServerArgs(prefill_decode_interval=0)
+        with start_defaults.launch_context(other_slot, ["--model", "org/m"]):
+            assert start_defaults.apply_start_defaults(other_slot) == {"prefill_decode_interval": 2}
+    assert start_defaults.apply_start_defaults(remembered, state=state) == {
+        "prefill_decode_interval": 2
+    }
+    assert remembered.prefill_decode_interval == 2
+    # Re-record omitted CLI flag before retrying so losing the cached decision would apply 2.
+    start_defaults.remember_cli_argv(slotted, ["--model", "org/m"], state=state)
+    assert (
+        start_defaults.apply_start_defaults(
+            slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert slotted.prefill_decode_interval == 0
+    # Caller-owned state also bridges separate launch_context scopes for programmatic retries.
+    with start_defaults.launch_context(slotted, ["--model", "org/m"], state=state):
         assert (
             start_defaults.apply_start_defaults(
-                slotted, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+                slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
             )
             == {}
         )
-        for _ in range(70):
-            other_slot = _SlottedServerArgs(prefill_decode_interval=0)
-            with start_defaults.launch_context(other_slot, ["--model", "org/m"]):
-                assert start_defaults.apply_start_defaults(other_slot) == {
-                    "prefill_decode_interval": 2
-                }
-        assert start_defaults.apply_start_defaults(remembered) == {"prefill_decode_interval": 2}
-        assert remembered.prefill_decode_interval == 2
-        # Re-record omitted CLI flag before retrying so losing the cached decision would apply 2.
-        with start_defaults.launch_context(slotted, ["--model", "org/m"]):
+    assert slotted.prefill_decode_interval == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+    assert start_defaults._WEAK_STATE == {}
+
+
+def test_direct_launcher_prepare_retry_preserves_non_weakref_decision(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    launcher = rust.TokenSpeedLauncher()
+    args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    monkeypatch.setenv(start_defaults.START_DEFAULTS_ENV, "off")
+    launcher.prepare(args)
+    assert args.prefill_decode_interval is None
+
+    monkeypatch.setenv(start_defaults.START_DEFAULTS_ENV, "auto")
+    launcher.prepare(args)
+    assert args.prefill_decode_interval is None
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize(
+    "args_factory",
+    [
+        lambda: _ServerArgs(prefill_decode_interval=0),
+        lambda: SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0),
+        lambda: _SlottedServerArgs(prefill_decode_interval=0),
+    ],
+)
+def test_nested_launch_context_preserves_outer_provenance_and_shares_decision(
+    monkeypatch, args_factory
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    # Inner empty argv must not erase outer explicit --prefill-decode-interval=0.
+    args = args_factory()
+    with start_defaults.launch_context(args, ["--prefill-decode-interval=0"]):
+        with start_defaults.launch_context(args, []):
+            pass
+        assert start_defaults.apply_start_defaults(args) == {}
+    assert args.prefill_decode_interval == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+    # Inner explicit 0 must not erase outer omission provenance.
+    omitted = args_factory()
+    with start_defaults.launch_context(omitted, ["--model", "org/m"]):
+        with start_defaults.launch_context(omitted, ["--prefill-decode-interval=0"]):
+            pass
+        assert start_defaults.apply_start_defaults(omitted) == {"prefill_decode_interval": 2}
+    assert omitted.prefill_decode_interval == 2
+
+    # Inner argv must not leak omission provenance back to an outer argv=None context.
+    no_argv = args_factory()
+    with start_defaults.launch_context(no_argv):
+        with start_defaults.launch_context(no_argv, ["--model", "org/m"]):
+            pass
+        assert start_defaults.apply_start_defaults(no_argv) == {}
+    assert no_argv.prefill_decode_interval == 0
+
+    # Exception exiting inner context still restores outer provenance.
+    errored = args_factory()
+    with start_defaults.launch_context(errored, ["--prefill-decode-interval=0"]):
+        with pytest.raises(RuntimeError, match="inner failure"):
+            with start_defaults.launch_context(errored, []):
+                raise RuntimeError("inner failure")
+        assert start_defaults.apply_start_defaults(errored) == {}
+    assert errored.prefill_decode_interval == 0
+
+    # Completed decision made inside inner context remains shared with outer context.
+    shared = args_factory()
+    with start_defaults.launch_context(shared, ["--model", "org/m"]):
+        with start_defaults.launch_context(shared, ["--model", "org/m"]):
             assert (
                 start_defaults.apply_start_defaults(
-                    slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+                    shared, environ={start_defaults.START_DEFAULTS_ENV: "off"}
                 )
                 == {}
             )
-        assert slotted.prefill_decode_interval == 0
-        assert len(start_defaults._LAUNCH_STATE.get()) == 2
+        assert (
+            start_defaults.apply_start_defaults(
+                shared, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
+        )
+    assert shared.prefill_decode_interval == 0
+
+    # Pre-recorded provenance in caller-owned or weak state survives a nested launch_context.
+    pre_state = start_defaults.StartDefaultsState()
+    pre = args_factory()
+    start_defaults.remember_cli_argv(pre, ["--prefill-decode-interval=0"], state=pre_state)
+    with start_defaults.launch_context(pre, [], state=pre_state):
+        pass
+    assert start_defaults.apply_start_defaults(pre, state=pre_state) == {}
+    assert pre.prefill_decode_interval == 0
     assert start_defaults._LAUNCH_STATE.get() == ()
-    assert start_defaults._WEAK_STATE == {}
 
 
 def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
@@ -715,6 +814,24 @@ def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
                 assert start_defaults.apply_start_defaults(ns) == {"prefill_decode_interval": 2}
         return refs
 
+    def _run_with_state() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        state = start_defaults.StartDefaultsState()
+        for _ in range(128):
+            ns, ref = _make_cyclic(0)
+            refs.append(ref)
+            start_defaults.remember_cli_argv(ns, ["--model", "org/m"], state=state)
+            assert start_defaults.apply_start_defaults(ns, state=state) == {
+                "prefill_decode_interval": 2
+            }
+        return refs
+
+    def _run_launcher() -> weakref.ref[_Marker]:
+        ns, ref = _make_cyclic(None)
+        rust.TokenSpeedLauncher().prepare(ns)
+        assert ns.prefill_decode_interval == 2
+        return ref
+
     def _run_cli_cyclic() -> weakref.ref[_Marker]:
         ns, ref = _make_cyclic(0)
 
@@ -741,10 +858,17 @@ def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
         assert start_defaults.apply_start_defaults(dc) == {"prefill_decode_interval": 2}
         return weakref.ref(marker)
 
-    refs = [*_run_direct(), *_run_scoped(), _run_cli_cyclic(), _run_cyclic_dataclass()]
+    refs = [
+        *_run_direct(),
+        *_run_scoped(),
+        *_run_with_state(),
+        _run_launcher(),
+        _run_cli_cyclic(),
+        _run_cyclic_dataclass(),
+    ]
     gc.collect()
 
-    assert validated == 258
+    assert validated == 387
     assert sum(r() is not None for r in refs) == 0
     assert start_defaults._LAUNCH_STATE.get() == ()
     assert start_defaults._WEAK_STATE == {}

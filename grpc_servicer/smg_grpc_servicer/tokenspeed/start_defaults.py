@@ -27,32 +27,70 @@ _WEAK_STATE: dict[int, tuple[weakref.ref[Any], _State]] = {}
 _LAUNCH_STATE: ContextVar[tuple[tuple[Any, _State], ...]] = ContextVar("_LAUNCH_STATE", default=())
 
 
+class StartDefaultsState:
+    """Caller-owned start-default state for non-weakrefable argument objects."""
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[Any, _State]] = {}
+
+    def _for_args(self, args: Any) -> _State:
+        with _STATE_LOCK:
+            key = id(args)
+            if (entry := self._entries.get(key)) is not None and entry[0] is args:
+                return entry[1]
+            self._entries[key] = (args, state := {})
+            return state
+
+
 def _drop_weak(key: int, ref: weakref.ref[Any]) -> None:
     with _STATE_LOCK:
         if _WEAK_STATE.get(key, (None,))[0] is ref:
             del _WEAK_STATE[key]
 
 
-def _tracked_state(args: Any) -> _State | None:
+def _tracked_state(args: Any, state: StartDefaultsState | None = None) -> _State | None:
     with _STATE_LOCK:
         if (entry := _WEAK_STATE.get(key := id(args))) is not None and entry[0]() is args:
             return entry[1]
         try:
-            _WEAK_STATE[key] = (weakref.ref(args, lambda r, k=key: _drop_weak(k, r)), state := {})
-            return state
+            _WEAK_STATE[key] = (
+                weakref.ref(args, lambda r, k=key: _drop_weak(k, r)),
+                entry_state := {},
+            )
+            return entry_state
         except TypeError:
-            return next((s for obj, s in reversed(_LAUNCH_STATE.get()) if obj is args), None)
+            if (
+                found := next((s for obj, s in reversed(_LAUNCH_STATE.get()) if obj is args), None)
+            ) is not None:
+                return found
+            return None if state is None else state._for_args(args)
 
 
 @contextmanager
-def launch_context(server_args: Any, argv: Sequence[str] | None = None) -> Iterator[None]:
-    pushed = _tracked_state(server_args) is None
-    token = _LAUNCH_STATE.set((*_LAUNCH_STATE.get(), (server_args, {}))) if pushed else None
+def launch_context(
+    server_args: Any,
+    argv: Sequence[str] | None = None,
+    *,
+    state: StartDefaultsState | None = None,
+) -> Iterator[None]:
+    existing = _tracked_state(server_args)
+    if existing is None:
+        entry_state: _State = {} if state is None else state._for_args(server_args)
+        token = _LAUNCH_STATE.set((*_LAUNCH_STATE.get(), (server_args, entry_state)))
+    else:
+        entry_state, token = existing, None
+    with _STATE_LOCK:
+        prev_stated = entry_state.get("stated")
     try:
         if argv is not None:
             remember_cli_argv(server_args, argv)
         yield
     finally:
+        with _STATE_LOCK:
+            if prev_stated is None:
+                entry_state.pop("stated", None)
+            else:
+                entry_state["stated"] = prev_stated
         if token is not None:
             _LAUNCH_STATE.reset(token)
 
@@ -66,12 +104,16 @@ def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
     raise ServicerConfigError(f"{START_DEFAULTS_ENV}={raw!r}: expected auto, on, off, or engine")
 
 
-def remember_cli_argv(server_args: Any, argv: Sequence[str]) -> None:
-    if (state := _tracked_state(server_args)) is not None:
+def remember_cli_argv(
+    server_args: Any, argv: Sequence[str], *, state: StartDefaultsState | None = None
+) -> None:
+    if (tracked := _tracked_state(server_args, state)) is not None:
         head = argv[: argv.index("--")] if "--" in argv else argv
-        state["stated"] = any(
+        stated = any(
             t.startswith("--") and t.split("=", 1)[0].replace("_", "-") == _FLAG for t in head
         )
+        with _STATE_LOCK:
+            tracked["stated"] = stated
 
 
 def _should_default_interval(args: Any, cur: Any, stated: bool | None) -> bool:
@@ -98,13 +140,20 @@ def _should_default_interval(args: Any, cur: Any, stated: bool | None) -> bool:
 
 
 def apply_start_defaults(
-    args: Any, *, environ: Mapping[str, str] | None = None, log: logging.Logger = logger
+    args: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+    log: logging.Logger = logger,
+    state: StartDefaultsState | None = None,
 ) -> dict[str, Any]:
-    enabled, tracked = start_defaults_enabled(environ), _tracked_state(args)
-    if (state := {} if tracked is None else tracked).get("decided"):
-        return {}
+    enabled, tracked = start_defaults_enabled(environ), _tracked_state(args, state)
+    with _STATE_LOCK:
+        entry: _State = {} if tracked is None else tracked
+        if entry.get("decided"):
+            return {}
+        stated = entry.get("stated")
     cur, applied = getattr(args, "prefill_decode_interval", False), {}
-    if enabled and _should_default_interval(args, cur, state.get("stated")):
+    if enabled and _should_default_interval(args, cur, stated):
         val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
         try:
             args.prefill_decode_interval = val
@@ -124,5 +173,6 @@ def apply_start_defaults(
                 opt = f"pass {_FLAG} {kept} to override or {START_DEFAULTS_ENV}=off to opt out"
                 log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
                 applied["prefill_decode_interval"] = val
-    state["decided"] = True
+    with _STATE_LOCK:
+        entry["decided"] = True
     return applied

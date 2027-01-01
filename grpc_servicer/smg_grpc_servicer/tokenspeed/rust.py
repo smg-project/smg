@@ -905,13 +905,16 @@ class TokenSpeedLauncher(RustLauncher):
     # The chunk-remainders knob's setting (:func:`read_remainders_setting`),
     # read in ``prepare`` with the launcher's other knobs.
     _remainders: str = DEFAULT_REMAINDERS
+    _start_defaults_state: start_defaults.StartDefaultsState | None = None
 
     def prepare(self, args: Any) -> None:
         # Read before any engine work, whether or not the warm-up runs and
         # whatever the role: a bad value is the same named exit as a bad
         # warm-up level, not a start that ignores it.
         self._remainders = read_remainders_setting()
-        start_defaults.apply_start_defaults(args)
+        if self._start_defaults_state is None:
+            self._start_defaults_state = start_defaults.StartDefaultsState()
+        start_defaults.apply_start_defaults(args, state=self._start_defaults_state)
 
     def metrics_bind_address(
         self, args: Any, environ: Mapping[str, str] | None = None
