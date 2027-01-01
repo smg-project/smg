@@ -265,6 +265,7 @@ This is the family an embedded gateway publishes.
 
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
+  A panic at a mirror lease's word is logged without moving `smg_grand_central_lifecycle_faults_total`.
 
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
@@ -360,7 +361,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
 | `smg_tenant_tokens_total`, `smg_tenant_token_usage_outcomes_total` | Same | Kept. Opt-in per-tenant HTTP token usage and outcome metrics (`--tenant-token-metrics-enabled`, regular HTTP workers, configured `tenant_api_keys` tenants). |
-| `smg_admission_inflight`, `smg_admission_queue_depth`, `smg_admission_queue_rejected_total`, `smg_scheduler_admit_total`, `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Same | Kept. Admission and scheduling. |
+| `smg_admission_inflight`, `smg_admission_inflight_limit`, `smg_admission_queue_depth`, `smg_admission_queue_rejected_total`, `smg_scheduler_admit_total`, `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Same | Kept. Admission and scheduling (`smg_admission_inflight_limit` is the active standing-concurrency bound, `0` when disabled, omitted under the priority scheduler). |
 | `smg_engine_running_requests`, `smg_engine_waiting_requests`, `smg_engine_token_usage`, `smg_engine_cache_hit_rate`, `smg_worker_health`, `smg_worker_cb_state`, `smg_worker_health_checks_total`, `smg_worker_retries_total`, `smg_worker_retries_exhausted_total` | Same | Kept. Worker reports and resilience. Under a remote controller, the controller exports the engine load gauges and `smg_worker_health_checks_total`: see [The service's metrics](#the-services-metrics). |
 | `smg_kv_event_lag_seconds`, `smg_kv_event_gaps_total`, `smg_kv_event_resyncs_total`, `smg_kv_event_missed_batches_total`, `smg_kv_event_stream_errors_total`, `smg_kv_event_degraded_ranks`, `smg_kv_index_entries` | Same | Kept on standalone gateways (`smg_kv_event_lag_seconds` skips relay snapshot chunks and replayed batches). Under a remote controller, the controller exports all except `smg_kv_event_lag_seconds`, which no process exports: see [The service's metrics](#the-services-metrics). |
 | `smg_symphony_outputs_total`, `smg_symphony_malformed_total`, `smg_symphony_refused_total`, `smg_symphony_calls_suppressed_total`, `smg_tokenizer_cache_lookups_total` | Same | Kept. Output parsing and tokenization. |
@@ -774,10 +775,10 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - A `single`, `prefill` or `decode` load limit has no row between two worker lists.
   A worker that joins or leaves ends the pool's list, and no alert on the rows' values fires in between.
 
-- For a regular single pool, a single-router gateway deciding itself takes the next list within about a second for models without provider workers.
+- For a regular single pool, a gateway deciding itself takes the next list within about a second.
+  That holds in single-router and multi-router modes for canonical models on one regular wire without provider workers or HTTP prefills.
 
-- For pairs, encoders, multi-router (IGW) gateways and controllers, rows go until the next request.
-  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD.
+- For pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers, rows go until the next request.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.

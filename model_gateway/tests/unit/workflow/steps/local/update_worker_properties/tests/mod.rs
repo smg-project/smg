@@ -843,12 +843,17 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
         Some("4")
     );
 
-    // Refresh 4: a valid explicit attn_dp_size=8 (without dp_size) updates divisor to 8.
+    // Refresh 4: a valid explicit attn_dp_size=8 alongside an ignored SGLang field
+    // (`data_parallel_size=NaN`) still updates divisor to 8 (32 slots/rank, not 64).
     let w4 = run_grpc_refresh(
         Arc::clone(&app_ctx),
         Arc::clone(&w3),
         sglang_info(
-            &[("attn_dp_size", 8.0), ("max_running_requests", 256.0)],
+            &[
+                ("data_parallel_size", f64::NAN),
+                ("attn_dp_size", 8.0),
+                ("max_running_requests", 256.0),
+            ],
             false,
         ),
     )
@@ -902,10 +907,408 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
     }));
     let (_, ts_rejected) = track_rejected_dp_width(async { server_info_to_labels(&ts_info) }).await;
     assert!(ts_rejected);
+    // TokenSpeed ignores `attn_dp_size`, so `attn_dp_size=NaN` with valid `data_parallel_size=8`
+    // must not flag rejection.
+    let mut ts_ignored_fields = BTreeMap::new();
+    ts_ignored_fields.insert(
+        "attn_dp_size".to_string(),
+        Value {
+            kind: Some(Kind::NumberValue(f64::NAN)),
+        },
+    );
+    ts_ignored_fields.insert(
+        "data_parallel_size".to_string(),
+        Value {
+            kind: Some(Kind::NumberValue(8.0)),
+        },
+    );
+    let ts_ignored = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+        server_args: Some(Struct {
+            fields: ts_ignored_fields,
+        }),
+        ..Default::default()
+    }));
+    let (ts_labels, ts_ignored_rejected) =
+        track_rejected_dp_width(async { server_info_to_labels(&ts_ignored) }).await;
+    assert!(!ts_ignored_rejected);
+    assert_eq!(
+        ts_labels.get("data_parallel_size").map(String::as_str),
+        Some("8")
+    );
     let vllm_info = ServerInfo::Vllm(Box::default());
     let (_, vllm_rejected) =
         track_rejected_dp_width(async { server_info_to_labels(&vllm_info) }).await;
     assert!(!vllm_rejected);
+}
+
+#[tokio::test]
+async fn injected_grpc_connector_propagates_rejected_dp_width_for_sglang_and_tokenspeed() {
+    use std::collections::BTreeMap;
+
+    use prost_types::{value::Kind, Struct, Value};
+    use smg_grpc_client::{
+        common_proto as common, engine_port::GrpcConnector, sglang_proto, tokenspeed_proto,
+    };
+    use smg_worker::workflow::WorkflowHost;
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+    use tonic::{transport::Server, Request, Response, Status};
+
+    use crate::{
+        routers::grpc::backend_client::track_rejected_dp_width,
+        workflow::steps::local::RediscoverLabelsStep,
+    };
+
+    #[derive(Clone)]
+    struct MalformedEngine;
+
+    #[tonic::async_trait]
+    impl sglang_proto::sglang_scheduler_server::SglangScheduler for MalformedEngine {
+        type GenerateStream = ReceiverStream<Result<sglang_proto::GenerateResponse, Status>>;
+        type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+        type SubscribeKvEventsStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
+
+        async fn generate(
+            &self,
+            _: Request<sglang_proto::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn embed(
+            &self,
+            _: Request<sglang_proto::EmbedRequest>,
+        ) -> Result<Response<sglang_proto::EmbedResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn health_check(
+            &self,
+            _: Request<sglang_proto::HealthCheckRequest>,
+        ) -> Result<Response<sglang_proto::HealthCheckResponse>, Status> {
+            Ok(Response::new(sglang_proto::HealthCheckResponse {
+                healthy: true,
+                message: "OK".to_string(),
+            }))
+        }
+        async fn abort(
+            &self,
+            _: Request<sglang_proto::AbortRequest>,
+        ) -> Result<Response<sglang_proto::AbortResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_model_info(
+            &self,
+            _: Request<sglang_proto::GetModelInfoRequest>,
+        ) -> Result<Response<sglang_proto::GetModelInfoResponse>, Status> {
+            Ok(Response::new(sglang_proto::GetModelInfoResponse {
+                served_model_name: "m".to_string(),
+                ..Default::default()
+            }))
+        }
+        async fn get_server_info(
+            &self,
+            _: Request<sglang_proto::GetServerInfoRequest>,
+        ) -> Result<Response<sglang_proto::GetServerInfoResponse>, Status> {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "dp_size".to_string(),
+                Value {
+                    kind: Some(Kind::NumberValue(f64::NAN)),
+                },
+            );
+            fields.insert(
+                "attn_dp_size".to_string(),
+                Value {
+                    kind: Some(Kind::NumberValue(4.0)),
+                },
+            );
+            fields.insert(
+                "enable_dp_attention".to_string(),
+                Value {
+                    kind: Some(Kind::BoolValue(false)),
+                },
+            );
+            fields.insert(
+                "max_running_requests".to_string(),
+                Value {
+                    kind: Some(Kind::NumberValue(128.0)),
+                },
+            );
+            Ok(Response::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(Struct { fields }),
+                ..Default::default()
+            }))
+        }
+        async fn get_loads(
+            &self,
+            _: Request<sglang_proto::GetLoadsRequest>,
+        ) -> Result<Response<sglang_proto::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn load_lo_ra_adapter(
+            &self,
+            _: Request<sglang_proto::LoadLoRaAdapterRequest>,
+        ) -> Result<Response<sglang_proto::LoadLoRaAdapterResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn unload_lo_ra_adapter(
+            &self,
+            _: Request<sglang_proto::UnloadLoRaAdapterRequest>,
+        ) -> Result<Response<sglang_proto::UnloadLoRaAdapterResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn list_loaded_lo_ra_adapters(
+            &self,
+            _: Request<sglang_proto::ListLoadedLoRaAdaptersRequest>,
+        ) -> Result<Response<sglang_proto::ListLoadedLoRaAdaptersResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl tokenspeed_proto::token_speed_scheduler_server::TokenSpeedScheduler for MalformedEngine {
+        type GenerateStream = ReceiverStream<Result<tokenspeed_proto::GenerateResponse, Status>>;
+        type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+        type SubscribeKvEventsStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
+
+        async fn generate(
+            &self,
+            _: Request<tokenspeed_proto::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn health_check(
+            &self,
+            _: Request<tokenspeed_proto::HealthCheckRequest>,
+        ) -> Result<Response<tokenspeed_proto::HealthCheckResponse>, Status> {
+            Ok(Response::new(tokenspeed_proto::HealthCheckResponse {
+                healthy: true,
+                message: "OK".to_string(),
+            }))
+        }
+        async fn abort(
+            &self,
+            _: Request<tokenspeed_proto::AbortRequest>,
+        ) -> Result<Response<tokenspeed_proto::AbortResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_model_info(
+            &self,
+            _: Request<tokenspeed_proto::GetModelInfoRequest>,
+        ) -> Result<Response<tokenspeed_proto::GetModelInfoResponse>, Status> {
+            Ok(Response::new(tokenspeed_proto::GetModelInfoResponse {
+                served_model_name: "m".to_string(),
+                ..Default::default()
+            }))
+        }
+        async fn get_server_info(
+            &self,
+            _: Request<tokenspeed_proto::GetServerInfoRequest>,
+        ) -> Result<Response<tokenspeed_proto::GetServerInfoResponse>, Status> {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "dp_size".to_string(),
+                Value {
+                    kind: Some(Kind::NumberValue(f64::NAN)),
+                },
+            );
+            fields.insert(
+                "data_parallel_size".to_string(),
+                Value {
+                    kind: Some(Kind::NumberValue(4.0)),
+                },
+            );
+            fields.insert(
+                "max_running_requests".to_string(),
+                Value {
+                    kind: Some(Kind::NumberValue(128.0)),
+                },
+            );
+            Ok(Response::new(tokenspeed_proto::GetServerInfoResponse {
+                server_args: Some(Struct { fields }),
+                ..Default::default()
+            }))
+        }
+        async fn get_loads(
+            &self,
+            _: Request<tokenspeed_proto::GetLoadsRequest>,
+        ) -> Result<Response<tokenspeed_proto::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "loopback test server aborted at the end of the test"
+    )]
+    let server = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(
+                sglang_proto::sglang_scheduler_server::SglangSchedulerServer::new(MalformedEngine),
+            )
+            .add_service(
+                tokenspeed_proto::token_speed_scheduler_server::TokenSpeedSchedulerServer::new(
+                    MalformedEngine,
+                ),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let app_ctx = Arc::new(
+        AppContext::from_config_with_extensions(
+            RouterConfig::default(),
+            2,
+            None,
+            None,
+            Some(Arc::new(GrpcConnector)),
+            None,
+        )
+        .await
+        .expect("app context with injected GrpcConnector"),
+    );
+
+    let initial = labels_of(&[
+        ("dp_size", "4"),
+        ("enable_dp_attention", "true"),
+        ("max_running_requests", "128"),
+    ]);
+    let base_url = format!("grpc://{addr}");
+    for rank in 0..4 {
+        let discovered =
+            smg_worker::workflow::labels_for_rank(&initial, Some((rank, 4)), &HashMap::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&base_url)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(rank, 4)
+                .labels(discovered.clone())
+                .discovered_labels(discovered)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        app_ctx
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .expect("register rank");
+        let mut rediscover =
+            make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), HashMap::new());
+        rediscover.data.fresh_engine_labels = None;
+        step_succeeds(RediscoverLabelsStep.execute(&mut rediscover).await);
+        let fresh = rediscover
+            .data
+            .fresh_engine_labels
+            .expect("rediscover populates fresh labels");
+        let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh);
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+        let updated = app_ctx
+            .worker_registry
+            .get_by_url(worker.url())
+            .expect("rank stays registered");
+        assert_eq!(
+            updated.max_running_requests(),
+            Some(32),
+            "rank {rank} must keep 32 slots on injected GrpcConnector refresh"
+        );
+        assert_eq!(
+            updated
+                .metadata()
+                .spec
+                .labels
+                .get("dp_size")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            updated
+                .metadata()
+                .spec
+                .labels
+                .get("enable_dp_attention")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    // TokenSpeed through the same injected GrpcConnector also signals rejected DP width.
+    let ts_conn = app_ctx
+        .engine_connector()
+        .connect_grpc(&base_url, RuntimeType::TokenSpeed)
+        .await
+        .expect("connect TokenSpeed through Fronting(GrpcConnector)");
+    let (ts_labels, ts_rejected) = track_rejected_dp_width(ts_conn.server_labels()).await;
+    let ts_labels = ts_labels.expect("TokenSpeed server_labels succeeds");
+    assert!(
+        ts_rejected,
+        "Fronted(TokenSpeedSchedulerClient) must propagate rejected DP width"
+    );
+    assert!(!ts_labels.contains_key("dp_size"));
+    assert!(!ts_labels.contains_key("data_parallel_size"));
+
+    server.abort();
 }
 
 #[tokio::test]

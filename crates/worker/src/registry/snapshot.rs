@@ -217,7 +217,7 @@ fn build_http_pd_paired(
 
 /// A request that names no model is placed under the primary model even where its cards leave that
 /// model out.
-pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
+pub(crate) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
     worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
 }
 

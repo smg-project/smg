@@ -1181,13 +1181,48 @@ mod tests {
             assert!(!labels.contains_key("attn_dp_size"));
             assert_eq!(routing_dp_width_from_labels(&labels), Ok(None));
             assert_eq!(labels.get("page_size").map(String::as_str), Some("16"));
+            let expected_dropped = format!("dropped_keys=[{dropped_sibling:?}]");
             assert!(
-                warnings
-                    .iter()
-                    .any(|w| w.contains("dropped_keys=") && w.contains(dropped_sibling)),
-                "expected sibling-drop warning naming {dropped_sibling}, got {warnings:?}"
+                warnings.iter().any(|w| w.contains(&expected_dropped)),
+                "expected sibling-drop warning containing {expected_dropped}, got {warnings:?}"
             );
         }
+
+        // Ignored engine DP keys do not trigger rejection: SGLang ignores `data_parallel_size`,
+        // TokenSpeed ignores `attn_dp_size`.
+        let mut sglang_ignored = HashMap::new();
+        let sglang_warnings = capture_warnings(|| {
+            sglang_ignored = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(number_struct(&[
+                    ("data_parallel_size", f64::NAN),
+                    ("attn_dp_size", 8.0),
+                ])),
+                ..Default::default()
+            }))
+            .to_labels();
+        });
+        assert!(sglang_warnings.is_empty(), "{sglang_warnings:?}");
+        assert_eq!(
+            sglang_ignored.get("attn_dp_size").map(String::as_str),
+            Some("8")
+        );
+        let mut ts_ignored = HashMap::new();
+        let ts_warnings = capture_warnings(|| {
+            ts_ignored =
+                ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+                    server_args: Some(number_struct(&[
+                        ("attn_dp_size", f64::NAN),
+                        ("data_parallel_size", 8.0),
+                    ])),
+                    ..Default::default()
+                }))
+                .to_labels();
+        });
+        assert!(ts_warnings.is_empty(), "{ts_warnings:?}");
+        assert_eq!(
+            ts_ignored.get("data_parallel_size").map(String::as_str),
+            Some("8")
+        );
 
         // String sibling dp_size="2" alongside non-finite attn_dp_size is also dropped.
         let mut mixed = BTreeMap::new();

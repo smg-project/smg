@@ -361,16 +361,20 @@ tokio::task_local! {
     static REJECTED_DP_WIDTH: Cell<bool>;
 }
 
-const PROST_DP_WIDTH_KEYS: [&str; 3] = ["dp_size", "attn_dp_size", "data_parallel_size"];
+const SGLANG_DP_WIDTH_KEYS: [&str; 2] = ["dp_size", "attn_dp_size"];
+const TOKENSPEED_DP_WIDTH_KEYS: [&str; 2] = ["dp_size", "data_parallel_size"];
 
 fn has_non_finite_dp_width(info: &ServerInfo) -> bool {
-    let args = match info {
-        ServerInfo::Sglang(info) => info.server_args.as_ref(),
-        ServerInfo::TokenSpeed(info) => info.server_args.as_ref(),
-        ServerInfo::Vllm(_) | ServerInfo::Trtllm(_) | ServerInfo::Mlx(_) => None,
+    let (args, keys) = match info {
+        ServerInfo::Sglang(info) => (info.server_args.as_ref(), SGLANG_DP_WIDTH_KEYS.as_slice()),
+        ServerInfo::TokenSpeed(info) => (
+            info.server_args.as_ref(),
+            TOKENSPEED_DP_WIDTH_KEYS.as_slice(),
+        ),
+        ServerInfo::Vllm(_) | ServerInfo::Trtllm(_) | ServerInfo::Mlx(_) => return false,
     };
     args.is_some_and(|args| {
-        PROST_DP_WIDTH_KEYS.iter().any(|key| {
+        keys.iter().any(|key| {
             matches!(
                 args.fields.get(*key).and_then(|v| v.kind.as_ref()),
                 Some(prost_types::value::Kind::NumberValue(n)) if !n.is_finite()
@@ -896,6 +900,15 @@ impl EngineConnection for Fronted {
     }
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        let any: &dyn Any = self.front.as_ref();
+        if let Some(client) = any.downcast_ref::<SglangSchedulerClient>() {
+            let info = ServerInfo::Sglang(Box::new(client.get_server_info().await?));
+            return Ok(server_info_to_labels(&info));
+        }
+        if let Some(client) = any.downcast_ref::<TokenSpeedSchedulerClient>() {
+            let info = ServerInfo::TokenSpeed(Box::new(client.get_server_info().await?));
+            return Ok(server_info_to_labels(&info));
+        }
         self.front.server_labels().await
     }
 

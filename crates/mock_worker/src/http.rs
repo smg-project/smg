@@ -161,6 +161,7 @@ pub async fn serve_with_listener_until(
     let engine = cfg
         .realistic
         .then(|| ops.start_http_engine(cfg.engine_for(name)));
+    let _retire = engine::Retire(engine.clone());
     let state = AppState {
         cfg,
         engine,
@@ -850,7 +851,7 @@ async fn submit_realistic(
     request: &mut RequestGuard,
 ) -> Result<Submitted, Response> {
     let injected = engine.inject();
-    if let Some(fault) = injected {
+    if let Some(fault) = &injected {
         if !fault.stall.is_zero() {
             tokio::time::sleep(fault.stall).await;
         }
@@ -2731,11 +2732,11 @@ mod tests {
             let body: Value = serde_json::from_slice(&bytes).expect("json");
             (status, body)
         };
-        engine.fault_load_fail(501);
+        engine.fault_load_fail(501).expect("armed");
         let (status, body) = poll().await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(body["error"]["type"], "fault");
-        engine.fault_load_fail(0);
+        engine.fault_load_fail(0).expect("cleared");
         let (status, body) = poll().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["loads"][0]["dp_rank"], 0);
@@ -2997,13 +2998,16 @@ mod tests {
                     .iter()
                     .filter(|r| r.worker == "http:finish-error-in-band")
                     .count();
-                engine.fault_fail(Some(engine::RequestFault {
-                    status: 0,
-                    stall: Duration::ZERO,
-                    after_tokens: Some(k as u32),
-                    finish_error: true,
-                    scope: engine::FaultScope::Requests(1),
-                }));
+                engine
+                    .fault_fail(Some(engine::RequestFault {
+                        status: 0,
+                        stall: Duration::ZERO,
+                        after_tokens: Some(k as u32),
+                        finish_error: true,
+                        error: None,
+                        scope: engine::FaultScope::Requests(1),
+                    }))
+                    .expect("armed");
                 let response = handle(
                     route,
                     Arc::clone(&state),
@@ -3058,7 +3062,7 @@ mod tests {
                 );
 
                 expected_cuts += 1;
-                engine.restart_publisher().await;
+                engine.restart_publisher().await.expect("applied");
                 let status = engine.fault_status();
                 assert_eq!(status.cut_total, expected_cuts);
                 assert_eq!(status.failed_total, 0);
@@ -3096,13 +3100,16 @@ mod tests {
         let engine = Engine::spawn_named(cfg.engine_for(name), name.to_string(), false);
         state.engine = Some(engine.clone());
         let state = Arc::new(state);
-        engine.fault_fail(Some(engine::RequestFault {
-            status: 0,
-            stall: Duration::ZERO,
-            after_tokens: Some(0),
-            finish_error: true,
-            scope: engine::FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error: true,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let body = json!({
             "model": "mock-model",
             "messages": [{"role": "user", "content": "hello world"}],
@@ -3126,7 +3133,7 @@ mod tests {
         // Pause and fence before polling the body so no further pass can drop the
         // closed receiver: only the guard's abort can bring in_flight to 0.
         engine.pause();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         assert_eq!(engine.in_flight(), 1);
         let mut stream = response.into_body().into_data_stream();
         let first_bytes = tokio::time::timeout(Duration::from_secs(5), stream.next())
@@ -3135,7 +3142,7 @@ mod tests {
             .expect("first frame")
             .expect("clean first frame bytes");
         // Assert release while the body is still open (before [DONE] / EOF is polled).
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         assert_eq!(engine.in_flight(), 0);
         assert_eq!(state.concurrency.in_flight(), 0);
         assert_eq!(engine.fault_status().cut_total, 1);
@@ -3194,13 +3201,16 @@ mod tests {
                 }),
             ),
         ] {
-            engine.fault_fail(Some(engine::RequestFault {
-                status: 503,
-                stall: Duration::ZERO,
-                after_tokens: Some(2),
-                finish_error: false,
-                scope: engine::FaultScope::Requests(1),
-            }));
+            engine
+                .fault_fail(Some(engine::RequestFault {
+                    status: 503,
+                    stall: Duration::ZERO,
+                    after_tokens: Some(2),
+                    finish_error: false,
+                    error: None,
+                    scope: engine::FaultScope::Requests(1),
+                }))
+                .expect("armed");
             let response = handle(route, Arc::clone(&state), Bytes::from(body.to_string())).await;
             assert_eq!(response.status(), StatusCode::OK);
             let mut stream = response.into_body().into_data_stream();
@@ -3235,7 +3245,7 @@ mod tests {
                 "route={label}: transport cut must emit neither error frame nor [DONE]: {text}"
             );
             expected_cuts += 1;
-            engine.restart_publisher().await;
+            engine.restart_publisher().await.expect("applied");
             assert_eq!(engine.fault_status().cut_total, expected_cuts);
             assert_eq!(engine.fault_status().failed_total, 0);
             assert_eq!(engine.in_flight(), 0);
@@ -3289,13 +3299,16 @@ mod tests {
                 }),
             ),
         ] {
-            engine.fault_fail(Some(engine::RequestFault {
-                status: 0,
-                stall: Duration::ZERO,
-                after_tokens: Some(0),
-                finish_error: true,
-                scope: engine::FaultScope::Requests(1),
-            }));
+            engine
+                .fault_fail(Some(engine::RequestFault {
+                    status: 0,
+                    stall: Duration::ZERO,
+                    after_tokens: Some(0),
+                    finish_error: true,
+                    error: None,
+                    scope: engine::FaultScope::Requests(1),
+                }))
+                .expect("armed");
             let bytes = Bytes::from(body.to_string());
             let response = match route {
                 Some(route) => handle(route, Arc::clone(&state), bytes).await,
@@ -3313,7 +3326,7 @@ mod tests {
                 "route={label}: {answer}"
             );
             expected_cuts += 1;
-            engine.restart_publisher().await;
+            engine.restart_publisher().await.expect("applied");
             let status = engine.fault_status();
             assert_eq!(status.cut_total, expected_cuts, "route={label}");
             assert_eq!(status.failed_total, 0, "route={label}");
@@ -3353,13 +3366,16 @@ mod tests {
             ),
         ] {
             for (stream, after) in [(true, 3u32), (false, 3u32), (true, 5u32), (false, 5u32)] {
-                engine.fault_fail(Some(engine::RequestFault {
-                    status: 0,
-                    stall: Duration::ZERO,
-                    after_tokens: Some(after),
-                    finish_error: true,
-                    scope: engine::FaultScope::Requests(1),
-                }));
+                engine
+                    .fault_fail(Some(engine::RequestFault {
+                        status: 0,
+                        stall: Duration::ZERO,
+                        after_tokens: Some(after),
+                        finish_error: true,
+                        error: None,
+                        scope: engine::FaultScope::Requests(1),
+                    }))
+                    .expect("armed");
                 let mut body = base.clone();
                 body["stream"] = json!(stream);
                 let resp = handle(route, Arc::clone(&state), Bytes::from(body.to_string())).await;
@@ -3391,7 +3407,7 @@ mod tests {
                     assert_eq!(answer["usage"]["total_tokens"], 5);
                     answer["id"].as_str().expect("id").to_string()
                 };
-                engine.restart_publisher().await;
+                engine.restart_publisher().await.expect("applied");
                 let status = engine.fault_status();
                 assert_eq!(
                     status.cut_total, 0,
@@ -3635,16 +3651,17 @@ mod tests {
         for (raw, want_status, want_code) in [
             (503u16, StatusCode::SERVICE_UNAVAILABLE, 503u16),
             (429, StatusCode::TOO_MANY_REQUESTS, 429),
-            (999, StatusCode::INTERNAL_SERVER_ERROR, 500),
-            (200, StatusCode::INTERNAL_SERVER_ERROR, 500),
         ] {
-            engine.fault_fail(Some(engine::RequestFault {
-                status: raw,
-                stall: Duration::ZERO,
-                after_tokens: None,
-                finish_error: false,
-                scope: engine::FaultScope::Requests(1),
-            }));
+            engine
+                .fault_fail(Some(engine::RequestFault {
+                    status: raw,
+                    stall: Duration::ZERO,
+                    after_tokens: None,
+                    finish_error: false,
+                    error: None,
+                    scope: engine::FaultScope::Requests(1),
+                }))
+                .expect("arm request fault");
             let resp = handle(Route::Chat, Arc::clone(&realistic), req.clone()).await;
             assert_eq!(resp.status(), want_status, "raw={raw}");
             assert_eq!(
@@ -3653,15 +3670,43 @@ mod tests {
                 "raw={raw}"
             );
         }
+        for raw in [999u16, 200] {
+            let refused = engine
+                .fault_fail(Some(engine::RequestFault {
+                    status: raw,
+                    stall: Duration::ZERO,
+                    after_tokens: None,
+                    finish_error: false,
+                    error: None,
+                    scope: engine::FaultScope::Requests(1),
+                }))
+                .expect_err("non-4xx/5xx fault status refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "raw={raw}");
+            assert!(
+                engine.fault_status().fail.is_none(),
+                "refused status must not arm fault (raw={raw})"
+            );
+            let resp = injected_error(raw);
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "raw={raw}"
+            );
+            assert_eq!(
+                json_of(resp).await,
+                err("injected", "fault", Value::Null, 500),
+                "raw={raw}"
+            );
+        }
 
-        engine.fault_load_fail(503);
+        engine.fault_load_fail(503).expect("arm load fail");
         let load_resp = loads(State(Arc::clone(&realistic))).await;
         assert_eq!(load_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             json_of(load_resp).await,
             err("injected", "fault", Value::Null, 503)
         );
-        engine.fault_load_fail(0);
+        engine.fault_load_fail(0).expect("clear load fail");
 
         let closed = err(
             "engine closed stream before completion",
@@ -6081,13 +6126,16 @@ mod tests {
         let engine = Engine::spawn_named(cfg.engine_for(name), name.to_string(), false);
         state.engine = Some(engine.clone());
         let state = Arc::new(state);
-        engine.fault_fail(Some(engine::RequestFault {
-            status: 0,
-            stall: Duration::from_millis(30),
-            after_tokens: Some(0),
-            finish_error: true,
-            scope: engine::FaultScope::Requests(2),
-        }));
+        engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: Duration::from_millis(30),
+                after_tokens: Some(0),
+                finish_error: true,
+                error: None,
+                scope: engine::FaultScope::Requests(2),
+            }))
+            .expect("armed");
 
         for stream in [false, true] {
             let body = json!({
@@ -6398,7 +6446,7 @@ mod tests {
         let state = realistic_state("http:created-clock-tick", 2);
         let engine = state.engine.as_ref().expect("realistic engine").clone();
         engine.pause();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("restart applied");
 
         let before = now_unix_secs();
         let stream_req = Bytes::from(
@@ -6475,7 +6523,7 @@ mod tests {
         let state = realistic_state("http:role-chunk-paused", 2);
         let engine = state.engine.as_ref().expect("realistic engine").clone();
         engine.pause();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
 
         let chat_req = Bytes::from(
             json!({"model": "mock-model", "messages": [{"role": "user", "content": "wait for pass"}], "max_tokens": 2, "stream": true, "stream_options": {"include_usage": true}})
@@ -6495,7 +6543,7 @@ mod tests {
                 engine.in_flight()
             )
         });
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
 
         let mut body = resp.into_body().into_data_stream();
         assert!(
@@ -6569,13 +6617,16 @@ mod tests {
                 .to_string(),
         );
 
-        engine.fault_fail(Some(engine::RequestFault {
-            status: 0,
-            stall: Duration::ZERO,
-            after_tokens: Some(0),
-            finish_error: true,
-            scope: engine::FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error: true,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let chunks =
             sse_chunks(&text_of(handle(Route::Chat, Arc::clone(&state), req.clone()).await).await);
         assert_eq!(
@@ -6589,13 +6640,16 @@ mod tests {
         );
         assert_eq!(chunks[1]["error"]["code"], 500);
 
-        engine.fault_fail(Some(engine::RequestFault {
-            status: 502,
-            stall: Duration::ZERO,
-            after_tokens: Some(0),
-            finish_error: false,
-            scope: engine::FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 502,
+                stall: Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error: false,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut cut_stream = handle(Route::Chat, Arc::clone(&state), req.clone())
             .await
             .into_body()
@@ -6621,13 +6675,16 @@ mod tests {
         );
         assert!(matches!(&closed[0], Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
 
-        engine.fault_fail(Some(engine::RequestFault {
-            status: 0,
-            stall: Duration::ZERO,
-            after_tokens: Some(2),
-            finish_error: true,
-            scope: engine::FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: Duration::ZERO,
+                after_tokens: Some(2),
+                finish_error: true,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let chunks = sse_chunks(&text_of(handle(Route::Chat, state, req).await).await);
         assert_eq!(chunks.len(), 4, "role + 2 tokens + error: {chunks:?}");
         assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
@@ -6764,8 +6821,10 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
+                error: None,
                 scope: engine::FaultScope::Requests(2),
-            }));
+            }))
+            .expect("armed");
             let err_chat = post_sse(&st, Route::Chat, &chat_body).await;
             assert_eq!(
                 err_chat.len(),
@@ -6852,7 +6911,7 @@ mod tests {
 
         let engine = state.engine.as_ref().expect("realistic engine").clone();
         engine.pause();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let (tx, rx) = mpsc::unbounded_channel();
         let abort_id = "req-pre-token-abort".to_string();
         engine.submit(NewRequest {
@@ -7474,13 +7533,16 @@ mod tests {
         let engine = Engine::spawn_named(cfg.engine_for(name), name.to_string(), false);
         state.engine = Some(engine.clone());
         let state = Arc::new(state);
-        engine.fault_fail(Some(engine::RequestFault {
-            status: 0,
-            stall: Duration::ZERO,
-            after_tokens: Some(0),
-            finish_error: true,
-            scope: engine::FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error: true,
+                error: None,
+                scope: engine::FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let body = json!({
             "model": "mock-model",
             "messages": [{"role": "user", "content": "one two three"}],
@@ -8180,5 +8242,357 @@ mod tests {
                 canned_answer(route, &state.cfg, 0)["usage"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_http_worker_refuses_publisher_restarts_after_shutdown_and_abort() {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let wait_live = async |name: String| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(found) = engine::fleet_engines()
+                        .into_iter()
+                        .find(|e| e.name() == name && e.is_live())
+                    {
+                        return found;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("HTTP worker engine joins fleet")
+        };
+
+        for abort in [false, true] {
+            let http_port = crate::kv_zmq::alloc_non_ephemeral_port(1);
+            let listener = TcpListener::bind(("127.0.0.1", http_port))
+                .await
+                .expect("bind http");
+            let cfg = Arc::new(Config {
+                realistic: true,
+                http_base_port: http_port,
+                http_count: 1,
+                ..Config::default()
+            });
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker = tokio::spawn(serve_with_listener_until(
+                Arc::clone(&cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let worker_name = format!("http:{http_port}");
+            let old = wait_live(worker_name.clone()).await;
+
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort}: {body}");
+            assert_eq!(old.fault_status().generation, 1);
+
+            let want_gen;
+            if abort {
+                want_gen = 1;
+                worker.abort();
+                let err = tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("aborted worker completes")
+                    .expect_err("worker was cancelled");
+                assert!(err.is_cancelled());
+            } else {
+                // Graceful shutdown keeps the engine live until in-flight HTTP requests finish.
+                old.pause();
+                let in_flight_http = http.clone();
+                let req_url = format!("http://127.0.0.1:{http_port}/v1/chat/completions");
+                #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+                let in_flight = tokio::spawn(async move {
+                    let resp = in_flight_http
+                        .post(req_url)
+                        .json(&json!({
+                            "model": "mock-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 2,
+                            "stream": true,
+                        }))
+                        .send()
+                        .await
+                        .expect("in-flight response");
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    resp.text().await.expect("stream body")
+                });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while old.in_flight() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("request reaches engine");
+                let _ = stop.send(());
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+                        .await
+                        .is_ok()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("listener closes on graceful shutdown");
+                assert!(old.is_live(), "live while request is in flight");
+                let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+                assert_eq!(status, 200, "live during drain: {body}");
+                want_gen = 2;
+                assert_eq!(old.fault_status().generation, want_gen);
+                old.resume();
+                let body = tokio::time::timeout(Duration::from_secs(5), in_flight)
+                    .await
+                    .expect("in-flight finishes")
+                    .expect("in-flight join");
+                assert!(body.contains("[DONE]"), "{body}");
+                tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("worker stops")
+                    .expect("worker join ok");
+            }
+
+            assert!(!old.is_live(), "abort={abort}: {worker_name} must retire");
+            let err = old
+                .restart_publisher()
+                .await
+                .expect_err("retired HTTP worker must refuse restart");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 503, "abort={abort}: {why}");
+            assert!(why.contains(&format!("{worker_name}: ")), "{why}");
+            assert_eq!(old.fault_status().generation, want_gen);
+
+            let listener2 = TcpListener::bind(("127.0.0.1", http_port))
+                .await
+                .expect("rebind http replacement");
+            let (stop2, stopped2) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker2 = tokio::spawn(serve_with_listener_until(cfg, listener2, async move {
+                let _ = stopped2.await;
+            }));
+            let live = wait_live(worker_name.clone()).await;
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort} replacement: {body}");
+            let parsed: Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(parsed["workers"].as_array().expect("workers").len(), 1);
+            assert_eq!(live.fault_status().generation, 1);
+            assert_eq!(old.fault_status().generation, want_gen);
+
+            let _ = stop2.send(());
+            tokio::time::timeout(Duration::from_secs(5), worker2)
+                .await
+                .expect("replacement stops")
+                .expect("replacement join ok");
+            assert!(!live.is_live());
+        }
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
+    }
+
+    #[tokio::test]
+    async fn a_draining_http_worker_cannot_hide_a_stopped_same_port_replacement_and_resume_unblocks_drain(
+    ) {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let http_port = crate::kv_zmq::alloc_non_ephemeral_port(1);
+        let listener1 = TcpListener::bind(("127.0.0.1", http_port))
+            .await
+            .expect("bind h1");
+        let worker_name = format!("http:{http_port}");
+        let cfg = Arc::new(Config {
+            realistic: true,
+            http_base_port: http_port,
+            http_count: 1,
+            ..Config::default()
+        });
+        let (stop1, stopped1) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let task1 = tokio::spawn(serve_with_listener_until(
+            Arc::clone(&cfg),
+            listener1,
+            async move {
+                let _ = stopped1.await;
+            },
+        ));
+        let h1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(e) = engine::fleet_engines()
+                    .into_iter()
+                    .find(|e| e.name() == worker_name && e.is_live())
+                {
+                    return e;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("h1 registers");
+
+        assert_eq!(post(&format!("fault/{worker_name}/pause")).await.0, 200);
+        assert!(h1.fault_status().paused);
+
+        let in_flight_http = http.clone();
+        let req_url = format!("http://127.0.0.1:{http_port}/v1/chat/completions");
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let in_flight = tokio::spawn(async move {
+            let resp = in_flight_http
+                .post(req_url)
+                .json(&json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 4,
+                    "stream": true,
+                }))
+                .send()
+                .await
+                .expect("in-flight response");
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.text().await.expect("stream body")
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h1.in_flight() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("request reaches h1");
+
+        let _ = stop1.send(());
+        let listener2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", http_port)).await {
+                    return l;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("h1 drops listener before drain ends");
+        assert!(h1.is_live() && !task1.is_finished());
+
+        let (stop2, stopped2) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let task2 = tokio::spawn(serve_with_listener_until(
+            Arc::clone(&cfg),
+            listener2,
+            async move {
+                let _ = stopped2.await;
+            },
+        ));
+        let h2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let found: Vec<Engine> = engine::fleet_engines()
+                    .into_iter()
+                    .filter(|e| e.name() == worker_name && e.is_live())
+                    .collect();
+                if found.len() == 2 {
+                    return found.into_iter().last().expect("h2");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("h2 registers");
+        let _ = stop2.send(());
+        tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("h2 stops")
+            .expect("join h2");
+        assert!(!h2.is_live() && h1.is_live());
+
+        let (s_one, why_one) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(s_one, 503, "{why_one}");
+        assert!(why_one.contains(&format!("{worker_name}: ")), "{why_one}");
+        assert_eq!(h1.fault_status().generation, 0);
+
+        let (s_all, all_body) = get("fault/all").await;
+        assert_eq!(s_all, 200, "{all_body}");
+        let all_json: Value = serde_json::from_str(&all_body).expect("json");
+        let rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"] == worker_name)
+            .collect();
+        assert_eq!(rows.len(), 1, "{all_body}");
+        assert_eq!(
+            rows[0]["paused"], false,
+            "fault/all must select stopped h2, not paused draining h1: {all_body}"
+        );
+
+        let (s_res, res_body) = post(&format!("fault/{worker_name}/resume")).await;
+        assert_eq!(s_res, 200, "{res_body}");
+        let body = tokio::time::timeout(Duration::from_secs(5), in_flight)
+            .await
+            .expect("draining HTTP stream finishes after resume")
+            .expect("in-flight join");
+        let chunks = sse_chunks(&body);
+        assert_eq!(
+            chunks.len(),
+            6,
+            "role + 4 tokens + finish chunk: {chunks:?}"
+        );
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(chunks[5]["choices"][0]["finish_reason"], "length");
+        tokio::time::timeout(Duration::from_secs(5), task1)
+            .await
+            .expect("h1 finishes drain")
+            .expect("join h1");
+        assert!(!h1.is_live());
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
     }
 }

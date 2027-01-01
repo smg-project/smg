@@ -46,13 +46,18 @@ fn names(own: &str, (name, value): (&String, &Value)) -> bool {
     value.is_null() || (own == name && (place == "any" || plain(place, value)))
 }
 
+fn is_data_image_url(url: &str) -> bool {
+    const PREFIX: &[u8] = b"data:image";
+    url.as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
 fn plain(place: &str, value: &Value) -> bool {
     match value {
         _ if place == "off" => *value == false,
         // The server decodes it; any other URL it would fetch once more.
-        _ if place == "held" => value
-            .as_str()
-            .is_some_and(|url| url.starts_with("data:image")),
+        _ if place == "held" => value.as_str().is_some_and(is_data_image_url),
         _ if place.contains('|') => place.split('|').skip(1).any(|own| *value == own),
         Value::Array(items) => items.iter().all(|item| plain(place, item)),
         Value::Object(fields) => PLAIN.split(';').any(|row| {
@@ -69,5 +74,76 @@ pub(crate) fn judged(request: &impl Serialize) -> SecondSend {
     match serde_json::to_value(request) {
         Ok(body) if plain("request", &body) => SecondSend::Harmless,
         _ => SecondSend::Unjudged,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn data_image_held_url_is_ascii_case_insensitive() {
+        for url in [
+            "data:image/png;base64,AA==",
+            "DATA:IMAGE/png;base64,AA==",
+            "Data:Image/jpeg;base64,AA==",
+            "DATA:image/gif;base64,AA==",
+            "data:IMAGE/webp;base64,AA==",
+            "DATA:IMAGE",
+        ] {
+            assert!(plain("held", &json!(url)), "expected held for {url:?}");
+            let chat_req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [{ "type": "image_url", "image_url": { "url": url } }]
+                }]
+            });
+            assert_eq!(judged(&chat_req), SecondSend::Harmless, "chat {url:?}");
+            let messages_req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [{ "type": "image", "source": { "type": "url", "url": url } }]
+                }]
+            });
+            assert_eq!(
+                judged(&messages_req),
+                SecondSend::Harmless,
+                "messages {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_data_image_short_and_utf8_urls_stay_unjudged() {
+        for url in [
+            "",
+            "data",
+            "data:",
+            "DATA:imag",
+            "data:imag\u{e9}",
+            "dat\u{e9}:image/png;base64,AA==",
+            "\u{1F600}\u{1F600}\u{1F600}",
+            "https://example.com/a.png",
+            "HTTP://example.com/a.png",
+            "data:text/plain,hi",
+            "DATA:TEXT/PLAIN,hi",
+            "data:application/pdf;base64,AA==",
+        ] {
+            assert!(!plain("held", &json!(url)), "expected rejected for {url:?}");
+            let chat_req = json!({
+                "model": "m",
+                "messages": [{
+                    "role": "user",
+                    "content": [{ "type": "image_url", "image_url": { "url": url } }]
+                }]
+            });
+            assert_eq!(judged(&chat_req), SecondSend::Unjudged, "{url:?}");
+        }
+        assert!(!plain("held", &json!(123)));
+        assert!(!plain("held", &json!(true)));
     }
 }

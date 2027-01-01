@@ -1,5 +1,7 @@
 use super::*;
 
+mod bounded_deserialize;
+
 #[test]
 fn test_snapshot_round_trip() {
     let snapshot = TreeSnapshot {

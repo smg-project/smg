@@ -356,6 +356,7 @@ async fn serve_on(
         .zip(kv_bounds)
         .map(|(r, kv)| (r.engine.clone(), kv));
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
+    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(Some(r.engine.clone()))));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -489,6 +490,7 @@ async fn serve_on(
         () = &mut server => {}
         () = sides => server.await,
     }
+    drop(retire);
     kv_guard.stop().await;
 }
 
@@ -544,7 +546,7 @@ impl Rank {
         }
         let size = Self::reported(cfg);
         let engine = cfg.engine_for(worker);
-        (0..size)
+        let ranks: Vec<Rank> = (0..size)
             .map(|rank| {
                 let mut params = engine.clone();
                 params.dp_rank = i32::try_from(rank).unwrap_or(i32::MAX);
@@ -554,12 +556,14 @@ impl Rank {
                     worker.to_string()
                 };
                 Rank {
-                    engine: Engine::spawn_named(params, name, true),
+                    engine: Engine::spawn_named(params, name, false),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     in_flight: Arc::new(AtomicUsize::new(0)),
                 }
             })
-            .collect()
+            .collect();
+        Engine::register_group(ranks.iter().map(|r| &r.engine));
+        ranks
     }
 }
 
@@ -1261,7 +1265,7 @@ impl MockScheduler {
             let rank = &self.ranks[rank];
             let engine = &rank.engine;
             let injected = engine.inject();
-            if let Some(fault) = injected {
+            if let Some(fault) = &injected {
                 if !fault.stall.is_zero() {
                     tokio::time::sleep(fault.stall).await;
                 }
@@ -3333,6 +3337,715 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_grpc_worker_refuses_publisher_restarts_after_shutdown_and_abort() {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let wait_live_ranks = async |prefix: String| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let found: Vec<Engine> = engine::fleet_engines()
+                        .into_iter()
+                        .filter(|e| e.name().starts_with(&prefix) && e.is_live())
+                        .collect();
+                    if found.len() == 2 {
+                        return found;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both gRPC rank engines join fleet")
+        };
+
+        for abort in [false, true] {
+            let base = kv_zmq::alloc_non_ephemeral_port(5);
+            let (grpc_port, pub_base, replay_base) = (base, base + 1, base + 3);
+            let listener = TcpListener::bind(("127.0.0.1", grpc_port))
+                .await
+                .expect("bind grpc");
+            let cfg = Arc::new(Config {
+                realistic: true,
+                grpc_base_port: grpc_port,
+                grpc_count: 1,
+                grpc_dp_size: 2,
+                kv_events_zmq_base_port: Some(pub_base),
+                kv_events_zmq_replay_base_port: Some(replay_base),
+                ..Config::default()
+            });
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker = tokio::spawn(serve_with_listener_until(
+                Arc::clone(&cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let worker_name = format!("grpc:{grpc_port}");
+            let ranks = wait_live_ranks(format!("{worker_name}:r")).await;
+
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort}: {body}");
+            assert!(ranks.iter().all(|r| r.fault_status().generation == 1));
+
+            if abort {
+                worker.abort();
+                let err = tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("aborted worker completes")
+                    .expect_err("worker was cancelled");
+                assert!(err.is_cancelled());
+            } else {
+                let _ = stop.send(());
+                tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("worker stops")
+                    .expect("worker join ok");
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let all_free = (pub_base..pub_base + 4)
+                        .all(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                    if all_free {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("publisher ports freed");
+
+            for rank in &ranks {
+                assert!(
+                    !rank.is_live(),
+                    "abort={abort}: {} must retire",
+                    rank.name()
+                );
+                let err = rank
+                    .restart_publisher()
+                    .await
+                    .expect_err("retired gRPC rank must refuse restart");
+                assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            }
+            let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 503, "abort={abort}: {why}");
+            assert!(why.contains(&format!("{worker_name}:r0: ")), "{why}");
+            assert!(why.contains(&format!("{worker_name}:r1: ")), "{why}");
+            assert!(ranks.iter().all(|r| r.fault_status().generation == 1));
+
+            let listener2 = TcpListener::bind(("127.0.0.1", grpc_port))
+                .await
+                .expect("rebind grpc replacement");
+            let (stop2, stopped2) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker2 = tokio::spawn(serve_with_listener_until(cfg, listener2, async move {
+                let _ = stopped2.await;
+            }));
+            let live_ranks = wait_live_ranks(format!("{worker_name}:r")).await;
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort} replacement: {body}");
+            let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(parsed["workers"].as_array().expect("workers").len(), 2);
+            assert!(live_ranks.iter().all(|r| r.fault_status().generation == 1));
+            assert!(ranks.iter().all(|r| r.fault_status().generation == 1));
+
+            let _ = stop2.send(());
+            tokio::time::timeout(Duration::from_secs(5), worker2)
+                .await
+                .expect("replacement stops")
+                .expect("replacement join ok");
+            assert!(live_ranks.iter().all(|r| !r.is_live()));
+        }
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
+    }
+
+    #[tokio::test]
+    async fn rebinding_a_grpc_worker_with_a_different_dp_width_replaces_old_ranks() {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let base = kv_zmq::alloc_non_ephemeral_port(5);
+        let (grpc_port, pub_base, replay_base) = (base, base + 1, base + 3);
+        let worker_name = format!("grpc:{grpc_port}");
+        let matches_worker = |name: &str| {
+            name.strip_prefix(&worker_name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(":r"))
+        };
+        let wait_ports_free = async || {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !(pub_base..pub_base + 4)
+                    .all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("publisher ports freed");
+        };
+        let spawn_grpc = async |dp_size: u16| {
+            let listener = TcpListener::bind(("127.0.0.1", grpc_port))
+                .await
+                .expect("bind grpc");
+            let cfg = Arc::new(Config {
+                realistic: true,
+                grpc_base_port: grpc_port,
+                grpc_count: 1,
+                grpc_dp_size: dp_size,
+                kv_events_zmq_base_port: Some(pub_base),
+                kv_events_zmq_replay_base_port: Some(replay_base),
+                ..Config::default()
+            });
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let task = tokio::spawn(serve_with_listener_until(cfg, listener, async move {
+                let _ = stopped.await;
+            }));
+            let expected = usize::from(dp_size);
+            let live: Vec<Engine> = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let found: Vec<Engine> = engine::fleet_engines()
+                        .into_iter()
+                        .filter(|e| matches_worker(e.name()) && e.is_live())
+                        .collect();
+                    if found.len() == expected {
+                        return found;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("gRPC ranks join fleet");
+            (stop, task, live)
+        };
+
+        // 1. Start 2-rank gRPC worker, shut it down, verify 503 names both ranks.
+        let (stop1, task1, old_ranks) = spawn_grpc(2).await;
+        assert_eq!(
+            post(&format!("fault/{worker_name}/restart-publisher"))
+                .await
+                .0,
+            200
+        );
+        let _ = stop1.send(());
+        tokio::time::timeout(Duration::from_secs(5), task1)
+            .await
+            .expect("2-rank stops")
+            .expect("join 2-rank");
+        wait_ports_free().await;
+        assert!(old_ranks.iter().all(|r| !r.is_live()));
+        let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.contains(&format!("{worker_name}:r0: ")), "{why}");
+        assert!(why.contains(&format!("{worker_name}:r1: ")), "{why}");
+
+        // 2. Rebind as 1-rank on the same port: worker restart 200, old :r0 is 404, /fault/all lists only grpc:P.
+        let (stop2, task2, single_vec) = spawn_grpc(1).await;
+        let single = &single_vec[0];
+        let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 200, "{body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let workers = parsed["workers"].as_array().expect("workers");
+        assert_eq!(workers.len(), 1, "{body}");
+        assert_eq!(workers[0]["worker"], worker_name);
+        assert_eq!(single.fault_status().generation, 1);
+        let (status, all_get) = get("fault/all").await;
+        assert_eq!(status, 200, "{all_get}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_get).expect("json");
+        let port_rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"].as_str().is_some_and(matches_worker))
+            .collect();
+        assert_eq!(port_rows.len(), 1, "{all_get}");
+        assert_eq!(port_rows[0]["worker"], worker_name);
+        assert_eq!(
+            post(&format!("fault/{worker_name}:r0/restart-publisher"))
+                .await
+                .0,
+            404
+        );
+
+        // 3. Shut down 1-rank (503 names only grpc:P), rebind as 2-rank (200).
+        let _ = stop2.send(());
+        tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("1-rank stops")
+            .expect("join 1-rank");
+        wait_ports_free().await;
+        let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.contains(&format!("{worker_name}: ")), "{why}");
+        assert!(!why.contains(&format!("{worker_name}:r0: ")), "{why}");
+
+        let (stop3, task3, new_ranks) = spawn_grpc(2).await;
+        let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json")["workers"]
+                .as_array()
+                .expect("workers")
+                .len(),
+            2
+        );
+        assert!(new_ranks.iter().all(|r| r.fault_status().generation == 1));
+
+        // 4. Stopping one rank within the active 2-rank group STILL returns 503.
+        new_ranks[0].stop_for_test();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while new_ranks[0].is_live() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rank 0 stops");
+        let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.contains(&format!("{worker_name}:r0: ")), "{why}");
+        assert!(!why.contains(&format!("{worker_name}:r1: ")), "{why}");
+        assert!(!why.contains(&format!("{worker_name}: restart")), "{why}");
+        assert_eq!(new_ranks[1].fault_status().generation, 2);
+
+        let _ = stop3.send(());
+        tokio::time::timeout(Duration::from_secs(5), task3)
+            .await
+            .expect("2-rank replacement stops")
+            .expect("join 2-rank replacement");
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
+    }
+
+    #[tokio::test]
+    async fn a_draining_grpc_worker_cannot_hide_a_stopped_same_port_replacement_and_resume_unblocks_drain(
+    ) {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("admin addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind g1");
+        let port = listener1.local_addr().expect("g1 addr").port();
+        let worker_name = format!("grpc:{port}");
+        let cfg = Arc::new(Config {
+            realistic: true,
+            grpc_base_port: port,
+            grpc_count: 1,
+            grpc_dp_size: 1,
+            ..Config::default()
+        });
+        let (stop1, stopped1) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let task1 = tokio::spawn(serve_with_listener_until(
+            Arc::clone(&cfg),
+            listener1,
+            async move {
+                let _ = stopped1.await;
+            },
+        ));
+        let g1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(e) = engine::fleet_engines()
+                    .into_iter()
+                    .find(|e| e.name() == worker_name && e.is_live())
+                {
+                    return e;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("g1 registers");
+
+        let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))
+            .expect("uri")
+            .connect()
+            .await
+            .expect("connect g1");
+        let mut client = TokenSpeedSchedulerClient::new(channel);
+        let mut stream = client
+            .generate(ts::GenerateRequest {
+                request_id: "draining-req".to_string(),
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids: vec![1, 2, 3, 4],
+                    ..Default::default()
+                }),
+                sampling_params: Some(ts::SamplingParams {
+                    max_new_tokens: Some(40),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("start streaming generate")
+            .into_inner();
+        fn record_frame(
+            frame: ts::GenerateResponse,
+            chunk_tokens: &mut usize,
+            completes: &mut Vec<(String, u32, usize)>,
+        ) {
+            match frame.response {
+                Some(ts::generate_response::Response::Chunk(chunk)) => {
+                    assert!(completes.is_empty(), "chunk after complete: {chunk:?}");
+                    *chunk_tokens += chunk.token_ids.len();
+                }
+                Some(ts::generate_response::Response::Complete(complete)) => {
+                    completes.push((
+                        complete.finish_reason,
+                        complete.completion_tokens,
+                        complete.output_ids.len(),
+                    ));
+                }
+                other => panic!("unexpected generate frame: {other:?}"),
+            }
+        }
+        let mut chunk_tokens = 0usize;
+        let mut completes = Vec::new();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("first chunk")
+            .expect("stream ok")
+            .expect("first frame before pause");
+        record_frame(first, &mut chunk_tokens, &mut completes);
+        assert!(
+            chunk_tokens > 0 && completes.is_empty(),
+            "paused mid-stream"
+        );
+        assert_eq!(post(&format!("fault/{worker_name}/pause")).await.0, 200);
+        assert!(g1.fault_status().paused);
+
+        let _ = stop1.send(());
+        let listener2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+                    return l;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("g1 drops listener before drain ends");
+        assert!(g1.is_live() && !task1.is_finished());
+
+        let (stop2, stopped2) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let task2 = tokio::spawn(serve_with_listener_until(
+            Arc::clone(&cfg),
+            listener2,
+            async move {
+                let _ = stopped2.await;
+            },
+        ));
+        let g2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let found: Vec<Engine> = engine::fleet_engines()
+                    .into_iter()
+                    .filter(|e| e.name() == worker_name && e.is_live())
+                    .collect();
+                if found.len() == 2 {
+                    return found.into_iter().last().expect("g2");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("g2 registers");
+        let _ = stop2.send(());
+        tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("g2 stops")
+            .expect("join g2");
+        assert!(!g2.is_live() && g1.is_live());
+
+        let (s_one, why_one) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(s_one, 503, "{why_one}");
+        assert!(why_one.contains(&format!("{worker_name}: ")), "{why_one}");
+        assert_eq!(g1.fault_status().generation, 0);
+
+        let (s_all, all_body) = get("fault/all").await;
+        assert_eq!(s_all, 200, "{all_body}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_body).expect("json");
+        let rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"] == worker_name)
+            .collect();
+        assert_eq!(rows.len(), 1, "{all_body}");
+        assert_eq!(
+            rows[0]["paused"], false,
+            "fault/all must select stopped g2, not paused draining g1: {all_body}"
+        );
+
+        let (s_res, res_body) = post(&format!("fault/{worker_name}/resume")).await;
+        assert_eq!(s_res, 200, "{res_body}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = stream.message().await.expect("draining chunk") {
+                record_frame(frame, &mut chunk_tokens, &mut completes);
+            }
+        })
+        .await
+        .expect("draining stream finishes after resume");
+        assert_eq!(chunk_tokens, 40, "all 40 streamed tokens must arrive");
+        assert_eq!(
+            completes,
+            vec![("length".to_string(), 40, 40)],
+            "exactly one terminal Complete with finish_reason=length and 40 tokens before EOF"
+        );
+        tokio::time::timeout(Duration::from_secs(5), task1)
+            .await
+            .expect("g1 finishes drain")
+            .expect("join g1");
+        assert!(!g1.is_live());
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dp_group_registers_all_ranks_atomically_under_one_group() {
+        use std::{
+            collections::BTreeMap,
+            sync::{
+                atomic::{AtomicBool, AtomicU64, Ordering},
+                mpsc as std_mpsc,
+            },
+        };
+
+        const MAX_STALLED_SCANS: usize = 50_000;
+        type ReaderOutcome = (Option<(u64, usize, usize)>, usize);
+        struct ReaderGuard {
+            done: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<ReaderOutcome>>,
+        }
+        impl ReaderGuard {
+            fn finish(mut self) -> ReaderOutcome {
+                self.done.store(true, Ordering::Release);
+                self.handle
+                    .take()
+                    .expect("reader running")
+                    .join()
+                    .expect("reader thread")
+            }
+        }
+        impl Drop for ReaderGuard {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let cfg = Config {
+            realistic: true,
+            grpc_dp_size: 2,
+            ..Config::default()
+        };
+        let w = "grpc:dp-atomic-group";
+        let g1 = Rank::spawn_all(&cfg, w);
+        assert_eq!(g1.len(), 2);
+        let group_of = |r: &Rank| engine::locked(r.engine.controls()).group;
+        let id1 = group_of(&g1[0]);
+        assert!(id1 > 0 && group_of(&g1[1]) == id1);
+        let g2 = Rank::spawn_all(&cfg, w);
+        assert_eq!(g2.len(), 2);
+        let id2 = group_of(&g2[0]);
+        assert!(id2 > id1 && group_of(&g2[1]) == id2);
+        for r in g1.iter().chain(g2.iter()) {
+            r.engine.retire_from_oracle();
+        }
+
+        let race = "grpc:dp-atomic-race";
+        let r0 = format!("{race}:r0");
+        let r1 = format!("{race}:r1");
+        let initial = Rank::spawn_all(&cfg, race);
+        assert_eq!(initial.len(), 2);
+        let initial_group = group_of(&initial[0]);
+        assert_eq!(group_of(&initial[1]), initial_group);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let want = Arc::new(AtomicU64::new(0));
+        let (seen_tx, seen_rx) = std_mpsc::channel::<Result<u64, u64>>();
+        let (t_done, t_want, t_r0, t_r1) =
+            (Arc::clone(&done), Arc::clone(&want), r0.clone(), r1.clone());
+        let reader = ReaderGuard {
+            done: Arc::clone(&done),
+            handle: Some(std::thread::spawn(move || {
+                let mut partial = None;
+                let mut last_sent = 0u64;
+                let mut replacement_scans = 0usize;
+                let mut stalled = 0usize;
+                while !t_done.load(Ordering::Acquire) {
+                    let mut groups: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+                    for e in engine::fleet_engines() {
+                        let name = e.name();
+                        if name == t_r0 || name == t_r1 {
+                            let g = engine::locked(e.controls()).group;
+                            let counts = groups.entry(g).or_default();
+                            if name == t_r0 {
+                                counts.0 += 1;
+                            } else {
+                                counts.1 += 1;
+                            }
+                        }
+                    }
+                    let newest = groups.keys().next_back().copied().unwrap_or(0);
+                    for (&g, &(c0, c1)) in &groups {
+                        if (c0, c1) != (1, 1) && partial.is_none() {
+                            partial = Some((g, c0, c1));
+                        }
+                    }
+                    if newest > initial_group {
+                        replacement_scans += 1;
+                    }
+                    if newest > last_sent {
+                        last_sent = newest;
+                        let _ = seen_tx.send(Ok(newest));
+                    }
+                    let wanted = t_want.load(Ordering::Acquire);
+                    if wanted > 0 && newest < wanted {
+                        stalled += 1;
+                        if stalled >= MAX_STALLED_SCANS {
+                            let _ = seen_tx.send(Err(newest));
+                            break;
+                        }
+                    } else {
+                        stalled = 0;
+                    }
+                }
+                (partial, replacement_scans)
+            })),
+        };
+
+        let mut last_obs = 0u64;
+        let mut wait_seen = |target: u64| -> u64 {
+            if last_obs >= target {
+                return last_obs;
+            }
+            want.store(target, Ordering::Release);
+            loop {
+                match seen_rx.recv() {
+                    Ok(Ok(seen)) => {
+                        last_obs = seen;
+                        if seen >= target {
+                            want.store(0, Ordering::Release);
+                            return seen;
+                        }
+                    }
+                    Ok(Err(newest)) => {
+                        panic!(
+                            "reader did not observe target group {target} in fleet after {MAX_STALLED_SCANS} scans (newest={newest})"
+                        );
+                    }
+                    Err(_) => {
+                        panic!("reader thread exited before observing target group {target}");
+                    }
+                }
+            }
+        };
+
+        assert_eq!(wait_seen(initial_group), initial_group);
+        let mut prev = initial;
+        for i in 0..64 {
+            let next = Rank::spawn_all(&cfg, race);
+            let next_group = group_of(&next[0]);
+            assert_eq!(next_group, group_of(&next[1]));
+            assert!(next_group > group_of(&prev[0]));
+            if i == 0 {
+                assert!(wait_seen(next_group) >= next_group);
+            }
+            for r in &prev {
+                r.engine.retire_from_oracle();
+            }
+            prev = next;
+        }
+        let final_group = group_of(&prev[0]);
+        let final_seen = wait_seen(final_group);
+        let (partial, replacement_scans) = reader.finish();
+        assert_eq!(partial, None, "partial DP group observed in fleet snapshot");
+        assert_eq!(final_seen, final_group);
+        assert!(final_seen > initial_group);
+        assert!(
+            replacement_scans > 0,
+            "reader must observe replacement groups"
+        );
+        for r in &prev {
+            r.engine.retire_from_oracle();
+        }
+    }
+
+    #[tokio::test]
     async fn serve_on_prebinds_and_serves_kv_replay_on_valid_ports() {
         use zeromq::{
             prelude::{Socket, SocketRecv, SocketSend},
@@ -4457,13 +5170,17 @@ mod tests {
     #[tokio::test]
     async fn the_first_cut_ends_a_fanned_out_request_before_the_next_choice_is_read() {
         let (service, _stop) = scheduler_with_ranks(1, 65_113);
-        service.ranks[0].engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: Some(1),
-            finish_error: true,
-            scope: FaultScope::Requests(1),
-        }));
+        service.ranks[0]
+            .engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: Some(1),
+                finish_error: true,
+                error: None,
+                scope: FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut request = generate_request("two-choices-cut", None, 4);
         request.stream = false;
         request.sampling_params = Some(ts::SamplingParams {
@@ -4498,6 +5215,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_armed_finish_error_with_no_cutoff_cuts_before_the_first_token() {
+        let (service, _stop) = scheduler_with_ranks(1, 65_118);
+        let engine = &service.ranks[0].engine;
+        let fault = RequestFault {
+            status: 0,
+            stall: Duration::ZERO,
+            after_tokens: None,
+            finish_error: true,
+            error: None,
+            scope: FaultScope::Requests(1),
+        };
+        engine.fault_fail(Some(fault)).expect("armed");
+        let request = generate_request("no-cutoff", None, 4);
+        let mut stream = service
+            .generate(Request::new(request))
+            .await
+            .expect("accepted")
+            .into_inner();
+        let frame = stream.next().await.expect("a frame").expect("a frame");
+        match frame.response {
+            Some(ts::generate_response::Response::Complete(complete)) => {
+                assert_eq!(complete.finish_reason, "error");
+            }
+            other => panic!("the cut comes before any token, got {other:?}"),
+        }
+        assert_eq!(engine.fault_status().cut_total, 1);
+    }
+
+    #[tokio::test]
     async fn an_armed_finish_error_ends_an_aborted_prefill_prompt_with_error() {
         let (service, _stop) = MockScheduler::for_tests(
             Config {
@@ -4514,13 +5260,16 @@ mod tests {
         );
         let engine = &service.ranks[0].engine;
         engine.pause();
-        engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: Some(1),
-            finish_error: true,
-            scope: FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: Some(1),
+                finish_error: true,
+                error: None,
+                scope: FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut request = generate_request("aborted-prompt-side", None, 4);
         request.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
             bootstrap_host: "127.0.0.1".to_string(),
@@ -4603,7 +5352,7 @@ mod tests {
 
     async fn fence(e: &Engine) {
         let n = e.fault_status().restarts;
-        e.restart_publisher().await;
+        e.restart_publisher().await.expect("restart applied");
         assert!(e.fault_status().restarts > n);
     }
 
@@ -4782,8 +5531,10 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error,
+                error: None,
                 scope: FaultScope::Requests(1),
-            }));
+            }))
+            .expect("arm cut fault");
             let mut cut = open_ts(&svc, "cut-req", 4096, n, true).await;
             let probe = open_ts(&svc, "probe", 1, 1, false).await;
             assert_eq!(finish_reason_of(probe).await, "length");
@@ -5799,7 +6550,7 @@ mod tests {
             let loads = answer.into_inner().loads;
             loads.iter().map(|load| load.dp_rank).collect()
         };
-        service.ranks[1].engine.fault_load_fail(501);
+        service.ranks[1].engine.fault_load_fail(501).expect("armed");
         assert_eq!(
             ranks(poll(None).await.expect("rank 0 reports")),
             vec![0],
@@ -5807,11 +6558,11 @@ mod tests {
         );
         let refused = poll(Some(1)).await.expect_err("no row is left");
         assert_eq!(refused.code(), Code::Unimplemented);
-        service.ranks[1].engine.fault_load_fail(422);
+        service.ranks[1].engine.fault_load_fail(422).expect("armed");
         let refused = poll(Some(1)).await.expect_err("no row is left");
         assert_eq!(refused.code(), Code::FailedPrecondition);
         assert!(!smg_grpc_client::is_constraint_failure(&refused));
-        service.ranks[1].engine.fault_load_fail(0);
+        service.ranks[1].engine.fault_load_fail(0).expect("cleared");
         assert_eq!(ranks(poll(None).await.expect("both report")), vec![0, 1]);
     }
 
@@ -6662,13 +7413,17 @@ mod tests {
     #[tokio::test]
     async fn an_n_above_the_gateways_bound_is_refused_before_the_fault_hook() {
         let (service, _stop) = scheduler_with_ranks(1, 65_114);
-        service.ranks[0].engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            scope: FaultScope::Requests(1),
-        }));
+        service.ranks[0]
+            .engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                error: None,
+                scope: FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut request = generate_request("too-many-choices", None, 2);
         request.sampling_params = Some(ts::SamplingParams {
             max_new_tokens: Some(2),
@@ -7154,7 +7909,11 @@ mod tests {
         let r0_inc = r0_before.publisher_incarnation;
         assert_ne!(r0_inc, 0);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
         run_on("dp-inc-r0-b", 0, 300).await;
         let r0_after = next_kv(&mut live, 0).await;
         assert_eq!(
@@ -7178,14 +7937,22 @@ mod tests {
             .expect("unaffected rank 0 incarnation must still be accepted");
         drop(still_valid);
 
-        service.ranks[0].engine.restart_publisher().await;
+        service.ranks[0]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
         run_on("dp-inc-r0-c", 0, 500).await;
         let r0_restarted = next_kv(&mut live, 0).await;
         assert_ne!(r0_restarted.publisher_incarnation, 0);
         assert_ne!(r0_restarted.publisher_incarnation, r0_inc);
         assert_eq!(r0_restarted.sequence_number, 1);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
         run_on("dp-inc-r0-d", 0, 600).await;
         let r0_after_r1_restart = next_kv(&mut live, 0).await;
         assert_eq!(
@@ -7283,7 +8050,11 @@ mod tests {
         );
         drop(r1_pub);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
 
         let mut resumed = subscribe(r2_inc)
             .await
@@ -7429,7 +8200,11 @@ mod tests {
         assert_ne!(r2_inc, 0);
         drop(first);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
 
         let mut before_clear = subscribe(r2_inc)
             .await
