@@ -106,9 +106,8 @@ impl AutoAdmissionBound {
                 return;
             }
             let old = std::mem::replace(&mut s.applied, next);
-            let _ = self
-                .bucket
-                .set_bound(if next == 0 { self.fallback } else { next }, next == 0);
+            let cap = if next == 0 { self.fallback } else { next };
+            let _ = self.bucket.set_bound(cap, Some(next == 0));
             Metrics::set_admission_inflight_limit(next);
             (old, next, s.window_sum, s.gateways.get())
         };
@@ -207,7 +206,8 @@ impl AdmissionQueue {
 }
 
 /// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
-/// the bucket is empty; with no bucket configured or when bypassed beside a scheduler, requests pass through.
+/// the bucket is empty; with no bucket configured, or bypassed beside a scheduler with no rate
+/// limit, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,

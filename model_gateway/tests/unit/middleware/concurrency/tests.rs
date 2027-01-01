@@ -1073,6 +1073,48 @@ bindings:
                 .register(ready_window_worker("http://cw1:8000", Some(20)))
                 .expect("register classic worker");
             wait_for_tokens(classic_bucket, 18.0).await;
+
+            let mut rated_cfg = RouterConfig {
+                grand_central: true,
+                rate_limit_tokens_per_second: Some(1),
+                policy_spec: Some(
+                    Format::of(&path)
+                        .read(HOLDING_SMALL.as_bytes())
+                        .expect("parse holding spec"),
+                ),
+                ..RouterConfig::default()
+            };
+            rated_cfg.health_check.disable_health_check = true;
+            let rated_ctx = Arc::new(
+                AppContext::from_config(rated_cfg, 30, None, None)
+                    .await
+                    .expect("rated holding context"),
+            );
+            let rated_bucket = Arc::clone(rated_ctx.rate_limiter.as_ref().expect("rated limiter"));
+            assert!(rated_bucket.is_bypassed() && !rated_bucket.is_fully_bypassed());
+            let burst = rated_bucket.available_tokens();
+            assert!(rated_bucket.try_acquire(burst).is_ok());
+            let rated_state = Arc::new(AppState {
+                secret_sources: Default::default(),
+                secrets: None,
+                router: Arc::new(Gateway::new(rated_ctx.worker_registry.clone())),
+                probe_state: ProbeState::new(rated_ctx.inflight_tracker.clone()),
+                context: Arc::clone(&rated_ctx),
+                admission_queue: None,
+                gateway: None,
+                mesh_handler: None,
+                mesh_adapters: None,
+            });
+            let rated_resp = echo_app(rated_state)
+                .oneshot(echo_request(Body::from("over-rate")))
+                .await
+                .unwrap();
+            assert_eq!(
+                rated_resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "explicit rate limit must still apply in middleware while concurrency is bypassed"
+            );
+            rated_bucket.return_tokens_sync(burst);
         });
     });
 }

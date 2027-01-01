@@ -543,7 +543,7 @@ A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway refuses a `scheduler` beside its priority scheduler, at start and on a push.
-Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled while an active `scheduler` holds requests.
+Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled process-wide while any bound `scheduler` holds requests.
 With an explicit positive bound and no controller, it refuses the admission where written schedulers' caps reach that bound.
 Under a controller the cap is fleet-wide, so with an explicit positive bound each gateway keeps fewer held requests than that limit instead.
 

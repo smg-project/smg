@@ -351,14 +351,12 @@ impl TokenBucket {
 
     /// Move the standing-concurrency bound without losing in-flight tracking; widening wakes waiters.
     pub fn set_capacity(&self, new_capacity: usize) {
-        let _ = self.set_bound_inner(new_capacity, None);
+        let _ = self.set_bound(new_capacity, None);
     }
 
-    pub(crate) fn set_bound(&self, new_capacity: usize, bypassed: bool) -> bool {
-        self.set_bound_inner(new_capacity, Some(bypassed))
-    }
-
-    fn set_bound_inner(&self, new_capacity: usize, unbounded: Option<bool>) -> bool {
+    /// Move the bound and optionally toggle concurrency bypass. `Through` requests skip permits to
+    /// avoid a hot-path atomic, so bypass streams drain outside `inflight` after re-enable.
+    pub(crate) fn set_bound(&self, new_capacity: usize, unbounded: Option<bool>) -> bool {
         let next = new_capacity as f64;
         let mut wakes = Wakes::default();
         {

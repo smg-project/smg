@@ -632,12 +632,12 @@ They work with a hold like this:
 | The gateway's mechanism | With a hold |
 |---|---|
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
-| The request queue, `--queue-size` and `--queue-timeout-secs` | Bypassed under default `--max-concurrent-requests -1`; stays ahead of the hold with an explicit positive bound, excluding ticket wait time from its timeout. |
+| The request queue, `--queue-size` and `--queue-timeout-secs` | Bypassed under default `--max-concurrent-requests -1` unless `--rate-limit-tokens-per-second` is set; otherwise stays ahead of the hold, excluding ticket wait time from its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
 | The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
-Under default `--max-concurrent-requests -1`, the gateway disables its outer concurrency bound while an active `scheduler` holds requests.
+Under default `--max-concurrent-requests -1`, the gateway disables its outer concurrency bound process-wide while any bound `scheduler` holds requests.
 With an explicit positive `--max-concurrent-requests`, a gateway alone refuses a spec whose schedulers' caps reach that bound.
 Under a controller a scheduler's cap is fleet-wide, so no gateway refuses a spec by it.
 With an explicit positive bound there, each gateway keeps fewer held requests than that limit, refusing the next with 429 `policy_hold_full` and `Retry-After: 1`.

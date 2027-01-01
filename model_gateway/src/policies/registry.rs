@@ -43,6 +43,7 @@ use crate::{
     engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
+    middleware::TokenBucket,
     observability::{cache_trace, metrics::Metrics},
     routers::common::{
         copies::Copies,
@@ -234,7 +235,7 @@ impl TextNeeds {
 /// Registry for managing model-to-policy mappings.
 #[derive(Clone)]
 pub struct PolicyRegistry {
-    pub(crate) host: EngineHost,
+    host: EngineHost,
 
     model_policies: Arc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
 
@@ -307,7 +308,8 @@ pub struct EngineHost {
     /// nothing bounds them here: with that bound off, and with no
     /// controller; bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
     hold_room: Option<Arc<Semaphore>>,
-    pub(crate) outer_limiter: Option<Arc<crate::middleware::TokenBucket>>,
+    /// Outer concurrency limiter checked by `wait_place` to skip `hold_room` while bypassed.
+    outer_limiter: Option<Arc<TokenBucket>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -449,6 +451,11 @@ impl PolicyRegistry {
     #[must_use]
     pub fn with_pd_pairing_mode(mut self, mode: PdPairingMode) -> Self {
         self.host.pd_pairing_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_outer_limiter(mut self, limiter: Option<Arc<TokenBucket>>) -> Self {
+        self.host.outer_limiter = limiter;
         self
     }
 }

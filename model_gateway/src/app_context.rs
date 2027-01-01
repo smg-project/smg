@@ -1008,7 +1008,8 @@ impl AppContextBuilder {
                 return self;
             }
             Some(bound) if bypassed => {
-                info!("Admission bound disabled while policy spec scheduler holds requests");
+                let rps = config.rate_limit_tokens_per_second.filter(|&t| t > 0);
+                info!(?rps, burst = bound, "Standing admission bound disabled while policy spec scheduler holds requests (rate limit still applies when rps is Some)");
                 bound
             }
             Some(bound) if auto => {
@@ -1040,7 +1041,7 @@ impl AppContextBuilder {
             .unwrap_or(0);
         let bucket = Arc::new(TokenBucket::new(capacity, rate_limit_tokens as usize));
         if bypassed {
-            let _ = bucket.set_bound(capacity, true);
+            let _ = bucket.set_bound(capacity, Some(true));
         }
         if auto {
             self.auto_bound = Some(AutoAdmissionBound::new(Arc::clone(&bucket), capacity));
@@ -1069,9 +1070,8 @@ impl AppContextBuilder {
     }
 
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        let mut policies = PolicyRegistry::of_config(config);
-        policies.host.outer_limiter.clone_from(&self.rate_limiter);
-        self.policy_registry = Some(Arc::new(policies));
+        let p = PolicyRegistry::of_config(config).with_outer_limiter(self.rate_limiter.clone());
+        self.policy_registry = Some(Arc::new(p));
         self
     }
 
@@ -1378,19 +1378,19 @@ impl AppContextBuilder {
             policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
             let unstated = config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled;
-            let bypass = unstated
-                .then(|| self.rate_limiter.as_ref().map(Arc::downgrade))
-                .flatten();
-            let fallback = default_max_concurrent_requests();
+            let limiter = self.rate_limiter.as_ref().filter(|_| unstated);
+            let (bypass, fallback) = (
+                limiter.map(Arc::downgrade),
+                default_max_concurrent_requests(),
+            );
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 let holds = spec_holds_requests(&document);
                 policies.put_pushed(engine, &workers, document, spec)?;
-                if let Some(bucket) = bypass.as_ref().and_then(std::sync::Weak::upgrade) {
-                    if bucket.set_bound(fallback, holds) {
-                        let new = if holds { 0 } else { fallback };
-                        Metrics::set_admission_inflight_limit(new);
-                        info!(new, spec_holds = holds, "Admission bound updated");
-                    }
+                let bucket = bypass.as_ref().and_then(std::sync::Weak::upgrade);
+                if bucket.is_some_and(|b| b.set_bound(fallback, Some(holds))) {
+                    let new = if holds { 0 } else { fallback };
+                    Metrics::set_admission_inflight_limit(new);
+                    info!(new, spec_holds = holds, "Admission bound updated");
                 }
                 Ok(())
             });

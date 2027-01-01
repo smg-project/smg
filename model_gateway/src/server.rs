@@ -2457,12 +2457,11 @@ fn serve_listeners(
         );
     }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
-    if let Some(admission_limit) =
-        admission_limit.filter(|limit| !bypassed && max_connections > 0 && max_connections < *limit)
-    {
+    if max_connections > 0 && (bypassed || admission_limit.is_some_and(|l| max_connections < l)) {
         warn!(
             max_connections,
-            admission_limit,
+            admission_limit = (!bypassed).then_some(admission_limit).flatten(),
+            scheduler_bypass = bypassed,
             "The connection limit is below the admission limit: clients on HTTP/1, one request \
              per connection, are refused at the listener (a closed connection, no response) \
              before admission can queue or answer them"

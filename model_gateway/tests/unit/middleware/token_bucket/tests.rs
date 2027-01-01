@@ -699,10 +699,10 @@ async fn set_bound_bypasses_concurrency_wakes_waiters_and_preserves_rate_limit()
     assert!(w2.as_mut().poll(&mut cx).is_pending());
     assert_eq!(bucket.waiter_count(), 2);
 
-    assert!(bucket.set_bound(1, true));
+    assert!(bucket.set_bound(1, Some(true)));
     assert!(bucket.is_bypassed());
     assert!(bucket.is_fully_bypassed());
-    assert!(!bucket.set_bound(1, true));
+    assert!(!bucket.set_bound(1, Some(true)));
     assert!(w1.as_mut().poll(&mut cx).is_ready());
     assert!(w2.as_mut().poll(&mut cx).is_ready());
     assert_eq!(bucket.waiter_count(), 0);
@@ -710,7 +710,7 @@ async fn set_bound_bypasses_concurrency_wakes_waiters_and_preserves_rate_limit()
     bucket.return_tokens_sync(1.0);
     bucket.return_tokens_sync(1.0);
     bucket.return_tokens_sync(1.0);
-    assert!(bucket.set_bound(1, false));
+    assert!(bucket.set_bound(1, Some(false)));
     assert!(!bucket.is_bypassed());
     assert_eq!(bucket.available_tokens(), 1.0);
 
@@ -718,7 +718,7 @@ async fn set_bound_bypasses_concurrency_wakes_waiters_and_preserves_rate_limit()
     assert!(refilling.try_acquire(1.0).is_ok());
     let mut queued = Box::pin(refilling.acquire(1.0));
     assert!(queued.as_mut().poll(&mut cx).is_pending());
-    assert!(refilling.set_bound(1, true));
+    assert!(refilling.set_bound(1, Some(true)));
     assert!(refilling.is_bypassed());
     assert!(!refilling.is_fully_bypassed());
     tokio::time::advance(Duration::from_millis(100)).await;
@@ -730,7 +730,12 @@ async fn set_bound_bypasses_concurrency_wakes_waiters_and_preserves_rate_limit()
         refilling.try_acquire(1.0).is_err(),
         "explicit rate budget must still bind before the next refill"
     );
-    assert!(refilling.set_bound(1, false));
+    assert!(refilling.set_bound(1, Some(false)));
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(
+        refilling.try_acquire(1.0).is_err(),
+        "with the bypass off, the in-flight bound binds again despite refill budget"
+    );
     refilling.return_tokens_sync(1.0);
     refilling.return_tokens_sync(1.0);
 }
