@@ -33,8 +33,8 @@ use crate::{
                     decode_silence_response, dispatch_prefill_within,
                     first_prefill_response_within, is_prefill_silence, owe_decode_end,
                     pd_start_failure_response, prefill_silence_response, retire_pd_side,
-                    tell_prefill_failure, void_round, PdSides, PrefillBound, PrefillWait,
-                    Retirement, SideDispatch, StreamResult,
+                    tell_prefill_failure, void_round, PdSides, PrefillBound, PrefillSend,
+                    PrefillWait, Retirement, SideDispatch, StreamResult,
                 },
                 MovedDecode, RequestAgain, WorkerSelectionStage,
             },
@@ -62,7 +62,7 @@ use crate::{
 const DECODE_SIDE_SILENCE_MESSAGE: &str = "decode side produced nothing within";
 
 /// Only when decode pulls its prompt KV from prefill: with n>1 decode recomputes the prompt and
-/// needs the references, even where legacy Mooncake injects host and port.
+/// needs the references itself.
 fn apply_prefill_media_identity(
     decode_request: &mut ProtoGenerateRequest,
     handed_off: bool,
@@ -148,7 +148,7 @@ impl DecodeBound {
     }
 }
 
-/// `handed_off` alone is not enough: legacy Mooncake hands off a fan-out in name only.
+/// Only a relayed handoff lets decode pull prompt KV from prefill; otherwise decode prefills.
 fn worker_prefilling_before_decode(
     workers: &WorkerSelection,
     handed_off: bool,
@@ -587,16 +587,8 @@ impl SequentialPlan {
         if let Some(rank) = workers.prefill_worker().and_then(|w| w.dp_rank()) {
             prefill_request.set_data_parallel_rank(rank as i32);
         }
-        if self.mode == KvConnectorMode::Nixl {
-            if self.relay_kv_params {
-                prefill_request.set_kv_transfer_params_json(NIXL_PREFILL_KV_PARAMS.to_string());
-            } else {
-                debug!(
-                    request_id = %prefill_request.request_id(),
-                    "vLLM PD (NIXL): n>1 request, skipping kv_transfer_params relay \
-                     (decode recomputes the prompt locally)"
-                );
-            }
+        if self.mode == KvConnectorMode::Nixl && self.relay_kv_params {
+            prefill_request.set_kv_transfer_params_json(NIXL_PREFILL_KV_PARAMS.to_string());
         }
         if let Some(ref transfer_id) = self.mooncake_transfer_id {
             prefill_request.set_kv_transfer_params_json(mooncake_prefill_params(transfer_id));
@@ -634,7 +626,7 @@ pub(crate) async fn execute_sequential_pd(
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     model: &str,
-    (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
+    prefill: impl PrefillSend,
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     batch_dispatched_at: Option<Instant>,
@@ -648,6 +640,47 @@ pub(crate) async fn execute_sequential_pd(
         clients.disaggregated_or_mismatch("execute_sequential_pd")?;
 
     let kv_connector_label = plan.mode.metrics_label();
+    if !plan.relay_kv_params {
+        debug_assert!(!plan.stripped_mm_decode);
+        let mut decode_request = proto_request;
+        if let ProtoGenerateRequest::Vllm(request) = &mut decode_request {
+            request.ec_transfer_params_json = None;
+        }
+        if let Some(rank) = workers.decode_worker().and_then(|w| w.dp_rank()) {
+            decode_request.set_data_parallel_rank(rank as i32);
+        }
+        debug!(
+            request_id = %decode_request.request_id(),
+            "vLLM PD over gRPC: n>1 fan-out cannot consume a KV handoff; dispatching to decode only"
+        );
+        let decode_count = prefill.skipped();
+        if let Some(decode) = workers.decode_worker() {
+            if !worker_registry.is_current_handle(decode) {
+                return Err(deregistered_decode_response(decode.as_ref()));
+            }
+        }
+        if let (Some(behind), Some(decode)) = (behind, workers.decode()) {
+            behind.guards.map_decode(|ahead| decode.sent(ahead));
+        }
+        let sides = PdSides::of(workers, ledger, &decode_request, plan.streaming);
+        let (decode_stream, decode_sent) = sequential_decode_side(
+            &sides,
+            &plan,
+            decode_request,
+            decode_client.clone(),
+            false,
+            decode_count,
+            batch_dispatched_at,
+        )
+        .await?;
+        Metrics::record_pd_kv_connector_mode(kv_connector_label);
+        return Ok(ExecutionResult::Single {
+            stream: decode_stream,
+            dispatch_start: batch_dispatched_at.unwrap_or(decode_sent),
+        });
+    }
+
+    let (prefill_guard, count) = prefill.sent()?;
     let (prefill_request, mut decode_request) = plan.requests(proto_request, workers);
     let mut sides = PdSides::of(workers, ledger, &prefill_request, plan.streaming);
 
@@ -767,6 +800,7 @@ pub(crate) async fn execute_sequential_pd(
         decode_request,
         decode_client,
         handed_off,
+        CountAtSend::default(),
         batch_dispatched_at,
     )
     .await?;
@@ -1012,7 +1046,7 @@ fn relay_to_decode(
             ));
             handed_off = true;
         }
-        (KvConnectorMode::Mooncake { host, port, .. }, _) => {
+        (KvConnectorMode::Mooncake { host, port, .. }, _) if relay_kv_params => {
             debug!(
                 remote_host = %host,
                 remote_port = port,
@@ -1085,6 +1119,7 @@ async fn sequential_decode_side(
     decode_request: ProtoGenerateRequest,
     mut decode_client: BackendClient,
     handed_off: bool,
+    count: CountAtSend,
     batch_dispatched_at: Option<Instant>,
 ) -> Result<(ProtoStream, Instant), Response> {
     let workers = sides.workers;
@@ -1108,7 +1143,9 @@ async fn sequential_decode_side(
         decode_bound,
         Box::pin(async move {
             cool_down_stream(
-                decode_client.generate(decode_request).await,
+                decode_client
+                    .generate_with_cache_session(decode_request, None, count)
+                    .await,
                 decode_cooled.as_ref(),
             )
         }),
@@ -2344,3 +2381,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/sequential_pd/deregistered_decode.rs"]
 mod deregistered_decode;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/sequential_pd/fanout_skips_prefill.rs"]
+mod fanout_skips_prefill;

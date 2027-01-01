@@ -665,8 +665,10 @@ fn require_prefill_guard<G>(guard: Option<G>) -> Result<G, Response> {
     })
 }
 
-pub(super) trait PrefillSend {
-    fn sent(self) -> (PrefillLoadGuard, CountAtSend);
+pub(crate) trait PrefillSend {
+    fn sent(self) -> Result<(PrefillLoadGuard, CountAtSend), Response>;
+
+    fn skipped(self) -> CountAtSend;
 
     fn batch_dispatched_at(&self) -> Option<Instant> {
         None
@@ -675,17 +677,30 @@ pub(super) trait PrefillSend {
 
 impl PrefillSend for PrefillAhead {
     #[inline]
-    fn sent(self) -> (PrefillLoadGuard, CountAtSend) {
-        PrefillAhead::sent(self)
+    fn sent(self) -> Result<(PrefillLoadGuard, CountAtSend), Response> {
+        Ok(PrefillAhead::sent(self))
+    }
+
+    #[inline]
+    fn skipped(mut self) -> CountAtSend {
+        let count = self.take_count();
+        drop(self);
+        count
     }
 }
 
-struct SubRequestLoad(PrefillLoadGuard, CountAtSend, Instant);
+struct SubRequestLoad(Option<PrefillLoadGuard>, CountAtSend, Instant);
 
 impl PrefillSend for SubRequestLoad {
     #[inline]
-    fn sent(self) -> (PrefillLoadGuard, CountAtSend) {
-        (self.0, self.1)
+    fn sent(self) -> Result<(PrefillLoadGuard, CountAtSend), Response> {
+        Ok((require_prefill_guard(self.0)?, self.1))
+    }
+
+    #[inline]
+    fn skipped(self) -> CountAtSend {
+        drop(self.0);
+        self.1
     }
 
     #[inline]
@@ -812,7 +827,7 @@ pub(super) async fn execute_pd_dispatch(
                 clients,
                 workers,
                 model,
-                prefill.sent(),
+                prefill,
                 ledger,
                 behind,
                 batch_dispatched_at,
@@ -821,7 +836,7 @@ pub(super) async fn execute_pd_dispatch(
             .await
         }
         PdDispatch::Parallel => {
-            let (prefill_guard, count) = prefill.sent();
+            let (prefill_guard, count) = prefill.sent()?;
             match pd_fanout_width(&proto_request, protocol) {
                 Some(n) => {
                     execute_fanout_pd(
@@ -1424,7 +1439,7 @@ pub(super) async fn execute_batch_dispatch(
             workers.take_count(),
         ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-            let prefill = require_prefill_guard(prefill_guard)?;
+            let mut prefill = require_prefill_guard(prefill_guard)?;
             prefill.ahead_of_its_send(|| {
                 pd_batch_refusal(&requests, workers, language_model_reads_grids)
             })?;
@@ -1436,9 +1451,21 @@ pub(super) async fn execute_batch_dispatch(
             {
                 decode_dispatched_at = sent_at;
             }
-            let (load, count) = prefill.sent();
-            let loads = load.replicate_to(requests.len());
-            (loads.into_iter().map(Some).collect(), count)
+            let skip_prefill = workers
+                .disaggregated_runtime_type()
+                .and_then(|runtime| PdProtocol::for_runtime(*runtime))
+                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential)
+                && !requests.is_empty()
+                && requests.iter().all(|request| request.sampling_n() > 1);
+            if skip_prefill {
+                let count = prefill.take_count();
+                drop(prefill);
+                (requests.iter().map(|_| None).collect(), count)
+            } else {
+                let (load, count) = prefill.sent();
+                let loads = load.replicate_to(requests.len());
+                (loads.into_iter().map(Some).collect(), count)
+            }
         }
     };
     let counts = count.legs(requests.len());
@@ -1462,13 +1489,12 @@ pub(super) async fn execute_batch_dispatch(
                         .await
                     }
                     ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-                        let load = require_prefill_guard(prefill_guard)?;
                         execute_pd_dispatch(
                             request,
                             &mut clients,
                             workers,
                             model,
-                            SubRequestLoad(load, count, decode_dispatched_at),
+                            SubRequestLoad(prefill_guard, count, decode_dispatched_at),
                             ledger,
                             None, // the room as minted: no sticky prefill rank
                             None, // no encode dispatch on this path

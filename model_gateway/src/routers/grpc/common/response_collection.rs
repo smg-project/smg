@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::response::Response;
 use smg_grpc_client::is_request_timeout;
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{Worker, WorkerType};
 use tracing::{debug, error as trace_error};
 
 use crate::{
@@ -114,7 +114,12 @@ pub(crate) async fn collect_responses(
 ) -> Result<Vec<ProtoGenerateComplete>, Response> {
     let all_responses = match execution_result {
         ExecutionResult::Single { mut stream, .. } => {
-            let responses = collect_stream_responses(&mut stream, "Single", None, None).await?;
+            let side = stream
+                .worker()
+                .is_some_and(|w| matches!(w.worker_type(), WorkerType::Decode))
+                .then_some(PdSide::Decode);
+            let name = if side.is_some() { "Decode" } else { "Single" };
+            let responses = collect_stream_responses(&mut stream, name, side, None).await?;
             stream.mark_completed();
             responses
         }
