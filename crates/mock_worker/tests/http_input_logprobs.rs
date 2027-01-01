@@ -17,21 +17,25 @@ use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 
 fn sse_chunks(raw: &str) -> anyhow::Result<Vec<Value>> {
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let mut events = Vec::new();
-    let mut rest = normalized.as_str();
+    let mut rest = normalized.trim_start_matches('\n');
     while let Some((block, tail)) = rest.split_once("\n\n") {
         let data_lines: Vec<&str> = block
             .lines()
             .filter_map(|line| {
-                line.strip_prefix("data:")
-                    .map(|part| part.strip_prefix(' ').unwrap_or(part))
+                if line == "data" {
+                    Some("")
+                } else {
+                    line.strip_prefix("data:")
+                        .map(|part| part.strip_prefix(' ').unwrap_or(part))
+                }
             })
             .collect();
         if !data_lines.is_empty() {
             events.push(data_lines.join("\n"));
         }
-        rest = tail;
+        rest = tail.trim_start_matches('\n');
     }
     anyhow::ensure!(
         rest.is_empty(),
@@ -66,14 +70,38 @@ fn sse_chunks_requires_event_boundaries_and_terminal_done() -> anyhow::Result<()
     let good = sse_chunks("data: {\"a\":1}\n\ndata: {\"b\":2}\n\ndata: [DONE]\n\n")?;
     assert_eq!(good, vec![json!({"a": 1}), json!({"b": 2})]);
 
-    let with_comment = sse_chunks(": keepalive\n\ndata: {}\n\ndata: [DONE]\n\n")?;
-    assert_eq!(with_comment, vec![json!({})]);
+    let leading_and_between = sse_chunks(
+        "\n\n\ndata: {\"a\":1}\n\n\n\n: keepalive\n\nevent: ping\nid: 1\n\n: inline\ndata: {\"b\":2}\n\ndata: [DONE]\n\n",
+    )?;
+    assert_eq!(leading_and_between, vec![json!({"a": 1}), json!({"b": 2})]);
+
+    for trailing in [
+        "data: {}\n\ndata: [DONE]\n\n",
+        "data: {}\n\ndata: [DONE]\n\n\n",
+        "data: {}\n\ndata: [DONE]\n\n\n\n",
+        "data: {}\n\ndata: [DONE]\n\n\n\n\n",
+        "data: {}\r\n\r\ndata: [DONE]\r\n\r\n\r\n",
+        "data: {}\r\n\r\ndata: [DONE]\r\n\r\n\r\n\r\n\r\n",
+    ] {
+        assert_eq!(sse_chunks(trailing)?, vec![json!({})], "{trailing:?}");
+    }
 
     let crlf = sse_chunks("data: {\"a\":1}\r\n\r\ndata: [DONE]\r\n\r\n")?;
     assert_eq!(crlf, vec![json!({"a": 1})]);
 
+    let bare_cr = sse_chunks("data: {\"a\":1}\r\rdata: [DONE]\r\r")?;
+    assert_eq!(bare_cr, vec![json!({"a": 1})]);
+
     let no_space = sse_chunks("data:{\"a\":1}\n\ndata:[DONE]\n\n")?;
     assert_eq!(no_space, vec![json!({"a": 1})]);
+
+    let bare_data_tail = sse_chunks("data: {\"a\":1}\ndata\n\ndata: [DONE]\n\n")?;
+    assert_eq!(bare_data_tail, vec![json!({"a": 1})]);
+
+    assert!(
+        err_of("data\n\ndata: [DONE]\n\n").contains("valid SSE JSON chunk"),
+        "bare data line delivers empty event"
+    );
 
     assert!(
         err_of("data: {}\n\ndata: [DONE]").contains("unterminated final event"),
@@ -86,6 +114,10 @@ fn sse_chunks_requires_event_boundaries_and_terminal_done() -> anyhow::Result<()
     assert!(
         err_of("data: {}\ndata: [DONE]\n\n").contains("missing terminal [DONE] event"),
         "missing blank line before [DONE]"
+    );
+    assert!(
+        err_of("data: {}\r\ndata: [DONE]\r\n\r\n").contains("missing terminal [DONE] event"),
+        "single CRLF between data lines stays one event"
     );
     assert!(
         err_of("data: {\"a\":1}\n\n").contains("missing terminal [DONE] event"),
@@ -106,6 +138,7 @@ fn sse_chunks_requires_event_boundaries_and_terminal_done() -> anyhow::Result<()
         "two JSON data lines in one event"
     );
     assert!(err_of("").contains("no events"), "empty body");
+    assert!(err_of("\n").contains("no events"), "only line endings");
     Ok(())
 }
 
