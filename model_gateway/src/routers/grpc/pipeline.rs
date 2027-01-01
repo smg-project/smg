@@ -728,7 +728,16 @@ impl RequestPipeline {
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
             if prepared && request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) != 1 {
-                let _ = wait.take().map(placement::restore_preemptible);
+                if let Some(w) = wait.take() {
+                    use std::task::{Context, Waker};
+                    if let Some(answer) =
+                        placement::poll_preemptible(&w, &mut Context::from_waker(Waker::noop()))
+                    {
+                        self.record_error(metrics_endpoint, &dctx.model_id, &answer);
+                        return Err(answer);
+                    }
+                    let _ = placement::restore_preemptible(w);
+                }
             }
             let policies = &self.stages.worker_selection.policy_registry;
             let mut plan = Some(plan);
