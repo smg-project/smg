@@ -439,7 +439,10 @@ impl RequestPipeline {
             || code == placement::PREEMPTED_CODE
     }
 
-    async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+    async fn run_ingress(
+        &self,
+        ctx: &mut RequestContext,
+    ) -> Result<(BuildOutput, Option<placement::Preemptible>), Response> {
         macro_rules! step {
             ($stage:expr, $result:expr) => {
                 $result.map_err(|response: Response| {
@@ -515,6 +518,9 @@ impl RequestPipeline {
             "WorkerSelection",
             stages.worker_selection.execute(ctx).await
         )?;
+        let wait = (self.mode == Mode::Regular)
+            .then(placement::take_preemptible)
+            .flatten();
         let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
         // Keep this post-selection guard for paths without pre-filtering (EPD, direct ZMQ) and for
         // a model card updated during selection.
@@ -549,7 +555,7 @@ impl RequestPipeline {
             &mut build.plan,
             cache_partition::request_partition(&ctx.input.request_type),
         );
-        Ok(build)
+        Ok((build, wait))
     }
 
     async fn run_attempt(
@@ -687,8 +693,8 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
-            let build = match self.run_ingress(&mut ctx).await {
-                Ok(build) => build,
+            let (build, mut wait) = match self.run_ingress(&mut ctx).await {
+                Ok(out) => out,
                 Err(response) => {
                     attempt_ledger::charge_pending(&response);
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
@@ -721,11 +727,10 @@ impl RequestPipeline {
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
-            let one = !prepared
-                || request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) == 1;
-            let mut wait = (self.mode == Mode::Regular && one)
-                .then(placement::take_preemptible)
-                .flatten();
+            if prepared && request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) != 1 {
+                let _ = wait.take().map(placement::restore_preemptible);
+            }
+            let policies = &self.stages.worker_selection.policy_registry;
             let mut plan = Some(plan);
             let mut spec = Some(spec);
             let mut attempt: u32 = 0;
@@ -733,20 +738,18 @@ impl RequestPipeline {
                 let last_attempt = attempt + 1 >= max_attempts;
                 let keep = wait.is_some();
                 let saved = keep.then(|| dctx.response.prompt_text.clone()).flatten();
-                let ran = match placement::watch_attempt(
-                    &self.stages.worker_selection.policy_registry,
-                    wait.take(),
-                    self.run_attempt(
+                let ran = {
+                    let r = std::pin::pin!(self.run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
                         attempt,
                         last_attempt && !keep,
-                    ),
-                )
-                .await
-                {
+                    ));
+                    placement::watch_attempt(policies, wait.take(), r).await
+                };
+                let ran = match ran {
                     Ok(res) => res,
                     Err(turning) => {
                         dctx.response.execution_result = None;
@@ -755,9 +758,8 @@ impl RequestPipeline {
                             cell.reclaim_for_requeue();
                         }
                         match turning.await {
-                            Ok(hold) => {
-                                dctx.response.prompt_text = saved;
-                                dctx.requeue_hold = Some(hold);
+                            Ok(h) => {
+                                (dctx.response.prompt_text, dctx.requeue_hold) = (saved, Some(h));
                                 continue;
                             }
                             Err(refusal) => Err(refusal),

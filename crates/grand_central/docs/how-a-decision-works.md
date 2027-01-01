@@ -136,8 +136,8 @@ The gateway's answers:
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
-- A request put out ahead of its first data frame re-queues on standalone single-worker gRPC routes.
-  Other paths and controllers answer 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+- A request put out ahead of its first data frame re-queues on a `single` binding, over gRPC.
+  HTTP, `pd-pair`, `epd`, and controllers answer 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
   A request that asks more than its limit states gets no `Retry-After`: no retry helps it.
 - A request that names a profile its binding cannot take answers 400 `unknown_policy_profile`.

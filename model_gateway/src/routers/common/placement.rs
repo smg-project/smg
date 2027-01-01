@@ -2009,6 +2009,7 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
             let Some(mut r) = route.take() else {
                 return false;
             };
+            // First error wins: `watch_attempt` polls the first frame ahead of `record_duration`.
             if !matches!(r.deferred, Some(DeferredOutcome::Error(..))) {
                 r.deferred = Some(outcome);
             }
@@ -2491,13 +2492,12 @@ fn evict<D>(policies: &PolicyRegistry, dropped: D, u: Option<Unplaced>) -> Turni
 pub(crate) async fn watch_attempt(
     policies: &PolicyRegistry,
     wait: Option<Preemptible>,
-    work: impl Future<Output = Result<Option<Response>, Response>>,
+    mut work: Pin<&mut impl Future<Output = Result<Option<Response>, Response>>>,
 ) -> Result<Result<Option<Response>, Response>, Turning> {
     use std::task::{Context, Poll, Waker};
     let Some(wait) = wait else {
         return Ok(work.await);
     };
-    let mut work = std::pin::pin!(work);
     let out = std::future::poll_fn(|cx| {
         if let Some(u) = poll_put_out(&wait, cx) {
             return Poll::Ready(Err((None, u)));

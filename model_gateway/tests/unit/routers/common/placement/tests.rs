@@ -43,10 +43,6 @@ use tracing_subscriber::Layer;
 mod overload_fallback;
 
 use super::*;
-
-pub(crate) fn requeued_relay_slot() -> RelaySlot {
-    RelaySlot(Arc::new(parking_lot::Mutex::new(RelayOutcome::Requeued)))
-}
 use crate::{
     config::{
         types::{ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig},
@@ -71,6 +67,10 @@ use crate::{
 };
 
 pub(crate) const MODEL: &str = "m";
+
+pub(crate) fn requeued_relay_slot() -> RelaySlot {
+    RelaySlot(Arc::new(parking_lot::Mutex::new(RelayOutcome::Requeued)))
+}
 
 /// Whether Grand Central places, in a case that asks the same of the classic policies.
 pub(crate) const UNDER_BOTH: [bool; 2] = [false, true];

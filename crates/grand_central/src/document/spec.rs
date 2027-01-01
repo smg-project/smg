@@ -2256,9 +2256,9 @@ pub struct AdmissionQueue {
     /// that keeps watching for eviction can also end a stream with an error
     /// after its first byte.
     /// The standalone SMG gateway and the controller both treat `always`
-    /// as `before_first_byte`. On eviction before the first byte, standalone
-    /// single-worker gRPC routes re-queue via `put_back`; other paths and
-    /// controllers return HTTP 503.
+    /// as `before_first_byte`. On eviction before the first byte, a standalone
+    /// gateway re-queues via `put_back` on a `single` binding over gRPC; HTTP,
+    /// `pd-pair`/`epd`, and controllers return HTTP 503.
     /// Enabling eviction in a bound admission without a higher queue that
     /// sets `can_preempt: true` gives a startup warning. The spec still loads.
     #[serde(default, skip_serializing_if = "is_default")]

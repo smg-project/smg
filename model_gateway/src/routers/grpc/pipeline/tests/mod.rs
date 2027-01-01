@@ -5896,3 +5896,139 @@ async fn requeued_grpc_victim_is_not_evicted_a_second_time() {
     assert_eq!(high2_answer.status(), http::StatusCode::OK);
     r0.notify_waiters();
 }
+
+#[tokio::test]
+async fn run_ingress_takes_preemptible_so_ingress_eviction_requeues_instead_of_503() {
+    use crate::{
+        middleware::TenantRequestMeta,
+        routers::common::placement::{self, hold::engine_under, tests::engine_registry},
+        tenant::TenantKey,
+    };
+
+    let port = spawn_stub(GatedScheduler::default()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_breaker(&registry, port, 5);
+    let policies = Arc::new(engine_registry());
+    policies.set_engine(engine_under(&registry, &grpc_preempt_spec(30_000)));
+    tokio::task::yield_now().await;
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("completion pipeline"),
+    );
+    let comps = components(Arc::clone(&registry)).await;
+
+    let low_pipeline = Arc::clone(&pipeline);
+    let low_policies = Arc::clone(&policies);
+    let low_comps = Arc::clone(&comps);
+    let entered = Arc::new(Notify::new());
+    let evicted = Arc::new(Notify::new());
+    let (e_tx, e_rx) = (Arc::clone(&entered), Arc::clone(&evicted));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent victim task verifying ingress preemption requeue"
+    )]
+    let low = tokio::spawn(async move {
+        placement::watched(&low_policies, async {
+            let mut ctx = RequestContext::for_completion(
+                completion_request(false),
+                None,
+                MODEL.to_string(),
+                low_comps,
+            );
+            ctx.input.tenant_request_meta = Some(TenantRequestMeta::new(TenantKey::new("low")));
+            let (_build, wait) = low_pipeline
+                .run_ingress(&mut ctx)
+                .await
+                .expect("ingress succeeds");
+            assert!(wait.is_some(), "run_ingress took Preemptible");
+            assert!(
+                placement::take_preemptible().is_none(),
+                "PUT_OUT drained before client acquisition and request building"
+            );
+            e_tx.notify_one();
+            e_rx.notified().await;
+            let never = std::pin::pin!(async {
+                panic!("watch_attempt must not poll work when already evicted during ingress")
+            });
+            let turning = placement::watch_attempt(&low_policies, wait, never)
+                .await
+                .expect_err("eviction during ingress yields a put-back Turning");
+            drop(ctx);
+            let hold = turning
+                .await
+                .expect("requeued victim receives hold once high completes");
+            assert!(hold.stated().is_some());
+            Response::default()
+        })
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("victim completed run_ingress");
+    let high_pipeline = Arc::clone(&pipeline);
+    let high_policies = Arc::clone(&policies);
+    let high_comps = Arc::clone(&comps);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent preemptor evicting victim during ingress window"
+    )]
+    let high = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &high_policies,
+            high_pipeline.execute_completion(
+                completion_request(false),
+                Some(interactive_headers()),
+                MODEL.to_string(),
+                high_comps,
+                Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    placement::hold::until("high evicts victim before run_attempt starts", || {
+        engine_metric_total(&policies, "smg_policy_admission_preempted_total{") == 1
+    })
+    .await;
+    evicted.notify_one();
+
+    let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+        .await
+        .expect("high completes")
+        .expect("high task");
+    assert_eq!(high_answer.status(), http::StatusCode::OK);
+    let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("victim requeues cleanly")
+        .expect("low task");
+    assert_eq!(low_answer.status(), http::StatusCode::OK);
+}
+
+#[test]
+fn watch_attempt_holds_work_by_pin_ref_not_by_value() {
+    use crate::routers::common::placement::{self, tests::engine_registry};
+
+    let policies = engine_registry();
+    let big = [0u8; 4096];
+    let work = std::pin::pin!(async move {
+        let _keep = big;
+        Ok(None)
+    });
+    let watched = placement::watch_attempt(&policies, None, work);
+    let size = size_of_val(&watched);
+    assert!(
+        size < 2048,
+        "watch_attempt must borrow pinned work instead of capturing it by value ({size} bytes)"
+    );
+}

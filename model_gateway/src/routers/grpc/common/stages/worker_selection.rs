@@ -1233,14 +1233,13 @@ impl WorkerSelectionStage {
         selection_tag::clear();
         let selected = loop {
             let res = self.reselect_workers(ctx, plan).await;
-            if let Some(h) = ctx.requeue_hold.take() {
-                if let Some(turn) = placement::turn(h, &self.policy_registry) {
-                    drop(res);
-                    ctx.requeue_hold = Some(turn.await?);
-                    continue;
-                }
-            }
-            break res;
+            let turn = ctx
+                .requeue_hold
+                .take()
+                .and_then(|h| placement::turn(h, &self.policy_registry));
+            let Some(turn) = turn else { break res };
+            drop(res);
+            ctx.requeue_hold = Some(turn.await?);
         };
         selected.map_err(|refusal| {
             self.report_refusal(

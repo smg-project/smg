@@ -540,8 +540,8 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A request put out ahead of its first data frame re-queues at the front of its queue on standalone single-worker gRPC routes.
-Other paths and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+A request put out ahead of its first data frame re-queues at the front of its queue on a `single` binding, over gRPC.
+HTTP, `pd-pair`, `epd`, and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway's start refuses a written `scheduler` beside its priority scheduler, and refuses a pushed spec that states one too.
 With no controller it also refuses the admission at which the caps of the written schedulers sum to `--max-concurrent-requests` or more.
@@ -856,8 +856,8 @@ A queue states what the scheduler keeps for the priorities it holds:
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
 - The standalone SMG gateway and the controller both read `always` as `before_first_byte`.
-  On eviction before the first data frame, standalone single-worker gRPC routes re-queue on the put-back ticket.
-  Other paths and controllers hold the 200 head back and answer 503 `policy_preempted`.
+  On eviction before the first data frame, a standalone gateway re-queues on the put-back ticket on a `single` binding, over gRPC.
+  HTTP, `pd-pair`, `epd`, and controllers hold the 200 head back and answer 503 `policy_preempted`.
 
 - A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
   If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
