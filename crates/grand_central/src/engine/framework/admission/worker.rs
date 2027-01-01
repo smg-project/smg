@@ -6,7 +6,7 @@ use std::{
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
-            Ordering::{Acquire, Relaxed, Release, SeqCst},
+            Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
     },
@@ -21,7 +21,7 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, WorkerLoad,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    NOT_READY, OVER, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
     USAGE_WARNED,
 };
 use crate::{
@@ -443,6 +443,24 @@ impl LoadLimits {
         let by = i32::from(refused(is)) - i32::from(refused(was));
         if by != 0 {
             self.refused.fetch_add(by, SeqCst);
+        }
+        if let Some(ceiling) = &self.ceiling {
+            let at = |w: u64| {
+                let over = w & self.queue_rules & OVER;
+                w & (RETIRED | NOT_READY) == 0
+                    && over != 0
+                    && (0..super::put_out::RULES)
+                        .any(|r| over & over_bit(r, 0) != 0 && w & uncounted_bit(r) == 0)
+            };
+            let (was_over, is_over) = (at(was), at(is));
+            if was_over != is_over {
+                if is_over {
+                    ceiling.hits.fetch_add(1, Relaxed);
+                    ceiling.over.fetch_add(1, Release);
+                } else {
+                    ceiling.over.fetch_sub(1, AcqRel);
+                }
+            }
         }
         if !self.takes_ends {
             return;

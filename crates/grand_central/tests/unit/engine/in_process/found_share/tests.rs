@@ -4,10 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::json;
+use serde_json::{json, Value};
 use smg_worker::{
+    identity::basic::Worker,
     load::state::one_rank_load,
-    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus},
 };
 
 use super::FoundShare;
@@ -16,13 +17,18 @@ use crate::{
     engine::{
         framework::admission::edges::tests::logged,
         in_process::{
+            lists::PublishedList,
             membership::tests::{handed, registry},
-            task::tests::{publish_reports, publish_reports_with_workers, take_load_receiver, url},
-            InProcess,
+            task::tests::{
+                publish_reports, publish_reports_with_workers, take_load_receiver, url, MODEL,
+            },
+            InProcess, WorkerLists,
         },
-        DecisionEngine,
+        view::fingerprint,
+        DecisionEngine, PlaceRequest, Unplaced,
     },
     stages::registry::StageRegistry,
+    tracking::lease::{ReleaseReason, Side},
 };
 
 fn standalone_engine() -> &'static InProcess {
@@ -66,22 +72,34 @@ fn feed_each(
     }
 }
 
-fn window_end(own: u64, reported: u64) -> Option<f64> {
+fn window_end(own: u64, reported: u64, bound: bool) -> Option<f64> {
     let (start, mut share) = (Instant::now(), FoundShare::default());
     let mut last = None;
     for second in 0..=5 {
-        last = share.read(own, reported, false, start + Duration::from_secs(second));
+        last = share.read(
+            own,
+            reported,
+            false,
+            bound,
+            start + Duration::from_secs(second),
+        );
     }
     last
 }
 
-fn said_over(phases: &[(u64, u64, u64)]) -> Vec<String> {
+fn said_over(phases: &[(u64, u64, u64, bool)]) -> Vec<String> {
     let (start, mut share, mut second) = (Instant::now(), FoundShare::default(), 0_u64);
     let said = logged(|| {
-        for &(own, reported, windows) in phases {
+        for &(own, reported, windows, bound) in phases {
             for _ in 0..windows {
                 for _ in 0..6 {
-                    let _ = share.read(own, reported, false, start + Duration::from_secs(second));
+                    let _ = share.read(
+                        own,
+                        reported,
+                        false,
+                        bound,
+                        start + Duration::from_secs(second),
+                    );
                     second += 1;
                 }
             }
@@ -119,46 +137,62 @@ fn a_found_share_moves_on_no_read_alone() {
     assert_eq!(engine.found_share_for_test(), 1.0);
     let mut share = FoundShare::default();
     let start = Instant::now();
-    assert_eq!(share.read(16, 64, false, start), None);
+    assert_eq!(share.read(16, 64, false, false, start), None);
     assert_eq!(
-        share.read(16, 64, false, start + Duration::from_secs(4)),
+        share.read(16, 64, false, false, start + Duration::from_secs(4)),
         None
     );
     assert_eq!(
-        share.read(16, 64, false, start + Duration::from_secs(5)),
+        share.read(16, 64, false, false, start + Duration::from_secs(5)),
         Some(0.25)
     );
 }
 
 #[test]
 fn a_found_share_clamps_to_a_64th_floor_and_whole_ceiling() {
-    assert_eq!(window_end(1, 1000), Some(1.0 / 64.0));
-    assert_eq!(window_end(100, 32), Some(1.0));
+    assert_eq!(window_end(1, 1000, false), Some(1.0 / 64.0));
+    assert_eq!(window_end(100, 32, false), Some(1.0));
 }
 
 #[test]
 fn a_found_share_stays_put_under_16_at_startup_and_recovers_upward_when_peers_leave() {
-    assert_eq!(window_end(1, 15), None);
-    assert_eq!(window_end(2, 10), None);
+    assert_eq!(window_end(1, 15, false), None);
+    assert_eq!(window_end(2, 10, true), None);
 
     let (start, mut share) = (Instant::now(), FoundShare::default());
-    let mut run_window = |from: u64, own: u64, rep: u64| {
+    let mut run_window = |from: u64, own: u64, rep: u64, partial: bool, bound: bool| {
         let mut out = None;
         for d in 0..=5 {
-            if let Some(s) = share.read(own, rep, false, start + Duration::from_secs(from + d)) {
+            if let Some(s) = share.read(
+                own,
+                rep,
+                partial,
+                bound,
+                start + Duration::from_secs(from + d),
+            ) {
                 out = Some(s);
             }
         }
         out
     };
-    assert_eq!(run_window(0, 8, 128), Some(1.0 / 16.0));
+    assert_eq!(run_window(0, 8, 128, false, false), Some(1.0 / 16.0));
     assert_eq!(
-        run_window(6, 8, 8),
-        Some(1.0),
-        "after 15 peers leave, own == reported == 8 < 16 recovers to 1.0"
+        run_window(6, 8, 8, false, false),
+        None,
+        "quiet lull under 16 with no binding limit keeps 1/16"
     );
     assert_eq!(
-        run_window(12, 4, 8),
+        run_window(12, 8, 8, true, true),
+        None,
+        "partial window under 16 still blocks inflation even when binding"
+    );
+    assert_eq!(
+        run_window(18, 8, 8, false, true),
+        Some(1.0),
+        "after 15 peers leave and a limit binds, own == reported == 8 < 16 recovers to 1.0"
+    );
+    assert_eq!(
+        run_window(24, 4, 8, false, true),
         None,
         "after recovering to 1.0, a later light window must not drop back down to 0.5"
     );
@@ -189,30 +223,37 @@ fn an_idle_gateway_beside_busy_peers_caps_at_half_without_warning_and_recovers_o
     let (start, mut share) = (Instant::now(), FoundShare::default());
     let mut last_idle = None;
     for s in 0..42 {
-        if let Some(val) = share.read(0, 64, false, start + Duration::from_secs(s)) {
+        if let Some(val) = share.read(0, 64, false, false, start + Duration::from_secs(s)) {
             last_idle = Some(val);
         }
     }
     assert_eq!(last_idle, Some(0.5));
-    let mut recovered = None;
+    let mut quiet = None;
     for s in 42..48 {
-        if let Some(val) = share.read(8, 8, false, start + Duration::from_secs(s)) {
+        if let Some(val) = share.read(8, 8, false, false, start + Duration::from_secs(s)) {
+            quiet = Some(val);
+        }
+    }
+    assert_eq!(quiet, None, "light quiet window without binding keeps 0.5");
+    let mut recovered = None;
+    for s in 48..54 {
+        if let Some(val) = share.read(8, 8, false, true, start + Duration::from_secs(s)) {
             recovered = Some(val);
         }
     }
     assert_eq!(
         recovered,
         Some(1.0),
-        "light solo window lifts 0.5 idle cap back to 1.0"
+        "binding light solo window lifts 0.5 idle cap back to 1.0"
     );
 
     let (start, mut prior_low) = (Instant::now(), FoundShare::default());
     for s in 0..=5 {
-        let _ = prior_low.read(16, 64, false, start + Duration::from_secs(s));
+        let _ = prior_low.read(16, 64, false, false, start + Duration::from_secs(s));
     }
     for s in 6..=47 {
         assert_eq!(
-            prior_low.read(0, 64, false, start + Duration::from_secs(s)),
+            prior_low.read(0, 64, false, false, start + Duration::from_secs(s)),
             None,
             "prior share <= 0.5 stays 0.25 across long idle"
         );
@@ -308,26 +349,33 @@ fn a_report_without_waiting_falls_back_to_running_and_skips_excluded_ranks() {
 
 #[test]
 fn a_gateway_under_60_percent_for_30_s_warns_once_and_re_arms_after_rising_above_60_percent() {
-    let warned = said_over(&[(8, 32, 10)]);
+    let warned = said_over(&[(8, 32, 10, false)]);
     assert_eq!(warned.len(), 1, "warned once: {warned:?}");
     assert!(warned[0].contains("about 4 gateways"));
     assert!(warned[0].contains("--grand-central-address"));
 
     let rearmed = said_over(&[
-        (8, 32, 7),
-        (4, 8, 1),
-        (16, 32, 1),
-        (8, 32, 7),
-        (24, 32, 1),
-        (8, 32, 7),
+        (8, 32, 7, false),
+        (4, 8, 1, false),
+        (16, 32, 1, false),
+        (8, 32, 7, false),
+        (24, 32, 1, false),
+        (8, 32, 7, false),
     ]);
     assert_eq!(rearmed.len(), 2, "once each side of 60% rise: {rearmed:?}");
 
-    let light_rearm = said_over(&[(8, 32, 7), (8, 8, 1), (8, 32, 7)]);
+    let quiet_lull = said_over(&[(8, 32, 7, false), (8, 8, 1, false), (8, 32, 7, false)]);
+    assert_eq!(
+        quiet_lull.len(),
+        1,
+        "quiet lull under 16 must not lift share or re-arm warning: {quiet_lull:?}"
+    );
+
+    let light_rearm = said_over(&[(8, 32, 7, false), (8, 8, 1, true), (8, 32, 7, false)]);
     assert_eq!(
         light_rearm.len(),
         2,
-        "rising to 1.0 under 16 must re-arm warning: {light_rearm:?}"
+        "binding rise to 1.0 under 16 must re-arm warning: {light_rearm:?}"
     );
 }
 
@@ -373,7 +421,8 @@ fn a_gateway_at_10s_and_15s_poll_cadences_with_jitter_and_late_polls_warns_and_c
         let mut updates = Vec::new();
         let said = logged(|| {
             for &ms in ticks_ms {
-                if let Some(s) = share.read(16, 64, false, start + Duration::from_millis(ms)) {
+                if let Some(s) = share.read(16, 64, false, false, start + Duration::from_millis(ms))
+                {
                     updates.push((ms, s));
                 }
             }
@@ -402,7 +451,7 @@ fn a_gateway_at_10s_and_15s_poll_cadences_with_jitter_and_late_polls_warns_and_c
         let mut caps = Vec::new();
         let said = logged(|| {
             for &ms in ticks_ms {
-                if let Some(s) = idle.read(0, 64, false, start + Duration::from_millis(ms)) {
+                if let Some(s) = idle.read(0, 64, false, false, start + Duration::from_millis(ms)) {
                     caps.push((ms, s));
                 }
             }
@@ -414,7 +463,7 @@ fn a_gateway_at_10s_and_15s_poll_cadences_with_jitter_and_late_polls_warns_and_c
     let (start, mut idle_stalled) = (Instant::now(), FoundShare::default());
     for s in [0_u64, 45, 50, 55] {
         assert_eq!(
-            idle_stalled.read(0, 64, false, start + Duration::from_secs(s)),
+            idle_stalled.read(0, 64, false, false, start + Duration::from_secs(s)),
             None,
             "initial 45 s stall must not cap at {s} s"
         );
@@ -423,7 +472,7 @@ fn a_gateway_at_10s_and_15s_poll_cadences_with_jitter_and_late_polls_warns_and_c
     let (start, mut hiccup) = (Instant::now(), FoundShare::default());
     let said = logged(|| {
         for s in (0_u64..=11).chain(14_u64..=43) {
-            let _ = hiccup.read(16, 64, false, start + Duration::from_secs(s));
+            let _ = hiccup.read(16, 64, false, false, start + Duration::from_secs(s));
         }
     });
     assert_eq!(
@@ -755,13 +804,13 @@ fn sustained_polling_slowdown_adopts_slower_cadence_for_idle_and_warning() {
         let (start, mut idle) = (Instant::now(), FoundShare::default());
         let capped = ticks
             .iter()
-            .any(|&s| idle.read(0, 64, false, start + Duration::from_secs(s)) == Some(0.5));
+            .any(|&s| idle.read(0, 64, false, false, start + Duration::from_secs(s)) == Some(0.5));
         assert!(capped, "{label}: sustained slowdown must cap idle");
 
         let (start, mut low) = (Instant::now(), FoundShare::default());
         let said = logged(|| {
             for &s in &ticks {
-                let _ = low.read(16, 64, false, start + Duration::from_secs(s));
+                let _ = low.read(16, 64, false, false, start + Duration::from_secs(s));
             }
         });
         assert_eq!(
@@ -774,17 +823,17 @@ fn sustained_polling_slowdown_adopts_slower_cadence_for_idle_and_warning() {
     // Slowdown to 15 s, then back to 1 s, then a 30 s stall must still be caught as a stall.
     let (start, mut share) = (Instant::now(), FoundShare::default());
     for s in 0..=5 {
-        let _ = share.read(64, 64, false, start + Duration::from_secs(s));
+        let _ = share.read(64, 64, false, false, start + Duration::from_secs(s));
     }
     for s in [20_u64, 35, 50, 65] {
-        let _ = share.read(64, 64, false, start + Duration::from_secs(s));
+        let _ = share.read(64, 64, false, false, start + Duration::from_secs(s));
     }
     for s in 66..=77 {
-        let _ = share.read(64, 64, false, start + Duration::from_secs(s));
+        let _ = share.read(64, 64, false, false, start + Duration::from_secs(s));
     }
     for s in [79_u64, 109, 110, 111, 112, 113, 114, 115] {
         assert_eq!(
-            share.read(0, 64, false, start + Duration::from_secs(s)),
+            share.read(0, 64, false, false, start + Duration::from_secs(s)),
             None,
             "after speeding back up to 1 s, a 30 s stall must not cap at {s} s"
         );
@@ -825,13 +874,13 @@ fn steady_staggered_polling_reaches_idle_cap_and_warning() {
         let (start, mut idle) = (Instant::now(), FoundShare::default());
         let capped = ticks
             .iter()
-            .any(|&s| idle.read(0, 64, false, start + Duration::from_secs(s)) == Some(0.5));
+            .any(|&s| idle.read(0, 64, false, false, start + Duration::from_secs(s)) == Some(0.5));
         assert!(capped, "{label}: staggered polling must reach idle cap");
 
         let (start, mut low) = (Instant::now(), FoundShare::default());
         let said = logged(|| {
             for &s in &ticks {
-                let _ = low.read(16, 64, false, start + Duration::from_secs(s));
+                let _ = low.read(16, 64, false, false, start + Duration::from_secs(s));
             }
         });
         assert_eq!(
@@ -852,7 +901,7 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
         let (start, mut idle) = (Instant::now(), FoundShare::default());
         for s in ticks {
             assert_eq!(
-                idle.read(0, 64, false, start + Duration::from_secs(s)),
+                idle.read(0, 64, false, false, start + Duration::from_secs(s)),
                 None,
                 "{kind}: 60 s stall must not cap at {s} s"
             );
@@ -860,7 +909,7 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
         let last = ticks[3];
         for d in [5_u64, 10] {
             assert_eq!(
-                idle.read(0, 64, false, start + Duration::from_secs(last + d)),
+                idle.read(0, 64, false, false, start + Duration::from_secs(last + d)),
                 None,
                 "{kind}: stall duration must not count toward post-stall 30 s timer"
             );
@@ -870,6 +919,7 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
                 0,
                 64,
                 false,
+                false,
                 start + Duration::from_secs(last + d)
             ) == Some(0.5)),
             "{kind}: healthy post-stall reads must still cap after 30 s"
@@ -878,7 +928,7 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
         let (start, mut low) = (Instant::now(), FoundShare::default());
         let said = logged(|| {
             for s in ticks.into_iter().chain([last + 5, last + 10]) {
-                let _ = low.read(16, 64, false, start + Duration::from_secs(s));
+                let _ = low.read(16, 64, false, false, start + Duration::from_secs(s));
             }
         });
         assert!(
@@ -908,7 +958,7 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
         let (start, mut idle) = (Instant::now(), FoundShare::default());
         for &s in ticks {
             assert_eq!(
-                idle.read(0, 64, false, start + Duration::from_secs(s)),
+                idle.read(0, 64, false, false, start + Duration::from_secs(s)),
                 None,
                 "{label}: stall sequence must not cap at {s} s"
             );
@@ -916,7 +966,7 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
         let (start, mut low) = (Instant::now(), FoundShare::default());
         let said = logged(|| {
             for &s in ticks {
-                let _ = low.read(16, 64, false, start + Duration::from_secs(s));
+                let _ = low.read(16, 64, false, false, start + Duration::from_secs(s));
             }
         });
         assert!(
@@ -927,11 +977,11 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
 
     let (start, mut post_busy) = (Instant::now(), FoundShare::default());
     for s in 0..=5 {
-        let _ = post_busy.read(64, 64, false, start + Duration::from_secs(s));
+        let _ = post_busy.read(64, 64, false, false, start + Duration::from_secs(s));
     }
     for s in [10_u64, 40, 41, 42, 43, 44, 45, 46] {
         assert_eq!(
-            post_busy.read(0, 64, false, start + Duration::from_secs(s)),
+            post_busy.read(0, 64, false, false, start + Duration::from_secs(s)),
             None,
             "30 s stall starting a fresh idle run after 1 s cadence must not cap at {s} s"
         );
@@ -939,8 +989,9 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
 
     // Pin the documented 25 s consecutive-gap limit for single-group steady polling.
     let (start, mut at_limit) = (Instant::now(), FoundShare::default());
-    let capped_25 = (0_u64..=4)
-        .any(|k| at_limit.read(0, 64, false, start + Duration::from_secs(25 * k)) == Some(0.5));
+    let capped_25 = (0_u64..=4).any(|k| {
+        at_limit.read(0, 64, false, false, start + Duration::from_secs(25 * k)) == Some(0.5)
+    });
     assert!(capped_25, "steady 25 s single-group cadence must still cap");
 
     let (start, mut over_limit_idle, mut over_limit_low) =
@@ -949,11 +1000,11 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
         for k in 0_u64..=6 {
             let at = start + Duration::from_secs(30 * k);
             assert_eq!(
-                over_limit_idle.read(0, 64, false, at),
+                over_limit_idle.read(0, 64, false, false, at),
                 None,
                 "steady 30 s single-group cadence exceeds 25 s gap limit and must not cap"
             );
-            let _ = over_limit_low.read(16, 64, false, at);
+            let _ = over_limit_low.read(16, 64, false, false, at);
         }
     });
     assert!(
@@ -1050,14 +1101,14 @@ fn a_placeholder_only_worker_marks_the_window_partial_and_blocks_inflation() {
 fn partial_windows_above_60_percent_clear_low_without_warning_or_rearming() {
     let (start, mut share) = (Instant::now(), FoundShare::default());
     let said = logged(|| {
-        assert_eq!(share.read(8, 32, false, start), None);
+        assert_eq!(share.read(8, 32, false, false, start), None);
         assert_eq!(
-            share.read(8, 32, false, start + Duration::from_secs(5)),
+            share.read(8, 32, false, false, start + Duration::from_secs(5)),
             Some(0.25)
         );
         for s in (10_u64..=45).step_by(5) {
             assert_eq!(
-                share.read(16, 16, true, start + Duration::from_secs(s)),
+                share.read(16, 16, true, false, start + Duration::from_secs(s)),
                 None
             );
         }
@@ -1072,13 +1123,13 @@ fn partial_windows_above_60_percent_clear_low_without_warning_or_rearming() {
     let (start, mut share) = (Instant::now(), FoundShare::default());
     let said = logged(|| {
         for s in 0..=41 {
-            let _ = share.read(8, 32, false, start + Duration::from_secs(s));
+            let _ = share.read(8, 32, false, false, start + Duration::from_secs(s));
         }
         for s in 42..=53 {
-            let _ = share.read(64, 64, true, start + Duration::from_secs(s));
+            let _ = share.read(64, 64, true, false, start + Duration::from_secs(s));
         }
         for s in 54..=95 {
-            let _ = share.read(8, 32, false, start + Duration::from_secs(s));
+            let _ = share.read(8, 32, false, false, start + Duration::from_secs(s));
         }
     });
     assert_eq!(
@@ -1088,22 +1139,1103 @@ fn partial_windows_above_60_percent_clear_low_without_warning_or_rearming() {
     );
 }
 
+fn admitting_spec(generation: u64, admissions: Value, bindings: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": generation,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": admissions,
+        "bindings": bindings,
+    }))
+    .expect("valid admitting spec")
+}
+
+fn admitting_engine(
+    spec: PolicySpec,
+    catalog: &StageRegistry,
+) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
+    let reg = registry(2);
+    let mut workers = reg.get_all();
+    workers.sort_by(|a, b| a.url().cmp(b.url()));
+    let workers: Arc<[Arc<dyn Worker>]> = workers.into();
+    let applied = AppliedSpec::validate_in(&spec, catalog, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    engine.set_registry(handed(&reg));
+    let members = PublishedList::new(Arc::clone(&workers));
+    (engine, workers, members)
+}
+
+fn feed_window(
+    engine: &InProcess,
+    workers: &[Arc<dyn Worker>],
+    own: [usize; 2],
+    reports: &HashMap<String, WorkerLoadResponse>,
+    start: Instant,
+    seconds: u64,
+) {
+    for (worker, target) in workers.iter().zip(own) {
+        while worker.load() < target {
+            worker.increment_load();
+        }
+        while worker.load() > target {
+            worker.decrement_load();
+        }
+    }
+    for second in 0..=seconds {
+        publish_reports_with_workers(engine, workers, reports);
+        engine.sweep(start + Duration::from_secs(second));
+    }
+}
+
+fn place_req<'a>(members: &'a PublishedList, model: &'a str, priority: i32) -> PlaceRequest<'a> {
+    PlaceRequest {
+        priority,
+        ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+    }
+}
+
+#[test]
+fn a_quiet_lull_without_binding_limits_preserves_settled_share_on_in_process() {
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 100, "mode": "enforce" }],
+                "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+    let (engine, workers, _members) = admitting_engine(spec, &catalog);
+    let start = Instant::now();
+
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "quiet under-16 lull with no binding limit must keep settled 0.25 share"
+    );
+}
+
+#[test]
+fn a_binding_following_rate_limit_lifts_found_share_under_16() {
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().finding_share();
+    let (engine, workers, members) = admitting_engine(spec, &catalog);
+    let start = Instant::now();
+
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "quiet lull before rate-limit refusal keeps 0.25"
+    );
+
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    assert!(engine.place(&req).is_ok());
+    assert!(matches!(engine.place(&req), Err(Unplaced::Shed { .. })));
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "enforced following rate-limit refusal lifts under-16 share to 1.0"
+    );
+
+    feed_window(
+        engine,
+        &workers,
+        [4, 4],
+        &load_reports(16, 0),
+        start + Duration::from_secs(18),
+        5,
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(24),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "earlier refusal does not leak into a later quiet window"
+    );
+
+    let tenant_spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "tenant", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let tenant_cat = StageRegistry::builtin().stating_tenants().finding_share();
+    let (engine, workers, members) = admitting_engine(tenant_spec, &tenant_cat);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let tenant_req = PlaceRequest {
+        tenant: Some("acme"),
+        tenant_hash: fingerprint(b"acme"),
+        ..place_req(&members, MODEL, 0)
+    };
+    assert!(engine.place(&tenant_req).is_ok());
+    assert!(engine.place(&tenant_req).is_ok());
+    assert!(matches!(
+        engine.place(&tenant_req),
+        Err(Unplaced::Shed { .. })
+    ));
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "tenant-scoped enforced rate-limit refusal lifts under-16 share to 1.0"
+    );
+}
+
+#[test]
+fn a_binding_following_load_limit_hold_or_ceiling_lifts_found_share_under_16() {
+    let start = Instant::now();
+    let scheduled = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+    let (engine, workers, members) = admitting_engine(scheduled, &catalog);
+
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let req = place_req(&members, MODEL, -100);
+    let mut held_live = Vec::new();
+    for _ in 0..4 {
+        let mut placed = engine.place(&req).expect("within 2x2 ceiling");
+        placed.sent(Side::Single);
+        held_live.push(placed);
+    }
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("5th request must hold past 2x2 load limit");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    drop(held_live);
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "scheduled following load-limit hold lifts under-16 share to 1.0"
+    );
+
+    let unscheduled = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().finding_share();
+    let (engine, workers, members) = admitting_engine(unscheduled, &catalog);
+
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    // Hit ceiling on one worker transiently and release before the next load poll.
+    let req = place_req(&members, MODEL, 0);
+    let mut transient = Vec::new();
+    for _ in 0..3 {
+        let mut placed = engine.place(&req).expect("unscheduled places");
+        placed.sent(Side::Single);
+        transient.push(placed);
+    }
+    drop(transient);
+
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "transient unscheduled load-limit ceiling hit lifts under-16 share to 1.0"
+    );
+}
+
+#[test]
+fn a_sustained_load_limit_ceiling_lifts_a_later_complete_under_16_window() {
+    let make_worker = |dp_rank_count: i32, ranks: &[(i32, i32, bool)]| WorkerLoadResponse {
+        dp_rank_count,
+        loads: ranks
+            .iter()
+            .map(
+                |&(dp_rank, running, is_placeholder)| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: running,
+                    is_placeholder,
+                    ..Default::default()
+                },
+            )
+            .collect(),
+        ..Default::default()
+    };
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin()
+        .counting_worker_load()
+        .finding_share();
+    let (engine, workers, members) = admitting_engine(spec, &catalog);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    let start = Instant::now();
+
+    let busy = HashMap::from([
+        (
+            url(0),
+            make_worker(
+                4,
+                &[(0, 4, false), (1, 4, false), (2, 4, false), (3, 4, false)],
+            ),
+        ),
+        (
+            url(1),
+            make_worker(
+                4,
+                &[(0, 4, false), (1, 4, false), (2, 4, false), (3, 4, false)],
+            ),
+        ),
+    ]);
+    feed_window(engine, &workers, [1, 1], &busy, start, 5);
+    assert_eq!(engine.found_share_for_test(), 1.0 / 16.0);
+
+    let quiet_light = HashMap::from([
+        (
+            url(0),
+            make_worker(
+                4,
+                &[(0, 1, false), (1, 0, false), (2, 0, false), (3, 0, false)],
+            ),
+        ),
+        (
+            url(1),
+            make_worker(
+                4,
+                &[(0, 1, false), (1, 0, false), (2, 0, false), (3, 0, false)],
+            ),
+        ),
+    ]);
+    feed_window(
+        engine,
+        &workers,
+        [1, 1],
+        &quiet_light,
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0 / 16.0,
+        "quiet complete under-16 window below ceiling keeps 1/16"
+    );
+
+    // Partial DP window hits and consumes the 0->1 ceiling edge while blocking upward inflation.
+    let partial_light = HashMap::from([
+        (url(0), make_worker(4, &[(0, 2, false)])),
+        (url(1), make_worker(4, &[(0, 2, false)])),
+    ]);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &partial_light,
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0 / 16.0,
+        "partial DP window blocks inflation even while limit is binding"
+    );
+
+    // Next complete under-16 window has no new edge; live over-ceiling state still lifts share.
+    let complete_light = HashMap::from([
+        (
+            url(0),
+            make_worker(
+                4,
+                &[(0, 1, false), (1, 1, false), (2, 0, false), (3, 0, false)],
+            ),
+        ),
+        (
+            url(1),
+            make_worker(
+                4,
+                &[(0, 1, false), (1, 1, false), (2, 0, false), (3, 0, false)],
+            ),
+        ),
+    ]);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &complete_light,
+        start + Duration::from_secs(18),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "sustained ceiling across windows lifts the next complete under-16 window"
+    );
+}
+
+#[test]
+fn non_following_count_only_report_only_and_not_ready_limits_do_not_lift_share_under_16() {
+    let start = Instant::now();
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+
+    // 1. Fixed share: 0.5 enforced rate limit beside an idle share: auto admission.
+    let fixed_rl = admitting_spec(
+        1,
+        json!({
+            "auto_adm": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 100, "mode": "enforce" }]
+            },
+            "fixed_adm": {
+                "share": 0.5,
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]
+            }
+        }),
+        json!([
+            { "match": { "model": "fixed-model" }, "profile": "p", "admission": "fixed_adm" },
+            { "match": { "model": "*" }, "profile": "p", "admission": "auto_adm" }
+        ]),
+    );
+    let (engine, workers, members) = admitting_engine(fixed_rl, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let fixed_req = place_req(&members, "fixed-model", 0);
+    assert!(engine.place(&fixed_req).is_ok());
+    assert!(engine.place(&fixed_req).is_ok());
+    assert!(matches!(
+        engine.place(&fixed_req),
+        Err(Unplaced::Shed { .. })
+    ));
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "fixed-share rate-limit refusal must not lift auto found_share"
+    );
+
+    // 2. Fixed share: 0.5 scheduled load limit beside an idle share: auto admission.
+    let fixed_ll = admitting_spec(
+        1,
+        json!({
+            "auto_adm": {
+                "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            },
+            "fixed_adm": {
+                "share": 0.5,
+                "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([
+            { "match": { "model": "fixed-model" }, "profile": "p", "admission": "fixed_adm" },
+            { "match": { "model": "*" }, "profile": "p", "admission": "auto_adm" }
+        ]),
+    );
+    let (engine, workers, members) = admitting_engine(fixed_ll, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let fixed_req = place_req(&members, "fixed-model", -100);
+    let mut held_live = Vec::new();
+    for _ in 0..4 {
+        let mut placed = engine.place(&fixed_req).expect("within fixed 0.5x4x2");
+        placed.sent(Side::Single);
+        held_live.push(placed);
+    }
+    let Err(Unplaced::Held(ticket)) = engine.place(&fixed_req) else {
+        panic!("5th request on fixed_adm must hold");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "fixed-share load-limit hold/ceiling must not lift auto found_share"
+    );
+    drop(held_live);
+
+    // 3. Count-only rate limit (would-refuse, not enforced refusal).
+    let count_only = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "count-only" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(count_only, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let req = place_req(&members, MODEL, 0);
+    for _ in 0..5 {
+        assert!(engine.place(&req).is_ok());
+    }
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "count-only rate-limit would-refuse must not lift found_share"
+    );
+
+    // 4. Report-only load limit (no sent.* terms, never scales by share).
+    let report_only = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "load.queued" }] }] }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(report_only, &catalog);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    feed_window(
+        engine,
+        &workers,
+        [4, 4],
+        &load_reports(2, 2),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "report-only load limit at ceiling must not lift found_share"
+    );
+
+    // 5. NOT_READY worker that crossed ceiling before becoming unhealthy.
+    let counting = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load()
+        .finding_share();
+    let not_ready = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(not_ready, &counting);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    feed_window(engine, &workers, [2, 0], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 1.0 / 16.0);
+    workers[0].set_status(WorkerStatus::NotReady);
+    engine.sweep(start + Duration::from_secs(6));
+    feed_window(
+        engine,
+        &workers,
+        [2, 1],
+        &load_reports(2, 0),
+        start + Duration::from_secs(7),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0 / 16.0,
+        "NotReady worker with prior ceiling mark must not lift quiet lull share"
+    );
+
+    // 6. Lowered limit_percent crossed only by unheld traffic does not lift; holding a lower-band request does.
+    let lowered = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": { "single": [{ "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -100, "limit_percent": 20, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(lowered, &counting);
+    let high_req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&high_req).is_ok());
+    feed_window(engine, &workers, [1, 1], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 1.0 / 16.0);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0 / 16.0,
+        "crossing a lowered limit_percent with only unheld high-priority traffic must not lift share"
+    );
+    let low_req = place_req(&members, MODEL, -100);
+    let Err(Unplaced::Held(ticket)) = engine.place(&low_req) else {
+        panic!("lower-band request must hold once both workers cross 20% mark");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "holding a lower-band request at the lowered limit_percent must lift share to 1.0"
+    );
+}
+
+#[test]
+fn explicit_share_one_beside_share_auto_does_not_lift_found_share_under_16() {
+    let start = Instant::now();
+    let catalog = StageRegistry::builtin().holding_requests().finding_share();
+
+    // 1. Explicit fixed share: 1.0 enforced rate limit beside an idle share: auto admission.
+    let fixed_rl = admitting_spec(
+        1,
+        json!({
+            "auto_adm": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 100, "mode": "enforce" }]
+            },
+            "fixed_whole": {
+                "share": 1.0,
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([
+            { "match": { "model": "fixed-whole" }, "profile": "p", "admission": "fixed_whole" },
+            { "match": { "model": "*" }, "profile": "p", "admission": "auto_adm" }
+        ]),
+    );
+    let (engine, workers, members) = admitting_engine(fixed_rl, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let fixed_req = place_req(&members, "fixed-whole", 0);
+    assert!(engine.place(&fixed_req).is_ok());
+    assert!(engine.place(&fixed_req).is_ok());
+    assert!(matches!(
+        engine.place(&fixed_req),
+        Err(Unplaced::Shed { .. })
+    ));
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "explicit share: 1.0 rate-limit refusal beside share: auto must not lift found_share"
+    );
+
+    // 2. Explicit fixed share: 1.0 scheduled load limit beside an idle share: auto admission.
+    let fixed_ll = admitting_spec(
+        1,
+        json!({
+            "auto_adm": {
+                "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            },
+            "fixed_whole": {
+                "share": 1.0,
+                "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        }),
+        json!([
+            { "match": { "model": "fixed-whole" }, "profile": "p", "admission": "fixed_whole" },
+            { "match": { "model": "*" }, "profile": "p", "admission": "auto_adm" }
+        ]),
+    );
+    let (engine, workers, members) = admitting_engine(fixed_ll, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let fixed_req = place_req(&members, "fixed-whole", -100);
+    let mut held_live = Vec::new();
+    for _ in 0..4 {
+        let mut placed = engine.place(&fixed_req).expect("within fixed 1.0x2x2");
+        placed.sent(Side::Single);
+        held_live.push(placed);
+    }
+    let Err(Unplaced::Held(ticket)) = engine.place(&fixed_req) else {
+        panic!("5th request on fixed_whole must hold");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "explicit share: 1.0 load-limit hold/ceiling beside share: auto must not lift found_share"
+    );
+    drop(held_live);
+}
+
+#[test]
+fn reappearing_ready_worker_with_missing_report_does_not_lift_found_share_under_16() {
+    let start = Instant::now();
+    let one_report = |running: i32, waiting: i32, waiting_tokens: i32| {
+        let mut resp = one_rank_load(0, 0.0, 0.0);
+        resp.loads[0].num_running_reqs = running;
+        resp.loads[0].num_waiting_reqs = waiting;
+        resp.loads[0].num_waiting_uncached_tokens = waiting_tokens;
+        resp
+    };
+
+    // 1. Send+report rule crosses ceiling, goes NotReady, then becomes Ready with a missing field.
+    let spec = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 2,
+                        "metrics": [
+                            { "name": "load.waiting_uncached_tokens" },
+                            { "name": "sent.requests" }
+                        ]
+                    }]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let catalog = StageRegistry::builtin().finding_share();
+    let (engine, workers, members) = admitting_engine(spec, &catalog);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+
+    let busy_queued = HashMap::from([
+        (url(0), one_report(14, 2, 2)),
+        (url(1), one_report(16, 0, 0)),
+    ]);
+    feed_window(engine, &workers, [4, 4], &busy_queued, start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    workers[0].set_status(WorkerStatus::NotReady);
+    engine.sweep(start + Duration::from_secs(6));
+    workers[0].set_status(WorkerStatus::Ready);
+
+    let quiet_missing =
+        HashMap::from([(url(0), one_report(1, 1, 0)), (url(1), one_report(2, 0, 0))]);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &quiet_missing,
+        start + Duration::from_secs(7),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "stale pre-NotReady OVER bit paired with uncounted_bit must not lift quiet lull share"
+    );
+
+    // 2. Multi-rule admission: uncounted rule 0 must not mask counted rule 1 hitting ceiling.
+    let multi = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        {
+                            "limit": 2,
+                            "metrics": [
+                                { "name": "load.waiting_uncached_tokens" },
+                                { "name": "sent.requests" }
+                            ]
+                        },
+                        { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
+                    ]
+                }
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let counting = StageRegistry::builtin()
+        .counting_worker_load()
+        .finding_share();
+    let (engine, workers, members) = admitting_engine(multi, &counting);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+
+    feed_window(engine, &workers, [1, 1], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 1.0 / 16.0);
+
+    let quiet_multi = HashMap::from([(url(0), one_report(1, 1, 0)), (url(1), one_report(1, 0, 0))]);
+    feed_window(
+        engine,
+        &workers,
+        [2, 1],
+        &quiet_multi,
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "counted rule 1 ceiling hit must still lift share even when rule 0 is uncounted"
+    );
+}
+
+#[test]
+fn spec_reload_rebaselines_binding_counts_without_false_lift_or_lockout() {
+    let start = Instant::now();
+    let catalog = StageRegistry::builtin().finding_share();
+
+    // 1. Fixed share: 0.5 with historical refusal promoted to share: auto during a quiet lull.
+    let gen1 = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "share": 0.5,
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(gen1, &catalog);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    assert!(engine.place(&req).is_ok());
+    assert!(matches!(engine.place(&req), Err(Unplaced::Shed { .. })));
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let gen2 = admitting_spec(
+        2,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 100, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let next = AppliedSpec::validate_in(&gen2, &catalog, &[]).expect("valid gen2");
+    engine.apply(next).expect("apply gen2");
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "inherited fixed-share refusals must not cause a false lift after reload"
+    );
+
+    // 2. Renaming a high-refusal admission resets baseline so the first refusal on the new name lifts.
+    let gen1 = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(gen1, &catalog);
+    let req = place_req(&members, MODEL, 0);
+    for _ in 0..10 {
+        let _ = engine.place(&req);
+    }
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let gen2 = admitting_spec(
+        2,
+        json!({
+            "fresh": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "fresh" }]),
+    );
+    let next = AppliedSpec::validate_in(&gen2, &catalog, &[]).expect("valid renamed gen2");
+    engine.apply(next).expect("apply renamed gen2");
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    assert!(engine.place(&req).is_ok());
+    assert!(matches!(engine.place(&req), Err(Unplaced::Shed { .. })));
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "first refusal on renamed admission lifts share without high-watermark lockout"
+    );
+
+    // 3. Refusal across unchanged or empty load polls is preserved until the next fresh snapshot.
+    let gen1 = admitting_spec(
+        1,
+        json!({
+            "batch": {
+                "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            }
+        }),
+        json!([{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]),
+    );
+    let (engine, workers, members) = admitting_engine(gen1, &catalog);
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    let req = place_req(&members, MODEL, 0);
+    assert!(engine.place(&req).is_ok());
+    assert!(engine.place(&req).is_ok());
+    assert!(matches!(engine.place(&req), Err(Unplaced::Shed { .. })));
+    engine.sweep(start + Duration::from_secs(6));
+    publish_reports(engine, &HashMap::new());
+    engine.sweep(start + Duration::from_secs(7));
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(8),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "refusal across unchanged and empty polls still lifts the next fresh window"
+    );
+}
+
+#[test]
+fn a_found_share_recovers_at_or_above_16_without_a_binding_limit() {
+    let start = Instant::now();
+    let engine = standalone_engine();
+    let reg = registry(2);
+    let workers: Arc<[Arc<dyn Worker>]> = reg.get_all().into();
+    engine.set_registry(handed(&reg));
+
+    feed_window(engine, &workers, [4, 4], &load_reports(16, 0), start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+    feed_window(
+        engine,
+        &workers,
+        [2, 2],
+        &load_reports(2, 0),
+        start + Duration::from_secs(6),
+        5,
+    );
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    feed_window(
+        engine,
+        &workers,
+        [8, 8],
+        &load_reports(8, 0),
+        start + Duration::from_secs(12),
+        5,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        1.0,
+        "busy >= 16 solo window recovers to 1.0 without any binding limit"
+    );
+}
+
 #[test]
 fn overflow_safe_accumulation_and_zero_load_reports() {
     let (start, mut share) = (Instant::now(), FoundShare::default());
     let huge = u64::MAX / 2 + 1;
-    assert_eq!(share.read(huge, huge, false, start), None);
+    assert_eq!(share.read(huge, huge, false, false, start), None);
     assert_eq!(
-        share.read(huge, huge, false, start + Duration::from_secs(5)),
+        share.read(huge, huge, false, false, start + Duration::from_secs(5)),
         Some(1.0)
     );
 
     let (start, mut zero) = (Instant::now(), FoundShare::default());
     for s in 0..=11 {
-        let _ = zero.read(0, 0, false, start + Duration::from_secs(s));
+        let _ = zero.read(0, 0, false, false, start + Duration::from_secs(s));
     }
     assert_eq!(
-        zero.read(0, 64, false, start + Duration::from_secs(12)),
+        zero.read(0, 64, false, false, start + Duration::from_secs(12)),
         None
     );
 }

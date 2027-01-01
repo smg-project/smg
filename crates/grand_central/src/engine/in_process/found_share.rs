@@ -27,6 +27,7 @@ struct Window {
     enter_gap: Duration,
     inner_gap: Duration,
     partial: bool,
+    bound: bool,
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +35,7 @@ pub(super) struct FoundShare {
     window: Option<Window>,
     prev_at: Option<Instant>,
     last_pub: u64,
+    last_binding: Option<(u64, u64, u64)>,
     last: Option<f64>,
     idle: Option<Instant>,
     low: Option<Instant>,
@@ -46,6 +48,7 @@ impl FoundShare {
         own: u64,
         reported: u64,
         partial: bool,
+        bound: bool,
         now: Instant,
     ) -> Option<f64> {
         let gap = self
@@ -59,6 +62,7 @@ impl FoundShare {
                 w.reported = w.reported.saturating_add(reported);
                 w.inner_gap = w.inner_gap.max(gap);
                 w.partial |= partial;
+                w.bound |= bound;
                 w
             }
             None => Window {
@@ -69,6 +73,7 @@ impl FoundShare {
                 enter_gap: gap,
                 inner_gap: Duration::ZERO,
                 partial,
+                bound,
             },
         };
         if w.reads < 2 || now.saturating_duration_since(w.from) < WINDOW {
@@ -78,7 +83,7 @@ impl FoundShare {
         let ratio = || (w.own as f64 / w.reported as f64).clamp(1.0 / 64.0, 1.0);
         if w.reported < LEAST_REPORTED.saturating_mul(w.reads) {
             (self.idle, self.low) = (None, None);
-            if !w.partial && w.own > 0 && w.reported > 0 {
+            if w.bound && !w.partial && w.own > 0 && w.reported > 0 {
                 let share = ratio();
                 if share > self.last.unwrap_or(1.0) {
                     self.last = Some(share);
@@ -173,12 +178,31 @@ impl InProcess {
             reported = reported.saturating_add(in_flight);
         }
         self.found_seen.store(seen, Relaxed);
+        if latest_pub == 0 {
+            return;
+        }
+        // Read admission counters before taking `self.found` so the two locks never nest.
+        let binding = document
+            .spec
+            .engine()
+            .admitted()
+            .map_or((0, 0, false), |admitted| admitted.following_binding());
+        let generation = document.spec.generation();
         let mut found = self.found.lock();
         if latest_pub <= found.last_pub {
             return;
         }
         found.last_pub = latest_pub;
-        let _ = found.read(own, reported, partial, now);
+        let (bound, next_carried, next_hits) = match found.last_binding {
+            Some((prev_gen, prev_carried, prev_hits)) if prev_gen == generation => (
+                binding.2 || binding.0 > prev_carried || binding.1 > prev_hits,
+                prev_carried.max(binding.0),
+                prev_hits.max(binding.1),
+            ),
+            _ => (binding.2 || binding.1 > 0, binding.0, binding.1),
+        };
+        found.last_binding = Some((generation, next_carried, next_hits));
+        let _ = found.read(own, reported, partial, bound, now);
     }
 
     #[cfg(test)]

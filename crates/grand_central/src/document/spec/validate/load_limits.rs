@@ -261,6 +261,9 @@ pub(super) fn admitted_of(
                 admission.rate_limits.iter().map(built).collect(),
                 places(),
             );
+            if stated.is_none() {
+                admitted.mark_last_limit_auto();
+            }
         }
         if load_limited {
             let load_share = if reads_sends {
@@ -283,6 +286,9 @@ pub(super) fn admitted_of(
                 ),
             };
             admitted.admit(name, bands, rules, hold, places());
+            if stated.is_none() && reads_sends {
+                admitted.mark_last_admission_auto();
+            }
         }
         any = true;
     }

@@ -619,6 +619,12 @@ impl Counts {
     }
 }
 
+#[derive(Debug, Default)]
+struct Ceiling {
+    over: AtomicI32,
+    hits: AtomicU64,
+}
+
 fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     let mut held = [false; BANDS.len() + 1];
     let mut named = 0_i64;
@@ -671,6 +677,7 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    ceiling: Option<Arc<Ceiling>>,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
 }
@@ -684,6 +691,7 @@ impl LoadLimits {
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
+        ceiling: Option<Arc<Ceiling>>,
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -776,6 +784,7 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            ceiling,
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
         }
@@ -3160,6 +3169,8 @@ struct Admission {
     counts: ArcSwap<Counts>,
     /// Rooms by model, read without a lock; written only under `Admitted::kept`.
     rooms: ArcSwap<KnownRooms>,
+    ceiling: OnceLock<Arc<Ceiling>>,
+    auto_share: bool,
 }
 
 impl Admission {
@@ -3180,6 +3191,7 @@ struct Limited {
     trues: bool,
     by_kind: bool,
     estimates: bool,
+    auto_share: bool,
 }
 
 #[derive(Debug)]
@@ -3347,7 +3359,14 @@ impl Admitted {
             by_kind: limits.iter().any(Limit::counts_by_kind),
             estimates: limits.iter().any(Limit::takes_estimate),
             limits: limits.into(),
+            auto_share: false,
         });
+    }
+
+    pub(crate) fn mark_last_limit_auto(&mut self) {
+        if let Some(last) = self.limited.last_mut() {
+            last.auto_share = true;
+        }
     }
 
     pub(crate) fn takes_estimates(&self) -> bool {
@@ -3524,7 +3543,15 @@ impl Admitted {
             part: AtomicU64::new(Hold::FOLLOWS.to_bits()),
             counts: ArcSwap::default(),
             rooms: ArcSwap::default(),
+            ceiling: OnceLock::new(),
+            auto_share: false,
         });
+    }
+
+    pub(crate) fn mark_last_admission_auto(&mut self) {
+        if let Some(last) = self.admissions.last_mut() {
+            last.auto_share = true;
+        }
     }
 
     pub(crate) fn name_signals(&mut self, columns: &[SignalColumn]) {
@@ -3643,6 +3670,9 @@ impl Admitted {
             return Arc::clone(load_limits);
         }
         let counts = of.counts.load_full();
+        let ceiling = self
+            .admission_follows(of)
+            .then(|| Arc::clone(of.ceiling.get_or_init(Arc::default)));
         let made = |own: &Weak<LoadLimits>| {
             LoadLimits::new(
                 &of.name,
@@ -3654,6 +3684,7 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
+                ceiling,
                 (model, own),
             )
         };
@@ -4988,6 +5019,44 @@ impl Admitted {
         for (name, place, limit) in self.rate_limits() {
             each(name, place, &limit.read());
         }
+    }
+
+    fn admission_follows(&self, of: &Admission) -> bool {
+        of.hold.follows() || (!self.follows && self.alone && of.auto_share)
+    }
+
+    pub(crate) fn following_binding(&self) -> (u64, u64, bool) {
+        let (mut carried, mut hits, mut over) = (0_u64, 0_u64, false);
+        for limited in &self.limited {
+            if !limited.enforces {
+                continue;
+            }
+            let auto = !self.follows && self.alone && limited.auto_share;
+            for limit in &limited.limits {
+                if limit.enforces() && (limit.follows() || auto) {
+                    carried = carried
+                        .saturating_add(limit.read().results[limits::Answer::Refused as usize]);
+                }
+            }
+        }
+        for admission in &self.admissions {
+            if !self.admission_follows(admission) {
+                continue;
+            }
+            if admission.hold.enforce {
+                let kept = admission.counts.load();
+                for row in &kept.judged {
+                    for kind in [Judged::Held, Judged::Full, Judged::BandFull] {
+                        carried = carried.saturating_add(row[kind as usize].load(Relaxed));
+                    }
+                }
+            }
+            if let Some(ceiling) = admission.ceiling.get() {
+                over |= ceiling.over.load(Acquire) > 0;
+                hits = hits.saturating_add(ceiling.hits.load(Acquire));
+            }
+        }
+        (carried, hits, over)
     }
 
     pub(crate) fn counts(&self, mut each: impl FnMut(AdmissionCount<'_>)) {
