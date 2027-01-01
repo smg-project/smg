@@ -923,12 +923,21 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
     let (health, ()) = tokio::join!(
         timed("health check", client.health_check()),
         timed("answer health probe", async {
-            let (rank, out, inbound) = tokio::select! {
-                inbound = rank0_in.recv() => (0u32, &mut rank0_out, inbound),
-                inbound = rank1_in.recv() => (1u32, &mut rank1_out, inbound),
+            let (rank, probe) = loop {
+                let (rank, inbound) = tokio::select! {
+                    inbound = rank0_in.recv() => (0u32, inbound),
+                    inbound = rank1_in.recv() => (1u32, inbound),
+                };
+                match inbound.expect("probe add") {
+                    EngineInbound::Add(probe) => break (rank, probe),
+                    EngineInbound::StartDpWave { .. } => continue,
+                    other => panic!("expected Add, got {other:?}"),
+                }
             };
-            let EngineInbound::Add(probe) = inbound.expect("probe add") else {
-                panic!("expected Add");
+            let out = if rank == 0 {
+                &mut rank0_out
+            } else {
+                &mut rank1_out
             };
             let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
                 engine_index: rank,

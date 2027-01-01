@@ -41,6 +41,7 @@ use trace::Trace;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
+    health_probe,
     kv_events::{record_with_queue, EndpointLocality, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     realtime::{RealtimeAccountingSnapshot, RealtimeDriver, RealtimeMount},
@@ -51,6 +52,7 @@ use crate::{
 pub(crate) const SERVICE_NAME: &str = "vllm.grpc.engine.VllmEngine";
 pub(crate) const SERVER_TYPE: &str = "vllm-grpc";
 const WIRE: &str = "vllm";
+const HEALTH_CHECK_TIMEOUT_ENV: &str = "VLLM_HEALTH_CHECK_TIMEOUT";
 
 /// What `GetModelInfo` reports.
 #[derive(Debug, Clone, Default)]
@@ -221,6 +223,7 @@ pub(super) struct State {
     pub(super) shared: Shared,
     pub(super) tokenizer: TokenizerSlot,
     pub(super) media: Option<MediaGate>,
+    pub(super) health_probe_timeout: Duration,
 }
 
 impl WireState for State {
@@ -235,7 +238,7 @@ impl State {
     }
 
     pub(super) fn active_requests(&self) -> u32 {
-        self.shared.registry.len()
+        u32::try_from(self.shared.registry.active()).unwrap_or(u32::MAX)
     }
 }
 
@@ -314,6 +317,7 @@ impl VllmServicerServer {
             ),
             tokenizer: TokenizerSlot::new(),
             media: config.media_processor.map(MediaGate::new),
+            health_probe_timeout: health_probe::timeout_from_env(HEALTH_CHECK_TIMEOUT_ENV),
         });
         if let Some(tokenizer) = tokenizer {
             let _ = state.tokenizer.set(Some(tokenizer));

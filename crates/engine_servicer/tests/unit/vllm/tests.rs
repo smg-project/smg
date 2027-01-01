@@ -782,26 +782,116 @@ async fn health_check_with_times_out_a_wedged_idle_engine_and_aborts_probe() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
     let mut emb = harness(pooling_model_info(), None).await;
-    let engine = emb.server.state.shared.engine().expect("engine");
-    let (tasks, ()) = tokio::join!(
-        engine.supported_tasks(),
-        answer_supported_tasks(&mut emb.engine_in, &mut emb.engine_out, &["embed"]),
-    );
-    assert_eq!(&*tasks.expect("supported tasks"), ["embed"]);
-    // Wait past the connector's 1 ms timestamp resolution so the utility reply does not count as
-    // output during the wedged probe below.
-    tokio::time::sleep(Duration::from_millis(5)).await;
     let (emb_frozen, emb_probe) = tokio::join!(
         info::health_check_with(&emb.server.state, Duration::from_secs(1)),
-        recv_add(&mut emb.engine_in),
+        async {
+            answer_supported_tasks(&mut emb.engine_in, &mut emb.engine_out, &["embed"]).await;
+            recv_add(&mut emb.engine_in).await
+        },
     );
-    assert!(!emb_frozen.healthy);
+    assert!(!emb_frozen.healthy, "{}", emb_frozen.message);
     assert_eq!(emb_frozen.message, "Health check timeout after 1s");
     assert_eq!(
         recv_abort(&mut emb.engine_in).bounded().await,
         vec![emb_probe.request_id]
     );
     emb.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let mut err_emb = harness(pooling_model_info(), None).await;
+    let (emb_failed, ()) = tokio::join!(
+        info::health_check_with(&err_emb.server.state, Duration::from_secs(5)),
+        async {
+            let call = match err_emb.engine_in.recv().await.expect("inbound") {
+                EngineInbound::Utility(call) => call,
+                other => panic!("expected the supported-tasks call, got {other:?}"),
+            };
+            assert_eq!(call.method, "get_supported_tasks");
+            err_emb
+                .engine_out
+                .send_utility_reply(0, call.call_id, Err("runner wedged".to_string()))
+                .await
+                .expect("utility error reply");
+        },
+    );
+    assert!(!emb_failed.healthy, "{}", emb_failed.message);
+    assert_eq!(emb_failed.message, "Health check probe failed");
+    err_emb
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}
+
+#[tokio::test]
+async fn health_check_reports_draining_if_drain_begins_mid_probe() {
+    let mut h = harness(model_info(), None).await;
+    let (client, server, engine_in, engine_out) = (
+        &mut h.client,
+        &h.server,
+        &mut h.engine_in,
+        &mut h.engine_out,
+    );
+    let (answer, ()) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        async {
+            let probe = recv_add(engine_in).await;
+            server.set_serving(false);
+            engine_out
+                .send_outputs(&batch(
+                    &probe.request_id,
+                    vec![7],
+                    Some(EngineCoreFinishReason::Length),
+                    None,
+                ))
+                .await
+                .expect("probe output");
+        },
+    );
+    let answer = answer.expect("health check").into_inner();
+    assert!(!answer.healthy, "{}", answer.message);
+    assert_eq!(answer.message, "Draining");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn health_check_uses_state_health_probe_timeout() {
+    let mut h = harness(model_info(), None).await;
+    assert_eq!(HEALTH_CHECK_TIMEOUT_ENV, "VLLM_HEALTH_CHECK_TIMEOUT");
+    assert_eq!(
+        h.server.state.health_probe_timeout,
+        health_probe::timeout_from_env(HEALTH_CHECK_TIMEOUT_ENV)
+    );
+    let shared = Shared::new(
+        servicer::KvRelayState::Disabled,
+        Arc::clone(&h.server.state.shared.metrics),
+        None,
+        None,
+    );
+    shared
+        .engine
+        .client
+        .set(h.server.state.shared.engine().expect("engine").clone())
+        .ok()
+        .expect("install engine");
+    let custom = Arc::new(State {
+        trace: OnceLock::new(),
+        model: h.server.state.model.clone(),
+        shared,
+        tokenizer: TokenizerSlot::new(),
+        media: None,
+        health_probe_timeout: Duration::from_secs(1),
+    });
+    let (frozen, probe) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), info::health_check(&custom)),
+        recv_add(&mut h.engine_in),
+    );
+    let frozen = frozen.expect("health_check must honor state.health_probe_timeout");
+    assert!(!frozen.healthy, "{}", frozen.message);
+    assert_eq!(frozen.message, "Health check timeout after 1s");
+    assert_eq!(
+        recv_abort(&mut h.engine_in).bounded().await,
+        vec![probe.request_id]
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
 #[tokio::test]
@@ -834,6 +924,7 @@ async fn healthy_idle_and_busy_vllm_health_check_passes_without_counting_load_or
 
     let mut h = metrics_harness(model_info(), None).await;
     let state = Arc::clone(&h.server.state);
+    let mut info_client = h.client.clone();
     let (client, engine_in, engine_out) = (&mut h.client, &mut h.engine_in, &mut h.engine_out);
     let (answer, probed) = tokio::join!(
         client.health_check(vllm::HealthCheckRequest::default()),
@@ -843,6 +934,15 @@ async fn healthy_idle_and_busy_vllm_health_check_passes_without_counting_load_or
                 state.shared.registry.active(),
                 0,
                 "a probe in flight is not an active request"
+            );
+            let server_info = info_client
+                .get_server_info(vllm::GetServerInfoRequest::default())
+                .await
+                .expect("get_server_info while probe is pending")
+                .into_inner();
+            assert_eq!(
+                server_info.active_requests, 0,
+                "GetServerInfo must not count an in-flight health probe"
             );
             engine_out
                 .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
@@ -967,14 +1067,17 @@ async fn embedding_vllm_health_check_probes_with_uncounted_embed_request() {
 
 #[tokio::test]
 async fn disaggregated_vllm_roles_answer_health_without_a_probe() {
-    for (kv_role, ec_role) in [
-        ("kv_producer", ""),
-        ("kv_consumer", ""),
-        ("kv_both", ""),
-        ("", "ec_producer"),
+    for (kv_role, kv_connector, ec_role) in [
+        ("kv_producer", "", ""),
+        ("kv_consumer", "", ""),
+        ("kv_both", "NixlConnector", ""),
+        ("kv_both", "MooncakeConnector", ""),
+        ("kv_both", "MoRIIOConnector", ""),
+        ("", "", "ec_producer"),
     ] {
         let mut model = model_info();
         model.kv_role = kv_role.to_string();
+        model.kv_connector = kv_connector.to_string();
         model.ec_role = ec_role.to_string();
         let mut h = harness(model, None).await;
         let shallow = h
@@ -983,12 +1086,32 @@ async fn disaggregated_vllm_roles_answer_health_without_a_probe() {
             .await
             .expect("shallow health check")
             .into_inner();
-        assert!(shallow.healthy, "{kv_role:?} {ec_role:?}");
+        assert!(shallow.healthy, "{kv_role:?} {kv_connector:?} {ec_role:?}");
         assert_eq!(
             shallow.message, "Health check passed (disaggregation worker; shallow probe)",
-            "{kv_role:?} {ec_role:?}"
+            "{kv_role:?} {kv_connector:?} {ec_role:?}"
         );
         assert_engine_idle(&mut h.engine_in).await;
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn kv_both_offload_connectors_run_active_health_probe() {
+    for kv_connector in ["LMCacheConnectorV1", "OffloadingConnector"] {
+        let mut model = model_info();
+        model.kv_role = "kv_both".to_string();
+        model.kv_connector = kv_connector.to_string();
+        let mut h = harness(model, None).await;
+        let (client, engine_in, engine_out) = (&mut h.client, &mut h.engine_in, &mut h.engine_out);
+        let (answer, probed) = tokio::join!(
+            client.health_check(vllm::HealthCheckRequest::default()),
+            tokio::time::timeout(Duration::from_secs(2), answer_probe(engine_in, engine_out)),
+        );
+        probed.expect("offload kv_both worker must send an active health probe");
+        let answer = answer.expect("health check").into_inner();
+        assert!(answer.healthy, "{kv_connector}: {}", answer.message);
+        assert_eq!(answer.message, "Health check passed", "{kv_connector}");
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 }

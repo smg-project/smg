@@ -284,6 +284,79 @@ async fn last_output_at_follows_the_engines_batches_and_not_the_dispatches() {
 }
 
 #[tokio::test]
+async fn control_only_frames_do_not_advance_last_output_at() {
+    let (client, mut engine, _ns) = connect().await;
+    let engine_id = engines_id(&client, 0);
+    assert_eq!(client.last_output_at(), None, "nothing received yet");
+
+    let (ok_reply, ()) = tokio::join!(
+        client.call_utility(&engine_id, "get_supported_tasks", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(
+                    0,
+                    call.call_id,
+                    Ok(OpaqueValue::Array(vec![OpaqueValue::from("embed")])),
+                )
+                .await
+                .unwrap();
+        }
+    );
+    assert!(ok_reply.is_ok());
+    assert_eq!(
+        client.last_output_at(),
+        None,
+        "a utility reply is not a scheduler output"
+    );
+
+    let (err_reply, ()) = tokio::join!(
+        client.call_utility(&engine_id, "get_supported_tasks", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(0, call.call_id, Err("runner wedged".to_string()))
+                .await
+                .unwrap();
+        }
+    );
+    assert!(err_reply.is_err());
+    assert_eq!(
+        client.last_output_at(),
+        None,
+        "a failed utility reply is not a scheduler output"
+    );
+
+    engine
+        .send_output(wave_control(0, DpControlMessage::WaveComplete(1)))
+        .await
+        .unwrap();
+    // Follow the wave notice with a utility round-trip to flush the dispatcher's output queue.
+    let (flushed, ()) = tokio::join!(
+        client.call_utility(&engine_id, "is_sleeping", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(0, call.call_id, Ok(OpaqueValue::from(false)))
+                .await
+                .unwrap();
+        }
+    );
+    assert!(flushed.is_ok());
+    assert_eq!(
+        client.last_output_at(),
+        None,
+        "a DP wave control notice is not a scheduler output"
+    );
+}
+
+#[tokio::test]
 async fn an_outputs_less_batch_without_a_load_tail_is_an_output_and_no_step_report() {
     use crate::protocol::sglang::{output::BatchTokenIDSlimOutput, SglangProtocol};
     let (client, mut engine, _ns) = connect_wire::<SglangProtocol>().await;

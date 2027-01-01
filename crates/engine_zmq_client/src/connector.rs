@@ -2199,8 +2199,9 @@ impl<P: EngineProtocol> Client<P> {
         Some(self.inner.output_clock.elapsed().saturating_sub(since))
     }
 
-    /// When the engine last sent an output batch of any kind (a token, a completion, a stats-only
-    /// step), to the millisecond; `None` before the first.
+    /// When the engine last sent a scheduler output batch (a token, a completion, a stats-only
+    /// step), to the millisecond; `None` before the first. Control-only frames (utility replies,
+    /// DP wave notices) do not advance it.
     pub fn last_output_at(&self) -> Option<Instant> {
         let millis = self.inner.last_output_ms.load(Ordering::Relaxed);
         (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
@@ -2726,7 +2727,13 @@ impl<P: EngineProtocol> Dispatcher<P> {
     fn route_batch(&mut self, batch: EngineBatch<P::Output>, received_at: Instant) -> Instant {
         self.consecutive_decode_errors = 0;
         let inner = &self.inner;
-        inner.note_output();
+        let control_only = (batch.utility.is_some() || batch.wave.is_some())
+            && batch.outputs.is_empty()
+            && batch.finished_request_ids.is_empty()
+            && batch.load.is_none();
+        if !control_only {
+            inner.note_output();
+        }
         // An empty batch is a stats-only step report only with a load tail; without one it is the
         // engine's bare liveness signal, an output but no step report.
         if batch.outputs.is_empty() && batch.finished_request_ids.is_empty() && batch.load.is_some()

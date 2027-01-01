@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use engine_zmq_adapter::{PoolerDefaults, ZmqDialect, ZmqEngineClient};
+use engine_zmq_adapter::{pulls_on_do_remote_prefill, PoolerDefaults, ZmqDialect, ZmqEngineClient};
 use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::vllm_proto as vllm;
@@ -69,7 +69,7 @@ pub(super) async fn log_engine_stats(state: Arc<State>) {
 }
 
 pub(super) async fn health_check(state: &Arc<State>) -> vllm::HealthCheckResponse {
-    health_check_with(state, health_probe::DEFAULT_TIMEOUT).await
+    health_check_with(state, state.health_probe_timeout).await
 }
 
 pub(super) async fn health_check_with(
@@ -80,10 +80,9 @@ pub(super) async fn health_check_with(
     if !state.shared.is_serving() {
         return reply(false, state.shared.health_message(PASSED).to_string());
     }
-    let disaggregated = matches!(
-        state.model.kv_role.as_str(),
-        "kv_producer" | "kv_consumer" | "kv_both"
-    ) || state.model.ec_role == "ec_producer";
+    let disaggregated = matches!(state.model.kv_role.as_str(), "kv_producer" | "kv_consumer")
+        || pulls_on_do_remote_prefill(&state.model.kv_connector, &state.model.kv_role)
+        || state.model.ec_role == "ec_producer";
     if disaggregated {
         return reply(true, health_probe::SHALLOW_MESSAGE.to_string());
     }
@@ -92,6 +91,9 @@ pub(super) async fn health_check_with(
     };
     let probe = Box::pin(probe(state, client));
     let verdict = health_probe::run(timeout, || client.last_output_at(), probe).await;
+    if !state.shared.is_serving() {
+        return reply(false, state.shared.health_message(PASSED).to_string());
+    }
     let message = match verdict {
         Verdict::Passed => PASSED.to_string(),
         Verdict::Failed => "Health check probe failed".to_string(),

@@ -927,7 +927,8 @@ pub(crate) fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
 const DO_REMOTE_PREFILL_CONNECTORS: [&str; 3] =
     ["NixlConnector", "MooncakeConnector", "MoRIIOConnector"];
 
-pub(crate) fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
+/// Whether `(kv_connector, kv_role)` is a disaggregated PD connector that pulls remote prefill KV.
+pub fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {
     matches!(kv_role, "kv_consumer" | "kv_both")
         && DO_REMOTE_PREFILL_CONNECTORS.contains(&kv_connector)
 }
