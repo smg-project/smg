@@ -38,7 +38,7 @@ A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
 A preset writes no `tenants` entries.
-Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default` or when `--priority-scheduler-config` lists any resolvable tenant.
 With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
 A supplied spec sets its own caps independently of the scheduler's settings.
 
@@ -94,6 +94,11 @@ Grand Central then places the gateway's requests.
 The spec states the rule of your flags' policy as a profile: its filters, its scorer and its picker.
 The worker that a request goes to is not promised to be the one that the built-in policy would choose.
 
+The built-in policies skip a worker at 8 waiting requests or 80 percent KV-cache use.
+Under Grand Central, plain workers omit both limits by default so conversations keep their cached text.
+Pass `--worker-overload-protection` to restore both limits, or state either threshold flag alone.
+Prefill/decode pairs keep both limits by default.
+
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
 A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them as a JSON object, `"labels": {"policy": "round_robin"}`.
 
@@ -117,7 +122,12 @@ That covers:
 - `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
 
 A supplied spec states its own load limits.
-Otherwise each threshold becomes a load limit for every role in the plan, under an admission named `worker_load_<plan>`.
+Without one, the gateway writes active thresholds under `worker_load_<plan>`:
+
+- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default;
+- for `single`, only thresholds you state (or both with `--worker-overload-protection`);
+- for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, both by default, as on pairs.
+
 `--print-policy-spec` shows these limits.
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
@@ -128,10 +138,11 @@ Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below th
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
 
-With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
+When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
+Where a pair has limits beside a bare `single` binding, as under `--enable-igw`, the switch stays on for pair roles while plain `single` workers omit controller defaults.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
-Under a controller, the gateway honors that switch for default-judged followed workers.
+Under a controller, the gateway applies the same role-scoped switch to default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
@@ -288,7 +299,7 @@ An edit empties the kept decisions, as a restart does.
 
 Two parts of a spec take a restart, because the gateway reads them at its start alone.
 One is `plans.pd-pair.pairing`.
-The other is the workers of a binding's [`shadow`](policy-spec.md#a-shadow), with what its copies are placed by; its `percent` takes no restart.
+The other is the workers of a binding's [`shadow`](policy-spec.md#a-shadow), with what its copies are placed by; its `percent` and `live_workers` take no restart.
 An edit that changes one of them is refused, and the warning names it.
 
 An edit cannot turn on `explain.sample` or `issue_session_id` while the spec in force has neither.
@@ -351,6 +362,31 @@ A gateway that stops leaves the mesh before it drains, so its peers take its par
 In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
 The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
 A gateway cut off from that API keeps its last count, so its part can be stale.
+
+### What a mesh shares of cached prompts
+
+Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.
+A request that arrives at another gateway can then go to the worker that holds its prefix.
+
+| A request | Shared |
+|---|---|
+| Routed by its text to a single worker, as an HTTP chat | Yes, where the cache index is a tree, the default |
+| Routed by token ids: a gRPC worker, `input_ids`, the routing-tokens header | Not yet. A worker that pushes cache events tells each gateway itself |
+| Placed on a prefill-decode pair | Not yet |
+
+The start says the same in one warning.
+
+- **A late gateway:** one that joins learns a model's prompts from its first repair, keeping each prompt's peer age.
+- **Workers:** a gateway drops what it hears of a worker that it does not know, that does not serve the prompt's model, or that is host-local (ZMQ or an InferencePool).
+- **`/flush_cache`:** it empties the record of the gateway that takes the call, as under classic (cross-gateway flush propagation is tracked in #15028).
+  Its peers keep theirs, so a later peer repair or send can name the flushed worker again until peers evict or flush it.
+- **Classic gateways:** one that runs the classic policies shares with one that runs Grand Central.
+  Where a worker serves several models, the two kinds share the prompts of its first model alone.
+
+**Prompts cross the mesh.**
+A gateway sends a hash of each prompt.
+A peer that lacks the text asks another gateway, whose answer carries the prompts of that model whole.
+Without `--mesh-tls-ca-cert`, `--mesh-tls-cert` and `--mesh-tls-key` they cross the network in clear text, as between classic gateways.
 
 ## What the start refuses
 

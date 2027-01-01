@@ -21,7 +21,7 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::{has_control_character, DECLARED_PROVIDER_LABEL},
+    labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
     registry::WorkerId,
     worker::JobStatus,
     workflow::{find_workers_by_url, RemovalSelection, WorkerRemovalRequest},
@@ -289,6 +289,12 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             return Err(bad_request(format!(
                 "label '{key}' is under '{DISCOVERY_LABEL_PREFIX}', a prefix reserved for \
                  worker discovery"
+            )));
+        }
+        if key == SHADOW_LABEL && value.is_empty() {
+            return Err(bad_request(format!(
+                "label '{key}' must name the worker's set of shadow workers: with an empty name \
+                 it would serve no client and get no copy"
             )));
         }
         if value.len() > MAX_LABEL_VALUE_BYTES || has_control_character(value) {

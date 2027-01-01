@@ -20,15 +20,16 @@ use tokio::sync::Notify;
 
 use super::{
     realtime_sessions::holding_on,
-    tests::{plain_worker, streaming_router, Wrapper},
+    tests::{plain_worker, streaming_router_with_registry, Wrapper},
     *,
 };
 use crate::{
     config::types::PolicyConfig,
     observability::cache_trace,
     routers::{
-        common::placement::hold::{
-            engine_under, holding_spec, lending_engine_under, limited_spec, until,
+        common::placement::{
+            hold::{engine_under, holding_spec, lending_engine_under, limited_spec, until},
+            tests::engine_registry,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -121,7 +122,7 @@ fn counted(router: &Router) -> (u64, u64) {
 async fn a_held_chat_passes_at_the_end_of_the_chat_ahead(streamed: bool) {
     let (url, taken, let_go) = holding_worker().await;
     let workers = vec![plain_worker(&url)];
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     holding_on(&router, 60_000).await;
     let at_worker = || taken.load(Ordering::SeqCst);
     let answered = Cell::new(false);
@@ -333,7 +334,8 @@ async fn refused_alike_on_both_paths(
 async fn a_streamed_chat_a_full_hold_refuses_is_decided_and_counted_once() {
     let (url, taken, let_go) = holding_worker().await;
     let workers = vec![plain_worker(&url)];
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     holding_on(&router, 60_000).await;
     let at_worker = || taken.load(Ordering::SeqCst) == 1;
@@ -363,7 +365,8 @@ async fn a_streamed_chat_a_full_hold_refuses_is_decided_and_counted_once() {
 async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     let (url, _taken, let_go) = holding_worker().await;
     let workers = vec![worker_of(&url, "m")];
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
@@ -434,7 +437,8 @@ async fn handed_back_by_a_second_model(
 
 #[tokio::test(start_paused = true)]
 async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![]);
     router.retry_config.max_retries = 1;
     let worker = worker_of("http://127.0.0.1:9", "m");
     router.worker_registry.register_or_replace(Arc::new(worker));
@@ -471,7 +475,8 @@ async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
 #[tokio::test(start_paused = true)]
 async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
     let (url, taken, let_go) = holding_worker().await;
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![]);
     router.retry_config.max_retries = 1;
     let worker = worker_of("http://127.0.0.1:9", "m");
     router.worker_registry.register_or_replace(Arc::new(worker));
@@ -493,7 +498,8 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
 #[tokio::test(start_paused = true)]
 async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answered() {
     let (url, taken, let_go) = holding_worker().await;
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![]);
     router.retry_config.max_retries = 1;
     for (model, at) in [("m", "http://127.0.0.1:9"), ("other", url.as_str())] {
         let worker = worker_of(at, model);
@@ -540,7 +546,8 @@ async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answe
 
 #[tokio::test(start_paused = true)]
 async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![]);
     router.retry_config.max_retries = 2;
     let (url, taken, let_go) = holding_worker().await;
     let_go.notify_one();
@@ -691,8 +698,8 @@ async fn wait_and_hand_back(
 async fn a_placement_handed_back_by_a_second_model_is_reused_without_double_charging_rate_limit() {
     let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
     let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url_m, "m")],
     );
@@ -765,8 +772,8 @@ async fn selection_reregistration_on_a_pending_ticket_binds_the_resumed_turn() {
     use smg_worker::test_support::tracked_http_gate;
 
     let url = "http://127.0.0.1:9";
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(url, "m")],
     );
@@ -827,8 +834,8 @@ async fn stale_handback(rate_limited: bool) {
     use smg_worker::test_support::tracked_http_gate;
 
     let (url, seen) = capturing_worker(StatusCode::OK).await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url, "m")],
     );
@@ -914,8 +921,8 @@ async fn stale_handback(rate_limited: bool) {
 #[tokio::test]
 async fn a_chat_placed_as_an_alias_appears_is_read_and_sent_under_its_models_name() {
     let (url, seen) = capturing_worker(StatusCode::OK).await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url, "m")],
     );
@@ -966,8 +973,8 @@ async fn a_chat_placed_as_an_alias_appears_is_read_and_sent_under_its_models_nam
 async fn a_chat_placed_between_an_alias_and_its_fleet_is_handed_back_unread() {
     use std::sync::mpsc;
 
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of("http://127.0.0.1:9", "m")],
     );
@@ -1020,8 +1027,8 @@ async fn a_chat_placed_between_an_alias_and_its_fleet_is_handed_back_unread() {
 async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_body() {
     let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
     let plain_url = "http://127.0.0.1:9";
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(plain_url, "m")],
     );
@@ -1092,8 +1099,8 @@ async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_
 async fn a_model_less_generate_handed_back_by_a_mutating_worker_reuses_its_placement() {
     let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
     let plain_url = "http://127.0.0.1:9";
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(plain_url, "m")],
     );
@@ -1165,8 +1172,8 @@ async fn a_placement_handed_back_is_dropped_when_the_body_names_another_or_unser
     let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
     let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
 
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url_m, "m")],
     );
@@ -1206,8 +1213,8 @@ async fn a_placement_handed_back_is_dropped_when_the_body_names_another_or_unser
     })
     .await;
 
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url_m, "m")],
     );
@@ -1252,8 +1259,8 @@ async fn cross_model_handback_preserves_paid_admission_and_enforces_target_load_
     let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
     let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
 
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url_m, "m")],
     );
@@ -1321,8 +1328,8 @@ async fn cross_model_handback_charges_different_admission_on_target_model() {
     let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
     let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
 
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url_m, "m")],
     );
@@ -1404,8 +1411,8 @@ async fn cross_model_handback_charges_different_admission_on_target_model() {
         .await;
     assert_eq!(second_m.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    let mut router_spent = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router_spent = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&url_m, "m"), worker_of(&url_other, "other")],
     );
@@ -1647,8 +1654,8 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
     let plain_url = "http://127.0.0.1:9";
 
     for second_model in [false, true] {
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![worker_of(plain_url, "m")],
         );
@@ -1723,8 +1730,8 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
 #[tokio::test]
 async fn carried_handback_preserves_paid_admission_after_outcome_taken() {
     let (worker_url, seen) = capturing_worker(StatusCode::OK).await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&worker_url, "m")],
     );
@@ -1775,8 +1782,8 @@ async fn carried_handback_preserves_paid_admission_after_outcome_taken() {
 async fn a_carried_placement_is_consumed_once_and_does_not_repeat_on_retry() {
     let (fail_url, seen_fail) = capturing_worker(StatusCode::BAD_GATEWAY).await;
     let (ok_url, seen_ok) = capturing_worker(StatusCode::OK).await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let mut router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![worker_of(&fail_url, "m")],
     );
@@ -1908,7 +1915,7 @@ async fn preempting_igw_app_with_rpm(
     use openai_protocol::validated::ValidatedJson;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
@@ -1930,7 +1937,7 @@ async fn preempting_igw_app_with_rpm(
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let mut gate = json!({
         "load_limits": {
             "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
@@ -2225,8 +2232,8 @@ async fn a_stale_or_unready_carried_worker_is_released_and_reselected_without_do
     ] {
         seen_1.lock().clear();
         seen_2.lock().clear();
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![worker_of(&url_1, "m")],
         );
@@ -2310,7 +2317,7 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     use tower::ServiceExt;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{
             factory::router_ids,
@@ -2408,7 +2415,7 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     registry
         .register(Arc::new(worker_of("http://127.0.0.1:9", "m")))
         .expect("register http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     holding_rpm_on(&http_router, 1).await;
 
@@ -2892,7 +2899,7 @@ async fn igw_grpc_switch_setup(
     Arc<AtomicUsize>,
 ) {
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
@@ -2914,7 +2921,7 @@ async fn igw_grpc_switch_setup(
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     let grpc_hits = Arc::new(AtomicUsize::new(0));
     let gateway = Box::pin(Gateway::from_config(
@@ -3302,7 +3309,7 @@ async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, 
     assert_ne!(counts_whole, chats.holders, "a held part counts less");
     let (url, taken, let_go) = holding_worker().await;
     let workers = vec![plain_worker(&url)];
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     sized_on(&router, capacity, chats.holders).await;
     let at_worker = || taken.load(Ordering::SeqCst);
     let reads = |tokens: u32| [(f64::from(tokens), f64::from(capacity))];
@@ -3455,7 +3462,8 @@ async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders
         ("best-fit", false),
     ] {
         let workers = vec![plain_worker(&url)];
-        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let mut router =
+            streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
         router.retry_config.max_retries = 1;
         let engine = engine_under(&router.worker_registry, &ordered_holding_spec(order));
         router.policy_registry.set_engine(engine);
@@ -3481,7 +3489,8 @@ async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders
 async fn a_smallest_first_queue_dispatches_a_smaller_plain_http_chat_first() {
     let (url, seen, let_go) = recording_holding_worker().await;
     let workers = vec![plain_worker(&url)];
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     let engine = engine_under(
         &router.worker_registry,
@@ -4168,7 +4177,8 @@ async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
     const MODEL: &str = "carried-timeout/kimi-k3";
     let (url, taken, _go) = holding_worker().await;
     let worker = worker_of(&url, MODEL);
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
@@ -4199,4 +4209,61 @@ async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
     assert_eq!(answer.headers()[RETRY_AFTER], "3");
     assert_eq!(taken.load(Ordering::SeqCst), 0);
     assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() {
+    check_single_pool_hold(true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn select_worker_for_model_arms_single_pool_hold_while_ticket_waits() {
+    check_single_pool_hold(false);
+}
+
+fn check_single_pool_hold(transcription: bool) {
+    const MODEL: &str = "http-pool-hold";
+    let worker = worker_of("http://127.0.0.1:9721", MODEL);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
+    let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
+    router.policy_registry.set_engine(engine);
+    router.policy_registry.single_pool_holds().set_enabled(true);
+    let own = placement::OwnPlacer(Some(engine));
+
+    let select = |hold: Option<&placement::RequestHold>| {
+        let inputs = PlacementInputs {
+            hold,
+            ..Default::default()
+        };
+        if transcription {
+            router
+                .select_transcription_worker(own, None, MODEL, inputs, None)
+                .ok()
+        } else {
+            router
+                .select_worker_for_model(own, None, MODEL, inputs, None, placement::Stated::nothing)
+                .ok()
+        }
+    };
+    let full = select(None)
+        .expect("first request fills pool")
+        .target()
+        .guard(None);
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
+
+    let hold = placement::RequestHold::default();
+    assert!(select(Some(&hold)).is_none());
+    assert!(hold.waits());
+    assert_eq!(
+        router.policy_registry.single_pool_holds().tracked(),
+        (1, 1),
+        "the selection must arm SinglePoolHold while waiting"
+    );
+    assert!(router
+        .policy_registry
+        .single_pool_holds()
+        .has_other(MODEL, RoutingPool::GrpcPipelineRegular));
+    drop((hold, full));
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
 }

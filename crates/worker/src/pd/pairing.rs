@@ -19,7 +19,7 @@
 //! runtimes where the requests are runtime-specific) is that wire's fact: it holds in every
 //! mode, where the pairs are made (the host's pair index).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 pub use crate::settings::PdPairingMode;
 use crate::{
@@ -130,7 +130,7 @@ pub struct PdPairing {
     transport: Option<String>,
     profile: Option<KvTransferProfile>,
     version: Option<String>,
-    kv_layout: BTreeMap<&'static str, String>,
+    kv_layout: [Option<String>; LAYOUT_FACTS.len()],
 }
 
 impl PdPairing {
@@ -189,11 +189,10 @@ impl PdPairing {
 
     /// The KV layout facts the worker reported, each under its label, in the facts' own order.
     pub fn kv_layout(&self) -> impl Iterator<Item = (&'static str, &str)> + '_ {
-        LAYOUT_FACTS.iter().filter_map(|(short, label, _)| {
-            self.kv_layout
-                .get(short)
-                .map(|value| (*label, value.as_str()))
-        })
+        LAYOUT_FACTS
+            .iter()
+            .zip(&self.kv_layout)
+            .filter_map(|((_, label, _), value)| Some((*label, value.as_deref()?)))
     }
 
     /// Version is left out: it only counts under strict mode, and a rolling upgrade would otherwise
@@ -202,24 +201,27 @@ impl PdPairing {
         let mut base = if let Some(explicit) = &self.explicit {
             explicit.clone()
         } else {
-            let layout: Vec<String> = LAYOUT_FACTS
-                .iter()
-                .filter_map(|(short, _, _)| {
-                    self.kv_layout
-                        .get(short)
-                        .map(|value| format!("{short}={value}"))
-                })
-                .collect();
-            format!(
-                "{}/{}/{}",
+            let mut out = format!(
+                "{}/{}/",
                 self.runtime.as_str(),
                 self.transport.as_deref().unwrap_or("?"),
-                if layout.is_empty() {
-                    "?".to_string()
-                } else {
-                    layout.join(",")
-                },
-            )
+            );
+            let mut first = true;
+            for ((short, _, _), value) in LAYOUT_FACTS.iter().zip(&self.kv_layout) {
+                if let Some(value) = value {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str(short);
+                    out.push('=');
+                    out.push_str(value);
+                }
+            }
+            if first {
+                out.push('?');
+            }
+            out
         };
         if let Some(prepared) = &self.prepared {
             let short = &prepared[..prepared.floor_char_boundary(12)];
@@ -284,11 +286,12 @@ impl PdPairing {
         {
             return Some(mismatch);
         }
-        for (short, label, _) in LAYOUT_FACTS {
-            let agreement = Agreement::of(
-                self.kv_layout.get(short).map(String::as_str),
-                other.kv_layout.get(short).map(String::as_str),
-            );
+        for (((_, label, _), mine), theirs) in LAYOUT_FACTS
+            .iter()
+            .zip(&self.kv_layout)
+            .zip(&other.kv_layout)
+        {
+            let agreement = Agreement::of(mine.as_deref(), theirs.as_deref());
             if let Some(mismatch) = agreement.hard_fact(
                 PairingMismatch::KvLayout(label),
                 label,
@@ -411,28 +414,27 @@ fn normalise_model_dtype(raw: &str) -> Option<String> {
     }
 }
 
-fn kv_layout_of(labels: &HashMap<String, String>) -> BTreeMap<&'static str, String> {
-    LAYOUT_FACTS
-        .iter()
-        .filter_map(|(short, label, aliases)| {
-            std::iter::once(label)
-                .chain(aliases.iter())
-                .find_map(|name| {
-                    let value = non_empty(labels.get(*name))?;
-                    if *short == "model" {
-                        normalise_model_dtype(&value)
-                    } else {
-                        Some(value.to_ascii_lowercase())
-                    }
-                })
-                .map(|value| (*short, value))
-        })
-        .collect()
+fn kv_layout_of(labels: &HashMap<String, String>) -> [Option<String>; LAYOUT_FACTS.len()] {
+    std::array::from_fn(|idx| {
+        let (short, label, aliases) = LAYOUT_FACTS[idx];
+        std::iter::once(label)
+            .chain(aliases.iter().copied())
+            .find_map(|name| {
+                let value = non_empty(labels.get(name))?;
+                if short == "model" {
+                    normalise_model_dtype(&value)
+                } else {
+                    Some(value.to_ascii_lowercase())
+                }
+            })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod layout_parity_tests;
 
     fn spec(runtime: RuntimeType, labels: &[(&str, &str)]) -> WorkerSpec {
         let mut spec = WorkerSpec::new("grpc://w:1");

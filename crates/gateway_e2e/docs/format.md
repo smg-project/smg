@@ -123,7 +123,7 @@ The condition is one of `report_read`, a load report the gateway has read, `metr
 | `aborts` | `{ worker, count }`: waits until the worker's `/admin/ops/all` reports an abort count matching `count` (a bound). | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
+A `report_read` of one worker names `running`, `waiting` or both, and optional `of` for one gateway's name on a multi-gateway cell; it is refused under `controller` or with more than one gateway when `of` is omitted.
 `gateway_reads`, its old name, is read as `report_read`.
 An open request that fails while an `until` waits fails the step.
 

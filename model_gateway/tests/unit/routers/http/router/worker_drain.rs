@@ -5,7 +5,7 @@ use http_body_util::BodyExt;
 use smg_worker::worker::WorkerStatus;
 
 use super::{
-    tests::{plain_worker, streaming_router},
+    tests::{plain_worker, streaming_router, streaming_router_with_registry},
     *,
 };
 use crate::{
@@ -339,13 +339,12 @@ async fn raw_route_reselects_before_reading_the_upload_or_refuses_it_unread() {
     for alternate in [false, true] {
         let (other, hits) = counting_worker("/generate", StatusCode::OK).await;
         let (url, arrivals) = counting_worker("/generate", StatusCode::OK).await;
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let (policies, heard) = hearing_session_engine();
+        let router = streaming_router_with_registry(
+            Arc::new(policies),
             1024,
             vec![holds::worker_of(&url, "m")],
         );
-        let (policies, heard) = hearing_session_engine();
-        router.policy_registry = Arc::new(policies);
         let registry = Arc::clone(&router.worker_registry);
         let worker = registry.get_by_url(&url).unwrap();
         let polls = Arc::new(AtomicUsize::new(0));
@@ -408,15 +407,14 @@ async fn multipart_fence_only_counts_a_terminal_router_error_or_the_real_retry()
         (2, budget, Some(StatusCode::SERVICE_UNAVAILABLE)),
     ] {
         let (a, arrivals) = counting_worker(AUDIO, StatusCode::OK).await;
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let (policies, heard) = hearing_session_engine();
+        let mut router = streaming_router_with_registry(
+            Arc::new(policies),
             1024,
             vec![holds::worker_of(&a, "m")],
         );
         router.retry_config = fast_retry_config(tries);
         router.max_buffered_request_bytes = limit;
-        let (policies, heard) = hearing_session_engine();
-        router.policy_registry = Arc::new(policies);
         let registry = Arc::clone(&router.worker_registry);
         let worker = registry.get_by_url(&a).unwrap();
         let next = match retry {

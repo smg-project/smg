@@ -3,6 +3,9 @@
 //! This module provides functionality to apply chat templates to messages,
 //! similar to HuggingFace transformers' apply_chat_template method.
 
+mod guard_break;
+mod lower;
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -971,6 +974,9 @@ struct RenderedKey {
     thinking_mode_words: bool,
 }
 
+/// `(source, emit_split_rewrote)` from load-time lowering.
+type LoweredTemplate = (String, bool);
+
 /// What a template's text says before it is compiled: the answers a
 /// [`ChatTemplateState`] keeps per template.
 #[derive(Default)]
@@ -990,8 +996,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
-    /// Pre-lowered template source from the single detection AST parse, when rewritten.
-    lowered: Option<String>,
+    /// Pre-lowered template source `(source, emit_split_rewrote)` from the single detection parse.
+    lowered: Option<LoweredTemplate>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -1036,7 +1042,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
-    Option<String>,
+    Option<LoweredTemplate>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -1061,7 +1067,10 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
-    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
+    let lowered = match emit_split::split_emit_concats_from_nodes(&template, &nodes).0 {
+        Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
+        None => lower::lower_from_ast(&template, &ast).map(|s| (s, false)),
+    };
     (
         content_format,
         think_in_prefill,
@@ -4056,7 +4065,11 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
-    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    let plain = plain_generation_blocks(&template);
+    let lowered = match emit_split::split_emit_concats(&plain) {
+        Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
+        None => lower::lower_template(&plain).map(|s| (s, false)),
+    };
     build_environment_with_lowered(template, lowered)
 }
 
@@ -4064,7 +4077,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 /// the original template if compiling the rewritten source fails.
 fn build_environment_with_lowered(
     template: String,
-    lowered: Option<String>,
+    lowered: Option<LoweredTemplate>,
 ) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
@@ -4084,13 +4097,14 @@ fn build_environment_with_lowered(
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    let (compiled, was_lowered) = match lowered {
-        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
-            Ok(()) => (Ok(()), true),
+    let (compiled, register_emit_split) = match lowered {
+        Some((rewritten, emit_split)) => match env.add_template_owned("chat".to_owned(), rewritten)
+        {
+            Ok(()) => (Ok(()), emit_split),
             Err(error) => {
                 tracing::debug!(
                     error = %error,
-                    "emit_split rewrite did not compile; using the template as written"
+                    "load-time template lowering did not compile; using the template as written"
                 );
                 (env.add_template_owned("chat".to_owned(), template), false)
             }
@@ -4106,7 +4120,7 @@ fn build_environment_with_lowered(
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
-    if was_lowered {
+    if register_emit_split {
         use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
@@ -5451,22 +5465,27 @@ pub(crate) fn python_isspace(c: char) -> bool {
 /// there. Either way only the final message carries the marker.
 fn continuation_marker(messages: &[JsonValue], params: &ChatTemplateParams) -> Cow<'static, str> {
     let words = CONTINUE_FINAL_MESSAGE_TAG.trim_end();
-    fn longest_run(text: &str, words: &str, longest: &mut Option<usize>) {
-        for (at, _) in text.match_indices(words) {
-            let run = text[at + words.len()..]
-                .bytes()
-                .take_while(|&b| b == b'_')
+    let finder = memchr::memmem::Finder::new(words.as_bytes());
+    fn longest_run(text: &str, finder: &memchr::memmem::Finder<'_>, longest: &mut Option<usize>) {
+        let needle_len = finder.needle().len();
+        if text.len() < needle_len {
+            return;
+        }
+        for at in finder.find_iter(text.as_bytes()) {
+            let run = text.as_bytes()[at + needle_len..]
+                .iter()
+                .take_while(|&&b| b == b'_')
                 .count();
             *longest = Some(longest.map_or(run, |n| n.max(run)));
         }
     }
-    fn walk(value: &JsonValue, words: &str, longest: &mut Option<usize>) {
+    fn walk(value: &JsonValue, finder: &memchr::memmem::Finder<'_>, longest: &mut Option<usize>) {
         match value {
-            JsonValue::String(text) => longest_run(text, words, longest),
-            JsonValue::Array(items) => items.iter().for_each(|item| walk(item, words, longest)),
+            JsonValue::String(text) => longest_run(text, finder, longest),
+            JsonValue::Array(items) => items.iter().for_each(|item| walk(item, finder, longest)),
             JsonValue::Object(fields) => fields.iter().for_each(|(key, item)| {
-                longest_run(key, words, longest);
-                walk(item, words, longest);
+                longest_run(key, finder, longest);
+                walk(item, finder, longest);
             }),
             _ => {}
         }
@@ -5477,11 +5496,11 @@ fn continuation_marker(messages: &[JsonValue], params: &ChatTemplateParams) -> C
         .chain(params.tools.into_iter().flatten())
         .chain(params.documents.into_iter().flatten())
     {
-        walk(value, words, &mut longest);
+        walk(value, &finder, &mut longest);
     }
     for (key, value) in params.template_kwargs.into_iter().flatten() {
-        longest_run(key, words, &mut longest);
-        walk(value, words, &mut longest);
+        longest_run(key, &finder, &mut longest);
+        walk(value, &finder, &mut longest);
     }
     match longest {
         Some(n) => Cow::Owned(format!("{words}{} ", "_".repeat(n + 1))),
@@ -5843,29 +5862,79 @@ pub(crate) enum WideOwnedMessage {
     Hashed,
 }
 
-/// Compact JSON object preserving insertion order without hashing.
-struct OwnedMap(Box<[(Value, Value)]>);
-
-impl OwnedMap {
-    fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
-        if map.len() > OWNED_MAP_LINEAR_MAX {
-            return Value::from_serialize(map);
-        }
-        let mut entries = Vec::with_capacity(map.len());
-        for (k, v) in map {
-            entries.push((Value::from(k.as_str()), json_to_value(v)));
-        }
-        Value::from_object(Self(entries.into_boxed_slice()))
+/// Keys of 4..=16 bytes compare as fixed 4- and 8-byte windows: inline loads, no `bcmp` call.
+#[inline(always)]
+fn str_eq_short(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a.len();
+    if b.len() != n {
+        return false;
+    }
+    match n {
+        0 => true,
+        1..=3 => a == b,
+        4 => a[..4] == b[..4],
+        5..=7 => a[..4] == b[..4] && a[n - 4..n] == b[n - 4..n],
+        8 => a[..8] == b[..8],
+        9..=16 => a[..8] == b[..8] && a[n - 8..n] == b[n - 8..n],
+        _ => a == b,
     }
 }
 
-impl std::fmt::Debug for OwnedMap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut map = f.debug_map();
-        for (k, v) in &self.0 {
-            map.entry(k, v);
+/// Compact JSON object preserving insertion order without hashing; 2-key maps
+/// store entries inline inside the `Arc` without a second heap allocation.
+struct OwnedMap<S = Box<[(Value, Value)]>>(S);
+
+impl OwnedMap {
+    fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
+        let len = map.len();
+        if len > OWNED_MAP_LINEAR_MAX {
+            return Value::from_serialize(map);
         }
-        map.finish()
+        if len == 0 {
+            return Value::from_object(OwnedMap(Box::default()));
+        }
+        if len == 2 {
+            let mut iter = map.iter();
+            if let (Some((k0, v0)), Some((k1, v1))) = (iter.next(), iter.next()) {
+                return Value::from_object(OwnedMap([
+                    (Value::from(k0.as_str()), json_to_value(v0)),
+                    (Value::from(k1.as_str()), json_to_value(v1)),
+                ]));
+            }
+        }
+        let mut entries = Vec::with_capacity(len);
+        for (k, v) in map {
+            entries.push((Value::from(k.as_str()), json_to_value(v)));
+        }
+        Value::from_object(OwnedMap(entries.into_boxed_slice()))
+    }
+}
+
+fn debug_owned_map_entries(
+    entries: &[(Value, Value)],
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    let mut map = f.debug_map();
+    for (k, v) in entries {
+        map.entry(k, v);
+    }
+    map.finish()
+}
+
+#[inline(always)]
+fn lookup_owned_map(entries: &[(Value, Value)], key: &str) -> Option<Value> {
+    for (k, v) in entries {
+        if k.as_str().is_some_and(|s| str_eq_short(s, key)) {
+            return Some(v.clone());
+        }
+    }
+    None
+}
+
+impl<S: AsRef<[(Value, Value)]>> std::fmt::Debug for OwnedMap<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        debug_owned_map_entries(self.0.as_ref(), f)
     }
 }
 
@@ -5890,19 +5959,17 @@ fn dispatch_map_get(
     }
 }
 
-impl Object for OwnedMap {
+impl<S: AsRef<[(Value, Value)]> + Send + Sync + 'static> Object for OwnedMap<S> {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
 
     fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
-        self.0
-            .iter()
-            .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.clone()))
+        lookup_owned_map(self.0.as_ref(), key)
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        self.get_value_by_str(key.as_str()?)
+        lookup_owned_map(self.0.as_ref(), key.as_str()?)
     }
 
     fn call_method(
@@ -5918,7 +5985,11 @@ impl Object for OwnedMap {
                     let () = minijinja::value::from_args(args)?;
                 }
                 Ok(Value::make_object_iterable(Arc::clone(self), |m| {
-                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
+                    Box::new(
+                        m.0.as_ref()
+                            .iter()
+                            .map(|(k, v)| Value::from([k.clone(), v.clone()])),
+                    )
                 }))
             }
             _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
@@ -5927,12 +5998,12 @@ impl Object for OwnedMap {
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
         self.mapped_rev_key_value_enumerator(|this| {
-            Box::new(this.0.iter().map(|(k, v)| (k.clone(), v.clone())))
+            Box::new(this.0.as_ref().iter().map(|(k, v)| (k.clone(), v.clone())))
         })
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        Some(self.0.len())
+        Some(self.0.as_ref().len())
     }
 }
 
@@ -6708,8 +6779,8 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
-    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
-    /// every observable of a loaded template other than render speed equals the unlowered build.
+    /// Unlowered source kept when load-time lowering rewrote `env`; all post-load analyses read
+    /// this so every observable of a loaded template other than render speed equals the unlowered build.
     original_source: Option<String>,
 }
 
@@ -7297,8 +7368,8 @@ impl ChatTemplateState {
         )
     }
 
-    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
-    /// sees the original template and all observables other than render speed stay unchanged.
+    /// Returns the unlowered source when load-time lowering rewrote `env`, so every post-load
+    /// analysis sees the original template and all observables other than render speed stay unchanged.
     fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
         self.original_source
             .as_deref()

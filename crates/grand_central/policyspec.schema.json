@@ -251,7 +251,7 @@
           }
         },
         "default": {
-          "description": "The priority of a request that states none: no listed value in its\nheader, no number other than 0 from its host, and none under its\ntenant. Also the cap of a tenant for which neither its entry nor\nthat of `\"*\"` writes a `max_priority`. Unwritten: 0.",
+          "description": "The priority of a request that states none: no listed value in its\nheader, no number other than 0 from its host, and none under its\ntenant. Unwritten: 0.",
           "type": "integer",
           "format": "int32",
           "default": 0
@@ -2244,7 +2244,7 @@
       "type": "object",
       "properties": {
         "max_priority": {
-          "description": "The tenant's cap: the engine cuts the priority that a request of\nthe tenant asks to it, ahead of every match. A request may lower\nits priority freely, and is raised no higher than the cap. Absent:\nthat of the `\"*\"` entry, and with none there\n`view.priority.default`.",
+          "description": "The tenant's cap: the engine cuts the priority that a request of\nthe tenant asks to it, ahead of every match. A request may lower\nits priority freely, and is raised no higher than the cap. Absent:\nthat of the `\"*\"` entry, and with none there no cap.",
           "type": [
             "integer",
             "null"
@@ -2252,7 +2252,7 @@
           "format": "int32"
         },
         "priority": {
-          "description": "The priority of a request of the tenant that states none: no listed\nvalue in its header, and no number other than 0 from its host.\nOne written above the tenant's cap is refused. The cap is the first\nthat is written of three: the entry's `max_priority`, that of the\n`\"*\"` entry, `view.priority.default`. An entry that writes none\nreads that of the `\"*\"` entry, which is cut to the entry's own cap\nand never refused by it.",
+          "description": "The priority of a request of the tenant that states none: no listed\nvalue in its header, and no number other than 0 from its host.\nOne written above the tenant's cap is refused. The cap is the\nentry's `max_priority`, or that of the `\"*\"` entry where absent;\nwith neither written there is no cap. An entry that writes none\nreads that of the `\"*\"` entry, which is cut to the entry's own cap\nand never refused by it.",
           "type": [
             "integer",
             "null"
@@ -2650,27 +2650,34 @@
       "type": "object",
       "properties": {
         "labels": {
-          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both.",
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both. Left out, the\ncopies go to the workers registered with the label `smg.ai/shadow`: its\nvalue names a set of workers, and each set gets a copy of its own.",
           "type": "array",
           "items": {
             "type": "string"
           },
-          "minItems": 1,
           "uniqueItems": true
         },
         "percent": {
-          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is.",
-          "type": "integer",
+          "description": "A share in a hundred, 1 to 100, drawn as a canary's is: the requests\nof one routing key are all copied or none is. Left out beside `labels`,\nevery request is copied; without `labels` it or `live_workers` must be\nwritten.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint8",
           "minimum": 1,
-          "maximum": 100,
-          "default": 100
+          "maximum": 100
+        },
+        "live_workers": {
+          "description": "Every request of this many live workers of the model, in place of a\n`percent`. A hash of the workers' addresses picks them, so each gateway\npicks the same ones. A number over the model's workers means all.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "labels"
-      ]
+      "additionalProperties": false
     },
     "CanarySpec": {
       "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profile is\nnamed as its binding's own is: by one name under the `single` plan, and\nby side under a plan of several sides. This build decides the canary of\na binding of one profile, and a `pd-pair` binding's in a host's own\nprocess, and refuses every other canary by its path.",

@@ -460,6 +460,7 @@ async fn streaming_response_without_load_guard_refuses_in_debug() {
     let _ = router
         .forward_worker_response(
             worker_reply(reqwest::Response::from(upstream)),
+            None,
             StreamRelayMode {
                 is_stream: true,
                 chat_wire: None,

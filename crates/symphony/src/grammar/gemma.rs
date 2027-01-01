@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use super::{
     repeated,
-    schema::{joined, joined_nodes, keyword, shape, Definitions, Required, NODES},
+    schema::{
+        is_closed_empty_root, joined, joined_nodes, keyword, shape, Definitions, Required, NODES,
+    },
     CallMarkers, Count, Grammar, Tag,
 };
 use crate::gemma::Spelling;
@@ -80,7 +82,11 @@ impl Ends<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_members();
+            return if is_closed_empty_root(schema, definitions) {
+                Grammar::ConstString(String::new())
+            } else {
+                self.any_members()
+            };
         };
         let required: Vec<&str> = keyword(schema, target, "required")
             .and_then(Value::as_array)
@@ -356,7 +362,7 @@ mod tests {
         ]});
         assert_eq!(
             payload,
-            value!({"format": {
+            value!({"format": {"type": "sequence", "elements": [{
                 "type": "tags_with_separator",
                 "tags": [
                     {
@@ -384,7 +390,7 @@ mod tests {
                 ],
                 "separator": "",
                 "at_least_one": true,
-            }})
+            }, {"type": "optional", "content": {"type": "any_text", "excludes": ["<|tool_call>"]}}]}})
         );
         let optional = formats::gemma4()
             .grammar(&tools, false, false)
@@ -423,7 +429,7 @@ mod tests {
         ]});
         assert_eq!(
             payload,
-            value!({"format": {
+            value!({"format": {"type": "sequence", "elements": [{
                 "type": "tags_with_separator",
                 "tags": [{
                     "type": "tag",
@@ -438,7 +444,10 @@ mod tests {
                 }],
                 "separator": "",
                 "at_least_one": true,
-            }})
+            }, {"type": "optional", "content": {
+                "type": "any_text",
+                "excludes": ["<start_function_call>"],
+            }}]}})
         );
     }
 
@@ -460,7 +469,7 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        let members = payload["format"]["tags"][0]["content"]["elements"]
+        let members = payload["format"]["elements"][0]["tags"][0]["content"]["elements"]
             .as_array()
             .expect("four pairs, sorted");
         assert_eq!(members[0], pair("note", untyped()));
@@ -807,7 +816,7 @@ mod tests {
             value!({"type": "optional", "content": {"type": "const_string", "value": "<channel|>"}})
         );
         assert_eq!(
-            payload["format"]["elements"][2]["type"],
+            payload["format"]["elements"][2]["elements"][0]["type"],
             "tags_with_separator"
         );
     }

@@ -15,7 +15,10 @@ use super::forget_cache_events::forget_cache_events;
 use crate::{
     app_context::AppContext,
     routers::common::snapshot::WorkerRegistry,
-    workflow::data::{require_app_context, WorkerRemovalWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerRemovalWorkflowData},
+        steps::shared::let_go_unserved,
+    },
 };
 
 /// The worker has already left the routing registry before any task waits here.
@@ -160,11 +163,7 @@ impl RemoveFromPolicyRegistryStep {
             .chain(removed_workers)
             .flat_map(WorkerRegistry::policy_model_ids)
             .collect();
-        for model_id in &models {
-            if !app_context.worker_registry.serves_model_locally(model_id) {
-                app_context.policy_registry.on_model_unserved(model_id);
-            }
-        }
+        let_go_unserved(app_context, models);
 
         debug!(
             "Removed {} worker(s) from policy registry",

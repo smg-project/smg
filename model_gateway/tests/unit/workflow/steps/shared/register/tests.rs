@@ -1,5 +1,5 @@
 use openai_protocol::model_card::ModelCard;
-use smg_worker::jobs::WorkerJobAsker;
+use smg_worker::{jobs::WorkerJobAsker, labels::SHADOW_LABEL};
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -279,6 +279,76 @@ fn upsert_replaces_the_worker_at_the_same_url() {
     assert_eq!(registry.get_id_by_url("http://worker:8080"), Some(new_id));
     assert_eq!(registry.get_by_model("replacement-model").len(), 1);
     assert!(registry.get_by_model("original-model").is_empty());
+}
+
+#[test]
+fn upsert_puts_no_live_worker_at_a_shadow_workers_address() {
+    let registry = WorkerRegistry::new();
+    let built = |url: &str| BasicWorkerBuilder::new(url).model(ModelCard::new("m"));
+    let shadow = |url: &str| built(url).label(SHADOW_LABEL, "new");
+    registry.register(Arc::new(shadow("http://alone:8000").build()));
+    let rank = shadow("http://ranks:8000").dp_config(1, 2).build();
+    registry.register(Arc::new(rank));
+
+    let upsert = |worker: BasicWorkerBuilder| {
+        let batch: [Arc<dyn Worker>; 1] = [Arc::new(worker.build())];
+        check_batch(&registry, &batch, &WorkerRegistrationMode::Upsert, None)
+    };
+    for url in ["http://alone:8000", "http://ranks:8000"] {
+        let refused = upsert(built(url));
+        assert!(
+            matches!(refused, Err(WorkflowError::StepFailed { .. })),
+            "{url}"
+        );
+        assert!(upsert(shadow(url)).is_ok(), "{url} stays in a set");
+    }
+    assert!(upsert(built("http://other:8000")).is_ok());
+}
+
+#[test]
+fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let base = "http://race:8000";
+    let ranks = |shadow: bool| -> [Arc<dyn Worker>; 2] {
+        [0, 1].map(|rank| {
+            let mut built = BasicWorkerBuilder::new(base).dp_config(rank, 2);
+            if shadow {
+                built = built.label(SHADOW_LABEL, "new");
+            }
+            Arc::new(built.build()) as Arc<dyn Worker>
+        })
+    };
+    let upsert = |registry: &Arc<WorkerRegistry>, batch: &[Arc<dyn Worker>]| {
+        write_batch(registry, batch, &WorkerRegistrationMode::Upsert, None, None).is_ok()
+    };
+    for shadow_first in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let (sender, receiver) = mpsc::channel();
+        let (second, other) = (ranks(!shadow_first), Arc::clone(&registry));
+        registration_hold::on_after_register(&format!("{base}@0"), move || {
+            let ((begun, began), (done, end)) = (mpsc::channel(), mpsc::channel());
+            let thread = thread::spawn(move || {
+                assert!(WRITES.try_lock().is_none(), "the first batch holds it");
+                let _ = begun.send(());
+                let written = upsert(&other, &second);
+                let _ = done.send(());
+                written
+            });
+            began.recv().expect("the thread runs");
+            let waits = end.recv_timeout(Duration::from_millis(300)).is_err();
+            sender.send((thread, waits)).expect("the test listens");
+        });
+        assert!(upsert(&registry, &ranks(shadow_first)));
+        let (thread, waits) = receiver.try_recv().expect("the hook ran");
+        let written = thread.join().expect("the second batch ends");
+        assert!(waits, "a batch wrote between two writes of another");
+        assert_eq!(written, !shadow_first, "no live worker replaces a shadow");
+        for worker in ranks(true) {
+            let left = registry.get_by_url(worker.url()).expect("a rank");
+            assert!(left.metadata().spec.labels.contains_key(SHADOW_LABEL));
+        }
+    }
 }
 
 #[test]

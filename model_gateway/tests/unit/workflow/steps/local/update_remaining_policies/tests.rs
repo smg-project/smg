@@ -5,9 +5,8 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    app_context::{testing::app_context_for_tests, AppContext},
+    app_context::{testing::classic_app_context, AppContext},
     config::{PolicyConfig, RouterConfig},
-    routers::common::snapshot::WorkerRegistry,
     workflow::steps::local::create_worker_removal_workflow_data,
 };
 
@@ -17,7 +16,7 @@ fn context_with_cache_aware_model() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .policy(PolicyConfig::RoundRobin)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
+    let app_context = classic_app_context(config);
     app_context
         .policy_registry
         .on_worker_added(MODEL, Some("cache_aware"));
@@ -35,7 +34,7 @@ fn tree(app_context: &AppContext) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_step_routes_the_remaining_workers_through_the_cache_aware_tree() {
+async fn classic_the_step_routes_the_remaining_workers_through_the_cache_aware_tree() {
     let app_context = context_with_cache_aware_model();
     for url in ["http://w1:8000", "http://w2:8000"] {
         app_context

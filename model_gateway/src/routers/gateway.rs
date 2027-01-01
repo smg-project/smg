@@ -48,7 +48,7 @@ use crate::{
     app_context::AppContext,
     config::{HistoryBackend, RoutingMode},
     middleware::TenantRequestMeta,
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, SinglePoolHolds},
     routers::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
@@ -161,6 +161,7 @@ impl Gateway {
     /// for routing keys and placement.
     pub fn with_policies(mut self, policies: Arc<PolicyRegistry>) -> Self {
         self.policies = Some(policies);
+        self.sync_single_pool_holds();
         self
     }
 
@@ -284,6 +285,7 @@ impl Gateway {
             });
             self.mounted_families
                 .fetch_or(1 << index, Ordering::Release);
+            self.sync_single_pool_holds();
         }
 
         match &*self.default_router.load() {
@@ -311,7 +313,19 @@ impl Gateway {
         self.routers.load().len()
     }
 
+    fn sync_single_pool_holds(&self) {
+        if let Some(policies) = self.policies.as_deref() {
+            let mounted = self.mounted_families.load(Ordering::Acquire);
+            let regular = mounted & ((1 << HTTP_REGULAR_FAMILY) | (1 << GRPC_REGULAR_FAMILY));
+            let single = regular | (mounted & (1 << HTTP_PD_FAMILY));
+            policies
+                .single_pool_holds()
+                .set_enabled(regular != 0 && single.count_ones() >= 2);
+        }
+    }
+
     pub(crate) fn hand_lists(&self) {
+        self.sync_single_pool_holds();
         if let Some(engine) = self.policies.as_deref().and_then(|p| p.engine()) {
             engine.set_lists(self.single_lists());
         }
@@ -321,6 +335,9 @@ impl Gateway {
         Arc::new(SingleLists(
             Arc::clone(&self.worker_registry),
             Arc::clone(&self.mounted_families),
+            self.policies
+                .as_deref()
+                .map(|p| Arc::clone(p.single_pool_holds())),
         ))
     }
 
@@ -1665,22 +1682,33 @@ impl std::fmt::Debug for Gateway {
 }
 
 #[derive(Debug)]
-struct SingleLists(Arc<WorkerRegistry>, Arc<AtomicU8>);
+struct SingleLists(
+    Arc<WorkerRegistry>,
+    Arc<AtomicU8>,
+    Option<Arc<SinglePoolHolds>>,
+);
 
 impl ModelLists for SingleLists {
     // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
 
+    fn hands_pools(&self) -> bool {
+        let mounted = self.1.load(Ordering::Acquire);
+        let has = |family: usize| mounted & (1 << family) != 0;
+        has(HTTP_REGULAR_FAMILY) || has(GRPC_REGULAR_FAMILY)
+    }
+
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         let mounted = self.1.load(Ordering::Acquire);
         let has = |family: usize| mounted & (1 << family) != 0;
-        // While the HTTP pair router is mounted, token counts hold on `HttpPrefill` under
-        // `Phase::Single` even after the last prefill leaves; handled with pairs.
-        if has(HTTP_PD_FAMILY) || (!has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY)) {
+        if !has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY) {
             return;
         }
         let snapshot = self.0.get_canonical_routing_snapshot(model);
         if snapshot.is_empty() || !snapshot.pool(RoutingPool::External).is_empty() {
+            return;
+        }
+        if has(HTTP_PD_FAMILY) && !snapshot.pool(RoutingPool::HttpPrefill).is_empty() {
             return;
         }
         let http = has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();
@@ -1691,6 +1719,13 @@ impl ModelLists for SingleLists {
             (false, true) => RoutingPool::GrpcPipelineRegular,
             _ => return,
         };
+        if self
+            .2
+            .as_ref()
+            .is_some_and(|holds| holds.has_other(model, pool))
+        {
+            return;
+        }
         hand(Phase::Single, &[snapshot.lent(pool)]);
     }
 }

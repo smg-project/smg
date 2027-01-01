@@ -12,6 +12,7 @@ use smg_worker::{
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
     jobs::WorkerJobAsker,
+    labels::shadow_set,
     registry::{UrlPublications, WorkerId},
 };
 use tokio::time::{timeout_at, Instant};
@@ -22,6 +23,7 @@ use wfaas::{
 };
 
 use crate::{
+    app_context::AppContext,
     routers::{
         common::{
             pd_admission,
@@ -137,13 +139,24 @@ fn check_batch(
             }
             Ok(())
         }
+        WorkerRegistrationMode::Upsert => {
+            let mut live = workers.iter().filter(|w| shadow_set(w.as_ref()).is_none());
+            match live.find(|worker| registry.has_shadow_at(worker.base_url())) {
+                None => Ok(()),
+                Some(worker) => Err(step_failed(format!(
+                    "A shadow worker has the address of worker {}, which would serve clients: \
+                     remove it first",
+                    worker.redacted_url()
+                ))),
+            }
+        }
         WorkerRegistrationMode::ReplaceById { worker_id, .. } if workers.len() != 1 => {
             Err(step_failed(format!(
                 "Replacing worker {worker_id} needs exactly one worker, got {}",
                 workers.len()
             )))
         }
-        _ => Ok(()),
+        WorkerRegistrationMode::ReplaceById { .. } => Ok(()),
     }
 }
 
@@ -221,13 +234,34 @@ async fn claim_registration<'a>(
     }
 }
 
+/// Two jobs can hold one address, each under its own spelling. So no batch writes between
+/// another's check and its writes, nor between the two halves of [`let_go_unserved`].
+static WRITES: Mutex<()> = Mutex::new(());
+
+/// Makes one write to the registry, and never between a batch's check and its writes.
+pub(crate) fn between_batches<T>(write: impl FnOnce() -> T) -> T {
+    let _writes = WRITES.lock();
+    write()
+}
+
+/// Lets go of the policy of each of `models` that no worker of this node serves.
+pub(crate) fn let_go_unserved(app_context: &AppContext, models: impl IntoIterator<Item = String>) {
+    let _writes = WRITES.lock();
+    for model_id in models {
+        if !app_context.worker_registry.serves_model_locally(&model_id) {
+            app_context.policy_registry.on_model_unserved(&model_id);
+        }
+    }
+}
+
 fn write_batch(
     registry: &Arc<WorkerRegistry>,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
-) -> WorkflowResult<()> {
+) -> WorkflowResult<HashSet<String>> {
+    let _writes = WRITES.lock();
     check_batch(
         registry,
         workers,
@@ -235,6 +269,12 @@ fn write_batch(
         expected_pool_tls_digest,
     )?;
 
+    // Another batch can publish under the same URL. Capture the workers this
+    // batch replaces under the same lock as its checks and writes.
+    let left_models = match registration_mode {
+        WorkerRegistrationMode::CreateOnly => HashSet::new(),
+        _ => models_left(registry, workers),
+    };
     registry.batch_membership(workers.len(), || {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
@@ -251,7 +291,7 @@ fn write_batch(
             );
             pd_admission::announce_decode_window(registry, worker);
         }
-        Ok(())
+        Ok(left_models)
     })
 }
 
@@ -298,12 +338,9 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         .await?;
         let registration_mode = context.data.registration_mode();
 
-        // Read before the write: only the registry as it is now knows the replaced workers.
-        let left_models = models_left(&app_context.worker_registry, workers);
-
         let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
             && context.data.asker() == WorkerJobAsker::Api;
-        write_batch(
+        let left_models = write_batch(
             &app_context.worker_registry,
             workers,
             &registration_mode,
@@ -313,10 +350,8 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         drop(publication);
         after_write(workers, context.data.symphony_table());
 
-        for model_id in &left_models {
-            if !app_context.worker_registry.serves_model_locally(model_id) {
-                app_context.policy_registry.on_model_unserved(model_id);
-            }
+        if !left_models.is_empty() {
+            let_go_unserved(&app_context, left_models);
         }
 
         Ok(StepResult::Success)

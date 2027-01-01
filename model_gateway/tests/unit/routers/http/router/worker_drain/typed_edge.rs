@@ -23,7 +23,9 @@ use super::*;
 use crate::{
     middleware::{request_id::OWN_REQUEST_ID, HttpMetricsLayer},
     observability::inflight_tracker::InFlightRequestTracker,
-    routers::common::placement::tests::{hearing_engine_on, hearing_session_engine},
+    routers::common::placement::tests::{
+        engine_registry, hearing_engine_on, hearing_session_engine,
+    },
     server::worker_client_builder,
     tenant::TenantKey,
 };
@@ -446,10 +448,10 @@ async fn fenced_handback_retries_on_b_and_counts_only_its_real_answer() {
         timeout(LIMIT, async {
             let mut a = Peer::listen("m").await;
             let mut b = Peer::listen("m").await;
-            let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![a.worker()]);
-            router.retry_config = fast_retry_config(tries);
             let (policies, heard) = hearing_session_engine();
-            router.policy_registry = Arc::new(policies);
+            let mut router =
+                streaming_router_with_registry(Arc::new(policies), 1 << 20, vec![a.worker()]);
+            router.retry_config = fast_retry_config(tries);
             let router = Arc::new(router);
             let (req, worker, old, session) = stale_handback(&router, &a);
             router
@@ -540,10 +542,10 @@ async fn typed_fenced_booking_is_released_without_a_worker_verdict() {
     timeout(LIMIT, async {
         let mut peer = Peer::listen("m").await;
         let candidate = trips_on_first_failure(peer.builder());
-        let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![candidate]);
-        router.retry_config.max_retries = 1;
         let (policies, heard) = hearing_session_engine();
-        router.policy_registry = Arc::new(policies);
+        let mut router =
+            streaming_router_with_registry(Arc::new(policies), 1 << 20, vec![candidate]);
+        router.retry_config.max_retries = 1;
         let router = Arc::new(router);
         let tracker = InFlightRequestTracker::new();
         let app = edge(&router, &tracker);
@@ -593,8 +595,9 @@ async fn last_attempt_stops_after_one_local_reselection() {
         ("/generate", "generate", false),
     ] {
         let (mut url, first) = counting_worker(route, StatusCode::OK).await;
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let (policies, heard) = hearing_session_engine();
+        let mut router = streaming_router_with_registry(
+            Arc::new(policies),
             1024,
             vec![holds::worker_of(&url, "m")],
         );
@@ -602,8 +605,6 @@ async fn last_attempt_stops_after_one_local_reselection() {
         if route == AUDIO {
             router.max_buffered_request_bytes = CLIP.len() as u64;
         }
-        let (policies, heard) = hearing_session_engine();
-        router.policy_registry = Arc::new(policies);
         let router = Arc::new(router);
         let registry = Arc::clone(&router.worker_registry);
         let picks = 2 + usize::from(retried);
@@ -788,7 +789,8 @@ async fn typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
             .model(ModelCard::new("m"))
             .health_config(no_health_check()),
     );
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![worker]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1 << 20, vec![worker]);
     router.retry_config.max_retries = 1;
     let heard = hearing_engine_on(&router.policy_registry);
     let selected = router.select_first_worker(None).unwrap();
@@ -839,8 +841,8 @@ async fn typed_retry_preserves_the_original_builder_error_accounting() {
         .http_request_base_url("http://[invalid")
         .build();
     let mut good = Peer::listen("m").await;
-    let mut router = streaming_router(
-        PolicyConfig::ConsistentHashing,
+    let mut router = streaming_router_with_registry(
+        Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
         1 << 20,
         vec![bad, good.worker()],
     );

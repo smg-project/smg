@@ -9,8 +9,10 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::basic::Worker,
-    registry::{event::WorkerEvent, Generation, WorkerRegistry},
+    identity::{basic::Worker, running_window::WINDOW_LABELS},
+    labels::shadow_set,
+    registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
+    worker::WorkerType,
 };
 
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
@@ -76,6 +78,8 @@ impl Default for CapacityTrackerSettings {
     }
 }
 
+type WindowObserver = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
 /// Tracks aggregate backend capacity derived from a `WorkerRegistry`.
 ///
 /// One supervised tokio task subscribes to worker lifecycle events and
@@ -90,6 +94,7 @@ pub struct WorkerCapacity {
     capacity: AtomicU16,
     source: AtomicU8,
     watch_tx: watch::Sender<u16>,
+    on_windows: Option<WindowObserver>,
     #[cfg(test)]
     recompute_count: AtomicUsize,
     #[cfg(test)]
@@ -121,6 +126,7 @@ impl WorkerCapacity {
             capacity: AtomicU16::new(capacity),
             source: AtomicU8::new(source as u8),
             watch_tx: tx,
+            on_windows: None,
             recompute_count: AtomicUsize::new(0),
             event_loop_ready: tokio::sync::Notify::new(),
             panic_before_recompute: AtomicBool::new(false),
@@ -133,12 +139,34 @@ impl WorkerCapacity {
         registry: Arc<WorkerRegistry<G>>,
         settings: CapacityTrackerSettings,
     ) -> Arc<Self> {
+        Self::spawn_with(registry, settings, None)
+    }
+
+    /// Spawn a tracker that calls `on_windows` with the healthy `Regular`/`Decode` window sum.
+    pub fn spawn_windows<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        on_windows: impl Fn(Option<u64>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let observer = Some(Arc::new(on_windows) as WindowObserver);
+        Self::spawn_with(registry, CapacityTrackerSettings::default(), observer)
+    }
+
+    fn spawn_with<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        settings: CapacityTrackerSettings,
+        on_windows: Option<WindowObserver>,
+    ) -> Arc<Self> {
         // Subscribe before taking the initial snapshot so mutations during
         // construction remain buffered for the event loop.
         let mut events = registry.subscribe_events();
+        let mut model_refreshes = registry.subscribe_model_refreshes();
 
-        let workers = healthy_workers(&registry);
+        let live = live_workers(&registry);
+        let workers: Vec<_> = live.iter().filter(|w| w.is_healthy()).cloned().collect();
         let mut moves = window_moves(&workers);
+        if let Some(cb) = &on_windows {
+            cb(reported_window_sum(&live));
+        }
         let (initial_capacity, initial_source) = recompute(&settings, &workers);
 
         let (watch_tx, _initial_rx) = watch::channel(initial_capacity);
@@ -147,6 +175,7 @@ impl WorkerCapacity {
             capacity: AtomicU16::new(initial_capacity),
             source: AtomicU8::new(initial_source as u8),
             watch_tx,
+            on_windows,
             #[cfg(test)]
             recompute_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -170,6 +199,7 @@ impl WorkerCapacity {
                     weak_registry.clone(),
                     task_settings.clone(),
                     &mut events,
+                    &mut model_refreshes,
                     &mut moves,
                     resync,
                 ))
@@ -215,12 +245,56 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
+fn worker_window(w: &dyn Worker) -> Option<u64> {
+    let window = u64::from(w.max_running_requests().filter(|&n| n > 0)?);
+    let meta = w.metadata();
+    let labels = &meta.spec.labels;
+    let parse = |k| labels.get(k).and_then(|v| v.parse::<usize>().ok());
+    let discovered = WINDOW_LABELS
+        .iter()
+        .find(|&&k| parse(k).is_some_and(|n| n > 0))
+        .is_some_and(|k| meta.discovered_labels.get(*k) == labels.get(*k));
+    let attn_all = labels
+        .get("enable_dp_attention")
+        .is_some_and(|v| v == "true");
+    if w.dp_rank().is_some() || !discovered || attn_all {
+        return Some(window);
+    }
+    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
+        parse("dp_size")
+    } else {
+        w.dp_size().or_else(|| parse("dp_size"))
+    };
+    Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
+}
+
+pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
+    let (mut sum, mut reported, mut unreported, mut model) = (0u64, 0u64, 0u64, None::<String>);
+    for w in workers {
+        if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
+            continue;
+        }
+        if any_model_shown(w.as_ref(), &mut |id| {
+            model.get_or_insert_with(|| id.to_owned()) != id
+        }) {
+            return None;
+        }
+        if w.is_healthy() {
+            match worker_window(w.as_ref()) {
+                Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
+                None => unreported += 1,
+            }
+        }
+    }
+    (reported > 0).then(|| sum.saturating_add((sum / reported).max(1).saturating_mul(unreported)))
+}
+
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
-fn healthy_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
+fn live_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
     registry
         .get_all()
         .into_iter()
-        .filter(|w| w.is_healthy())
+        .filter(|w| shadow_set(w.as_ref()).is_none())
         .collect()
 }
 
@@ -229,6 +303,7 @@ async fn run_event_loop<G: Generation>(
     registry: Weak<WorkerRegistry<G>>,
     settings: CapacityTrackerSettings,
     events: &mut broadcast::Receiver<WorkerEvent>,
+    model_refreshes: &mut watch::Receiver<u64>,
     moves: &mut Vec<watch::Receiver<u16>>,
     resync: bool,
 ) {
@@ -244,6 +319,10 @@ async fn run_event_loop<G: Generation>(
         if wait_for_event {
             let received = tokio::select! {
                 received = events.recv() => received.map(|_event| ()),
+                changed = model_refreshes.changed() => {
+                    let _ = model_refreshes.borrow_and_update();
+                    changed.map_err(|_| RecvError::Closed)
+                }
                 () = window_moved(moves) => Ok(()),
             };
             match received {
@@ -299,10 +378,14 @@ async fn run_event_loop<G: Generation>(
             "test panic before capacity recompute"
         );
 
-        let workers = healthy_workers(&r);
+        let live = live_workers(&r);
+        let workers: Vec<_> = live.iter().filter(|w| w.is_healthy()).cloned().collect();
         *moves = window_moves(&workers);
         #[cfg(test)]
         t.recompute_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(cb) = &t.on_windows {
+            cb(reported_window_sum(&live));
+        }
         let (new_capacity, new_source) = recompute(&settings, &workers);
 
         let old_capacity = t.capacity.swap(new_capacity, Ordering::AcqRel);
@@ -316,7 +399,7 @@ async fn run_event_loop<G: Generation>(
             let _ = t.watch_tx.send(new_capacity);
         }
 
-        if capacity_changed || source_changed {
+        if t.on_windows.is_none() && (capacity_changed || source_changed) {
             tracing::info!(
                 old = old_capacity,
                 new = new_capacity,
@@ -521,6 +604,368 @@ mod tests {
             recompute(&settings, &workers),
             (32, CapacitySource::WorkerReported)
         );
+    }
+
+    #[test]
+    fn reported_window_sum_counts_only_regular_and_decode_workers() {
+        use std::any::Any;
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, WorkerMetadata},
+                error::WorkerResult,
+            },
+            worker::ConnectionMode,
+        };
+
+        #[derive(Debug)]
+        struct ZeroWindow(BasicWorker);
+
+        #[async_trait::async_trait]
+        impl Worker for ZeroWindow {
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.0.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.0.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.0.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn max_running_requests(&self) -> Option<u16> {
+                Some(0)
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.0.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+        }
+
+        let typed = |url: &str, wt: WorkerType, cap: Option<u16>| -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url)
+                .status(WorkerStatus::Ready)
+                .worker_type(wt);
+            if let Some(n) = cap {
+                b = b.label("max_running_requests", n.to_string());
+            }
+            Arc::new(b.build())
+        };
+        let prefill_reported = typed("http://p1", WorkerType::Prefill, Some(500));
+        let prefill_unreported = typed("http://p2", WorkerType::Prefill, None);
+        let encode = typed("http://e1", WorkerType::Encode, None);
+        let decode = typed("http://d1", WorkerType::Decode, Some(128));
+        let regular = typed("http://r1", WorkerType::Regular, Some(64));
+        let zero: Arc<dyn Worker> = Arc::new(ZeroWindow(
+            BasicWorkerBuilder::new("http://z1")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        ));
+
+        assert_eq!(reported_window_sum(&[]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&prefill_reported)]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&zero)]), None);
+        assert_eq!(
+            reported_window_sum(&[Arc::clone(&regular), zero]),
+            Some(128)
+        );
+        assert_eq!(
+            reported_window_sum(&[
+                prefill_reported,
+                prefill_unreported,
+                encode,
+                decode,
+                regular
+            ]),
+            Some(192)
+        );
+
+        let with_models =
+            |url: &str, status: WorkerStatus, models: &[&str], cap: u16| -> Arc<dyn Worker> {
+                let cards: Vec<crate::model_card::ModelCard> = models
+                    .iter()
+                    .map(|m| crate::model_card::ModelCard::new(*m))
+                    .collect();
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .status(status)
+                        .worker_type(WorkerType::Regular)
+                        .models(cards)
+                        .label("max_running_requests", cap.to_string())
+                        .build(),
+                )
+            };
+        let ma1 = with_models("http://a1", WorkerStatus::Ready, &["model-a"], 100);
+        let ma2 = with_models("http://a2", WorkerStatus::Ready, &["model-a"], 50);
+        let ma_draining = with_models("http://a3", WorkerStatus::Draining, &["model-a"], 50);
+        let mb = with_models("http://b1", WorkerStatus::Ready, &["model-b"], 100);
+        let mb_draining = with_models("http://b2", WorkerStatus::Draining, &["model-b"], 100);
+        let mb_pending = with_models("http://b3", WorkerStatus::Pending, &["model-b"], 100);
+        let multi_card = with_models(
+            "http://ab",
+            WorkerStatus::Ready,
+            &["model-a", "model-b"],
+            100,
+        );
+        let unknown = typed("http://u1", WorkerType::Regular, Some(100));
+
+        assert_eq!(
+            reported_window_sum(&[Arc::clone(&ma1), Arc::clone(&ma2)]),
+            Some(150)
+        );
+        assert_eq!(
+            reported_window_sum(&[Arc::clone(&ma1), ma_draining]),
+            Some(100)
+        );
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb_draining]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb_pending]), None);
+        assert_eq!(reported_window_sum(&[multi_card]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), unknown]), None);
+
+        let diverged: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://div")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .model(crate::model_card::ModelCard::new("model-b"))
+                .build(),
+        );
+        diverged.set_models(vec![crate::model_card::ModelCard::new("model-a")]);
+        assert_eq!(reported_window_sum(&[ma1, diverged]), None);
+    }
+
+    #[tokio::test]
+    async fn spawn_windows_recomputes_when_refresh_models_adds_a_second_model() {
+        use crate::model_card::ModelCard;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let reporting: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-a"))
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let unstated: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://ext:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-a"))
+                .build(),
+        );
+        registry.register(reporting).expect("register a1");
+        registry
+            .register(Arc::clone(&unstated))
+            .expect("register ext");
+
+        let (tx, mut rx) = watch::channel(None);
+        let _cap = WorkerCapacity::spawn_windows(Arc::clone(&registry), move |sum| {
+            let _ = tx.send(sum);
+        });
+        assert_eq!(*rx.borrow_and_update(), Some(200));
+
+        assert!(registry.refresh_models(
+            &unstated,
+            vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+        ));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| v.is_none()))
+            .await
+            .expect("refresh adding model-b must wake tracker")
+            .expect("watch open");
+
+        assert!(registry.refresh_models(&unstated, vec![ModelCard::new("model-a")]));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| *v == Some(200)))
+            .await
+            .expect("refresh back to model-a must restore estimate")
+            .expect("watch open");
+
+        assert!(registry.batch_membership_atomic(2, || {
+            registry.refresh_models(
+                &unstated,
+                vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+            )
+        }));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| v.is_none()))
+            .await
+            .expect("atomic-batch refresh adding model-b must wake tracker")
+            .expect("watch open");
+
+        assert!(registry.batch_membership_atomic(2, || {
+            registry.refresh_models(&unstated, vec![ModelCard::new("model-a")])
+        }));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| *v == Some(200)))
+            .await
+            .expect("atomic-batch refresh removing model-b must restore estimate")
+            .expect("watch open");
+    }
+
+    #[test]
+    fn reported_window_sum_scales_grouped_discovered_dp_windows() {
+        let grouped_vllm: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v1")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[grouped_vllm]), Some(128));
+
+        let operator_override: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v2")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "80")
+                .discovered_labels(HashMap::from([("dp_size".to_string(), "2".to_string())]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[operator_override]), Some(80));
+
+        let attn_dp: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://s1")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .label("dp_size", "8")
+                .label("enable_dp_attention", "true")
+                .label("attn_dp_size", "8")
+                .label("max_running_requests", "16384")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "8".to_string()),
+                    ("enable_dp_attention".to_string(), "true".to_string()),
+                    ("attn_dp_size".to_string(), "8".to_string()),
+                    ("max_running_requests".to_string(), "16384".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[attn_dp]), Some(16384));
+
+        let replicas_of_attn_groups: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://s2")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .label("dp_size", "2")
+                .label("attn_dp_size", "4")
+                .label("max_running_requests", "4096")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("attn_dp_size".to_string(), "4".to_string()),
+                    ("max_running_requests".to_string(), "4096".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[replicas_of_attn_groups]), Some(8192));
+
+        let mut zmq_spec = crate::worker::WorkerSpec::new("http://z2");
+        zmq_spec.dp_size = Some(4);
+        let zmq_group: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(zmq_spec)
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .label("attn_dp_size", "4")
+                .label("max_num_seqs", "160")
+                .discovered_labels(HashMap::from([
+                    ("attn_dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "160".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[zmq_group]), Some(160));
+
+        let rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v3@0")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .dp_config(0, 2)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        let rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v3@1")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .dp_config(1, 2)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[rank0, rank1]), Some(128));
     }
 
     #[test]

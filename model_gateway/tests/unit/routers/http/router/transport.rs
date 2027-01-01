@@ -230,7 +230,7 @@ enum Retry {
 fn typed_selection(router: &Router) -> HttpSelection<placement::Placed> {
     router
         .select_worker_for_model(
-            placement::OwnPlacer(None),
+            placement::OwnPlacer(router.policy_registry.engine()),
             None,
             UNKNOWN_MODEL_ID,
             PlacementInputs::default(),

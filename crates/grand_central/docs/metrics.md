@@ -133,6 +133,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
+| `smg_policy_copies_faults_total` | Panics the controller's copies engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_compare_decisions_total` | Compare decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
 | `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. All engine load gauges require the registered worker's own report. |
@@ -251,7 +252,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
 
-- It is read from the store at each scrape and counted over every engine the store built.
+- It is read from the store at each scrape and counted over the live engine across policy specs.
   So it never starts again at a new policy spec.
 
 - `decision` is a decision that panicked, a compare profile's beside a live decision among them.
@@ -265,8 +266,18 @@ This is the family an embedded gateway publishes.
 
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
+  A panic at a mirror lease's word is logged without moving `smg_grand_central_lifecycle_faults_total`.
 
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
+
+**`smg_policy_copies_faults_total`.**
+This series counts panics held by the controller's copies engine, the second engine it keeps for a binding's [`shadow`](policy-spec.md#a-shadow), with the same `kind` values (`decision`, `event` or `upkeep`).
+A controller without a `shadow` in its policy spec keeps each kind at zero.
+
+- Its counts stand for the store's life across `shadow` reloads, removals and later returns, without moving live `smg_policy_faults_total`.
+  Each kind stands at zero from startup.
+
+- Panics finishing on a retained world after `shadow` leaves still count here.
 
 **`smg_policy_compare_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -360,7 +371,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
 | `smg_tenant_tokens_total`, `smg_tenant_token_usage_outcomes_total` | Same | Kept. Opt-in per-tenant HTTP token usage and outcome metrics (`--tenant-token-metrics-enabled`, regular HTTP workers, configured `tenant_api_keys` tenants). |
-| `smg_admission_inflight`, `smg_admission_queue_depth`, `smg_admission_queue_rejected_total`, `smg_scheduler_admit_total`, `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Same | Kept. Admission and scheduling. |
+| `smg_admission_inflight`, `smg_admission_inflight_limit`, `smg_admission_queue_depth`, `smg_admission_queue_rejected_total`, `smg_scheduler_admit_total`, `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Same | Kept. Admission and scheduling (`smg_admission_inflight_limit` is the active standing-concurrency bound, `0` when disabled, omitted under the priority scheduler). |
 | `smg_engine_running_requests`, `smg_engine_waiting_requests`, `smg_engine_token_usage`, `smg_engine_cache_hit_rate`, `smg_worker_health`, `smg_worker_cb_state`, `smg_worker_health_checks_total`, `smg_worker_retries_total`, `smg_worker_retries_exhausted_total` | Same | Kept. Worker reports and resilience. Under a remote controller, the controller exports the engine load gauges and `smg_worker_health_checks_total`: see [The service's metrics](#the-services-metrics). |
 | `smg_kv_event_lag_seconds`, `smg_kv_event_gaps_total`, `smg_kv_event_resyncs_total`, `smg_kv_event_missed_batches_total`, `smg_kv_event_stream_errors_total`, `smg_kv_event_degraded_ranks`, `smg_kv_index_entries` | Same | Kept on standalone gateways (`smg_kv_event_lag_seconds` skips relay snapshot chunks and replayed batches). Under a remote controller, the controller exports all except `smg_kv_event_lag_seconds`, which no process exports: see [The service's metrics](#the-services-metrics). |
 | `smg_symphony_outputs_total`, `smg_symphony_malformed_total`, `smg_symphony_refused_total`, `smg_symphony_calls_suppressed_total`, `smg_tokenizer_cache_lookups_total` | Same | Kept. Output parsing and tokenization. |
@@ -391,7 +402,7 @@ The HTTP route records no time that its stream does not show:
 - No first token on `/v1/messages`, or where the request sets `include_reasoning` or `stream_reasoning` to `false`.
 - No first token where a completion asks for its prompt back (`echo`): the stream can open with the prompt.
 - No time per token without a first token, or where the gateway does not read the answer's usage.
-  It reads the usage for the tenants' token metrics, and under a spec that limits tokens.
+  It reads the usage for the tenants' token metrics, under a spec that limits tokens, and while the log target `smg::generation` is at `debug`.
 - No time at all on `/v1/responses`, or where the request's body is passed on unread.
 - No time at all where the answer to a request for a stream is no event stream.
 - No time at all for an answer that says it failed: an error, or a finish reason of `error`, `abort` or `failed`.
@@ -626,29 +637,36 @@ It is read from the engine at each scrape.
 
 ### Copies of a shadow
 
-Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow) on streamed requests, by `model`, `binding` and `side` (`live` or `shadow`).
-Both sides are recorded only for streamed requests whose copy was sent.
+Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
+Both sides are recorded only for requests whose copy was sent and compared.
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
+A copy to a named set of shadow workers has the label `set` too, on both sides and in `smg_mirror_dropped_total`.
+A gateway keeps the first 1,024 names apart, and a later one, or one over 256 bytes, counts as `other`.
 
 | Series | What it holds |
 |---|---|
-| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied streamed requests, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for compared copies, where `outcome` is `ok`, `error` or `cut`. |
 | `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
-| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean streamed answers, from each side's send. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean compared answers, streamed or collected, from each side's send. |
 
 When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
 That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
-Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#15050).
 
-`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error or replacement.
-Client disconnects are not counted here: one after a streamed copy was sent counts `cut` above, and any other is not counted.
+A collected (non-streamed) copy pre-charges 64 KiB from the set's 64 MiB bound for error inspection.
+If either side's collected 2xx body exceeds 64 KiB, neither side is recorded above and `answer_too_large` counts once below, unless the copy has another drop reason.
+If the live client left, both sides count `cut` instead.
+
+`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send, ended early from a worker error or replacement, or skipped as oversized.
+Client disconnects are not counted here: one after a copy was sent counts `cut` above, and one before send is not counted.
 A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |
 |---|---|
-| `too_many` | 1,024 copies were in flight. |
-| `too_many_bytes` | The bodies, prompts, headers and request ids that the copies hold would pass 64 MiB. |
+| `too_many` | 1,024 copies to the set were in flight. |
+| `too_many_bytes` | The bodies, prompts, headers, request ids and collected inspection charges that the copies to the set hold would pass 64 MiB. |
+| `too_many_sets` | The gateway has copied to 64 sets since it started, and this is another one. |
+| `answer_too_large` | A collected 2xx answer on either side exceeded 64 KiB, so the pair was not compared. |
 | `no_worker` | No worker of the `shadow` can take a request. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
@@ -767,10 +785,10 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - A `single`, `prefill` or `decode` load limit has no row between two worker lists.
   A worker that joins or leaves ends the pool's list, and no alert on the rows' values fires in between.
 
-- For a regular single pool, a single-router gateway deciding itself takes the next list within about a second for models without provider workers.
+- For a regular single pool, a gateway deciding itself takes the next list within about a second.
+  That holds in single-router and multi-router modes for canonical models on one regular wire without provider workers or HTTP prefills.
 
-- For pairs, encoders, multi-router (IGW) gateways and controllers, rows go until the next request.
-  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD.
+- For pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers, rows go until the next request.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.

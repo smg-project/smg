@@ -19,11 +19,11 @@ use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
         AdmissionRateLimit, DecodePick, Digest, HashDepth, Needs, OverloadSwitch, Pairing,
-        PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        PlanName, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
-        view::{blocks_within, HashKind, Phase, RequestFacts},
+        view::{blocks_within, HashKind, Phase, RequestFacts, Role},
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
@@ -47,6 +47,53 @@ pub(crate) struct NamedProfile {
     /// The validated override, or `None` to use the original spec for the binding's own
     /// profile (for a pair, the name shared by prefill and decode).
     pub(crate) spec: Option<AppliedSpec>,
+}
+
+/// Roles inheriting controller default overload thresholds ([`AppliedSpec::overload_roles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverloadRoles(pub(crate) u8);
+
+impl OverloadRoles {
+    pub const NONE: Self = Self(0);
+    pub const SINGLE: Self = Self(1);
+    pub const PAIR: Self = Self(2);
+    pub const ALL: Self = Self(3);
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[must_use]
+    pub const fn includes(self, role: Role) -> bool {
+        let bit = match role {
+            Role::Single => Self::SINGLE,
+            Role::Prefill | Role::Decode | Role::Encode => Self::PAIR,
+        };
+        self.0 & bit.0 != 0
+    }
+
+    fn of(doc: &PolicySpec, sw: OverloadSwitch) -> Self {
+        match sw {
+            OverloadSwitch::Off => return Self::NONE,
+            OverloadSwitch::Differ => return Self::ALL,
+            OverloadSwitch::On => {}
+        }
+        let (mut pair, mut bare) = (false, false);
+        for b in &doc.bindings {
+            let a = b.admission.as_ref().and_then(|n| doc.admissions.get(n));
+            let has = |r| a.is_some_and(|a| a.load_limits.contains_key(r));
+            match b.plan.unwrap_or_default() {
+                PlanName::Single => bare |= !has("single"),
+                p => pair |= p.sides().iter().any(|&r| has(r)),
+            }
+        }
+        if pair && bare {
+            Self::PAIR
+        } else {
+            Self::ALL
+        }
+    }
 }
 
 /// A decision must load the gateway's vetoes, engine and generation number together from one
@@ -87,11 +134,14 @@ pub struct AppliedSpec {
     named: Box<[NamedProfile]>,
     keys_whole: bool,
     overload_switch: OverloadSwitch,
+    overload_roles: OverloadRoles,
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
+    #[cfg(feature = "controller")]
+    copies: Option<Box<AppliedSpec>>,
 }
 
 impl AppliedSpec {
@@ -144,6 +194,37 @@ impl AppliedSpec {
         let spec = Self::of(document, digest()?, built);
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
+        #[cfg(feature = "controller")]
+        let spec = if let Some(copies) = catalog
+            .states_places_by_frames()
+            .then(|| document.for_copies())
+            .flatten()
+        {
+            let built = Self::validate_in(&copies, catalog, denied_headers)?;
+            for (at, b) in document.bindings.iter().enumerate() {
+                let Some(shadow) = &b.shadow else {
+                    continue;
+                };
+                let what = if shadow.labels.is_empty() {
+                    "a `shadow` with no `labels`"
+                } else if b.profile.as_ref().is_some_and(|p| {
+                    p.names()
+                        .any(|n| built.engine().keeper_profile_names().any(|k| k == n))
+                }) {
+                    "a `shadow` whose profile has a stage that keeps worker load reports"
+                } else {
+                    continue;
+                };
+                return Err(SpecError::NotInBuild {
+                    path: format!("bindings[{at}].shadow"),
+                    what,
+                });
+            }
+            let copies = Some(Box::new(built));
+            Self { copies, ..spec }
+        } else {
+            spec
+        };
         Ok(spec)
     }
 
@@ -161,6 +242,7 @@ impl AppliedSpec {
                 .iter()
                 .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
+        let overload_switch = OverloadSwitch::of(&document.bindings);
         Self {
             engine,
             #[cfg(feature = "in-process")]
@@ -198,7 +280,8 @@ impl AppliedSpec {
                 .iter()
                 .flatten()
                 .all(KeySources::hands_values_whole),
-            overload_switch: OverloadSwitch::of(&document.bindings),
+            overload_switch,
+            overload_roles: OverloadRoles::of(document, overload_switch),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
             #[cfg(feature = "in-process")]
@@ -214,6 +297,8 @@ impl AppliedSpec {
             refusals: Arc::new(Refusals::of(document)),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
     }
 
@@ -299,11 +384,19 @@ impl AppliedSpec {
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            overload_roles: OverloadRoles::ALL,
             #[cfg(feature = "in-process")]
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_copies(&mut self) -> Option<Self> {
+        self.copies.take().map(|spec| *spec)
     }
 
     #[cfg(feature = "in-process")]
@@ -425,13 +518,13 @@ impl AppliedSpec {
         self.built_from.view.block_size
     }
 
-    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and the share.
+    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and that.
     #[cfg(feature = "in-process")]
-    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, u8)> {
+    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, &CopySpec)> {
         let at = self.engine.binding_position(model, Phase::Single)?;
         let copied = &self.copied.0;
         let own = copied.binary_search_by_key(&at, |(copied, _)| *copied);
-        Some((at, copied.get(own.ok()?)?.1.percent))
+        Some((at, &copied.get(own.ok()?)?.1))
     }
 
     /// What tells the sets of workers that the `shadow`s name from another document's.
@@ -452,7 +545,9 @@ impl AppliedSpec {
             held.get(key)
                 .is_some_and(|held| value.is_none_or(|value| value == held))
         };
-        let of_one = |(_, shadow): &(u32, CopySpec)| shadow.labels.iter().all(met);
+        let of_one = |(_, shadow): &(u32, CopySpec)| {
+            !shadow.labels.is_empty() && shadow.labels.iter().all(met)
+        };
         sets.map(|sets| (sets, copied.iter().any(of_one)))
     }
 
@@ -672,6 +767,13 @@ impl AppliedSpec {
     #[must_use]
     pub fn overload_switch(&self) -> OverloadSwitch {
         self.overload_switch
+    }
+
+    /// Roles inheriting controller default overload thresholds: `NONE` when `overload_switch()` is
+    /// `Off`, `PAIR` when `On` with pair `load_limits` beside a bare `single` binding, else `ALL`.
+    #[must_use]
+    pub const fn overload_roles(&self) -> OverloadRoles {
+        self.overload_roles
     }
 
     /// The spec's `plans.pd-pair.pairing` mode for deriving a model's pair classes.

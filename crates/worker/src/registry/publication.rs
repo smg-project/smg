@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    dispatch::DispatchProjection, Generation, PublishedModelAlias, RegisteredWorker,
+    dispatch::DispatchProjection, shadow_set, Generation, PublishedModelAlias, RegisteredWorker,
     RoutingSnapshot, Worker, WorkerRegistry,
 };
 
@@ -186,6 +186,11 @@ impl PendingModel {
 
     pub(super) fn upsert(&mut self, registered: &RegisteredWorker) {
         self.remove(|member| member.url() == registered.worker.url());
+        self.push(registered);
+    }
+
+    /// Append a registration known to be unique in this generation.
+    pub(super) fn push(&mut self, registered: &RegisteredWorker) {
         self.dispatch.push_member(registered);
         self.members.push(Arc::clone(&registered.worker));
     }
@@ -257,10 +262,6 @@ impl Projection<Workers> {
         &self.members
     }
 
-    pub(super) fn model<G: Generation>(mut self, id: &str) -> Arc<G> {
-        build_model(id, self.members, &mut self.dispatch)
-    }
-
     pub(super) fn fleet<G: Generation>(
         mut self,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
@@ -268,6 +269,12 @@ impl Projection<Workers> {
         G::publication().fleet(self.members, aliases, |members| {
             RoutingSnapshot::of_fleet(members).with_dispatch(&mut self.dispatch)
         })
+    }
+}
+
+impl<M: Into<Workers>> Projection<M> {
+    pub(super) fn model<G: Generation>(mut self, id: &str) -> Arc<G> {
+        build_model(id, self.members.into(), &mut self.dispatch)
     }
 }
 
@@ -287,6 +294,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let members = self
             .workers
             .iter()
+            .filter(|entry| shadow_set(entry.worker.as_ref()).is_none())
             .map(|entry| {
                 dispatch.push_member(entry.value());
                 Arc::clone(&entry.worker)

@@ -22,6 +22,7 @@ use crate::{
     workflow::host::testing::{worker_client, ProbingHost},
 };
 
+mod checked_deadline;
 mod held_clock;
 
 #[tokio::test]

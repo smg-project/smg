@@ -2237,3 +2237,199 @@ async fn retirement_when_host_dropped_drops_count_under_status_lock() {
         Some("failed".to_string())
     );
 }
+
+#[tokio::test]
+async fn a_panicking_job_ends_submit_and_wait_and_allows_retry() {
+    let (events, mut started) = mpsc::unbounded_channel();
+    let (release, released) = oneshot::channel();
+    let registry = crate::test_support::WorkerRegistry::new();
+    let url = Work::Other("panics").key();
+    let host = Arc::new(PanicHost {
+        pinned: registry.reserve_id_for_url(url),
+        registry,
+        release: Mutex::new(Some(released)),
+        queue: OnceLock::new(),
+        panicked: AtomicBool::new(false),
+        ran: events,
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+
+    let waiting = queue.submit_and_wait(Work::Other("panics"), Duration::from_secs(60));
+    let trigger = async {
+        assert_eq!(next(&mut started).await, ("panics", true));
+        release.send(()).unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(waiting, trigger)
+    })
+    .await
+    .expect("panicking job must wake submit_and_wait before its timeout");
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "the job ended without an outcome".to_string()
+        ))
+    );
+    assert!(queue.outcomes.is_empty());
+
+    let retry = queue
+        .submit_and_wait(Work::Other("retry"), Duration::from_secs(5))
+        .await;
+    assert_eq!(retry, Ok("done".to_string()));
+    assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn a_panicking_job_after_caller_timeout_keeps_a_later_waiter() {
+    let (events, mut started) = mpsc::unbounded_channel();
+    let (release, released) = oneshot::channel();
+    let registry = crate::test_support::WorkerRegistry::new();
+    let url = Work::Removal("panics").key();
+    let host = Arc::new(PanicHost {
+        pinned: registry.reserve_id_for_url(url),
+        registry,
+        release: Mutex::new(Some(released)),
+        queue: OnceLock::new(),
+        panicked: AtomicBool::new(false),
+        ran: events,
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 4,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+
+    let first = queue.submit_and_wait(Work::Removal("panics"), Duration::from_millis(30));
+    let (first, ()) = tokio::join!(first, async {
+        assert_eq!(next(&mut started).await, ("panics", false));
+    });
+    assert!(matches!(first, Err(JobOutcomeError::TimedOut(_))));
+    assert!(queue.outcomes.is_empty());
+
+    let permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+    let second = queue.submit_and_wait(Work::Removal("second"), Duration::from_secs(5));
+    let drive = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.outcomes.get(url).map(|w| w.id) != Some(2) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second waiter registered");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !host.panicked.load(Ordering::Relaxed) || Arc::strong_count(&queue.status_map) > 2
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panicking task unwound");
+        assert_eq!(queue.outcomes.get(url).map(|w| w.id), Some(2));
+        drop(permit);
+    };
+    let (second, ()) = tokio::join!(second, drive);
+    assert_eq!(second, Ok("done".to_string()));
+    assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn closing_the_dispatcher_wakes_queued_submit_and_wait() {
+    let (events, _started) = mpsc::unbounded_channel::<Work>();
+    let (_release, hold) = oneshot::channel();
+    let host = Arc::new(Script {
+        started: events,
+        hold: Mutex::new(Some(hold)),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    let url = Work::Other("queued").key();
+    let _permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+
+    let waiting = queue.submit_and_wait(Work::Other("queued"), Duration::from_secs(60));
+    let close = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !queue.outcomes.contains_key(url) || queue.get_load_info().0 > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatcher pulled queued job");
+        queue.concurrency_limit.close();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(waiting, close)
+    })
+    .await
+    .expect("closing dispatcher must wake queued submit_and_wait");
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "the job ended without an outcome".to_string()
+        ))
+    );
+    assert!(queue.outcomes.is_empty());
+    assert!(!queue.has_registration_in_flight(url));
+}
+
+#[tokio::test]
+async fn a_dropped_host_still_delivers_its_reason_to_submit_and_wait() {
+    let (events, _started) = mpsc::unbounded_channel::<Work>();
+    let (_release, hold) = oneshot::channel();
+    let host = Arc::new(Script {
+        started: events,
+        hold: Mutex::new(Some(hold)),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    let url = Work::Other("host-dropped").key();
+    let permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+
+    let waiting = queue.submit_and_wait(Work::Other("host-dropped"), Duration::from_secs(5));
+    let drop_host = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !queue.outcomes.contains_key(url) || queue.get_load_info().0 > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatcher pulled queued job");
+        drop(host);
+        drop(permit);
+    };
+    let (outcome, ()) = tokio::join!(waiting, drop_host);
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed("Script dropped".to_string()))
+    );
+    assert!(queue.outcomes.is_empty());
+}

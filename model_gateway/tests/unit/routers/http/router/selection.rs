@@ -1,4 +1,3 @@
-use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::{
     http_dispatch::{HttpDispatchGate, HttpDrainState},
     registry::Generation,
@@ -6,10 +5,17 @@ use smg_worker::{
     worker::WorkerStatus,
 };
 
-use super::{holds::worker_of, tests::streaming_router, *};
+use super::{
+    holds::worker_of,
+    tests::{streaming_router, streaming_router_with_registry},
+    *,
+};
 use crate::{
     config::PolicyConfig,
-    routers::common::placement::{hold::until, tests::engine_on},
+    routers::common::placement::{
+        hold::until,
+        tests::{engine_registry, placing},
+    },
 };
 
 fn ready(url: &str) -> BasicWorker {
@@ -19,15 +25,12 @@ fn ready(url: &str) -> BasicWorker {
 }
 
 fn round_robin(workers: Vec<BasicWorker>, engine: bool) -> Router {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
-    if engine {
-        let document = PolicySpec::preset("round_robin").unwrap();
-        engine_on(
-            &router.policy_registry,
-            AppliedSpec::validate(&document).unwrap(),
-        );
-    }
-    router
+    let policies = if engine {
+        placing("round_robin")
+    } else {
+        PolicyRegistry::new(PolicyConfig::RoundRobin)
+    };
+    streaming_router_with_registry(Arc::new(policies), 1024, workers)
 }
 
 fn select(
@@ -245,10 +248,14 @@ fn assert_missing_dispatch(refusal: &Response) {
 #[tokio::test]
 async fn selection_unpublished_winners_refuse_streams_and_forms_without_holding_admission() {
     for engine in [false, true] {
-        let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![ready("http://a:8000")]);
-        if engine {
+        let workers = vec![ready("http://a:8000")];
+        let router = if engine {
+            let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024, workers);
             realtime_sessions::holding_on(&router, 60_000).await;
-        }
+            router
+        } else {
+            round_robin(workers, false)
+        };
         let own = placement::OwnPlacer(router.policy_registry.engine());
         let registry = &router.worker_registry;
         let model = if engine { "m" } else { UNKNOWN_MODEL_ID };

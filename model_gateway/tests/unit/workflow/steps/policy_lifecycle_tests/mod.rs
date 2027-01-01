@@ -1,4 +1,4 @@
-mod engine_on;
+mod classic;
 
 use std::{cell::Cell, sync::Arc};
 
@@ -8,6 +8,7 @@ use openai_protocol::{
         ConnectionMode, HealthCheckConfig, RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest,
     },
 };
+use smg_grand_central::document::{RoutingSettings, PRESETS};
 use smg_worker::{
     identity::basic::Worker,
     jobs::WorkerJobAsker,
@@ -22,7 +23,10 @@ use super::{
     UpdatePoliciesForWorkerStep, UpdatePoliciesStep,
 };
 use crate::{
-    app_context::{testing::app_context_for_tests, AppContext},
+    app_context::{
+        testing::{app_context_for_tests, classic_app_context, started_app_context},
+        AppContext,
+    },
     config::RouterConfig,
     kv_events::event_monitor::KvEventMonitor,
     policies::CacheAwarePolicy,
@@ -31,17 +35,17 @@ use crate::{
 };
 
 thread_local! {
-    static ENGINE_ON: Cell<bool> = const { Cell::new(false) };
+    static CLASSIC: Cell<bool> = const { Cell::new(false) };
 }
 
 fn app_context() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .round_robin_policy()
         .build_unchecked();
-    if ENGINE_ON.get() {
-        return engine_on::app_context(config);
+    if CLASSIC.get() {
+        return classic::app_context(config);
     }
-    app_context_for_tests(config, Arc::new(WorkerRegistry::new()))
+    Arc::new(started_app_context(config))
 }
 
 fn worker(url: &str, model: &str) -> Arc<dyn Worker> {
@@ -58,13 +62,14 @@ fn endpoint(url: &str, models: &[&str]) -> Arc<dyn Worker> {
 }
 
 fn policy_of(app_context: &AppContext, model: &str) -> Option<&'static str> {
-    if ENGINE_ON.get() {
-        return engine_on::policy_of(app_context, model);
+    if CLASSIC.get() {
+        return classic::policy_of(app_context, model);
     }
-    app_context
-        .policy_registry
-        .get_policy(model)
-        .map(|policy| policy.name())
+    let policies = &app_context.policy_registry;
+    assert_eq!(policies.classic_made_or_asked(), 0, "no policy object");
+    let placing = policies.placing_profile(model)?;
+    let own = |name: &str| RoutingSettings::label_profile(name, model);
+    PRESETS.into_iter().find(|name| placing == own(name))
 }
 
 async fn register_as(
@@ -358,8 +363,8 @@ async fn a_removal_asks_after_every_model_its_worker_was_registered_with() {
 }
 
 #[tokio::test]
-async fn a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registered_with() {
-    let app_context = app_context();
+async fn classic_a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registered_with() {
+    let app_context = classic_app_context(RouterConfig::default());
     register(
         &app_context,
         worker("http://w1:8000", "llama"),
@@ -378,7 +383,10 @@ async fn a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registe
 
     both.set_models(vec![ModelCard::new("qwen")]);
     remove(&app_context, both).await;
-    assert_eq!(policy_of(&app_context, "llama"), Some("cache_aware"));
+    assert_eq!(
+        classic::policy_of(&app_context, "llama"),
+        Some("cache_aware")
+    );
     assert!(!tree.get_tenant_char_count().contains_key("http://w2:8000"));
 }
 
@@ -440,6 +448,78 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
     assert_eq!(policy_of(&app_context, "qwen"), None);
 }
 
+async fn detach_exact(
+    app: &Arc<AppContext>,
+    url: &str,
+) -> WorkflowContext<WorkerRemovalWorkflowData> {
+    let registry = &app.worker_registry;
+    let id = registry.get_id_by_url(url).unwrap();
+    let mut ctx = removal_of(app, registry.get(&id).unwrap());
+    ctx.data.config.selection =
+        RemovalSelection::Exact(registry.observe_http_drain(&id).unwrap().into_parts().0);
+    RemoveFromWorkerRegistryStep
+        .execute(&mut ctx)
+        .await
+        .unwrap();
+    ctx
+}
+
+#[tokio::test]
+async fn strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
+    let app = app_context();
+    let url = "http://labelled:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+
+    for rejoin in [true, false] {
+        let mut ctx = detach_exact(&app, url).await;
+        if rejoin {
+            register(&app, worker(url, "m"), "power_of_two").await;
+        }
+        RemoveFromPolicyRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(policy_of(&app, "m"), rejoin.then_some("random"));
+    }
+    assert_eq!(
+        app.policy_registry.placing_profile("m").as_deref(),
+        Some("round_robin")
+    );
+    register(&app, worker(url, "m"), "power_of_two").await;
+    assert_eq!(policy_of(&app, "m"), Some("power_of_two"));
+}
+
+#[tokio::test]
+async fn strict_cleanup_keeps_a_shadow_successor_but_releases_the_live_models_label() {
+    let app = app_context();
+    let url = "http://shadow-rejoin:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+    let mut ctx = detach_exact(&app, url).await;
+
+    let shadow: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .label(smg_worker::labels::SHADOW_LABEL, "candidate")
+            .build(),
+    );
+    register(&app, Arc::clone(&shadow), "least_load").await;
+    RemoveFromPolicyRegistryStep
+        .execute(&mut ctx)
+        .await
+        .unwrap();
+
+    assert!(Arc::ptr_eq(
+        &app.worker_registry.get_by_url(url).unwrap(),
+        &shadow
+    ));
+    assert!(app.worker_registry.has_shadow_at(url));
+    assert_eq!(policy_of(&app, "m"), None);
+    register(&app, worker("http://live:8000", "m"), "power_of_two").await;
+    assert_eq!(policy_of(&app, "m"), Some("power_of_two"));
+}
+
 #[tokio::test]
 async fn exact_cleanup_retires_only_a_stream_with_no_current_owner() {
     for rejoin in [false, true] {
@@ -464,15 +544,8 @@ async fn exact_cleanup_retires_only_a_stream_with_no_current_owner() {
         monitor
             .on_worker_added(&prior, SubscriptionKind::Events)
             .await;
-        let selected = worker(url, "m");
-        assert!(registry.replace(&id, selected.clone()));
-        let mut ctx = removal_of(&app, selected);
-        ctx.data.config.selection =
-            RemovalSelection::Exact(registry.observe_http_drain(&id).unwrap().into_parts().0);
-        RemoveFromWorkerRegistryStep
-            .execute(&mut ctx)
-            .await
-            .unwrap();
+        assert!(registry.replace(&id, worker(url, "m")));
+        let mut ctx = detach_exact(&app, url).await;
         if rejoin {
             let next = streaming_worker();
             registry.register(next.clone()).unwrap();
@@ -491,7 +564,7 @@ async fn exact_cleanup_retires_only_a_stream_with_no_current_owner() {
 }
 
 #[test]
-fn strict_cleanup_rechecks_publication_when_blocking_work_starts() {
+fn classic_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
     // Hold only this runtime's blocking thread, not the process-wide cache semaphore.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -501,22 +574,9 @@ fn strict_cleanup_rechecks_publication_when_blocking_work_starts() {
     runtime.block_on(async {
         let url = "http://strict-cleanup:8000";
         for successor in [Some("m"), Some("other"), None] {
-            let app = app_context();
-            let old = worker(url, "m");
-            register(&app, old.clone(), "cache_aware").await;
-            let id = app.worker_registry.get_id_by_url(url).unwrap();
-            let mut ctx = removal_of(&app, old);
-            ctx.data.config.selection = RemovalSelection::Exact(
-                app.worker_registry
-                    .observe_http_drain(&id)
-                    .unwrap()
-                    .into_parts()
-                    .0,
-            );
-            RemoveFromWorkerRegistryStep
-                .execute(&mut ctx)
-                .await
-                .unwrap();
+            let app = classic_app_context(RouterConfig::default());
+            register(&app, worker(url, "m"), "cache_aware").await;
+            let mut ctx = detach_exact(&app, url).await;
             let policy = app.policy_registry.get_policy("m").unwrap();
             let tree = policy
                 .as_any()
@@ -536,21 +596,24 @@ fn strict_cleanup_rechecks_publication_when_blocking_work_starts() {
             release.send(()).unwrap();
             held.await.unwrap().unwrap();
             cleanup.await.unwrap();
-            assert_eq!(policy_of(&app, "m").is_some(), successor == Some("m"));
+            assert_eq!(
+                classic::policy_of(&app, "m").is_some(),
+                successor == Some("m")
+            );
             assert_eq!(
                 tree.get_tenant_char_count().contains_key(url),
                 successor.is_some()
             );
             if let Some(model) = successor {
-                assert_eq!(policy_of(&app, model), Some("cache_aware"));
+                assert_eq!(classic::policy_of(&app, model), Some("cache_aware"));
             }
         }
     });
 }
 
 #[tokio::test]
-async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_its_place() {
-    let app_context = app_context();
+async fn classic_a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_its_place() {
+    let app_context = classic_app_context(RouterConfig::default());
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "random").await;
     register(
@@ -574,7 +637,10 @@ async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_it
     tree.insert_text("a prompt the replacement served", "http://w1:8000");
 
     remove(&app_context, llama).await;
-    assert_eq!(policy_of(&app_context, "qwen"), Some("cache_aware"));
+    assert_eq!(
+        classic::policy_of(&app_context, "qwen"),
+        Some("cache_aware")
+    );
     assert!(!tree.get_tenant_char_count().contains_key("http://w1:8000"));
 }
 

@@ -62,7 +62,7 @@ This table says what each section of this page means for such a gateway:
 - The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
 - Such a gateway polls no load and runs no health check.
 - A worker's status there is the one that the controller's list last told.
-- While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's `overload.enabled` switch.
+- While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's role-scoped overload switch.
 - When the link ends, the gateway clears those copied overload flags so workers are not left shed through a controller outage.
   It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 - So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
@@ -309,7 +309,7 @@ The controller keeps a *circuit breaker* for each worker, a switch that repeated
 ## Every worker is filtered out
 
 A decision runs its *stages* in order: filters remove workers, scorers rate them, and one picker chooses.
-The overload check keeps out a worker that is over its load thresholds: by default, a queue of 8 requests or a KV-cache use of 0.8.
+The overload check keeps out a worker over its load thresholds: 8 queued requests or 0.8 KV-cache use on pairs, or stated thresholds on plain workers.
 A *veto* is what keeps a worker out of a decision: the overload check's is one, and a liveness doubt is another.
 When the filters of a binding leave no worker, the decision tries again:
 

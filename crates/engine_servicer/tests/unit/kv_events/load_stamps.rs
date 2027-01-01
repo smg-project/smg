@@ -1,3 +1,7 @@
+use std::sync::mpsc as std_mpsc;
+
+use tokio::{runtime::Builder, sync::oneshot, time::Instant as TokioInstant};
+
 use super::*;
 
 const LIVE: &str = "inproc://stamps-live";
@@ -333,7 +337,7 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     let pre0 = next_batch(&mut sub).await;
@@ -471,14 +475,11 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
         yield_before_next: false,
         has_unstamped_buffered: false,
     };
-    let _ = tx_bare.send(Live::Batch(Arc::new(LiveBatch::new(
-        common::KvEventBatch {
-            sequence_number: 1,
-            dp_rank: Some(0),
-            ..Default::default()
-        },
-        1,
-    ))));
+    let _ = tx_bare.send(Live::Batch(EncodedBatch::new(&common::KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        ..Default::default()
+    })));
     let no_source = next_batch(&mut bare).await;
     assert_eq!(no_source.sequence_number, 1);
     assert!(no_source.load.is_none());
@@ -691,7 +692,7 @@ async fn a_request_that_ends_is_reported_between_another_ranks_buffered_batches(
             "snapshot" => sub.snapshot = snapshot(),
             "replay" => sub.replay = batches().map(|batch| EncodedBatch::new(&batch)).collect(),
             _ => batches().for_each(|batch| {
-                let _ = live.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+                let _ = live.send(Live::Batch(EncodedBatch::new(&batch)));
             }),
         }
         let first = next_batch(&mut sub).await;
@@ -791,8 +792,7 @@ async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
         if as_replay {
             sub.replay.push_back(EncodedBatch::new(&event(0, 2)));
         } else {
-            let batch = Arc::new(LiveBatch::new(event(0, 2), 1));
-            let _ = live.send(Live::Batch(batch));
+            let _ = live.send(Live::Batch(EncodedBatch::new(&event(0, 2))));
         }
         let _ = live.send(Live::Failed("gone".to_string()));
 
@@ -801,7 +801,7 @@ async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
             tokio::time::advance(Duration::from_millis(25)).await;
             engine.runs(falling, running);
             match sub.next().await.expect("the stream is open") {
-                Ok(batch) => load_only.push(load_only_marker(&batch)),
+                Ok(wire) => load_only.push(load_only_marker(&wire_to_batch(wire))),
                 Err(_) => break,
             }
         }
@@ -1088,4 +1088,101 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
     assert!(load_only_marker(&snap_refresh));
     assert_eq!(snap_refresh.sequence_number, 3);
     assert_eq!(snap_refresh.publisher_incarnation, inc2);
+}
+
+#[tokio::test]
+async fn a_late_load_source_installed_on_an_ahead_clock_does_not_delay_a_behind_subscriber() {
+    let tick = Duration::from_millis(50);
+    let endpoint = "inproc://late-load-source-clamp";
+    let transport = MpscZmqTransport::default();
+    let _live = transport.add_live_channel(endpoint);
+    let mut cfg = RelayConfig::for_publisher(endpoint, None, "kv", 1);
+    cfg.load_tick = tick;
+    let relay = KvEventRelay::with_transport(cfg, None, Arc::new(transport));
+
+    let (parked_tx, parked_rx) = std_mpsc::channel();
+    let (done_tx, done_rx) = std_mpsc::channel();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let sub_relay = Arc::clone(&relay);
+    let thread = std::thread::spawn(move || {
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("behind runtime");
+        rt.block_on(async move {
+            let req = common::SubscribeKvEventsRequest {
+                load_records_before_first_batch: true,
+                ..Default::default()
+            };
+            let mut stream = sub_relay.subscribe(req).expect("subscribe");
+            let mut next = pin!(stream.next());
+            let initial = poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await;
+            assert!(
+                initial.is_pending(),
+                "no heartbeat before a load source exists"
+            );
+            tokio::time::advance(tick * 2).await;
+            let after_idle = poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await;
+            assert!(
+                after_idle.is_pending(),
+                "no heartbeat while load source remains absent"
+            );
+            let observed_from = TokioInstant::now();
+            let _ = parked_tx.send(());
+            let batch = tokio::select! {
+                batch = next => batch,
+                _ = cancel_rx => return,
+            };
+            let load = batch
+                .expect("an open stream")
+                .expect("a heartbeat")
+                .load
+                .expect("a load record");
+            let _ = done_tx.send((load, observed_from.elapsed()));
+        });
+    });
+
+    struct ThreadCleanup {
+        cancel: Option<oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for ThreadCleanup {
+        fn drop(&mut self) {
+            drop(self.cancel.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    let mut cleanup = ThreadCleanup {
+        cancel: Some(cancel_tx),
+        thread: Some(thread),
+    };
+
+    parked_rx
+        .recv_timeout(MOCK_DEADLINE)
+        .expect("subscriber parked");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    relay.set_load_source(StubLoads::new(99, 0));
+    let (load, waited) = done_rx
+        .recv_timeout(MOCK_DEADLINE)
+        .expect("first heartbeat");
+    tokio::time::resume();
+
+    drop(cleanup.cancel.take());
+    cleanup
+        .thread
+        .take()
+        .expect("thread handle")
+        .join()
+        .expect("behind runtime exited cleanly");
+
+    assert!(load.load_only && load.sample == 1, "{load:?}");
+    assert_eq!(load.running_requests, 99, "{load:?}");
+    assert!(
+        waited >= tick && waited < tick * 2,
+        "expected first heartbeat after one load_tick ({tick:?}), got {waited:?}"
+    );
 }

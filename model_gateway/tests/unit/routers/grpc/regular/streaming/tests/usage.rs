@@ -1653,13 +1653,7 @@ fn a_collected_answer_records_its_token_and_generation_families() {
 
 #[test]
 fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
-    use tracing::Level;
-    use tracing_subscriber::{filter::Targets, Layer as _};
-
-    use crate::observability::{
-        log_format::{JsonLine, SpanFields},
-        logging::test_support::{test_subscriber, Capture},
-    };
+    use crate::observability::logging::test_support::generation_lines;
 
     let counters = Counters {
         prompt: 12,
@@ -1673,13 +1667,7 @@ fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
     let completion_request: CompletionRequest =
         serde_json::from_value(json!({"model": "eof-test", "prompt": "hi", "n": 1}))
             .expect("completion request");
-    let capture = Capture::default();
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(capture.clone())
-        .fmt_fields(SpanFields)
-        .event_format(JsonLine::new())
-        .with_filter(Targets::new().with_target("smg::generation", Level::DEBUG));
-    let _subscriber = test_subscriber(layer);
+    let written = generation_lines();
     runtime().block_on(async {
         let answer = || engine_stream(frames(&["ab", "c"], 1, counters));
         non_streamed_chat(answer().await, &chat_request).await;
@@ -1705,11 +1693,7 @@ fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
         streamed_messages(cut().await, messages_spec(false), None).await;
     });
 
-    let text = capture.text();
-    let lines: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("a JSON line"))
-        .collect();
+    let lines = written.read();
     let endpoints = ["chat", "completions", "generate", "messages"];
     assert_eq!(lines.len(), 2 * endpoints.len(), "{lines:#?}");
     for (nth, line) in lines.iter().enumerate() {

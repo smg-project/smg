@@ -163,10 +163,17 @@ impl CopyDispatch {
             bytes: body,
             _permit: handoff.as_ref().map(HttpDispatchHandoff::fork_upload),
         });
+        // Keep the inline copy charged through the response head, as for a
+        // sized request, without giving Reqwest a replayable body. Larger
+        // uploads release their budget with the last outstanding DATA buffer.
+        let inline = (bytes.len() < STREAM_UPSTREAM_BODY_OVER).then(|| bytes.clone());
         let builder = builder
             .header(CONTENT_LENGTH, bytes.len())
             .body(reqwest::Body::wrap(Full::new(bytes)));
-        Ok(async move { execute_reserved(Reserved::build(builder, handoff)?, || {}).await })
+        Ok(async move {
+            let _inline = inline;
+            execute_reserved(Reserved::build(builder, handoff)?, || {}).await
+        })
     }
 }
 
@@ -382,8 +389,13 @@ impl RegularUpstream {
     pub(crate) fn status(&self) -> StatusCode {
         self.response.status()
     }
+
     pub(crate) fn headers(&self) -> &HeaderMap {
         self.response.headers()
+    }
+
+    pub(crate) fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
     }
 
     pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
@@ -426,10 +438,15 @@ impl RegularUpstream {
         source: RelaySource,
         guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
+        let content_length = if !mode.is_stream && source.mirror.is_some() {
+            self.content_length()
+        } else {
+            None
+        };
         let Self { response, drain } = self;
         let reply = guarded_reply(response, drain.as_ref().filter(|_| mode.is_stream));
         let answer = router
-            .forward_worker_response(reply, mode, source, guard)
+            .forward_worker_response(reply, content_length, mode, source, guard)
             .await;
         at_edge(answer, drain)
     }

@@ -141,7 +141,9 @@ fn ruled_by(stage: WarmupSliceParams, change: impl FnOnce(&mut ProfileSpec)) -> 
         .profiles
         .get_mut("cache_aware")
         .expect("the preset's profile");
-    profile.score[0] = ScoreStage::WarmupSlice(stage).into();
+    profile
+        .score
+        .insert(0, ScoreStage::WarmupSlice(stage).into());
     change(profile);
     AppliedSpec::validate(&document).expect("the document validates")
 }
@@ -478,6 +480,7 @@ fn holds(blocks: u16, of: u16, source: OverlapSource) -> Overlap {
 }
 
 fn ruled_twice(profile: &mut ProfileSpec) {
+    profile.score.insert(0, "warmup-slice".into());
     profile.score.push(
         ScoreStage::WarmupSlice(WarmupSliceParams {
             weight: 1.0,

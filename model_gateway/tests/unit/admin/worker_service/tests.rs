@@ -1808,6 +1808,14 @@ fn a_rejected_label_key_is_shown_truncated() {
 }
 
 #[test]
+fn a_set_of_shadow_workers_has_a_name() {
+    let named = |name: &str| HashMap::from([(SHADOW_LABEL.to_string(), name.to_string())]);
+    validate_labels(&named("new")).expect("a set's name");
+    let err = validate_labels(&named("")).expect_err("an empty name");
+    assert!(err.to_string().contains("must name"), "{err}");
+}
+
+#[test]
 fn list_workers_by_origin_tells_local_from_discovered() {
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, "http://local:30000", None);

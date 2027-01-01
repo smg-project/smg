@@ -247,7 +247,7 @@ impl Controller {
             .counting_no_worker_load()
             .asking_no_controller()
             .naming_no_peers()
-            .sending_no_copies()
+            .sending_copies()
             .stating_places_by_frames()
             .judged_also_by(PolicySpec::check_gateway_refusal_headers)
     }
@@ -390,6 +390,9 @@ impl Controller {
         let kv_feed = KvFeed::new(workers.holder());
         // Lend the feed's indexes before the first decision. The engine keeps them across specs.
         journal.0.lend_cache_indexes(workers.cache_indexes());
+        journal
+            .0
+            .lend_copy_cache_indexes(workers.copy_cache_indexes());
         let (stop, stopped) = watch::channel(false);
         let (role, led) = watch::channel(None);
         let lead = worker_objects::ElectedLead::new(elector.fence(), led.clone());

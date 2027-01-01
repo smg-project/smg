@@ -293,6 +293,28 @@ fn holders_of_hit(
     listed.iter().map(|key| Arc::clone(key)).collect()
 }
 
+/// Held read guard on [`NodeTenants`] for inspecting multiple path nodes at one instant.
+pub(super) struct TenantsReadGuard<'a>(RwLockReadGuard<'a, TenantEntries>);
+
+impl TenantsReadGuard<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(*self.0, TenantEntries::Inline(None))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tenants_of_hit(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        match &*self.0 {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                vec![Arc::clone(&entry.key)]
+            }
+            TenantEntries::Many(map) => holders_of_hit(map, named),
+        }
+    }
+}
+
 impl NodeTenants {
     pub(super) fn new() -> Self {
         Self {
@@ -492,17 +514,8 @@ impl NodeTenants {
         *self.entries.write() = TenantEntries::Inline(None);
     }
 
-    #[inline]
-    pub(super) fn matched_tenants(&self) -> Vec<TenantId> {
-        match &*self.entries.read() {
-            TenantEntries::Inline(None) => Vec::new(),
-            TenantEntries::Inline(Some(entry)) => vec![Arc::clone(&entry.key)],
-            TenantEntries::Many(map) => map
-                .keys()
-                .take(MATCHED_TENANTS_CAP)
-                .map(|key| Arc::clone(key))
-                .collect(),
-        }
+    pub(super) fn read_guard(&self) -> TenantsReadGuard<'_> {
+        TenantsReadGuard(self.entries.read())
     }
 
     /// The tenants a hit lists and, by `named`, the one it names, as of one moment: `named` changes
@@ -562,8 +575,9 @@ impl NodeTenants {
         Some(key.clone())
     }
 
-    /// Snapshots all entries while holding the read guard and drops the lock before returning,
-    /// keeping `NodeTenants` a strict leaf lock so callers may probe children or size maps freely.
+    /// Snapshots all entries while holding the read guard and drops the lock before returning, so
+    /// callers may probe children or size maps freely. Only fallback path snapshots hold multiple
+    /// `NodeTenants` read guards via [`Self::read_guard`], strictly root-down after edge guards.
     pub(super) fn iter(&self) -> TenantsIter {
         let snapshot = |key: &TenantKey, stamp: &AtomicU64| TenantEntry {
             key: key.clone(),
@@ -1023,7 +1037,7 @@ pub trait MatchResult {
 /// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
 
-/// Retries before a hit makes one final walk that keeps the deepest held prefix it sees.
+/// Optimistic retry attempts before a hit falls back to its final pass.
 pub(super) const MAX_HIT_RETRIES: usize = 64;
 
 #[cfg(test)]

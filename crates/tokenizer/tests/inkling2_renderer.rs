@@ -202,6 +202,172 @@ fn unsupported_template_arguments_fail_and_tool_floats_roundtrip() {
 }
 
 #[test]
+fn inkling2_native_json_renders_all_value_variants_escaped_strings_and_nested_containers() {
+    let kwargs = HashMap::new();
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "z_nested".to_owned(),
+        json!({"b": [1, 2, {"d": true, "c": false}], "a": []}),
+    );
+    payload.insert("m_empty_obj".to_owned(), json!({}));
+    payload.insert("m_single_obj".to_owned(), json!({"only": 1}));
+    payload.insert("m_empty_arr".to_owned(), json!([]));
+    payload.insert("m_single_arr".to_owned(), json!([42]));
+    payload.insert("m_null".to_owned(), Value::Null);
+    payload.insert("m_bools".to_owned(), json!([true, false]));
+    payload.insert("m_ints".to_owned(), json!([0, -1, i64::MIN, u64::MAX]));
+    payload.insert(
+        "m_floats".to_owned(),
+        json!([1.25, -0.5, 1e-5, -1e-5, 1e-6, -1e-6, 1e15, -1e15, 1e16, -1e16, 1e37, -1e37]),
+    );
+    payload.insert(
+        "a\"\\key\n".to_owned(),
+        json!(["", "quote\"slash\\nl\ntab\tcr\rctrl\x00\x1f", "雪🚀"]),
+    );
+    let payload_value = Value::Object(payload);
+
+    let expected_legacy = concat!(
+        "{",
+        "\"a\\\"\\\\key\\n\":[\"\",\"quote\\\"slash\\\\nl\\ntab\\tcr\\rctrl\\u0000\\u001f\",\"雪🚀\"],",
+        "\"m_bools\":[true,false],",
+        "\"m_empty_arr\":[],",
+        "\"m_empty_obj\":{},",
+        "\"m_floats\":[1.25,-0.5,0.00001,-0.00001,1e-6,-1e-6,1000000000000000.0,-1000000000000000.0,1e16,-1e16,1e37,-1e37],",
+        "\"m_ints\":[0,-1,-9223372036854775808,18446744073709551615],",
+        "\"m_null\":null,",
+        "\"m_single_arr\":[42],",
+        "\"m_single_obj\":{\"only\":1},",
+        "\"z_nested\":{\"a\":[],\"b\":[1,2,{\"c\":false,\"d\":true}]}",
+        "}"
+    );
+    let expected_modern =
+        expected_legacy.replace(",1e16,-1e16,1e37,-1e37]", ",1e+16,-1e+16,1e+37,-1e+37]");
+
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "probe",
+            "description": "d",
+            "parameters": payload_value
+        }
+    })];
+    let mut options = params(&kwargs, true);
+    options.tools = Some(&tools);
+
+    let message = json!({
+        "role": "assistant",
+        "tool_calls": [{
+            "type": "function",
+            "function": {
+                "name": "probe",
+                "arguments": payload_value
+            }
+        }]
+    });
+    let rendered = text(&render(&[message], &options, None).unwrap());
+    assert!(
+        rendered.contains(&format!(
+            "<|message_system|>tool_declare<|content_xml|>[{{\"description\":\"d\",\"name\":\"probe\",\"parameters\":{expected_modern},\"type\":\"function\"}}]<|end_message|>"
+        )),
+        "tool declaration mismatch: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "<|message_model|><|content_invoke_tool_json|>{{\"name\":\"probe\",\"args\":{expected_legacy}}}<|end_message|>"
+        )),
+        "tool call mismatch: {rendered}"
+    );
+}
+
+#[test]
+fn inkling2_tool_call_handles_object_string_omitted_and_invalid_arguments_and_escaped_name() {
+    let kwargs = HashMap::new();
+    let options = params(&kwargs, true);
+
+    let obj_args = json!({"z": 1, "a": [true, null, "x\"y\\z"]});
+    let str_args = serde_json::to_string(&obj_args).unwrap();
+    let escaped_name = "fn\"\\雪\n\t";
+
+    let from_obj = text(
+        &render(
+            &[json!({
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": escaped_name, "arguments": obj_args}}]
+            })],
+            &options,
+            None,
+        )
+        .unwrap(),
+    );
+    let from_str = text(
+        &render(
+            &[json!({
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": escaped_name, "arguments": str_args}}]
+            })],
+            &options,
+            None,
+        )
+        .unwrap(),
+    );
+    assert_eq!(from_obj, from_str);
+    assert!(from_obj.contains(
+        "<|content_invoke_tool_json|>{\"name\":\"fn\\\"\\\\雪\\n\\t\",\"args\":{\"a\":[true,null,\"x\\\"y\\\\z\"],\"z\":1}}<|end_message|>"
+    ));
+
+    let omitted = text(
+        &render(
+            &[json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_call",
+                    "tool_call": {"function": {"name": "no_args"}}
+                }]
+            })],
+            &options,
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(omitted
+        .contains("<|content_invoke_tool_json|>{\"name\":\"no_args\",\"args\":{}}<|end_message|>"));
+
+    for bad_args in [
+        Value::Null,
+        json!([]),
+        json!(true),
+        json!(42),
+        json!("[]"),
+        json!("null"),
+        json!("{bad}"),
+    ] {
+        let err = render(
+            &[json!({
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "f", "arguments": bad_args}}]
+            })],
+            &options,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Inkling2 tool arguments"),
+            "unexpected error for {bad_args:?}: {err:#}"
+        );
+    }
+
+    assert!(render(
+        &[json!({
+            "role": "assistant",
+            "tool_calls": [{"type": "other", "function": {"name": "f", "arguments": {}}}]
+        })],
+        &options,
+        None,
+    )
+    .is_err());
+}
+
+#[test]
 fn deferred_encoding_keeps_literal_controls_ordinary_and_images_typed() {
     let (dir, tokenizer) = tiny_tokenizer(
         json!({"architectures":["Inkling2ForConditionalGeneration"]}),

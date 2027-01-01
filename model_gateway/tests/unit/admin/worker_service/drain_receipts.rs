@@ -13,7 +13,7 @@ use crate::{
 
 const URL: &str = "http://receipt:8000";
 
-fn setup(config: RouterConfig) -> (Arc<AppContext>, WorkerId) {
+fn registered() -> (Arc<WorkerRegistry>, WorkerId) {
     let registry = Arc::new(WorkerRegistry::new());
     let worker = BasicWorkerBuilder::new(URL)
         .model(ModelCard::new("served"))
@@ -23,6 +23,11 @@ fn setup(config: RouterConfig) -> (Arc<AppContext>, WorkerId) {
         })
         .build();
     let id = registry.register(Arc::new(worker)).unwrap();
+    (registry, id)
+}
+
+fn setup(config: RouterConfig) -> (Arc<AppContext>, WorkerId) {
+    let (registry, id) = registered();
     (app_context_for_tests(config, registry), id)
 }
 
@@ -57,8 +62,10 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
             .build_unchecked(),
         RouterConfig::builder().igw(true).build_unchecked(),
     ] {
-        let (app, id) = setup(config);
-        let service = &app.worker_service;
+        // Provider modes have no placement document. Admission checks need
+        // only the registry and the service's routing configuration.
+        let (registry, id) = registered();
+        let service = WorkerService::new(registry, Arc::default(), config);
         let absent = Uuid::nil().to_string();
         assert!(matches!(
             service.delete_worker_strict("bad").await,
@@ -73,7 +80,7 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
             Err(WorkerServiceError::NotFound { .. })
         ));
         assert!(matches!(
-            app.worker_service.delete_worker_strict(id.as_str()).await,
+            service.delete_worker_strict(id.as_str()).await,
             Err(WorkerServiceError::DrainUnsupported)
         ));
     }

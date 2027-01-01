@@ -919,6 +919,15 @@ impl Metrics {
         );
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn reset_worker_routing_keys_active_plain(worker_url: &str) {
+        gauge!(
+            "smg_worker_routing_keys_active",
+            "worker" => worker_url.to_owned()
+        )
+        .set(0.0);
+    }
+
     /// Flip the liveness veto gauge for a worker; count the transition when the veto is set.
     pub fn set_worker_stalled(worker_url: &str, reason: &'static str, stalled: bool) {
         let worker = intern_string(worker_url);
@@ -1711,9 +1720,18 @@ impl Metrics {
     }
 
     /// Drops the series labelled `worker_url`, whose registration was removed, and its later
-    /// writes until the address registers again or no handle holds `worker`.
+    /// writes until the address registers again or no handle holds `worker`; also retires
+    /// `worker`'s routing-key gauge (resetting it to zero on a plain recorder when previously
+    /// published) until that handle is registered again.
     pub fn remove_worker_metrics(worker_url: &str, worker: Weak<dyn Worker>) {
-        if let Some(store) = series::installed() {
+        let store = series::installed();
+        #[cfg(feature = "runtime")]
+        if let Some(live) = worker.upgrade() {
+            if let Some(state) = live.runtime_state() {
+                state.retire_routing_key_metrics(store.is_none());
+            }
+        }
+        if let Some(store) = store {
             store.retire(worker_url, worker);
         }
         handles::worker_set_changed();

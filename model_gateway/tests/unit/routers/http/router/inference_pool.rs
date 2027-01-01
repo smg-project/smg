@@ -65,7 +65,10 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use super::{
-    tests::{fixed_status_upstream, streamed_request, streaming_router},
+    tests::{
+        fixed_status_upstream, streamed_request, streaming_router, streaming_router_placed_by,
+        streaming_router_with_registry,
+    },
     *,
 };
 use crate::{
@@ -77,7 +80,7 @@ use crate::{
     },
     middleware::{tenant_resolution::TenantResolutionState, RouteRequestMeta, TenantKey},
     routers::{
-        common::test_support::fast_retry_config,
+        common::{placement::tests::engine_registry, test_support::fast_retry_config},
         error::extract_error_code_from_response,
         grpc::backend_client::BasicWorkerBuilder,
         inference_pool::{InferencePoolScope, PoolTlsContext},
@@ -960,8 +963,13 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
     let (url_p, _hits_p) = tagged_upstream("p").await;
     let (url_q, _hits_q) = tagged_upstream("q").await;
 
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let shedding = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        worker_overload_shed: true,
+        ..RouterConfig::default()
+    };
+    let router = streaming_router_placed_by(
+        &shedding,
         1024 * 1024,
         vec![
             pool_worker(&url_p, Some("ml/pool-p")),
@@ -983,6 +991,8 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
         None,
     ));
     let meta_p = meta_with_scope(scope_p);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
 
     let chat_resp = router
         .route_chat(None, &meta_p, chat_request(), MODEL)
@@ -1009,6 +1019,14 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
     assert_eq!(
         extract_error_code_from_response(&tx_resp),
         WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+    let page = recorder.handle().render();
+    let sheds = page
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_overload_shed_total{"));
+    assert_eq!(
+        sheds.collect::<Vec<_>>(),
+        [r#"smg_worker_overload_shed_total{stage="selection"} 2"#]
     );
 }
 
@@ -1135,7 +1153,8 @@ async fn a_scoped_handback_to_another_model_uses_indexed_pool_counts_without_sca
         metadata_reads: Arc::clone(&reads_b),
     });
 
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![w_m]);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![w_m]);
     router.retry_config.max_retries = 1;
     router
         .worker_registry

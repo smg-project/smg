@@ -555,10 +555,11 @@ async fn the_load_feed_holds_the_value_a_stock_grpc_polls_answer_states_by_name(
     }
 }
 
-#[tokio::test]
-async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
+/// A gateway that knows one worker, which a peer registered.
+async fn with_a_peers_worker(grand_central: bool) -> (Arc<AppContext>, Arc<dyn Worker>) {
     let router = RouterConfig {
         policy: PolicyConfig::RoundRobin,
+        grand_central,
         ..RouterConfig::default()
     };
     let host = Extensions::new().connector(Arc::new(HostConnector));
@@ -566,17 +567,11 @@ async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
         .await
         .unwrap();
     let worker = import_worker(&app);
-    let model = worker.model_id().to_owned();
-    assert!(!app.worker_registry.serves_model_locally(&model));
-
-    let policies = &app.policy_registry;
-    assert!(policies.get_policy(&model).is_none());
-    let read = policies.get_policy_or_default(&model);
-    assert!(Arc::ptr_eq(&read, &policies.get_default_policy()));
+    assert!(!app.worker_registry.serves_model_locally(worker.model_id()));
     let placed = select_single(
         &app.worker_registry,
-        policies,
-        &model,
+        &app.policy_registry,
+        worker.model_id(),
         RoutingPool::GrpcPipelineRegular,
         None,
         PlacementInputs::default(),
@@ -584,4 +579,20 @@ async fn a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
     )
     .unwrap();
     assert!(Arc::ptr_eq(placed.worker(), &worker));
+    (app, worker)
+}
+
+#[tokio::test]
+async fn a_model_only_a_peers_worker_serves_is_placed_by_the_engine() {
+    let (app, _worker) = with_a_peers_worker(true).await;
+    assert_eq!(app.policy_registry.classic_made_or_asked(), 0);
+}
+
+#[tokio::test]
+async fn classic_a_model_only_a_peers_worker_serves_is_placed_by_the_default_policy() {
+    let (app, worker) = with_a_peers_worker(false).await;
+    let policies = &app.policy_registry;
+    assert!(policies.get_policy(worker.model_id()).is_none());
+    let read = policies.get_policy_or_default(worker.model_id());
+    assert!(Arc::ptr_eq(&read, &policies.get_default_policy()));
 }
