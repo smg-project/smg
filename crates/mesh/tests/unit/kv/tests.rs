@@ -191,6 +191,73 @@ async fn test_crdt_subscribe_delete() {
 }
 
 #[test]
+fn waiting_publish_never_evicts_queued_pages() {
+    let mesh = MeshKV::new("test-node".into());
+    let pages = mesh.configure_stream_prefix(
+        "tree:page:",
+        StreamConfig {
+            max_buffer_bytes: 3,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    let send = |peer, value, live| {
+        pages.publish_to_wait(
+            peer,
+            "tree:page:1",
+            Bytes::from_static(value),
+            Duration::ZERO,
+            || live,
+        )
+    };
+    assert!(send("A", b"abc", true));
+    assert!(!send("B", b"d", true)); // Full: preserve A's pending page.
+    assert!(!send("A", b"x", false)); // A replaced producer cannot wait for space.
+    assert_eq!(pages.drain_targeted_buffer()[0].2.as_ref(), b"abc");
+    assert!(!send("B", b"abcd", true)); // Too large even for an empty queue.
+    assert!(send("A", b"x", false)); // An in-flight page can finish without waiting.
+    assert_eq!(pages.drain_targeted_buffer()[0].2.as_ref(), b"x");
+    assert!(send("B", b"d", true));
+    assert_eq!(pages.drain_targeted_buffer()[0].2.as_ref(), b"d");
+}
+
+#[test]
+fn replaced_producer_does_not_enqueue_after_a_drain() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    let mesh = MeshKV::new("test-node".into());
+    let pages = mesh.configure_stream_prefix(
+        "tree:page:",
+        StreamConfig {
+            max_buffer_bytes: 1,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    pages.publish_to("A", "tree:page:0", Bytes::from_static(b"x"));
+    let live = AtomicBool::new(true);
+    let (waiting, started) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            pages.publish_to_wait(
+                "A",
+                "tree:page:1",
+                Bytes::from_static(b"y"),
+                Duration::from_secs(5),
+                || {
+                    let current = live.load(Ordering::Acquire);
+                    waiting.send(()).unwrap();
+                    current
+                },
+            )
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        live.store(false, Ordering::Release);
+        assert_eq!(pages.drain_targeted_buffer().len(), 1);
+        assert!(!producer.join().unwrap());
+        assert!(pages.drain_targeted_buffer().is_empty());
+    });
+}
+
+#[test]
 fn test_targeted_backpressure_drops_oldest() {
     let kv = MeshKV::new("test-node".to_string());
     let ns = kv.configure_stream_prefix(

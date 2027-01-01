@@ -1023,6 +1023,76 @@ async fn responder_publishes_pages_targeted_at_requester() {
 }
 
 #[tokio::test]
+async fn responder_preserves_token_pages_across_slow_targeted_fifo_drains() {
+    // Each Token entry is slightly larger than half a production page: one
+    // entry per page, and one page per FIFO drain. No oversized-entry path.
+    const WORDS: usize = TREE_REPAIR_PAGE_BYTE_CAP / 8 + 1;
+    const N: usize = 5;
+    let mesh = MeshKV::new("node-a".into());
+    let ns = mesh.configure_stream_prefix(
+        REPAIR_PAGE_PREFIX,
+        StreamConfig {
+            max_buffer_bytes: TREE_REPAIR_PAGE_BYTE_CAP,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    let tree = empty_handle();
+    let expected: Vec<_> = (0..N)
+        .map(|i| RepairEntry::Token {
+            tokens: vec![i as u32; WORDS],
+            tenants: vec![(Arc::from("w1"), i as u64)],
+        })
+        .collect();
+    tree.set_repair_stream("model-1", TreeKind::Token, expected.clone());
+    let adapter = TreeSyncAdapter::new(
+        td_namespace(&mesh),
+        req_namespace(&mesh),
+        ns,
+        tree,
+        empty_peers(),
+        "node-a".into(),
+    );
+    let session = Uuid::now_v7();
+    let request = make_request(
+        session,
+        "node-a",
+        "node-b",
+        "model-1",
+        TreeKind::Token,
+        None,
+    );
+    adapter.handle_incoming_repair_request(&[Bytes::from(bincode::serialize(&request).unwrap())]);
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let done = adapter.serving_repairs.is_empty();
+            received.extend(drain_page_publishes(&mesh));
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("responder stalled despite FIFO drains");
+    assert_eq!(received.len(), N, "prefix pages silently evicted");
+    for (i, (peer, key, payload)) in received.into_iter().enumerate() {
+        let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
+        assert_eq!(peer, "node-b");
+        assert_eq!(key, format!("{REPAIR_PAGE_PREFIX}{session}:{i}"));
+        assert_eq!(page.session_id, session);
+        assert_eq!(page.page_index as usize, i);
+        assert_eq!(page.tree_kind, TreeKind::Token);
+        assert_eq!(page.is_last, i + 1 == N);
+        assert_eq!(page.next_cursor.is_none(), page.is_last);
+        assert!(
+            page.entries.as_slice() == &expected[i..=i],
+            "wrong entries for page {i}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn responder_emits_empty_ack_for_unknown_model() {
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);

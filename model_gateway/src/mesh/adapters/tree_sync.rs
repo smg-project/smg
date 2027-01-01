@@ -715,8 +715,23 @@ impl TreeSyncAdapter {
             }) else {
                 continue;
             };
-            self.tree_repair_pages
-                .publish_to(&request.requester_peer_id, &key, bytes);
+            // A single snapshot can span several gossip rounds.
+            if !self.tree_repair_pages.publish_to_wait(
+                &request.requester_peer_id,
+                &key,
+                bytes,
+                TREE_REPAIR_RETRY_TIMEOUT,
+                &holds_key,
+            ) {
+                if holds_key() {
+                    warn!(
+                        session_id = %page.session_id,
+                        page_index = page.page_index,
+                        "repair page could not enter the targeted buffer, stopping response",
+                    );
+                }
+                return;
+            }
             pages_sent += 1;
         }
 

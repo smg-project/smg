@@ -287,6 +287,7 @@ pub struct StreamNamespace {
     max_buffer_bytes: usize,
     targeted_buffer: parking_lot::Mutex<VecDeque<(String, String, Bytes)>>,
     targeted_buffer_bytes: AtomicUsize,
+    targeted_drained: parking_lot::Condvar,
     subscriber_registry: Arc<SubscriberRegistry>,
     drain_registry: Arc<DrainRegistry>,
 }
@@ -295,13 +296,7 @@ impl StreamNamespace {
     /// Queue `value` for `peer_id` in the next round, evicting the oldest entries past the byte
     /// budget; panics unless the namespace is `Targeted`.
     pub fn publish_to(&self, peer_id: &str, key: &str, value: Bytes) {
-        assert_eq!(
-            self.routing,
-            StreamRouting::Targeted,
-            "publish_to() is only valid on Targeted namespaces, not Broadcast (prefix: '{}')",
-            self.prefix
-        );
-        assert_key_in_prefix(key, &self.prefix);
+        self.check_targeted_key(key);
         let value_len = value.len();
         let mut buf = self.targeted_buffer.lock();
         buf.push_back((peer_id.to_string(), key.to_string(), value));
@@ -315,6 +310,55 @@ impl StreamNamespace {
                     .fetch_sub(dropped.len(), Ordering::Relaxed);
             }
         }
+    }
+
+    /// Publish without evicting queued entries. For blocking producers only.
+    /// An in-flight page can finish immediately if it fits. Return false on
+    /// timeout, oversize, or replacement while waiting for space.
+    /// The predicate runs under the queue lock and must not enter this queue.
+    #[must_use]
+    pub fn publish_to_wait(
+        &self,
+        peer_id: &str,
+        key: &str,
+        value: Bytes,
+        timeout: std::time::Duration,
+        still_waiting: impl Fn() -> bool,
+    ) -> bool {
+        self.check_targeted_key(key);
+        let len = value.len();
+        let Some(max_used) = self.max_buffer_bytes.checked_sub(len) else {
+            return false;
+        };
+        let mut buf = self.targeted_buffer.lock();
+        if self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used {
+            let wait = self.targeted_drained.wait_while_for(
+                &mut buf,
+                |_| {
+                    self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used && still_waiting()
+                },
+                timeout,
+            );
+            if wait.timed_out()
+                || self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used
+                || !still_waiting()
+            {
+                return false;
+            }
+        }
+        buf.push_back((peer_id.to_string(), key.to_string(), value));
+        self.targeted_buffer_bytes.fetch_add(len, Ordering::Relaxed);
+        true
+    }
+
+    fn check_targeted_key(&self, key: &str) {
+        assert_eq!(
+            self.routing,
+            StreamRouting::Targeted,
+            "publish_to() is only valid on Targeted namespaces, not Broadcast (prefix: '{}')",
+            self.prefix
+        );
+        assert_key_in_prefix(key, &self.prefix);
     }
 
     /// Subscribe to messages for keys matching a sub-prefix within this namespace.
@@ -357,7 +401,11 @@ impl StreamNamespace {
     pub fn drain_targeted_buffer(&self) -> Vec<(String, String, Bytes)> {
         let mut buf = self.targeted_buffer.lock();
         self.targeted_buffer_bytes.store(0, Ordering::Relaxed);
-        std::mem::take(&mut *buf).into()
+        let entries = std::mem::take(&mut *buf);
+        if !entries.is_empty() {
+            self.targeted_drained.notify_all();
+        }
+        entries.into()
     }
 
     pub fn routing(&self) -> StreamRouting {
@@ -508,6 +556,7 @@ impl MeshKV {
             max_buffer_bytes: config.max_buffer_bytes,
             targeted_buffer: parking_lot::Mutex::new(VecDeque::new()),
             targeted_buffer_bytes: AtomicUsize::new(0),
+            targeted_drained: parking_lot::Condvar::new(),
             subscriber_registry: self.subscriber_registry.clone(),
             drain_registry: self.drain_registry.clone(),
         });
