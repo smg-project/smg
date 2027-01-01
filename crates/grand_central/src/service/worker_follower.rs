@@ -302,12 +302,6 @@ pub struct UnderController<G> {
 }
 
 impl<G: Generation> UnderController<G> {
-    /// Apply the pushed document's `overload.enabled` switch to followed worker objects.
-    pub fn state_overload_switch(&self, on: bool) {
-        self.objects
-            .state_overload_switch(&self.store, on, &|| false);
-    }
-
     /// Apply the pushed document's role-scoped overload default mask to followed worker objects.
     pub fn state_overload_roles(&self, roles: OverloadRoles) {
         self.objects

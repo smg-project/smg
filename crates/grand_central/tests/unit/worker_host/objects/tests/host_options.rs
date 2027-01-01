@@ -467,7 +467,7 @@ fn the_overload_switch_takes_the_holders_turn_ahead_of_its_word() {
         );
         assert_eq!(
             objects.defaults_on.load(Relaxed),
-            OverloadRoles::ALL.bits(),
+            OverloadRoles::ALL.0,
             "the word waits"
         );
         drop(turn);
@@ -475,7 +475,7 @@ fn the_overload_switch_takes_the_holders_turn_ahead_of_its_word() {
     });
     assert_eq!(
         objects.defaults_on.load(Relaxed),
-        OverloadRoles::NONE.bits(),
+        OverloadRoles::NONE.0,
         "the word moved"
     );
 }

@@ -556,7 +556,7 @@ impl<G: Generation> Objects<G> {
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
             model_aliases: HashMap::new(),
             overload_defaults: None,
-            defaults_on: AtomicU8::new(OverloadRoles::ALL.bits()),
+            defaults_on: AtomicU8::new(OverloadRoles::ALL.0),
             follows_overload: AtomicU8::new(FOLLOW_OFF),
             #[cfg(feature = "in-process")]
             numbers_wires: false,
@@ -622,14 +622,9 @@ impl<G: Generation> Objects<G> {
         self.overload_defaults.is_none() && self.follows_overload.load(Acquire) == FOLLOW_LIVE
     }
 
-    pub(super) fn overload_from_row(
-        &self,
-        role: Role,
-        overload: Overload,
-        published: bool,
-    ) -> bool {
-        let roles = OverloadRoles::from_bits(self.defaults_on.load(Acquire));
-        published && (roles.includes(role) || has_own_overload(overload))
+    pub(super) fn overload_from_row(&self, role: Role, overload: Overload, veto: bool) -> bool {
+        let roles = OverloadRoles(self.defaults_on.load(Acquire));
+        veto && (roles.includes(role) || has_own_overload(overload))
     }
 
     #[cfg_attr(
@@ -752,18 +747,23 @@ impl<G: Generation> Objects<G> {
         self.held.read().sent.clone()
     }
 
-    /// `leads` must take no read, write or status call of the holder; returns how many objects were
-    /// laid again.
+    /// Applies `on` to all roles; see [`Self::state_overload_roles`].
     pub fn state_overload_switch(
         &self,
         store: &MemoryStore,
         on: bool,
         leads: &dyn Fn() -> bool,
     ) -> usize {
-        self.state_overload_roles(store, OverloadRoles::from_bits(u8::from(on) * 3), leads)
+        let roles = if on {
+            OverloadRoles::ALL
+        } else {
+            OverloadRoles::NONE
+        };
+        self.state_overload_roles(store, roles, leads)
     }
 
-    /// Role-scoped form of [`Self::state_overload_switch`].
+    /// `leads` must take no read, write or status call of the holder; returns how many objects were
+    /// laid again.
     pub fn state_overload_roles(
         &self,
         store: &MemoryStore,
@@ -771,8 +771,7 @@ impl<G: Generation> Objects<G> {
         leads: &dyn Fn() -> bool,
     ) -> usize {
         let _turn = self.turn.lock();
-        let flipped =
-            OverloadRoles::from_bits(self.defaults_on.swap(roles.bits(), AcqRel) ^ roles.bits());
+        let flipped = OverloadRoles(self.defaults_on.swap(roles.0, AcqRel) ^ roles.0);
         if flipped == OverloadRoles::NONE {
             return 0;
         }
@@ -786,12 +785,9 @@ impl<G: Generation> Objects<G> {
             let held = self.held.read();
             let rows = held.rows.values();
             rows.filter(|laid| {
+                let rem = &laid.remainder;
                 flipped.includes((*laid.object.worker_type()).into())
-                    && takes_default(
-                        laid.remainder.overload,
-                        &laid.remainder.engine_kind,
-                        defaults,
-                    )
+                    && takes_default(rem.overload, &rem.engine_kind, defaults)
             })
             .map(|laid| laid.remainder.standing.row)
             .collect()
@@ -1417,7 +1413,7 @@ impl<G: Generation> Objects<G> {
         };
         if let Some(defaults) = self.overload_defaults {
             worker = worker.overload(thresholds(&row.facts.overload));
-            let roles = OverloadRoles::from_bits(self.defaults_on.load(Acquire));
+            let roles = OverloadRoles(self.defaults_on.load(Acquire));
             if !external(&row.facts.engine_kind) && roles.includes(row.facts.role) {
                 worker = worker.overload_defaults(defaults);
             }

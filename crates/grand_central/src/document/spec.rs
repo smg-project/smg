@@ -1255,8 +1255,8 @@ impl Default for OverloadSpec {
     }
 }
 
-/// The standalone controller reads one switch for its default thresholds
-/// ([`AppliedSpec::overload_switch`]). A binding with no block says on.
+/// Binding-level `overload.enabled` summary; controllers and followers read the
+/// role-scoped [`AppliedSpec::overload_roles`] derived from it. A binding with no block says on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverloadSwitch {

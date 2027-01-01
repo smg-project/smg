@@ -49,10 +49,9 @@ pub(crate) struct NamedProfile {
     pub(crate) spec: Option<AppliedSpec>,
 }
 
-/// Worker roles that inherit a standalone controller's default overload thresholds
-/// ([`AppliedSpec::overload_roles`]).
+/// Roles inheriting controller default overload thresholds ([`AppliedSpec::overload_roles`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OverloadRoles(u8);
+pub struct OverloadRoles(pub(crate) u8);
 
 impl OverloadRoles {
     pub const NONE: Self = Self(0);
@@ -61,41 +60,39 @@ impl OverloadRoles {
     pub const ALL: Self = Self(3);
 
     #[must_use]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn from_bits(bits: u8) -> Self {
-        Self(bits & Self::ALL.0)
-    }
-
-    #[must_use]
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
 
     #[must_use]
     pub const fn includes(self, role: Role) -> bool {
-        self.0 & if matches!(role, Role::Single) { 1 } else { 2 } != 0
+        let bit = match role {
+            Role::Single => Self::SINGLE,
+            Role::Prefill | Role::Decode | Role::Encode => Self::PAIR,
+        };
+        self.0 & bit.0 != 0
     }
 
     fn of(doc: &PolicySpec, sw: OverloadSwitch) -> Self {
-        if sw != OverloadSwitch::On {
-            return Self(u8::from(sw == OverloadSwitch::Differ) * Self::ALL.0);
+        match sw {
+            OverloadSwitch::Off => return Self::NONE,
+            OverloadSwitch::Differ => return Self::ALL,
+            OverloadSwitch::On => {}
         }
         let (mut pair, mut bare) = (false, false);
         for b in &doc.bindings {
             let a = b.admission.as_ref().and_then(|n| doc.admissions.get(n));
+            let has = |r| a.is_some_and(|a| a.load_limits.contains_key(r));
             match b.plan.unwrap_or_default() {
-                PlanName::Single => bare |= a.is_none_or(|a| !a.load_limits.contains_key("single")),
-                p => {
-                    pair |=
-                        a.is_some_and(|a| p.sides().iter().any(|&r| a.load_limits.contains_key(r)));
-                }
+                PlanName::Single => bare |= !has("single"),
+                p => pair |= p.sides().iter().any(|&r| has(r)),
             }
         }
-        Self(Self::ALL.0 - u8::from(pair && bare))
+        if pair && bare {
+            Self::PAIR
+        } else {
+            Self::ALL
+        }
     }
 }
 
@@ -229,6 +226,7 @@ impl AppliedSpec {
                 .iter()
                 .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
+        let overload_switch = OverloadSwitch::of(&document.bindings);
         Self {
             engine,
             #[cfg(feature = "in-process")]
@@ -266,8 +264,8 @@ impl AppliedSpec {
                 .iter()
                 .flatten()
                 .all(KeySources::hands_values_whole),
-            overload_switch: OverloadSwitch::of(&document.bindings),
-            overload_roles: OverloadRoles::of(document, OverloadSwitch::of(&document.bindings)),
+            overload_switch,
+            overload_roles: OverloadRoles::of(document, overload_switch),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
             #[cfg(feature = "in-process")]
@@ -755,7 +753,8 @@ impl AppliedSpec {
         self.overload_switch
     }
 
-    /// Worker roles that inherit a standalone controller's default overload thresholds.
+    /// Roles inheriting controller default overload thresholds: `NONE` when `overload_switch()` is
+    /// `Off`, `PAIR` when `On` with pair `load_limits` beside a bare `single` binding, else `ALL`.
     #[must_use]
     pub const fn overload_roles(&self) -> OverloadRoles {
         self.overload_roles

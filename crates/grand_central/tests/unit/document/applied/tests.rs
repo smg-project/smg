@@ -1637,7 +1637,6 @@ fn applied_spec_scopes_overload_roles_for_mixed_and_pure_specs() {
     };
 
     assert_eq!(AppliedSpec::unbound().overload_roles(), OverloadRoles::ALL);
-    assert_eq!(OverloadRoles::from_bits(0xff), OverloadRoles::ALL);
     assert!(OverloadRoles::PAIR.includes(Role::Prefill));
     assert!(OverloadRoles::PAIR.includes(Role::Decode));
     assert!(OverloadRoles::PAIR.includes(Role::Encode));
