@@ -93,6 +93,57 @@ fn test_validate_url_blocks_internal_hostnames() {
 }
 
 #[test]
+fn validate_url_blocks_trailing_fqdn_dots_and_https_localhost() {
+    for url in [
+        "https://metadata./jwks",
+        "https://metadata../jwks",
+        "https://metadata.google.internal./jwks",
+        "https://METADATA.GOOGLE.INTERNAL./jwks",
+        "https://foo.internal./jwks",
+        "https://bar.local./jwks",
+        "https://localhost/jwks",
+        "https://localhost./jwks",
+        "https://sub.localhost/jwks",
+        "https://sub.localhost./jwks",
+        "https://./jwks",
+        "https://.../jwks",
+        "https://127.0.0.1./jwks",
+        "https://169.254.169.254./jwks",
+    ] {
+        let result = validate_url(url);
+        assert!(
+            matches!(result, Err(JwksError::SsrfBlocked(_))),
+            "internal or loopback host {url} must be blocked, got {result:?}"
+        );
+    }
+
+    assert!(is_internal_domain("METADATA."));
+    assert!(is_internal_domain("Foo.INTERNAL."));
+    assert!(!is_internal_domain("Example.COM."));
+
+    assert!(matches!(
+        JwksProvider::new(
+            "https://metadata.google.internal./jwks",
+            Duration::from_secs(60),
+        ),
+        Err(JwksError::SsrfBlocked(_))
+    ));
+
+    for url in [
+        "https://example.com./jwks",
+        "https://metadata.example.com/jwks",
+        "https://myinternal.com/jwks",
+        "https://mylocal.org/jwks",
+        "https://notlocalhost.com/jwks",
+    ] {
+        assert!(
+            validate_url(url).is_ok(),
+            "public host {url} must remain allowed"
+        );
+    }
+}
+
+#[test]
 fn test_is_private_ip() {
     use std::net::Ipv4Addr;
 

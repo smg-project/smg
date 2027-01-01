@@ -208,3 +208,57 @@ fn words_of_one_term_each_move_the_lease_the_budget_and_no_further() {
     assert_eq!(words, FLOORS_SPENT_MAX / 2);
     assert_eq!(term - start, FLOORS_SPENT_MAX);
 }
+
+#[test]
+fn a_floor_at_or_below_the_term_is_kept_without_underflow_or_spending_budget() {
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+
+    assert_eq!(floors.say(0, 0), Told::Kept);
+    assert_eq!(floors.say(5, 10), Told::Kept);
+    assert_eq!(floors.say(10, 10), Told::Kept);
+    assert_eq!(floors.spent(), 0);
+    assert!(said.terms().is_empty());
+
+    assert_eq!(floors.say(12, 10), Told::Said);
+    assert_eq!(floors.spent(), 3);
+    assert_eq!(said.terms(), [12]);
+
+    assert_eq!(floors.say(15, 20), Told::Kept);
+    assert_eq!(floors.say(20, 20), Told::Kept);
+    assert_eq!(floors.spent(), 3);
+    assert!(said.terms().is_empty());
+
+    assert_eq!(floors.say(22, 20), Told::Said);
+    assert_eq!(floors.spent(), 6);
+    assert_eq!(said.terms(), [22]);
+
+    assert_eq!(
+        floors.say(22 + FLOORS_SPENT_MAX, 22),
+        Told::Spent { first: true },
+        "earlier kept floors must not flip words.out"
+    );
+    assert_eq!(floors.spent(), 6);
+    assert!(said.terms().is_empty());
+}
+
+#[test]
+fn max_u64_floor_boundaries_do_not_overflow() {
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+
+    assert_eq!(floors.say(u64::MAX, u64::MAX), Told::Kept);
+    assert_eq!(floors.spent(), 0);
+    assert!(said.terms().is_empty());
+
+    assert_eq!(
+        floors.say(u64::MAX, u64::MAX - 1),
+        Told::Past { first: true },
+        "u64::MAX == term must not flip words.past"
+    );
+    assert_eq!(floors.say(u64::MAX, 0), Told::Past { first: false });
+    assert_eq!(floors.spent(), 0);
+    assert!(said.terms().is_empty());
+}

@@ -52,10 +52,12 @@ use zeromq::{
 };
 
 mod bind;
+mod frames;
 #[cfg(test)]
 pub(crate) use bind::alloc_non_ephemeral_port;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
 pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
+pub use frames::{run_frames, ReplayRequest};
 
 use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 

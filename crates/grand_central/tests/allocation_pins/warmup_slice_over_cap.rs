@@ -1,6 +1,23 @@
-use smg_grand_central::engine::{AffinityFacts, Constraints, Scratch};
+use smg_grand_central::{
+    document::PolicySpec,
+    engine::{AffinityFacts, Constraints, Engine, Phase, Scratch},
+};
 
-use super::{allocations_during, engine_of, facts, fleet, pool};
+use super::{allocations_during, facts, fleet, pool};
+
+/// `warmup-slice` is opt-in, so the pin lists it explicitly to reach `fleet_level`.
+fn cache_aware_with_warmup_slice() -> Engine {
+    let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
+    document
+        .profiles
+        .get_mut("cache_aware")
+        .expect("the preset's profile")
+        .score
+        .insert(0, "warmup-slice".into());
+    document
+        .validate()
+        .expect("cache_aware with warmup-slice validates")
+}
 
 fn warm_with_one_thin(
     n: u32,
@@ -22,7 +39,11 @@ fn warm_with_one_thin(
 
 #[test]
 fn warmup_slice_allocates_nothing_in_steady_state_above_4096_rows_and_alternating_sizes() {
-    let engine = engine_of("cache_aware");
+    let engine = cache_aware_with_warmup_slice();
+    assert!(
+        engine.warm_up_rule_for("m", Phase::Single).is_some(),
+        "warmup-slice must be active in the test profile"
+    );
     let cx = Constraints::default();
     let mut scratch = Scratch::new();
 
