@@ -113,6 +113,33 @@ fn ceiled(grace: Duration, ceiling: usize) -> (Elector, Arc<MemoryStore>, Arc<Ga
     (elector, store, gateways, taken)
 }
 
+impl Gateways {
+    pub(crate) fn welcome(
+        self: &Arc<Self>,
+        gateway: GatewayId,
+        subject: &str,
+        term: u64,
+        now: Instant,
+    ) -> Result<SessionPlace, Refused> {
+        let seat = self.welcome_staged(gateway, subject, term, now)?;
+        let mut table = self.table.lock();
+        if Self::standing(&mut table, gateway, seat.session).is_some_and(|r| !r.welcomed) {
+            let _ = self.store.commit_newcomer(
+                gateway,
+                now,
+                || Ok::<(), ()>(()),
+                || {
+                    if let Some(row) = Self::standing(&mut table, gateway, seat.session) {
+                        row.welcomed = true;
+                        self.restate(&mut table, now);
+                    }
+                },
+            );
+        }
+        Ok(seat)
+    }
+}
+
 fn welcomed(
     gateways: &Arc<Gateways>,
     gateway: GatewayId,

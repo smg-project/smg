@@ -9,6 +9,8 @@ thread_local! {
     static VETO_WRITE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     #[cfg(feature = "controller")]
     static VETOES_PUBLISHED: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    #[cfg(feature = "controller")]
+    static NEWCOMER_FENCE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "controller")]
@@ -29,6 +31,11 @@ pub(crate) fn on_veto_write(hook: impl FnOnce() + 'static) {
 #[cfg(feature = "controller")]
 pub(crate) fn on_vetoes_published(hook: impl FnOnce() + 'static) {
     VETOES_PUBLISHED.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn on_newcomer_fence(hook: impl FnOnce() + 'static) {
+    NEWCOMER_FENCE.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
 }
 
 pub(super) fn turned() {
@@ -56,6 +63,14 @@ pub(super) fn before_veto_write() {
 #[cfg(feature = "controller")]
 pub(super) fn vetoes_published() {
     let hook = VETOES_PUBLISHED.with(|held| held.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(feature = "controller")]
+pub(super) fn before_newcomer_fence() {
+    let hook = NEWCOMER_FENCE.with(|held| held.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }

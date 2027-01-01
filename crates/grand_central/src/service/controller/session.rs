@@ -589,7 +589,7 @@ async fn session(
         (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0));
     }
     let mut kept = 0;
-    if let Err(why) = seat.send_welcome(term, Instant::now(), |gateways| {
+    if let Err(why) = seat.send_welcome(term, |gateways| {
         trim_hashing(&mut welcome.hashing, bytes, max_member(1, term, gateways));
         kept = welcome.hashing.len();
         answers.welcome(term, gateways, welcome);

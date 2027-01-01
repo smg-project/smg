@@ -971,3 +971,153 @@ async fn losing_leadership_during_welcome_veto_sync_sends_no_welcome_and_commits
         "leadership loss during send_welcome must not commit gw-b seat"
     );
 }
+
+#[tokio::test]
+async fn shortening_veto_newcomer_losing_leadership_during_scan_sends_no_welcome() {
+    use crate::store::memory::seam;
+
+    let (bed, _gw_a, _id_a, dead, _other, _now) = all_vetoed_session_bed().await;
+    let id_b = told("gw-b").gateway();
+    let mut elector = bed.elector;
+    seam::on_newcomer_fence(move || {
+        assert!(elector.release().expect("release fence"));
+    });
+
+    let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
+    gw_b.begins(0);
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            veto_count: 1,
+            vetoes: vec![proto::VetoAssertion {
+                worker_id: dead.0,
+                kind: 1,
+                remaining_micros: MINUTE / 6,
+            }],
+            ..proto::Hello::default()
+        })),
+    ));
+    let answer = loop {
+        match gw_b.poll() {
+            Poll::Ready(Some(Ok(ans))) => break ans.frame,
+            Poll::Ready(other) => panic!("unexpected stream end for gw-b: {other:?}"),
+            Poll::Pending => tokio::task::yield_now().await,
+        }
+    };
+    assert!(
+        matches!(answer, Some(controller_frame::Frame::NotLeader(_))),
+        "expected NotLeader when leadership drops during shortening-veto scan: {answer:?}"
+    );
+    assert!(
+        bed.shared.present(id_b, Instant::now()).is_err(),
+        "failed newcomer must not commit seat"
+    );
+}
+
+#[tokio::test]
+async fn rejected_non_vetoing_newcomer_does_not_wake_queued_ticket() {
+    use crate::store::memory::seam;
+
+    let (bed, _gw_a, id_a, _dead, _other, _now) = all_vetoed_session_bed().await;
+    let id_b = told("gw-b").gateway();
+    let mut elector = bed.elector;
+    seam::on_newcomer_fence(move || {
+        assert!(elector.release().expect("release fence"));
+    });
+
+    let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
+    gw_b.begins(0);
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            ..proto::Hello::default()
+        })),
+    ));
+    let answer = loop {
+        match gw_b.poll() {
+            Poll::Ready(Some(Ok(ans))) => break ans.frame,
+            Poll::Ready(other) => panic!("unexpected stream end for gw-b: {other:?}"),
+            Poll::Pending => tokio::task::yield_now().await,
+        }
+    };
+    assert!(
+        matches!(answer, Some(controller_frame::Frame::NotLeader(_))),
+        "expected NotLeader for rejected newcomer: {answer:?}"
+    );
+    let mut counted = 0;
+    bed.store
+        .with_snapshot(|w| w.front().admission_load_limits(|l| counted += l.workers));
+    assert_eq!(counted, 1);
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()),
+        "rejected non-vetoing newcomer must not wake another gateway's queued ticket"
+    );
+    assert!(bed.shared.present(id_b, Instant::now()).is_err());
+}
+
+#[tokio::test]
+async fn unwelcomed_row_with_restored_leases_logs_when_grace_ends() {
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _kept = subscribe(subscriber);
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let served = ready(
+        &bed.store,
+        &bed.shared.objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let id_b = told("gw-b").gateway();
+    let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
+    gw_b.begins(0);
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::Hello(proto::Hello {
+            gateway_id: "gw-b".to_owned(),
+            protocol_min: PROTOCOL_VERSION,
+            protocol_max: PROTOCOL_VERSION,
+            lease_count: 1,
+            ..proto::Hello::default()
+        })),
+    ));
+    assert!(gw_b.poll().is_pending());
+    let assertion = proto::LeaseAssertion {
+        worker_id: served.0,
+        dispatched: true,
+        ..single(1)
+    };
+    gw_b.hand(&frame(
+        0,
+        Some(Frame::HelloPage(page(vec![assertion], true))),
+    ));
+    while bed.store.live(id_b) == 0 {
+        assert!(gw_b.poll().is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(gw_b);
+
+    let after_grace = Instant::now() + bed.shared.gateways.grace() + Duration::from_secs(1);
+    assert_eq!(bed.shared.gateways.sweep(after_grace), 1);
+    let text = String::from_utf8(lines.0.lock().clone()).expect("utf8 logs");
+    assert!(
+        text.contains("a gateway's grace period ended with no new Hello")
+            && text.contains("leases=1"),
+        "expiring unwelcomed row that released leases must log: {text}"
+    );
+}

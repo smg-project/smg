@@ -59,8 +59,6 @@ pub(crate) use told_loads::{GenNotify, RevisionChange};
 pub(super) mod unplaced;
 mod with_shadow;
 
-#[cfg(feature = "controller")]
-use std::sync::atomic::fence;
 use std::{
     cell::{Cell, RefCell},
     fmt,
@@ -787,6 +785,7 @@ impl InProcess {
 
     #[cfg(feature = "controller")]
     pub(crate) fn restate_vetoed(&self, workers: &[WorkerId], now: Instant) {
+        use std::sync::atomic::fence;
         fence(Ordering::SeqCst);
         let doc = self.document.load_full();
         if let Some(a) = doc.spec.engine().admitted() {

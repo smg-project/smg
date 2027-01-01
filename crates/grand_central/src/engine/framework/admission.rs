@@ -3284,20 +3284,11 @@ impl Admitted {
         #[cfg(feature = "controller")]
         let g = self.all_vetoed.get().and_then(|v| {
             fence(SeqCst);
-            let g = v.load();
-            (!g.is_empty()).then_some(g)
+            Some(v.load()).filter(|g| !g.is_empty())
         });
-        move |id| {
-            #[cfg(feature = "controller")]
-            {
-                g.as_deref().is_some_and(|v| v.contains(&id))
-            }
-            #[cfg(not(feature = "controller"))]
-            {
-                let _ = id;
-                false
-            }
-        }
+        #[cfg(not(feature = "controller"))]
+        let g: Option<arc_swap::Guard<Arc<FxHashSet<WorkerId>>>> = None;
+        move |id| g.as_deref().is_some_and(|v| v.contains(&id))
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {
@@ -4795,33 +4786,45 @@ impl Admitted {
         now: Instant,
     ) -> (bool, u64) {
         debug_assert!(ids.is_sorted(), "ids are looked up by binary search");
-        let now_micros = clock.micros(now);
-        let mut payloads = DeferredPayloads::default();
-        let mut defer = LoadDefer::enter(&mut payloads);
-        let mut kept = self.kept.lock();
-        let k = &mut *kept;
-        let vetoed = self.vetoed_check();
-        let (mut hit, mut reopened) = (false, false);
-        for (&key, held) in &mut k.workers {
-            if ids.binary_search(&key.0).is_ok() {
-                if !hit {
-                    (hit, k.latch_all) = (true, true);
-                    k.pending_latches.clear();
-                }
-                held.vetoed = vetoed(key.0);
-                match held.restate(key, now_micros, (true, false), defer.sink()) {
-                    Some(woke) => reopened |= woke,
-                    None => {
+        let (now_us, mut payloads) = (clock.micros(now), DeferredPayloads::default());
+        let (mut defer, mut kept) = (LoadDefer::enter(&mut payloads), self.kept.lock());
+        let (k, vetoed, sink) = (&mut *kept, self.vetoed_check(), defer.sink());
+        let all = k.workers.keys().copied();
+        let mut keys: Vec<_> = all.filter(|k| ids.binary_search(&k.0).is_ok()).collect();
+        let end = (now_us.max(1), (WorkerId(0), 0));
+        if keys.is_empty() && k.expiries.first().is_none_or(|f| *f >= end) {
+            return (self.takes_owed(), 0);
+        }
+        keys.sort_unstable_by_key(|k| !vetoed(k.0));
+        let split = keys.partition_point(|k| vetoed(k.0));
+        k.latch_all = true;
+        k.pending_latches.clear();
+        let mut reopened = false;
+        for (pass, slice) in [&keys[..split], &keys[split..]].into_iter().enumerate() {
+            if pass == 1 {
+                let (w, e, r) = (&mut k.workers, &mut k.expiries, &mut k.retry);
+                reopened |= self.restate_expired(w, e, r, None, now_us, sink);
+            }
+            for &key in slice {
+                if let Some(h) = k.workers.get_mut(&key) {
+                    let old = h.valid_through;
+                    h.vetoed = vetoed(key.0);
+                    let res = h.refresh_until(key, now_us, &self.columns, (true, false), sink);
+                    let Some((until, woke)) = res else {
                         k.retry.entry(key).or_insert(None);
-                    }
+                        update_expiry(&mut k.expiries, key, old, park_due(h, now_us));
+                        continue;
+                    };
+                    reopened |= woke;
+                    update_expiry(&mut k.expiries, key, old, until);
                 }
             }
         }
-        if hit {
-            self.latched(&mut k.known, defer.sink());
-            k.latch_all = false;
-        }
-        let faults = defer.sink().faults;
+        self.latched(&mut k.known, sink);
+        k.latch_all = false;
+        self.valid_through
+            .store(k.expiries.first().map_or(u64::MAX, |e| e.0), Release);
+        let faults = sink.faults;
         drop((kept, defer));
         (reopened | self.takes_owed(), faults)
     }

@@ -728,6 +728,28 @@ impl Writer {
         Some(self.publish())
     }
 
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(super) fn replace_vetoes(
+        &mut self,
+        gw: GatewayId,
+        vetoes: &[(WorkerId, Instant, Option<Instant>)],
+    ) -> Option<Arc<StoreSnapshot>> {
+        let mut list = Vec::from_iter(vetoes.iter().map(|&(id, u, h)| (id, VetoEnds::new(u, h))));
+        list.sort_unstable_by_key(|&(id, _)| id);
+        if self.vetoes.by_gateway.get(&gw).map_or(&[][..], |v| v) == list {
+            return None;
+        }
+        let mut by_gateway = self.vetoes.by_gateway.clone();
+        by_gateway.remove(&gw);
+        if !list.is_empty() {
+            by_gateway.insert(gw, list.into());
+        }
+        self.vetoes = Arc::new(Vetoes { by_gateway });
+        self.derive_vetoes();
+        Some(self.publish())
+    }
+
     #[must_use]
     pub(super) fn drop_gateways(&mut self, gone: &[GatewayId]) -> Option<Arc<StoreSnapshot>> {
         let held = |gateway: &GatewayId| self.vetoes.by_gateway.contains_key(gateway);

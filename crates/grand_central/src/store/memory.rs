@@ -84,7 +84,7 @@ pub struct MemoryStore {
     workers: Mutex<Workers>,
     health: Mutex<HealthTables>,
     /// Held by a veto sync from its read of health through its restate, so a sync that finds
-    /// nothing changed returns after the one that changed it restated. Taken before health.
+    /// nothing changed returns after the one that changed it restated. Taken before workers/health.
     #[cfg(feature = "controller")]
     veto_sync: Mutex<()>,
     #[cfg(feature = "controller")]
@@ -1764,8 +1764,6 @@ impl MemoryStore {
         stands: bool,
         now: Instant,
     ) -> VetoWrite {
-        #[cfg(all(test, feature = "controller"))]
-        seam::before_veto_write();
         // The workers lock first, held to the end: a row leaves and comes back under it, so the
         // note's check and the write read one membership.
         let workers = self.workers.lock();
@@ -1811,9 +1809,9 @@ impl MemoryStore {
     }
 
     fn note_veto_expiry(&self, h: &HealthTables) {
-        let earliest = h.all_vetoed.values().copied().min();
+        let e = h.all_vetoed.values().copied().min();
         self.veto_expiry
-            .send_if_modified(|cur| (*cur != earliest).then(|| *cur = earliest).is_some());
+            .send_if_modified(|c| (*c != e).then(|| *c = e).is_some());
     }
 
     fn publish_vetoed(&self, h: &HealthTables) {
@@ -1821,44 +1819,50 @@ impl MemoryStore {
         self.world.load().front().all_vetoed().store(Arc::new(next));
     }
 
+    pub(crate) fn replace_vetoes(
+        &self,
+        gw: GatewayId,
+        vetoes: &[(WorkerId, Instant, Option<Instant>)],
+        sync: Option<Instant>,
+    ) -> FxHashSet<WorkerId> {
+        #[cfg(test)]
+        seam::before_veto_write();
+        let _sync = sync.map(|_| self.veto_sync.lock());
+        let (workers, mut h) = (self.workers.lock(), self.health.lock());
+        h.vetoes.retain(|(owner, _), _| *owner != gw);
+        let rows = vetoes
+            .iter()
+            .copied()
+            .filter(|(id, ..)| workers.rows.contains_key(id));
+        let snap: Vec<_> = rows.collect();
+        h.vetoes
+            .extend(snap.iter().map(|&(id, u, _)| ((gw, id), u)));
+        let mut loads = self.loads.lock();
+        let world = loads.writer.replace_vetoes(gw, &snap);
+        self.show(&mut loads.writer, world);
+        drop((loads, workers));
+        if let Some(now) = sync {
+            self.restate_health(h, None, now);
+        }
+        snap.into_iter().map(|(id, ..)| id).collect()
+    }
+
     pub(crate) fn commit_newcomer<E>(
         &self,
-        gateway: GatewayId,
+        gw: GatewayId,
         now: Instant,
         check: impl Fn() -> Result<(), E>,
         commit: impl FnOnce(),
     ) -> Result<(), E> {
-        let _sync = self.veto_sync.lock();
-        let mut h = self.health.lock();
-        check()?;
-        let added = !h.present.contains(&gateway);
-        if added {
-            h.present.push(gateway);
-        }
-        if self.restate_health(h, None, now) {
-            if let Err(why) = check() {
-                if added {
-                    let mut h = self.health.lock();
-                    h.present.retain(|g| *g != gateway);
-                    self.restate_health(h, None, now);
-                }
-                return Err(why);
-            }
-        }
-        commit();
-        Ok(())
+        let (_sync, h) = (self.veto_sync.lock(), self.health.lock());
+        self.sync_health(h, None, Some(gw), now, Some((check, commit)))
     }
 
     pub(crate) fn forget_present(&self, gone: &[GatewayId], now: Instant) {
-        let mut sorted = gone.to_vec();
-        sorted.sort_unstable();
-        let _sync = self.veto_sync.lock();
-        let mut h = self.health.lock();
+        let (_sync, mut h) = (self.veto_sync.lock(), self.health.lock());
         let n = h.present.len();
-        h.present.retain(|g| sorted.binary_search(g).is_err());
-        if h.present.len() != n {
-            self.restate_health(h, None, now);
-        }
+        h.present.retain(|g| !gone.contains(g));
+        (h.present.len() != n).then(|| self.restate_health(h, None, now));
     }
 
     fn retain_vetoed(&self, h: &mut HealthTables, keep: impl Fn(&WorkerId) -> bool) {
@@ -1872,60 +1876,77 @@ impl MemoryStore {
 
     pub(crate) fn sync_vetoes(&self, id: Option<WorkerId>, now: Instant) {
         let _sync = self.veto_sync.lock();
-        let h = self.health.lock();
-        self.restate_health(h, id, now);
+        self.restate_health(self.health.lock(), id, now);
     }
 
-    fn restate_health(
+    fn restate_health(&self, h: MutexGuard<'_, HealthTables>, id: Option<WorkerId>, now: Instant) {
+        let _ = self.sync_health(h, id, None, now, None::<(fn() -> Result<(), ()>, fn())>);
+    }
+
+    fn sync_health<E>(
         &self,
         mut h: MutexGuard<'_, HealthTables>,
         id: Option<WorkerId>,
+        add: Option<GatewayId>,
         now: Instant,
-    ) -> bool {
-        if h.all_vetoed.is_empty() && (h.present.is_empty() || h.vetoes.is_empty()) {
-            return false;
-        }
+        commit: Option<(impl Fn() -> Result<(), E>, impl FnOnce())>,
+    ) -> Result<(), E> {
+        let extra = add.filter(|g| !h.present.contains(g));
+        let g0 = h.present.first().copied().or(extra);
         let mut ids: Vec<_> = id.into_iter().collect();
-        if id.is_none() {
+        if id.is_none() && (!h.all_vetoed.is_empty() || (g0.is_some() && !h.vetoes.is_empty())) {
             ids.extend(h.all_vetoed.keys().copied());
-            let g0 = h.present.first().copied();
-            ids.extend(h.vetoes.keys().filter(|k| Some(k.0) == g0).map(|k| k.1));
+            let keys = h.vetoes.keys();
+            let more = keys.filter(|k| Some(k.0) == g0 && !h.all_vetoed.contains_key(&k.1));
+            ids.extend(more.map(|k| k.1));
         }
-        let (mut moved, mut restate) = (false, Vec::new());
+        let (mut changes, mut restate) = (Vec::new(), Vec::new());
         for id in ids {
-            let min = h.present.iter().try_fold(None::<Instant>, |m, &g| {
-                let &u = h.vetoes.get(&(g, id)).filter(|&&u| u > now)?;
-                Some(Some(m.map_or(u, |m| m.min(u))))
-            });
-            let hit = match min.flatten() {
-                Some(end) => {
-                    let prev = h.all_vetoed.insert(id, end);
-                    moved |= prev != Some(end);
-                    prev.is_none()
+            let mut group = h.present.iter().copied().chain(extra);
+            let next = group
+                .try_fold(None, |m: Option<Instant>, g| {
+                    let &u = h.vetoes.get(&(g, id)).filter(|&&u| u > now)?;
+                    Some(Some(m.map_or(u, |m| m.min(u))))
+                })
+                .flatten();
+            let prev = h.all_vetoed.get(&id).copied();
+            if prev != next {
+                changes.push((id, next));
+                if prev.is_some() != next.is_some() {
+                    restate.push(id);
                 }
-                None => {
-                    let gone = h.all_vetoed.remove(&id).is_some();
-                    moved |= gone;
-                    gone
-                }
-            };
-            if hit {
-                restate.push(id);
             }
         }
-        if moved {
+        if let Some((check, _)) = &commit {
+            #[cfg(test)]
+            seam::before_newcomer_fence();
+            check()?;
+        }
+        h.present.extend(extra);
+        if !changes.is_empty() {
+            for (id, next) in changes {
+                if let Some(u) = next {
+                    h.all_vetoed.insert(id, u);
+                } else {
+                    h.all_vetoed.remove(&id);
+                }
+            }
             self.note_veto_expiry(&h);
         }
-        if restate.is_empty() {
-            return false;
+        if !restate.is_empty() {
+            restate.sort_unstable();
+            self.publish_vetoed(&h);
         }
-        restate.sort_unstable();
-        self.publish_vetoed(&h);
         drop(h);
-        #[cfg(test)]
-        seam::vetoes_published();
-        self.world.load().front().restate_vetoed(&restate, now);
-        true
+        if let Some((_, commit)) = commit {
+            commit();
+        }
+        if !restate.is_empty() {
+            #[cfg(test)]
+            seam::vetoes_published();
+            self.world.load().front().restate_vetoed(&restate, now);
+        }
+        Ok(())
     }
 }
 
