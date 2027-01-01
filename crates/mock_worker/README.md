@@ -2146,8 +2146,8 @@ outside the calibration loader's bounds, `calibrate` still writes the file with
 the prefill table and the default decode polynomial so it loads with `--timing
 fit:`, then exits non-zero with a message naming the cause and stating that the
 file holds no `decode_table_vs_batch_ms`. Before creating or modifying `--out`,
-`calibrate` validates the full JSON through the calibration loader and refuses
-to write anything if a core field is out of bounds.
+`calibrate` validates the full JSON through the calibration loader and, if the
+loader rejects it, exits non-zero with the loader's error and writes nothing.
 
 With `--batched-prefill-batches <K1,K2,...>` (at least two distinct integers in
 `2..=4096`, requiring at least two distinct `--lengths`) and

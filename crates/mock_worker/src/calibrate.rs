@@ -252,7 +252,7 @@ pub fn median(values: &[f64]) -> Option<f64> {
     let mut xs: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     xs.sort_by(f64::total_cmp);
     let n = xs.len();
-    (n > 0).then(|| 0.5 * (xs[(n - 1) / 2] + xs[n / 2]))
+    (n > 0).then(|| xs[(n - 1) / 2].midpoint(xs[n / 2]))
 }
 
 fn finite(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
@@ -2198,8 +2198,22 @@ mod tests {
     }
 
     #[test]
+    fn median_avoids_overflow_and_preserves_ordinary_values() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[f64::NAN, f64::INFINITY]), None);
+        assert_eq!(median(&[42.5]), Some(42.5));
+        assert_eq!(median(&[30.0, 10.0, 20.0]), Some(20.0));
+        assert_eq!(median(&[40.0, 10.0, 30.0, 20.0]), Some(25.0));
+        assert_eq!(median(&[f64::MAX, f64::MAX]), Some(f64::MAX));
+        assert_eq!(median(&[-f64::MAX, -f64::MAX]), Some(-f64::MAX));
+        let near_max = f64::MAX - 1e300;
+        let got = median(&[near_max, f64::MAX]).expect("finite midpoint");
+        assert!(got.is_finite() && got >= near_max && got <= f64::MAX);
+    }
+
+    #[test]
     fn write_fit_output_refuses_every_unloadable_key_without_touching_disk() {
-        let cases: [(&str, Measurements, &str); 9] = [
+        let cases: &[(&str, Measurements, &str)] = &[
             (
                 "prefill_table_negative",
                 Measurements {
@@ -2219,10 +2233,15 @@ mod tests {
             (
                 "prefill_table_median_overflow",
                 Measurements {
-                    prefill: vec![(128.0, f64::MAX), (128.0, f64::MAX), (512.0, 10.0)],
+                    prefill: vec![
+                        (128.0, f64::MAX),
+                        (128.0, f64::MAX),
+                        (512.0, 10.0),
+                        (1024.0, 20.0),
+                    ],
                     ..Default::default()
                 },
-                "missing prefill_ms",
+                "prefill_table_ms must be a finite number from 0 to 86400000, got ",
             ),
             (
                 "prefill_fit_single_point_oversized",
@@ -2241,6 +2260,9 @@ mod tests {
                 },
                 "decode_table_vs_batch_ms[1] time must be a finite number from 0 to 86400000, got 86400001",
             ),
+            // On 32-bit targets usize::MAX (2^32 - 1) and usize::MAX - 1 are both exact in f64,
+            // so no two distinct usize batch sizes collide in decode_table_vs_batch_ms there.
+            #[cfg(target_pointer_width = "64")]
             (
                 "decode_table_f64_batch_collision",
                 Measurements {
@@ -2290,7 +2312,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(15));
 
         for (label, meas, want_loader_prefix) in cases {
-            let fit = fit_calibration(&meas)
+            let fit = fit_calibration(meas)
                 .unwrap_or_else(|e| panic!("{label}: fit_calibration must stay un-gated: {e}"));
             let loader_err = Calibration::from_value(&fit.json)
                 .expect_err(&format!("{label}: loader must reject fit.json"));
@@ -5210,77 +5232,56 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[expect(clippy::disallowed_methods)]
     async fn decode_sweep_sse_stream_exceeding_loader_bound_writes_loadable_fallback() {
-        use tokio::{io::AsyncWriteExt, sync::watch};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
-        let port = listener.local_addr().expect("stub addr").port();
-
-        // Pre-build the 19,999 initial visible SSE frames once so each decode stream writes them in one shot.
         let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
         let initial_frames = Arc::new(frame.repeat(19_999));
-        let (done_tx, mut done_rx) = watch::channel(false);
+        let tail = "data: {\"choices\":[{\"delta\":{\"content\":\"y\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+                    data: [DONE]\n\n";
 
-        let srv = tokio::spawn(async move {
-            let mut conns = Vec::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = done_rx.changed() => break,
-                    accepted = listener.accept() => {
-                        let Ok((mut sock, _)) = accepted else { break };
-                        let burst_buf = Arc::clone(&initial_frames);
-                        conns.push(tokio::spawn(async move {
-                            let Some(body) = read_http_json_body(&mut sock).await else {
-                                return;
-                            };
-                            let asked = body
-                                .get("max_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(1);
-                            let words = prompt_word_count(&body);
-                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-                            let _ = sock.write_all(hdr.as_bytes()).await;
-                            if asked < 4 {
-                                let sse = format!(
-                                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
-                                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{words},\"completion_tokens\":{asked}}}}}\n\n\
-                                     data: [DONE]\n\n"
-                                );
-                                let _ = sock.write_all(sse.as_bytes()).await;
-                            } else {
-                                // 19,999 visible events at t = 0, then 1 at t = 10 s with completion_tokens = 2
-                                // -> decode_step_ms = 10_000 * 20_000 / 2 = 100_000_000 ms > MAX_TIMING_MS.
-                                let _ = sock.write_all(burst_buf.as_bytes()).await;
-                                let _ = sock.flush().await;
-                                tokio::time::sleep(Duration::from_secs(10)).await;
-                                let tail = format!(
-                                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"y\"}}}}]}}\n\n\
-                                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{words},\"completion_tokens\":2}}}}\n\n\
-                                     data: [DONE]\n\n"
-                                );
-                                let _ = sock.write_all(tail.as_bytes()).await;
-                            }
-                            let _ = sock.shutdown().await;
-                        }));
-                    }
-                }
-            }
-            for h in conns {
-                let _ = h.await;
-            }
-        });
-
-        let mut cfg = decode_cli(port, "1,2", 4, 1, "11");
-        cfg.answer_tokens = 2;
+        let cfg = fixed_cfg(vec![128, 512], 1, Some(vec![1, 2]));
         let mut log = Vec::new();
-        let fit = run(&cfg, &mut log)
-            .await
-            .expect("live SSE decode overflow returns fallback FitOutput");
-        let _ = done_tx.send(true);
-        let _ = srv.await;
+        let fit = run_with_sweeps(
+            &cfg,
+            11,
+            &mut log,
+            |body| async move {
+                let words = prompt_word_count(&body) as u32;
+                Ok((Some((words, 0)), if words <= 128 { 10.0 } else { 30.0 }))
+            },
+            move |bodies| {
+                let burst_buf = Arc::clone(&initial_frames);
+                async move {
+                    let origin = Instant::now();
+                    let futs = (0..bodies.len()).map(|_| {
+                        let first_chunk = burst_buf.as_str().to_string();
+                        async move {
+                            let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+                            let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+                                // 19,999 visible events in one burst at t = 0, then 1 at t = 10 s
+                                // with completion_tokens = 2 -> step = 10_000 * 20_000 / 2 = 100_000_000 ms.
+                                tx.unbounded_send(Ok(first_chunk)).unwrap();
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                tx.unbounded_send(Ok(tail.to_string())).unwrap();
+                            });
+                            sse?.finish_decode(origin)
+                        }
+                    });
+                    join_all(futs).await.into_iter().collect::<Result<Vec<_>>>()
+                }
+            },
+            |_, _, _| async { bail!("batched prefill must not run") },
+        )
+        .await
+        .expect("SSE decode overflow returns fallback FitOutput");
 
+        let want_loader_err =
+            "decode_table_vs_batch_ms[0] time must be a finite number from 0 to 86400000, got 100000000";
+        let want_failure =
+            format!("fitted decode_table_vs_batch_ms rejected by loader: {want_loader_err}");
+        let want_note = format!(
+            "note: fitted decode_table_vs_batch_ms rejected by loader ({want_loader_err}): omitted decode_table_vs_batch_ms"
+        );
         assert!(fit.json.get("decode_table_vs_batch_ms").is_none());
         assert_eq!(
             fit.json["decode_fit_vs_utilisation_ms"],
@@ -5290,22 +5291,11 @@ mod tests {
                 "f_ms_per_u2": TimingModel::POLY_DECODE[2],
             })
         );
-        let failure = fit
-            .decode_failure
-            .as_deref()
-            .expect("decode_failure set on live SSE overflow");
-        assert!(
-            failure.starts_with(
-                "fitted decode_table_vs_batch_ms rejected by loader: decode_table_vs_batch_ms[0] time must be a finite number from 0 to 86400000, got "
-            ),
-            "unexpected failure: {failure}"
-        );
+        assert_eq!(fit.decode_failure.as_deref(), Some(want_failure.as_str()));
         let log_text = String::from_utf8(log).expect("utf8");
         assert!(
-            log_text.contains(
-                "note: fitted decode_table_vs_batch_ms rejected by loader (decode_table_vs_batch_ms[0] time must be a finite number from 0 to 86400000, got "
-            ) && log_text.contains("): omitted decode_table_vs_batch_ms"),
-            "unexpected log:\n{log_text}"
+            log_text.lines().any(|line| line == want_note),
+            "expected exact note line {want_note:?} in:\n{log_text}"
         );
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5316,7 +5306,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "{failure}; {} holds no decode_table_vs_batch_ms",
+                "{want_failure}; {} holds no decode_table_vs_batch_ms",
                 out.display()
             )
         );
