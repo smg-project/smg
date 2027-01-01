@@ -65,11 +65,14 @@ impl<G: Generation> ClassicLoadSink<G> {
                 receipts.insert(url.to_string(), BTreeMap::from([(rank, stamp)]));
             }
         }
+        if version.is_some() && !report.loads.iter().any(|row| row.dp_rank == rank) {
+            return;
+        }
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A report made entirely of pushes already voted in `record_at`; a writer must not judge it
-    // again, as it would count one push twice.
+    // A writer counts each reading, so skip versioned polls unless a polled rank survives filtering.
+    // The default sink is idempotent and rejudges live reports whenever rank membership changes.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
@@ -79,14 +82,25 @@ impl<G: Generation> ClassicLoadSink<G> {
         version: Option<(u64, u64)>,
         clear_only: bool,
     ) {
-        let rejudge = version.is_none() && merged.dropped_from_verdict;
-        if merged.pushed == report.loads.len() && !rejudge {
+        if !worker.metadata().overload.is_enabled() {
+            return;
+        }
+        let versioned = self.load_consumer.overload_writer().is_some();
+        if versioned && (version.is_none() || merged.pushed == report.loads.len()) {
             return;
         }
         let reading = match file {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
+        if versioned
+            && !reading
+                .loads
+                .iter()
+                .any(|row| !merged.pushed_ranks.contains(&row.dp_rank))
+        {
+            return;
+        }
         if clear_only && worker.metadata().overload.is_overloaded(&reading) {
             return;
         }

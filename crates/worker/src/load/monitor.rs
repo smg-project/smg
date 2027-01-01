@@ -632,7 +632,6 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 struct MergedPoll {
     pushed: usize,
     added_pushed: bool,
-    dropped_from_verdict: bool,
     replayed_push: bool,
     keep_demoted: bool,
     placeholder_preserved: bool,
@@ -1088,6 +1087,30 @@ impl PushedFile {
             loads: report.loads.iter().filter(current).cloned().collect(),
             ..Default::default()
         })
+    }
+
+    fn pushed_for_verdict(&self, version: Option<(u64, u64)>) -> Cow<'_, WorkerLoadResponse> {
+        let advertised = self.current_advertised_dp_ranks();
+        let current = self.samples.iter().filter(|s| !s.is_excluded()).count();
+        if advertised > 0 && current > advertised {
+            let mut load = self.report.clone();
+            for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
+                row.verdict_excluded = sample.is_excluded();
+            }
+            self.exclude_superseded_remap_ranks(&mut load, None);
+            let mut i = 0;
+            load.loads.retain(|row| {
+                let keep = !row.verdict_excluded
+                    && self
+                        .samples
+                        .get(i)
+                        .is_none_or(|s| s.counts_for_verdict(version));
+                i += 1;
+                keep
+            });
+            return Cow::Owned(load);
+        }
+        self.for_verdict(&self.report, version)
     }
 
     fn sync_sampled_at(&mut self, fallback: Instant) {
@@ -1678,7 +1701,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock.
         if let Some(classic) = &self.classic {
             let reading = if worker.metadata().overload.is_enabled() {
-                file.for_verdict(&file.report, version)
+                file.pushed_for_verdict(version)
             } else {
                 Cow::Borrowed(&file.report)
             };
@@ -2165,7 +2188,6 @@ impl<G: Generation> WorkerMonitor<G> {
         MergedPoll {
             pushed,
             added_pushed: !same_members,
-            dropped_from_verdict: excluded || departed,
             replayed_push,
             keep_demoted: placeholder_preserved && unpublished_ranks.is_empty(),
             placeholder_preserved,

@@ -4662,26 +4662,20 @@ async fn placeholder_only_poll_for_verdict_honors_remap_excluded_rows() {
     );
 
     let fast_path = mk_worker("grpc://ph-remap-fast.invalid:50051", 0.3);
-    monitor.apply_pushed_load(
-        &fast_path,
-        0,
-        &remap_push(1.0),
-        t0 + Duration::from_millis(20),
-    );
-    monitor.apply_pushed_load(
-        &fast_path,
-        1,
-        &remap_push(0.0),
-        t0 + Duration::from_millis(21),
-    );
+    let mut fast_push0 = remap_push(1.0);
+    fast_push0.dp_rank_count = Some(2);
+    let mut fast_push1 = remap_push(0.0);
+    fast_push1.dp_rank_count = Some(2);
+    monitor.apply_pushed_load(&fast_path, 0, &fast_push0, t0 + Duration::from_millis(20));
+    monitor.apply_pushed_load(&fast_path, 1, &fast_push1, t0 + Duration::from_millis(22));
     monitor.flush_pushed();
     assert!(fast_path.is_overloaded(), "mean 0.5 is above 0.3");
 
     publish_poll_at(
         &monitor,
         &fast_path,
-        t0 + Duration::from_millis(10),
-        ph_list(&[2], t0 + Duration::from_millis(12)),
+        t0 + Duration::from_millis(21),
+        ph_list(&[0, 2], t0 + Duration::from_millis(21)),
     );
     let snap = monitor.load_snapshot();
     let report = snap.report(fast_path.url()).expect("still Live").0;
@@ -4696,5 +4690,381 @@ async fn placeholder_only_poll_for_verdict_honors_remap_excluded_rows() {
     assert!(
         !fast_path.is_overloaded(),
         "for_verdict fast path must also honor report verdict_excluded flags"
+    );
+}
+
+#[tokio::test]
+async fn remap_excluded_polled_rank_does_not_double_count_idle_push_on_overload_writer() {
+    struct TwoClearWriter {
+        registry: Arc<WorkerRegistry>,
+        calls: Mutex<Vec<(String, bool)>>,
+        first_clear: Mutex<FxHashMap<String, bool>>,
+    }
+    impl OverloadWriter for TwoClearWriter {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+        fn write(&self, w: &Arc<dyn Worker>, ov: bool, _: (u64, u64)) -> bool {
+            self.calls.lock().push((w.url().to_string(), ov));
+            let mut cleared = self.first_clear.lock();
+            if ov == w.is_overloaded() {
+                cleared.insert(w.url().to_string(), false);
+                return false;
+            }
+            if !ov && !cleared.get(w.url()).copied().unwrap_or(false) {
+                cleared.insert(w.url().to_string(), true);
+                return false;
+            }
+            cleared.insert(w.url().to_string(), false);
+            self.registry.set_worker_overloaded(w, ov)
+        }
+    }
+    impl LoadConsumer for TwoClearWriter {
+        fn needs_loads(&self) -> bool {
+            false
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let writer = Arc::new(TwoClearWriter {
+        registry: Arc::clone(&registry),
+        calls: Mutex::new(Vec::new()),
+        first_clear: Mutex::new(FxHashMap::default()),
+    });
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::clone(&writer),
+        5,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    let mk_worker = |url: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(2),
+                token_usage: None,
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let rank_push = |waiting: u32| common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        waiting_requests: waiting,
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 0,
+        ..Default::default()
+    };
+    let rank0_poll = |waiting: i32, at: Instant| WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: waiting,
+            max_total_num_tokens: 16_384,
+            max_running_requests: 0,
+            sampled_at: Some(at),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let publish_v = |w: &Arc<dyn Worker>, asked: Instant, load: WorkerLoadResponse| {
+        let run = monitor.polls.lock().run;
+        assert!(monitor.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(w),
+            vec![PollAnswer::new(
+                asked,
+                0,
+                Some((1, 1)),
+                vec![(Arc::clone(w), Some(load))],
+            )],
+        ));
+    };
+
+    let w1 = mk_worker("grpc://ph-remap-double-clear.invalid:50051");
+    monitor.apply_pushed_load(&w1, 1, &rank_push(5), t0 + Duration::from_millis(10));
+    assert!(w1.is_overloaded(), "hot rank 1 push sets overload veto");
+    monitor.apply_pushed_load(&w1, 1, &rank_push(0), t0 + Duration::from_millis(20));
+    assert!(
+        w1.is_overloaded(),
+        "first idle push is absorbed by two-clear hysteresis"
+    );
+    assert_eq!(writer.calls.lock().len(), 2);
+
+    publish_v(&w1, t0, rank0_poll(5, t0 + Duration::from_millis(2)));
+    let snap = monitor.load_snapshot();
+    let report = snap.report(w1.url()).expect("published Live").0;
+    assert!(
+        report
+            .loads
+            .iter()
+            .find(|r| r.dp_rank == 0)
+            .expect("polled rank 0")
+            .verdict_excluded,
+        "polled rank 0 must be remap-excluded"
+    );
+    assert_eq!(
+        writer.calls.lock().len(),
+        2,
+        "poll whose only polled rank is filtered out must not write a duplicate clear"
+    );
+    assert!(
+        w1.is_overloaded(),
+        "single idle push must not be counted twice to lift overload veto"
+    );
+
+    publish_v(
+        &w1,
+        t0 + Duration::from_millis(30),
+        rank0_poll(0, t0 + Duration::from_millis(32)),
+    );
+    assert!(
+        !w1.is_overloaded(),
+        "a newer idle poll whose polled rank survives filtering lifts the veto"
+    );
+
+    let w2 = mk_worker("grpc://ph-remap-stale-push.invalid:50051");
+    writer.calls.lock().clear();
+    monitor.apply_pushed_load(&w2, 1, &rank_push(5), t0 + Duration::from_millis(50));
+    monitor.apply_pushed_load(&w2, 1, &rank_push(0), t0 + Duration::from_millis(60));
+    assert!(w2.is_overloaded());
+    monitor.apply_pushed_load(&w2, 0, &rank_push(5), t0 + Duration::from_millis(55));
+    assert_eq!(
+        writer.calls.lock().len(),
+        2,
+        "out-of-order push excluded by remap must not re-vote with surviving rank 1"
+    );
+    assert!(w2.is_overloaded());
+}
+
+#[tokio::test]
+async fn placeholder_only_poll_restores_default_overload_veto_when_hot_rank_becomes_current_again()
+{
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let worker = {
+        let w = BasicWorkerBuilder::new("grpc://ph-remap-restore-veto.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(2),
+                token_usage: None,
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let rank_push = |waiting: u32| common::EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: None,
+        waiting_requests: waiting,
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 0,
+        ..Default::default()
+    };
+    let ph_list = |ranks: &[i32], at: Instant| WorkerLoadResponse {
+        dp_rank_count: ranks.len() as i32,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                is_placeholder: true,
+                sampled_at: Some(at),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    monitor.apply_pushed_load(&worker, 0, &rank_push(5), t0);
+    monitor.flush_pushed();
+    assert!(worker.is_overloaded(), "hot rank 0 sets default veto");
+
+    monitor.apply_pushed_load(&worker, 1, &rank_push(0), t0 + Duration::from_millis(20));
+    assert!(worker.is_overloaded());
+
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(10),
+        ph_list(&[0, 2], t0 + Duration::from_millis(12)),
+    );
+    let snap = monitor.load_snapshot();
+    let report = snap.report(worker.url()).expect("still Live").0;
+    assert!(
+        report
+            .loads
+            .iter()
+            .find(|r| r.dp_rank == 0)
+            .expect("rank 0")
+            .verdict_excluded
+    );
+    assert!(
+        !worker.is_overloaded(),
+        "placeholder poll [0, 2] remap-excludes hot rank 0 and clears default veto"
+    );
+
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(30),
+        ph_list(&[0, 1], t0 + Duration::from_millis(32)),
+    );
+    let snap = monitor.load_snapshot();
+    let report = snap.report(worker.url()).expect("still Live").0;
+    assert!(
+        report.loads.iter().all(|r| !r.verdict_excluded),
+        "placeholder poll [0, 1] restores rank 0 as current"
+    );
+    assert!(
+        worker.is_overloaded(),
+        "restoring hot rank 0 to the live report must restore the default overload veto"
+    );
+
+    let run = monitor.polls.lock().run;
+    assert!(monitor.publish_polled(
+        run,
+        worker.model_id(),
+        std::slice::from_ref(&worker),
+        vec![PollAnswer::new(
+            t0 + Duration::from_millis(40),
+            0,
+            None,
+            vec![(Arc::clone(&worker), None)],
+        )],
+    ));
+    assert!(!worker.is_overloaded(), "failed poll clears default veto");
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(50),
+        ph_list(&[0, 1], t0 + Duration::from_millis(52)),
+    );
+    assert!(
+        !worker.is_overloaded(),
+        "demoted placeholder replay must still not reinstate a cleared veto"
+    );
+}
+
+#[tokio::test]
+async fn pushed_overload_verdict_honors_remap_superseded_ranks_without_poll_oscillation() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let mk_worker = |url: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: None,
+                token_usage: Some(0.3),
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let remap_push = |usage: f64, max_running_requests: u32| common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        token_usage: usage,
+        active_token_usage: Some(usage),
+        max_total_num_tokens: Some(16_384),
+        max_running_requests,
+        ..Default::default()
+    };
+    let ph_rank2 = |at: Instant| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 2,
+            is_placeholder: true,
+            sampled_at: Some(at),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let worker = mk_worker("grpc://ph-remap-push-poll.invalid:50051");
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &remap_push(1.0, 0),
+        t0 + Duration::from_millis(20),
+    );
+    assert!(worker.is_overloaded(), "hot rank 0 sets default veto");
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &remap_push(0.0, 0),
+        t0 + Duration::from_millis(21),
+    );
+    monitor.flush_pushed();
+    let after_push1 = worker.is_overloaded();
+
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(10),
+        ph_rank2(t0 + Duration::from_millis(12)),
+    );
+    let after_poll = worker.is_overloaded();
+
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &remap_push(0.0, 0),
+        t0 + Duration::from_millis(22),
+    );
+    let after_push2 = worker.is_overloaded();
+
+    assert_eq!(
+        (after_push1, after_poll, after_push2),
+        (false, false, false),
+        "push and poll verdicts must both exclude remap-superseded rank 0 without oscillating"
+    );
+
+    let known = mk_worker("grpc://ph-remap-push-known-window.invalid:50051");
+    monitor.apply_pushed_load(
+        &known,
+        0,
+        &remap_push(1.0, 8),
+        t0 + Duration::from_millis(30),
+    );
+    monitor.apply_pushed_load(
+        &known,
+        1,
+        &remap_push(0.0, 8),
+        t0 + Duration::from_millis(31),
+    );
+    assert!(
+        known.is_overloaded(),
+        "known running window disables remap exclusion on push verdicts too"
     );
 }
