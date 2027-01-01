@@ -151,11 +151,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         let Some(report) = on_file else {
             return;
         };
-        let lists_ranks = if load.loads.is_empty() {
-            load.dp_rank_count <= 0
-        } else {
-            load.has_absolute_token_data() && load.lists_every_rank()
-        };
+        let lists_ranks = super::confirms_complete_ranks(load);
         let pushed_at = self.pushed_at.lock();
         let receipts = pushed_at.get(url);
         for row in &report.loads {

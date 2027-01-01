@@ -138,6 +138,13 @@ impl LoadOutcome {
         self
     }
 
+    pub(super) fn keep_demoted(mut self) -> Self {
+        if let Self::Report(sample, _) = &mut self {
+            sample.keep_demoted = true;
+        }
+        self
+    }
+
     /// A failure can reach the publisher ahead of a buffered report.
     pub(super) fn retired(mut self) -> Self {
         if let Self::Report(sample, _) = &mut self {
@@ -316,6 +323,7 @@ pub(super) struct Reading {
     placeholder_waiting: bool,
     prefill_pending: bool,
     replayed: bool,
+    keep_demoted: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
@@ -439,6 +447,7 @@ impl Reading {
             placeholder_waiting,
             prefill_pending,
             replayed: false,
+            keep_demoted: false,
             decode_slot: None,
             decode_mean: None,
             unmeasured_decode: false,
@@ -2351,6 +2360,15 @@ impl<G: Generation> LoadState<G> {
                         .get(url)
                         .filter(|old| old.came_from(&worker))
                         .and_then(|old| old.sample.as_ref());
+                    if report.keep_demoted {
+                        if let Some(old) = earlier {
+                            if old.state == SampleState::AdmissionOnly {
+                                report.state = SampleState::AdmissionOnly;
+                            } else if old.state == SampleState::KeptForScoring {
+                                report.retain(Some(now));
+                            }
+                        }
+                    }
                     if report.replayed
                         && earlier.is_some_and(|old| same_published_push(old, &report))
                     {
@@ -2818,12 +2836,12 @@ fn same_overlap(old: Option<&[OverlapRank]>, new: Option<&[OverlapRank]>) -> boo
     }
 }
 
-/// Whether a replayed push repeats the live report: rows pair one-to-one by
-/// `dp_rank` in any order, so a rank listed twice on file never matches.
+/// Whether a replayed push repeats the current report (live, or demoted under keep_demoted):
+/// rows pair one-to-one by `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
-    old.state == SampleState::Live
-        && new.state == SampleState::Live
+    old.state == new.state
+        && (new.state == SampleState::Live || new.keep_demoted)
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
         && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())

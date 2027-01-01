@@ -594,13 +594,18 @@ fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool 
     is_grpc || load.has_absolute_token_data()
 }
 
-/// A non-empty answer needs absolute token capacity, so ratio-only `/metrics` scrapes and
-/// zero-capacity partial gRPC replies cannot shrink an established width or retract pushed ranks.
-fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
+fn is_placeholder_only_poll(load: &WorkerLoadResponse) -> bool {
+    !load.loads.is_empty() && load.loads.iter().all(|row| row.is_placeholder)
+}
+
+/// A non-empty answer needs absolute token capacity and at least one real rank sample, so
+/// ratio-only `/metrics` scrapes, zero-capacity partial gRPC replies, and placeholder-only polls
+/// cannot shrink an established width or retract pushed ranks.
+pub(super) fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
     if load.loads.is_empty() {
         load.dp_rank_count <= 0
     } else {
-        load.has_absolute_token_data() && load.lists_every_rank()
+        !is_placeholder_only_poll(load) && load.has_absolute_token_data() && load.lists_every_rank()
     }
 }
 
@@ -627,6 +632,7 @@ struct MergedPoll {
     added_pushed: bool,
     dropped_from_verdict: bool,
     replayed_push: bool,
+    keep_demoted: bool,
     pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -635,6 +641,7 @@ struct MergedPoll {
 struct PollMerge {
     carries_capacity: bool,
     replayed_push: bool,
+    keep_demoted: bool,
     revision: u64,
     freshness: Option<Arc<[Option<Instant>]>>,
     report_fresh: Option<Instant>,
@@ -1983,8 +1990,11 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
+        let placeholder_only_poll = is_placeholder_only_poll(load);
         let mut pushed = 0;
         let mut replayed_push = true;
+        let mut placeholder_preserved = false;
+        let mut had_unpublished_push = false;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
         let mut pushed_ranks = Vec::new();
@@ -2004,7 +2014,15 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             let keep_excluded = slot.is_some() && sample.excluded.is_some_and(|(v, _)| v > version);
-            if !keep_excluded && !sample.keeps_rank(version, newer) {
+            let keeps_rank = sample.keeps_rank(version, newer);
+            let preserve_placeholder = !keep_excluded
+                && placeholder_only_poll
+                && slot.is_some()
+                && sample.received.is_some()
+                && !sample.is_excluded()
+                && !row.is_placeholder;
+            placeholder_preserved |= preserve_placeholder;
+            if !keep_excluded && !keeps_rank && !preserve_placeholder {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
@@ -2034,6 +2052,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     return !leaving;
                 }
             }
+            had_unpublished_push |= sample.unpublished;
             replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.is_excluded();
@@ -2140,6 +2159,7 @@ impl<G: Generation> WorkerMonitor<G> {
             added_pushed: !same_members,
             dropped_from_verdict: excluded || departed,
             replayed_push,
+            keep_demoted: placeholder_preserved && !had_unpublished_push,
             pushed_ranks,
             placeholder_observe,
         }
@@ -2303,6 +2323,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     report = report.retired();
                 } else if merge.replayed_push {
                     report = report.replayed();
+                }
+                if merge.keep_demoted {
+                    report = report.keep_demoted();
                 }
                 outcomes.push((Arc::clone(&worker), report));
                 group_loads.push((worker, load, merge.carries_capacity));
@@ -2527,6 +2550,7 @@ impl<G: Generation> WorkerMonitor<G> {
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
+                keep_demoted: merged.keep_demoted,
                 revision,
                 freshness,
                 report_fresh,
