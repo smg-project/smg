@@ -1037,20 +1037,29 @@ mod tests {
                     .encoder_input
                     .into_bytes_as(dtype)
                     .expect("wire bytes");
-                assert_eq!(wire, want, "{label} {dtype} plain mismatch");
+                assert_eq!(
+                    wire, want,
+                    "{label} {dtype}: preprocess_wire differs from preprocess write_as"
+                );
             }
-            assert!(processor
-                .preprocess_wire(&[&img], EncoderDtype::Uint8)
-                .is_none());
-            assert_eq!(
-                ref_input.write_as(EncoderDtype::Uint8),
+            assert!(
                 processor
-                    .preprocess(&[&img])
-                    .expect("u8 fallback")
-                    .encoder_input
-                    .write_as(EncoderDtype::Uint8),
-                "{label} u8 plain mismatch"
+                    .preprocess_wire(&[&img], EncoderDtype::Uint8)
+                    .is_none(),
+                "{label}: preprocess_wire(Uint8) must return None"
             );
+            if img.as_rgb8().is_some() {
+                let got_f32 = ref_input.flat_f32();
+                let want_f32 = reference_rgb_f32(&img);
+                assert_eq!(got_f32.len(), want_f32.len(), "{label} f32 reference len");
+                for (i, (&g, &e)) in got_f32.iter().zip(&want_f32).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "{label} f32 differs from reference at {i}"
+                    );
+                }
+            }
         }
 
         // Run dirty-buffer reuse checks on a fresh thread with private pool & shelf so no
@@ -1098,7 +1107,11 @@ mod tests {
                         );
                         let payload = wire_bytes.into_payload();
                         assert_eq!(payload.len(), want.len(), "{label} {dtype}: payload len");
-                        assert_eq!(payload.as_ref(), want);
+                        assert_eq!(
+                            payload.as_ref(),
+                            want,
+                            "{label} {dtype}: payload bytes differ from preprocess write_as"
+                        );
                         drop(payload);
                     }
                 };
@@ -1126,13 +1139,16 @@ mod tests {
                             let want = ref_input.write_as(dtype);
                             check_wire_poison(label, img, dtype, &want);
                         }
-                        assert!(processor
-                            .preprocess_wire(&[img], EncoderDtype::Uint8)
-                            .is_none());
+                        assert!(
+                            processor
+                                .preprocess_wire(&[img], EncoderDtype::Uint8)
+                                .is_none(),
+                            "{label}: preprocess_wire(Uint8) must return None"
+                        );
                         let want_f32 = ref_input.flat_f32();
                         let want_u8 = ref_input.write_as(EncoderDtype::Uint8);
                         let f32_cap = want_f32.len() + 1024;
-                        for marker in [f32::NAN, -999.0_f32] {
+                        for marker in [123.0_f32, f32::NAN] {
                             let _ = scratch::trim_shelf_if_quiet() + scratch::trim_shelf_if_quiet();
                             let _ = scratch::take_f32_shelf_counts();
                             let mut seed = Vec::with_capacity(f32_cap);
@@ -1161,18 +1177,22 @@ mod tests {
                                 "{label}: f32 fallback must reuse poisoned shelf buffer"
                             );
                             assert_eq!(got_f32.len(), want_f32.len(), "{label} f32 len");
+                            assert_eq!(
+                                got.write_as(EncoderDtype::Uint8),
+                                want_u8,
+                                "{label}: poisoned shelf u8 fallback differs from fresh preprocess write_as"
+                            );
                             assert!(
                                 got_f32
                                     .iter()
                                     .zip(want_f32.iter())
                                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                                "{label} f32 poisoned shelf mismatch"
+                                "{label}: poisoned shelf f32 differs from fresh preprocess"
                             );
-                            assert_eq!(got.write_as(EncoderDtype::Uint8), want_u8, "{label} u8");
                         }
                     }
 
-                    // Multi-image RGB + RGBA batch matches reference on wire too.
+                    // Multi-image RGB + RGBA batch matches preprocess write_as on wire.
                     let batch_ref = processor
                         .preprocess(&[&poison_full[0].1, &poison_full[2].1])
                         .expect("batch ref")
@@ -1188,7 +1208,10 @@ mod tests {
                         .encoder_input
                         .into_bytes_as(EncoderDtype::BFloat16)
                         .unwrap();
-                    assert_eq!(batch_wire, batch_ref);
+                    assert_eq!(
+                        batch_wire, batch_ref,
+                        "mixed RGB+RGBA batch bf16 wire differs from preprocess write_as"
+                    );
 
                     // Validation refusal must leave a poisoned pooled buffer untouched.
                     let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
@@ -1196,11 +1219,18 @@ mod tests {
                     let seed = vec![0xA5_u8; cap];
                     POISONED.recycle(seed);
                     let bad = DynamicImage::ImageRgb8(RgbImage::new(0, 40));
-                    assert!(processor
-                        .preprocess_wire(&[&bad], EncoderDtype::BFloat16)
-                        .unwrap()
-                        .is_err());
-                    assert_eq!(POISONED.held(), cap);
+                    assert!(
+                        processor
+                            .preprocess_wire(&[&bad], EncoderDtype::BFloat16)
+                            .unwrap()
+                            .is_err(),
+                        "zero-width image must fail validation"
+                    );
+                    assert_eq!(
+                        POISONED.held(),
+                        cap,
+                        "validation refusal must leave pooled buffer untouched"
+                    );
                     let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
                     let _ = scratch::trim_shelf_if_quiet() + scratch::trim_shelf_if_quiet();
                 });
@@ -1239,7 +1269,8 @@ mod tests {
             },
         );
         assert!(
-            matches!(res, Err(TransformError::ReserveRefused(ref msg)) if msg.contains("Inkling2 patch allocation failed"))
+            matches!(res, Err(TransformError::ReserveRefused(ref msg)) if msg.contains("Inkling2 patch allocation failed")),
+            "batch must propagate ReserveRefused error"
         );
     }
 }
