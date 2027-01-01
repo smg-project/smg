@@ -1130,6 +1130,16 @@ impl LoadLimits {
                 reopened.set(l.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged()));
                 return false;
             }
+            // The last look can close a pool by panic or see a worker retire, as the scan can.
+            let (last, unbook) = self.lacking_checked(level);
+            unbook.then(|| deferred.set(true));
+            let stale = |s: &Since| {
+                s.load.load_panicked.load(SeqCst)
+                    || s.load.over.load(SeqCst) & (super::NOT_READY | super::RETIRED) != 0
+            };
+            if unbook || last != lacking || listed.on_workers(pools, stale) {
+                return false;
+            }
             armed_pools.set(pools);
             true
         };

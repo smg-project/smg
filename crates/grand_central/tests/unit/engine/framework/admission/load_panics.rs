@@ -4396,54 +4396,56 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
         (true, QueuePreemptible::Never),
         (false, QueuePreemptible::BeforeFirstByte),
     ]);
-    let hold = Hold {
-        entries,
-        ..COUNT_ONLY
-    };
-    let (room, member, start) = single(hold, vec![live(0, 2.0)], 0);
-    let g1 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
-    let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1));
-    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    for retire_call in [2, 3] {
+        let hold = Hold {
+            entries,
+            ..COUNT_ONLY
+        };
+        let (room, member, start) = single(hold, vec![live(0, 2.0)], 0);
+        let g1 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
 
-    let target = Target {
-        id: room.ids[0],
-        ..Target::default()
-    };
-    let listed = room
-        .admitted
-        .list_placed(
-            &room.load_limits,
-            (Part::default(), FIRST, -100),
-            &target,
-            Carried::default(),
-        )
-        .expect("victim listed");
-    listed.guard_added();
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let listed = room
+            .admitted
+            .list_placed(
+                &room.load_limits,
+                (Part::default(), FIRST, -100),
+                &target,
+                Carried::default(),
+            )
+            .expect("victim listed");
+        listed.guard_added();
 
-    // Retire the worker inside the committing third `reopens` look (`holds`) after `over` is read.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_cb = Arc::clone(&calls);
-    let member_cb = Arc::clone(&member);
-    let _hook = on_worker_load(move |_| {
-        if calls_cb.fetch_add(1, SeqCst) == 2 {
-            member_cb.gone();
-        }
-    });
-    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+        // Retire inside each `holds` look (call 2 committing, call 3 no-eviction) after `over`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let member_cb = Arc::clone(&member);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == retire_call {
+                member_cb.gone();
+            }
+        });
+        let outcome = room.load_limits.put_out_checked((-10, false), None, true);
 
-    assert_eq!(
-        calls.load(SeqCst),
-        3,
-        "put_out_checked must run both serves looks and the committing holds look"
-    );
-    assert!(
-        matches!(outcome, PutOut::None),
-        "reopens must not evict a live victim for a worker retired mid-read: {outcome:?}"
-    );
-    assert_ne!(member.load.over.load(SeqCst) & (UNCOUNTED | RETIRED), 0);
-    drop((listed, g1, g2));
+        assert_eq!(
+            calls.load(SeqCst),
+            retire_call + 1,
+            "retire_call={retire_call}: put_out_checked must reach the targeted holds look"
+        );
+        assert!(
+            matches!(outcome, PutOut::None),
+            "retire_call={retire_call}: reopens must not evict for a worker retired mid-read: {outcome:?}"
+        );
+        assert_ne!(member.load.over.load(SeqCst) & (UNCOUNTED | RETIRED), 0);
+        drop((listed, g1, g2));
+    }
 }
 
 #[test]
@@ -5569,7 +5571,7 @@ fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
         uncached: 0,
         output: 0,
     };
-    for (panic_call, mixed_request) in [(0, false), (1, false), (2, false), (0, true)] {
+    for (panic_call, mixed_request) in [(0, false), (1, false), (2, false), (3, false), (0, true)] {
         let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
         p_tokens.index = 0;
         p_tokens.role = "prefill";
@@ -5846,48 +5848,213 @@ fn reopens_aborts_pd_eviction_when_serves_panic_exhausts_prefill_room() {
 }
 
 #[test]
-fn reopens_panic_on_unbounded_only_in_flight_rule_leaves_rule_unmarked() {
-    use super::super::put_out::{Carried, PutOut};
+fn reopens_aborts_pd_eviction_when_holds_free_probe_panic_exhausts_prefill_room() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+    };
+    use crate::engine::decision::Pair;
 
-    let (room, member, _) = single(
+    let part = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
+    p_tokens.index = 0;
+    p_tokens.role = "prefill";
+    let mut p_if = live(1, 10.0);
+    p_if.role = "prefill";
+    let d_rule = LoadLimitRule {
+        index: 2,
+        role: "decode",
+        pool: 1,
+        reopen: 25,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![p_tokens, p_if, d_rule],
         Hold {
             entries: pd_preempt_entries(),
             ..COUNT_ONLY
         },
-        vec![
-            load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None),
-            unbound_running_window(1),
-        ],
-        0,
+        [0],
     );
-    assert!(room.pick(1, 0, Part::default()));
-    assert_eq!(member.load.over.load(SeqCst), over_bit(0, 0));
-    let target = Target {
-        id: room.ids[0],
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let p0 = ready_worker("http://prefill-0:8000", MODEL);
+    let p1 = ready_worker("http://prefill-1:8000", MODEL);
+    let d0 = ready_worker("http://decode-0:8000", MODEL);
+    let d1 = ready_worker("http://decode-1:8000", MODEL);
+    let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let p_ids = vec![worker_id(&*p0), worker_id(&*p1)];
+    let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0), Arc::clone(&d1)]);
+    let d_ids = vec![worker_id(&*d0), worker_id(&*d1)];
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_workers, &p_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_workers, &d_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    let admitted = Arc::new(admitted);
+    let p0_member = admitted
+        .member_of(&limits, 0, (p_ids[0], 0))
+        .expect("p0 member");
+    let t_p0 = Target {
+        id: p_ids[0],
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
         ..Target::default()
     };
-    let listed = room
-        .admitted
+    let t_p1 = Target {
+        id: p_ids[1],
+        pair: Some(Pair {
+            decode_id: d_ids[1],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert!(limits.book(part(0), FIRST));
+    assert!(admitted.record(Key::Seed(1), &limits, part(2), FIRST | DECODES, &t_p0));
+    for seed in 2..=4 {
+        assert!(admitted.record(Key::Seed(seed), &limits, part(0), DECODES, &t_p0));
+    }
+    admitted.unbook(Key::Seed(3), DECODES);
+    admitted.unbook(Key::Seed(4), DECODES);
+    assert!(admitted.record(Key::Seed(5), &limits, part(8), FIRST | DECODES, &t_p1));
+    for seed in 6..=8 {
+        assert!(admitted.record(Key::Seed(seed), &limits, part(0), DECODES, &t_p1));
+    }
+    admitted.unbook(Key::Seed(8), DECODES);
+    assert_eq!(limits.lacking_checked(0), (DECODES, false));
+
+    let v0 = admitted
         .list_placed(
-            &room.load_limits,
-            (Part::default(), FIRST, -100),
-            &target,
+            &limits,
+            (part(2), FIRST | DECODES, -100),
+            &t_p0,
             Carried::default(),
         )
-        .expect("unbounded victim listed");
-    listed.guard_added();
-    let armed = Arc::new(AtomicBool::new(true));
-    let _hook = panic_load_while(&armed);
-    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
-    assert!(matches!(outcome, PutOut::None));
-    assert!(member.load.load_panicked.load(SeqCst));
-    assert_eq!(
-        member.load.over.load(SeqCst),
-        over_bit(0, 0),
-        "unbounded-only candidate.in_flight panic in reopens must not mark unbound rule"
+        .expect("v0 listed");
+    v0.guard_added();
+    let v1 = admitted
+        .list_placed(
+            &limits,
+            (part(8), FIRST | DECODES, -100),
+            &t_p1,
+            Carried::default(),
+        )
+        .expect("v1 listed");
+    v1.guard_added();
+
+    let panic_p0 = Arc::new(AtomicBool::new(false));
+    let panic_arm = Arc::clone(&panic_p0);
+    let admitted_look = Arc::clone(&admitted);
+    let limits_look = Arc::clone(&limits);
+    look::at_the_look(move || {
+        assert!(admitted_look.record(Key::Seed(9), &limits_look, part(6), FIRST, &t_p0));
+        panic_arm.store(true, SeqCst);
+    });
+    let p0_url = p0.url().to_owned();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == p0_url && panic_p0.load(SeqCst) {
+            panic_any("p0 panics during holds free probe while p1 stays healthy");
+        }
+    });
+
+    let aborted = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+    assert!(
+        matches!(aborted, PutOut::None),
+        "closing p0 in holds free probe must exhaust prefill room and abort eviction: {aborted:?}"
     );
-    drop((_hook, listed));
-    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(p0_member.load.load_panicked.load(SeqCst));
+    assert_ne!(p0_member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+    assert_eq!(limits.lacking_checked(0), (FIRST | DECODES, false));
+    assert!(
+        limits.put_out_list().expect("list").commit(&v1),
+        "v1 must stay listed when holds free probe panic closes prefill pool"
+    );
+    drop((_hook, v0, v1));
+    limits.unbook(FIRST);
+    admitted.unbook(Key::Seed(1), FIRST | DECODES);
+    admitted.unbook(Key::Seed(2), DECODES);
+    admitted.unbook(Key::Seed(5), FIRST | DECODES);
+    admitted.unbook(Key::Seed(6), DECODES);
+    admitted.unbook(Key::Seed(7), DECODES);
+    admitted.unbook(Key::Seed(9), FIRST);
+}
+
+#[test]
+fn reopens_panic_on_unbounded_only_in_flight_rule_leaves_rule_unmarked() {
+    use super::super::put_out::{Carried, PutOut};
+
+    for panic_call in [0, 3] {
+        let (room, member, _) = single(
+            Hold {
+                entries: pd_preempt_entries(),
+                ..COUNT_ONLY
+            },
+            vec![
+                load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None),
+                unbound_running_window(1),
+            ],
+            0,
+        );
+        assert!(room.pick(1, 0, Part::default()));
+        assert_eq!(member.load.over.load(SeqCst), over_bit(0, 0));
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let listed = room
+            .admitted
+            .list_placed(
+                &room.load_limits,
+                (Part::default(), FIRST, -100),
+                &target,
+                Carried::default(),
+            )
+            .expect("unbounded victim listed");
+        listed.guard_added();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == panic_call {
+                panic_any("unbounded in-flight load panics inside reopens");
+            }
+        });
+        let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+        assert_eq!(calls.load(SeqCst), panic_call + 1);
+        assert!(
+            matches!(outcome, PutOut::None),
+            "call={panic_call}: reopens panic must not evict: {outcome:?}"
+        );
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_eq!(
+            member.load.over.load(SeqCst),
+            over_bit(0, 0),
+            "call={panic_call}: unbounded-only candidate.in_flight panic must not mark unbound rule"
+        );
+        drop((_hook, listed));
+        room.admitted.unbook(Key::Seed(1), FIRST);
+    }
 }
 
 #[test]
