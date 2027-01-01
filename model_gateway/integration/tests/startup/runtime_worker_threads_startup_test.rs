@@ -1,16 +1,15 @@
 //! Run the gateway as a process because `main` builds the runtime before `startup`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
-#[path = "common/gateway_launch.rs"]
-mod gateway_launch;
-
 use std::{
     net::SocketAddr,
     path::Path,
     time::{Duration, Instant},
 };
 
-use gateway_launch::{base_args, free_ports, launch, serial, Gateway, Until, EXIT_TIMEOUT, IP};
+use crate::gateway_launch::{
+    base_args, free_ports, launch, launch_with, serial, Gateway, Until, EXIT_TIMEOUT, IP,
+};
 
 /// Hold `serial` through launch because this helper picks the ports before the health check.
 fn serving(args: &[&str], log: &Path) -> Gateway {
@@ -68,9 +67,14 @@ fn a_zero_runtime_worker_thread_count_refuses_to_start() {
 #[test]
 fn a_runtime_worker_thread_count_above_the_ceiling_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
+    let _serial = serial();
+    let [port, metrics_port] = free_ports();
+    let mut all = base_args(port, metrics_port);
+    all.extend(["--runtime-worker-threads", "100000"].map(str::to_string));
     let started = Instant::now();
-    let launch = launch(
-        &["--runtime-worker-threads", "100000"],
+    let launch = launch_with(
+        &all,
+        &[port, metrics_port],
         Until::Bound,
         &dir.path().join("huge.log"),
     );
