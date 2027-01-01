@@ -3344,7 +3344,6 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
     let http_client = common::http_client();
     let zmq_script_url = format!("http://127.0.0.1:{admin_port}/admin/script/zmq:{rank}");
 
-    // Invalid `"error"` is rejected with 400 and leaves nothing queued.
     let bad = http_client
         .post(&zmq_script_url)
         .json(&json!({"error": {"code": ""}}))
@@ -3368,7 +3367,6 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .expect("json");
     assert_eq!(status["queued"], 0);
 
-    // Valid error-only scripted answer delivers the exact RequestError over ZMQ.
     http_client
         .post(&zmq_script_url)
         .json(&json!({
@@ -3412,19 +3410,16 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
     .expect("RequestError");
     assert_eq!(outputs[0].error.as_deref(), Some(&want));
 
-    let parse_sse = |text: &str| -> (Vec<Value>, bool) {
-        let mut chunks = Vec::new();
-        let mut saw_done = false;
-        for line in text.lines() {
-            if let Some(data) = line.strip_prefix("data: ") {
-                if data == "[DONE]" {
-                    saw_done = true;
-                } else {
-                    chunks.push(serde_json::from_str(data).expect("sse json chunk"));
-                }
-            }
-        }
-        (chunks, saw_done)
+    let parse_sse = |body: &str| -> Vec<Value> {
+        let data = sse_data(body).expect("valid SSE stream");
+        let (last, rest) = data.split_last().expect("non-empty SSE events");
+        assert_eq!(last, "[DONE]", "last SSE event must be [DONE]: {body}");
+        rest.iter()
+            .map(|d| {
+                serde_json::from_str(d)
+                    .unwrap_or_else(|e| panic!("non-JSON SSE event {d:?}: {e} (body: {body})"))
+            })
+            .collect()
     };
 
     // HTTP accepts and ignores `"error"` with output_text and also for a token-less error-only
@@ -3462,10 +3457,10 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .expect("http completion");
     assert_eq!(http_resp.status(), 200);
     let http_body: Value = http_resp.json().await.expect("http json");
+    assert_eq!(http_body["choices"].as_array().map(Vec::len), Some(1));
     assert_eq!(http_body["choices"][0]["text"], "partial");
     assert_eq!(http_body["choices"][0]["finish_reason"], "error");
 
-    // Token-less error-only on `/v1/completions` (whole).
     let comp_whole = http_client
         .post(format!("{http_base}/v1/completions"))
         .json(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4}))
@@ -3474,11 +3469,11 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .expect("completions whole");
     assert_eq!(comp_whole.status(), 200);
     let comp_whole_body: Value = comp_whole.json().await.expect("completions whole json");
+    assert_eq!(comp_whole_body["choices"].as_array().map(Vec::len), Some(1));
     assert_eq!(comp_whole_body["choices"][0]["text"], "");
     assert_eq!(comp_whole_body["choices"][0]["finish_reason"], "error");
     assert_eq!(comp_whole_body["usage"]["completion_tokens"], 0);
 
-    // Token-less error-only on `/v1/completions` (streamed).
     let comp_stream = http_client
         .post(format!("{http_base}/v1/completions"))
         .json(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4, "stream": true}))
@@ -3486,16 +3481,13 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .await
         .expect("completions stream");
     assert_eq!(comp_stream.status(), 200);
-    let (comp_chunks, comp_done) =
-        parse_sse(&comp_stream.text().await.expect("completions stream text"));
-    assert!(comp_done, "completions stream must end with [DONE]");
+    let comp_chunks = parse_sse(&comp_stream.text().await.expect("completions stream text"));
     assert_eq!(comp_chunks.len(), 1);
     assert_eq!(
-        comp_chunks[0]["choices"][0],
-        json!({"index": 0, "text": "", "finish_reason": "error"})
+        comp_chunks[0]["choices"],
+        json!([{"index": 0, "text": "", "finish_reason": "error"}])
     );
 
-    // Token-less error-only on `/v1/chat/completions` (whole).
     let chat_whole = http_client
         .post(format!("{http_base}/v1/chat/completions"))
         .json(&json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}))
@@ -3504,6 +3496,7 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .expect("chat whole");
     assert_eq!(chat_whole.status(), 200);
     let chat_whole_body: Value = chat_whole.json().await.expect("chat whole json");
+    assert_eq!(chat_whole_body["choices"].as_array().map(Vec::len), Some(1));
     assert_eq!(
         chat_whole_body["choices"][0]["message"],
         json!({"role": "assistant", "content": ""})
@@ -3511,7 +3504,6 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
     assert_eq!(chat_whole_body["choices"][0]["finish_reason"], "error");
     assert_eq!(chat_whole_body["usage"]["completion_tokens"], 0);
 
-    // Token-less error-only on `/v1/chat/completions` (streamed).
     let chat_stream = http_client
         .post(format!("{http_base}/v1/chat/completions"))
         .json(&json!({
@@ -3524,19 +3516,17 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .await
         .expect("chat stream");
     assert_eq!(chat_stream.status(), 200);
-    let (chat_chunks, chat_done) = parse_sse(&chat_stream.text().await.expect("chat stream text"));
-    assert!(chat_done, "chat stream must end with [DONE]");
+    let chat_chunks = parse_sse(&chat_stream.text().await.expect("chat stream text"));
     assert_eq!(chat_chunks.len(), 2);
     assert_eq!(
-        chat_chunks[0]["choices"][0],
-        json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null})
+        chat_chunks[0]["choices"],
+        json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null}])
     );
     assert_eq!(
-        chat_chunks[1]["choices"][0],
-        json!({"index": 0, "delta": {}, "finish_reason": "error"})
+        chat_chunks[1]["choices"],
+        json!([{"index": 0, "delta": {}, "finish_reason": "error"}])
     );
 
-    // Token-less error-only on `/generate` (whole and streamed).
     let gen_whole = http_client
         .post(format!("{http_base}/generate"))
         .json(&json!({"text": "hi", "sampling_params": {"max_new_tokens": 4}}))
@@ -3557,16 +3547,13 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         .await
         .expect("generate stream");
     assert_eq!(gen_stream.status(), 200);
-    let (gen_chunks, gen_done) = parse_sse(&gen_stream.text().await.expect("generate stream text"));
-    assert!(gen_done, "generate stream must end with [DONE]");
+    let gen_chunks = parse_sse(&gen_stream.text().await.expect("generate stream text"));
     assert_eq!(gen_chunks.len(), 1);
     assert_eq!(gen_chunks[0]["text"], "");
     assert_eq!(gen_chunks[0]["output_ids"], json!([]));
     assert_eq!(gen_chunks[0]["meta_info"]["finish_reason"], "error");
     assert_eq!(gen_chunks[0]["meta_info"]["completion_tokens"], 0);
 
-    // Token-less error-only on `/v1/messages` (whole and streamed): 500 with injected fault body,
-    // as for any `error` finish.
     for stream in [false, true] {
         let msg_resp = http_client
             .post(format!("{http_base}/v1/messages"))
@@ -3588,8 +3575,6 @@ async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
         );
     }
 
-    // gRPC accepts and ignores `"error"` with output_ids and also for a token-less error-only
-    // answer (both unary and streamed).
     http_client
         .post(format!(
             "http://127.0.0.1:{admin_port}/admin/script/{grpc_name}"

@@ -1826,7 +1826,6 @@ mod tests {
         assert_eq!(cleared.finish_reason, "stop");
         assert_eq!(cleared.error, None);
 
-        // `cut_to` preserves the cause when within the limit and drops it when truncating to length.
         let kept = full.clone().cut_to(Some(2));
         assert_eq!(kept.finish_reason, "error");
         assert_eq!(kept.error, full.error);
@@ -1835,7 +1834,6 @@ mod tests {
         assert_eq!(cut.finish_reason, "length");
         assert_eq!(cut.error, None);
 
-        // Direct helper check on `parse_error`.
         assert_eq!(
             parse_error(&json!({"code": "validation_error", "message": "bad", "retryable": true})),
             Ok(ErrorCause {

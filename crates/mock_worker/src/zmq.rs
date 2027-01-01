@@ -4140,17 +4140,18 @@ mod tests {
             id: &str,
             prompt: &[u32],
             max_tokens: u32,
-        ) -> tonic::Status {
+        ) -> (Vec<vllm::GenerateResponse>, tonic::Status) {
             let mut stream = client
                 .generate(Self::request(id, prompt, max_tokens))
                 .await
                 .expect("generate")
                 .into_inner();
+            let mut before = Vec::new();
             loop {
                 match within(stream.message(), id).await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => panic!("{id}: expected stream error"),
-                    Err(status) => return status,
+                    Ok(Some(frame)) => before.push(frame),
+                    Ok(None) => panic!("{id}: expected stream error (saw {} frames)", before.len()),
+                    Err(status) => return (before, status),
                 }
             }
         }
@@ -10423,8 +10424,10 @@ mod tests {
             .expect("enqueue error-only");
             let got = run_req(&mut rank, "scr-zero", &prompt, 4).await;
             assert_eq!(got.len(), 1, "{tag}/scr-zero");
+            assert_eq!(got[0].outputs.len(), 1, "{tag}/scr-zero");
             let out0 = &got[0].outputs[0];
             assert_eq!(out0.new_token_ids, Vec::<u32>::new(), "{tag}/scr-zero");
+            assert_eq!(out0.new_logprobs, None, "{tag}/scr-zero");
             assert_eq!(
                 out0.finish_reason,
                 Some(EngineCoreFinishReason::Error),
@@ -10468,6 +10471,8 @@ mod tests {
             .expect("enqueue multi-token");
             let got = run_req_with_logprobs(&mut rank, "scr-multi", &prompt, 4, Some(1)).await;
             assert_eq!(got.len(), 2, "{tag}/scr-multi");
+            assert_eq!(got[0].outputs.len(), 1, "{tag}/scr-multi frame 0");
+            assert_eq!(got[1].outputs.len(), 1, "{tag}/scr-multi frame 1");
             assert_eq!(got[0].outputs[0].new_token_ids, vec![10, 20]);
             assert_eq!(got[0].outputs[0].finish_reason, None);
             assert_eq!(got[0].outputs[0].error, None, "{tag}/scr-multi frame 0");
@@ -10476,15 +10481,26 @@ mod tests {
                 Some(prefill_stats(5, 2)),
                 "{tag}/scr-multi frame 0 exact prefill_stats"
             );
-            let lp0: Vec<(u32, f32)> = got[0].outputs[0]
+            let lp0: Vec<(u32, f32, u32)> = got[0].outputs[0]
                 .new_logprobs
                 .as_ref()
                 .expect("frame 0 logprobs")
                 .positions
                 .iter()
-                .map(|pos| (pos.entries[0].token_id, pos.entries[0].logprob))
+                .map(|pos| {
+                    assert_eq!(pos.entries.len(), 2, "{tag}/scr-multi lp0 entries");
+                    (
+                        pos.entries[0].token_id,
+                        pos.entries[0].logprob,
+                        pos.entries[0].rank,
+                    )
+                })
                 .collect();
-            assert_eq!(lp0, vec![(10, -0.25), (20, -0.5)], "{tag}/scr-multi lp0");
+            assert_eq!(
+                lp0,
+                vec![(10, -0.25, 1), (20, -0.5, 1)],
+                "{tag}/scr-multi lp0"
+            );
             assert!(got[0].finished_request_ids.is_empty());
             assert_eq!(got[1].outputs[0].new_token_ids, vec![30]);
             assert_eq!(
@@ -10500,15 +10516,22 @@ mod tests {
                 )),
                 "{tag}/scr-multi final frame"
             );
-            let lp1: Vec<(u32, f32)> = got[1].outputs[0]
+            let lp1: Vec<(u32, f32, u32)> = got[1].outputs[0]
                 .new_logprobs
                 .as_ref()
                 .expect("frame 1 logprobs")
                 .positions
                 .iter()
-                .map(|pos| (pos.entries[0].token_id, pos.entries[0].logprob))
+                .map(|pos| {
+                    assert_eq!(pos.entries.len(), 2, "{tag}/scr-multi lp1 entries");
+                    (
+                        pos.entries[0].token_id,
+                        pos.entries[0].logprob,
+                        pos.entries[0].rank,
+                    )
+                })
                 .collect();
-            assert_eq!(lp1, vec![(30, -0.75)], "{tag}/scr-multi lp1");
+            assert_eq!(lp1, vec![(30, -0.75, 1)], "{tag}/scr-multi lp1");
             assert_eq!(got[1].outputs[0].prefill_stats, None);
             let want_multi_ids: Vec<&str> = if want_finished {
                 vec!["scr-multi"]
@@ -10535,11 +10558,16 @@ mod tests {
             .expect("enqueue chunk_tokens");
             let got = run_req(&mut rank, "scr-chunk-tokens", &prompt, 4).await;
             assert_eq!(got.len(), 2, "{tag}/scr-chunk-tokens");
+            assert_eq!(got[0].outputs.len(), 1);
+            assert_eq!(got[1].outputs.len(), 1);
             assert_eq!(got[0].outputs[0].new_token_ids, vec![10, 20]);
+            assert_eq!(got[0].outputs[0].new_logprobs, None);
             assert_eq!(got[0].outputs[0].finish_reason, None);
             assert_eq!(got[0].outputs[0].error, None);
             assert_eq!(got[0].outputs[0].prefill_stats, Some(prefill_stats(3, 0)));
+            assert!(got[0].finished_request_ids.is_empty());
             assert_eq!(got[1].outputs[0].new_token_ids, vec![30]);
+            assert_eq!(got[1].outputs[0].new_logprobs, None);
             assert_eq!(
                 got[1].outputs[0].finish_reason,
                 Some(EngineCoreFinishReason::Error)
@@ -10549,6 +10577,17 @@ mod tests {
                 Some(&want_request_error("validation_error", "chunked", false))
             );
             assert_eq!(got[1].outputs[0].prefill_stats, None);
+            let want_chunk_ids: Vec<&str> = if want_finished {
+                vec!["scr-chunk-tokens"]
+            } else {
+                Vec::new()
+            };
+            let got_chunk_ids: Vec<&str> = got[1]
+                .finished_request_ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect();
+            assert_eq!(got_chunk_ids, want_chunk_ids);
 
             // (3) Request max_tokens cuts the scripted answer to Length, dropping the error cause.
             script::enqueue(
@@ -10664,10 +10703,12 @@ mod tests {
         let recv_driver = tokio::spawn(async move { while input_recv.recv().await.is_ok() {} });
 
         let recv_error_col = |frames: &[bytes::Bytes]| -> rmpv::Value {
+            assert_eq!(frames.len(), 1, "expected 1 msgpack wire frame");
             let root: rmpv::Value = rmp_serde::from_slice(&frames[0]).expect("msgpack root");
             let outputs = root.as_array().expect("outputs array")[1]
                 .as_array()
                 .expect("outputs vec");
+            assert_eq!(outputs.len(), 1, "expected 1 EngineCoreOutput in batch");
             let fields = outputs[0].as_array().expect("output tuple");
             assert_eq!(
                 fields.len(),
@@ -10763,7 +10804,6 @@ mod tests {
         let mut srv = ServicerRank::start(linear_cfg(false, 0.0), index).await;
         let prompt = [29_101u32, 29_102, 29_103];
 
-        // Capture the bare Error fallback message on this servicer.
         script::enqueue(
             &worker,
             vec![parse_script(serde_json::json!({
@@ -10772,14 +10812,18 @@ mod tests {
             }))],
         )
         .expect("enqueue bare");
-        let bare_status = ServicerRank::send_err(&mut srv.client, "scr-srv-bare", &prompt, 4).await;
+        let (bare_before, bare_status) =
+            ServicerRank::send_err(&mut srv.client, "scr-srv-bare", &prompt, 4).await;
+        assert!(
+            bare_before.is_empty(),
+            "scr-srv-bare: tokenless refusal must fail on the first read, saw {bare_before:?}"
+        );
         assert_eq!(bare_status.code(), tonic::Code::Internal);
         assert!(!smg_grpc_client::is_constraint_refusal(&bare_status));
         assert!(!bare_status.message().is_empty());
         let bare_message = bare_status.message().to_string();
 
-        // Single-cause mappings: validation_error, grammar refusal, and another code (engine_paused).
-        for (case, script_json, want_code, want_refusal, want_msg) in [
+        for (case, script_json, want_code, want_refusal, want_fragment, masked_path) in [
             (
                 "scr-srv-val",
                 serde_json::json!({
@@ -10787,7 +10831,8 @@ mod tests {
                 }),
                 tonic::Code::InvalidArgument,
                 false,
-                "bad param at <path>",
+                Some("bad param"),
+                Some("/tmp/secret.py"),
             ),
             (
                 "scr-srv-grammar",
@@ -10799,7 +10844,8 @@ mod tests {
                 }),
                 tonic::Code::InvalidArgument,
                 true,
-                "Invalid structured outputs: the grammar failed to compile: <path>:12: bad range",
+                Some("bad range"),
+                Some("/project/schema.cc"),
             ),
             (
                 "scr-srv-paused",
@@ -10812,21 +10858,74 @@ mod tests {
                 }),
                 tonic::Code::Internal,
                 false,
-                bare_message.as_str(),
+                None,
+                None,
             ),
         ] {
             script::enqueue(&worker, vec![parse_script(script_json)]).expect(case);
-            let err_status = ServicerRank::send_err(&mut srv.client, case, &prompt, 4).await;
+            let (before, err_status) =
+                ServicerRank::send_err(&mut srv.client, case, &prompt, 4).await;
+            assert!(
+                before.is_empty(),
+                "{case}: tokenless refusal must emit no frame before error, saw {before:?}"
+            );
             assert_eq!(err_status.code(), want_code, "{case}: {err_status}");
             assert_eq!(
                 smg_grpc_client::is_constraint_refusal(&err_status),
                 want_refusal,
                 "{case}: {err_status:?}"
             );
-            assert_eq!(err_status.message(), want_msg, "{case}");
+            if let Some(fragment) = want_fragment {
+                assert!(
+                    err_status.message().contains(fragment),
+                    "{case}: expected {fragment:?} in {:?}",
+                    err_status.message()
+                );
+            } else {
+                assert_eq!(
+                    err_status.message(),
+                    bare_message,
+                    "{case}: non-validation cause must fall back to the bare Error status message"
+                );
+            }
+            if let Some(path) = masked_path {
+                assert!(
+                    !err_status.message().contains(path),
+                    "{case}: expected {path:?} to be masked in {:?}",
+                    err_status.message()
+                );
+            }
         }
 
-        // Two keyed error prompts and one normal keyed prompt answered concurrently on one rank.
+        script::enqueue(
+            &worker,
+            vec![parse_script(serde_json::json!({
+                "output_ids": [51, 52],
+                "chunks": [1, 1],
+                "error": {"code": "validation_error", "message": "failed after token"}
+            }))],
+        )
+        .expect("enqueue after-token error");
+        let (after_tok_frames, after_tok_status) =
+            ServicerRank::send_err(&mut srv.client, "scr-srv-after-tok", &prompt, 4).await;
+        assert_eq!(
+            after_tok_frames.len(),
+            1,
+            "expected exactly one streamed chunk before error, saw {after_tok_frames:?}"
+        );
+        match after_tok_frames[0].response.as_ref() {
+            Some(vllm::generate_response::Response::Chunk(ch)) => {
+                assert_eq!(ch.token_ids, vec![51]);
+            }
+            other => panic!("scr-srv-after-tok: expected Chunk([51]), got {other:?}"),
+        }
+        assert_eq!(after_tok_status.code(), tonic::Code::InvalidArgument);
+        assert!(!smg_grpc_client::is_constraint_refusal(&after_tok_status));
+        assert!(
+            after_tok_status.message().contains("failed after token"),
+            "{after_tok_status:?}"
+        );
+
         let prompt_a = [29_201u32, 29_202];
         let prompt_b = [29_301u32, 29_302];
         let prompt_c = [29_401u32, 29_402];
@@ -10858,40 +10957,54 @@ mod tests {
         let mut client_a = srv.client.clone();
         let mut client_b = srv.client.clone();
         let mut client_c = srv.client.clone();
-        let (status_a, status_b, frames_c) = tokio::join!(
+        let ((before_a, status_a), (before_b, status_b), frames_c) = tokio::join!(
             ServicerRank::send_err(&mut client_a, "conc-a", &prompt_a, 4),
             ServicerRank::send_err(&mut client_b, "conc-b", &prompt_b, 4),
             ServicerRank::send(&mut client_c, "conc-c", &prompt_c, 4),
         );
+        assert!(
+            before_a.is_empty(),
+            "conc-a: tokenless refusal must fail on first read, saw {before_a:?}"
+        );
         assert_eq!(status_a.code(), tonic::Code::InvalidArgument);
         assert!(!smg_grpc_client::is_constraint_refusal(&status_a));
-        assert_eq!(status_a.message(), "prompt-a invalid");
-
-        assert_eq!(status_b.code(), tonic::Code::InvalidArgument);
-        assert!(smg_grpc_client::is_constraint_refusal(&status_b));
-        assert_eq!(
-            status_b.message(),
-            "Invalid structured outputs: the grammar failed to compile: prompt-b bad schema"
+        assert!(
+            status_a.message().contains("prompt-a invalid"),
+            "{status_a:?}"
         );
 
-        let mut tokens_c = Vec::new();
-        let mut finish_c = String::new();
-        for frame in &frames_c {
-            match frame.response.as_ref() {
-                Some(vllm::generate_response::Response::Chunk(ch)) => {
-                    tokens_c.extend_from_slice(&ch.token_ids);
-                }
-                Some(vllm::generate_response::Response::Complete(c)) => {
-                    if tokens_c.is_empty() {
-                        tokens_c.extend_from_slice(&c.output_ids);
-                    }
-                    finish_c = c.finish_reason.clone();
-                }
-                other => panic!("conc-c: unexpected frame {other:?}"),
+        assert!(
+            before_b.is_empty(),
+            "conc-b: tokenless refusal must fail on first read, saw {before_b:?}"
+        );
+        assert_eq!(status_b.code(), tonic::Code::InvalidArgument);
+        assert!(smg_grpc_client::is_constraint_refusal(&status_b));
+        assert!(
+            status_b.message().contains("prompt-b bad schema"),
+            "{status_b:?}"
+        );
+
+        let (last_c, leading_c) = frames_c.split_last().expect("conc-c must yield frames");
+        let chunk_tokens_c: Vec<Vec<u32>> = leading_c
+            .iter()
+            .map(|frame| match frame.response.as_ref() {
+                Some(vllm::generate_response::Response::Chunk(ch)) => ch.token_ids.clone(),
+                other => panic!("conc-c: expected leading Chunk, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            chunk_tokens_c,
+            vec![vec![41], vec![42]],
+            "conc-c must stream both chunks independently of Complete"
+        );
+        match last_c.response.as_ref() {
+            Some(vllm::generate_response::Response::Complete(c)) => {
+                assert_eq!(c.output_ids, vec![41, 42]);
+                assert_eq!(c.finish_reason, "stop");
+                assert_eq!(c.completion_tokens, 2);
             }
+            other => panic!("conc-c: expected trailing Complete, got {other:?}"),
         }
-        assert_eq!(tokens_c, vec![41, 42]);
-        assert_eq!(finish_c, "stop");
 
         srv.shutdown().await;
     }

@@ -1552,10 +1552,10 @@ the resume: see `pause` under the fault hooks). Two sources feed one store:
   | `token_id_logprobs` | Refused | `"token_id_logprobs and error exclude each other"` |
   | `recorded` | Refused | `"recorded and error exclude each other"` |
   | `logprobs` | Allowed | Sent on every token's frame when the request asks for logprobs, including the last frame's tokens alongside `Error` and the cause; empty/omitted on token-less errors |
-  | `chunks` | Allowed | Splits output tokens across frames (including all-zero `chunks`); the last frame carries the last chunk's tokens (if any) together with `Error` and the cause, and earlier frames keep `error: null` |
-  | `chunk_tokens` | Allowed | Groups output tokens into frames of `chunk_tokens`; the last frame carries its own tokens together with `Error` and the cause, and earlier frames keep `error: null` |
-  | `stall_ms` | Allowed | Holds the rank before pushing the first (or sole) batch |
-  | `delay_ms` | Allowed | Waits between frames when multiple frames are emitted |
+  | `chunks` | Allowed | Splits output tokens across frames when the sizes sum to the output count (all-zero `chunks` emit empty frames only on token-less errors; beside output tokens they fall back to `chunk_tokens`); the last frame carries the last chunk's tokens (if any) together with `Error` and the cause, and earlier frames keep `error: null` |
+  | `chunk_tokens` | Allowed | Groups output tokens into frames of `chunk_tokens` when `chunks` does not apply; the last frame carries its own tokens together with `Error` and the cause, and earlier frames keep `error: null` |
+  | `stall_ms` | Allowed | Holds this request's forwarder task before pushing its first (or only) batch; other requests on the rank continue |
+  | `delay_ms` | Allowed | Waits inside this request's forwarder task before every frame after the first |
   | `cached_tokens` | Allowed | Reported in `prefill_stats` on the first frame when output tokens are present; omitted with `prefill_stats` on token-less errors |
   | `prompt_tokens` | Allowed | Overrides prompt length in `prefill_stats` when output tokens are present; omitted with `prefill_stats` on token-less errors |
   | `completion_tokens` | Allowed | No effect on the ZMQ wire (stored for HTTP and gRPC only) |
