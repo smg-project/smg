@@ -1,4 +1,5 @@
 mod emit_split;
+mod guard_break;
 mod hy_v4;
 mod method_dispatch;
 mod qwen4;
