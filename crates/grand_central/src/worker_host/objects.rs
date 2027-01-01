@@ -52,7 +52,7 @@ use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
 };
 #[cfg(feature = "controller")]
-use super::members::{CarriedRings, StagedCut};
+use super::members::{stage_warm_world, CarriedRings, StagedCut, WarmWorldGuard};
 #[cfg(feature = "controller")]
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
@@ -830,6 +830,8 @@ impl<G: Generation> Objects<G> {
             .flatten()
             .map(|this| this.warm_all(true))
             .map(CarriedRings::stage);
+        #[cfg(feature = "controller")]
+        let _warm = Self::stage_warm(store);
         let mut laid = 0;
         for object in changed.into_iter().filter_map(|id| self.object(id)) {
             let (Some(row), Some(stood)) = (self.row_of(&object), self.remainder(&object)) else {
@@ -1819,6 +1821,8 @@ fn leave_whole<G: Generation>(
         if taken {
             #[cfg(all(test, feature = "controller"))]
             notify_after_store_leave(id);
+            #[cfg(feature = "controller")]
+            let _warm = Objects::<G>::stage_warm(store);
             behind();
         }
         taken
@@ -2163,6 +2167,13 @@ impl<G: Generation> Objects<G> {
     ) -> Option<StagedGuard<'_>> {
         (TypeId::of::<G>() == TypeId::of::<Members>())
             .then(|| enter_staged(&self.staged, &self.unstated, remove, insert))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn stage_warm(store: &MemoryStore) -> Option<WarmWorldGuard> {
+        (TypeId::of::<G>() == TypeId::of::<Members>())
+            .then(|| stage_warm_world(store))
+            .flatten()
     }
 }
 

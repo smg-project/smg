@@ -220,7 +220,7 @@ mod cache {
             self.miss |= wire_miss(wires);
         }
 
-        pub(super) fn build_index(&self, workers: &[Reach]) -> WireIndex {
+        fn build_index(&self, workers: &[Reach]) -> WireIndex {
             let places = self.all.iter().map(|&p| (p, workers[p as usize].wires));
             WireIndex::build(self.or, self.miss, places)
         }
@@ -376,6 +376,51 @@ mod cache {
             }
         }
     }
+
+    pub(super) fn for_each_cut_slice(
+        reach: &ListReach,
+        mut f: impl FnMut(&[u32], Option<&Arc<[u32]>>),
+    ) {
+        for m in 0..WIRE_SETS {
+            let wires = (m != 0).then(|| WireModes::from_bits(m));
+            let Some(l) = &reach.local else {
+                if let Some(w) = wires.filter(|&w| !reach.whole(Some(w))) {
+                    let s = reach.by_wire.get(w, || reach.shared_index()).0;
+                    if !s.is_empty() {
+                        f(s, None);
+                    }
+                }
+                continue;
+            };
+            let (any, _, any_s) = l.any.places(&reach.workers, wires);
+            if !any.is_empty() {
+                f(any, None);
+            }
+            for (&gw, owner) in &l.owners {
+                let (own, _, own_s) = owner.places(&reach.workers, wires);
+                if !own.is_empty() {
+                    f(own, None);
+                }
+                let n = any.len() + own.len();
+                if any.is_empty() || own.is_empty() || n == reach.workers.len() {
+                    continue;
+                }
+                let key = (gw, (any_s << 4) | own_s);
+                let ok = {
+                    let t = l.merged.read();
+                    t.entries.contains_key(&key)
+                        || (t.entries.len() < t.max_entries && t.places + n <= t.max_places)
+                };
+                if ok {
+                    let mut hold = None;
+                    let _ = l.project(reach, gw, wires, &mut hold);
+                    if let Some(arc) = &hold {
+                        f(arc, Some(arc));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -486,25 +531,8 @@ impl ListReach {
             .map_or_else(|| self.by_wire.is_staged(), |l| l.is_staged())
     }
 
-    pub(crate) fn shared_slices(&self) -> Vec<&[u32]> {
-        fn slots(w: &cache::WireSlices, b: impl FnOnce() -> cache::WireIndex) -> &[Box<[u32]>] {
-            let i = match w {
-                cache::WireSlices::Staged(i) => i,
-                cache::WireSlices::Lazy(c) => c.get_or_init(b),
-            };
-            i.slots.as_deref().map_or(&[], |s| &s[..])
-        }
-        let mut out = Vec::new();
-        let s = match &self.local {
-            Some(l) if !l.any.all.is_empty() => {
-                out.push(&*l.any.all);
-                slots(&l.any.index, || l.any.build_index(&self.workers))
-            }
-            None if !self.workers.is_empty() => slots(&self.by_wire, || self.shared_index()),
-            _ => &[],
-        };
-        out.extend(s.iter().map(Box::as_ref).filter(|s| !s.is_empty()));
-        out
+    pub(crate) fn for_each_cut_slice(&self, f: impl FnMut(&[u32], Option<&Arc<[u32]>>)) {
+        cache::for_each_cut_slice(self, f);
     }
 
     #[inline]

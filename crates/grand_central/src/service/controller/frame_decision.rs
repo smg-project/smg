@@ -376,9 +376,6 @@ fn decide_at(
             let list = (reach, records);
             let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(held) => {
-                    if held.places.is_some() {
-                        records.prepare_wire_cuts(reach);
-                    }
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);

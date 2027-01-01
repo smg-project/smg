@@ -85,6 +85,8 @@ impl<G: Generation> Objects<G> {
                 let landed = store.follow_landed(at, epoch, change, told, before.as_mut());
                 let resumed = landed && self.mark_followed_live();
                 if landed {
+                    #[cfg(feature = "controller")]
+                    let _warm = Self::stage_warm(store);
                     self.put(&row, built, old);
                 }
                 drop(_leaving);
@@ -209,6 +211,8 @@ impl<G: Generation> Objects<G> {
         if !door(store, cut, dropped) {
             return false;
         }
+        #[cfg(feature = "controller")]
+        let _warm = Self::stage_warm(store);
         self.reconcile(&rows, gone, old);
         drop(_leaving);
         for row in rows {

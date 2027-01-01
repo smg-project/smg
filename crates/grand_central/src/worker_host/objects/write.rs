@@ -215,6 +215,8 @@ impl<G: Generation> Objects<G> {
         };
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
+            #[cfg(feature = "controller")]
+            let _warm = Self::stage_warm(store);
             self.put(row, built, old);
         }
         drop(_leaving);

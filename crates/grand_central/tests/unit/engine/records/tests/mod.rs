@@ -32,7 +32,19 @@ mod counted;
 #[cfg(feature = "controller")]
 impl PoolRecords {
     pub(crate) fn take_carrying_among_scans() -> u64 {
-        CARRYING_AMONG_SCANS.with(|n| n.replace(0))
+        WIRE_CUT_STATS.with(|n| {
+            let (scans, builds) = n.get();
+            n.set((0, builds));
+            scans
+        })
+    }
+
+    pub(crate) fn take_wire_cut_builds() -> u64 {
+        WIRE_CUT_STATS.with(|n| {
+            let (scans, builds) = n.get();
+            n.set((scans, 0));
+            builds
+        })
     }
 }
 mod draw_reads;

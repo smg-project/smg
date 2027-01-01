@@ -168,6 +168,7 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
         let roles = store.with_snapshot(|world| world.spec().overload_roles());
         let leads = || lead_under(fence.as_deref()).is_some();
         holder.state_overload_roles(store, roles, &leads);
+        let _warm = Objects::<Members>::stage_warm(store);
         holder.publish_again();
         warm_lists::warm_all(store, &holder);
     })

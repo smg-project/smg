@@ -78,7 +78,6 @@ fn warm_generation(
     if world.spec().generation() == 0 {
         return;
     }
-    let front = world.front();
     for role in ROLES {
         let Some(lent) = (if cut_lazy {
             Some(objects.lent(generation, role))
@@ -89,20 +88,7 @@ fn warm_generation(
         };
         if !lent.workers.is_empty() {
             let reach = objects.reach(generation, role);
-            let live = front.members_of(lent);
-            if reach.is_staged() {
-                live.records(world.spec(), front.clock())
-                    .prepare_wire_cuts(reach);
-            }
-            if role == Role::Single {
-                if let Some(copies) = world.copies_world() {
-                    let m = copies.front().members_of(lent);
-                    if reach.is_staged() {
-                        m.records(copies.spec(), copies.front().clock())
-                            .prepare_wire_cuts(reach);
-                    }
-                }
-            }
+            Members::warm_role(world, lent, reach, role == Role::Single);
         }
     }
 }

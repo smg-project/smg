@@ -22,6 +22,8 @@ use smg_worker::{
 use super::reach::{ListReach, Reach};
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, ListCell, Role};
+#[cfg(feature = "controller")]
+use crate::store::{MemoryStore, StoreSnapshot};
 
 /// The registry constructs a generation under its guard: take no lock there. With `in-process`
 /// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
@@ -103,7 +105,13 @@ impl Generation for Members {
         #[cfg(not(feature = "controller"))]
         let this = Self::uninitialized(Arc::clone(members));
         #[cfg(feature = "controller")]
-        if CARRY_RINGS.with(|c| !c.borrow().strong.is_empty()) {
+        let warm_fleet = WARM_WORLD.with(|w| w.borrow().is_some())
+            && this
+                .members
+                .iter()
+                .any(|m| m.model_id() == UNKNOWN_MODEL_ID);
+        #[cfg(feature = "controller")]
+        if warm_fleet || CARRY_RINGS.with(|c| !c.borrow().strong.is_empty()) {
             this.init_staged(None);
         } else {
             this.staged_reach = staged_reach(&this.members);
@@ -232,6 +240,7 @@ impl CarriedRings {
 #[cfg(feature = "controller")]
 thread_local! {
     static CARRY_RINGS: RefCell<CarriedRings> = RefCell::new(CarriedRings::default());
+    static WARM_WORLD: RefCell<Option<Arc<StoreSnapshot>>> = const { RefCell::new(None) };
 }
 #[cfg(feature = "controller")]
 pub(super) struct CarryRingsGuard(CarriedRings);
@@ -240,6 +249,37 @@ impl Drop for CarryRingsGuard {
     fn drop(&mut self) {
         CARRY_RINGS.with(|c| c.replace(std::mem::take(&mut self.0)));
     }
+}
+#[cfg(feature = "controller")]
+pub(crate) struct WarmWorldGuard(Option<Arc<StoreSnapshot>>);
+#[cfg(feature = "controller")]
+impl Drop for WarmWorldGuard {
+    fn drop(&mut self) {
+        WARM_WORLD.with(|slot| slot.replace(self.0.take()));
+    }
+}
+#[cfg(feature = "controller")]
+pub(super) fn stage_warm_world(store: &MemoryStore) -> Option<WarmWorldGuard> {
+    let w = store.snapshot();
+    (w.spec().generation() != 0 && !w.spec().engine().label_masks().is_empty())
+        .then(|| WarmWorldGuard(WARM_WORLD.with(|slot| slot.replace(Some(w)))))
+}
+#[cfg(feature = "controller")]
+fn warm_cuts(by_role: &ByRole) {
+    WARM_WORLD.with(|slot| {
+        if let Some(w) = slot
+            .borrow()
+            .as_ref()
+            .filter(|w| w.front().still_in_force())
+        {
+            for at in 0..4 {
+                if !by_role.cut.workers[at].is_empty() {
+                    let single = at == place(Role::Single);
+                    Members::warm_role(w, by_role.lent(at), &by_role.cut.reach[at], single);
+                }
+            }
+        }
+    });
 }
 
 #[cfg(feature = "in-process")]
@@ -448,12 +488,17 @@ impl Members {
             };
             ListCell::with_members(summary, decode_members)
         });
-        ByRole {
+        let by_role = ByRole {
             cut,
             cells,
             #[cfg(feature = "controller")]
             staged,
+        };
+        #[cfg(feature = "controller")]
+        if by_role.staged {
+            warm_cuts(&by_role);
         }
+        by_role
     }
 
     #[cfg(all(feature = "controller", debug_assertions))]
@@ -685,6 +730,22 @@ impl Members {
         let r = self.by_role_or_init(state);
         let f = || build(std::array::from_fn(|i| r.lent(i)));
         r.cut.ring.get_or_init(f)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn warm_role(
+        w: &StoreSnapshot,
+        lent: LentList<'_>,
+        reach: &ListReach,
+        single: bool,
+    ) {
+        for w in std::iter::once(w).chain(single.then(|| w.copies_world()).flatten()) {
+            let m = w.front().members_of(lent);
+            if reach.is_staged() {
+                m.records(w.spec(), w.front().clock())
+                    .prepare_wire_cuts(reach);
+            }
+        }
     }
 
     #[cfg(feature = "controller")]

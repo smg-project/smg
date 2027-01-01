@@ -253,6 +253,7 @@ fn a_wire_filtered_labelled_frame_in_a_mixed_transport_pool_borrows_precomputed_
         served(&store, &objects, frame, GATEWAY, (now, now), None)
     };
 
+    let _ = PoolRecords::take_wire_cut_builds();
     let _ = PoolRecords::take_carrying_among_scans();
     let mut picked_http = BTreeSet::new();
     for id in 1..=8 {
@@ -261,6 +262,7 @@ fn a_wire_filtered_labelled_frame_in_a_mixed_transport_pool_borrows_precomputed_
         picked_http.extend(pick.targets.as_slice().iter().map(|t| t.id));
     }
     assert_eq!(picked_http, BTreeSet::from(http_gold));
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
     assert_eq!(
         PoolRecords::take_carrying_among_scans(),
         0,
@@ -274,15 +276,17 @@ fn a_wire_filtered_labelled_frame_in_a_mixed_transport_pool_borrows_precomputed_
         picked_grpc.extend(pick.targets.as_slice().iter().map(|t| t.id));
     }
     assert_eq!(picked_grpc, BTreeSet::from(grpc_gold));
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
     assert_eq!(
         PoolRecords::take_carrying_among_scans(),
         0,
         "gRPC wire-filtered labelled decisions must borrow precomputed wire/label cuts"
     );
 
-    // Membership change adds another HTTP gold worker; warm rebuilds wire cuts.
+    // Membership change adds another HTTP gold worker (both wire slices now have 4 workers).
+    // Do NOT call warm_all: a decision beating the async warmer must do zero wire-cut builds.
     let hg2 = add("hg2", "gold", WireModes::HTTP);
-    warm_lists::warm_all(&store, &objects);
+    let _ = PoolRecords::take_wire_cut_builds();
     let _ = PoolRecords::take_carrying_among_scans();
     let mut expanded = BTreeSet::new();
     for id in 19..=30 {
@@ -291,6 +295,22 @@ fn a_wire_filtered_labelled_frame_in_a_mixed_transport_pool_borrows_precomputed_
         expanded.extend(pick.targets.as_slice().iter().map(|t| t.id));
     }
     assert_eq!(expanded, BTreeSet::from([http_gold[0], http_gold[1], hg2]));
+    let mut equal_len_grpc = BTreeSet::new();
+    for id in 31..=42 {
+        let decision = decide_wire(id, WireModes::GRPC);
+        let pick = decision.pick().expect("equal-length gRPC pick");
+        equal_len_grpc.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(
+        equal_len_grpc,
+        BTreeSet::from(grpc_gold),
+        "equal-length gRPC slice must not collide with HTTP slice in wire_cuts"
+    );
+    assert_eq!(
+        PoolRecords::take_wire_cut_builds(),
+        0,
+        "cold narrowed decision after membership change must perform zero wire-cut builds"
+    );
     assert_eq!(PoolRecords::take_carrying_among_scans(), 0);
 
     // Policy change to empty intersection still sheds under binding-labels with zero scans.
@@ -298,12 +318,407 @@ fn a_wire_filtered_labelled_frame_in_a_mixed_transport_pool_borrows_precomputed_
         .apply(held_to("bronze", 2))
         .expect("apply empty-intersection spec");
     warm_lists::warm_all(&store, &objects);
+    let _ = PoolRecords::take_wire_cut_builds();
     let _ = PoolRecords::take_carrying_among_scans();
     assert_eq!(
-        shed_of(&decide_wire(31, WireModes::HTTP)),
+        shed_of(&decide_wire(43, WireModes::HTTP)),
         Some((ShedReason::NoEndpoints, "binding-labels"))
     );
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
     assert_eq!(PoolRecords::take_carrying_among_scans(), 0);
+}
+
+#[test]
+fn host_local_owner_only_and_merged_wire_filtered_labelled_frames_borrow_cuts_and_bitsets_without_scanning(
+) {
+    use crate::{
+        engine::records::PoolRecords, service::controller::warm_lists, store::Reachability,
+        worker_host::reach::Projected,
+    };
+
+    let add = |store: &MemoryStore,
+               objects: &Objects<Members>,
+               name: &str,
+               tier: &str,
+               wire: WireModes,
+               from: Reachability| {
+        let scheme = if wire == WireModes::HTTP {
+            "http"
+        } else {
+            "grpc"
+        };
+        let key = format!("{scheme}://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: wire,
+            reachable_from: from,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            labels: [("tier".to_owned(), tier.to_owned())].into(),
+            ..WorkerFacts::default()
+        };
+        written_ready(store, objects, facts)
+    };
+
+    // Part A: merged projection (`hg0` owned by GATEWAY, rest Reachability::Any).
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let hg0 = add(
+        &store,
+        &objects,
+        "hg0",
+        "gold",
+        WireModes::HTTP,
+        Reachability::Gateway(GATEWAY),
+    );
+    let hg1 = add(
+        &store,
+        &objects,
+        "hg1",
+        "gold",
+        WireModes::HTTP,
+        Reachability::Any,
+    );
+    let gg0 = add(
+        &store,
+        &objects,
+        "gg0",
+        "gold",
+        WireModes::GRPC,
+        Reachability::Any,
+    );
+    let gg1 = add(
+        &store,
+        &objects,
+        "gg1",
+        "gold",
+        WireModes::GRPC,
+        Reachability::Any,
+    );
+    add(
+        &store,
+        &objects,
+        "hs0",
+        "silver",
+        WireModes::HTTP,
+        Reachability::Any,
+    );
+    add(
+        &store,
+        &objects,
+        "gs0",
+        "silver",
+        WireModes::GRPC,
+        Reachability::Any,
+    );
+
+    store
+        .apply(held_to("gold", 1))
+        .expect("apply labelled spec");
+    warm_lists::warm_all(&store, &objects);
+    let now = Instant::now();
+    let decide_for = |store: &MemoryStore,
+                      objects: &Objects<Members>,
+                      gw: GatewayId,
+                      id: u8,
+                      wire: Option<WireModes>| {
+        let mut frame = frame_for(MODEL, id, u64::from(id));
+        if let Some(wire) = wire {
+            frame.constraints = Some(proto::Constraints {
+                wire_modes: u32::from(wire.bits()),
+                ..proto::Constraints::default()
+            });
+        }
+        served(store, objects, frame, gw, (now, now), None)
+    };
+
+    // Verify merged HTTP projection has both zero scans and a cached bitset.
+    {
+        let generation = objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("model gen");
+        let reach = objects.reach(&generation, Role::Single);
+        let world = store.snapshot();
+        let front = world.front();
+        let records = front
+            .members_of(objects.lent(&generation, Role::Single))
+            .records(world.spec(), front.clock());
+        let mask = world.spec().engine().label_masks()[0];
+        let mut hold = None;
+        let Projected::Narrowed(merged, _) =
+            reach.project(GATEWAY, Some(WireModes::HTTP), None, &mut hold)
+        else {
+            panic!("expected merged HTTP projection for GATEWAY");
+        };
+        let mut kept = Vec::new();
+        let _ = PoolRecords::take_carrying_among_scans();
+        let cut = records.carrying_among(mask, Some(merged), &mut kept);
+        assert_eq!(cut.len(), 2);
+        assert_eq!(
+            PoolRecords::take_carrying_among_scans(),
+            0,
+            "merged HTTP projection must borrow precomputed cut without scanning"
+        );
+        assert!(
+            records.bits_of(cut).is_some(),
+            "merged HTTP projection must cache bitset"
+        );
+    }
+
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut whole_picks = BTreeSet::new();
+    for id in 1..=12 {
+        let decision = decide_for(&store, &objects, GATEWAY, id, None);
+        let pick = decision.pick().expect("whole pick");
+        whole_picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(whole_picks, BTreeSet::from([hg0, hg1, gg0, gg1]));
+
+    let mut merged_picks = BTreeSet::new();
+    for id in 13..=20 {
+        let decision = decide_for(&store, &objects, GATEWAY, id, Some(WireModes::HTTP));
+        let pick = decision.pick().expect("merged HTTP pick");
+        merged_picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(merged_picks, BTreeSet::from([hg0, hg1]));
+
+    let mut foreign_picks = BTreeSet::new();
+    for id in 21..=26 {
+        let decision = decide_for(&store, &objects, OTHER, id, Some(WireModes::HTTP));
+        let pick = decision.pick().expect("foreign HTTP pick");
+        foreign_picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(foreign_picks, BTreeSet::from([hg1]));
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "merged and foreign HTTP decisions must scan zero times"
+    );
+
+    // Cold membership change with host-local merged slice and NO warm_all call.
+    let hg2 = add(
+        &store,
+        &objects,
+        "hg2",
+        "gold",
+        WireModes::HTTP,
+        Reachability::Gateway(GATEWAY),
+    );
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut cold_merged = BTreeSet::new();
+    for id in 27..=38 {
+        let decision = decide_for(&store, &objects, GATEWAY, id, Some(WireModes::HTTP));
+        let pick = decision.pick().expect("cold merged HTTP pick");
+        cold_merged.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(cold_merged, BTreeSet::from([hg0, hg1, hg2]));
+    assert_eq!(
+        PoolRecords::take_wire_cut_builds(),
+        0,
+        "cold merged decision after membership change must perform zero wire-cut builds"
+    );
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "cold merged decision after membership change must perform zero scans"
+    );
+
+    // Part B: owner-only projection (GATEWAY owns HTTP+gRPC, Any has only gRPC).
+    let owner_store = Arc::new(MemoryStore::new());
+    let owner_objects = holder(&owner_store);
+    let own_hg = add(
+        &owner_store,
+        &owner_objects,
+        "own-hg",
+        "gold",
+        WireModes::HTTP,
+        Reachability::Gateway(GATEWAY),
+    );
+    add(
+        &owner_store,
+        &owner_objects,
+        "own-hs",
+        "silver",
+        WireModes::HTTP,
+        Reachability::Gateway(GATEWAY),
+    );
+    add(
+        &owner_store,
+        &owner_objects,
+        "own-gg",
+        "gold",
+        WireModes::GRPC,
+        Reachability::Gateway(GATEWAY),
+    );
+    add(
+        &owner_store,
+        &owner_objects,
+        "any-gg",
+        "gold",
+        WireModes::GRPC,
+        Reachability::Any,
+    );
+    owner_store
+        .apply(held_to("gold", 1))
+        .expect("apply owner-only labelled spec");
+    warm_lists::warm_all(&owner_store, &owner_objects);
+
+    {
+        let generation = owner_objects
+            .registry()
+            .model_generation(MODEL)
+            .expect("owner model gen");
+        let reach = owner_objects.reach(&generation, Role::Single);
+        let world = owner_store.snapshot();
+        let front = world.front();
+        let records = front
+            .members_of(owner_objects.lent(&generation, Role::Single))
+            .records(world.spec(), front.clock());
+        let mask = world.spec().engine().label_masks()[0];
+        let mut hold = None;
+        let Projected::Narrowed(owner_only, _) =
+            reach.project(GATEWAY, Some(WireModes::HTTP), None, &mut hold)
+        else {
+            panic!("expected owner-only HTTP projection for GATEWAY");
+        };
+        let mut kept = Vec::new();
+        let _ = PoolRecords::take_carrying_among_scans();
+        let cut = records.carrying_among(mask, Some(owner_only), &mut kept);
+        assert_eq!(cut.len(), 1);
+        assert_eq!(
+            PoolRecords::take_carrying_among_scans(),
+            0,
+            "owner-only HTTP projection must borrow precomputed cut without scanning"
+        );
+        assert!(
+            records.bits_of(cut).is_some(),
+            "owner-only HTTP projection must cache bitset"
+        );
+    }
+
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut owner_picks = BTreeSet::new();
+    for id in 40..=45 {
+        let decision = decide_for(
+            &owner_store,
+            &owner_objects,
+            GATEWAY,
+            id,
+            Some(WireModes::HTTP),
+        );
+        let pick = decision.pick().expect("owner-only HTTP pick");
+        owner_picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(owner_picks, BTreeSet::from([own_hg]));
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "owner-only HTTP decisions must scan zero times"
+    );
+
+    // Part C: shadow copies_world cold membership change.
+    let copy_store = Arc::new(MemoryStore::new());
+    let copy_objects = holder(&copy_store);
+    let shadow_text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=live","tier=trial"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*"},"labels":["tier=live"],"profile":"turns",
+           "shadow":{"percent":100,"labels":["tier=trial"]}}]}"#;
+    let shadow_doc: PolicySpec = serde_json::from_str(shadow_text).expect("shadow spec");
+    copy_store
+        .apply(staged(
+            &shadow_doc,
+            &Controller::served_catalog(StageRegistry::builtin()),
+        ))
+        .expect("apply shadow spec");
+    add(
+        &copy_store,
+        &copy_objects,
+        "live0",
+        "live",
+        WireModes::HTTP,
+        Reachability::Any,
+    );
+    let t0 = add(
+        &copy_store,
+        &copy_objects,
+        "t0",
+        "trial",
+        WireModes::HTTP,
+        Reachability::Gateway(GATEWAY),
+    );
+    let t1 = add(
+        &copy_store,
+        &copy_objects,
+        "t1",
+        "trial",
+        WireModes::HTTP,
+        Reachability::Any,
+    );
+    add(
+        &copy_store,
+        &copy_objects,
+        "tg0",
+        "trial",
+        WireModes::GRPC,
+        Reachability::Any,
+    );
+    // No warm_all called after adding shadow workers: copies_world cuts must be ready before publish.
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut mirror_picks = BTreeSet::new();
+    for id in 50..=57 {
+        let mut frame = frame_for(MODEL, id, u64::from(id));
+        frame.mirror = true;
+        frame.constraints = Some(proto::Constraints {
+            wire_modes: u32::from(WireModes::HTTP.bits()),
+            ..proto::Constraints::default()
+        });
+        let req = Checked::new(frame).expect("mirror frame");
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let mut frames = FrameBuffers::default();
+        let own = Part::default();
+        let loads = Arc::new(LoadSnapshot::default());
+        let decision = copy_store
+            .deciding(|world| {
+                let copies = world.copies_world().expect("copies world");
+                decide(
+                    &copy_store,
+                    copies,
+                    &copy_objects,
+                    &taken,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+            })
+            .expect("mirror decides")
+            .0;
+        let pick = decision.pick().expect("mirror pick");
+        mirror_picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(mirror_picks, BTreeSet::from([t0, t1]));
+    assert_eq!(
+        PoolRecords::take_wire_cut_builds(),
+        0,
+        "cold mirror decision on copies_world must perform zero wire-cut builds"
+    );
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "cold mirror decision on copies_world must perform zero scans"
+    );
 }
 
 #[test]

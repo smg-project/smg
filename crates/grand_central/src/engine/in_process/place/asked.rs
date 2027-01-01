@@ -1012,15 +1012,8 @@ impl<G: Generation> Asked<'_, G> {
             }
             (Ok(pick), WorkerLists::Single(list)) => {
                 let doc = mirror.then(|| engine.in_force());
-                holds(
-                    objects,
-                    link,
-                    request,
-                    *list,
-                    pick,
-                    doc.as_deref().map(|d| &d.spec),
-                )
-                .map(no_item)
+                let spec = doc.as_deref().map(|d| &d.spec);
+                holds(objects, link, request, *list, pick, spec).map(no_item)
             }
             (Ok(pick), WorkerLists::Pair(lists)) => {
                 let pair = pair_holds(objects, link, request, lists, pick);
