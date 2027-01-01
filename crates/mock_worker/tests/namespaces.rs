@@ -10,6 +10,7 @@ use engine_zmq_client::{
     protocol::vllm::{
         lora::LoraRequest,
         multimodal::{MmFeatureSpec, PlaceholderRange},
+        output::{EngineCoreFinishReason, EngineCoreOutput},
         request::{EngineCoreRequest, MmFeaturesPayload},
         sampling::EngineCoreSamplingParams,
     },
@@ -1062,5 +1063,143 @@ async fn overflowing_lora_id_omits_id_while_preserving_adapter_name() -> anyhow:
             assert_eq!(block.lora_id, want_id, "sglang: {name}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_raw_media_rejects_zmq_add_without_touching_cache_or_events() -> anyhow::Result<()>
+{
+    let rank = 4_392;
+    let (_dir, handshake, input, output) = common::ipc_endpoints()?;
+    let cfg = Config {
+        realistic: true,
+        engine: params(),
+        ..Config::default()
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the rank serves until the test drops its handles"
+    )]
+    let _rank = tokio::spawn(zmq::serve(Arc::new(cfg), handshake.clone(), rank));
+    let client =
+        EngineCoreClient::new(connect_handshake(&handshake, 1, &input, &output, BOUND).await?);
+    let add =
+        |id: &str, prompt: &[u32], mm_features: Option<MmFeaturesPayload>| EngineCoreRequest {
+            request_id: id.to_string(),
+            data_parallel_rank: Some(rank),
+            prompt_token_ids: Some(prompt.to_vec()),
+            mm_features,
+            sampling_params: Some(EngineCoreSamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    let collect = |request: EngineCoreRequest| {
+        let client = &client;
+        async move {
+            let mut stream = client.submit(request).await?;
+            let mut outputs: Vec<EngineCoreOutput> = Vec::new();
+            loop {
+                let output = timeout(BOUND, stream.next())
+                    .await?
+                    .context("the rank sent no terminal output")??;
+                let done = output.finished();
+                outputs.push(output);
+                if done {
+                    return anyhow::Ok(outputs);
+                }
+            }
+        }
+    };
+    to_its_end(&client, add("first", &[92], None)).await?;
+    let engine = fleet_engines()
+        .into_iter()
+        .find(|engine| engine.name() == format!("zmq:{rank}"))
+        .context("the rank's engine")?;
+
+    let raw_item = |id: &str, offset: u64, length: Option<u64>| {
+        let mut position = vec![(Value::from("offset"), Value::from(offset))];
+        if let Some(length) = length {
+            position.push((Value::from("length"), Value::from(length)));
+        }
+        Value::Map(vec![
+            (
+                Value::from("data"),
+                Value::Map(vec![(Value::from("extra"), Value::Boolean(true))]),
+            ),
+            (Value::from("modality"), Value::from("image")),
+            (Value::from("identifier"), Value::from(id)),
+            (Value::from("mm_position"), Value::Map(position)),
+        ])
+    };
+    let prompt: Vec<u32> = (1..=10).collect();
+    let part_a = partition(None, None, &[("img-a", 2, 4)]);
+    let valid_a = MmFeaturesPayload::Raw(Value::Array(vec![raw_item("img-a", 2, Some(4))]));
+
+    let warm = collect(add("warm-a", &prompt, Some(valid_a.clone()))).await?;
+    assert!(warm.iter().all(|o| o.error.is_none()), "{warm:?}");
+    assert_eq!(truth(&engine, &prompt, &part_a), 8);
+    assert_eq!(truth(&engine, &prompt, &Partition::default()), 0);
+    let load_before = engine.load();
+    assert_eq!(load_before.num_cached_blocks, 2);
+    assert_eq!(load_before.num_kv_batches, 1);
+    assert_eq!(load_before.cache_hit_rate, 0.0);
+    let batches_before = batches(&engine).await?;
+
+    let mixed_ab = MmFeaturesPayload::Raw(Value::Array(vec![
+        raw_item("img-a", 2, Some(4)),
+        raw_item("img-b", 6, None),
+    ]));
+    let fresh_prompt: Vec<u32> = (101..=110).collect();
+    let non_array_prompt: Vec<u32> = (201..=210).collect();
+    let bad_cases = [
+        ("mixed-same", prompt.as_slice(), mixed_ab.clone(), "length"),
+        ("mixed-fresh", fresh_prompt.as_slice(), mixed_ab, "length"),
+        (
+            "non-array",
+            non_array_prompt.as_slice(),
+            MmFeaturesPayload::Raw(Value::Map(vec![(
+                Value::from("identifier"),
+                Value::from("img-a"),
+            )])),
+            "array",
+        ),
+    ];
+    for (id, bad_prompt, payload, needle) in bad_cases {
+        let outputs = collect(add(id, bad_prompt, Some(payload))).await?;
+        assert_eq!(outputs.len(), 1, "{id}: {outputs:?}");
+        let out = &outputs[0];
+        assert!(out.new_token_ids.is_empty(), "{id}: {out:?}");
+        assert_eq!(
+            out.finish_reason,
+            Some(EngineCoreFinishReason::Error),
+            "{id}: {out:?}"
+        );
+        assert!(out.prefill_stats.is_none(), "{id}: {out:?}");
+        assert!(out.events.is_none(), "{id}: {out:?}");
+        let err = out.error.as_deref().context("missing RequestError")?;
+        assert_eq!(err.code(), "validation_error", "{id}: {err:?}");
+        assert!(err.message().contains(needle), "{id}: {err:?}");
+    }
+
+    let load_after = engine.load();
+    assert_eq!(load_after.cache_hit_rate, 0.0);
+    assert_eq!(load_after.num_cached_blocks, 2);
+    assert_eq!(load_after.num_kv_batches, 1);
+    assert_eq!(batches(&engine).await?, batches_before);
+    assert_eq!(truth(&engine, &prompt, &part_a), 8);
+    assert_eq!(truth(&engine, &fresh_prompt, &part_a), 0);
+    assert_eq!(truth(&engine, &non_array_prompt, &Partition::default()), 0);
+
+    let follow = collect(add("hit-a", &prompt, Some(valid_a))).await?;
+    assert!(follow.iter().all(|o| o.error.is_none()), "{follow:?}");
+    assert_eq!(
+        follow[0]
+            .prefill_stats
+            .as_ref()
+            .map(|stats| stats.num_cached_tokens),
+        Some(8)
+    );
     Ok(())
 }

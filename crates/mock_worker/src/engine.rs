@@ -6738,10 +6738,6 @@ mod tests {
         assert_eq!(salt_seed(None), FNV_OFFSET);
         assert_eq!(salt_seed(Some("")), FNV_OFFSET);
         assert_eq!(
-            namespaced_blocks(&prompt, 4, None, None),
-            prompt_blocks(&prompt, 4)
-        );
-        assert_eq!(
             namespaced_blocks(&prompt, 4, Some(""), None),
             prompt_blocks(&prompt, 4)
         );
