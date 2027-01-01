@@ -898,7 +898,10 @@ async fn publication_after_interrupted_expiry_restate_repairs_stale_latch() {
     }));
     look::at_the_look(|| {});
     assert!(unwound.is_err());
-    assert!(lim_a.turn_stands(FIRST, 0), "adm-a's room came back");
+    assert!(
+        lim_a.turn_stands(Part::default(), FIRST, 0, false),
+        "adm-a's room came back"
+    );
     assert!(!lim_a.open(), "the unwind skipped the latch of adm-a");
     assert!(
         admitted.kept.lock().latch_all,

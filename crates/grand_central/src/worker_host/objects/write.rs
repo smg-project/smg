@@ -2,7 +2,7 @@
 //! member, and a lease is filed on a member alone, the moment a decision picks the worker off the
 //! registry.
 
-use std::{sync::atomic::Ordering::Release, time::Instant};
+use std::time::Instant;
 
 use smg_worker::registry::{Generation, WorkerId as ObjectId};
 
@@ -209,16 +209,15 @@ impl<G: Generation> Objects<G> {
         } else {
             OldLife::Ends
         };
-        if next_life {
-            self.leaving.fetch_add(1, Release);
-        }
+        let _leaving = match change {
+            MembershipChange::Replaced { old, .. } => Some(self.leave(store, &[old])),
+            _ => None,
+        };
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
             self.put(row, built, old);
         }
-        if next_life {
-            self.leaving.fetch_sub(1, Release);
-        }
+        drop(_leaving);
         if !told {
             return None;
         }
@@ -250,7 +249,7 @@ impl<G: Generation> Objects<G> {
         let change = MembershipChange::Removed { id };
         let told = || store.follow_objects(change, None, seen, Some(before), term, leads);
         let behind = || self.end(id);
-        leave_whole(store, &self.leaving, id, told, behind).then_some(change)
+        leave_whole(store, self, id, told, behind).then_some(change)
     }
 
     #[cfg(feature = "controller")]
