@@ -257,18 +257,33 @@ fn compile_expression(
     }
 }
 
+fn write_value_set(
+    f: &mut fmt::Formatter<'_>,
+    key: &str,
+    operator: &str,
+    values: &BTreeSet<String>,
+) -> fmt::Result {
+    write!(f, "{key} {operator} (")?;
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            f.write_str(",")?;
+        }
+        f.write_str(value)?;
+    }
+    f.write_str(")")
+}
+
 impl fmt::Display for LabelSelectorMatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let set = |values: &BTreeSet<String>| values.iter().cloned().collect::<Vec<_>>().join(",");
         for (index, requirement) in self.requirements.iter().enumerate() {
             if index > 0 {
                 f.write_str(",")?;
             }
             match requirement {
                 Requirement::Equals(key, value) => write!(f, "{key}={value}")?,
-                Requirement::In(key, values) => write!(f, "{key} in ({})", set(values))?,
-                Requirement::NotIn(key, values) => write!(f, "{key} notin ({})", set(values))?,
-                Requirement::Exists(key) => write!(f, "{key}")?,
+                Requirement::In(key, values) => write_value_set(f, key, "in", values)?,
+                Requirement::NotIn(key, values) => write_value_set(f, key, "notin", values)?,
+                Requirement::Exists(key) => f.write_str(key)?,
                 Requirement::DoesNotExist(key) => write!(f, "!{key}")?,
             }
         }

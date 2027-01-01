@@ -330,3 +330,79 @@ fn invalid_kubernetes_label_keys_and_values_are_rejected() {
             .unwrap();
     assert!(expr_empty_val.matches(&labels(&[("app", "")])));
 }
+
+#[test]
+fn display_formats_every_requirement_variant_across_empty_single_and_multi_value_sets() {
+    use std::fmt::Write as _;
+
+    let cases = [
+        (
+            LabelSelectorMatcher {
+                requirements: Vec::new(),
+            },
+            "",
+        ),
+        (matcher(&[("app", "vllm")], Vec::new()), "app=vllm"),
+        (matcher(&[("app", "")], Vec::new()), "app="),
+        (
+            LabelSelectorMatcher {
+                requirements: vec![Requirement::In("env".into(), BTreeSet::new())],
+            },
+            "env in ()",
+        ),
+        (
+            matcher(&[], vec![expression("env", "In", Some(&["prod"]))]),
+            "env in (prod)",
+        ),
+        (
+            matcher(
+                &[],
+                vec![expression("env", "In", Some(&["stage", "dev", "prod"]))],
+            ),
+            "env in (dev,prod,stage)",
+        ),
+        (
+            LabelSelectorMatcher {
+                requirements: vec![Requirement::NotIn("zone".into(), BTreeSet::new())],
+            },
+            "zone notin ()",
+        ),
+        (
+            matcher(&[], vec![expression("zone", "NotIn", Some(&["a"]))]),
+            "zone notin (a)",
+        ),
+        (
+            matcher(
+                &[],
+                vec![expression("zone", "NotIn", Some(&["c", "a", "b"]))],
+            ),
+            "zone notin (a,b,c)",
+        ),
+        (matcher(&[], vec![expression("gpu", "Exists", None)]), "gpu"),
+        (
+            matcher(&[], vec![expression("draining", "DoesNotExist", None)]),
+            "!draining",
+        ),
+        (
+            matcher(
+                &[("b", "2"), ("a", "1")],
+                vec![
+                    expression("env", "In", Some(&["prod", "canary", "alpha"])),
+                    expression("zone", "NotIn", Some(&["z", "x", "y"])),
+                    expression("gpu", "Exists", None),
+                    expression("draining", "DoesNotExist", None),
+                ],
+            ),
+            "a=1,b=2,env in (alpha,canary,prod),zone notin (x,y,z),gpu,!draining",
+        ),
+    ];
+
+    let mut buf = String::with_capacity(256);
+    for (selector_matcher, expected) in cases {
+        buf.clear();
+        write!(buf, "{selector_matcher}").expect("writing to String is infallible");
+        assert_eq!(buf, expected);
+        assert_eq!(selector_matcher.to_string(), expected);
+    }
+    assert_eq!(buf.capacity(), 256);
+}
