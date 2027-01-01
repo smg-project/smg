@@ -2422,6 +2422,7 @@ fn serve_listeners(
     data_mode: ListenerServeMode,
     admin_mode: ListenerServeMode,
     router_config: &RouterConfig,
+    bypassed: bool,
 ) -> Result<(Serving, Serving), Box<dyn std::error::Error>> {
     let BoundListeners {
         addr,
@@ -2456,12 +2457,11 @@ fn serve_listeners(
         );
     }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
-    if let Some(admission_limit) =
-        admission_limit.filter(|limit| max_connections > 0 && max_connections < *limit)
-    {
+    if max_connections > 0 && (bypassed || admission_limit.is_some_and(|l| max_connections < l)) {
         warn!(
             max_connections,
-            admission_limit,
+            admission_limit = (!bypassed).then_some(admission_limit).flatten(),
+            scheduler_bypass = bypassed,
             "The connection limit is below the admission limit: clients on HTTP/1, one request \
              per connection, are refused at the listener (a closed connection, no response) \
              before admission can queue or answer them"
@@ -3248,12 +3248,14 @@ async fn startup_with_inner(
         .await
     });
 
+    let limiter = &app_context.rate_limiter;
     let (data_serving, admin_serving) = serve_listeners(
         listeners,
         apps,
         data_mode,
         admin_mode,
         &config.router_config,
+        limiter.as_ref().is_some_and(|b| b.is_bypassed()),
     )?;
     let (server_result, admin_result) = serve_until_drained(
         data_serving,

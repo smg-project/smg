@@ -8,6 +8,18 @@ fn remove_on(medium: &str, hashes: &[i64]) -> Value {
     with(remove(hashes), "medium", json!(medium))
 }
 
+fn nameless_on(medium: &str, hashes: &[i64], parent: Option<i64>, tokens: &[u32]) -> Value {
+    with(
+        with(
+            store_on(medium, hashes, parent, tokens),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    )
+}
+
 #[test]
 fn vllm_root_salt_on_device_propagates_to_spilled_host_child_and_survives_device_eviction() {
     let (batches, _) = normalize_all(vec![one(vec![
@@ -185,54 +197,35 @@ fn cross_tier_parent_never_leaks_across_ranks() {
 
 #[test]
 fn nameless_non_main_child_on_host_resolves_parent_across_tiers() {
-    let nameless = |medium: &str, hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
-        with(
-            with(
-                store_on(medium, hashes, parent, tokens),
-                "group_idx",
-                Value::Null,
-            ),
-            "kv_cache_spec_kind",
-            json!("sliding_window"),
-        )
-    };
     let (batches, _) = normalize_all(vec![one(vec![
-        // Establish main group so nameless sliding_window stores take `!track_copies`.
         store_on("GPU", &[80], None, &[1, 2, 3, 4]),
-        // Seed a stale nameless namespace on Host for hash 81.
         with(
-            nameless("CPU", &[81], None, &[5, 6, 7, 8]),
+            nameless_on("CPU", &[81], None, &[5, 6, 7, 8]),
             "cache_salt",
             json!("stale-salt"),
         ),
-        // Re-store hash 81 on Host with unsalted Device parent 80: parent is resolved cross-tier,
-        // so the stale nameless namespace on Host must be cleared rather than preserved.
-        nameless("CPU", &[81], Some(80), &[5, 6, 7, 8]),
-        nameless("CPU", &[82], Some(81), &[9, 10, 11, 12]),
-        // Nameless parent on Device carrying a salt must propagate to Host nameless child and
-        // replace (not merge with) a stale Host nameless lora_name.
+        nameless_on("CPU", &[81], Some(80), &[5, 6, 7, 8]),
+        nameless_on("CPU", &[82], Some(81), &[9, 10, 11, 12]),
         with(
-            nameless("GPU", &[90], None, &[1, 2, 3, 4]),
+            nameless_on("GPU", &[90], None, &[1, 2, 3, 4]),
             "cache_salt",
             json!("nameless-dev"),
         ),
         with(
-            nameless("CPU", &[91], None, &[5, 6, 7, 8]),
+            nameless_on("CPU", &[91], None, &[5, 6, 7, 8]),
             "lora_name",
             json!("stale-on-91"),
         ),
-        nameless("CPU", &[91], Some(90), &[5, 6, 7, 8]),
-        nameless("CPU", &[92], Some(91), &[9, 10, 11, 12]),
-        // Evicting Device parent 80 before re-storing Host nameless 83 makes parent_unresolved
-        // true, so the stale Host nameless salt on 83 is preserved.
+        nameless_on("CPU", &[91], Some(90), &[5, 6, 7, 8]),
+        nameless_on("CPU", &[92], Some(91), &[9, 10, 11, 12]),
         with(
-            nameless("CPU", &[83], None, &[5, 6, 7, 8]),
+            nameless_on("CPU", &[83], None, &[5, 6, 7, 8]),
             "cache_salt",
             json!("keep-when-evicted"),
         ),
         remove_on("GPU", &[80]),
-        nameless("CPU", &[83], Some(80), &[5, 6, 7, 8]),
-        nameless("CPU", &[84], Some(83), &[9, 10, 11, 12]),
+        nameless_on("CPU", &[83], Some(80), &[5, 6, 7, 8]),
+        nameless_on("CPU", &[84], Some(83), &[9, 10, 11, 12]),
     ])]);
     let events = &batches[0].events;
     assert_eq!(
@@ -503,23 +496,12 @@ fn verify_hashes_resolves_parent_digest_across_tiers_on_live_gap_and_nameless_pa
     );
 
     // 3) Nameless digest cross-tier: Device nameless parent -> Host nameless child verifies.
-    let nameless = |medium: &str, hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
-        with(
-            with(
-                store_on(medium, hashes, parent, tokens),
-                "group_idx",
-                Value::Null,
-            ),
-            "kv_cache_spec_kind",
-            json!("sliding_window"),
-        )
-    };
     let nl = sglang_chain(&[31, 32, 33, 34, 35, 36, 37, 38], 4, None);
     let _ = normalize(
         &mut sgl,
         one(vec![
-            nameless("GPU", &[nl[0].1], None, &[31, 32, 33, 34]),
-            nameless("CPU", &[nl[1].1], Some(nl[0].1), &[35, 36, 37, 38]),
+            nameless_on("GPU", &[nl[0].1], None, &[31, 32, 33, 34]),
+            nameless_on("CPU", &[nl[1].1], Some(nl[0].1), &[35, 36, 37, 38]),
         ]),
         6,
         &mut event_id,
@@ -559,20 +541,8 @@ fn verify_hashes_resolves_parent_digest_across_tiers_on_live_gap_and_nameless_pa
 
 #[test]
 fn gap_parent_on_device_resolves_nameless_child_on_host_without_merging_stale_lora() {
-    let nameless = |medium: &str, hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
-        with(
-            with(
-                store_on(medium, hashes, parent, tokens),
-                "group_idx",
-                Value::Null,
-            ),
-            "kv_cache_spec_kind",
-            json!("sliding_window"),
-        )
-    };
     let mut normalizer = Normalizer::new();
     let mut event_id = 0;
-    // Batch seq 0: main block 100 on Device with gap-salt.
     let _ = normalize(
         &mut normalizer,
         one(vec![with(
@@ -583,19 +553,18 @@ fn gap_parent_on_device_resolves_nameless_child_on_host_without_merging_stale_lo
         0,
         &mut event_id,
     );
-    // Sequence gap clears physical copies and moves hash 100 into Device.gap_namespaces.
     normalizer.clear_gap_blocks(Some(0));
     let after_gap = normalize(
         &mut normalizer,
         one(vec![
             store_on("GPU", &[200], None, &[1, 2, 3, 4]),
             with(
-                nameless("CPU", &[101], None, &[5, 6, 7, 8]),
+                nameless_on("CPU", &[101], None, &[5, 6, 7, 8]),
                 "lora_name",
                 json!("stale-lora"),
             ),
-            nameless("CPU", &[101], Some(100), &[5, 6, 7, 8]),
-            nameless("CPU", &[102], Some(101), &[9, 10, 11, 12]),
+            nameless_on("CPU", &[101], Some(100), &[5, 6, 7, 8]),
+            nameless_on("CPU", &[102], Some(101), &[9, 10, 11, 12]),
         ]),
         5,
         &mut event_id,
@@ -605,5 +574,395 @@ fn gap_parent_on_device_resolves_nameless_child_on_host_without_merging_stale_lo
     assert_eq!(
         grandchild.lora_name, None,
         "resolved Device gap_namespaces parent must replace stale Host nameless lora_name"
+    );
+}
+
+#[test]
+fn unresolved_live_copy_falls_through_to_gap_metadata_until_resolved_or_evicted() {
+    use crate::engine_hash::{vllm_block, vllm_event_int, VllmExtraKey};
+
+    let d_a = vllm_block(
+        None,
+        &[1, 2, 3, 4],
+        Some(&[VllmExtraKey::CacheSalt("salt-a".to_string())]),
+    );
+    let d_b = vllm_block(Some(&d_a), &[5, 6, 7, 8], None);
+    let d_c = vllm_block(Some(&d_b), &[9, 10, 11, 12], None);
+    let d_d = vllm_block(Some(&d_b), &[13, 14, 15, 16], None);
+    let (a, b, c, d) = (
+        vllm_event_int(&d_a),
+        vllm_event_int(&d_b),
+        vllm_event_int(&d_c),
+        vllm_event_int(&d_d),
+    );
+
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
+    let mut event_id = 0;
+    let _ = normalize(
+        &mut normalizer,
+        one(vec![
+            with(
+                store_on("GPU", &[a], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["salt-a"]]),
+            ),
+            store_on("GPU", &[b], Some(a), &[5, 6, 7, 8]),
+            remove_on("GPU", &[a]),
+        ]),
+        0,
+        &mut event_id,
+    );
+    normalizer.clear_gap_blocks(Some(0));
+
+    let post_gap = normalize(
+        &mut normalizer,
+        one(vec![
+            store_on("CPU", &[b], Some(a), &[5, 6, 7, 8]),
+            store_on("GPU", &[c], Some(b), &[9, 10, 11, 12]),
+            store_on("CPU", &[d], Some(b), &[13, 14, 15, 16]),
+        ]),
+        5,
+        &mut event_id,
+    );
+    assert_eq!(stored(&post_gap.events[0]).cache_salt, None);
+    assert_eq!(
+        stored(&post_gap.events[1]).cache_salt.as_deref(),
+        Some("salt-a"),
+        "unresolved CPU replay of B must not mask GPU.gap_namespaces[B] for GPU child C"
+    );
+    assert_eq!(
+        stored(&post_gap.events[2]).cache_salt.as_deref(),
+        Some("salt-a"),
+        "unresolved CPU copy of B must also fall through to GPU.gap_namespaces[B] for CPU child D"
+    );
+    assert_eq!(
+        (
+            normalizer.counts().hash_checked,
+            normalizer.counts().hash_mismatch,
+            normalizer.counts().hash_unverifiable
+        ),
+        (4, 0, 1)
+    );
+
+    // Re-storing B on CPU as a known-unsalted root clears unresolved_copies[B], making CPU
+    // authoritative unsalted for subsequent CPU children.
+    let resolved = normalize(
+        &mut normalizer,
+        one(vec![
+            store_on("CPU", &[b], None, &[5, 6, 7, 8]),
+            store_on("CPU", &[9001], Some(b), &[17, 18, 19, 20]),
+        ]),
+        6,
+        &mut event_id,
+    );
+    assert_eq!(stored(&resolved.events[1]).cache_salt, None);
+
+    // Evicting an unresolved copy must clear unresolved_copies so a later known-unsalted store
+    // starts resolved; also verify an unresolved copy alone does not mark a child resolved.
+    let mut n2 = Normalizer::new();
+    let mut eid = 0;
+    let _ = normalize(
+        &mut n2,
+        one(vec![
+            with(
+                store_on("GPU", &[500], None, &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("gap-500"),
+            ),
+            with(
+                store_on("GPU", &[511], None, &[5, 6, 7, 8]),
+                "cache_salt",
+                json!("gap-511"),
+            ),
+        ]),
+        0,
+        &mut eid,
+    );
+    n2.clear_gap_blocks(Some(0));
+    let b_evict = normalize(
+        &mut n2,
+        one(vec![
+            store_on("CPU", &[500], Some(999_999), &[1, 2, 3, 4]),
+            remove_on("CPU", &[500]),
+            store_on("CPU", &[500], None, &[1, 2, 3, 4]),
+            store_on("CPU", &[501], Some(500), &[5, 6, 7, 8]),
+            store_on("CPU", &[510], Some(999_999), &[1, 2, 3, 4]),
+            store_on("CPU", &[511], Some(510), &[5, 6, 7, 8]),
+            store_on("GPU", &[512], Some(511), &[9, 10, 11, 12]),
+        ]),
+        5,
+        &mut eid,
+    );
+    assert_eq!(stored(&b_evict.events[3]).cache_salt, None);
+    assert_eq!(
+        stored(&b_evict.events[6]).cache_salt.as_deref(),
+        Some("gap-511"),
+        "child of an unresolved copy stays unresolved and falls through to GPU.gap_namespaces"
+    );
+}
+
+#[test]
+fn unresolved_partial_lora_copy_falls_through_to_gap_and_preserves_partial_without_gap() {
+    let mut normalizer = Normalizer::new();
+    let mut event_id = 0;
+
+    let _ = normalize(
+        &mut normalizer,
+        one(vec![
+            with(
+                with(
+                    store_on("GPU", &[600], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "extra_keys",
+                json!([["adapter", "salt-1"]]),
+            ),
+            with(
+                with(
+                    store_on("GPU", &[601], Some(600), &[5, 6, 7, 8]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "extra_keys",
+                json!([["adapter"]]),
+            ),
+            remove_on("GPU", &[600]),
+            with(
+                with(
+                    store_on("GPU", &[610], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("salt-1"),
+            ),
+        ]),
+        0,
+        &mut event_id,
+    );
+    normalizer.clear_gap_blocks(Some(0));
+
+    let post_gap = normalize(
+        &mut normalizer,
+        one(vec![
+            with(
+                with(
+                    store_on("CPU", &[601], Some(600), &[5, 6, 7, 8]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "extra_keys",
+                json!([["adapter"]]),
+            ),
+            store_on("GPU", &[602], Some(601), &[9, 10, 11, 12]),
+            with(
+                store_on("CPU", &[610], Some(999_999), &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("salt-1"),
+            ),
+            store_on("GPU", &[611], Some(610), &[5, 6, 7, 8]),
+            with(
+                store_on("CPU", &[620], Some(999_999), &[1, 2, 3, 4]),
+                "lora_name",
+                json!("adapter-only"),
+            ),
+            store_on("GPU", &[621], Some(620), &[5, 6, 7, 8]),
+            // Complete explicit (lora, salt) re-store resolves CPU copy and beats gap_namespaces.
+            with(
+                with(
+                    store_on("CPU", &[601], Some(600), &[5, 6, 7, 8]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("salt-2"),
+            ),
+            store_on("GPU", &[603], Some(601), &[13, 14, 15, 16]),
+            // Unresolved partial replay onto an existing live CPU copy preserves its known salt.
+            with(
+                store_on("CPU", &[601], Some(600), &[5, 6, 7, 8]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            store_on("CPU", &[604], Some(601), &[17, 18, 19, 20]),
+        ]),
+        5,
+        &mut event_id,
+    );
+    let gpu_c = stored(&post_gap.events[1]);
+    assert_eq!(gpu_c.lora_name.as_deref(), Some("adapter"));
+    assert_eq!(gpu_c.cache_salt.as_deref(), Some("salt-1"));
+
+    let salt_only_child = stored(&post_gap.events[3]);
+    assert_eq!(salt_only_child.lora_name.as_deref(), Some("adapter"));
+    assert_eq!(salt_only_child.cache_salt.as_deref(), Some("salt-1"));
+
+    let no_gap_child = stored(&post_gap.events[5]);
+    assert_eq!(no_gap_child.lora_name.as_deref(), Some("adapter-only"));
+    assert_eq!(no_gap_child.cache_salt, None);
+
+    let resolved_child = stored(&post_gap.events[7]);
+    assert_eq!(resolved_child.lora_name.as_deref(), Some("adapter"));
+    assert_eq!(resolved_child.cache_salt.as_deref(), Some("salt-2"));
+
+    let merged_live_child = stored(&post_gap.events[9]);
+    assert_eq!(merged_live_child.lora_name.as_deref(), Some("adapter"));
+    assert_eq!(merged_live_child.cache_salt.as_deref(), Some("salt-2"));
+}
+
+#[test]
+fn inferred_replay_preserves_disambiguated_lora_and_salt_but_replaces_mismatched_stale_entries() {
+    let (batches, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[300], None, &[1, 2, 3, 4]),
+            "extra_keys",
+            json!([["adapter", "tenant"]]),
+        ),
+        with(
+            with(
+                nameless_on("CPU", &[301], Some(300), &[5, 6, 7, 8]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            "cache_salt",
+            json!("tenant"),
+        ),
+        nameless_on("CPU", &[301], Some(300), &[5, 6, 7, 8]),
+        nameless_on("CPU", &[302], Some(301), &[9, 10, 11, 12]),
+        // Negative cases: wrong cache_salt or wrong lora_name must NOT be preserved.
+        with(
+            with(
+                nameless_on("CPU", &[311], Some(300), &[5, 6, 7, 8]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            "cache_salt",
+            json!("wrong-tenant"),
+        ),
+        nameless_on("CPU", &[311], Some(300), &[5, 6, 7, 8]),
+        nameless_on("CPU", &[312], Some(311), &[9, 10, 11, 12]),
+        with(
+            with(
+                nameless_on("CPU", &[321], Some(300), &[5, 6, 7, 8]),
+                "lora_name",
+                json!("other-adapter"),
+            ),
+            "cache_salt",
+            json!("tenant"),
+        ),
+        nameless_on("CPU", &[321], Some(300), &[5, 6, 7, 8]),
+        nameless_on("CPU", &[322], Some(321), &[9, 10, 11, 12]),
+        // Live track_copies replay also preserves confirmed (lora_name, cache_salt).
+        with(
+            with(
+                store_on("CPU", &[331], Some(300), &[5, 6, 7, 8]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            "cache_salt",
+            json!("tenant"),
+        ),
+        store_on("CPU", &[331], Some(300), &[5, 6, 7, 8]),
+        store_on("CPU", &[332], Some(331), &[9, 10, 11, 12]),
+    ])]);
+    let events = &batches[0].events;
+    let preserved = stored(&events[3]);
+    assert_eq!(preserved.lora_name.as_deref(), Some("adapter"));
+    assert_eq!(preserved.cache_salt.as_deref(), Some("tenant"));
+
+    let wrong_salt = stored(&events[6]);
+    assert_eq!(wrong_salt.lora_name, None);
+    assert_eq!(wrong_salt.cache_salt.as_deref(), Some("adapter"));
+
+    let wrong_lora = stored(&events[9]);
+    assert_eq!(wrong_lora.lora_name, None);
+    assert_eq!(wrong_lora.cache_salt.as_deref(), Some("adapter"));
+
+    let live_preserved = stored(&events[12]);
+    assert_eq!(live_preserved.lora_name.as_deref(), Some("adapter"));
+    assert_eq!(live_preserved.cache_salt.as_deref(), Some("tenant"));
+}
+
+#[test]
+fn parent_digest_skips_same_tier_missing_digest_and_prefers_matching_then_same_tier_digest() {
+    use crate::engine_hash::{sglang_chain, sglang_event_int, sglang_page, sglang_salt_seed};
+
+    // 1) Same-tier live copy without digest falls back to another tier's valid digest.
+    let chain = sglang_chain(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 4, None);
+    let (r, p, c) = (chain[0].1, chain[1].1, chain[2].1);
+    let mut sgl = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    let _ = normalize(
+        &mut sgl,
+        one(vec![
+            store_on("GPU", &[r], None, &[1, 2, 3, 4]),
+            remove_on("GPU", &[r]),
+            store_on("CPU", &[p], Some(r), &[5, 6, 7, 8]),
+            store_on("GPU", &[r], None, &[1, 2, 3, 4]),
+            store_on("GPU", &[p], Some(r), &[5, 6, 7, 8]),
+            store_on("CPU", &[c], Some(p), &[9, 10, 11, 12]),
+        ]),
+        0,
+        &mut event_id,
+    );
+    assert_eq!(
+        (
+            sgl.counts().hash_checked,
+            sgl.counts().hash_mismatch,
+            sgl.counts().hash_unverifiable
+        ),
+        (4, 0, 1)
+    );
+
+    // 2) Cross-tier tie-break prefers hash-matching digest (CPU) over mismatched lower tier (GPU).
+    let seed = sglang_salt_seed("tenant-m");
+    let salted = sglang_chain(&[41, 42, 43, 44, 45, 46, 47, 48], 4, Some(&seed));
+    let (h0, h1) = (salted[0].1, salted[1].1);
+    let mut tie = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut tid = 0;
+    let _ = normalize(
+        &mut tie,
+        one(vec![
+            with(
+                store_on("CPU", &[h0], None, &[41, 42, 43, 44]),
+                "cache_salt",
+                json!("tenant-m"),
+            ),
+            store_on("GPU", &[h0], None, &[99, 99, 99, 99]),
+            store_on("DISK", &[h1], Some(h0), &[45, 46, 47, 48]),
+        ]),
+        0,
+        &mut tid,
+    );
+    assert_eq!(
+        (
+            tie.counts().hash_checked,
+            tie.counts().hash_mismatch,
+            tie.counts().hash_unverifiable
+        ),
+        (3, 1, 0)
+    );
+
+    // 3) Same-tier digest preference breaks ties when both tiers hold mismatched digests.
+    let d_cpu = sglang_page(None, &[5, 6, 7, 8]);
+    let child_from_cpu = sglang_event_int(&sglang_page(Some(&d_cpu), &[9, 10, 11, 12]));
+    let _ = normalize(
+        &mut tie,
+        one(vec![
+            store_on("GPU", &[777], None, &[1, 2, 3, 4]),
+            store_on("CPU", &[777], None, &[5, 6, 7, 8]),
+            store_on("CPU", &[child_from_cpu], Some(777), &[9, 10, 11, 12]),
+        ]),
+        1,
+        &mut tid,
+    );
+    assert_eq!(
+        (
+            tie.counts().hash_checked,
+            tie.counts().hash_mismatch,
+            tie.counts().hash_unverifiable
+        ),
+        (6, 3, 0)
     );
 }
