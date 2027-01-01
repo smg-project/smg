@@ -12,7 +12,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
-    running_window::effective_label_window,
+    running_window::{effective_label_window, ReportedWindow},
 };
 use crate::{
     connection::{
@@ -493,13 +493,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
         let redacted_url = self.spec.redacted_url();
-        let (running_window, running_window_u64) =
+        let label_window =
             effective_label_window(&self.spec, &self.discovered_labels, &redacted_url);
         let mut metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
-            running_window,
-            running_window_u64,
+            running_window: label_window.fixed,
+            running_window_u64: label_window.fixed_u64,
             peer_prefix: PeerPrefix::of(&self.spec),
             media_ref_schemes: MediaRefSchemes::of(&self.spec),
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
@@ -613,7 +613,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
             liveness_retired: Arc::new(AtomicBool::new(false)),
-            reported_window: Default::default(),
+            reported_window: ReportedWindow::new(label_window.seeded_reported),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
             http_client,

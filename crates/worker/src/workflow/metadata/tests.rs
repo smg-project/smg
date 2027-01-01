@@ -1040,7 +1040,9 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
 #[tokio::test]
 async fn multi_frontend_vllm_records_local_dp_size_without_overwriting_dp_size() {
     use crate::{
-        identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerLoadResponse,
+        identity::basic::Worker,
+        test_support::BasicWorkerBuilder,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
 
     let fetch = |loads: Option<WorkerLoadResponse>| async move {
@@ -1098,7 +1100,7 @@ async fn multi_frontend_vllm_records_local_dp_size_without_overwriting_dp_size()
     }))
     .await;
     assert_eq!(label(&four_of_four, "dp_size"), Some("4"));
-    assert_eq!(label(&four_of_four, "dp_size_local"), None);
+    assert_eq!(label(&four_of_four, "dp_size_local"), Some("4"));
     let worker_4 = BasicWorkerBuilder::new(GRPC_URL)
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::Vllm)
@@ -1115,29 +1117,53 @@ async fn multi_frontend_vllm_records_local_dp_size_without_overwriting_dp_size()
     .await;
     assert_eq!(label(&unverified, "dp_size"), Some("4"));
     assert_eq!(label(&unverified, "dp_size_local"), None);
+    let worker_unverified = BasicWorkerBuilder::new(GRPC_URL)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .labels(unverified.clone())
+        .discovered_labels(unverified)
+        .build();
+    assert_eq!(worker_unverified.max_running_requests(), Some(64));
+    worker_unverified.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: (0..2)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(worker_unverified.max_running_requests(), Some(128));
 
     let unimplemented = fetch(None).await;
     assert_eq!(label(&unimplemented, "dp_size"), Some("4"));
     assert_eq!(label(&unimplemented, "dp_size_local"), None);
 }
 
-#[tokio::test]
-async fn strict_vllm_metadata_read_fails_on_get_loads_error_or_timeout() {
+fn scripted_vllm_loads_connector(
+    loads: Result<crate::worker::WorkerLoadResponse, tonic::Code>,
+    stall_loads: bool,
+    stall_realtime: bool,
+) -> impl EngineConnector {
     use std::time::Duration;
 
     use async_trait::async_trait;
 
     use crate::{
         connection::engine::{
-            AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+            AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream, ZmqLink,
         },
-        worker::{ProfileOptions, WorkerLoadResponse},
+        realtime::NativeRealtimeCapabilities,
+        worker::{EngineConnectError, ProfileOptions, WorkerLoadResponse},
     };
 
     struct LoadsConn {
         inner: ScriptedAnswers,
         loads: Result<WorkerLoadResponse, tonic::Code>,
-        stall: bool,
+        stall_loads: bool,
+        stall_realtime: bool,
     }
 
     #[async_trait]
@@ -1152,7 +1178,7 @@ async fn strict_vllm_metadata_read_fails_on_get_loads_error_or_timeout() {
             self.inner.health_answer().await
         }
         async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
-            if self.stall {
+            if self.stall_loads {
                 std::future::pending::<()>().await;
             }
             self.loads
@@ -1173,6 +1199,14 @@ async fn strict_vllm_metadata_read_fails_on_get_loads_error_or_timeout() {
         }
         async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
             self.inner.server_labels().await
+        }
+        async fn realtime_capabilities(
+            &self,
+        ) -> Result<Option<NativeRealtimeCapabilities>, tonic::Status> {
+            if self.stall_realtime {
+                std::future::pending::<()>().await;
+            }
+            Ok(None)
         }
         async fn subscribe_kv_events(
             &self,
@@ -1199,7 +1233,7 @@ async fn strict_vllm_metadata_read_fails_on_get_loads_error_or_timeout() {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             Ok(Arc::clone(&self.0))
         }
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -1210,70 +1244,125 @@ async fn strict_vllm_metadata_read_fails_on_get_loads_error_or_timeout() {
         }
     }
 
-    let make = |loads, stall| {
-        SingleConn(Arc::new(LoadsConn {
-            inner: ScriptedAnswers::describing(
-                Ok(&[("model_path", "org/model-a")]),
-                Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
-            ),
-            loads,
-            stall,
-        }))
+    SingleConn(Arc::new(LoadsConn {
+        inner: ScriptedAnswers::describing(
+            Ok(&[("model_path", "org/model-a")]),
+            Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "32")]),
+        ),
+        loads,
+        stall_loads,
+        stall_realtime,
+    }))
+}
+
+#[tokio::test]
+async fn vllm_metadata_read_preserves_labels_when_get_loads_fails_or_times_out() {
+    use crate::{
+        identity::basic::Worker,
+        test_support::BasicWorkerBuilder,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
 
-    let (labels, _) = fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unimplemented), false),
-        GRPC_URL,
-        RuntimeType::Vllm.as_str(),
-        true,
-    )
-    .await
-    .expect("strict tolerates Unimplemented GetLoads");
-    assert_eq!(label(&labels, "dp_size"), Some("4"));
-    assert_eq!(label(&labels, "dp_size_local"), None);
+    for strict in [false, true] {
+        for (name, code) in [
+            ("unimplemented", tonic::Code::Unimplemented),
+            ("unavailable", tonic::Code::Unavailable),
+        ] {
+            let conn = scripted_vllm_loads_connector(Err(code), false, false);
+            let (labels, _) =
+                fetch_grpc_metadata(&conn, GRPC_URL, RuntimeType::Vllm.as_str(), strict)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name} strict={strict}: {e}"));
+            assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
+            assert_eq!(label(&labels, "dp_size"), Some("4"));
+            assert_eq!(label(&labels, "max_num_seqs"), Some("32"));
+            assert_eq!(label(&labels, "dp_size_local"), None);
 
-    let (labels, _) = fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unavailable), false),
-        GRPC_URL,
-        RuntimeType::Vllm.as_str(),
-        false,
-    )
-    .await
-    .expect("non-strict tolerates Unavailable GetLoads");
-    assert_eq!(label(&labels, "dp_size"), Some("4"));
-    assert_eq!(label(&labels, "max_num_seqs"), Some("64"));
-    assert_eq!(label(&labels, "dp_size_local"), None);
+            let pinned = BasicWorkerBuilder::new(GRPC_URL)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .dp_config(0, 4)
+                .labels(labels.clone())
+                .discovered_labels(labels.clone())
+                .build();
+            assert_eq!(pinned.max_running_requests(), Some(32));
 
-    let err = fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unavailable), false),
-        GRPC_URL,
-        RuntimeType::Vllm.as_str(),
-        true,
-    )
-    .await
-    .expect_err("strict fails on Unavailable GetLoads");
-    assert!(err.contains("Failed to fetch gRPC loads"), "{err}");
+            let grouped = BasicWorkerBuilder::new(GRPC_URL)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .labels(labels.clone())
+                .discovered_labels(labels)
+                .build();
+            assert_eq!(grouped.max_running_requests(), Some(32));
+            grouped.record_running_window(&WorkerLoadResponse {
+                dp_rank_count: 2,
+                loads: [0, 1]
+                    .into_iter()
+                    .map(|dp_rank| SchedulerLoadSnapshot {
+                        dp_rank,
+                        max_running_requests: 32,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            assert_eq!(grouped.max_running_requests(), Some(64));
+        }
+    }
 
     tokio::time::pause();
-    let (labels, _) = fetch_grpc_metadata(
-        &make(Ok(WorkerLoadResponse::default()), true),
-        GRPC_URL,
-        RuntimeType::Vllm.as_str(),
-        false,
-    )
-    .await
-    .expect("non-strict tolerates GetLoads timeout");
-    assert_eq!(label(&labels, "dp_size"), Some("4"));
-    assert_eq!(label(&labels, "max_num_seqs"), Some("64"));
-    assert_eq!(label(&labels, "dp_size_local"), None);
+    for strict in [false, true] {
+        let conn = scripted_vllm_loads_connector(Ok(WorkerLoadResponse::default()), true, false);
+        let start = Instant::now();
+        let (labels, _) = fetch_grpc_metadata(&conn, GRPC_URL, RuntimeType::Vllm.as_str(), strict)
+            .await
+            .unwrap_or_else(|e| panic!("loads timeout strict={strict}: {e}"));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= REALTIME_CAPABILITIES_TIMEOUT
+                && elapsed < REALTIME_CAPABILITIES_TIMEOUT + Duration::from_secs(1),
+            "loads timeout elapsed={elapsed:?}"
+        );
+        assert_eq!(label(&labels, "dp_size"), Some("4"));
+        assert_eq!(label(&labels, "max_num_seqs"), Some("32"));
+        assert_eq!(label(&labels, "dp_size_local"), None);
+    }
+}
 
-    let err = fetch_grpc_metadata(
-        &make(Ok(WorkerLoadResponse::default()), true),
-        GRPC_URL,
-        RuntimeType::Vllm.as_str(),
-        true,
-    )
-    .await
-    .expect_err("strict fails on GetLoads timeout");
-    assert!(err.contains("timed out"), "{err}");
+#[tokio::test]
+async fn stalled_vllm_loads_and_realtime_probes_share_single_deadline() {
+    use crate::{realtime::REALTIME_NATIVE_CAPABILITIES_LABEL, worker::WorkerLoadResponse};
+
+    tokio::time::pause();
+    let conn = scripted_vllm_loads_connector(Ok(WorkerLoadResponse::default()), true, true);
+    let start = Instant::now();
+    let (labels, _) = fetch_grpc_metadata(&conn, GRPC_URL, RuntimeType::Vllm.as_str(), false)
+        .await
+        .expect("non-strict preserves labels when both optional probes stall");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= REALTIME_CAPABILITIES_TIMEOUT
+            && elapsed < REALTIME_CAPABILITIES_TIMEOUT + Duration::from_secs(1),
+        "stalled GetLoads and realtime probes must share one deadline below the 10 s step budget (elapsed={elapsed:?})"
+    );
+    assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
+    assert_eq!(label(&labels, "dp_size"), Some("4"));
+    assert_eq!(label(&labels, "max_num_seqs"), Some("32"));
+    assert_eq!(label(&labels, "dp_size_local"), None);
+    assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
+
+    let strict_start = Instant::now();
+    let err = fetch_grpc_metadata(&conn, GRPC_URL, RuntimeType::Vllm.as_str(), true)
+        .await
+        .expect_err("strict still fails on stalled realtime capabilities");
+    let strict_elapsed = strict_start.elapsed();
+    assert!(
+        strict_elapsed >= REALTIME_CAPABILITIES_TIMEOUT
+            && strict_elapsed < REALTIME_CAPABILITIES_TIMEOUT + Duration::from_secs(1),
+        "strict shared-deadline timeout elapsed={strict_elapsed:?}"
+    );
+    assert!(
+        err.contains("realtime capabilities") && err.contains("timed out"),
+        "{err}"
+    );
 }

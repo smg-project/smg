@@ -634,18 +634,23 @@ fn a_refreshed_engine_id_is_what_the_handoff_is_minted_for() {
 fn multi_frontend_vllm_keeps_mooncake_dp_engine_id_and_local_admission_window() {
     use std::collections::HashMap;
 
-    use smg_worker::identity::{
-        basic::{ConnectionMode, RuntimeType},
-        running_window::DP_SIZE_LOCAL_LABEL,
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, RuntimeType},
+            running_window::DP_SIZE_LOCAL_LABEL,
+        },
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
 
     use crate::routers::common::pd_admission::admission_window;
 
     let build = |url: &str, dp_rank: Option<(usize, usize)>, pairs: &[(&str, &str)]| {
-        let map: HashMap<String, String> = pairs
+        let discovered: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
+        let mut spec_labels = discovered.clone();
+        spec_labels.remove(DP_SIZE_LOCAL_LABEL);
         let mut builder = BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Decode)
             .connection_mode(ConnectionMode::Grpc)
@@ -653,8 +658,8 @@ fn multi_frontend_vllm_keeps_mooncake_dp_engine_id_and_local_admission_window() 
             .kv_connector(MOONCAKE_CONNECTOR)
             .kv_engine_id("eng-1")
             .bootstrap_port(Some(8998))
-            .labels(map.clone())
-            .discovered_labels(map);
+            .labels(spec_labels)
+            .discovered_labels(discovered);
         if let Some((rank, size)) = dp_rank {
             builder = builder.dp_config(rank, size);
         }
@@ -702,7 +707,11 @@ fn multi_frontend_vllm_keeps_mooncake_dp_engine_id_and_local_admission_window() 
     let four_of_four = build(
         "grpc://10.0.0.3:50051",
         None,
-        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[
+            ("dp_size", "4"),
+            (DP_SIZE_LOCAL_LABEL, "4"),
+            ("max_num_seqs", "64"),
+        ],
     );
     assert_eq!(
         connector_mode_for_worker(&four_of_four),
@@ -713,6 +722,34 @@ fn multi_frontend_vllm_keeps_mooncake_dp_engine_id_and_local_admission_window() 
         }
     );
     assert_eq!(admission_window(&four_of_four), Some(256));
+
+    let unverified_two_of_four = build(
+        "grpc://10.0.0.6:50051",
+        None,
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    assert_eq!(
+        connector_mode_for_worker(&unverified_two_of_four),
+        KvConnectorMode::Mooncake {
+            host: "10.0.0.6".to_string(),
+            port: 8998,
+            engine_id: None,
+        }
+    );
+    assert_eq!(admission_window(&unverified_two_of_four), Some(64));
+    unverified_two_of_four.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [0, 1]
+            .into_iter()
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(admission_window(&unverified_two_of_four), Some(128));
 
     let pinned_rank3 = build(
         "grpc://10.0.0.4:50051",

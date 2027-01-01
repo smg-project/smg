@@ -2469,3 +2469,82 @@ async fn priority_only_update_preserves_discovered_models_flag_on_external_worke
         "priority-only PATCH /workers/{{id}} must preserve discovered_models on external workers"
     );
 }
+
+#[tokio::test]
+async fn label_refresh_tracks_dp_size_local_without_exposing_it_in_spec_labels() {
+    use smg_worker::identity::{
+        basic::{ConnectionMode, RuntimeType},
+        running_window::DP_SIZE_LOCAL_LABEL,
+    };
+
+    let mut spec = WorkerSpec::new("grpc://vllm-refresh:50051");
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.runtime_type = RuntimeType::Vllm;
+    spec.worker_type = WorkerType::Decode;
+    let initial_spec = labels_of(&[
+        ("served_model_name", "m"),
+        ("dp_size", "4"),
+        ("max_num_seqs", "64"),
+    ]);
+    let initial_discovered = labels_of(&[
+        ("served_model_name", "m"),
+        ("dp_size", "4"),
+        (DP_SIZE_LOCAL_LABEL, "2"),
+        ("max_num_seqs", "64"),
+    ]);
+    let worker = registered_worker(spec, initial_spec, initial_discovered);
+    assert_eq!(worker.max_running_requests(), Some(128));
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+
+    let wider = labels_of(&[
+        ("served_model_name", "m"),
+        ("dp_size", "4"),
+        (DP_SIZE_LOCAL_LABEL, "4"),
+        ("max_num_seqs", "64"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), wider);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let rebuilt = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rebuilt worker");
+    assert!(!rebuilt
+        .metadata()
+        .spec
+        .labels
+        .contains_key(DP_SIZE_LOCAL_LABEL));
+    assert_eq!(
+        rebuilt
+            .metadata()
+            .discovered_labels
+            .get(DP_SIZE_LOCAL_LABEL)
+            .map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(rebuilt.max_running_requests(), Some(256));
+
+    let unverified = labels_of(&[
+        ("served_model_name", "m"),
+        ("dp_size", "4"),
+        ("max_num_seqs", "32"),
+    ]);
+    let mut refresh2 = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&rebuilt), unverified);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh2).await);
+    let rebuilt2 = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rebuilt after GetLoads gap");
+    assert!(!rebuilt2
+        .metadata()
+        .spec
+        .labels
+        .contains_key(DP_SIZE_LOCAL_LABEL));
+    assert_eq!(
+        rebuilt2
+            .metadata()
+            .discovered_labels
+            .get(DP_SIZE_LOCAL_LABEL),
+        None
+    );
+    assert_eq!(rebuilt2.max_running_requests(), Some(32));
+}

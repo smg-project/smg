@@ -15,6 +15,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::Endpoint,
+        running_window::DP_SIZE_LOCAL_LABEL,
     },
     load::{
         counts::FetchFailure,
@@ -212,7 +213,37 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     }
                     _ => None,
                 };
-                dp_info_of(labels, &config.url, fallback)
+                let info = dp_info_of(labels, &config.url, fallback);
+                let is_vllm = context
+                    .data
+                    .detected_runtime_type
+                    .as_deref()
+                    .map_or(config.runtime_type == RuntimeType::Vllm, |rt| rt == "vllm");
+                let partial_local = is_vllm
+                    .then(|| {
+                        info.as_ref()
+                            .filter(|info| info.dp_size > 1)
+                            .and_then(|info| {
+                                labels
+                                    .get(DP_SIZE_LOCAL_LABEL)
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .filter(|&local| local > 0 && local < info.dp_size)
+                                    .map(|local| (info.dp_size, local))
+                            })
+                    })
+                    .flatten();
+                if let Some((dp_size, dp_size_local)) = partial_local {
+                    warn!(
+                        worker = %Endpoint::redacted_str(&config.url),
+                        dp_size,
+                        dp_size_local,
+                        "Partial vLLM DP frontend serves a subset of cluster ranks; \
+                         registering as a single grouped worker without rank pinning"
+                    );
+                    None
+                } else {
+                    info
+                }
             }
             Some(ConnectionMode::Zmq) => Some(zmq_dp_info(config, labels)),
             _ => {

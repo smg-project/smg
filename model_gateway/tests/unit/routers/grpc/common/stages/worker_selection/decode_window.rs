@@ -1771,8 +1771,15 @@ fn widest_decode_short_of_ignores_inflight_unsupported_runtime_move_when_support
 fn widest_decode_short_of_uses_dp_scaled_window_for_grouped_vllm_decode() {
     use std::collections::HashMap;
 
+    let spec_labels: HashMap<String, String> = [
+        ("dp_size".to_owned(), "4".to_owned()),
+        ("max_num_seqs".to_owned(), "4".to_owned()),
+    ]
+    .into_iter()
+    .collect();
     let discovered: HashMap<String, String> = [
         ("dp_size".to_owned(), "4".to_owned()),
+        ("dp_size_local".to_owned(), "4".to_owned()),
         ("max_num_seqs".to_owned(), "4".to_owned()),
     ]
     .into_iter()
@@ -1795,7 +1802,7 @@ fn widest_decode_short_of_uses_dp_scaled_window_for_grouped_vllm_decode() {
             .worker_type(WorkerType::Decode)
             .runtime_type(RuntimeType::Vllm)
             .connection_mode(ConnectionMode::Grpc)
-            .labels(discovered.clone())
+            .labels(spec_labels.clone())
             .discovered_labels(discovered.clone())
             .health_config(no_health_check())
             .build(),
@@ -1836,7 +1843,7 @@ fn widest_decode_short_of_uses_dp_scaled_window_for_grouped_vllm_decode() {
             .runtime_type(RuntimeType::Vllm)
             .connection_mode(ConnectionMode::Grpc)
             .dp_config(0, 4)
-            .labels(discovered.clone())
+            .labels(spec_labels)
             .discovered_labels(discovered)
             .health_config(no_health_check())
             .build(),
@@ -1849,5 +1856,69 @@ fn widest_decode_short_of_uses_dp_scaled_window_for_grouped_vllm_decode() {
     assert_eq!(
         ranked_stage.widest_decode_short_of(MODEL, None, |_| 5),
         Some((5, 4))
+    );
+}
+
+#[test]
+fn widest_decode_short_of_bounds_unverified_grouped_vllm_until_load_refines() {
+    use std::collections::HashMap;
+
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    let discovered: HashMap<String, String> = [
+        ("dp_size".to_owned(), "4".to_owned()),
+        ("max_num_seqs".to_owned(), "4".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58205",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        )))
+        .expect("register vllm prefill");
+    let decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:58206")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .labels(discovered.clone())
+            .discovered_labels(discovered)
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&decode))
+        .expect("register unverified grouped vllm decode");
+
+    let stage = pd_stage(registry, PdPairingMode::Lenient);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 5),
+        Some((5, 4))
+    );
+
+    decode.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [0, 1]
+            .into_iter()
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 4,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 8), None);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 9),
+        Some((9, 8))
     );
 }

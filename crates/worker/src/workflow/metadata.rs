@@ -2,6 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tracing::warn;
 
 use super::{
@@ -28,7 +29,7 @@ use crate::{
 };
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
-// Bounded below the 10 s `discover_metadata` step budget so a stalled optional probe falls into
+// Bounded below the 10 s `discover_metadata` step budget so stalled optional probes fall into
 // the warning path without discarding already-fetched model and server labels.
 const REALTIME_CAPABILITIES_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS);
@@ -442,39 +443,41 @@ pub(super) async fn fetch_grpc_metadata_guarded(
     let reported_dp = (runtime == RuntimeType::Vllm)
         .then(|| {
             labels
-                .get("data_parallel_size")
-                .or_else(|| labels.get("dp_size"))
+                .get("dp_size")
+                .or_else(|| labels.get("data_parallel_size"))
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 1)
         })
         .flatten();
-    if let Some(reported_dp) = reported_dp {
-        let loads = grpc_probe(
-            dial,
-            tokio::time::timeout(REALTIME_CAPABILITIES_TIMEOUT, connection.get_loads()),
-        )
-        .await?;
+    let (loads, realtime) = grpc_probe(dial, async {
+        let deadline = Instant::now() + REALTIME_CAPABILITIES_TIMEOUT;
+        let loads_fut = async {
+            match reported_dp {
+                Some(reported_dp) => Some((
+                    reported_dp,
+                    tokio::time::timeout_at(deadline, connection.get_loads()).await,
+                )),
+                None => None,
+            }
+        };
+        let realtime_fut = tokio::time::timeout_at(deadline, connection.realtime_capabilities());
+        tokio::join!(loads_fut, realtime_fut)
+    })
+    .await?;
+
+    if let Some((reported_dp, loads)) = loads {
         match loads {
             Ok(Ok(loads)) => {
                 let managed = (!loads.dp_rank_count_unverified)
                     .then(|| usize::try_from(loads.dp_rank_count).ok())
                     .flatten()
-                    .filter(|&n| n > 0 && n < reported_dp);
+                    .filter(|&n| n > 0 && n <= reported_dp);
                 if let Some(managed) = managed {
                     labels.insert(DP_SIZE_LOCAL_LABEL.to_string(), managed.to_string());
                 }
             }
             Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => {}
-            Ok(Err(e)) if strict => {
-                return Err(format!("Failed to fetch gRPC loads: {e}"));
-            }
             Ok(Err(e)) => warn!("Failed to fetch gRPC loads: {}", e),
-            Err(_) if strict => {
-                return Err(format!(
-                    "Failed to fetch gRPC loads: timed out after {}s",
-                    REALTIME_CAPABILITIES_TIMEOUT.as_secs()
-                ));
-            }
             Err(_) => warn!(
                 "Failed to fetch gRPC loads: timed out after {}s",
                 REALTIME_CAPABILITIES_TIMEOUT.as_secs()
@@ -482,14 +485,6 @@ pub(super) async fn fetch_grpc_metadata_guarded(
         }
     }
 
-    let realtime = grpc_probe(
-        dial,
-        tokio::time::timeout(
-            REALTIME_CAPABILITIES_TIMEOUT,
-            connection.realtime_capabilities(),
-        ),
-    )
-    .await?;
     match realtime {
         Ok(Ok(Some(caps))) => match caps.encode_label() {
             Ok(encoded) => {

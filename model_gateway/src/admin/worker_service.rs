@@ -18,6 +18,7 @@ use smg_worker::{
         basic::{merge_labels, worker_to_info, Worker, WorkerType},
         endpoint::Endpoint,
         metadata::check_worker_key,
+        running_window::DP_SIZE_LOCAL_LABEL,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
     labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
@@ -286,6 +287,11 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             return Err(bad_request(format!(
                 "label '{key}' is under '{DISCOVERY_LABEL_PREFIX}', a prefix reserved for \
                  worker discovery"
+            )));
+        }
+        if key == DP_SIZE_LOCAL_LABEL {
+            return Err(bad_request(format!(
+                "label '{key}' is reserved for worker discovery"
             )));
         }
         if key == SHADOW_LABEL && value.is_empty() {

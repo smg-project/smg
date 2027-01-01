@@ -22,7 +22,7 @@ use crate::{
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
         metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
-        running_window::first_count,
+        running_window::{first_count, DP_SIZE_LOCAL_LABEL},
     },
     jobs::WorkerRegistrationMode,
     labels::{has_control_character, SUPPORTS_VISION_LABEL},
@@ -73,6 +73,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
 
         // Labels from the spec take precedence over discovered labels.
         let mut labels = merge_labels(&context.data.discovered_labels, &config.labels);
+        labels.remove(DP_SIZE_LOCAL_LABEL);
 
         validate_constrained_decoding_label(&labels, &config.url, "create_worker")?;
         let (kv_connector, kv_role, kv_engine_id) = take_kv_transfer_metadata(config, &mut labels);
@@ -240,7 +241,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .discovered_labels(
                         report_for_rank(&context.data.discovered_labels, dp, &labels)
                             .into_iter()
-                            .filter(|(key, _)| !config.labels.contains_key(key))
+                            .filter(|(key, _)| {
+                                key == DP_SIZE_LOCAL_LABEL || !config.labels.contains_key(key)
+                            })
                             .collect(),
                     );
 

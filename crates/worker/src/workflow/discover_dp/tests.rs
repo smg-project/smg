@@ -883,3 +883,35 @@ async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
     assert_eq!(upper_err, KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL);
     assert_eq!(upper_host.connects(), 0);
 }
+
+#[tokio::test]
+async fn partial_vllm_frontend_stays_grouped_while_full_frontend_expands() {
+    use crate::identity::running_window::DP_SIZE_LOCAL_LABEL;
+
+    for (local, expected) in [
+        (Some("1"), None),
+        (Some("2"), None),
+        (Some("4"), Some(4)),
+        (None, Some(4)),
+    ] {
+        let (_, mut ctx) = local_context(
+            WorkerSpec::new("grpc://vllm-fe:50051"),
+            ConnectionMode::Grpc,
+            Some("vllm"),
+        );
+        let mut labels = labels_of(&[("served_model_name", "m"), ("dp_size", "4")]);
+        if let Some(local) = local {
+            labels.insert(DP_SIZE_LOCAL_LABEL.to_string(), local.to_string());
+        }
+        ctx.data.discovered_labels = labels;
+        assert_eq!(
+            DiscoverDpInfoStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            ctx.data.dp_info.map(|info| info.dp_size),
+            expected,
+            "dp_size_local={local:?}"
+        );
+    }
+}

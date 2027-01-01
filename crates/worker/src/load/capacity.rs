@@ -1025,11 +1025,11 @@ mod tests {
         );
 
         let multi_frontend_one: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://v8")
+            BasicWorkerBuilder::new("grpc://v8")
                 .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Decode)
+                .runtime_type(crate::worker::RuntimeType::Vllm)
                 .label("dp_size", "4")
-                .label("dp_size_local", "1")
                 .label("max_num_seqs", "64")
                 .discovered_labels(HashMap::from([
                     ("dp_size".to_string(), "4".to_string()),
@@ -1042,11 +1042,12 @@ mod tests {
         assert_eq!(reported_window_sum(&[multi_frontend_one]), Some(64));
 
         let multi_frontend_two: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://v9")
+            BasicWorkerBuilder::new("grpc://v9")
                 .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Decode)
+                .runtime_type(crate::worker::RuntimeType::Vllm)
                 .label("dp_size", "4")
-                .label("dp_size_local", "2")
+                .label("dp_size_local", &huge_window)
                 .label("max_num_seqs", "64")
                 .discovered_labels(HashMap::from([
                     ("dp_size".to_string(), "4".to_string()),
@@ -1057,6 +1058,39 @@ mod tests {
         );
         assert_eq!(multi_frontend_two.max_running_requests(), Some(128));
         assert_eq!(reported_window_sum(&[multi_frontend_two]), Some(128));
+
+        let multi_frontend_unverified: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://v10")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(crate::worker::RuntimeType::Vllm)
+                .label("dp_size", "4")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(multi_frontend_unverified.max_running_requests(), Some(64));
+        assert_eq!(
+            reported_window_sum(std::slice::from_ref(&multi_frontend_unverified)),
+            Some(64)
+        );
+        multi_frontend_unverified.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: [0, 1]
+                .into_iter()
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: 64,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(multi_frontend_unverified.max_running_requests(), Some(128));
+        assert_eq!(reported_window_sum(&[multi_frontend_unverified]), Some(128));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::worker::{WorkerLoadResponse, WorkerSpec};
+use crate::worker::{RuntimeType, WorkerLoadResponse, WorkerSpec};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
@@ -53,38 +53,67 @@ pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
     first_labeled_count(labels, family, worker).map(|(_, window)| window)
 }
 
+/// Label-derived window resolved at worker construction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedLabelWindow {
+    pub(crate) fixed: Option<u16>,
+    pub(crate) fixed_u64: Option<u64>,
+    pub(crate) seeded_reported: u16,
+}
+
 /// Scales a discovered per-rank window on a grouped DP worker by its replica count unless
 /// attention-DP spans the group; keeps operator overrides and per-rank workers verbatim.
+/// Unverified grouped vLLM workers seed `reported_window` at one rank until live loads refine it.
 pub(crate) fn effective_label_window(
     spec: &WorkerSpec,
     discovered: &HashMap<String, String>,
     worker: &str,
-) -> (Option<u16>, Option<u64>) {
+) -> ResolvedLabelWindow {
     let labels = &spec.labels;
     let Some((key, window)) = first_labeled_count::<u64>(labels, &WINDOW_LABELS, Some(worker))
     else {
-        return (None, None);
+        return ResolvedLabelWindow::default();
     };
     let window = u64::from(saturated(window));
     let attn_all = labels
         .get("enable_dp_attention")
         .is_some_and(|v| v == "true");
-    let effective = if spec.dp_rank.is_some() || discovered.get(key) != labels.get(key) || attn_all
-    {
-        window
-    } else {
-        let parse = |k| labels.get(k).and_then(|v| v.parse::<u64>().ok());
-        let local_dp = parse(DP_SIZE_LOCAL_LABEL).filter(|&n| n > 0);
-        let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
-            local_dp.or_else(|| parse("dp_size"))
-        } else {
-            local_dp
-                .or_else(|| spec.dp_size.map(|n| n as u64))
-                .or_else(|| parse("dp_size"))
+    if spec.dp_rank.is_some() || discovered.get(key) != labels.get(key) || attn_all {
+        return ResolvedLabelWindow {
+            fixed: Some(saturated(window)),
+            fixed_u64: Some(window),
+            seeded_reported: 0,
         };
-        window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1))
+    }
+    let parse = |map: &HashMap<String, String>, k| map.get(k).and_then(|v| v.parse::<u64>().ok());
+    let cluster_dp = parse(labels, "dp_size").filter(|&n| n > 0);
+    let local_dp = cluster_dp.and_then(|cluster| {
+        parse(discovered, DP_SIZE_LOCAL_LABEL).filter(|&n| n > 0 && n <= cluster)
+    });
+    if spec.runtime_type == RuntimeType::Vllm
+        && spec.dp_size.is_none()
+        && local_dp.is_none()
+        && cluster_dp.is_some_and(|n| n > 1)
+    {
+        return ResolvedLabelWindow {
+            fixed: None,
+            fixed_u64: None,
+            seeded_reported: saturated(window),
+        };
+    }
+    let replicas = if parse(labels, "attn_dp_size").is_some_and(|n| n > 1) {
+        local_dp.or(cluster_dp)
+    } else {
+        local_dp
+            .or_else(|| spec.dp_size.map(|n| n as u64))
+            .or(cluster_dp)
     };
-    (Some(saturated(effective)), Some(effective))
+    let effective = window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1));
+    ResolvedLabelWindow {
+        fixed: Some(saturated(effective)),
+        fixed_u64: Some(effective),
+        seeded_reported: 0,
+    }
 }
 
 /// Running-window capacity bound across paired decode workers.
@@ -368,7 +397,7 @@ impl fmt::Debug for ReportedWindow {
 }
 
 impl ReportedWindow {
-    fn new(window: u16) -> Self {
+    pub(crate) fn new(window: u16) -> Self {
         Self {
             window: AtomicU16::new(window),
             moves: watch::Sender::new(window),

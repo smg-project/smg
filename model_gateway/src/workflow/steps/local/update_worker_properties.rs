@@ -5,7 +5,10 @@ use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStat
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    identity::{
+        basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+        running_window::DP_SIZE_LOCAL_LABEL,
+    },
     workflow::{
         card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
         validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
@@ -107,7 +110,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                 worker.url(),
                                 "update_worker_properties",
                             )?;
-                            merge_labels(existing, new_labels)
+                            let mut merged = merge_labels(existing, new_labels);
+                            merged.remove(DP_SIZE_LOCAL_LABEL);
+                            merged
                         }
                         None => existing.clone(),
                     };
@@ -166,6 +171,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             }
             if refresh
                 && updated_labels == worker.metadata().spec.labels
+                && fresh_engine_labels
+                    .as_ref()
+                    .and_then(|fresh| fresh.get(DP_SIZE_LOCAL_LABEL))
+                    == worker.metadata().discovered_labels.get(DP_SIZE_LOCAL_LABEL)
                 && !fresh_kv.fills_a_field_of(&worker.metadata().spec)
             {
                 debug!(
@@ -194,7 +203,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     fresh_in_rank_space(worker, fresh)
                         .into_iter()
                         .filter(|(key, _)| {
-                            !current.contains_key(key) || before.get(key) == current.get(key)
+                            key == DP_SIZE_LOCAL_LABEL
+                                || !current.contains_key(key)
+                                || before.get(key) == current.get(key)
                         })
                         .collect()
                 }
@@ -202,7 +213,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     let mut discovered_labels = (*worker.metadata().discovered_labels).clone();
                     if let Some(labels) = &request.labels {
                         for key in labels.keys() {
-                            discovered_labels.remove(key);
+                            if key != DP_SIZE_LOCAL_LABEL {
+                                discovered_labels.remove(key);
+                            }
                         }
                     }
                     discovered_labels
@@ -504,7 +517,9 @@ pub(crate) fn refreshed_labels(
         .filter(|(key, value)| discovered_before.get(*key) != Some(*value))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    merge_labels(&labels, &by_hand)
+    let mut merged = merge_labels(&labels, &by_hand);
+    merged.remove(DP_SIZE_LOCAL_LABEL);
+    merged
 }
 
 #[cfg(test)]

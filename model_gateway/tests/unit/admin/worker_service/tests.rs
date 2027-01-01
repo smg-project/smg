@@ -2453,3 +2453,49 @@ async fn a_post_dropped_in_its_wait_leaves_no_id_to_a_delete_or_a_retry() {
         assert_ne!(retry.expect("the retry is accepted").worker_id, id);
     }
 }
+
+#[tokio::test]
+async fn rejects_reserved_dp_size_local_label_on_post_put_and_patch() {
+    use smg_worker::identity::running_window::DP_SIZE_LOCAL_LABEL;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(&registry, "grpc://10.0.0.42:50051", Some("m"));
+    let id = registry.reserve_id_for_url("grpc://10.0.0.42:50051");
+    let service = make_service(registry);
+    let refused = |err: WorkerServiceError, verb: &str| {
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST, "{verb}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(DP_SIZE_LOCAL_LABEL) && msg.contains("reserved"),
+            "{verb}: {msg}"
+        );
+    };
+    for value in ["1", "2", "8", "0", "abc"] {
+        let mut post = worker_spec("grpc://10.0.0.43:50051");
+        post.labels
+            .insert(DP_SIZE_LOCAL_LABEL.to_owned(), value.to_owned());
+        refused(service.create_worker(post).await.expect_err("POST"), "POST");
+
+        let mut put = worker_spec("grpc://10.0.0.42:50051");
+        put.labels
+            .insert(DP_SIZE_LOCAL_LABEL.to_owned(), value.to_owned());
+        refused(
+            service
+                .replace_worker(id.as_str(), put)
+                .await
+                .expect_err("PUT"),
+            "PUT",
+        );
+
+        let patch: WorkerUpdateRequest =
+            serde_json::from_value(json!({ "labels": { DP_SIZE_LOCAL_LABEL: value } }))
+                .expect("PATCH");
+        refused(
+            service
+                .update_worker(id.as_str(), patch)
+                .await
+                .expect_err("PATCH"),
+            "PATCH",
+        );
+    }
+}

@@ -236,15 +236,20 @@ fn grouped_discovered_dp_window_scales_once_and_respects_rank_override_and_atten
 
 #[test]
 fn local_dp_size_scales_multi_frontend_window_while_keeping_cluster_dp_size() {
+    use crate::identity::basic::{ConnectionMode, RuntimeType};
+
     for (local, expected) in [("1", 64), ("2", 128), ("4", 256)] {
-        let labels = map(&[
+        let spec_labels = map(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+        let discovered = map(&[
             ("dp_size", "4"),
             ("dp_size_local", local),
             ("max_num_seqs", "64"),
         ]);
         let worker = BasicWorkerBuilder::new("grpc://vllm-mf:30000")
-            .labels(labels.clone())
-            .discovered_labels(labels)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(spec_labels)
+            .discovered_labels(discovered)
             .build();
         assert_eq!(
             worker.max_running_requests(),
@@ -262,19 +267,10 @@ fn local_dp_size_scales_multi_frontend_window_while_keeping_cluster_dp_size() {
         );
     }
 
-    let full = map(&[("dp_size", "4"), ("max_num_seqs", "64")]);
-    let worker = BasicWorkerBuilder::new("grpc://vllm-full:30000")
-        .labels(full.clone())
-        .discovered_labels(full)
-        .build();
-    assert_eq!(worker.max_running_requests(), Some(256));
-
     let override_worker = BasicWorkerBuilder::new("grpc://vllm-mf-ov:30000")
-        .labels(map(&[
-            ("dp_size", "4"),
-            ("dp_size_local", "2"),
-            ("max_num_seqs", "80"),
-        ]))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .labels(map(&[("dp_size", "4"), ("max_num_seqs", "80")]))
         .discovered_labels(map(&[
             ("dp_size", "4"),
             ("dp_size_local", "2"),
@@ -284,15 +280,180 @@ fn local_dp_size_scales_multi_frontend_window_while_keeping_cluster_dp_size() {
     assert_eq!(override_worker.max_running_requests(), Some(80));
 
     for bad_local in ["0", "abc"] {
-        let labels = map(&[
+        let spec_labels = map(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+        let discovered = map(&[
             ("dp_size", "4"),
             ("dp_size_local", bad_local),
             ("max_num_seqs", "64"),
         ]);
-        let worker = BasicWorkerBuilder::new("grpc://vllm-bad-local:30000")
-            .labels(labels.clone())
-            .discovered_labels(labels)
+        let vllm_worker = BasicWorkerBuilder::new("grpc://vllm-bad-local:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(spec_labels.clone())
+            .discovered_labels(discovered.clone())
             .build();
-        assert_eq!(worker.max_running_requests(), Some(256), "{bad_local}");
+        assert_eq!(vllm_worker.max_running_requests(), Some(64), "{bad_local}");
+
+        let non_vllm = BasicWorkerBuilder::new("grpc://sglang-bad-local:30000")
+            .labels(spec_labels)
+            .discovered_labels(discovered)
+            .build();
+        assert_eq!(non_vllm.max_running_requests(), Some(256), "{bad_local}");
     }
+}
+
+#[test]
+fn unverified_grouped_vllm_seeds_one_rank_and_refines_from_load_reports() {
+    use crate::{
+        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    let build = |url: &str, discovered: &[(&str, &str)]| {
+        let labels = map(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(labels)
+            .discovered_labels(map(discovered))
+            .build()
+    };
+
+    let unverified = build(
+        "grpc://vllm-unverified:30000",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    assert_eq!(unverified.metadata().running_window, None);
+    assert!(unverified.running_window_moves().is_some());
+    assert_eq!(unverified.max_running_requests(), Some(64));
+
+    let partial = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            max_running_requests: 64,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    unverified.record_running_window(&partial);
+    assert_eq!(unverified.max_running_requests(), Some(64));
+
+    let two_of_four = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [2, 3]
+            .into_iter()
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    unverified.record_running_window(&two_of_four);
+    assert_eq!(unverified.max_running_requests(), Some(128));
+
+    let unverified_full = build(
+        "grpc://vllm-unverified-full:30000",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    assert_eq!(unverified_full.max_running_requests(), Some(64));
+    let four_of_four = WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    unverified_full.record_running_window(&four_of_four);
+    assert_eq!(unverified_full.max_running_requests(), Some(256));
+
+    let verified_full = build(
+        "grpc://vllm-verified-full:30000",
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "4"),
+            ("max_num_seqs", "64"),
+        ],
+    );
+    assert_eq!(verified_full.metadata().running_window, Some(256));
+    assert_eq!(verified_full.max_running_requests(), Some(256));
+}
+
+#[test]
+fn operator_dp_size_local_cannot_override_or_exceed_cluster_dp_size() {
+    use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+    let huge = u64::MAX.to_string();
+    for forged in ["8", huge.as_str()] {
+        let verified_two = BasicWorkerBuilder::new("grpc://vllm-forge-1:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(map(&[
+                ("dp_size", "4"),
+                ("dp_size_local", forged),
+                ("max_num_seqs", "64"),
+            ]))
+            .discovered_labels(map(&[
+                ("dp_size", "4"),
+                ("dp_size_local", "2"),
+                ("max_num_seqs", "64"),
+            ]))
+            .build();
+        assert_eq!(
+            verified_two.max_running_requests(),
+            Some(128),
+            "forged={forged}"
+        );
+
+        let unverified = BasicWorkerBuilder::new("grpc://vllm-forge-2:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(map(&[
+                ("dp_size", "4"),
+                ("dp_size_local", forged),
+                ("max_num_seqs", "64"),
+            ]))
+            .discovered_labels(map(&[("dp_size", "4"), ("max_num_seqs", "64")]))
+            .build();
+        assert_eq!(
+            unverified.max_running_requests(),
+            Some(64),
+            "forged={forged}"
+        );
+
+        let non_vllm = BasicWorkerBuilder::new("grpc://sglang-forge:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .labels(map(&[
+                ("dp_size", "4"),
+                ("dp_size_local", forged),
+                ("max_num_seqs", "64"),
+            ]))
+            .discovered_labels(map(&[("dp_size", "4"), ("max_num_seqs", "64")]))
+            .build();
+        assert_eq!(
+            non_vllm.max_running_requests(),
+            Some(256),
+            "forged={forged}"
+        );
+    }
+
+    let out_of_range = BasicWorkerBuilder::new("grpc://vllm-oor:30000")
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .labels(map(&[("dp_size", "4"), ("max_num_seqs", "64")]))
+        .discovered_labels(map(&[
+            ("dp_size", "4"),
+            ("dp_size_local", "8"),
+            ("max_num_seqs", "64"),
+        ]))
+        .build();
+    assert_eq!(out_of_range.max_running_requests(), Some(64));
 }

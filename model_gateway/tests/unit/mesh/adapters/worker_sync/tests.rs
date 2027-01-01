@@ -1845,12 +1845,22 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
 
 #[test]
 fn mesh_sync_preserves_grouped_dp_running_window_and_override_provenance() {
-    use smg_worker::worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType};
+    use smg_worker::worker::{
+        ConnectionMode, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec,
+        WorkerType,
+    };
 
     use crate::routers::common::pd_admission::admission_window;
 
+    let spec_labels: HashMap<String, String> = [
+        ("dp_size".to_owned(), "4".to_owned()),
+        ("max_num_seqs".to_owned(), "64".to_owned()),
+    ]
+    .into_iter()
+    .collect();
     let discovered: HashMap<String, String> = [
         ("dp_size".to_owned(), "4".to_owned()),
+        ("dp_size_local".to_owned(), "4".to_owned()),
         ("max_num_seqs".to_owned(), "64".to_owned()),
     ]
     .into_iter()
@@ -1861,7 +1871,7 @@ fn mesh_sync_preserves_grouped_dp_running_window_and_override_provenance() {
             .worker_type(WorkerType::Decode)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::Vllm)
-            .labels(discovered.clone())
+            .labels(spec_labels.clone())
             .discovered_labels(discovered)
             .build(),
     );
@@ -1944,7 +1954,7 @@ fn mesh_sync_preserves_grouped_dp_running_window_and_override_provenance() {
             .worker_type(WorkerType::Decode)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::Vllm)
-            .labels(mf_discovered.clone())
+            .labels(spec_labels.clone())
             .discovered_labels(mf_discovered)
             .build(),
     );
@@ -1972,4 +1982,39 @@ fn mesh_sync_preserves_grouped_dp_running_window_and_override_provenance() {
         admission_window(mf_imported.as_ref()),
         admission_window(mf_owner.as_ref())
     );
+
+    let unverified_owner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://vllm-unverified:50051")
+            .model(ModelCard::new("llama-3"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(spec_labels.clone())
+            .discovered_labels(spec_labels)
+            .build(),
+    );
+    let uv_id = WorkerId::from_string("vllm-uv-w1".to_string());
+    let uv_sent =
+        bincode::serialize(&worker_state_of(&uv_id, &unverified_owner, "node-a")).expect("encoded");
+    peer.on_remote_worker_state(&remote_worker_state(
+        decode_worker_state(&uv_sent).expect("decoded"),
+    ));
+    let uv_imported = peer
+        .get_by_url("grpc://vllm-unverified:50051")
+        .expect("unverified imported");
+    assert_eq!(unverified_owner.max_running_requests(), Some(64));
+    assert_eq!(uv_imported.max_running_requests(), Some(64));
+    uv_imported.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [0, 1]
+            .into_iter()
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(uv_imported.max_running_requests(), Some(128));
 }

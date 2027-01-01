@@ -2842,3 +2842,53 @@ async fn deserialized_operator_id2label_derives_missing_num_labels() {
         (true, own_map, 2, Vec::new())
     );
 }
+
+#[tokio::test]
+async fn dp_size_local_stays_in_discovered_labels_and_resists_spec_override() {
+    use crate::identity::running_window::DP_SIZE_LOCAL_LABEL;
+
+    let host = ordinary_host();
+    let mut spec = WorkerSpec::new("grpc://vllm-mf:50051");
+    spec.worker_type = WorkerType::Decode;
+    spec.runtime_type = RuntimeType::Vllm;
+    spec.labels = labels_of(&[(DP_SIZE_LOCAL_LABEL, "8")]);
+    let mut data = local_data(spec, ConnectionMode::Grpc, Arc::clone(&host));
+    data.detected_runtime_type = Some("vllm".to_string());
+    data.discovered_labels = labels_of(&[
+        ("served_model_name", "m"),
+        ("dp_size", "4"),
+        (DP_SIZE_LOCAL_LABEL, "2"),
+        ("max_num_seqs", "64"),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers.len(), 1);
+    let worker = &workers[0];
+    assert_eq!(
+        worker
+            .metadata()
+            .spec
+            .labels
+            .get("dp_size")
+            .map(String::as_str),
+        Some("4")
+    );
+    assert!(!worker
+        .metadata()
+        .spec
+        .labels
+        .contains_key(DP_SIZE_LOCAL_LABEL));
+    assert_eq!(
+        worker
+            .metadata()
+            .discovered_labels
+            .get(DP_SIZE_LOCAL_LABEL)
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(worker.max_running_requests(), Some(128));
+}
