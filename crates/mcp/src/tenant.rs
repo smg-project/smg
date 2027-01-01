@@ -46,10 +46,25 @@ impl Serialize for TenantId {
     }
 }
 
+fn deserialize_arc_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<str>, D::Error> {
+    struct ArcStrVisitor;
+    impl serde::de::Visitor<'_> for ArcStrVisitor {
+        type Value = Arc<str>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Arc::from(v))
+        }
+    }
+    deserializer.deserialize_str(ArcStrVisitor)
+}
+
 impl<'de> Deserialize<'de> for TenantId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(Self(Arc::from(s)))
+        deserialize_arc_str(deserializer).map(Self)
     }
 }
 
@@ -69,7 +84,10 @@ impl SessionId {
 
 impl Default for SessionId {
     fn default() -> Self {
-        Self(Arc::from(uuid::Uuid::now_v7().to_string()))
+        let mut buf = uuid::Uuid::encode_buffer();
+        Self(Arc::from(
+            &*uuid::Uuid::now_v7().hyphenated().encode_lower(&mut buf),
+        ))
     }
 }
 
@@ -87,8 +105,7 @@ impl Serialize for SessionId {
 
 impl<'de> Deserialize<'de> for SessionId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(Self(Arc::from(s)))
+        deserialize_arc_str(deserializer).map(Self)
     }
 }
 

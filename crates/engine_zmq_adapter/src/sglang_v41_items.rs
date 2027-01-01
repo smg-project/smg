@@ -183,7 +183,17 @@ fn deepseek_v41_items(
         .ok_or_else(|| format!("{PREFIX} pixel_values are not inline"))?;
     let row_bytes = match rows {
         0 => 0,
-        rows => bytes.len() / rows as usize,
+        rows => {
+            let rows_usize = usize::try_from(rows)
+                .map_err(|_| format!("{PREFIX} pixel_values row count {rows} overflows usize"))?;
+            if bytes.len() % rows_usize != 0 {
+                return Err(format!(
+                    "{PREFIX} pixel_values has {} bytes, not divisible by {rows} rows",
+                    bytes.len()
+                ));
+            }
+            bytes.len() / rows_usize
+        }
     };
     let mut items = Vec::with_capacity(images);
     let mut start = 0usize;
@@ -196,6 +206,12 @@ fn deepseek_v41_items(
                 "{PREFIX} image {index} has a {height}x{width} grid but {count} patches"
             ));
         }
+        let span = last
+            .checked_sub(first)
+            .and_then(|diff| diff.checked_add(1))
+            .ok_or_else(|| {
+                format!("{PREFIX} image {index} has invalid placeholder range {first}..={last}")
+            })?;
         // SGLang fills in prompt order. Ranges must increase without overlap and may be adjacent.
         if let Some(previous) = previous_last.filter(|&previous| first <= previous) {
             return Err(format!(
@@ -205,7 +221,6 @@ fn deepseek_v41_items(
             ));
         }
         previous_last = Some(last);
-        let span = last - first + 1;
         if let Some(tokens) = &tokens {
             if span != tokens[index] {
                 return Err(format!(
@@ -223,7 +238,12 @@ fn deepseek_v41_items(
                 ));
             }
         }
-        let end = start + count as usize * row_bytes;
+        let end = usize::try_from(count)
+            .ok()
+            .and_then(|rows| rows.checked_mul(row_bytes))
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| format!("{PREFIX} image {index} pixel slice exceeds pixel_values"))?;
         let shape = std::iter::once(count)
             .chain(row_dims.iter().copied())
             .collect();
@@ -854,5 +874,175 @@ mod tests {
         let output = translate(batch).unwrap();
         let offsets: Vec<_> = output.mm_items.iter().map(|item| &item.offsets).collect();
         assert_eq!(offsets, [&Some(vec![(1, 5)]), &Some(vec![(7, 10)])]);
+    }
+
+    fn raw_v41_item(
+        shape: Vec<u64>,
+        bytes: Vec<u8>,
+        grids: &[i64],
+        patches: &[i64],
+        tokens: Option<&[i64]>,
+        offsets: Vec<(u64, u64)>,
+    ) -> super::SglangWireMmItem {
+        let mut model_specific_data = std::collections::BTreeMap::from([
+            (
+                "vit_grid".to_string(),
+                super::SglangWireTensor {
+                    dtype: "int64".to_string(),
+                    shape: vec![(grids.len() / 2) as u64, 2],
+                    data: super::WireArrayData::RawView(
+                        grids
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                },
+            ),
+            (
+                "patches_per_image".to_string(),
+                super::SglangWireTensor {
+                    dtype: "int64".to_string(),
+                    shape: vec![patches.len() as u64],
+                    data: super::WireArrayData::RawView(
+                        patches
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                },
+            ),
+        ]);
+        if let Some(tokens) = tokens {
+            model_specific_data.insert(
+                "types_per_image".to_string(),
+                super::SglangWireTensor {
+                    dtype: "int64".to_string(),
+                    shape: vec![tokens.len() as u64],
+                    data: super::WireArrayData::RawView(
+                        tokens
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                },
+            );
+        }
+        super::SglangWireMmItem {
+            modality: super::SglangWireModality::Image,
+            hash: None,
+            offsets: Some(offsets),
+            feature: Some(super::SglangWireTensor {
+                dtype: "uint8".to_string(),
+                shape,
+                data: super::WireArrayData::RawView(bytes.into()),
+            }),
+            model_specific_data,
+        }
+    }
+
+    #[test]
+    fn inverted_placeholder_range_returns_err_instead_of_underflow_panic() {
+        let item = raw_v41_item(vec![1, 1], vec![7], &[1, 1], &[1], None, vec![(10, 5)]);
+        let error = PerImageItems::default().cut(&item, Some(9)).unwrap_err();
+        assert!(
+            error.contains("image 0 has invalid placeholder range 10..=5"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn full_u64_placeholder_range_returns_err_instead_of_overflow_panic() {
+        let item = raw_v41_item(
+            vec![1, 1],
+            vec![7],
+            &[1, 1],
+            &[1],
+            None,
+            vec![(0, u64::MAX)],
+        );
+        let error = PerImageItems::default().cut(&item, Some(9)).unwrap_err();
+        assert!(
+            error.contains("image 0 has invalid placeholder range 0..=18446744073709551615"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn non_divisible_pixel_bytes_are_refused_and_valid_boundaries_pass() {
+        let bad = raw_v41_item(
+            vec![2, 1],
+            vec![10, 20, 30],
+            &[1, 1, 1, 1],
+            &[1, 1],
+            None,
+            vec![(0, 0), (1, 1)],
+        );
+        let error = PerImageItems::default().cut(&bad, Some(9)).unwrap_err();
+        assert!(
+            error.contains("pixel_values has 3 bytes, not divisible by 2 rows"),
+            "{error:?}"
+        );
+
+        let good = raw_v41_item(
+            vec![2, 1],
+            vec![10, 20],
+            &[1, 1, 1, 1],
+            &[1, 1],
+            Some(&[1, 1]),
+            vec![(5, 5), (6, 6)],
+        );
+        let items = PerImageItems::default()
+            .cut(&good, Some(9))
+            .unwrap()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0]
+                .feature
+                .as_ref()
+                .unwrap()
+                .data
+                .as_raw_view()
+                .unwrap()
+                .as_ref(),
+            &[10]
+        );
+        assert_eq!(
+            items[1]
+                .feature
+                .as_ref()
+                .unwrap()
+                .data
+                .as_raw_view()
+                .unwrap()
+                .as_ref(),
+            &[20]
+        );
+
+        let max_span = raw_v41_item(
+            vec![1, 1],
+            vec![42],
+            &[1, 1],
+            &[1],
+            None,
+            vec![(1, u64::MAX)],
+        );
+        let max_items = PerImageItems::default()
+            .cut(&max_span, Some(9))
+            .unwrap()
+            .unwrap();
+        assert_eq!(max_items[0].offsets, Some(vec![(1, u64::MAX)]));
+
+        let zero_rows = raw_v41_item(vec![0, 1], vec![], &[0, 1], &[0], None, vec![(0, 0)]);
+        let error = PerImageItems::default()
+            .cut(&zero_rows, Some(9))
+            .unwrap_err();
+        assert!(
+            error.contains("image 0 has a 0x1 grid but 0 patches"),
+            "{error:?}"
+        );
     }
 }
