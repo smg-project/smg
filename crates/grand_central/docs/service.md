@@ -159,6 +159,7 @@ Pass `--spec-file` on every start.
   `GetSnapshot`'s `SLICE_WORKERS` shows each row's own thresholds under `overload`; a field left unset there takes these flags, except on a worker of the `external` runtime, which takes no default.
 
 - A spec whose bindings all say `overload.enabled: false` switches the defaults off.
+  A mixed spec with pair load limits and a bare `single` binding switches them off for `single` workers while pair roles keep them.
   See [Overload](policy-spec.md#overload).
 
 - A count over 2^63 - 1 is refused.

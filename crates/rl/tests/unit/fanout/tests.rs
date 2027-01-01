@@ -580,9 +580,10 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     );
     let hook: crate::CacheFlushHook = {
         let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
-        Arc::new(move |urls| {
+        Arc::new(move |mut urls: Vec<String>| {
             let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
             Box::pin(async move {
+                urls.sort();
                 seen.lock().unwrap().push(urls);
                 notify.notify_waiters();
                 Ok(())
@@ -619,7 +620,9 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
             );
         }
     });
-    assert_eq!(seen.lock().unwrap()[0], vec![ok_url.clone()]);
+    let mut expected = vec![ok_url.clone(), "zmq://slow:1".to_string()];
+    expected.sort();
+    assert_eq!(seen.lock().unwrap()[0], expected);
 
     // Dropping inside a second live runtime while the first is idle must run on the live one.
     let rt2 = tokio::runtime::Builder::new_current_thread()
@@ -642,9 +645,10 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     let (seen2, notify2) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
     let hook2: crate::CacheFlushHook = {
         let (seen2, notify2) = (Arc::clone(&seen2), Arc::clone(&notify2));
-        Arc::new(move |urls| {
+        Arc::new(move |mut urls: Vec<String>| {
             let (seen2, notify2) = (Arc::clone(&seen2), Arc::clone(&notify2));
             Box::pin(async move {
+                urls.sort();
                 seen2.lock().unwrap().push(urls);
                 notify2.notify_waiters();
                 Ok(())
@@ -672,7 +676,9 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
                 .expect("drop inside another active runtime must schedule on current runtime");
         }
     });
-    assert_eq!(seen2.lock().unwrap()[0], vec![ok_url]);
+    let mut expected2 = vec![ok_url, "zmq://slow2:1".to_string()];
+    expected2.sort();
+    assert_eq!(seen2.lock().unwrap()[0], expected2);
 }
 
 #[tokio::test]
@@ -751,7 +757,9 @@ async fn cache_flush_hook_fires_for_completed_workers_when_fanout_is_cancelled()
             .await
             .expect("drop hook must fire for already-flushed worker");
     }
-    assert_eq!(seen.lock().unwrap()[0], vec![ok.url.clone()]);
+    let mut expected = vec![ok.url.clone(), "zmq://slow:1".to_string()];
+    expected.sort();
+    assert_eq!(seen.lock().unwrap()[0], expected);
 
     let panic_st = Arc::new(RlState::new(
         Arc::new(FakeView(vec![worker("w1", &ok.url, RuntimeType::Sglang)])),
@@ -842,4 +850,238 @@ async fn a_fanout_reaches_workers_over_their_engine_connection() {
         assert_eq!(seen[0].0, "release_memory_occupation");
         assert_eq!(seen[0].1, Some(json!({"tags": ["kv_cache"]})));
     }
+}
+
+#[tokio::test]
+async fn fanout_partial_cancel_flushes_completed_and_inflight_not_queued_or_refused() {
+    use std::{future::pending, sync::Mutex, time::Duration};
+
+    use async_trait::async_trait;
+    use axum::routing::any;
+    use tokio::{
+        net::TcpListener,
+        sync::Notify,
+        time::{timeout_at, Instant as TokioInstant},
+    };
+
+    use crate::calls::{CallFailure, RankReply, RlControlCalls};
+
+    #[derive(Debug)]
+    struct ParkCall(Arc<Notify>);
+    #[async_trait]
+    impl RlControlCalls for ParkCall {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.0.notify_one();
+            pending().await
+        }
+    }
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+    let err_500 = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({}), 0).await;
+    let unstarted = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+
+    let http_arrived = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let park_addr = listener.local_addr().unwrap();
+    let park_app = axum::Router::new().route(
+        "/{*path}",
+        any({
+            let http_arrived = Arc::clone(&http_arrived);
+            move || {
+                let http_arrived = Arc::clone(&http_arrived);
+                async move {
+                    http_arrived.notify_one();
+                    pending::<StatusCode>().await
+                }
+            }
+        }),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test stub server")]
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, park_app).await;
+    });
+    let park_http_url = format!("http://{park_addr}");
+
+    let zmq_arrived = Arc::new(Notify::new());
+    let mut inflight_zmq = worker("in-zmq", "zmq://in-zmq:1", RuntimeType::TokenSpeed);
+    (inflight_zmq.connection_mode, inflight_zmq.control_url) = (ConnectionMode::Zmq, None);
+    inflight_zmq.control_calls = Some(Arc::new(ParkCall(Arc::clone(&zmq_arrived))));
+
+    let mut no_ctl = worker("no-ctl", "grpc://no-ctl:30000", RuntimeType::Sglang);
+    (no_ctl.connection_mode, no_ctl.control_url) = (ConnectionMode::Grpc, None);
+
+    let targets = vec![
+        worker("refused", &err_500.url, RuntimeType::Sglang),
+        no_ctl,
+        worker("done", &ok.url, RuntimeType::Sglang),
+        worker("in-http", &park_http_url, RuntimeType::Sglang),
+        inflight_zmq,
+        worker("queued", &unstarted.url, RuntimeType::Sglang),
+    ];
+    let st = RlState::new(
+        Arc::new(FakeView(targets.clone())),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 2,
+        },
+    );
+    let (seen, notify) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
+    let hook: crate::CacheFlushHook = {
+        let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+        Arc::new(move |mut urls: Vec<String>| {
+            let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                notify.notify_one();
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+
+    let req = ProxyRequest::from_parts(
+        Method::POST,
+        "flush_cache",
+        None,
+        &HeaderMap::new(),
+        Bytes::new(),
+    )
+    .unwrap();
+    let mut fut = Box::pin(run_fanout(&st, targets, &req));
+    tokio::select! {
+        _ = &mut fut => panic!("in-flight targets must stay parked"),
+        () = async {
+            tokio::join!(http_arrived.notified(), zmq_arrived.notified());
+        } => {}
+    }
+    drop(fut);
+    let deadline = TokioInstant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_empty() {
+        let notified = notify.notified();
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        timeout_at(deadline, notified)
+            .await
+            .expect("cancelled fan-out must flush completed and in-flight targets");
+    }
+    #[expect(clippy::disallowed_methods, reason = "test barrier for spawned flush")]
+    tokio::spawn(async {}).await.unwrap();
+
+    let mut expected = vec![ok.url, park_http_url, "zmq://in-zmq:1".to_string()];
+    expected.sort();
+    let batches = seen.lock().unwrap();
+    assert_eq!(
+        batches.len(),
+        1,
+        "cancelled fan-out must batch completed and in-flight targets into one flush call"
+    );
+    assert_eq!(batches[0], expected);
+    assert!(
+        unstarted.seen().is_empty(),
+        "queued target past concurrency cap must not have been dispatched"
+    );
+}
+
+#[tokio::test]
+async fn fanout_2xx_flushes_once_and_non_mutating_cancel_does_not_flush() {
+    use std::{future::pending, sync::Mutex, time::Duration};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use crate::calls::{CallFailure, RankReply, RlControlCalls};
+
+    #[derive(Debug)]
+    struct ParkCall(Arc<Notify>);
+    #[async_trait]
+    impl RlControlCalls for ParkCall {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.0.notify_one();
+            pending().await
+        }
+    }
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+    let started = Arc::new(Notify::new());
+    let mut parked = worker("p1", "zmq://p1:1", RuntimeType::TokenSpeed);
+    (parked.connection_mode, parked.control_url) = (ConnectionMode::Zmq, None);
+    parked.control_calls = Some(Arc::new(ParkCall(Arc::clone(&started))));
+
+    let workers = vec![worker("ok1", &ok.url, RuntimeType::Sglang), parked];
+    let st = state(workers, 2);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook: crate::CacheFlushHook = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |mut urls: Vec<String>| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    for (uri, body) in [
+        (
+            "/engine/pause_generation?selector=engine%3Dtokenspeed",
+            "{}",
+        ),
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dtokenspeed",
+            r#"{"model_path":"/m","flush_cache":false}"#,
+        ),
+    ] {
+        let mut fut = Box::pin(
+            app.clone().oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            ),
+        );
+        tokio::select! {
+            _ = &mut fut => panic!("parked call must stay pending for {uri}"),
+            () = started.notified() => {}
+        }
+        drop(fut);
+    }
+    #[expect(clippy::disallowed_methods, reason = "test barrier for spawned flush")]
+    tokio::spawn(async {}).await.unwrap();
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "cancelled non-mutating or flush_cache:false fan-out must not flush"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    #[expect(clippy::disallowed_methods, reason = "test barrier for spawned flush")]
+    tokio::spawn(async {}).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![vec![ok.url]],
+        "2xx fan-out flush must invoke hook exactly once"
+    );
 }

@@ -28,12 +28,15 @@ use super::{
 };
 use crate::{
     document::spec::QueueOrder,
-    engine::framework::{
-        admission::{
-            at_the_in_flight_read, edges::tests::logged, over_bit, sizing::tests as sizing_tests,
-            BandTerms, Since,
+    engine::{
+        framework::{
+            admission::{
+                at_the_in_flight_read, edges::tests::logged, over_bit,
+                sizing::tests as sizing_tests, BandTerms, Since,
+            },
+            limits::Charged,
         },
-        limits::Charged,
+        in_process::InProcess,
     },
     stages::cost_terms::CostTerm,
     tracking::Placed,
@@ -4932,4 +4935,1269 @@ fn gone_brackets_retirement_marks_with_odd_then_even_restating_generation() {
         before.wrapping_add(2),
         "restating must finish even at before + 2 after gone()"
     );
+}
+
+#[test]
+fn room_on_closes_finite_in_flight_rule_on_load_panic() {
+    use super::super::{booked::Measure, uncounted_bit, DeferredPayloads, LoadDefer};
+    use crate::{
+        engine::{records::WorkerVerdict, view::Role},
+        stages::cost_terms::LoadField,
+    };
+
+    let banded = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 80,
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let cases = [
+        (
+            "plain",
+            measure::sizing(COUNT_ONLY),
+            false,
+            false,
+            1,
+            over_bit(0, 0),
+        ),
+        (
+            "mixed",
+            measure::sizing(COUNT_ONLY),
+            true,
+            false,
+            1,
+            over_bit(0, 0),
+        ),
+        (
+            "banded-uncounted",
+            banded,
+            false,
+            true,
+            2,
+            over_bit(0, 0) | over_bit(0, 1),
+        ),
+    ];
+    for (label, hold, mixed_request, with_uncounted, levels, rule0_bits) in cases {
+        let raw_url = "http://user:secret@10.0.0.1:8000/v1?token=topsecret";
+        let w0 = ready_worker(raw_url, MODEL);
+        let redacted = w0.redacted_url().to_owned();
+        let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let mut rule0 = live(0, if mixed_request { 1000.0 } else { 2.0 });
+        if mixed_request {
+            rule0.terms.in_flight = 100.0;
+            rule0.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+        }
+        let mut rules = vec![rule0];
+        if with_uncounted {
+            let mut report_only =
+                load_limit(&[(CostTerm::Load(LoadField::Running), 1.0)], 10.0, None);
+            report_only.index = 1;
+            rules.push(report_only);
+        }
+        let mut admitted = Admitted::new(1);
+        admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
+        let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
+        let ids = vec![worker_id(&*w0)];
+        let room = Room {
+            admitted,
+            load_limits,
+            clock: DecisionClock::new(),
+            workers,
+            ids,
+        };
+        let start = Instant::now();
+        if with_uncounted {
+            room.staffed(&Arc::new(LoadSnapshot::default()), start);
+        } else {
+            room.staffed(&room.loads(&[(0, 0)], start), start);
+        }
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("worker registered on room");
+        if with_uncounted {
+            assert_ne!(member.load.over.load(SeqCst) & uncounted_bit(1), 0);
+        }
+        assert_eq!(member.load.over.load(SeqCst) & rule0_bits, 0);
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) {
+                panic_any("worker load panics inside room_on");
+            }
+        });
+        let mut measured = Measure::NONE;
+        let output = logged(|| {
+            let mut payloads = DeferredPayloads::default();
+            let _defer = LoadDefer::enter(&mut payloads);
+            measured = room.load_limits.measure(levels - 1);
+        });
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(
+            measured,
+            Measure::FULL,
+            "{label}: measure must return FULL when sole worker panics in room_on"
+        );
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_eq!(
+            member.load.over.load(SeqCst) & rule0_bits,
+            rule0_bits,
+            "{label}: finite candidate.in_flight marks must close immediately on room_on panic"
+        );
+        assert!(room.overloaded(0));
+        assert!(
+            (0..levels).all(|level| !room.load_limits.open_at(level)),
+            "{label}: every band level must close immediately after room_on panic"
+        );
+        assert!(!room.load_limits.book(Part::default(), FIRST));
+        if mixed_request {
+            assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+            assert_eq!(
+                room.admitted
+                    .verdicts(&room.load_limits, None)
+                    .for_request(1, 0)
+                    .overloaded(Role::Single, (room.ids[0], 0)),
+                Some(true)
+            );
+        }
+        let warns: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("a worker's load read panicked"))
+            .collect();
+        assert_eq!(
+            warns.len(),
+            1,
+            "{label}: room_on panic must warn once per episode: {output}"
+        );
+        assert!(warns[0].contains(&redacted));
+        assert!(!output.contains("secret") && !output.contains("topsecret"));
+
+        armed.store(false, SeqCst);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst) & rule0_bits, 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+        if mixed_request {
+            assert!(member.load.stated[0].room(0).is_finite());
+        }
+        assert!(room.load_limits.book(Part::default(), FIRST));
+        room.load_limits.unbook(FIRST);
+    }
+}
+
+#[test]
+fn room_on_excludes_panicked_worker_stale_request_room_from_two_worker_measure() {
+    use super::super::{DeferredPayloads, LoadDefer};
+
+    let mut mixed = live(0, 1000.0);
+    mixed.terms.in_flight = 100.0;
+    mixed.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let room = room_holding(measure::sizing(COUNT_ONLY), |_| vec![mixed], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let m0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("w0");
+    let m1 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[1], 0))
+        .expect("w1");
+    let w1_guards: Vec<_> = (0..8)
+        .map(|_| Placed::from(Arc::clone(&room.workers[1])).guard(None))
+        .collect();
+    assert!(m0.load.stated[0].room(0) > 900.0);
+    assert!(m1.load.stated[0].room(0) < 250.0);
+    let w0_url = room.workers[0].url().to_owned();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == w0_url {
+            panic_any("w0 panics in two-worker mixed room_on");
+        }
+    });
+    let measured = {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
+        room.load_limits.measure(0)
+    };
+    assert_ne!(m0.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert_eq!(m0.load.stated[0].room(0), f64::NEG_INFINITY);
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    assert!(
+        measured.request_room > 0.0 && measured.request_room < 250.0,
+        "panicked w0's stale request_room must not pollute measure over healthy w1: {measured:?}"
+    );
+    assert!(room.load_limits.open());
+    drop(_hook);
+    drop(w1_guards);
+}
+
+#[test]
+fn room_on_load_panic_defers_reentrant_payload_drop_past_sizing_lock() {
+    use super::super::{booked::Measure, DeferredPayloads, LoadDefer, RETIRED};
+
+    struct GoneOnDrop {
+        member: Arc<Since>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for GoneOnDrop {
+        fn drop(&mut self) {
+            self.member.gone();
+            self.dropped.store(true, SeqCst);
+        }
+    }
+
+    let (room, member, _) = single(measure::sizing(COUNT_ONLY), vec![live(0, 10.0)], 0);
+    let room = Arc::new(room);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = mpsc::channel();
+    let room_bg = Arc::clone(&room);
+    let member_bg = Arc::clone(&member);
+    let dropped_bg = Arc::clone(&dropped);
+    let handle = thread::spawn(move || {
+        let fire = Arc::new(AtomicBool::new(true));
+        let member_cb = Arc::clone(&member_bg);
+        let dropped_cb = Arc::clone(&dropped_bg);
+        let _hook = on_worker_load(move |_| {
+            if fire.swap(false, SeqCst) {
+                panic_any(GoneOnDrop {
+                    member: Arc::clone(&member_cb),
+                    dropped: Arc::clone(&dropped_cb),
+                });
+            }
+        });
+        let measured = {
+            let mut payloads = DeferredPayloads::default();
+            let _defer = LoadDefer::enter(&mut payloads);
+            room_bg.load_limits.measure(0)
+        };
+        let _ = done_tx.send(measured);
+    });
+    let measured = done_rx
+        .recv_timeout(STUCK)
+        .expect("room_on panic under LoadDefer must not deadlock Sizing::inner on payload drop");
+    handle.join().expect("room_on LoadDefer thread completed");
+    assert_eq!(measured, Measure::FULL);
+    assert!(dropped.load(SeqCst));
+    assert_ne!(member.load.over.load(SeqCst) & RETIRED, 0);
+    assert!(!room.load_limits.open());
+}
+
+fn sized_queue_engine(order: &str, rules: serde_json::Value) -> &'static InProcess {
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+    };
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "random"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": { "single": rules },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 60_000,
+                        "order": order
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid sized queue policy spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+#[test]
+fn first_fit_queue_closes_panicking_worker_inside_room_on() {
+    use serde_json::json;
+
+    use crate::{
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, WorkerLists},
+            records::WorkerVerdict,
+            view::Role,
+            PlaceRequest, Prompt, Unplaced,
+        },
+        tracking::{lease::ReleaseReason, placement::Placement},
+    };
+
+    let engine = sized_queue_engine(
+        "first-fit",
+        json!([
+            { "limit": 100, "reopen_at_percent": 100, "metrics": [{ "name": "sent.tokens" }] },
+            { "limit": 10, "reopen_at_percent": 100, "metrics": [{ "name": "candidate.in_flight" }] }
+        ]),
+    );
+    let w0: Arc<dyn Worker> = ready_worker("http://ff-w0:8000", MODEL);
+    let w1: Arc<dyn Worker> = ready_worker("http://ff-w1:8000", MODEL);
+    let id0 = worker_id(&*w0);
+    let id1 = worker_id(&*w1);
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let tokens80 = vec![1_u32; 80];
+    let tokens10 = vec![1_u32; 10];
+    let place = |tokens: &[u32], ticket| {
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+        req.priority = -10;
+        req.ticket = ticket;
+        req.prompt = Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        };
+        engine.place(&req).map(Placement::kept)
+    };
+    let prime = place(&tokens10, None).expect("prime staffs both first-fit workers");
+    drop(prime);
+    let (admitted, limits) = engine.with_spec(|spec| {
+        let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
+        let limits = admitted.load_limits(0, MODEL).expect("load limits");
+        (admitted, limits)
+    });
+    let m0 = admitted
+        .member_of(&limits, 0, (id0, 0))
+        .expect("ff_w0 member");
+    let m1 = admitted
+        .member_of(&limits, 0, (id1, 0))
+        .expect("ff_w1 member");
+    let t0 = Target {
+        id: id0,
+        ..Target::default()
+    };
+    let t1_target = Target {
+        id: id1,
+        ..Target::default()
+    };
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(admitted.record(Key::Seed(101), &limits, tok(50), FIRST, &t0));
+    assert!(admitted.record(Key::Seed(102), &limits, tok(50), FIRST, &t0));
+    assert!(admitted.record(Key::Seed(103), &limits, tok(50), FIRST, &t1_target));
+    assert!(admitted.record(Key::Seed(104), &limits, tok(50), FIRST, &t1_target));
+    assert!(!limits.open());
+    let Err(Unplaced::Held(t1)) = place(&tokens80, None) else {
+        panic!("first-fit: 80-token arrival must queue when both workers are full");
+    };
+    let Err(Unplaced::Held(t2)) = place(&tokens10, None) else {
+        panic!("first-fit: 10-token t2 must queue behind t1");
+    };
+    let Err(Unplaced::Held(t3)) = place(&tokens10, None) else {
+        panic!("first-fit: 10-token t3 must queue behind t2");
+    };
+
+    admitted.unbook(Key::Seed(102), FIRST);
+    admitted.unbook(Key::Seed(104), FIRST);
+    assert_eq!(m0.load.over.load(SeqCst), 0);
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    let w1_url = w1.url().to_owned();
+    let armed = Arc::new(AtomicBool::new(true));
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let panicked_cb = Arc::clone(&panicked);
+    let m1_cb = Arc::clone(&m1);
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == w1_url
+            && armed_cb.load(SeqCst)
+            && !m1_cb.load.judging.is_locked()
+            && m1_cb.load.restating.load(SeqCst) & 1 == 0
+        {
+            panicked_cb.fetch_add(1, SeqCst);
+            panic_any("ff_w1 panics inside first-fit room_on");
+        }
+    });
+    engine.sweep(Instant::now() + Duration::from_secs(1));
+
+    assert_eq!(
+        panicked.load(SeqCst),
+        1,
+        "first-fit: sweep wake must panic on ff_w1 inside room_on"
+    );
+    assert!(m1.load.load_panicked.load(SeqCst));
+    assert_ne!(
+        m1.load.over.load(SeqCst) & over_bit(1, 0),
+        0,
+        "first-fit: finite candidate.in_flight rule on ff_w1 must close when room_on panics"
+    );
+    assert_eq!(m0.load.over.load(SeqCst), 0);
+    assert!(
+        !limits.open(),
+        "first-fit: room must have zero free workers beyond t2's turn after ff_w1 panics"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-10))
+            .overloaded(Role::Single, (id1, 0)),
+        Some(true),
+        "first-fit: verdicts must report panicked ff_w1 overloaded"
+    );
+    let Err(Unplaced::Held(_)) = place(&tokens10, Some(t3)) else {
+        panic!("first-fit: t3 must NOT be granted a second turn after ff_w1 panicked in room_on");
+    };
+    let p_t2 = place(&tokens10, Some(t2)).expect("first-fit: t2 places on healthy ff_w0");
+
+    armed.store(false, SeqCst);
+    drop(_hook);
+    engine.sweep(Instant::now() + Duration::from_secs(2));
+    assert!(!m1.load.load_panicked.load(SeqCst));
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    let p_t3 = place(&tokens10, Some(t3)).expect("first-fit: t3 places after ff_w1 recovers");
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    drop((p_t2, p_t3));
+    admitted.unbook(Key::Seed(101), FIRST);
+    admitted.unbook(Key::Seed(103), FIRST);
+}
+
+#[test]
+fn best_fit_queue_closes_panicking_worker_inside_room_on() {
+    use serde_json::json;
+
+    use crate::{
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, WorkerLists},
+            records::WorkerVerdict,
+            view::Role,
+            PlaceRequest, Prompt, Unplaced,
+        },
+        tracking::{lease::ReleaseReason, placement::Placement},
+    };
+
+    let engine = sized_queue_engine(
+        "best-fit",
+        json!([
+            { "limit": 2, "reopen_at_percent": 100, "metrics": [{ "name": "candidate.in_flight" }] }
+        ]),
+    );
+    let w0: Arc<dyn Worker> = without_runtime_state(ready_worker("http://bf-w0:8000", MODEL));
+    let w1: Arc<dyn Worker> = without_runtime_state(ready_worker("http://bf-w1:8000", MODEL));
+    let id0 = worker_id(&*w0);
+    let id1 = worker_id(&*w1);
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let tokens10 = vec![1_u32; 10];
+    let place = |tokens: &[u32], ticket| {
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+        req.priority = -10;
+        req.ticket = ticket;
+        req.prompt = Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        };
+        engine.place(&req).map(Placement::kept)
+    };
+    let prime = place(&tokens10, None).expect("prime staffs both best-fit workers");
+    drop(prime);
+    let (admitted, limits) = engine.with_spec(|spec| {
+        let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
+        let limits = admitted.load_limits(0, MODEL).expect("load limits");
+        (admitted, limits)
+    });
+    let m0 = admitted
+        .member_of(&limits, 0, (id0, 0))
+        .expect("bf_w0 member");
+    let m1 = admitted
+        .member_of(&limits, 0, (id1, 0))
+        .expect("bf_w1 member");
+    let g0a = Placed::from(Arc::clone(&w0)).guard(None);
+    let g0b = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1a = Placed::from(Arc::clone(&w1)).guard(None);
+    let g1b = Placed::from(Arc::clone(&w1)).guard(None);
+    engine.sweep(Instant::now() + Duration::from_secs(1));
+    assert!(!limits.open());
+    let Err(Unplaced::Held(bt1)) = place(&tokens10, None) else {
+        panic!("best-fit: bt1 must queue when both workers are full");
+    };
+    let Err(Unplaced::Held(bt2)) = place(&tokens10, None) else {
+        panic!("best-fit: bt2 must queue behind bt1");
+    };
+    let Err(Unplaced::Held(bt3)) = place(&tokens10, None) else {
+        panic!("best-fit: bt3 must queue behind bt2");
+    };
+
+    drop((g0b, g1b));
+    let w1_url = w1.url().to_owned();
+    let armed = Arc::new(AtomicBool::new(true));
+    let w1_calls = Arc::new(AtomicUsize::new(0));
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let w1_calls_cb = Arc::clone(&w1_calls);
+    let panicked_cb = Arc::clone(&panicked);
+    let m1_cb = Arc::clone(&m1);
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == w1_url
+            && armed_cb.load(SeqCst)
+            && !m1_cb.load.judging.is_locked()
+            && m1_cb.load.restating.load(SeqCst) & 1 == 0
+            && w1_calls_cb.fetch_add(1, SeqCst) == 1
+        {
+            panicked_cb.fetch_add(1, SeqCst);
+            panic_any("bf_w1 panics inside best-fit second room_on pass");
+        }
+    });
+    engine.sweep(Instant::now() + Duration::from_secs(2));
+
+    assert_eq!(
+        panicked.load(SeqCst),
+        1,
+        "best-fit: second BestFit::next measure must panic on bf_w1"
+    );
+    assert!(m1.load.load_panicked.load(SeqCst));
+    assert_ne!(
+        m1.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "best-fit: bf_w1 must close immediately when room_on panics"
+    );
+    assert_eq!(m0.load.over.load(SeqCst), 0);
+    assert!(
+        !limits.open(),
+        "best-fit: room must have zero remaining free workers beyond bt1's turn"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-10))
+            .overloaded(Role::Single, (id1, 0)),
+        Some(true)
+    );
+    let Err(Unplaced::Held(_)) = place(&tokens10, Some(bt2)) else {
+        panic!("best-fit: bt2 must NOT be granted a second turn after bf_w1 panicked in room_on");
+    };
+    let p_bt1 = place(&tokens10, Some(bt1)).expect("best-fit: bt1 places on healthy bf_w0");
+
+    armed.store(false, SeqCst);
+    drop(_hook);
+    engine.sweep(Instant::now() + Duration::from_secs(3));
+    assert!(!m1.load.load_panicked.load(SeqCst));
+    assert_eq!(m1.load.over.load(SeqCst), 0);
+    let p_bt2 = place(&tokens10, Some(bt2)).expect("best-fit: bt2 places after bf_w1 recovers");
+    engine.give_up(bt3, ReleaseReason::ClientGone);
+    drop((p_bt1, p_bt2, g0a, g1a));
+}
+
+fn pd_preempt_entries() -> BandEntries {
+    use crate::document::spec::QueuePreemptible;
+
+    BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ])
+}
+
+fn banded_preempt_hold() -> Hold {
+    use crate::document::spec::QueuePreemptible;
+
+    Hold {
+        entries: BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                limit_percent: 100,
+                ..BandTerms::default()
+            },
+            BandTerms {
+                bands: (-50, -11),
+                limit_percent: 50,
+                ..BandTerms::default()
+            },
+            BandTerms {
+                bands: (-100, -51),
+                limit_percent: 50,
+                ..BandTerms::default()
+            },
+        ])
+        .putting_out([
+            (false, QueuePreemptible::Never),
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..COUNT_ONLY
+    }
+}
+
+#[test]
+fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+    };
+    use crate::engine::{decision::Pair, records::WorkerVerdict, view::Role};
+
+    let part = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    for (panic_call, mixed_request) in [(0, false), (1, false), (0, true)] {
+        let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
+        p_tokens.index = 0;
+        p_tokens.role = "prefill";
+        let mut p_if = live(1, if mixed_request { 1000.0 } else { 10.0 });
+        p_if.role = "prefill";
+        if mixed_request {
+            p_if.terms.in_flight = 100.0;
+            p_if.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+        }
+        let d_rule = LoadLimitRule {
+            index: 2,
+            role: "decode",
+            pool: 1,
+            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+        };
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "batch",
+            (-100, -1),
+            vec![p_tokens, p_if, d_rule],
+            Hold {
+                entries: pd_preempt_entries(),
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let limits = admitted.load_limits(0, MODEL).expect("admission on");
+        let clock = DecisionClock::new();
+        let start = Instant::now();
+        let p0 = ready_worker(
+            "http://user:secret@prefill-0:8000/v1?token=topsecret",
+            MODEL,
+        );
+        let redacted = p0.redacted_url().to_owned();
+        let d0 = ready_worker("http://decode-0:8000", MODEL);
+        let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+        let p_ids = vec![worker_id(&*p0)];
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+        let d_ids = vec![worker_id(&*d0)];
+        let loads = Arc::new(LoadSnapshot::default());
+        admitted.staffed(
+            &limits,
+            0,
+            (&p_workers, &p_ids, None),
+            Some(&loads),
+            &clock,
+            start,
+        );
+        admitted.staffed(
+            &limits,
+            1,
+            (&d_workers, &d_ids, None),
+            Some(&loads),
+            &clock,
+            start,
+        );
+        let p0_member = admitted
+            .member_of(&limits, 0, (p_ids[0], 0))
+            .expect("prefill member");
+        let pair_target = Target {
+            id: p_ids[0],
+            pair: Some(Pair {
+                decode_id: d_ids[0],
+                ..Pair::default()
+            }),
+            ..Target::default()
+        };
+        assert!(admitted.record(
+            Key::Seed(1),
+            &limits,
+            part(8),
+            FIRST | DECODES,
+            &pair_target
+        ));
+        let listed = admitted
+            .list_placed(
+                &limits,
+                (part(8), FIRST | DECODES, -100),
+                &pair_target,
+                Carried::default(),
+            )
+            .expect("pair victim listed");
+        listed.guard_added();
+        assert_eq!(p0_member.load.over.load(SeqCst), 0);
+        assert_eq!(limits.lacking_checked(0), (DECODES, false));
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == panic_call && armed_cb.load(SeqCst) {
+                panic_any("prefill load panics inside reopens");
+            }
+        });
+        let mut outcome = PutOut::OffPath;
+        let output = logged(|| {
+            outcome = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+        });
+        assert_eq!(calls.load(SeqCst), panic_call + 1);
+        assert!(
+            matches!(outcome, PutOut::None),
+            "call={panic_call}, mixed={mixed_request}: reopens panic must not evict: {outcome:?}"
+        );
+        assert!(p0_member.load.load_panicked.load(SeqCst));
+        assert_eq!(
+            p0_member.load.over.load(SeqCst) & over_bit(1, 0),
+            over_bit(1, 0),
+            "call={panic_call}, mixed={mixed_request}: finite candidate.in_flight rule must close"
+        );
+        assert_eq!(
+            limits.lacking_checked(0),
+            (FIRST | DECODES, false),
+            "call={panic_call}, mixed={mixed_request}: prefill pool must close immediately"
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&limits, Some(-10))
+                .overloaded(Role::Prefill, (p_ids[0], 0)),
+            Some(true)
+        );
+        if mixed_request {
+            assert_eq!(p0_member.load.stated[1].room(0), f64::NEG_INFINITY);
+        }
+        let warns: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("a worker's load read panicked"))
+            .collect();
+        assert_eq!(warns.len(), 1, "reopens panic must warn once: {output}");
+        assert!(warns[0].contains(&redacted));
+        assert!(!output.contains("secret") && !output.contains("topsecret"));
+
+        armed.store(false, SeqCst);
+        admitted.swept(&clock, start + Duration::from_secs(1));
+        assert_eq!(p0_member.load.over.load(SeqCst), 0);
+        assert!(!p0_member.load.load_panicked.load(SeqCst));
+        assert_eq!(limits.lacking_checked(0), (DECODES, false));
+        if mixed_request {
+            assert!(p0_member.load.stated[1].room(0).is_finite());
+        }
+        drop(listed);
+        admitted.unbook(Key::Seed(1), FIRST | DECODES);
+    }
+}
+
+#[test]
+fn reopens_aborts_pd_eviction_when_serves_panic_exhausts_prefill_room() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+    };
+    use crate::engine::decision::Pair;
+
+    let part = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let mut p_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
+    p_tokens.index = 0;
+    p_tokens.role = "prefill";
+    let mut p_if = live(1, 10.0);
+    p_if.role = "prefill";
+    let d_rule = LoadLimitRule {
+        index: 2,
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![p_tokens, p_if, d_rule],
+        Hold {
+            entries: pd_preempt_entries(),
+            ..COUNT_ONLY
+        },
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let p0 = ready_worker("http://prefill-0:8000", MODEL);
+    let p1 = ready_worker("http://prefill-1:8000", MODEL);
+    let d0 = ready_worker("http://decode-0:8000", MODEL);
+    let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let p_ids = vec![worker_id(&*p0), worker_id(&*p1)];
+    let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let d_ids = vec![worker_id(&*d0)];
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_workers, &p_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_workers, &d_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    let p0_member = admitted
+        .member_of(&limits, 0, (p_ids[0], 0))
+        .expect("p0 member");
+    let t_p0 = Target {
+        id: p_ids[0],
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let t_p1 = Target {
+        id: p_ids[1],
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert!(limits.book(part(0), FIRST));
+    assert!(admitted.record(Key::Seed(1), &limits, part(8), FIRST | DECODES, &t_p1));
+    assert!(admitted.record(Key::Seed(2), &limits, part(8), FIRST, &t_p0));
+    let v1 = admitted
+        .list_placed(
+            &limits,
+            (part(8), FIRST | DECODES, -100),
+            &t_p1,
+            Carried::default(),
+        )
+        .expect("v1 listed");
+    v1.guard_added();
+    let v0 = admitted
+        .list_placed(
+            &limits,
+            (part(8), FIRST | DECODES, -100),
+            &t_p0,
+            Carried::default(),
+        )
+        .expect("v0 listed");
+    v0.guard_added();
+    let p0_url = p0.url().to_owned();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == p0_url {
+            panic_any("p0 panics in serves while p1 stays healthy");
+        }
+    });
+    let aborted = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+    assert!(
+        matches!(aborted, PutOut::None),
+        "closing p0 in serves must exhaust prefill free <= turns_out and abort eviction: {aborted:?}"
+    );
+    assert_ne!(p0_member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+    drop(_hook);
+    limits.unbook(FIRST);
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    let healthy = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+    assert!(
+        matches!(healthy, PutOut::Evicted(-100)),
+        "healthy reopens must still evict once capacity recovers: {healthy:?}"
+    );
+    drop((v0, v1));
+    admitted.unbook(Key::Seed(1), FIRST | DECODES);
+    admitted.unbook(Key::Seed(2), FIRST);
+}
+
+#[test]
+fn reopens_panic_on_unbounded_only_in_flight_rule_leaves_rule_unmarked() {
+    use super::super::put_out::{Carried, PutOut};
+
+    let (room, member, _) = single(
+        Hold {
+            entries: pd_preempt_entries(),
+            ..COUNT_ONLY
+        },
+        vec![
+            load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None),
+            unbound_running_window(1),
+        ],
+        0,
+    );
+    assert!(room.pick(1, 0, Part::default()));
+    assert_eq!(member.load.over.load(SeqCst), over_bit(0, 0));
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("unbounded victim listed");
+    listed.guard_added();
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+    assert!(matches!(outcome, PutOut::None));
+    assert!(member.load.load_panicked.load(SeqCst));
+    assert_eq!(
+        member.load.over.load(SeqCst),
+        over_bit(0, 0),
+        "unbounded-only candidate.in_flight panic in reopens must not mark unbound rule"
+    );
+    drop((_hook, listed));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+}
+
+#[test]
+fn reopens_panic_on_lower_band_closes_open_higher_band() {
+    use super::super::put_out::{Carried, PutOut};
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let mut rule0 = live(0, 10.0);
+    rule0.reopen = 100;
+    let (room, member, start) = single(banded_preempt_hold(), vec![rule0], 0);
+    let guards: Vec<_> = (0..5)
+        .map(|_| Placed::from(Arc::clone(&room.workers[0])).guard(None))
+        .collect();
+    assert_eq!(member.load.over.load(SeqCst), over_bit(0, 1));
+    assert!(room.load_limits.open_at(0));
+    assert!(!room.load_limits.open_at(1));
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("low-band victim listed");
+    listed.guard_added();
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    let outcome = room.load_limits.put_out_checked((-20, false), None, true);
+    assert!(matches!(outcome, PutOut::None));
+    assert!(member.load.load_panicked.load(SeqCst));
+    let all_levels = over_bit(0, 0) | over_bit(0, 1);
+    assert_eq!(
+        member.load.over.load(SeqCst) & all_levels,
+        all_levels,
+        "reopens panic on lower band must also close open higher band level 0"
+    );
+    assert!(
+        !room.load_limits.open_at(0),
+        "higher band level 0 must close immediately after lower-band reopens panic"
+    );
+    assert_eq!(
+        room.admitted
+            .verdicts(&room.load_limits, Some(-10))
+            .overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true)
+    );
+    armed.store(false, SeqCst);
+    drop(_hook);
+    drop((listed, guards));
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert!(room.load_limits.open_at(0));
+    assert!(room.load_limits.open_at(1));
+}
+
+#[test]
+fn reopens_load_panic_defers_reentrant_shard_drop_past_listed_lock() {
+    use super::super::{
+        put_out::{Carried, PutOut},
+        RETIRED,
+    };
+
+    struct ReenterShardOnDrop {
+        room: Arc<Room>,
+        target: Target,
+        at: Instant,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for ReenterShardOnDrop {
+        fn drop(&mut self) {
+            let extra = self.room.admitted.list_placed(
+                &self.room.load_limits,
+                (Part::default(), FIRST, -100),
+                &self.target,
+                Carried::default(),
+            );
+            drop(extra);
+            self.room.admitted.swept(&self.room.clock, self.at);
+            self.dropped.store(true, SeqCst);
+        }
+    }
+
+    let mut rule0 = live(0, 10.0);
+    rule0.reopen = 100;
+    let (room, member, start) = single(banded_preempt_hold(), vec![rule0], 0);
+    let room = Arc::new(room);
+    let guards: Vec<_> = (0..5)
+        .map(|_| Placed::from(Arc::clone(&room.workers[0])).guard(None))
+        .collect();
+    assert!(room.load_limits.open_at(0) && !room.load_limits.open_at(1));
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("low-band victim listed");
+    listed.guard_added();
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = mpsc::channel();
+    let room_bg = Arc::clone(&room);
+    let dropped_bg = Arc::clone(&dropped);
+    let handle = thread::spawn(move || {
+        let fire = Arc::new(AtomicBool::new(true));
+        let room_cb = Arc::clone(&room_bg);
+        let dropped_cb = Arc::clone(&dropped_bg);
+        let _hook = on_worker_load(move |_| {
+            if fire.swap(false, SeqCst) {
+                panic_any(ReenterShardOnDrop {
+                    room: Arc::clone(&room_cb),
+                    target,
+                    at: start + Duration::from_secs(1),
+                    dropped: Arc::clone(&dropped_cb),
+                });
+            }
+        });
+        let outcome = room_bg
+            .load_limits
+            .put_out_checked((-20, false), None, true);
+        let _ = done_tx.send(outcome);
+    });
+    let outcome = done_rx
+        .recv_timeout(STUCK)
+        .expect("reopens panic under LoadDefer must not deadlock shard.listed on payload drop");
+    handle.join().expect("reopens LoadDefer thread completed");
+    assert!(matches!(outcome, PutOut::None));
+    assert!(dropped.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst) & RETIRED, 0);
+    drop((listed, guards));
+}
+
+#[test]
+fn reopens_panic_during_release_deferred_seek_closes_open_higher_band() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            in_process::{lists::PublishedList, WorkerLists},
+            records::WorkerVerdict,
+            view::Role,
+            PlaceRequest, Unplaced,
+        },
+        stages::registry::StageRegistry,
+        tracking::lease::ReleaseReason,
+    };
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 10,
+                        "reopen_at_percent": 100,
+                        "metrics": [{ "name": "candidate.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        { "priority": -1, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+                        { "priority": -11, "size": 4, "timeout_ms": 60_000, "limit_percent": 50, "can_preempt": true },
+                        { "priority": -51, "size": 4, "timeout_ms": 60_000, "limit_percent": 50, "preemptible": "before_first_byte" }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+    }))
+    .expect("valid banded preemption policy spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let w0: Arc<dyn Worker> = ready_worker("http://rel-w0:8000", MODEL);
+    let w1: Arc<dyn Worker> = ready_worker("http://rel-w1:8000", MODEL);
+    let id0 = worker_id(&*w0);
+    let id1 = worker_id(&*w1);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let members = PublishedList::new(workers);
+    let place_prio = |priority: i32| {
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+        req.priority = priority;
+        engine.place(&req)
+    };
+    let mut victims = Vec::new();
+    let mut w0_guards = Vec::new();
+    let mut w1_guards = Vec::new();
+    for _ in 0..2 {
+        let w0_before = w0.load();
+        let (placed, wait) = engine.preemptible(|| place_prio(-100));
+        let mut kept = placed.expect("low-band victim places").kept();
+        let guard = kept.guard(None);
+        let picked = if w0.load() > w0_before {
+            w0.url().to_owned()
+        } else {
+            w1.url().to_owned()
+        };
+        victims.push((picked, kept, guard, wait));
+    }
+    assert_eq!((w0.load(), w1.load()), (1, 1));
+    while w0.load() < 5 {
+        w0_guards.push(Placed::from(Arc::clone(&w0)).guard(None));
+    }
+    while w1.load() < 5 {
+        w1_guards.push(Placed::from(Arc::clone(&w1)).guard(None));
+    }
+    let Err(Unplaced::Held(t1)) = place_prio(-20) else {
+        panic!("mid-band arrival must queue at 5/10 and evict one low-band victim");
+    };
+    let Err(Unplaced::Held(t2)) = place_prio(-20) else {
+        panic!("second mid-band arrival must queue behind t1");
+    };
+    let (admitted, limits) = engine.with_spec(|spec| {
+        let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
+        let limits = admitted.load_limits(0, MODEL).expect("load limits");
+        (admitted, limits)
+    });
+    assert_eq!(limits.lacking_checked(0), (0, false));
+    assert_eq!(limits.lacking_checked(1), (FIRST, false));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let evicted_idx = victims
+        .iter()
+        .position(|(_, _, _, wait)| {
+            wait.as_ref()
+                .is_some_and(|w| pin!(w.preempted()).poll(&mut cx).is_ready())
+        })
+        .expect("t1 must evict one low-band victim");
+    let evicted_victim = victims.remove(evicted_idx);
+    let other_url = victims[0].0.clone();
+    let other_id = if other_url == w0.url() { id0 } else { id1 };
+    let other_member = admitted
+        .member_of(&limits, 0, (other_id, 0))
+        .expect("other worker registered on room");
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-10))
+            .overloaded(Role::Single, (other_id, 0)),
+        Some(false)
+    );
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let other_url_cb = other_url.clone();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == other_url_cb && armed_cb.load(SeqCst) {
+            calls_cb.fetch_add(1, SeqCst);
+            panic_any("evicted victim release seek panics inside reopens");
+        }
+    });
+    drop(evicted_victim);
+    let all_levels = over_bit(0, 0) | over_bit(0, 1);
+    assert_eq!(calls.load(SeqCst), 1);
+    assert!(other_member.load.load_panicked.load(SeqCst));
+    assert_eq!(
+        other_member.load.over.load(SeqCst) & all_levels,
+        all_levels,
+        "release-triggered deferred seek panic in reopens must close higher band level 0"
+    );
+    assert_eq!(limits.lacking_checked(0), (FIRST, false));
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-10))
+            .overloaded(Role::Single, (other_id, 0)),
+        Some(true)
+    );
+    let Err(Unplaced::Held(t_hi)) = place_prio(-10) else {
+        panic!("high-band arrival after release-path reopens panic must queue, not place on panicked worker");
+    };
+    engine.give_up(t_hi, ReleaseReason::ClientGone);
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    armed.store(false, SeqCst);
+    drop(_hook);
+    drop((victims, w0_guards, w1_guards));
+    engine.sweep(Instant::now() + Duration::from_secs(1));
+    assert_eq!(other_member.load.over.load(SeqCst), 0);
+    assert!(limits.open_at(0) && limits.open_at(1));
 }

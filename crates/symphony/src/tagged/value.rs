@@ -476,6 +476,13 @@ struct Literal<'a> {
     double_quoted: DoubleQuoted,
 }
 
+fn parse_hex_escape(hex: &str) -> Option<u32> {
+    hex.bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
 /// The deepest nesting the reader follows: `serde_json`'s own limit, which the result has to pass
 /// anyway. The text is the model's, so a run of ten thousand `[` must not run the stack out.
 const DEEPEST: usize = 128;
@@ -602,7 +609,7 @@ impl Literal<'_> {
                         _ => 8,
                     };
                     let hex = self.text.get(self.at..self.at + digits)?;
-                    let mut code = u32::from_str_radix(hex, 16).ok()?;
+                    let mut code = parse_hex_escape(hex)?;
                     self.at += digits;
                     // JSON's spelling of a character past the basic plane: two `\u` halves. A
                     // half without the other right behind it is refused below.
@@ -611,7 +618,7 @@ impl Literal<'_> {
                             .text
                             .get(self.at..self.at + 6)
                             .and_then(|next| next.strip_prefix("\\u"))
-                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .and_then(parse_hex_escape)
                             .filter(|low| (0xdc00..=0xdfff).contains(low))?;
                         self.at += 6;
                         code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
@@ -1159,6 +1166,38 @@ mod tests {
             "an exponent with no digits"
         );
         assert_eq!(json(r"1e", None), string("1e"));
+    }
+
+    #[test]
+    fn signed_hex_escapes_are_rejected_and_stay_plain_strings() {
+        for text in [
+            r"'\x+A'",
+            r"'\x+a'",
+            r"'\u+041'",
+            r"'\U+0000041'",
+            r#""\x+A""#,
+            r#""\u+041""#,
+            r#""\U+0000041""#,
+            r"'\ud83d\u+e00'",
+        ] {
+            assert_eq!(python_literal(text), None, "python_literal({text})");
+            assert_eq!(
+                literal_with_json_slashes(text),
+                None,
+                "literal_with_json_slashes({text})"
+            );
+            assert_eq!(
+                literal_with_json_strings(text),
+                None,
+                "literal_with_json_strings({text})"
+            );
+            assert_eq!(json(text, None), string(text), "json({text})");
+        }
+
+        assert_eq!(
+            python_literal(r"'\x41\u0042\U00000043'"),
+            Some("\"ABC\"".to_string())
+        );
     }
 
     #[test]
