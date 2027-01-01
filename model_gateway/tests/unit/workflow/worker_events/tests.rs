@@ -40,6 +40,7 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
+    jobs::queue::testing::QueueTest,
     registry::WorkerId,
     test_support::RefusedAddress,
     worker::WorkerStatus,
@@ -2364,4 +2365,210 @@ async fn reconcile_walk_skips_sourceless_grpc_worker_and_preserves_existing_fail
     };
     let (served, ()) = tokio::join!(serve, run);
     served.expect("controller stops");
+}
+
+async fn followed_recording_gateway() -> (Arc<AppContext>, impl FnMut() -> Option<Job>) {
+    let config = RouterConfig {
+        port: 0,
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("followed gateway starts"),
+    );
+    let (queue, next) = QueueTest::recording(&app);
+    app.worker_job_queue.set(queue).ok();
+    (app, next)
+}
+
+fn drain_tokenizer_jobs(
+    mut next: impl FnMut() -> Option<Job>,
+) -> Vec<(String, String, Option<String>)> {
+    let mut queued = Vec::new();
+    while let Some(job) = next() {
+        let Job::AddTokenizer { config } = job else {
+            panic!("expected AddTokenizer, got {}", job.job_type());
+        };
+        queued.push((config.name, config.source, config.chat_template_path));
+    }
+    queued
+}
+
+fn register_grpc_import(
+    app: &AppContext,
+    url: &str,
+    dp: Option<(usize, usize)>,
+    model: &str,
+    source: &str,
+    template: Option<&str>,
+) {
+    let mut card = ModelCard::new(model);
+    if let Some(tpl) = template {
+        card = card.with_chat_template(tpl);
+    }
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(card)
+        .label("tokenizer_path", source)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .status(WorkerStatus::Ready);
+    if let Some((rank, size)) = dp {
+        builder = builder.dp_config(rank, size);
+    }
+    app.worker_registry
+        .register(Arc::new(builder.build()))
+        .expect("register imported gRPC worker");
+}
+
+#[tokio::test]
+async fn imported_dp_ranks_queue_one_load_and_distinct_templates_or_sources_queue_each() {
+    let (app, next) = followed_recording_gateway().await;
+
+    let tpl_dir = tempfile::tempdir().expect("template dir");
+    let tpl_a = tpl_dir.path().join("a.jinja");
+    let tpl_b = tpl_dir.path().join("b.jinja");
+    fs::write(&tpl_a, "tpl-a").expect("write tpl-a");
+    fs::write(&tpl_b, "tpl-b").expect("write tpl-b");
+    let tpl_a = tpl_a.to_str().expect("utf-8 path").to_owned();
+    let tpl_b = tpl_b.to_str().expect("utf-8 path").to_owned();
+
+    spawn_worker_event_reactions(&app);
+    wait_for_event_fence(&app, "dp-import-start").await;
+
+    // Four imported DP ranks of one model share (source, chat_template) -> one load.
+    for rank in 0..4 {
+        register_grpc_import(
+            &app,
+            "grpc://10.0.0.7:8000",
+            Some((rank, 4)),
+            "dp-model",
+            "/engines/dp-tok",
+            Some(&tpl_a),
+        );
+    }
+
+    // Two imported workers of one model with distinct chat templates -> two loads.
+    for (idx, tpl) in [&tpl_a, &tpl_b].into_iter().enumerate() {
+        register_grpc_import(
+            &app,
+            &format!("grpc://10.0.0.8:800{idx}"),
+            None,
+            "tpl-model",
+            "/engines/tpl-tok",
+            Some(tpl),
+        );
+    }
+
+    // Two imported workers of one model with distinct tokenizer sources -> two loads.
+    for (idx, src) in ["/engines/src-a", "/engines/src-b"].into_iter().enumerate() {
+        register_grpc_import(
+            &app,
+            &format!("grpc://10.0.0.9:800{idx}"),
+            None,
+            "src-model",
+            src,
+            None,
+        );
+    }
+
+    wait_for_event_fence(&app, "dp-import-done").await;
+
+    let load = |model: &str, src: &str, tpl: Option<&str>| {
+        (model.to_owned(), src.to_owned(), tpl.map(str::to_owned))
+    };
+    assert_eq!(
+        drain_tokenizer_jobs(next),
+        vec![
+            load("dp-model", "/engines/dp-tok", Some(&tpl_a)),
+            load("tpl-model", "/engines/tpl-tok", Some(&tpl_a)),
+            load("tpl-model", "/engines/tpl-tok", Some(&tpl_b)),
+            load("src-model", "/engines/src-a", None),
+            load("src-model", "/engines/src-b", None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fresh_import_loads_tokenizer_after_removal_and_deduplicates_remaining_ranks() {
+    let (app, next) = followed_recording_gateway().await;
+
+    spawn_worker_event_reactions(&app);
+    wait_for_event_fence(&app, "removed-import-start").await;
+
+    // 1. Idle Removed: fresh 4-rank DP import still loads once, deduplicating ranks 1..4.
+    assert!(app.tokenizer_load_failures.record_removed("removed-idle"));
+    for rank in 0..4 {
+        register_grpc_import(
+            &app,
+            "grpc://10.0.0.10:8000",
+            Some((rank, 4)),
+            "removed-idle",
+            "/engines/removed-idle",
+            None,
+        );
+    }
+
+    // 2. Mid-flight removal (`removed_during_flight`): fresh import still loads once even when
+    //    the pre-removal job had the same (source, chat_template), and rank 1 is deduplicated.
+    app.tokenizer_load_failures.load_started_job(
+        "removed-in-flight",
+        "pre-delete-job",
+        ("/engines/removed-in-flight".to_owned(), None),
+    );
+    app.tokenizer_load_failures
+        .record_removed("removed-in-flight");
+    for rank in 0..2 {
+        register_grpc_import(
+            &app,
+            "grpc://10.0.0.11:8000",
+            Some((rank, 2)),
+            "removed-in-flight",
+            "/engines/removed-in-flight",
+            None,
+        );
+    }
+
+    // 3. Mid-flight removal followed by a fresh import with a different source must not let
+    //    the pre-removal candidate suppress a subsequent fresh import of the original source.
+    app.tokenizer_load_failures.load_started_job(
+        "removed-cross-source",
+        "pre-delete-src-a",
+        ("/engines/src-a".to_owned(), None),
+    );
+    app.tokenizer_load_failures
+        .record_removed("removed-cross-source");
+    register_grpc_import(
+        &app,
+        "grpc://10.0.0.12:8000",
+        None,
+        "removed-cross-source",
+        "/engines/src-b",
+        None,
+    );
+    for rank in 0..2 {
+        register_grpc_import(
+            &app,
+            "grpc://10.0.0.13:8000",
+            Some((rank, 2)),
+            "removed-cross-source",
+            "/engines/src-a",
+            None,
+        );
+    }
+
+    wait_for_event_fence(&app, "removed-import-done").await;
+
+    let load = |model: &str, src: &str| (model.to_owned(), src.to_owned(), None);
+    assert_eq!(
+        drain_tokenizer_jobs(next),
+        vec![
+            load("removed-idle", "/engines/removed-idle"),
+            load("removed-in-flight", "/engines/removed-in-flight"),
+            load("removed-cross-source", "/engines/src-b"),
+            load("removed-cross-source", "/engines/src-a"),
+        ]
+    );
 }

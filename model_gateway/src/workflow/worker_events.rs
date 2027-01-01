@@ -252,7 +252,10 @@ async fn load_tokenizer_of_import(
                 fb,
             ),
         ) {
-            (ImportLoadMode::Direct, _) => true,
+            (ImportLoadMode::Direct, None) => true,
+            (ImportLoadMode::Direct, Some(src)) => context
+                .tokenizer_load_failures
+                .should_submit_direct(&model_id, src, tpl.as_deref()),
             (ImportLoadMode::ReadyRecovery, None) => false,
             (ImportLoadMode::Reconcile, None) => !context
                 .tokenizer_load_failures
