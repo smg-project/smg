@@ -937,20 +937,11 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
             .expect("status arrives")
             .expect("stream ok")
             .expect("status event");
+        let mut unstamped = watched_status.clone();
+        (unstamped.acquired_at_micros, unstamped.acquired_by) = (0, String::new());
         assert_eq!(
-            (
-                watched_status.seq,
-                watched_status.term,
-                watched_status.membership_epoch,
-                &watched_status.event,
-            ),
-            (
-                draining.seq,
-                draining.term,
-                draining.membership_epoch,
-                &draining.event,
-            ),
-            "watched status must match the deregister reply"
+            unstamped, draining,
+            "the watched status is the deregister reply plus the take the reply leaves unset"
         );
         assert_eq!(
             (
@@ -959,11 +950,6 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
             ),
             (snapshot.acquired_at_micros, snapshot.acquired_by.as_str()),
             "watched status must carry the leader take"
-        );
-        assert_eq!(
-            (draining.acquired_at_micros, draining.acquired_by.as_str()),
-            (0, ""),
-            "deregister reply leaves take fields unset"
         );
 
         let mut outcome = Outcome::reported(200, TransportClass::Ok);
