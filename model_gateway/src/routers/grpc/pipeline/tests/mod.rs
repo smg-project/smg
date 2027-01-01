@@ -1,6 +1,7 @@
 mod alias_pipeline;
 mod build_parity;
 mod chat_logit_bias;
+mod copies;
 mod embeddings;
 mod generate_body;
 mod glm53;
@@ -115,6 +116,7 @@ struct GatedScheduler {
     fail_first: bool,
     fail_always: bool,
     fail_internal: bool,
+    fail_deadline: bool,
     fail_mid_stream: bool,
     /// The call of this place, counted from zero, ends its stream with the
     /// engine's own error a pace behind its first frame: the calls beside
@@ -127,15 +129,22 @@ struct GatedScheduler {
     call_gate: Option<Arc<AtomicBool>>,
     call_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     started: Arc<AtomicUsize>,
+    first_sent: Arc<AtomicBool>,
+    first_sent_count: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
+    error_complete: bool,
     /// Every call is refused as a gRPC server refuses a request above its receive limit
     /// (`grpc.max_receive_message_length`): `RESOURCE_EXHAUSTED` before the handler runs.
     fail_receive_limit: bool,
+    empty_stream: bool,
     hold_after_first: bool,
+    abort_closes_stream: bool,
+    abort_notify: Arc<Notify>,
     gate_after_first: Option<Arc<AtomicBool>>,
     call_gates: Vec<(usize, Arc<Notify>, Arc<Notify>, bool)>,
     chunk_token_id: Option<u32>,
+    abort_gate: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
     /// Each call's frames state that this many of its prompt's tokens came
@@ -146,6 +155,7 @@ struct GatedScheduler {
     seen_original_texts: Arc<Mutex<Vec<String>>>,
     seen_mm_placeholders: Arc<Mutex<Vec<PlaceholderRanges>>>,
     seen_request_ids: Arc<Mutex<Vec<String>>>,
+    seen_dp_ranks: Arc<Mutex<Vec<Option<i32>>>>,
     seen_stops: Arc<Mutex<Vec<Vec<String>>>>,
     seen_logit_bias: Arc<Mutex<Vec<ReceivedBias>>>,
     aborted_request_ids: Arc<Mutex<Vec<String>>>,
@@ -247,6 +257,10 @@ impl TokenSpeedScheduler for GatedScheduler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.request_id.clone());
+        self.seen_dp_ranks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.data_parallel_rank);
         self.seen_stops
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -305,10 +319,18 @@ impl TokenSpeedScheduler for GatedScheduler {
         if self.fail_internal {
             return Err(Status::internal("release-test induced engine failure"));
         }
+        if self.fail_deadline {
+            return Err(Status::deadline_exceeded(
+                "engine scheduling deadline exceeded",
+            ));
+        }
         if self.fail_receive_limit {
             return Err(Status::resource_exhausted(
                 "SERVER: Received message larger than max (268435516 vs. 268435456)",
             ));
+        }
+        if self.empty_stream {
+            return Ok(TonicResponse::new(Box::pin(futures::stream::empty())));
         }
         if self.fail_constraint {
             let items: Vec<Result<ts::GenerateResponse, Status>> = vec![Err(
@@ -319,6 +341,24 @@ impl TokenSpeedScheduler for GatedScheduler {
         if self.fail_engine_report {
             let items: Vec<Result<ts::GenerateResponse, Status>> =
                 vec![Err(Status::internal(ENGINE_ERROR_MESSAGE))];
+            return Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))));
+        }
+        if self.error_complete {
+            use ts::generate_response::Response as GenResp;
+            let items = vec![Ok(ts::GenerateResponse {
+                request_id: request.request_id,
+                response: Some(GenResp::Complete(ts::GenerateComplete {
+                    output_ids: vec![100, 101],
+                    finish_reason: "error".to_string(),
+                    prompt_tokens,
+                    completion_tokens: 2,
+                    cached_tokens: self.cached,
+                    output_logprobs: None,
+                    matched_stop: None,
+                    index: 0,
+                    ..Default::default()
+                })),
+            })];
             return Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))));
         }
         if let Some(delay) = self.answer_after {
@@ -337,6 +377,8 @@ impl TokenSpeedScheduler for GatedScheduler {
         let fail_late = self.fail_late == Some(place);
         let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;
+        let abort_closes_stream = self.abort_closes_stream;
+        let abort_notify = Arc::clone(&self.abort_notify);
         let gate_after_first = self.gate_after_first.clone();
         let call_gate = self
             .call_gates
@@ -345,6 +387,8 @@ impl TokenSpeedScheduler for GatedScheduler {
             .map(|(_, arrived, release, after_first)| {
                 (Arc::clone(arrived), Arc::clone(release), *after_first)
             });
+        let first_sent = Arc::clone(&self.first_sent);
+        let first_sent_count = Arc::clone(&self.first_sent_count);
         let cached = self.cached;
         let chunk_token_id = self.chunk_token_id;
         tokio::spawn(async move {
@@ -383,6 +427,8 @@ impl TokenSpeedScheduler for GatedScheduler {
                     return;
                 }
                 if index == 0 {
+                    first_sent.store(true, Ordering::SeqCst);
+                    first_sent_count.fetch_add(1, Ordering::SeqCst);
                     if let Some((arrived, release, true)) = &call_gate {
                         arrived.notify_one();
                         release.notified().await;
@@ -390,7 +436,14 @@ impl TokenSpeedScheduler for GatedScheduler {
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if abort_closes_stream {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            () = abort_notify.notified() => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                     return;
                 }
                 if let Some(gate) = gate_after_first.as_ref().filter(|_| index == 0) {
@@ -426,6 +479,14 @@ impl TokenSpeedScheduler for GatedScheduler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.into_inner().request_id);
+        if let Some(gate) = &self.abort_gate {
+            while !gate.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if self.abort_closes_stream {
+            self.abort_notify.notify_waiters();
+        }
         Ok(TonicResponse::new(ts::AbortResponse {
             success: true,
             message: String::new(),

@@ -37,6 +37,8 @@ pub struct OptimisticAccounting {
     state: Mutex<State>,
 }
 
+const MAX_KEY_POSITIONS: usize = usize::BITS as usize;
+
 fn key_positions(blocks: usize) -> impl Iterator<Item = usize> {
     let mut count = 1usize;
     std::iter::from_fn(move || {
@@ -51,6 +53,16 @@ fn key_positions(blocks: usize) -> impl Iterator<Item = usize> {
             blocks.checked_sub(1)
         }
     })
+}
+
+fn key_positions_stack(blocks: usize) -> ([usize; MAX_KEY_POSITIONS], usize) {
+    let mut positions = [0usize; MAX_KEY_POSITIONS];
+    let mut len = 0usize;
+    for position in key_positions(blocks) {
+        positions[len] = position;
+        len += 1;
+    }
+    (positions, len)
 }
 
 impl OptimisticAccounting {
@@ -188,10 +200,10 @@ impl OptimisticAccounting {
             return Vec::new();
         }
         let now = Instant::now();
-        let positions: Vec<usize> = key_positions(prefix_hashes.len()).collect();
+        let (positions, len) = key_positions_stack(prefix_hashes.len());
         let state = self.state.lock();
         let mut found: Vec<(Arc<str>, f64)> = Vec::new();
-        for &position in positions.iter().rev() {
+        for &position in positions[..len].iter().rev() {
             let Some(placements) = state.predicted.get(&prefix_hashes[position]) else {
                 continue;
             };

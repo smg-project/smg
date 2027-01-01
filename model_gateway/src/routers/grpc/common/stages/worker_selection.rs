@@ -12,6 +12,7 @@ use axum::{
     response::Response,
 };
 use futures::{future::Either, FutureExt};
+use openai_protocol::common::CachePartition;
 use parking_lot::Mutex;
 use smg_grand_central::{
     engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
@@ -78,6 +79,7 @@ use crate::{
                 RoutingSnapshot, WireConstraint, WorkerSelection,
             },
             multimodal::{self, pipeline_admits},
+            proto_wrapper::ProtoGenerateRequest,
         },
         http::router::take_paid_admission,
         inference_pool::{
@@ -2476,6 +2478,39 @@ impl MediaDemands {
     fn accepts(self, worker: &dyn Worker) -> bool {
         self.accepts_refs(worker) && (!self.vision || vision_capable(worker))
     }
+}
+
+/// Returns a candidate filter enforcing cache-partition, vision, wire media/pipeline, and
+/// context-window checks for a gRPC copy, or `None` when none bind any candidate in `list`.
+pub(crate) fn copy_filter<'a>(
+    req: &ProtoGenerateRequest,
+    wire: WireConstraint,
+    vision: bool,
+    context: ContextRequirements,
+    list: &ModelWorkerSnapshot,
+    model_id: &'a str,
+) -> Option<impl Fn(&dyn Worker) -> bool + 'a> {
+    let (s, k) = match req {
+        ProtoGenerateRequest::Vllm(r) => (r.cache_salt.as_deref(), None),
+        ProtoGenerateRequest::Sglang(r) => r.cache_partition.as_deref().map_or((None, None), |p| {
+            (p.cache_salt.as_deref(), p.extra_key.as_deref())
+        }),
+        _ => (None, None),
+    };
+    let part = CachePartitionDemand::of(&CachePartition {
+        cache_salt: s,
+        extra_key: k,
+        lora_path: None,
+    });
+    let media = MediaDemands {
+        vision,
+        ..MediaDemands::NONE
+    }
+    .with_wire(Some(wire));
+    let left = context.left_by(list, &[RoutingPool::GrpcPipelineRegular], model_id);
+    (part.any() || media != MediaDemands::NONE || !left.binds_nobody()).then_some(
+        move |w: &dyn Worker| part.met_by(w) && media.accepts(w) && left.admits(w, model_id),
+    )
 }
 
 const fn role_entry(role: WorkerType) -> (&'static str, RoutingPool) {
