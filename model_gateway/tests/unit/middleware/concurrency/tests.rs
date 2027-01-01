@@ -1869,3 +1869,207 @@ fn admission_queue_log_emits_only_in_legacy_mode() {
         );
     });
 }
+
+#[test]
+fn admission_queue_log_skips_when_scheduler_fully_bypasses_outer_gate() {
+    use smg_grand_central::document::operator::Format;
+    use tokio::runtime::Builder;
+    use tracing_subscriber::{filter::LevelFilter, Layer};
+
+    use crate::{
+        middleware::AuthConfig,
+        observability::logging::test_support::{test_subscriber, Capture},
+        server::build_app,
+    };
+
+    const HOLDING: &str = "\
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: candidate.in_flight }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 1
+          timeout_ms: 30000
+bindings:
+  - match: { model: \"*\" }
+    profile: default
+    admission: gate
+";
+
+    let parse_holding = || {
+        Format::Yaml
+            .read(HOLDING.as_bytes())
+            .expect("parse holding spec")
+    };
+    let chat_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("chat request")
+    };
+
+    let capture = Capture::default();
+    let _subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(capture.clone())
+            .with_filter(LevelFilter::INFO),
+    );
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let run_startup = |mut config: RouterConfig| {
+            let capture = capture.clone();
+            async move {
+                config.health_check.disable_health_check = true;
+                let start = capture.text().len();
+                let context = Arc::new(
+                    AppContext::from_config(config, 30, None, None)
+                        .await
+                        .expect("app context"),
+                );
+                let admission_queue = AdmissionQueue::for_config(
+                    &context.router_config,
+                    context.rate_limiter.is_some(),
+                );
+                let state = Arc::new(AppState {
+                    secret_sources: Default::default(),
+                    secrets: None,
+                    router: Arc::new(Gateway::new(context.worker_registry.clone())),
+                    probe_state: ProbeState::new(context.inflight_tracker.clone()),
+                    context,
+                    admission_queue,
+                    gateway: None,
+                    mesh_handler: None,
+                    mesh_adapters: None,
+                });
+                let app = build_app(
+                    Arc::clone(&state),
+                    AuthConfig::new(None),
+                    AuthConfig::new(None),
+                    None,
+                    1024,
+                    vec![],
+                    vec![],
+                )
+                .expect("app");
+                (state, app, capture.text()[start..].to_owned())
+            }
+        };
+
+        let (bypassed_state, bypassed_app, bypassed_log) = run_startup(RouterConfig {
+            grand_central: true,
+            policy_spec: Some(parse_holding()),
+            ..RouterConfig::default()
+        })
+        .await;
+        let bucket = bypassed_state
+            .context
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter retained for reloads");
+        assert!(bucket.is_fully_bypassed());
+        let queue = bypassed_state
+            .admission_queue
+            .as_ref()
+            .expect("admission queue retained for reloads");
+        assert_eq!(queue.slots.available_permits(), 10);
+        assert!(
+            bypassed_log.contains(
+                "Admission bound disabled for all traffic while a policy spec scheduler holds requests"
+            ),
+            "expected scheduler-bypass startup log; got:\n{bypassed_log}"
+        );
+        assert!(
+            !bypassed_log.contains("Admission queue"),
+            "fully bypassed outer gate must not log an active admission queue; got:\n{bypassed_log}"
+        );
+
+        let drained = bucket.available_tokens();
+        let drained_permit =
+            TokenPermit::try_acquire(Arc::clone(bucket), drained).expect("drain bucket");
+        let passthrough = bypassed_app
+            .clone()
+            .oneshot(chat_request())
+            .await
+            .expect("bypassed response");
+        assert_ne!(passthrough.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(drained_permit);
+
+        assert!(bucket.set_bound(1, Some(false)));
+        let held = TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("hold single permit");
+        let mut parked = Box::pin(bypassed_app.clone().oneshot(chat_request()));
+        assert!(futures::poll!(parked.as_mut()).is_pending());
+        assert_eq!(
+            queue.slots.available_permits(),
+            9,
+            "retained middleware and queue must engage once reload clears bypass"
+        );
+        drop(held);
+        let resumed = tokio::time::timeout(Duration::from_secs(2), parked)
+            .await
+            .expect("parked request must wake after permit drop")
+            .expect("resumed response");
+        assert_ne!(resumed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(queue.slots.available_permits(), 10);
+
+        let (bypassed_zero_state, bypassed_zero_app, bypassed_zero_log) =
+            run_startup(RouterConfig {
+                grand_central: true,
+                queue_size: Some(0),
+                policy_spec: Some(parse_holding()),
+                ..RouterConfig::default()
+            })
+            .await;
+        let zero_bucket = bypassed_zero_state
+            .context
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter retained for reloads");
+        assert!(zero_bucket.is_fully_bypassed());
+        assert!(bypassed_zero_state.admission_queue.is_none());
+        assert!(
+            !bypassed_zero_log.contains("Admission queue"),
+            "fully bypassed outer gate with queue_size=0 must not log queue state; got:\n{bypassed_zero_log}"
+        );
+        assert!(zero_bucket.set_bound(1, Some(false)));
+        let zero_held =
+            TokenPermit::try_acquire(Arc::clone(zero_bucket), 1.0).expect("hold permit");
+        let shed = bypassed_zero_app
+            .oneshot(chat_request())
+            .await
+            .expect("shed response");
+        assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(zero_held);
+
+        let (rated_state, _, rated_log) = run_startup(RouterConfig {
+            grand_central: true,
+            rate_limit_tokens_per_second: Some(10),
+            policy_spec: Some(parse_holding()),
+            ..RouterConfig::default()
+        })
+        .await;
+        let rated_bucket = rated_state
+            .context
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter");
+        assert!(rated_bucket.is_bypassed() && !rated_bucket.is_fully_bypassed());
+        assert!(
+            rated_log.contains("Admission queue enabled (size: 10, timeout: 60s)"),
+            "rate-limited outer gate under holding spec must still log queue state; got:\n{rated_log}"
+        );
+    });
+}

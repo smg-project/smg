@@ -1434,16 +1434,19 @@ pub fn build_apps(
             )),
             None,
         ),
-        middleware::scheduler::AdmissionMode::Legacy
-            if app_state.context.rate_limiter.is_some() =>
-        {
-            AdmissionQueue::log_state(app_state.admission_queue.as_deref());
-            (
-                None,
-                Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
-            )
+        middleware::scheduler::AdmissionMode::Legacy => {
+            if let Some(bucket) = &app_state.context.rate_limiter {
+                if !bucket.is_fully_bypassed() {
+                    AdmissionQueue::log_state(app_state.admission_queue.as_deref());
+                }
+                (
+                    None,
+                    Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
+                )
+            } else {
+                (None, None)
+            }
         }
-        middleware::scheduler::AdmissionMode::Legacy => (None, None),
     };
     let wasm_layer = (app_state.context.router_config.enable_wasm
         && app_state.context.wasm_manager.is_some())
