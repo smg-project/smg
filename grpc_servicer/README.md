@@ -988,6 +988,33 @@ instead of a compile-time refusal per request; a `token` node stays as
 derived, so a table that writes single-token markers still meets the older
 compiler's refusal.
 
+#### Start settings for vLLM
+
+When the operator leaves `--max-num-seqs` unstated on a gRPC or multi-node
+headless launch (`vllm serve --grpc`, the stock gRPC launcher, or `vllm serve
+--headless`), the vLLM servicer plugin caps an oversized engine default before
+deriving the CUDA-graph capture cap and logs one INFO line naming the applied
+cap and how to override it:
+
+- `--max-num-seqs 160` on single-GPU (`--tensor-parallel-size 1`) launches and
+  `--max-num-seqs 256` on multi-GPU (`--tensor-parallel-size >= 2`) launches,
+  only when vLLM's own unstated default is higher (for example `1024` on large
+  CUDA GPUs). Smaller engine defaults (such as `128`, smaller GPUs, or
+  `--max-num-batched-tokens` at or below the cap) are never raised. When this
+  cap applies, the CUDA-graph capture-cap derivation below sees the capped
+  window rather than an unset `--max-num-seqs`.
+- Left untouched on prefill-only disaggregated workers (`kv_role=kv_producer`),
+  encoder-only workers (`ec_role=ec_producer`), eager launches
+  (`--enforce-eager` or `cudagraph_mode=NONE`), speculative decoding
+  (`--speculative-config`), pipeline-parallel launches
+  (`--pipeline-parallel-size > 1`), pooling/embedding runners, and HTTP
+  `vllm serve` launches.
+
+Pass an explicit `--max-num-seqs` (any value, `1024` included) to override, or
+set `SMG_VLLM_SERVICER_DEFAULTS=off` (or `0`/`false`/`no`/`engine`; default
+`auto`) to leave vLLM's own defaults unchanged. On a multi-node launch, set it
+the same way on every pod so leader and `--headless` worker ranks agree.
+
 #### CUDA-graph capture cap
 
 The engine replays a captured CUDA graph for a step that fits one of its

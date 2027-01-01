@@ -30,6 +30,8 @@ its CUDA-graph capture cap derived from the admission step when the operator
 set none (:mod:`smg_grpc_servicer.vllm.capture_cap`): the value joins the
 parsed namespace the launcher builds the engine from, for both servicer
 implementations and for the engine-only ranks of a multi-node engine.
+Before that step, :mod:`smg_grpc_servicer.vllm.start_defaults` caps an
+oversized unstated ``--max-num-seqs`` so both agree.
 
 In ``EngineCore`` processes, :func:`register` also wraps
 ``EngineCore.reset_prefix_cache`` (:func:`install_kv_flush_hook`) so that when
@@ -165,6 +167,19 @@ def launches_engine(parser: argparse.ArgumentParser, parsed: Any) -> bool:
     if "--grpc" not in actions:
         return True
     return bool(getattr(parsed, "grpc", False) or getattr(parsed, "headless", False))
+
+
+def handoff_start_defaults(parser: Any, parsed: Any, args: Any = None, *, explicit: bool = False):
+    if not launches_engine(parser, parsed):
+        return None
+    from smg_grpc_servicer.vllm.start_defaults import apply_start_defaults
+
+    dflt, argv = parser.get_default("max_num_seqs"), (sys.argv[1:] if args is None else args)
+    stated = explicit or getattr(parsed, "max_num_seqs", dflt) != dflt
+    try:
+        return apply_start_defaults(parsed, argv=argv, explicit=stated)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def handoff_capture_cap(parser: argparse.ArgumentParser, parsed: Any) -> Any | None:
@@ -444,6 +459,8 @@ def register() -> None:
         add_servicer_impl_argument(self)
         add_metrics_arguments(self)
         add_mm_arguments_to_grpc_parser(self)
+        pre_stated = namespace is not None and getattr(namespace, "max_num_seqs", None) is not None
+        args = None if args is None else list(args)
         parsed, extras = original(self, args, namespace)
         impl = getattr(parsed, "servicer_impl", None)
         if impl:
@@ -461,6 +478,7 @@ def register() -> None:
         # process (so a flag stays `source=flag`), and the set values go into
         # the environment too; on every gRPC parse, the flags' origin aside.
         handoff_mm_flags(self, parsed)
+        handoff_start_defaults(self, parsed, args, explicit=pre_stated)
         # A launch that builds an engine for gRPC: the capture cap the
         # engine would default below the admission step is derived here.
         handoff_capture_cap(self, parsed)
