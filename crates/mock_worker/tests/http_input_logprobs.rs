@@ -17,18 +17,80 @@ use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
 
 fn sse_chunks(raw: &str) -> anyhow::Result<Vec<Value>> {
-    let frames: Vec<&str> = raw
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .collect();
+    let normalized = raw.replace("\r\n", "\n");
+    let mut events = Vec::new();
+    for block in normalized.split("\n\n") {
+        let data_lines: Vec<&str> = block
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+            })
+            .collect();
+        if data_lines.is_empty() {
+            continue;
+        }
+        events.push(data_lines.join("\n"));
+    }
+    let Some(last) = events.pop() else {
+        anyhow::bail!("SSE stream has no events: {raw}");
+    };
     anyhow::ensure!(
-        frames.last().copied() == Some("[DONE]"),
-        "SSE stream missing terminal [DONE]: {raw}"
+        last == "[DONE]",
+        "SSE stream missing terminal [DONE] event: {raw}"
     );
-    frames[..frames.len() - 1]
-        .iter()
-        .map(|frame| serde_json::from_str(frame).context("valid SSE JSON chunk"))
-        .collect()
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        anyhow::ensure!(
+            event != "[DONE]",
+            "SSE stream has [DONE] before final event: {raw}"
+        );
+        out.push(serde_json::from_str(&event).context("valid SSE JSON chunk")?);
+    }
+    Ok(out)
+}
+
+#[test]
+fn sse_chunks_requires_event_boundaries_and_terminal_done() -> anyhow::Result<()> {
+    let err_of = |raw: &str| -> String {
+        sse_chunks(raw)
+            .err()
+            .map_or_else(String::new, |e| e.to_string())
+    };
+
+    let good = sse_chunks("data: {\"a\":1}\n\ndata: {\"b\":2}\n\ndata: [DONE]\n\n")?;
+    assert_eq!(good, vec![json!({"a": 1}), json!({"b": 2})]);
+
+    let crlf = sse_chunks("data: {\"a\":1}\r\n\r\ndata: [DONE]\r\n\r\n")?;
+    assert_eq!(crlf, vec![json!({"a": 1})]);
+
+    let no_space = sse_chunks("data:{\"a\":1}\n\ndata:[DONE]\n\n")?;
+    assert_eq!(no_space, vec![json!({"a": 1})]);
+
+    assert!(
+        err_of("data: {}\ndata: [DONE]\n\n").contains("missing terminal [DONE] event"),
+        "missing blank line before [DONE]"
+    );
+    assert!(
+        err_of("data: {\"a\":1}\n\n").contains("missing terminal [DONE] event"),
+        "missing [DONE]"
+    );
+    assert!(
+        err_of("data: {\"a\":1}\n\ndata: [DONE]\n\ndata: {\"b\":2}\n\n")
+            .contains("missing terminal [DONE] event"),
+        "frame after [DONE]"
+    );
+    assert!(
+        err_of("data: [DONE]\n\ndata: [DONE]\n\n").contains("[DONE] before final event"),
+        "duplicate [DONE]"
+    );
+    assert!(
+        err_of("data: {\"a\":1}\ndata: {\"b\":2}\n\ndata: [DONE]\n\n")
+            .contains("valid SSE JSON chunk"),
+        "two JSON data lines in one event"
+    );
+    assert!(err_of("").contains("no events"), "empty body");
+    Ok(())
 }
 
 fn strip_ephemeral(mut frame: Value) -> Value {
