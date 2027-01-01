@@ -290,6 +290,13 @@ fn spec_holds_requests(document: &PolicySpec) -> bool {
         .any(|(name, admission)| admission.holds() && document.names_admission(name))
 }
 
+fn spec_uses_labeled_pools(document: &PolicySpec) -> bool {
+    document
+        .bindings
+        .iter()
+        .any(|binding| !binding.labels.is_empty())
+}
+
 pub struct AppContextBuilder {
     client: Option<Client>,
     uses_custom_client: bool,
@@ -1215,7 +1222,10 @@ impl AppContextBuilder {
             return Ok(self);
         };
         if let Some(bound) = &self.auto_bound {
-            bound.set_spec_holds(spec_holds_requests(&document));
+            bound.set_spec(
+                spec_holds_requests(&document),
+                spec_uses_labeled_pools(&document),
+            );
         }
         let unset = |field: &str| format!("{field} must be set before Grand Central");
         let policies = self
@@ -1429,9 +1439,10 @@ impl AppContextBuilder {
         let bound = self.auto_bound.as_ref().map(Arc::downgrade);
         let put = move |document, spec| {
             let holds = spec_holds_requests(&document);
+            let labeled_pools = spec_uses_labeled_pools(&document);
             policies.put_pushed(engine, &workers, document, spec)?;
             if let Some(bound) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
-                bound.set_spec_holds(holds);
+                bound.set_spec(holds, labeled_pools);
             }
             if let Some((events, loads)) = streams.clone() {
                 let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));

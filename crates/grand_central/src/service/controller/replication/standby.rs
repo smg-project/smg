@@ -296,6 +296,23 @@ impl Follower {
     /// An unsolicited copy invalidates the entire batch; otherwise the first event that fails
     /// leaves earlier events in place.
     pub(crate) fn apply(&self, batch: &proto::ReplicationBatch, now: Instant) -> Result<(), Halt> {
+        let stated =
+            |by: &str, at| (at != 0).then(|| Take::stated(by.to_owned(), at, batch.term))?;
+        let take = if batch.events.is_empty() {
+            None
+        } else if batch.acquired_term == batch.term {
+            stated(&batch.acquired_by, batch.acquired_at_micros)
+        } else {
+            batch.events.iter().find_map(|e| match &e.event {
+                Some(Sent::Membership(m)) => stated(&m.acquired_by, m.acquired_at_micros),
+                _ => None,
+            })
+        };
+        self.log
+            .restoring_as(take.as_ref(), || self.apply_events(batch, now))
+    }
+
+    fn apply_events(&self, batch: &proto::ReplicationBatch, now: Instant) -> Result<(), Halt> {
         // No leader of this build sends a part with no word before it: the wire's guard alone.
         if batch.snapshot.is_some() {
             return Err(Halt::Unread(Refused {
@@ -377,12 +394,6 @@ impl Follower {
             }
         }
         drop(spending);
-        if !batch.events.is_empty() && batch.acquired_term == batch.term {
-            let by = batch.acquired_by.clone();
-            if let Some((take, _)) = Take::stated(by, batch.acquired_at_micros, batch.term) {
-                self.log.note_take(batch.term, None, true, take);
-            }
-        }
         let place = self.place();
         if batch.head_seq == place.seq && self.awaiting_spending(batch.term) {
             return Err(Halt::Lost(place));

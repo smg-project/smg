@@ -133,6 +133,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
+| `smg_policy_copies_faults_total` | Panics the controller's copies engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_compare_decisions_total` | Compare decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
 | `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. All engine load gauges require the registered worker's own report. |
@@ -268,6 +269,15 @@ This is the family an embedded gateway publishes.
   A panic at a mirror lease's word is logged without moving `smg_grand_central_lifecycle_faults_total`.
 
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
+
+**`smg_policy_copies_faults_total`.**
+This series counts panics held by the controller's copies engine, the second engine it keeps for a binding's [`shadow`](policy-spec.md#a-shadow), with the same `kind` values (`decision`, `event` or `upkeep`).
+A controller without a `shadow` in its policy spec keeps each kind at zero.
+
+- Its counts stand for the store's life across `shadow` reloads, removals and later returns, without moving live `smg_policy_faults_total`.
+  Each kind stands at zero from startup.
+
+- Panics finishing on a retained world after `shadow` leaves still count here.
 
 **`smg_policy_compare_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.

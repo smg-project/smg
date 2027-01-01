@@ -261,6 +261,17 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
     workers.iter().map(stated).collect()
 }
 
+#[must_use]
+pub(crate) fn attempt_number(inputs: &PlacementInputs<'_>, derived: impl FnOnce() -> usize) -> u8 {
+    if inputs.tried.is_empty() {
+        return 0;
+    }
+    match inputs.attempt.filter(|&attempt| attempt > 0) {
+        Some(attempt) => u8::try_from(attempt).unwrap_or(u8::MAX),
+        None => u8::try_from(derived()).unwrap_or(u8::MAX),
+    }
+}
+
 /// The classic sticky `rid_key` lacks retry and turn suffixes and must never substitute for a
 /// missing `rid`.
 #[must_use]
@@ -283,7 +294,7 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.attempt = attempt_number(inputs, || inputs.tried.len());
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
@@ -381,6 +392,7 @@ mod tests {
             prefill_image_prefix: None,
             candidate_filter: Some(&filter),
             tried: &engines,
+            attempt: None,
             hold: None,
             asked_again: false,
             missed: None,
@@ -438,6 +450,35 @@ mod tests {
         );
         assert_eq!(again_req.attempt, 0);
         assert!(again_req.asked_again);
+
+        let empty_tried_override = PlacementInputs {
+            tried: &[],
+            attempt: Some(2),
+            ..inputs
+        };
+        let empty_tried_req = place_request(
+            MODEL,
+            WorkerLists::Single(lent),
+            &empty_tried_override,
+            &[],
+            None,
+            stated,
+        );
+        assert_eq!(empty_tried_req.attempt, 0);
+
+        let retry_override = PlacementInputs {
+            attempt: Some(3),
+            ..inputs
+        };
+        let retry_req = place_request(
+            MODEL,
+            WorkerLists::Single(lent),
+            &retry_override,
+            &ids,
+            None,
+            stated,
+        );
+        assert_eq!(retry_req.attempt, 3);
         let admits = request.admits.expect("a rule");
         assert!(!admits(fleet[0].as_ref()) && admits(fleet[1].as_ref()));
 
