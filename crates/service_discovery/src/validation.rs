@@ -33,12 +33,22 @@ fn invalid_value(field: &str, value: impl Display, reason: &str) -> DiscoveryCon
     }
 }
 
+/// Upper bound on `check_interval_secs` (one year) so Tokio interval deadlines cannot overflow `Instant`.
+const MAX_CHECK_INTERVAL_SECS: u64 = 31_536_000;
+
 fn validate_check_interval(check_interval_secs: u64) -> DiscoveryConfigResult<()> {
     if check_interval_secs == 0 {
         return Err(invalid_value(
             "discovery.check_interval_secs",
             check_interval_secs,
             "Must be > 0",
+        ));
+    }
+    if check_interval_secs > MAX_CHECK_INTERVAL_SECS {
+        return Err(invalid_value(
+            "discovery.check_interval_secs",
+            check_interval_secs,
+            &format!("Must be <= {MAX_CHECK_INTERVAL_SECS} (one year)"),
         ));
     }
     Ok(())
