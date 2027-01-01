@@ -1606,10 +1606,23 @@ fn poll_put_out_concurrent_two_thread_polls_terminate_boundedly() {
         clones_a <= cap && clones_b <= cap,
         "concurrent poll_put_out must terminate within retry cap: clones_a={clones_a} clones_b={clones_b}"
     );
-    mark.wake();
+    let woke_on_cap = [
+        gate.woke[0].swap(false, SeqCst),
+        gate.woke[1].swap(false, SeqCst),
+    ];
     assert!(
-        gate.woke[0].load(SeqCst) || gate.woke[1].load(SeqCst),
-        "one live caller waker must remain registered"
+        woke_on_cap[0] ^ woke_on_cap[1],
+        "displaced caller must wake itself on retry exhaustion: woke_on_cap={woke_on_cap:?}"
+    );
+    mark.wake();
+    let woke_on_wake = [gate.woke[0].load(SeqCst), gate.woke[1].load(SeqCst)];
+    assert!(
+        woke_on_wake[0] ^ woke_on_wake[1],
+        "one live caller waker must remain registered: woke_on_wake={woke_on_wake:?}"
+    );
+    assert_ne!(
+        woke_on_cap, woke_on_wake,
+        "registered survivor must be the caller that did not self-wake"
     );
 }
 
