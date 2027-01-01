@@ -58,7 +58,7 @@ enum ThinkingBeforeProjection {
 }
 
 /// Values a profile changed or resolved before dispatch.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ChatProfileRewrites {
     flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
     reasoning_effort: Option<EffortAlias>,
@@ -66,11 +66,12 @@ pub struct ChatProfileRewrites {
     adaptive: bool,
     projected_thinking: Option<ThinkingBeforeProjection>,
     tool_references: Option<bool>,
+    developer_positions: Vec<usize>,
 }
 
 impl ChatProfileRewrites {
     fn restore_sampling(
-        self,
+        &self,
         req: &mut ChatCompletionRequest,
         k3: bool,
     ) -> Result<(), validator::ValidationError> {
@@ -108,7 +109,7 @@ impl ChatProfileRewrites {
         Ok(())
     }
 
-    fn restore_thinking(self, req: &mut ChatCompletionRequest) {
+    fn restore_thinking(&self, req: &mut ChatCompletionRequest) {
         if let (Some(before), Some(kwargs)) =
             (self.projected_thinking, &mut req.chat_template_kwargs)
         {
@@ -496,8 +497,8 @@ impl ProviderProfile {
         Ok(effort)
     }
 
-    /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
-    /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
+    /// Recheck `tool_choice`. Live aliases recover original thinking inputs, developer roles and
+    /// non-Flash sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
     /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
     /// defaults; GLM-5.3/5.4 map efforts and Flash/GLM-5.4 apply `do_sample`, zero `top_p`,
     /// and tool-reference rules. Stripped message extensions cannot be recovered.
@@ -522,12 +523,17 @@ impl ProviderProfile {
             if routed || k3 || self == Self::Zai {
                 original.restore_thinking(req);
             }
+            if self != Self::DeepSeek {
+                deepseek::restore_developer(&mut req.messages, &original.developer_positions);
+            }
         }
         if matches!(self, Self::Kimi | Self::Minimax) {
             default_stream_usage(req);
         }
         match self {
             Self::DeepSeek if routed => {
+                strip_foreign_chat_extensions(req, self);
+                deepseek::developer_as_system(req);
                 deepseek::normalize_thinking(req);
                 validate_deepseek_chat(req)
             }
@@ -629,6 +635,7 @@ impl ProviderProfile {
             return false;
         }
         req.profile_rewrites
+            .as_ref()
             .and_then(|rewrites| rewrites.tool_references)
             .unwrap_or_else(|| self.supports_chat_tool_references(&req.model))
     }
@@ -898,8 +905,8 @@ impl ProviderProfile {
     }
 
     /// Shape the request for dispatch under this profile: the provider's own
-    /// normalization first (MiniMax merges the root messages into one leading
-    /// root), then every message drops any foreign extension struct so it never
+    /// normalization (MiniMax merges the root messages into one leading root),
+    /// and every message drops any foreign extension struct so it never
     /// reaches a backend or chat template. Runs from `Normalizable::normalize`;
     /// `ValidatedJson` calls the mirroring `normalize_generic_chat_and_check_root`
     /// and `normalize_non_generic_chat` helpers, so every buffered request is
@@ -1214,8 +1221,9 @@ fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
 
 #[inline(never)]
 fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
-    deepseek::normalize_chat(req);
+    // First: turning a developer message into a system one drops its `tools` without a warning.
     strip_foreign_chat_extensions(req, ProviderProfile::DeepSeek);
+    deepseek::normalize_chat(req);
 }
 
 #[inline(never)]
@@ -3766,12 +3774,30 @@ mod tests {
         .expect("deserializes");
         ProviderProfile::Generic.normalize_chat(&mut user_only);
 
+        let developer = |model: &str| -> ChatCompletionRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": model,
+                "messages": [{"role": "developer", "content": "d", "tools": tool}]
+            }))
+            .expect("deserializes")
+        };
+        ProviderProfile::DeepSeek.normalize_chat(&mut developer("deepseek-v4-pro"));
+        ProviderProfile::DeepSeek
+            .prepare_resolved_chat(
+                &mut developer("kimi-k3"),
+                "kimi-k3",
+                Some("deepseek-v4-pro"),
+            )
+            .expect("resolves");
+
         let recorded = events.lock().expect("events lock");
         assert_eq!(
             recorded.as_slice(),
             &[
                 (Some(4), Some("assistant,developer,system,user".to_string())),
                 (Some(1), Some("user".to_string())),
+                (Some(1), Some("developer".to_string())),
+                (Some(1), Some("developer".to_string())),
             ]
         );
     }

@@ -204,6 +204,137 @@ fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
     }
 }
 
+/// A `developer` message reads as a `system` message in its place, with its
+/// content and name, as DeepSeek's API reads it on both versions. An empty one
+/// becomes an empty system message: dropping that is a rule of its own.
+/// DeepSeek V3.x and other models keep the role.
+#[test]
+fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
+    let messages = json!([
+        {"role": "developer", "content": "Answer in one word.", "name": "ops"},
+        {"role": "user", "content": "Colour of the sky?"},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "developer", "content": [{"type": "text", "text": "Now in French."}]},
+        {"role": "developer", "content": ""},
+        {"role": "user", "content": "And at night?"},
+    ]);
+    let as_system = json!([
+        {"role": "system", "content": "Answer in one word.", "name": "ops"},
+        {"role": "user", "content": "Colour of the sky?"},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "system", "content": [{"type": "text", "text": "Now in French."}]},
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "And at night?"},
+    ]);
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "deepseek-v4-pro",
+        "deepseek-ai/DeepSeek-V4-Pro",
+    ] {
+        let mut req = request(json!({"model": model, "messages": messages}));
+        assert!(req.validate().is_ok(), "{model}");
+        let normalized = serde_json::to_value(&req).unwrap();
+        assert_eq!(normalized["messages"], as_system, "{model}");
+        let system = request(json!({"model": model, "messages": as_system}));
+        assert_eq!(
+            normalized,
+            serde_json::to_value(&system).unwrap(),
+            "{model}"
+        );
+        req.normalize();
+        assert_eq!(serde_json::to_value(&req).unwrap(), normalized, "{model}");
+        let resolved = ProviderProfile::for_resolved_model(model, None)
+            .prepare_resolved_chat(&mut req, model, None);
+        assert!(resolved.is_ok(), "{model}: {resolved:?}");
+        assert_eq!(serde_json::to_value(&req).unwrap(), normalized, "{model}");
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        let req = request(json!({"model": model, "messages": messages}));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["messages"],
+            messages,
+            "{model}"
+        );
+    }
+}
+
+/// `tools` on a message go: under this profile the response reader looks for no call to them.
+#[test]
+fn deepseek_reads_a_developer_message_as_a_system_message_behind_an_alias() {
+    let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+    for (alias, message, as_system) in [
+        (
+            "prod-chat",
+            json!({"role": "developer", "content": "Answer in one word.", "name": "ops"}),
+            json!({"role": "system", "content": "Answer in one word.", "name": "ops"}),
+        ),
+        (
+            "kimi-k3",
+            json!({"role": "developer", "content": "", "tools": [tool]}),
+            json!({"role": "system", "content": ""}),
+        ),
+        (
+            "kimi-k3",
+            json!({"role": "system", "content": "", "tools": [tool]}),
+            json!({"role": "system", "content": ""}),
+        ),
+    ] {
+        for target in [
+            "deepseek-ai/DeepSeek-V4-Pro",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        ] {
+            let user = json!({"role": "user", "content": "Colour of the sky?"});
+            let mut req = request(json!({"model": alias, "messages": [message, user]}));
+            let resolved = ProviderProfile::for_resolved_model(alias, Some(target))
+                .prepare_resolved_chat(&mut req, alias, Some(target));
+            assert!(resolved.is_ok(), "{alias} -> {target}: {resolved:?}");
+            assert_eq!(
+                serde_json::to_value(&req).unwrap()["messages"],
+                json!([as_system, user]),
+                "{alias} -> {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_deepseek_alias_served_by_another_model_keeps_its_developer_messages() {
+    const ALIAS: &str = "developer-roles/fast";
+    ProviderProfile::register_model_aliases([(ALIAS, "developer-roles/deepseek-v4-pro")]);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::DeepSeek);
+    let messages = json!([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Colour of the sky?"},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "developer", "content": "Now in French.", "name": "ops"},
+        {"role": "developer", "content": [{"type": "text", "text": "One word."}]},
+        {"role": "user", "content": "And at night?"},
+    ]);
+    for (target, profile) in [
+        ("developer-roles/kimi-k3", ProviderProfile::Kimi),
+        ("developer-roles/glm-5.3", ProviderProfile::Zai),
+        ("developer-roles/MiniMax-M3", ProviderProfile::Minimax),
+        ("developer-roles/opaque", ProviderProfile::Generic),
+    ] {
+        assert_eq!(
+            ProviderProfile::for_resolved_model(ALIAS, Some(target)),
+            profile,
+            "{target}"
+        );
+        let mut req = request(json!({"model": ALIAS, "messages": messages}));
+        req.normalize();
+        let resolved = profile.prepare_resolved_chat(&mut req, ALIAS, Some(target));
+        assert!(resolved.is_ok(), "{target}: {resolved:?}");
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["messages"],
+            messages,
+            "{target}"
+        );
+    }
+}
+
 /// `allowed_tools` in `required` mode is a forced choice too, and validates in
 /// either thinking mode like the others.
 #[test]
