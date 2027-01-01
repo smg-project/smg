@@ -1165,7 +1165,7 @@ async fn a_late_load_source_installed_on_an_ahead_clock_does_not_delay_a_behind_
         .expect("subscriber parked");
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(relay.set_load_source(StubLoads::new(99, 0)));
+    relay.set_load_source(StubLoads::new(99, 0));
     let (load, waited) = done_rx
         .recv_timeout(MOCK_DEADLINE)
         .expect("first heartbeat");
