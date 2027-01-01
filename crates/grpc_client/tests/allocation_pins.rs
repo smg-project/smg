@@ -1,68 +1,92 @@
-//! Pins crate-level allocation calls for text request encode, token response frame decode, and
-//! 64 KiB tensor encode across vLLM, TokenSpeed, TensorRT-LLM, and SGLang.
+//! Pins crate-level heap allocation calls and bytes across vLLM, TokenSpeed, TensorRT-LLM, and
+//! SGLang for `SizedProstCodec` text encoding, `generate_framed` synchronous frame construction
+//! (`Frames::whole` for text, `Frames::for_message` for 64 KiB tensors), `FrameDecoder` token
+//! chunk decoding, and `SizedProstCodec` 64 KiB tensor encoding.
 
-#![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
     clippy::panic,
     reason = "invalid frames or harness bugs must fail the pin run loudly"
 )]
 #![expect(
     clippy::print_stderr,
-    reason = "the counts and RESULT line are printed for the measure"
+    reason = "the per-row counts and RESULT line are printed for the measure"
 )]
 #![expect(
     unsafe_code,
     reason = "a counting global allocator is the only way to count per-call allocations"
 )]
 
+mod common;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     hint::black_box,
     pin::pin,
-    sync::Arc,
     task::{Context, Poll, Waker},
 };
 
 use bytes::Bytes;
-use futures::{future::ready, stream, Stream as _, StreamExt as _};
+use common::measure::{
+    assert_wire_bytes_eq, encode_one_frame, prost_frame, sglang_tensor_request,
+    sglang_text_request, sglang_token_chunk, tokenspeed_tensor_request, tokenspeed_text_request,
+    tokenspeed_token_chunk, trtllm_tensor_request, trtllm_text_request, trtllm_token_chunk,
+    vllm_tensor_request, vllm_text_request, vllm_token_chunk, FramedClients, RepeatingFrameBody,
+    SGLANG_GENERATE_PATH, TENSOR_BYTES, TOKENSPEED_GENERATE_PATH, VLLM_GENERATE_PATH,
+};
+use futures::{Stream as _, StreamExt as _};
 use prost::Message;
 use smg_grpc_client::{
-    codec::{FrameDecoder, SizedProstCodec},
-    connect_channel, h2, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto,
-    NoopTraceInjector, SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
+    codec::FrameDecoder, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto,
 };
-use tokio::sync::mpsc;
-use tonic::{
-    codec::{Codec, EncodeBody},
-    codegen::{
-        http::{self, StatusCode},
-        Body as _,
-    },
-    Status, Streaming,
-};
+use tonic::{codegen::http::StatusCode, Streaming};
 
-const REQUEST_ID: &str = "chatcmpl-0123456789abcdef0123456789abcdef";
-const PROMPT_IDS_COUNT: usize = 256;
-const PROMPT_TEXT_BYTES: usize = 1024;
-const MM_IDS_COUNT: usize = 64;
-const MM_TEXT_BYTES: usize = 256;
-const TENSOR_BYTES: usize = 64 * 1024;
+const MEASURE_RUNS: usize = 3;
+const PIN_COUNT: usize = 15;
 
-const PIN_TEXT_ENCODE_VLLM: usize = 2;
-const PIN_TEXT_ENCODE_TOKENSPEED: usize = 2;
-const PIN_TEXT_ENCODE_TRTLLM: usize = 2;
-const PIN_TEXT_ENCODE_SGLANG: usize = 2;
+const PIN_TEXT_CODEC_VLLM: (usize, usize) = (3, 27_434);
+const PIN_TEXT_CODEC_TOKENSPEED: (usize, usize) = (3, 27_434);
+const PIN_TEXT_CODEC_TRTLLM: (usize, usize) = (3, 27_420);
+const PIN_TEXT_CODEC_SGLANG: (usize, usize) = (3, 27_435);
 
-const PIN_TOKEN_DECODE_VLLM: usize = 2;
-const PIN_TOKEN_DECODE_TOKENSPEED: usize = 3;
-const PIN_TOKEN_DECODE_TRTLLM: usize = 3;
-const PIN_TOKEN_DECODE_SGLANG: usize = 3;
+const PIN_TEXT_FRAMES_VLLM: (usize, usize) = (4, 27_467);
+const PIN_TEXT_FRAMES_TOKENSPEED: (usize, usize) = (4, 27_467);
+const PIN_TEXT_FRAMES_SGLANG: (usize, usize) = (4, 27_468);
 
-const PIN_TENSOR_ENCODE_VLLM: usize = 4;
-const PIN_TENSOR_ENCODE_TOKENSPEED: usize = 4;
-const PIN_TENSOR_ENCODE_TRTLLM: usize = 3;
-const PIN_TENSOR_ENCODE_SGLANG: usize = 4;
+const PIN_TOKEN_DECODE_VLLM: (usize, usize) = (2, 728);
+const PIN_TOKEN_DECODE_TOKENSPEED: (usize, usize) = (3, 273);
+const PIN_TOKEN_DECODE_TRTLLM: (usize, usize) = (3, 337);
+const PIN_TOKEN_DECODE_SGLANG: (usize, usize) = (3, 825);
+
+const PIN_TENSOR_FRAMES_VLLM: (usize, usize) = (4, 861);
+const PIN_TENSOR_FRAMES_TOKENSPEED: (usize, usize) = (4, 865);
+const PIN_TENSOR_FRAMES_SGLANG: (usize, usize) = (4, 862);
+const PIN_TENSOR_CODEC_TRTLLM: (usize, usize) = (3, 74_294);
+
+const BUDGET_TEXT_CODEC: &str = "counts tonic EncodeBody's 8 KiB buffer, one buf.reserve growth \
+    in encode_prompt_request for the ~19 KiB prompt, and bytes' 40 B shared header on split_to \
+    (codec path only, not boxed_generate); deleting buf.reserve adds 1 call (~30 KiB), and a \
+    tonic or bytes buffer change shifts the base allocation";
+
+const BUDGET_TEXT_FRAMES: &str = "counts synchronous generate_framed frame construction via \
+    Frames::whole (request_id clone, 8 KiB scratch BytesMut, one buf.reserve growth in \
+    encode_prompt_request, and the 1-element Vec<Bytes>; does not poll the future or cover \
+    call_with_frames); deleting buf.reserve adds 2 calls (~30 KiB)";
+
+const BUDGET_TOKEN_DECODE: &str =
+    "counts FrameDecoder::decode for one Box<GenerateResponse> token \
+    chunk (the response Box, token_ids Vec, and request_id String where present); an extra decode \
+    copy or scratch allocation raises this count";
+
+const BUDGET_TENSOR_FRAMES: &str = "counts synchronous generate_framed frame construction via \
+    Frames::for_message (request_id clone, header-only scratch BytesMut, 8-slot Vec<Bytes>, and \
+    bytes' shared header; does not poll the future or cover call_with_frames); copying the 64 KiB \
+    inline tensor raises bytes above 64 KiB";
+
+const BUDGET_TENSOR_CODEC_TRTLLM: &str = "counts tonic EncodeBody's 8 KiB buffer, one buf.reserve \
+    growth in SizedProstEncoder::encode for the 64 KiB tensor plus trailing stop/stop_token_ids \
+    fields, and bytes' 40 B shared header (codec path only, not boxed_generate); deleting the \
+    media reservation adds a second growth after multimodal_input (+1 call, ~132 KiB)";
 
 thread_local! {
     static CALLS: Cell<usize> = const { Cell::new(0) };
@@ -121,295 +145,6 @@ fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, Measured) {
     (out, measured)
 }
 
-fn prompt_ids(count: usize) -> Vec<u32> {
-    (0..count as u32)
-        .map(|i| i.wrapping_mul(2_654_435_761) % 150_000 + 10)
-        .collect()
-}
-
-fn prompt_text(bytes: usize) -> String {
-    "a rendered conversation ".repeat(bytes / 24 + 1)[..bytes].to_string()
-}
-
-fn prost_frame<M: Message>(message: &M) -> Vec<u8> {
-    let payload = message.encode_to_vec();
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(0);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
-    frame
-}
-
-fn vllm_text_request() -> vllm_proto::GenerateRequest {
-    vllm_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        input: Some(vllm_proto::generate_request::Input::Tokenized(
-            vllm_proto::TokenizedInput {
-                original_text: prompt_text(PROMPT_TEXT_BYTES),
-                input_ids: prompt_ids(PROMPT_IDS_COUNT),
-            },
-        )),
-        sampling_params: Some(vllm_proto::SamplingParams {
-            temperature: Some(0.7),
-            top_p: 0.9,
-            max_tokens: Some(64),
-            ..Default::default()
-        }),
-        stream: true,
-        ..Default::default()
-    }
-}
-
-fn tokenspeed_text_request() -> tokenspeed_proto::GenerateRequest {
-    tokenspeed_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        tokenized: Some(tokenspeed_proto::TokenizedInput {
-            input_ids: prompt_ids(PROMPT_IDS_COUNT),
-            original_text: prompt_text(PROMPT_TEXT_BYTES),
-        }),
-        sampling_params: Some(tokenspeed_proto::SamplingParams {
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_new_tokens: Some(64),
-            ..Default::default()
-        }),
-        stream: true,
-        ..Default::default()
-    }
-}
-
-fn trtllm_text_request() -> trtllm_proto::GenerateRequest {
-    trtllm_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        tokenized: Some(trtllm_proto::TokenizedInput {
-            original_text: prompt_text(PROMPT_TEXT_BYTES),
-            input_token_ids: prompt_ids(PROMPT_IDS_COUNT),
-            ..Default::default()
-        }),
-        streaming: true,
-        ..Default::default()
-    }
-}
-
-fn sglang_text_request() -> sglang_proto::GenerateRequest {
-    sglang_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        tokenized: Some(sglang_proto::TokenizedInput {
-            original_text: prompt_text(PROMPT_TEXT_BYTES),
-            input_ids: prompt_ids(PROMPT_IDS_COUNT),
-        }),
-        sampling_params: Some(sglang_proto::SamplingParams {
-            temperature: 0.7,
-            top_p: 0.9,
-            max_new_tokens: Some(64),
-            ..Default::default()
-        }),
-        stream: true,
-        ..Default::default()
-    }
-}
-
-fn vllm_token_chunk() -> vllm_proto::GenerateResponse {
-    vllm_proto::GenerateResponse {
-        response: Some(vllm_proto::generate_response::Response::Chunk(
-            vllm_proto::GenerateStreamChunk {
-                token_ids: vec![12345],
-                prompt_tokens: 80,
-                completion_tokens: 17,
-                cached_tokens: 64,
-                ..Default::default()
-            },
-        )),
-    }
-}
-
-fn tokenspeed_token_chunk() -> tokenspeed_proto::GenerateResponse {
-    tokenspeed_proto::GenerateResponse {
-        request_id: REQUEST_ID.to_string(),
-        response: Some(tokenspeed_proto::generate_response::Response::Chunk(
-            tokenspeed_proto::GenerateStreamChunk {
-                token_ids: vec![12345],
-                prompt_tokens: 80,
-                completion_tokens: 17,
-                cached_tokens: 64,
-                ..Default::default()
-            },
-        )),
-    }
-}
-
-fn trtllm_token_chunk() -> trtllm_proto::GenerateResponse {
-    trtllm_proto::GenerateResponse {
-        request_id: REQUEST_ID.to_string(),
-        response: Some(trtllm_proto::generate_response::Response::Chunk(
-            trtllm_proto::GenerateStreamChunk {
-                token_ids: vec![12345],
-                prompt_tokens: 80,
-                completion_tokens: 17,
-                cached_tokens: 64,
-                ..Default::default()
-            },
-        )),
-    }
-}
-
-fn sglang_token_chunk() -> sglang_proto::GenerateResponse {
-    sglang_proto::GenerateResponse {
-        request_id: REQUEST_ID.to_string(),
-        response: Some(sglang_proto::generate_response::Response::Chunk(
-            sglang_proto::GenerateStreamChunk {
-                token_ids: vec![12345],
-                prompt_tokens: 80,
-                completion_tokens: 17,
-                cached_tokens: 64,
-                ..Default::default()
-            },
-        )),
-        ..Default::default()
-    }
-}
-
-fn vllm_tensor_request(tensor: Bytes) -> vllm_proto::GenerateRequest {
-    vllm_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        input: Some(vllm_proto::generate_request::Input::Tokenized(
-            vllm_proto::TokenizedInput {
-                original_text: prompt_text(MM_TEXT_BYTES),
-                input_ids: prompt_ids(MM_IDS_COUNT),
-            },
-        )),
-        mm_inputs: Some(vllm_proto::MultimodalInputs {
-            pixel_values: Some(vllm_proto::TensorData {
-                shape: vec![1, 1, (TENSOR_BYTES / 4) as u32],
-                dtype: "float32".to_string(),
-                payload: Some(vllm_proto::tensor_data::Payload::Inline(tensor)),
-            }),
-            ..Default::default()
-        }),
-        stream: true,
-        ..Default::default()
-    }
-}
-
-fn tokenspeed_tensor_request(tensor: Bytes) -> tokenspeed_proto::GenerateRequest {
-    tokenspeed_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        tokenized: Some(tokenspeed_proto::TokenizedInput {
-            input_ids: prompt_ids(MM_IDS_COUNT),
-            original_text: prompt_text(MM_TEXT_BYTES),
-        }),
-        mm_inputs: Some(tokenspeed_proto::MultimodalInputs {
-            items: vec![tokenspeed_proto::MultimodalItem {
-                encoder_input: Some(tokenspeed_proto::TensorData {
-                    shape: vec![1, 1, (TENSOR_BYTES / 4) as u32],
-                    dtype: "float32".to_string(),
-                    payload: Some(tokenspeed_proto::tensor_data::Payload::Inline(tensor)),
-                }),
-                ..Default::default()
-            }],
-        }),
-        stream: true,
-        ..Default::default()
-    }
-}
-
-fn trtllm_tensor_request(tensor: Bytes) -> trtllm_proto::GenerateRequest {
-    trtllm_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        tokenized: Some(trtllm_proto::TokenizedInput {
-            original_text: prompt_text(MM_TEXT_BYTES),
-            input_token_ids: prompt_ids(MM_IDS_COUNT),
-            ..Default::default()
-        }),
-        multimodal_input: Some(trtllm_proto::MultimodalInput {
-            image_data: vec![tensor],
-        }),
-        streaming: true,
-        ..Default::default()
-    }
-}
-
-fn sglang_tensor_request(tensor: Bytes) -> sglang_proto::GenerateRequest {
-    sglang_proto::GenerateRequest {
-        request_id: REQUEST_ID.to_string(),
-        tokenized: Some(sglang_proto::TokenizedInput {
-            original_text: prompt_text(MM_TEXT_BYTES),
-            input_ids: prompt_ids(MM_IDS_COUNT),
-        }),
-        mm_inputs: Some(Box::new(sglang_proto::MultimodalInputs {
-            pixel_values: Some(sglang_proto::TensorData {
-                data: tensor,
-                shape: vec![1, 1, (TENSOR_BYTES / 4) as u32],
-                dtype: "float32".to_string(),
-            }),
-            ..Default::default()
-        })),
-        stream: true,
-        ..Default::default()
-    }
-}
-
-fn encode_one_frame<Req, Resp>(message: Req) -> Bytes
-where
-    Req: Message + Send + 'static,
-    Resp: Message + Default + Send + 'static,
-{
-    let mut codec = SizedProstCodec::<Req, Box<Resp>>::default();
-    let source = stream::once(ready(Ok::<Req, Status>(message)));
-    let mut body = pin!(EncodeBody::new_client(codec.encoder(), source, None, None));
-    let mut cx = Context::from_waker(Waker::noop());
-    let first = match body.as_mut().poll_frame(&mut cx) {
-        Poll::Ready(Some(Ok(frame))) => frame.into_data().expect("encoded data frame"),
-        Poll::Ready(Some(Err(status))) => panic!("request encode failed: {status}"),
-        Poll::Ready(None) => panic!("request encoder yielded no frame"),
-        Poll::Pending => panic!("ready encode source never pends"),
-    };
-    match body.as_mut().poll_frame(&mut cx) {
-        Poll::Ready(None) => first,
-        Poll::Ready(Some(Ok(extra))) => {
-            let mut joined = Vec::from(first);
-            if let Ok(data) = extra.into_data() {
-                joined.extend_from_slice(&data);
-            }
-            loop {
-                match body.as_mut().poll_frame(&mut cx) {
-                    Poll::Ready(Some(Ok(frame))) => {
-                        if let Ok(data) = frame.into_data() {
-                            joined.extend_from_slice(&data);
-                        }
-                    }
-                    Poll::Ready(Some(Err(status))) => panic!("request encode failed: {status}"),
-                    Poll::Ready(None) => return Bytes::from(joined),
-                    Poll::Pending => panic!("ready encode source never pends"),
-                }
-            }
-        }
-        Poll::Ready(Some(Err(status))) => panic!("request encode failed: {status}"),
-        Poll::Pending => panic!("ready encode source never pends"),
-    }
-}
-
-struct RepeatingFrameBody {
-    frame: Bytes,
-    remaining: usize,
-}
-
-impl http_body::Body for RepeatingFrameBody {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        if self.remaining == 0 {
-            return Poll::Ready(None);
-        }
-        self.remaining -= 1;
-        Poll::Ready(Some(Ok(http_body::Frame::data(self.frame.clone()))))
-    }
-}
-
 fn poll_one_message<Resp: Message + Default>(
     stream: std::pin::Pin<&mut Streaming<Box<Resp>>>,
 ) -> Box<Resp> {
@@ -422,7 +157,7 @@ fn poll_one_message<Resp: Message + Default>(
     }
 }
 
-fn measure_codec_encode<Req, Resp>(template: &Req, seed: bool) -> Measured
+fn measure_codec_encode<Req, Resp>(label: &str, template: &Req, seed: bool) -> Measured
 where
     Req: Message + Clone + Send + 'static,
     Resp: Message + Default + Send + 'static,
@@ -436,7 +171,7 @@ where
         }
         encode_one_frame::<Req, Resp>(request)
     });
-    assert_eq!(wire.as_ref(), expected.as_slice(), "wire bytes match prost");
+    assert_wire_bytes_eq(label, wire.as_ref(), expected.as_ref());
     measured
 }
 
@@ -444,7 +179,7 @@ fn measure_frame_decode<Resp>(template: &Resp, seed: bool) -> Measured
 where
     Resp: Message + Default + PartialEq + std::fmt::Debug + Send + 'static,
 {
-    let frame = Bytes::from(prost_frame(template));
+    let frame = prost_frame(template);
     let mut responses = pin!(Streaming::new_response(
         FrameDecoder::<Box<Resp>>::default(),
         RepeatingFrameBody {
@@ -465,89 +200,6 @@ where
     });
     assert_eq!(*decoded, *template);
     measured
-}
-
-struct FramedClients {
-    vllm: VllmEngineClient,
-    tokenspeed: TokenSpeedSchedulerClient,
-    sglang: SglangSchedulerClient,
-    wire_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    server: tokio::task::JoinHandle<()>,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl FramedClients {
-    fn start() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("current-thread runtime");
-        let (wire_rx, server, channel) = runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind loopback h2 server");
-            let addr = listener.local_addr().expect("loopback address");
-            let (tx, rx) = mpsc::unbounded_channel();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "loopback h2 capture server aborted on FramedClients drop"
-            )]
-            let server = tokio::spawn(async move {
-                let Ok((socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let Ok(mut conn) = h2::server::handshake(socket).await else {
-                    return;
-                };
-                while let Some(Ok((req, mut respond))) = conn.accept().await {
-                    let tx = tx.clone();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "per-stream reader so the h2 connection keeps driving frames"
-                    )]
-                    tokio::spawn(async move {
-                        let mut body = req.into_body();
-                        let mut wire = Vec::new();
-                        while let Some(Ok(chunk)) = body.data().await {
-                            wire.extend_from_slice(&chunk);
-                            let _ = body.flow_control().release_capacity(chunk.len());
-                        }
-                        let _ = tx.send(wire);
-                        let response = http::Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .expect("valid grpc response head");
-                        if let Ok(mut send) = respond.send_response(response, false) {
-                            let mut trailers = http::HeaderMap::new();
-                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                            let _ = send.send_trailers(trailers);
-                        }
-                    });
-                }
-            });
-            let endpoint = format!("http://{addr}");
-            let channel = connect_channel(&endpoint)
-                .await
-                .expect("connect loopback channel");
-            (rx, server, channel)
-        });
-        let trace = Arc::new(NoopTraceInjector);
-        Self {
-            vllm: VllmEngineClient::from_channel(channel.clone(), trace.clone()),
-            tokenspeed: TokenSpeedSchedulerClient::from_channel(channel.clone(), trace.clone()),
-            sglang: SglangSchedulerClient::from_channel(channel, trace),
-            wire_rx,
-            server,
-            runtime,
-        }
-    }
-}
-
-impl Drop for FramedClients {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
 }
 
 fn measure_framed_call<Req, Fut>(template: &Req, seed: bool, call: impl Fn(Req) -> Fut) -> Measured
@@ -571,7 +223,9 @@ struct PinRow {
     engine: &'static str,
     measured: Measured,
     expected_calls: usize,
+    expected_bytes: usize,
     zero_copy_tensor: bool,
+    budget_note: &'static str,
 }
 
 fn collect_all_pins(clients: &FramedClients, tensor: &Bytes, seed: bool) -> Vec<PinRow> {
@@ -592,90 +246,167 @@ fn collect_all_pins(clients: &FramedClients, tensor: &Bytes, seed: bool) -> Vec<
 
     vec![
         PinRow {
-            path: "text_encode",
+            path: "text_codec",
             engine: "vllm",
-            measured: measure_codec_encode::<_, vllm_proto::GenerateResponse>(&vllm_text, seed),
-            expected_calls: PIN_TEXT_ENCODE_VLLM,
+            measured: measure_codec_encode::<_, vllm_proto::GenerateResponse>(
+                "text_codec/vllm",
+                &vllm_text,
+                seed,
+            ),
+            expected_calls: PIN_TEXT_CODEC_VLLM.0,
+            expected_bytes: PIN_TEXT_CODEC_VLLM.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_CODEC,
         },
         PinRow {
-            path: "text_encode",
+            path: "text_codec",
             engine: "tokenspeed",
-            measured: measure_codec_encode::<_, tokenspeed_proto::GenerateResponse>(&ts_text, seed),
-            expected_calls: PIN_TEXT_ENCODE_TOKENSPEED,
+            measured: measure_codec_encode::<_, tokenspeed_proto::GenerateResponse>(
+                "text_codec/tokenspeed",
+                &ts_text,
+                seed,
+            ),
+            expected_calls: PIN_TEXT_CODEC_TOKENSPEED.0,
+            expected_bytes: PIN_TEXT_CODEC_TOKENSPEED.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_CODEC,
         },
         PinRow {
-            path: "text_encode",
+            path: "text_codec",
             engine: "trtllm",
-            measured: measure_codec_encode::<_, trtllm_proto::GenerateResponse>(&trt_text, seed),
-            expected_calls: PIN_TEXT_ENCODE_TRTLLM,
+            measured: measure_codec_encode::<_, trtllm_proto::GenerateResponse>(
+                "text_codec/trtllm",
+                &trt_text,
+                seed,
+            ),
+            expected_calls: PIN_TEXT_CODEC_TRTLLM.0,
+            expected_bytes: PIN_TEXT_CODEC_TRTLLM.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_CODEC,
         },
         PinRow {
-            path: "text_encode",
+            path: "text_codec",
             engine: "sglang",
-            measured: measure_codec_encode::<_, sglang_proto::GenerateResponse>(&sg_text, seed),
-            expected_calls: PIN_TEXT_ENCODE_SGLANG,
+            measured: measure_codec_encode::<_, sglang_proto::GenerateResponse>(
+                "text_codec/sglang",
+                &sg_text,
+                seed,
+            ),
+            expected_calls: PIN_TEXT_CODEC_SGLANG.0,
+            expected_bytes: PIN_TEXT_CODEC_SGLANG.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_CODEC,
+        },
+        PinRow {
+            path: "text_frames",
+            engine: "vllm",
+            measured: measure_framed_call(&vllm_text, seed, |req| {
+                clients.vllm.generate_framed(req)
+            }),
+            expected_calls: PIN_TEXT_FRAMES_VLLM.0,
+            expected_bytes: PIN_TEXT_FRAMES_VLLM.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_FRAMES,
+        },
+        PinRow {
+            path: "text_frames",
+            engine: "tokenspeed",
+            measured: measure_framed_call(&ts_text, seed, |req| {
+                clients.tokenspeed.generate_framed(req)
+            }),
+            expected_calls: PIN_TEXT_FRAMES_TOKENSPEED.0,
+            expected_bytes: PIN_TEXT_FRAMES_TOKENSPEED.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_FRAMES,
+        },
+        PinRow {
+            path: "text_frames",
+            engine: "sglang",
+            measured: measure_framed_call(&sg_text, seed, |req| {
+                clients.sglang.generate_framed(req)
+            }),
+            expected_calls: PIN_TEXT_FRAMES_SGLANG.0,
+            expected_bytes: PIN_TEXT_FRAMES_SGLANG.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_TEXT_FRAMES,
         },
         PinRow {
             path: "token_decode",
             engine: "vllm",
             measured: measure_frame_decode(&vllm_chunk, seed),
-            expected_calls: PIN_TOKEN_DECODE_VLLM,
+            expected_calls: PIN_TOKEN_DECODE_VLLM.0,
+            expected_bytes: PIN_TOKEN_DECODE_VLLM.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TOKEN_DECODE,
         },
         PinRow {
             path: "token_decode",
             engine: "tokenspeed",
             measured: measure_frame_decode(&ts_chunk, seed),
-            expected_calls: PIN_TOKEN_DECODE_TOKENSPEED,
+            expected_calls: PIN_TOKEN_DECODE_TOKENSPEED.0,
+            expected_bytes: PIN_TOKEN_DECODE_TOKENSPEED.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TOKEN_DECODE,
         },
         PinRow {
             path: "token_decode",
             engine: "trtllm",
             measured: measure_frame_decode(&trt_chunk, seed),
-            expected_calls: PIN_TOKEN_DECODE_TRTLLM,
+            expected_calls: PIN_TOKEN_DECODE_TRTLLM.0,
+            expected_bytes: PIN_TOKEN_DECODE_TRTLLM.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TOKEN_DECODE,
         },
         PinRow {
             path: "token_decode",
             engine: "sglang",
             measured: measure_frame_decode(&sg_chunk, seed),
-            expected_calls: PIN_TOKEN_DECODE_SGLANG,
+            expected_calls: PIN_TOKEN_DECODE_SGLANG.0,
+            expected_bytes: PIN_TOKEN_DECODE_SGLANG.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TOKEN_DECODE,
         },
         PinRow {
-            path: "tensor_encode_64k",
+            path: "tensor_frames_64k",
             engine: "vllm",
             measured: measure_framed_call(&vllm_mm, seed, |req| clients.vllm.generate_framed(req)),
-            expected_calls: PIN_TENSOR_ENCODE_VLLM,
+            expected_calls: PIN_TENSOR_FRAMES_VLLM.0,
+            expected_bytes: PIN_TENSOR_FRAMES_VLLM.1,
             zero_copy_tensor: true,
+            budget_note: BUDGET_TENSOR_FRAMES,
         },
         PinRow {
-            path: "tensor_encode_64k",
+            path: "tensor_frames_64k",
             engine: "tokenspeed",
             measured: measure_framed_call(&ts_mm, seed, |req| {
                 clients.tokenspeed.generate_framed(req)
             }),
-            expected_calls: PIN_TENSOR_ENCODE_TOKENSPEED,
+            expected_calls: PIN_TENSOR_FRAMES_TOKENSPEED.0,
+            expected_bytes: PIN_TENSOR_FRAMES_TOKENSPEED.1,
             zero_copy_tensor: true,
+            budget_note: BUDGET_TENSOR_FRAMES,
         },
         PinRow {
-            path: "tensor_encode_64k",
+            path: "tensor_codec_64k",
             engine: "trtllm",
-            measured: measure_codec_encode::<_, trtllm_proto::GenerateResponse>(&trt_mm, seed),
-            expected_calls: PIN_TENSOR_ENCODE_TRTLLM,
+            measured: measure_codec_encode::<_, trtllm_proto::GenerateResponse>(
+                "tensor_codec_64k/trtllm",
+                &trt_mm,
+                seed,
+            ),
+            expected_calls: PIN_TENSOR_CODEC_TRTLLM.0,
+            expected_bytes: PIN_TENSOR_CODEC_TRTLLM.1,
             zero_copy_tensor: false,
+            budget_note: BUDGET_TENSOR_CODEC_TRTLLM,
         },
         PinRow {
-            path: "tensor_encode_64k",
+            path: "tensor_frames_64k",
             engine: "sglang",
             measured: measure_framed_call(&sg_mm, seed, |req| clients.sglang.generate_framed(req)),
-            expected_calls: PIN_TENSOR_ENCODE_SGLANG,
+            expected_calls: PIN_TENSOR_FRAMES_SGLANG.0,
+            expected_bytes: PIN_TENSOR_FRAMES_SGLANG.1,
             zero_copy_tensor: true,
+            budget_note: BUDGET_TENSOR_FRAMES,
         },
     ]
 }
@@ -684,38 +415,96 @@ fn collect_all_pins(clients: &FramedClients, tensor: &Bytes, seed: bool) -> Vec<
 fn encode_decode_and_framed_tensor_allocations_hold_on_every_engine() {
     let clients = FramedClients::start();
     let tensor = Bytes::from(vec![9u8; TENSOR_BYTES]);
-    let rows = collect_all_pins(&clients, &tensor, false);
-    assert_eq!(rows.len(), 12);
+    let samples: Vec<Vec<PinRow>> = (0..MEASURE_RUNS)
+        .map(|_| collect_all_pins(&clients, &tensor, false))
+        .collect();
+    for rows in &samples {
+        assert_eq!(rows.len(), PIN_COUNT);
+    }
 
-    let mut total_calls = 0usize;
-    let mut total_bytes = 0usize;
-    for row in &rows {
-        total_calls += row.measured.calls;
-        total_bytes += row.measured.bytes;
+    let mut run_calls = Vec::with_capacity(MEASURE_RUNS);
+    let mut run_bytes = Vec::with_capacity(MEASURE_RUNS);
+    for rows in &samples {
+        run_calls.push(rows.iter().map(|row| row.measured.calls).sum::<usize>());
+        run_bytes.push(rows.iter().map(|row| row.measured.bytes).sum::<usize>());
+    }
+    let min_total_calls = run_calls.iter().copied().min().unwrap_or(0);
+    let max_total_calls = run_calls.iter().copied().max().unwrap_or(0);
+    let max_total_bytes = run_bytes.iter().copied().max().unwrap_or(0);
+    let calls_spread = max_total_calls - min_total_calls;
+
+    for idx in 0..PIN_COUNT {
+        let first = &samples[0][idx];
+        let row_min_calls = samples
+            .iter()
+            .map(|r| r[idx].measured.calls)
+            .min()
+            .unwrap_or(0);
+        let row_max_calls = samples
+            .iter()
+            .map(|r| r[idx].measured.calls)
+            .max()
+            .unwrap_or(0);
+        let row_max_bytes = samples
+            .iter()
+            .map(|r| r[idx].measured.bytes)
+            .max()
+            .unwrap_or(0);
         eprintln!(
-            "pin path={} engine={} calls={} bytes={}",
-            row.path, row.engine, row.measured.calls, row.measured.bytes
+            "pin path={} engine={} calls={} bytes={} spread={}",
+            first.path,
+            first.engine,
+            row_max_calls,
+            row_max_bytes,
+            row_max_calls - row_min_calls
         );
     }
-    eprintln!(
-        "RESULT metric=crate-encode-decode-allocations value={total_calls} unit=allocation_calls spread=0 bytes={total_bytes}"
-    );
 
-    for row in &rows {
-        assert_eq!(
-            row.measured.calls, row.expected_calls,
-            "pin mismatch for {} on {}",
-            row.path, row.engine
-        );
-        if row.zero_copy_tensor {
-            assert!(
-                row.measured.bytes < TENSOR_BYTES,
-                "framed tensor encode copied the 64 KiB payload on {}: {} bytes",
+    for (run, rows) in samples.iter().enumerate() {
+        for row in rows {
+            assert_eq!(
+                row.measured.calls,
+                row.expected_calls,
+                "allocation-call pin mismatch for {} on {} (run {}): got {} calls ({} B), \
+                 expected {} calls ({} B); {}",
+                row.path,
                 row.engine,
-                row.measured.bytes
+                run + 1,
+                row.measured.calls,
+                row.measured.bytes,
+                row.expected_calls,
+                row.expected_bytes,
+                row.budget_note
             );
+            assert_eq!(
+                row.measured.bytes,
+                row.expected_bytes,
+                "allocation-byte pin mismatch for {} on {} (run {}): got {} B ({} calls), \
+                 expected {} B ({} calls); {}",
+                row.path,
+                row.engine,
+                run + 1,
+                row.measured.bytes,
+                row.measured.calls,
+                row.expected_bytes,
+                row.expected_calls,
+                row.budget_note
+            );
+            if row.zero_copy_tensor {
+                assert!(
+                    row.measured.bytes < TENSOR_BYTES,
+                    "framed tensor construction copied the 64 KiB payload on {}: {} bytes",
+                    row.engine,
+                    row.measured.bytes
+                );
+            }
         }
     }
+
+    eprintln!(
+        "RESULT metric=crate-encode-decode-allocations value={max_total_calls} \
+         unit=allocation_calls spread={calls_spread} bytes={max_total_bytes}"
+    );
 }
 
 #[test]
@@ -723,7 +512,7 @@ fn one_seeded_allocation_breaks_every_pin() {
     let clients = FramedClients::start();
     let tensor = Bytes::from(vec![9u8; TENSOR_BYTES]);
     let rows = collect_all_pins(&clients, &tensor, true);
-    assert_eq!(rows.len(), 12);
+    assert_eq!(rows.len(), PIN_COUNT);
     for row in &rows {
         assert_eq!(
             row.measured.calls,
@@ -732,53 +521,124 @@ fn one_seeded_allocation_breaks_every_pin() {
             row.path,
             row.engine
         );
+        assert_eq!(
+            row.measured.bytes,
+            row.expected_bytes + 1,
+            "seeded byte count was not caught on {} for {}",
+            row.path,
+            row.engine
+        );
     }
 }
 
 #[test]
-fn framed_tensor_wire_bytes_match_prost_on_every_framed_engine() {
+fn framed_wire_bytes_match_prost_on_every_framed_engine() {
     let mut clients = FramedClients::start();
     let tensor = Bytes::from(vec![9u8; TENSOR_BYTES]);
+
+    let vllm_text = vllm_text_request();
+    let ts_text = tokenspeed_text_request();
+    let sg_text = sglang_text_request();
+    let vllm_text_expected = prost_frame(&vllm_text);
+    let ts_text_expected = prost_frame(&ts_text);
+    let sg_text_expected = prost_frame(&sg_text);
+
     let vllm_mm = vllm_tensor_request(tensor.clone());
     let ts_mm = tokenspeed_tensor_request(tensor.clone());
     let sg_mm = sglang_tensor_request(tensor);
-
-    let vllm_expected = prost_frame(&vllm_mm);
-    let ts_expected = prost_frame(&ts_mm);
-    let sg_expected = prost_frame(&sg_mm);
+    let vllm_mm_expected = prost_frame(&vllm_mm);
+    let ts_mm_expected = prost_frame(&ts_mm);
+    let sg_mm_expected = prost_frame(&sg_mm);
 
     clients.runtime.block_on(async {
         let mut s = clients
             .vllm
+            .generate_framed(vllm_text)
+            .await
+            .expect("vllm framed text call");
+        assert!(s.next().await.is_none());
+        s.mark_completed();
+        let (path, wire) = clients.wire_rx.recv().await.expect("vllm text wire bytes");
+        assert_eq!(path, VLLM_GENERATE_PATH);
+        assert_wire_bytes_eq("text_frames/vllm", &wire, vllm_text_expected.as_ref());
+
+        let mut s = clients
+            .tokenspeed
+            .generate_framed(ts_text)
+            .await
+            .expect("tokenspeed framed text call");
+        assert!(s.next().await.is_none());
+        s.mark_completed();
+        let (path, wire) = clients
+            .wire_rx
+            .recv()
+            .await
+            .expect("tokenspeed text wire bytes");
+        assert_eq!(path, TOKENSPEED_GENERATE_PATH);
+        assert_wire_bytes_eq("text_frames/tokenspeed", &wire, ts_text_expected.as_ref());
+
+        let mut s = clients
+            .sglang
+            .generate_framed(sg_text)
+            .await
+            .expect("sglang framed text call");
+        assert!(s.next().await.is_none());
+        s.mark_completed();
+        let (path, wire) = clients
+            .wire_rx
+            .recv()
+            .await
+            .expect("sglang text wire bytes");
+        assert_eq!(path, SGLANG_GENERATE_PATH);
+        assert_wire_bytes_eq("text_frames/sglang", &wire, sg_text_expected.as_ref());
+
+        let mut s = clients
+            .vllm
             .generate_framed(vllm_mm)
             .await
-            .expect("vllm framed call");
+            .expect("vllm framed tensor call");
         assert!(s.next().await.is_none());
-        assert_eq!(
-            clients.wire_rx.recv().await.expect("vllm wire bytes"),
-            vllm_expected
-        );
+        s.mark_completed();
+        let (path, wire) = clients
+            .wire_rx
+            .recv()
+            .await
+            .expect("vllm tensor wire bytes");
+        assert_eq!(path, VLLM_GENERATE_PATH);
+        assert_wire_bytes_eq("tensor_frames_64k/vllm", &wire, vllm_mm_expected.as_ref());
 
         let mut s = clients
             .tokenspeed
             .generate_framed(ts_mm)
             .await
-            .expect("tokenspeed framed call");
+            .expect("tokenspeed framed tensor call");
         assert!(s.next().await.is_none());
-        assert_eq!(
-            clients.wire_rx.recv().await.expect("tokenspeed wire bytes"),
-            ts_expected
+        s.mark_completed();
+        let (path, wire) = clients
+            .wire_rx
+            .recv()
+            .await
+            .expect("tokenspeed tensor wire bytes");
+        assert_eq!(path, TOKENSPEED_GENERATE_PATH);
+        assert_wire_bytes_eq(
+            "tensor_frames_64k/tokenspeed",
+            &wire,
+            ts_mm_expected.as_ref(),
         );
 
         let mut s = clients
             .sglang
             .generate_framed(sg_mm)
             .await
-            .expect("sglang framed call");
+            .expect("sglang framed tensor call");
         assert!(s.next().await.is_none());
-        assert_eq!(
-            clients.wire_rx.recv().await.expect("sglang wire bytes"),
-            sg_expected
-        );
+        s.mark_completed();
+        let (path, wire) = clients
+            .wire_rx
+            .recv()
+            .await
+            .expect("sglang tensor wire bytes");
+        assert_eq!(path, SGLANG_GENERATE_PATH);
+        assert_wire_bytes_eq("tensor_frames_64k/sglang", &wire, sg_mm_expected.as_ref());
     });
 }

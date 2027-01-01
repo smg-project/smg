@@ -1,11 +1,17 @@
-//! Counted modes for instruction-count measurement (`valgrind --tool=callgrind`) of token
-//! response frame decode and text request encode across vLLM, TokenSpeed, TensorRT-LLM, and SGLang.
+//! Counted modes for Callgrind readings of token response frame decode (`FrameDecoder`) and text
+//! request encode (`generate_framed` frame construction on vLLM, TokenSpeed, and SGLang;
+//! `SizedProstCodec` on TensorRT-LLM). Set `GRPC_COUNTED_WIRE` (default `vllm`) and
+//! `GRPC_DECODE_COUNTED` or `GRPC_ENCODE_COUNTED` to a run count, run that one test with `--exact`
+//! under `valgrind --tool=callgrind --collect-atstart=no` with
+//! `--toggle-collect='*counted_decode_loop*'` (or `'*counted_encode_loop*'`), and divide the
+//! collected Ir by the count.
 
-#![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
     clippy::panic,
     reason = "invalid wire names or counts fail the counted run loudly"
 )]
+
+mod common;
 
 use std::{
     hint::black_box,
@@ -14,22 +20,18 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use bytes::Bytes;
-use futures::{future::ready, stream, Stream as _};
+use common::measure::{
+    encode_one_frame, prost_frame, sglang_text_request, sglang_token_chunk,
+    tokenspeed_text_request, tokenspeed_token_chunk, trtllm_text_request, trtllm_token_chunk,
+    vllm_text_request, vllm_token_chunk, FramedClients, RepeatingFrameBody,
+};
+use futures::Stream as _;
 use prost::Message;
-use smg_grpc_client::{
-    codec::{FrameDecoder, SizedProstCodec},
-    sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto,
-};
-use tonic::{
-    codec::{Codec, EncodeBody},
-    codegen::{http::StatusCode, Body as _},
-    Status, Streaming,
-};
+use smg_grpc_client::{codec::FrameDecoder, trtllm_proto};
+use tonic::{codegen::http::StatusCode, Streaming};
 
-const REQUEST_ID: &str = "chatcmpl-0123456789abcdef0123456789abcdef";
-const PROMPT_IDS_COUNT: usize = 256;
-const PROMPT_TEXT_BYTES: usize = 1024;
+/// Caps cloned request memory outside `counted_encode_loop` when profiling large run counts.
+const ENCODE_BATCH_SIZE: usize = 256;
 
 fn counted(variable: &str) -> Option<u64> {
     let value = std::env::var_os(variable)?;
@@ -38,64 +40,15 @@ fn counted(variable: &str) -> Option<u64> {
 }
 
 fn counted_wire() -> String {
-    std::env::var("GRPC_COUNTED_WIRE").unwrap_or_else(|_| "vllm".to_string())
-}
-
-fn prompt_ids(count: usize) -> Vec<u32> {
-    (0..count as u32)
-        .map(|i| i.wrapping_mul(2_654_435_761) % 150_000 + 10)
-        .collect()
-}
-
-fn prompt_text(bytes: usize) -> String {
-    "a rendered conversation ".repeat(bytes / 24 + 1)[..bytes].to_string()
-}
-
-fn prost_frame<M: Message>(message: &M) -> Bytes {
-    let payload = message.encode_to_vec();
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(0);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
-    Bytes::from(frame)
-}
-
-struct RepeatingFrameBody {
-    frame: Bytes,
-    remaining: u64,
-}
-
-impl http_body::Body for RepeatingFrameBody {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        if self.remaining == 0 {
-            return Poll::Ready(None);
-        }
-        self.remaining -= 1;
-        Poll::Ready(Some(Ok(http_body::Frame::data(self.frame.clone()))))
-    }
-}
-
-fn encode_one_frame<Req, Resp>(message: Req) -> Bytes
-where
-    Req: Message + Send + 'static,
-    Resp: Message + Default + Send + 'static,
-{
-    let mut codec = SizedProstCodec::<Req, Box<Resp>>::default();
-    let source = stream::once(ready(Ok::<Req, Status>(message)));
-    let mut body = pin!(EncodeBody::new_client(codec.encoder(), source, None, None));
-    let mut cx = Context::from_waker(Waker::noop());
-    match body.as_mut().poll_frame(&mut cx) {
-        Poll::Ready(Some(Ok(frame))) => frame.into_data().expect("encoded data frame"),
-        Poll::Ready(Some(Err(status))) => panic!("request encode failed: {status}"),
-        Poll::Ready(None) => panic!("request encoder yielded no frame"),
-        Poll::Pending => panic!("ready encode source never pends"),
-    }
+    let Some(value) = std::env::var_os("GRPC_COUNTED_WIRE") else {
+        return "vllm".to_string();
+    };
+    value.into_string().unwrap_or_else(|raw| {
+        panic!(
+            "GRPC_COUNTED_WIRE={}: vllm, tokenspeed, trtllm or sglang",
+            raw.display()
+        )
+    })
 }
 
 #[inline(never)]
@@ -117,13 +70,9 @@ where
 }
 
 #[inline(never)]
-fn counted_encode_loop<Req, Resp>(requests: Vec<Req>)
-where
-    Req: Message + Send + 'static,
-    Resp: Message + Default + Send + 'static,
-{
-    for request in requests {
-        black_box(encode_one_frame::<Req, Resp>(black_box(request)));
+fn counted_encode_loop<Req, Out>(batch: &mut Vec<Req>, encode: &impl Fn(Req) -> Out) {
+    for request in batch.drain(..) {
+        black_box(encode(black_box(request)));
     }
 }
 
@@ -154,14 +103,23 @@ where
     counted_decode_loop(responses, count);
 }
 
-fn run_counted_encodes<Req, Resp>(template: &Req, count: u64)
+fn run_counted_encodes<Req, Out>(template: &Req, count: u64, encode: impl Fn(Req) -> Out)
 where
-    Req: Message + Clone + Send + 'static,
-    Resp: Message + Default + Send + 'static,
+    Req: Clone,
 {
-    black_box(encode_one_frame::<Req, Resp>(template.clone()));
-    let requests: Vec<Req> = (0..count).map(|_| template.clone()).collect();
-    counted_encode_loop::<Req, Resp>(requests);
+    black_box(encode(template.clone()));
+    let capacity = usize::try_from(count)
+        .unwrap_or(ENCODE_BATCH_SIZE)
+        .min(ENCODE_BATCH_SIZE);
+    let mut batch = Vec::with_capacity(capacity);
+    let mut remaining = count;
+    while remaining > 0 {
+        let n =
+            usize::try_from(remaining.min(ENCODE_BATCH_SIZE as u64)).unwrap_or(ENCODE_BATCH_SIZE);
+        batch.resize_with(n, || template.clone());
+        counted_encode_loop(&mut batch, &encode);
+        remaining -= n as u64;
+    }
 }
 
 #[test]
@@ -170,66 +128,10 @@ fn counted_decodes() {
         return;
     };
     match counted_wire().as_str() {
-        "vllm" => run_counted_decodes(
-            &vllm_proto::GenerateResponse {
-                response: Some(vllm_proto::generate_response::Response::Chunk(
-                    vllm_proto::GenerateStreamChunk {
-                        token_ids: vec![12345],
-                        prompt_tokens: 80,
-                        completion_tokens: 17,
-                        cached_tokens: 64,
-                        ..Default::default()
-                    },
-                )),
-            },
-            count,
-        ),
-        "tokenspeed" => run_counted_decodes(
-            &tokenspeed_proto::GenerateResponse {
-                request_id: REQUEST_ID.to_string(),
-                response: Some(tokenspeed_proto::generate_response::Response::Chunk(
-                    tokenspeed_proto::GenerateStreamChunk {
-                        token_ids: vec![12345],
-                        prompt_tokens: 80,
-                        completion_tokens: 17,
-                        cached_tokens: 64,
-                        ..Default::default()
-                    },
-                )),
-            },
-            count,
-        ),
-        "trtllm" => run_counted_decodes(
-            &trtllm_proto::GenerateResponse {
-                request_id: REQUEST_ID.to_string(),
-                response: Some(trtllm_proto::generate_response::Response::Chunk(
-                    trtllm_proto::GenerateStreamChunk {
-                        token_ids: vec![12345],
-                        prompt_tokens: 80,
-                        completion_tokens: 17,
-                        cached_tokens: 64,
-                        ..Default::default()
-                    },
-                )),
-            },
-            count,
-        ),
-        "sglang" => run_counted_decodes(
-            &sglang_proto::GenerateResponse {
-                request_id: REQUEST_ID.to_string(),
-                response: Some(sglang_proto::generate_response::Response::Chunk(
-                    sglang_proto::GenerateStreamChunk {
-                        token_ids: vec![12345],
-                        prompt_tokens: 80,
-                        completion_tokens: 17,
-                        cached_tokens: 64,
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            },
-            count,
-        ),
+        "vllm" => run_counted_decodes(&vllm_token_chunk(), count),
+        "tokenspeed" => run_counted_decodes(&tokenspeed_token_chunk(), count),
+        "trtllm" => run_counted_decodes(&trtllm_token_chunk(), count),
+        "sglang" => run_counted_decodes(&sglang_token_chunk(), count),
         other => panic!("GRPC_COUNTED_WIRE={other}: vllm, tokenspeed, trtllm or sglang"),
     }
 }
@@ -240,75 +142,27 @@ fn counted_encodes() {
         return;
     };
     match counted_wire().as_str() {
-        "vllm" => run_counted_encodes::<_, vllm_proto::GenerateResponse>(
-            &vllm_proto::GenerateRequest {
-                request_id: REQUEST_ID.to_string(),
-                input: Some(vllm_proto::generate_request::Input::Tokenized(
-                    vllm_proto::TokenizedInput {
-                        original_text: prompt_text(PROMPT_TEXT_BYTES),
-                        input_ids: prompt_ids(PROMPT_IDS_COUNT),
-                    },
-                )),
-                sampling_params: Some(vllm_proto::SamplingParams {
-                    temperature: Some(0.7),
-                    top_p: 0.9,
-                    max_tokens: Some(64),
-                    ..Default::default()
-                }),
-                stream: true,
-                ..Default::default()
-            },
-            count,
-        ),
-        "tokenspeed" => run_counted_encodes::<_, tokenspeed_proto::GenerateResponse>(
-            &tokenspeed_proto::GenerateRequest {
-                request_id: REQUEST_ID.to_string(),
-                tokenized: Some(tokenspeed_proto::TokenizedInput {
-                    input_ids: prompt_ids(PROMPT_IDS_COUNT),
-                    original_text: prompt_text(PROMPT_TEXT_BYTES),
-                }),
-                sampling_params: Some(tokenspeed_proto::SamplingParams {
-                    temperature: Some(0.7),
-                    top_p: Some(0.9),
-                    max_new_tokens: Some(64),
-                    ..Default::default()
-                }),
-                stream: true,
-                ..Default::default()
-            },
-            count,
-        ),
-        "trtllm" => run_counted_encodes::<_, trtllm_proto::GenerateResponse>(
-            &trtllm_proto::GenerateRequest {
-                request_id: REQUEST_ID.to_string(),
-                tokenized: Some(trtllm_proto::TokenizedInput {
-                    original_text: prompt_text(PROMPT_TEXT_BYTES),
-                    input_token_ids: prompt_ids(PROMPT_IDS_COUNT),
-                    ..Default::default()
-                }),
-                streaming: true,
-                ..Default::default()
-            },
-            count,
-        ),
-        "sglang" => run_counted_encodes::<_, sglang_proto::GenerateResponse>(
-            &sglang_proto::GenerateRequest {
-                request_id: REQUEST_ID.to_string(),
-                tokenized: Some(sglang_proto::TokenizedInput {
-                    original_text: prompt_text(PROMPT_TEXT_BYTES),
-                    input_ids: prompt_ids(PROMPT_IDS_COUNT),
-                }),
-                sampling_params: Some(sglang_proto::SamplingParams {
-                    temperature: 0.7,
-                    top_p: 0.9,
-                    max_new_tokens: Some(64),
-                    ..Default::default()
-                }),
-                stream: true,
-                ..Default::default()
-            },
-            count,
-        ),
+        "vllm" => {
+            let clients = FramedClients::start();
+            run_counted_encodes(&vllm_text_request(), count, |req| {
+                clients.vllm.generate_framed(req)
+            });
+        }
+        "tokenspeed" => {
+            let clients = FramedClients::start();
+            run_counted_encodes(&tokenspeed_text_request(), count, |req| {
+                clients.tokenspeed.generate_framed(req)
+            });
+        }
+        "trtllm" => run_counted_encodes(&trtllm_text_request(), count, |req| {
+            encode_one_frame::<_, trtllm_proto::GenerateResponse>(req)
+        }),
+        "sglang" => {
+            let clients = FramedClients::start();
+            run_counted_encodes(&sglang_text_request(), count, |req| {
+                clients.sglang.generate_framed(req)
+            });
+        }
         other => panic!("GRPC_COUNTED_WIRE={other}: vllm, tokenspeed, trtllm or sglang"),
     }
 }
@@ -339,5 +193,36 @@ fn a_count_that_is_not_a_whole_number_fails_the_run_by_name() {
     assert!(
         printed.contains("GRPC_DECODE_COUNTED=10_000: a number of runs"),
         "the refusal names the variable and the value:\n{printed}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_wire_selection_fails_the_run_by_name() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let counts = ["GRPC_DECODE_COUNTED", "GRPC_ENCODE_COUNTED"];
+    if counts.iter().any(|count| std::env::var_os(count).is_some()) {
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().expect("the test executable"));
+    child
+        .args(["--exact", "counted_decodes"])
+        .env("GRPC_DECODE_COUNTED", "1")
+        .env("GRPC_COUNTED_WIRE", OsStr::from_bytes(b"\xff"))
+        .env_remove("GRPC_ENCODE_COUNTED");
+    let output = child.output().expect("the child run");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "a non-UTF-8 wire selection ran instead of failing:\n{printed}"
+    );
+    assert!(
+        printed.contains("GRPC_COUNTED_WIRE="),
+        "the refusal names GRPC_COUNTED_WIRE:\n{printed}"
     );
 }
