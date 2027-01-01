@@ -745,9 +745,11 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     };
 
     let stage = {
+        use crate::tracking::dispatch_credit::{DispatchCredit, SentSettings};
         let params = PrefixAffinityParams::default();
+        let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
         PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
-            .with_backend_queue(true)
+            .with_backend_queue(Some(sent))
     };
     let hashes = [0u64; 16];
     let column = [

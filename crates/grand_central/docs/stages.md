@@ -268,11 +268,15 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`prefix-affinity`, `kv-pressure`, `least-load`, with or without `warmup-slice` ahead of it) also lets an eligible idle peer take a hit.
-A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
-The peer must have no local requests and no backend running or queued requests, according to its complete report.
-Missing or partial reports do not trigger this rule.
-Other scorer sequences do not opt into this rule by reading load reports for another purpose.
+The cache-aware scorer sequence (`prefix-affinity`, `kv-pressure`, `least-load`, with or without `warmup-slice` ahead of it) also lets an eligible peer take a backlogged hit.
+With no gateway-local requests on the holder, it yields to an idle peer when waiting uncached tokens exceed both the held prefix's token price and 1,024.
+That idle peer must report no local requests and no running or queued requests.
+
+For single requests on up to 64 compared rows, a holder also yields when waiting uncached tokens exceed eight times its held price and 1,024.
+Another compared row under the spill bounds must report an empty queue (`queued == 0`, `waiting_uncached_tokens == 0`) with no unreflected send from this host.
+Active KV limits, `decay`, `temperature`, `proportional`, `spill.prefix_margin_tokens`, or `accounting_ttl_ms` under `source: merged` turn this second rule off.
+Missing or partial reports trigger neither rule.
+Other scorer sequences do not opt into these rules by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
