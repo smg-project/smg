@@ -2,14 +2,9 @@
 //! gateway's recorder and allocator: the growth per departed worker over the later half of a
 //! churn's counted rounds. A run fails where a round leaves a departed worker's series in the
 //! series store's text. Each scenario needs a fresh recorder and interner, so the one test runs
-//! each in its own process: `cargo test -p smg-gateway-tests --test departed_worker_bytes --
-//! --ignored --nocapture`.
+//! each in its own process: `cargo test -p smg-gateway-tests --test jemalloc_suite --
+//! departed_worker_bytes --ignored --nocapture`.
 
-#![cfg(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-))]
 #![expect(
     clippy::print_stderr,
     clippy::expect_used,
@@ -29,8 +24,6 @@ use smg_worker::{
     test_support::{ready_worker, WorkerRegistry},
 };
 use tikv_jemalloc_ctl::thread::{self, ThreadLocal};
-
-smg::stock_allocator!();
 
 const MODEL: &str = "served-model";
 const WORKERS_A_ROUND: usize = 64;
@@ -202,7 +195,7 @@ fn both_scenarios_report_only_departed_workers() {
                 "--ignored",
                 "--nocapture",
                 "--exact",
-                "both_scenarios_report_only_departed_workers",
+                "departed_worker_bytes::both_scenarios_report_only_departed_workers",
             ])
             .env(CHILD, name)
             .output()

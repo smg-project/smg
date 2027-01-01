@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
 use super::{
-    asserted, by_key, restore_pins, stated, Asserted, KeysRead, Pages, Pinned, RestoreCounts,
-    LEASES_MAX, STEP,
+    asserted, by_key, release_unlisted, restore, restore_pins, stated, Asserted, KeysRead, Pages,
+    Pinned, RestoreCounts, LEASES_MAX, STEP,
 };
 use crate::{
     document::{AppliedSpec, PolicySpec},
@@ -208,10 +208,14 @@ fn a_lease_this_build_does_not_restore_is_read_and_left_out() {
         ..said
     };
     let own = single(1 << 63 | 13);
-    let left_out = [sided(11, proto::Side::Encode), chosen(single(12)), own];
+    let left_out = [sided(11, proto::Side::Encode), own];
     for said in &left_out {
         assert!(asserted(0, said).expect("it reads").is_none(), "{said:?}");
     }
+    let mirror = asserted(0, &chosen(single(12)))
+        .expect("chosen single reads")
+        .expect("chosen single is a mirror");
+    assert!((mirror.mirror, mirror.chosen, mirror.lease.session) == (true, false, Session::NONE));
     let mut sent_prefill = chosen(sided(15, proto::Side::Prefill));
     sent_prefill.dispatched = true;
     let kept = [sent_prefill, chosen(sided(15, proto::Side::Decode))];
@@ -228,11 +232,12 @@ fn a_lease_this_build_does_not_restore_is_read_and_left_out() {
     assert_eq!((sent.dispatched, sent.chosen), (true, false));
     let mut pages = counted(6, 0);
     let mut listed = left_out.to_vec();
+    listed.push(chosen(single(12)));
     listed.extend(kept);
     listed.push(single(14));
     pages.page(&page(listed, true)).expect("six of six");
     assert_eq!(pages.leases(), 6);
-    assert_eq!(pages.steps().map(<[_]>::len).collect::<Vec<_>>(), [3]);
+    assert_eq!(pages.steps().map(<[_]>::len).collect::<Vec<_>>(), [4]);
     let mut odd = sided(11, proto::Side::Encode);
     odd.worker_id = 0;
     assert_eq!(
@@ -808,4 +813,252 @@ fn a_pair_with_a_dispatched_decode_and_waiting_prefill_is_stated_with_decode_sen
         stated(&[lonely], GatewayId(1), (1, 10), now).is_none(),
         "a prefill listed with no decode is still not restored"
     );
+}
+
+#[test]
+fn chosen_single_mirror_validates_term_and_rejects_live_mirror_conflict() {
+    let mut bad_term = single(3 << LeaseId::MINTED_UNDER | 5);
+    bad_term.chosen = true;
+    bad_term.lease.as_mut().expect("lease").term = 9;
+    assert_eq!(
+        refused(asserted(4, &bad_term)),
+        (
+            Code::InvalidArgument,
+            "HelloPage.leases[4].lease.term is not the term its id was minted under".to_owned()
+        )
+    );
+
+    let id = 2 << LeaseId::MINTED_UNDER | 11;
+    let mut mirror = single(id);
+    mirror.chosen = true;
+    mirror.dispatched = true;
+    mirror.dp_rank = 2;
+    mirror.lease.as_mut().expect("lease").session_key = 99;
+    let read = asserted(0, &mirror)
+        .expect("valid mirror assertion reads")
+        .expect("chosen single mirror is retained");
+    assert_eq!(
+        (
+            read.lease.id,
+            read.lease.side,
+            read.lease.session,
+            read.rank,
+            read.dispatched,
+            read.chosen,
+        ),
+        (LeaseId(id), Side::Single, Session::NONE, 2, true, false)
+    );
+
+    let conflict_live = page(vec![single(id), mirror.clone()], true);
+    assert_eq!(
+        refused(counted(2, 0).page(&conflict_live)),
+        (
+            Code::InvalidArgument,
+            format!("HelloPage.leases[].chosen of the lease {id} is stated both true and false")
+        )
+    );
+
+    let conflict_pair = page(vec![mirror.clone(), sided(id, proto::Side::Decode)], true);
+    assert_eq!(
+        refused(counted(2, 0).page(&conflict_pair)),
+        (
+            Code::InvalidArgument,
+            format!(
+                "HelloPage.leases[].lease.side of the lease {id} names a single's lease and a pair's side"
+            )
+        )
+    );
+
+    let store = MemoryStore::new();
+    let registered = WorkerFacts {
+        key: "http://shadow-rekeyed:8000".to_owned(),
+        engine: "http://shadow-rekeyed:8000".to_owned(),
+        incarnation: 1,
+        ..WorkerFacts::default()
+    };
+    let fresh_id = store.upsert(registered.clone()).id();
+    let mut by_worker_key = mirror;
+    by_worker_key.worker_id = 777;
+    by_worker_key.worker_key = fingerprint(registered.key.as_bytes());
+    let mut pages = counted(1, 0);
+    pages.page(&page(vec![by_worker_key], true)).expect("reads");
+    let mut read_keys = KeysRead::default();
+    assert!(!pages.follow_keys(&store, &mut read_keys));
+    assert_eq!(pages.leases(), 1);
+    let resolved: Vec<WorkerId> = pages
+        .steps()
+        .flat_map(|step| step.iter().map(|s| s.lease.booked))
+        .collect();
+    assert_eq!(resolved, vec![fresh_id]);
+}
+
+#[test]
+fn mirror_hello_restore_reconciles_same_leader_preserves_mirror_on_new_leader_and_rejects_live_mismatch(
+) {
+    use crate::{
+        engine::decision::{Target, Targets},
+        store::{Hand, LeaseRecord, PickRecord},
+        tracking::lease::{Dispatch, Lease, LeaseKind, Said, DISPATCH_TTL},
+    };
+
+    let now = Instant::now();
+    let gw = GatewayId(41);
+    let hand = Hand::new(gw);
+    let shadow_w = WorkerId(70);
+    let live_w = WorkerId(80);
+    let listed = |w: WorkerId, rank: u16| (w == shadow_w || w == live_w) && rank == 1;
+
+    let make_record = |id: u64, worker: WorkerId, mirror: bool| {
+        let mut targets = Targets::new();
+        targets.push(Target {
+            id: worker,
+            dp_rank: 1,
+            ..Target::default()
+        });
+        LeaseRecord {
+            lease: Lease {
+                id: LeaseId(id),
+                kind: LeaseKind::Credit,
+                side: Side::Single,
+                booked: worker,
+                generation: 1,
+                ..Lease::default()
+            },
+            gateway: gw,
+            request: id,
+            target: worker,
+            picked: PickRecord::of(&targets).with_mirror(mirror),
+            decode: None,
+            untold: false,
+            term: 1,
+            issued_at: now,
+            dispatch_deadline: now + DISPATCH_TTL,
+            state: LeaseState::ISSUED,
+        }
+    };
+
+    let mirror_said = |id: u64, worker: WorkerId, dispatched: bool| {
+        let mut a = single(id);
+        a.worker_id = worker.0;
+        a.dp_rank = 1;
+        a.dispatched = dispatched;
+        a.chosen = true;
+        a
+    };
+
+    // (a) Same-leader lost Dispatched: reconcile both Issued on file and post-5s remembered mirror.
+    let store = MemoryStore::new();
+    MemoryStore::set_term(&store, 1);
+    let forgotten = store
+        .issue_decided(make_record(0, shadow_w, true), |_| ())
+        .expect("issue mirror 1");
+    let remembered_mirror = store
+        .issue_decided(make_record(0, shadow_w, true), |_| ())
+        .expect("issue mirror 2");
+    let expired = store.expire(now + DISPATCH_TTL + Duration::from_secs(1));
+    assert_eq!(expired.len(), 2);
+    let issued_mirror = store
+        .issue_decided(make_record(0, shadow_w, true), |_| ())
+        .expect("re-issue waiting mirror");
+    assert!(store.get(gw, remembered_mirror.id).is_none());
+
+    let mut pages = counted(2, 0);
+    pages
+        .page(&page(
+            vec![
+                mirror_said(issued_mirror.id.0, shadow_w, true),
+                mirror_said(remembered_mirror.id.0, shadow_w, true),
+            ],
+            true,
+        ))
+        .expect("pages read");
+    let reconnect = now + DISPATCH_TTL + Duration::from_secs(2);
+    let reconciled: u32 = pages
+        .steps()
+        .map(|step| restore(&store, &hand, listed, step, reconnect))
+        .sum();
+    assert_eq!(reconciled, 2, "both mirror leases must reconcile");
+    for id in [issued_mirror.id, remembered_mirror.id] {
+        let rec = store.get(gw, id).expect("reconciled mirror on file");
+        assert!(matches!(rec.state, LeaseState::Dispatched { .. }));
+        assert!(rec.picked.is_mirror(), "MIRROR mark must stay set");
+        assert!(!rec.picked.restored(), "same-leader pick is not synthetic");
+    }
+
+    // (b) One page lists three dispatched leases as the other kind, a waiting live lease as a copy,
+    // a remembered copy as live, and a live lease whose Dispatched was lost: the last alone restores.
+    let issue = |worker, mirror| {
+        let issued = store.issue_decided(make_record(0, worker, mirror), |_| ());
+        issued.expect("issued")
+    };
+    let dispatched = |lease: &Lease| {
+        let sent = Dispatch {
+            side: Side::Single,
+            ..Dispatch::default()
+        };
+        store.hand(&hand, lease.id, Said::Dispatched(sent, reconnect));
+    };
+    let live = [issue(live_w, false), issue(live_w, false)];
+    let copy = issue(shadow_w, true);
+    live.iter().chain([&copy]).for_each(dispatched);
+    let (waiting, lost) = (issue(live_w, false), issue(live_w, false));
+    let live_said = |id: u64, worker: WorkerId| proto::LeaseAssertion {
+        worker_id: worker.0,
+        dp_rank: 1,
+        dispatched: true,
+        ..single(id)
+    };
+    let said = vec![
+        mirror_said(live[0].id.0, live_w, true),
+        mirror_said(live[1].id.0, live_w, true),
+        live_said(copy.id.0, shadow_w),
+        mirror_said(waiting.id.0, live_w, true),
+        live_said(forgotten.id.0, shadow_w),
+        live_said(lost.id.0, live_w),
+    ];
+    let mut mismatched = counted(6, 0);
+    mismatched.page(&page(said, true)).expect("the page reads");
+    let released = release_unlisted(&store, &hand, &mut mismatched, true, || false);
+    assert_eq!(released, 3, "the three dispatched leases of the other kind");
+    let restored: u32 = mismatched
+        .steps()
+        .map(|step| restore(&store, &hand, listed, step, reconnect))
+        .sum();
+    assert_eq!(restored, 1, "the live lease whose Dispatched was lost");
+    for gone in [live[0].id, live[1].id, copy.id, forgotten.id] {
+        assert!(store.get(gw, gone).is_none(), "{gone:?} is not restored");
+    }
+    let waits = store
+        .get(gw, waiting.id)
+        .expect("the waiting live lease stays");
+    assert!(waits.state.is_issued(), "{waits:?}");
+    let sent = store.get(gw, lost.id).expect("restored");
+    assert!(matches!(sent.state, LeaseState::Dispatched { .. }) && !sent.picked.is_mirror());
+
+    // (c) New leader failover: restores mirror lease with PickRecord::MIRROR | RESTORED and Session::NONE.
+    let new_leader = MemoryStore::new();
+    MemoryStore::set_term(&new_leader, 2);
+    let new_hand = Hand::new(gw);
+    let failover_id = 1 << LeaseId::MINTED_UNDER | 77;
+    let mut failover_said = mirror_said(failover_id, shadow_w, true);
+    failover_said.lease.as_mut().expect("lease").session_key = 1234;
+    let mut failover_pages = counted(1, 0);
+    failover_pages
+        .page(&page(vec![failover_said], true))
+        .expect("failover mirror reads");
+    let restored_count: u32 = failover_pages
+        .steps()
+        .map(|step| restore(&new_leader, &new_hand, listed, step, reconnect))
+        .sum();
+    assert_eq!(restored_count, 1, "new leader must restore mirror lease");
+    let rec = new_leader
+        .get(gw, LeaseId(failover_id))
+        .expect("restored mirror on new leader");
+    assert!(matches!(rec.state, LeaseState::Dispatched { .. }));
+    assert!(
+        rec.picked.is_mirror(),
+        "cross-leader restore must preserve PickRecord::MIRROR"
+    );
+    assert!(rec.picked.restored());
+    assert_eq!(rec.lease.session, Session::NONE);
 }

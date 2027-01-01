@@ -144,6 +144,12 @@ def server_mod(monkeypatch):
     }
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
+    for masked in (
+        "tokenspeed_engine.scheduler",
+        "tokenspeed_scheduler.tokenspeed_scheduler_ext",
+        "tokenspeed.runtime.layers.attention.kv_cache.recipes.spec",
+    ):
+        monkeypatch.setitem(sys.modules, masked, None)
     path = Path(__file__).parents[1] / "smg_grpc_servicer" / "tokenspeed" / "server.py"
     spec = importlib.util.spec_from_file_location("test_tokenspeed_grpc_server", path)
     module = importlib.util.module_from_spec(spec)
@@ -211,6 +217,16 @@ def _wire(monkeypatch, server_mod, events):
     return SimpleNamespace(host="127.0.0.1", port=50051, disaggregation_mode="null")
 
 
+async def _until_started(task, events):
+    """Wait for ``server.start()``; if ``serve_grpc`` ended first, re-raise
+    what it raised instead of spinning."""
+    while "server-start" not in events:
+        if task.done():
+            await task
+            raise AssertionError("serve_grpc exited before server.start()")
+        await asyncio.sleep(0)
+
+
 def test_an_engine_that_exits_after_start_up_ends_the_server_with_exit_code_1(
     monkeypatch, server_mod, caplog
 ):
@@ -224,8 +240,7 @@ def test_an_engine_that_exits_after_start_up_ends_the_server_with_exit_code_1(
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         watch = _FakeWatch.instances[0]
         assert watch.started
         # The watch thread reports from outside the loop; here from inside,
@@ -250,8 +265,7 @@ def test_a_signal_shutdown_still_returns_normally(monkeypatch, server_mod):
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         # What the signal handler does.
         for handler_task in asyncio.all_tasks():
             pass
@@ -288,8 +302,7 @@ def test_an_encode_worker_shuts_its_encoder_servicer_down(monkeypatch, server_mo
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         _stop_event_of(task).set()
         return await task
 
@@ -306,8 +319,7 @@ def test_a_generation_worker_hands_its_servicer_the_drain_bound(monkeypatch, ser
 
     async def exercise():
         task = asyncio.create_task(server_mod.serve_grpc(server_args))
-        while "server-start" not in events:
-            await asyncio.sleep(0)
+        await _until_started(task, events)
         _stop_event_of(task).set()
         return await task
 
@@ -399,8 +411,7 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
 
         async def exercise():
             task = asyncio.create_task(server_mod.serve_grpc(server_args))
-            while "server-start" not in events:
-                await asyncio.sleep(0)
+            await _until_started(task, events)
             _stop_event_of(task).set()
             return await task
 
@@ -444,12 +455,11 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     # An encode worker runs the vision tower only: no KV cache, nothing to turn on.
     assert serve(lambda args: setattr(args, "disaggregation_mode", "encode")) == (None, None)
     assert "KV event publishing" not in caplog.text
-    # A hybrid model keeps recurrent state in State groups, and an engine
-    # whose KV events carry no cache group publishes only the boundaries
-    # every group holds: the engine's own vocabulary of which layer labels
-    # get a State group, read off the model config built here as the
-    # launcher builds it, leaves the publisher off for such a model, and the
-    # operator reads why once.
+    # The Python servicer runs on legacy AsyncLLM-era engines (no
+    # tokenspeed_engine.scheduler), so Full + State hybrid models and
+    # State + SWA layouts both leave KV events off and log why once.
+    monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", None)
+    monkeypatch.setitem(sys.modules, "tokenspeed_scheduler.tokenspeed_scheduler_ext", None)
     monkeypatch.setitem(
         sys.modules,
         "tokenspeed.runtime.layers.attention.kv_cache.recipes.spec",
@@ -465,10 +475,19 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     assert serve(lambda args: setattr(args, "model", "org/hybrid")) == (None, None)
     assert (
         "KV event publishing left off: org/hybrid keeps recurrent state in 1 of its 2 layers "
-        "(linear_attention): State groups of TokenSpeed's cache, and this engine's KV-event "
-        "feed publishes a boundary only while every group holds it, so the model's history "
-        "chain would never reach the router (an engine whose KV events name their cache group "
-        "publishes it); pass --kv-events-config to turn the publisher on anyway"
+        "(linear_attention): State groups of TokenSpeed's cache"
+    ) in caplog.text
+
+    state_only = SimpleNamespace(
+        hf_config=SimpleNamespace(layer_types=["linear_attention", "sliding_attention"])
+    )
+    monkeypatch.setattr(tokenspeed_rust, "_model_config", lambda args: state_only)
+    assert serve(lambda args: setattr(args, "model", "org/state-swa")) == (None, None)
+    assert (
+        "KV event publishing left off: org/state-swa has no full-history cache group "
+        "(2 of its 2 layers are linear_attention, sliding_attention): TokenSpeed's "
+        "KV-event publisher requires a continuous full-history cache group; pass "
+        "--kv-events-config to turn the publisher on anyway"
     ) in caplog.text
 
 

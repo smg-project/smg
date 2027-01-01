@@ -226,7 +226,14 @@ _WINDOW = 4
 _WINDOW_ARGS = {
     "sglang": ["--max-running-requests", str(_WINDOW)],
     "vllm": ["--max-num-seqs", str(_WINDOW)],
-    "tokenspeed": ["--max-num-seqs", str(_WINDOW)],
+    # TokenSpeed defaults decode extra slots to max_num_seqs // dp; pin to 0 so
+    # TestPDSmallWindow keeps the decode admission window fixed at _WINDOW.
+    "tokenspeed": [
+        "--max-num-seqs",
+        str(_WINDOW),
+        "--disaggregation-decode-extra-slots",
+        "0",
+    ],
 }.get(get_runtime(), [])
 # What an SGLang-lineage prefill logs when it gave up waiting for the decode.
 _BOOTSTRAP_TIMEOUT_MARKERS = ("timed out when bootstrapping",)

@@ -832,7 +832,14 @@ async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
         .with_engine(RuntimeType::Vllm, Arc::clone(&endpoint));
     let tls_host = ProbingHost::new(false, tls_connector);
     assert_eq!(
-        vllm_fallback_width(tls_host.as_ref(), "grpcs://worker-a:9000", 2, &dial).await,
+        grpc_fallback_width(
+            tls_host.as_ref(),
+            "grpcs://worker-a:9000",
+            RuntimeType::Vllm,
+            2,
+            &dial
+        )
+        .await,
         Ok(Some(2))
     );
     assert_eq!(
@@ -846,9 +853,15 @@ async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
     let plain_connector =
         ScriptedConnector::default().with_engine(RuntimeType::Vllm, Arc::clone(&endpoint));
     let plain_host = ProbingHost::new(false, plain_connector);
-    let plain_err = vllm_fallback_width(plain_host.as_ref(), "grpcs://worker-a:9000", 2, &dial)
-        .await
-        .expect_err("plaintext connector refuses keyed grpcs://");
+    let plain_err = grpc_fallback_width(
+        plain_host.as_ref(),
+        "grpcs://worker-a:9000",
+        RuntimeType::Vllm,
+        2,
+        &dial,
+    )
+    .await
+    .expect_err("plaintext connector refuses keyed grpcs://");
     assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
     assert_eq!(plain_host.connects(), 0);
 
@@ -858,9 +871,15 @@ async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
             .with_tls()
             .with_engine(RuntimeType::Vllm, endpoint),
     );
-    let upper_err = vllm_fallback_width(upper_host.as_ref(), "GRPCS://worker-a:9000", 2, &dial)
-        .await
-        .expect_err("uppercase GRPCS:// is refused even with TLS");
+    let upper_err = grpc_fallback_width(
+        upper_host.as_ref(),
+        "GRPCS://worker-a:9000",
+        RuntimeType::Vllm,
+        2,
+        &dial,
+    )
+    .await
+    .expect_err("uppercase GRPCS:// is refused even with TLS");
     assert_eq!(upper_err, KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL);
     assert_eq!(upper_host.connects(), 0);
 }
