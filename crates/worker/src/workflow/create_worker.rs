@@ -196,6 +196,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
 
         let mut spec = config.clone();
         spec.url.clone_from(&url);
+        if *connection_mode == ConnectionMode::Zmq && spec.health.disable_health_check == Some(true)
+        {
+            spec.health.disable_health_check = None;
+        }
         spec.dp_base_url = None;
         spec.dp_rank = None;
         spec.dp_size = match connection_mode {

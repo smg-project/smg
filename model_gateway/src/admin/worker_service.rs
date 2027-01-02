@@ -1064,7 +1064,6 @@ impl WorkerService {
     }
 
     fn refuse_zmq_disable_health_check(
-        &self,
         url: &str,
         worker: Option<&Arc<dyn Worker>>,
         update: &WorkerUpdateRequest,
@@ -1079,9 +1078,7 @@ impl WorkerService {
         }
         let is_zmq = match worker {
             Some(worker) => *worker.connection_mode() == ConnectionMode::Zmq,
-            None => find_workers_by_url(&self.worker_registry, url)
-                .iter()
-                .any(|rank| *rank.connection_mode() == ConnectionMode::Zmq),
+            None => ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq),
         };
         if is_zmq {
             return Err(bad_request(
@@ -1121,7 +1118,7 @@ impl WorkerService {
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }
-        self.refuse_zmq_disable_health_check(&url, worker.as_ref(), &update)?;
+        Self::refuse_zmq_disable_health_check(&url, worker.as_ref(), &update)?;
         let job = Job::UpdateWorker {
             url: url.clone(),
             update: Box::new(update),

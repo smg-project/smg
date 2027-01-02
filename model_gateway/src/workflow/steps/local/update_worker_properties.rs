@@ -384,16 +384,12 @@ fn merge_health_overrides(
     update: Option<&HealthCheckUpdate>,
     connection_mode: ConnectionMode,
 ) -> HealthCheckUpdate {
-    let Some(update) = update else {
-        return existing.clone();
+    let mut merged = match update {
+        Some(update) => existing.merge(update),
+        None => existing.clone(),
     };
-    let mut accepted = update.clone();
-    if connection_mode == ConnectionMode::Zmq && accepted.disable_health_check == Some(true) {
-        accepted.disable_health_check = None;
-    }
-    let mut merged = existing.merge(&accepted);
     if connection_mode == ConnectionMode::Zmq && merged.disable_health_check == Some(true) {
-        merged.disable_health_check = None;
+        merged.disable_health_check = existing.disable_health_check.filter(|disabled| !disabled);
     }
     merged
 }

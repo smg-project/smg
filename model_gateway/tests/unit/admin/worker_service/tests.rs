@@ -2891,3 +2891,86 @@ async fn zmq_worker_patch_disabling_health_checks_is_rejected_with_bad_request()
         );
     }
 }
+
+#[tokio::test]
+async fn zmq_pending_registration_patch_disabling_health_checks_is_rejected_with_bad_request() {
+    let (_context, queue, registry, service) = service_that_runs_no_job(10);
+    let disable_mixed: WorkerUpdateRequest = serde_json::from_value(json!({
+        "priority": 25,
+        "health": {"disable_health_check": true, "timeout_secs": 7}
+    }))
+    .expect("valid update");
+
+    for (label, url) in [
+        ("zmq-ipc-pending", "ipc:///tmp/zmq-pending-patch.ipc"),
+        ("zmq-tcp-pending", "tcp://zmq-pending-patch:50052"),
+    ] {
+        let id = registry.reserve_id_for_url(url);
+        let err = service
+            .update_worker(id.as_str(), disable_mixed.clone())
+            .await
+            .expect_err(
+                "pending ZMQ disable_health_check=true must fail even without published ranks",
+            );
+        assert_eq!(
+            err.status_code(),
+            StatusCode::BAD_REQUEST,
+            "{label} idle queue: expected 400 BadRequest, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("disable_health_check"),
+            "{label}: {err}"
+        );
+        assert!(
+            queue.get_status(url).is_none(),
+            "{label}: rejected PATCH must not enqueue an UpdateWorker job"
+        );
+
+        QueueTest::hold_url_for_tests(&queue, url, Job::REGISTRATION_TYPE);
+        let held_err = service
+            .update_worker(id.as_str(), disable_mixed.clone())
+            .await
+            .expect_err("in-flight ZMQ disable_health_check=true must fail with 400");
+        assert_eq!(
+            held_err.status_code(),
+            StatusCode::BAD_REQUEST,
+            "{label} held queue: expected 400 BadRequest, got {held_err:?}"
+        );
+        for allowed in [
+            json!({"health": {"timeout_secs": 7}}),
+            json!({"health": {"disable_health_check": false}}),
+        ] {
+            let patch: WorkerUpdateRequest =
+                serde_json::from_value(allowed.clone()).expect("valid update");
+            assert!(
+                matches!(
+                    service.update_worker(id.as_str(), patch).await,
+                    Err(WorkerServiceError::CreateInProgress { .. })
+                ),
+                "{label} {allowed} should pass validation and hit CreateInProgress"
+            );
+        }
+    }
+
+    for (label, url) in [
+        ("http-pending", "http://http-pending-patch:8000"),
+        ("grpc-pending", "grpc://grpc-pending-patch:50051"),
+    ] {
+        let id = registry.reserve_id_for_url(url);
+        service
+            .update_worker(id.as_str(), disable_mixed.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{label} idle queue should accept PATCH, got {err:?}"));
+
+        QueueTest::hold_url_for_tests(&queue, url, Job::REGISTRATION_TYPE);
+        assert!(
+            matches!(
+                service
+                    .update_worker(id.as_str(), disable_mixed.clone())
+                    .await,
+                Err(WorkerServiceError::CreateInProgress { .. })
+            ),
+            "{label} held queue should reach CreateInProgress"
+        );
+    }
+}

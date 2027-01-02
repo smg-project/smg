@@ -434,3 +434,82 @@ async fn health_patch_updates_spec_overrides_returned_by_get_and_excludes_ignore
         assert_eq!(updated.metadata().health_config.timeout_secs, 7);
     }
 }
+
+#[tokio::test]
+async fn zmq_worker_non_health_patch_scrubs_stored_disable_health_check_override() {
+    let zmq_url = "ipc:///tmp/zmq-non-health-patch-scrub.ipc";
+    let mut zmq_spec = WorkerSpec::new(zmq_url);
+    zmq_spec.connection_mode = ConnectionMode::Zmq;
+    zmq_spec.health = HealthCheckUpdate {
+        timeout_secs: Some(3),
+        check_interval_secs: Some(10),
+        disable_health_check: Some(true),
+        ..Default::default()
+    };
+    let zmq_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(zmq_spec)
+            .engine_connector(stub_connector())
+            .health_config(HealthCheckConfig {
+                timeout_secs: 3,
+                check_interval_secs: 10,
+                disable_health_check: false,
+                ..Default::default()
+            })
+            .status(WorkerStatus::NotReady)
+            .build(),
+    );
+    let app_ctx = make_app_context(std::slice::from_ref(&zmq_worker));
+    let mut ctx = health_patch_context(Arc::clone(&app_ctx), Arc::clone(&zmq_worker), None);
+    ctx.data.config.priority = Some(25);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+    let updated = app_ctx
+        .worker_registry
+        .get_by_url(zmq_url)
+        .expect("updated ZMQ worker remains registered");
+    let info = worker_to_info(&updated);
+    assert_eq!(updated.priority(), 25);
+    assert_eq!(
+        info.spec.health.disable_health_check, None,
+        "non-health PATCH on a ZMQ worker must scrub stored disable_health_check=true"
+    );
+    assert_eq!(info.spec.health.timeout_secs, Some(3));
+    assert_eq!(info.spec.health.check_interval_secs, Some(10));
+    assert!(!updated.metadata().health_config.disable_health_check);
+    assert_eq!(updated.status(), WorkerStatus::NotReady);
+
+    for (mode, url) in [
+        (ConnectionMode::Http, "http://non-health-patch-keep:8000"),
+        (ConnectionMode::Grpc, "grpc://non-health-patch-keep:50051"),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = mode;
+        spec.health = HealthCheckUpdate {
+            timeout_secs: Some(3),
+            disable_health_check: Some(true),
+            ..Default::default()
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let app_ctx = make_app_context(std::slice::from_ref(&worker));
+        let mut ctx = health_patch_context(Arc::clone(&app_ctx), Arc::clone(&worker), None);
+        ctx.data.config.priority = Some(25);
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+        let updated = app_ctx
+            .worker_registry
+            .get_by_url(url)
+            .expect("updated non-ZMQ worker remains registered");
+        let info = worker_to_info(&updated);
+        assert_eq!(updated.priority(), 25);
+        assert_eq!(
+            info.spec.health.disable_health_check,
+            Some(true),
+            "{mode:?} non-health PATCH must keep disable_health_check=true"
+        );
+        assert!(updated.metadata().health_config.disable_health_check);
+    }
+}
