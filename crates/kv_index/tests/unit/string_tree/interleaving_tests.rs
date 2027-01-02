@@ -316,12 +316,10 @@ fn string_tree_same_shard_dashmap_lock_order_torture_three_threads() {
                 .expect("t_c count entry");
             drop(b_text_hold);
 
-            let t2_stripped = wait_until(&aborted, || {
-                !node_b.tenant_last_access_time.contains_key(t_b)
-            });
+            let t2_on_count_shard = wait_until(&aborted, || node_b.text.try_write().is_none());
             assert!(
-                t2_stripped,
-                "mode {mode_idx}: evictor did not reach sub_tenant_chars on shared count shard"
+                t2_on_count_shard,
+                "mode {mode_idx}: evictor did not hold node_b.text.read() on shared count shard"
             );
 
             // Thread 1 locks `root.children` (`ch_a`/`ch_b` shard) -> `node_a.text` -> count shard.
