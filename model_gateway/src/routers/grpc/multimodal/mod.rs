@@ -63,7 +63,7 @@ pub mod worker;
 pub(crate) use assemble::tests::single_image_intermediate;
 pub(crate) use assemble::{
     assemble_multimodal_data, assemble_multimodal_data_after_encode,
-    assemble_tokenspeed_for_encode, encode_routing_hashes,
+    assemble_tokenspeed_for_encode, encode_routing_hashes, worker_accepts_intermediate,
 };
 pub(crate) use capability::{
     decode_takes_media_identity, ensure_backend_supports_modalities, ensure_model_accepts_media,

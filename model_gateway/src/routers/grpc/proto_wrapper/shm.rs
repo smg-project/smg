@@ -5,6 +5,7 @@
 //! planted symlink is never followed, no file is clobbered and no data shows under a loose umask.
 
 use std::{
+    borrow::Borrow,
     fs::{read_dir, remove_file, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -24,6 +25,7 @@ use smg_grpc_client::{common_proto as common, tokenspeed_proto as tokenspeed, vl
 use super::{
     ProtoGenerateRequest, TokenSpeedMultimodalItem, TokenSpeedTensor, TokenSpeedTensorStorage,
 };
+use crate::routers::grpc::context::ExecutionPlan;
 
 static TOKENSPEED_SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -271,6 +273,78 @@ pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
         | ProtoGenerateRequest::Mlx(_) => return,
     };
     cleanup_mm_shm_handles(&handles);
+}
+
+pub(crate) struct ShmGuard(pub(crate) Vec<common::ShmHandle>);
+
+impl ShmGuard {
+    pub(crate) fn of<R: Borrow<ProtoGenerateRequest>>(reqs: impl IntoIterator<Item = R>) -> Self {
+        use ProtoGenerateRequest as P;
+        let mut out = Vec::new();
+        for req in reqs {
+            match req.borrow() {
+                P::Vllm(r) => out.extend(collect_vllm_generate_request_shm_handles(r)),
+                P::TokenSpeed(r) => out.extend(collect_tokenspeed_generate_request_shm_handles(r)),
+                _ => {}
+            }
+        }
+        Self(out)
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn attach(self, mut s: super::ProtoStream) -> super::ProtoStream {
+        if !self.0.is_empty() {
+            s.hold(Box::new(self));
+        }
+        s
+    }
+}
+
+impl Drop for ShmGuard {
+    fn drop(&mut self) {
+        cleanup_mm_shm_handles(&self.0);
+    }
+}
+
+pub(crate) fn restage_plan_shm(plan: &mut ExecutionPlan) -> std::io::Result<()> {
+    let mut out = ShmGuard(Vec::new());
+    let mut dup = |h: &mut common::ShmHandle| -> std::io::Result<()> {
+        let name = validate_tokenspeed_shm_name_for_cleanup(&h.name)
+            .ok_or_else(|| std::io::Error::other("invalid shm name"))?;
+        let (src, dst) = (tokenspeed_shm_path(name), next_tokenspeed_shm_name());
+        match std::fs::hard_link(&src, tokenspeed_shm_path(&dst)) {
+            Ok(()) => h.name = dst,
+            Err(_) => *h = write_tokenspeed_shm(&std::fs::read(&src)?)?,
+        }
+        out.0.push(h.clone());
+        Ok(())
+    };
+    for req in plan.generate_requests_mut() {
+        if let ProtoGenerateRequest::Vllm(r) = req {
+            for m in r.mm_inputs.iter_mut().chain(&mut r.extra_mm_inputs) {
+                let p = m.pixel_values.iter_mut();
+                for t in p.chain(m.model_specific_tensors.values_mut()) {
+                    if let Some(vllm::tensor_data::Payload::Shm(h)) = &mut t.payload {
+                        dup(h)?;
+                    }
+                }
+            }
+        } else if let ProtoGenerateRequest::TokenSpeed(r) = req {
+            for i in r.mm_inputs.iter_mut().flat_map(|m| &mut m.items) {
+                let e = i.encoder_input.iter_mut();
+                for t in e.chain(i.model_specific_tensors.values_mut()) {
+                    if let Some(tokenspeed::tensor_data::Payload::Shm(h)) = &mut t.payload {
+                        dup(h)?;
+                    }
+                }
+            }
+        }
+    }
+    out.disarm();
+    Ok(())
 }
 
 pub(crate) fn finish_tokenspeed_request(

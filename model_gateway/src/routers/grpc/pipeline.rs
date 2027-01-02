@@ -32,6 +32,7 @@ use super::{
     },
     context::*,
     mode::Mode,
+    proto_wrapper::{restage_plan_shm, ShmGuard},
     regular::{
         processor,
         stages::{
@@ -558,10 +559,12 @@ impl RequestPipeline {
         Ok((build, wait))
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn run_attempt(
         &self,
         dctx: &mut DispatchContext,
         plan: &mut Option<ExecutionPlan>,
+        plan_shm: &mut ShmGuard,
         spec: &mut Option<ResponseSpec>,
         stamp: &AttemptStamp,
         attempt: u32,
@@ -608,9 +611,14 @@ impl RequestPipeline {
         // The last allowed attempt moves the plan and the spec (no clone);
         // earlier attempts dispatch a clone and retain the originals for replay.
         let (attempt_plan, attempt_spec) = if last_attempt {
-            plan.take().zip(spec.take())
+            plan.take().zip(spec.take()).inspect(|_| plan_shm.disarm())
         } else {
-            plan.clone().zip(spec.clone())
+            let mut pair = plan.clone().zip(spec.clone());
+            if let Some((p, _)) = pair.as_mut() {
+                restage_plan_shm(p)
+                    .map_err(|e| error::internal_error("shm_restage_failed", e.to_string()))?;
+            }
+            pair
         }
         .ok_or_else(consumed)?;
 
@@ -706,6 +714,7 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
+            let mut plan_shm = ShmGuard::of(plan.generate_requests_mut());
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -754,6 +763,7 @@ impl RequestPipeline {
                     let r = std::pin::pin!(self.run_attempt(
                         &mut dctx,
                         &mut plan,
+                        &mut plan_shm,
                         &mut spec,
                         &stamp,
                         attempt,

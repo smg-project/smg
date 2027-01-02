@@ -196,6 +196,10 @@ impl EncodeDispatchPlan {
         self.jobs.len()
     }
 
+    pub(crate) fn jobs(&self) -> &[PreparedEncodeJob] {
+        &self.jobs
+    }
+
     pub(crate) fn into_jobs(self) -> Vec<PreparedEncodeJob> {
         self.jobs
     }
@@ -669,6 +673,26 @@ impl PreparedInputPlan {
         counts
     }
 
+    pub(crate) fn remaining(&self) -> Result<Duration, tonic::Status> {
+        let left = self.deadline.checked_duration_since(Instant::now());
+        left.filter(|d| d.as_millis() > 0)
+            .ok_or_else(|| match self.request_deadline {
+                Some(limit) => limit.status(),
+                None => tonic::Status::deadline_exceeded("prepared request expired"),
+            })
+    }
+
+    pub(crate) fn active_encoders<'a>(&self, w: &'a WorkerSelection) -> Vec<&'a Arc<dyn Worker>> {
+        let (mut seen, m) = (HashSet::new(), self.media_counts());
+        let it = w.encode_assignments().unwrap_or_default().iter();
+        let mut out: Vec<_> = it
+            .filter_map(|a| seen.insert(a.worker.url()).then_some(&a.worker))
+            .collect();
+        let (i, v) = (usize::from(m.images), usize::from(m.video));
+        out.truncate(i.max(v) + usize::from(v == 1 && i > 0 && i < out.len()));
+        out
+    }
+
     pub(crate) fn job(
         self,
         generation: &mut sglang_proto::GenerateRequest,
@@ -713,14 +737,7 @@ impl PreparedInputPlan {
             encoder_receive_endpoints.push(e.receive_endpoint.clone());
             encoders.push(Arc::clone(&assignment.worker));
         }
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| left.as_millis() > 0)
-            .ok_or_else(|| match self.request_deadline {
-                Some(limit) => limit.status(),
-                None => tonic::Status::deadline_exceeded("prepared request expired"),
-            })?;
+        let remaining = self.remaining()?;
         let attempt = Uuid::now_v7().to_string();
         let rendezvous = generation
             .disaggregated_params
@@ -922,4 +939,4 @@ pub(crate) fn test_components() -> Arc<context::SharedComponents> {
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/encode/tests.rs"]
-mod tests;
+pub(crate) mod tests;

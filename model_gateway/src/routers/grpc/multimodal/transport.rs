@@ -320,6 +320,11 @@ pub(super) fn mm_vllm_encoder_input_dtype(workers: Option<&WorkerSelection>) -> 
     })
 }
 
+pub(super) fn with_vllm_encoder_dtype<T>(w: &dyn Worker, read: impl FnOnce(&str) -> T) -> T {
+    let l = encoder_dtype_label_with_backend(w, None);
+    read(resolve_mm_vllm_encoder_input_dtype(mm_vllm_encoder_input_dtype_from_env(), l).as_str())
+}
+
 fn resolve_mm_vllm_encoder_input_dtype<'a>(
     override_dtype: Option<&'static str>,
     worker_dtype: Option<&'a str>,
@@ -415,7 +420,7 @@ pub(super) fn mm_vllm_device_normalizes(workers: Option<&WorkerSelection>) -> bo
     primary_worker(workers).is_some_and(|worker| device_normalizes(worker.as_ref()))
 }
 
-fn device_normalizes(worker: &dyn Worker) -> bool {
+pub(super) fn device_normalizes(worker: &dyn Worker) -> bool {
     worker
         .metadata()
         .spec

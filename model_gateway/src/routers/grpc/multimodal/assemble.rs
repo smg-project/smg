@@ -11,11 +11,11 @@ use llm_multimodal::{
     ModelSpecificValue, PlaceholderRange, PreprocessedEncoderInputs,
 };
 use smg_grpc_client::common_proto as common;
-use smg_worker::identity::basic::RuntimeType;
+use smg_worker::identity::basic::{RuntimeType, Worker};
 use tracing::{info, warn};
 
 use super::{
-    capability::ensure_backend_supports_modalities,
+    capability::{backend_supports_modalities, ensure_backend_supports_modalities},
     log_mm_timing_enabled,
     process::on_pool_unrecorded,
     serialize::{
@@ -24,8 +24,9 @@ use super::{
         serialize_tokenspeed_encoder_input_owned, wire_dtype,
     },
     transport::{
-        mm_encoder_input_dtype, mm_sglang_encoder_input_dtype, mm_vllm_device_normalizes,
-        mm_vllm_encoder_input_dtype, resolve_mm_shm_enabled, resolve_mm_shm_min_bytes,
+        device_normalizes, mm_encoder_input_dtype, mm_sglang_encoder_input_dtype,
+        mm_vllm_device_normalizes, mm_vllm_encoder_input_dtype, resolve_mm_shm_enabled,
+        resolve_mm_shm_min_bytes, with_vllm_encoder_dtype,
     },
     MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate, PromptBinding,
 };
@@ -751,17 +752,32 @@ pub(super) fn assemble_sglang_with_dtype(
     })
 }
 
-fn vllm_pixel_dtype<'a>(
-    preprocessed: &PreprocessedEncoderInputs,
-    assembly: &'a VllmAssembly,
+fn vllm_batch_dtype<'a>(
+    batch: &PrecomputedMultimodalIntermediate,
+    device_normalizes: bool,
+    encoder_dtype: &'a str,
 ) -> Result<&'a str> {
-    if !assembly.device_normalizes {
-        return Ok(&assembly.encoder_dtype);
+    if batch.media.modality() == Modality::Audio || !device_normalizes {
+        return Ok(encoder_dtype);
     }
-    if preprocessed.encoder_input.pixel_norm().is_some() {
+    if batch.preprocessed.encoder_input.pixel_norm().is_some() {
         return Ok("uint8");
     }
     Err(anyhow::Error::new(FloatsForDeviceNormalization))
+}
+
+pub(crate) fn worker_accepts_intermediate(w: &dyn Worker, mm: &MultimodalIntermediate) -> bool {
+    let rt = w.metadata().spec.runtime_type;
+    backend_supports_modalities(rt, mm)
+        && (rt != RuntimeType::Vllm
+            || with_vllm_encoder_dtype(w, |enc| {
+                let norm = device_normalizes(w);
+                mm.batches().iter().all(|b| {
+                    let view = b.preprocessed.encoder_input.view();
+                    vllm_batch_dtype(b, norm, enc)
+                        .is_ok_and(|d| view.writable_as(wire_dtype(d, true)).is_ok())
+                })
+            }))
 }
 
 /// Refuses normalized floats for a worker with `mm_device_do_normalize`, which takes raw pixel
@@ -806,11 +822,8 @@ fn assemble_vllm_with_salt(
     assembly: &VllmAssembly,
     mm_hash_salt: Option<&str>,
 ) -> Result<VllmMultimodalData> {
-    let dtype = if intermediate.media.modality() == Modality::Audio {
-        assembly.encoder_dtype.as_ref()
-    } else {
-        vllm_pixel_dtype(&intermediate.preprocessed, assembly)?
-    };
+    let (norm, enc) = (assembly.device_normalizes, &assembly.encoder_dtype);
+    let dtype = vllm_batch_dtype(&intermediate, norm, enc)?;
     let (pixel_values, pixel_values_shape, pixel_values_dtype) =
         serialize_encoder_input_owned(intermediate.preprocessed.encoder_input, dtype)?;
     let model_specific_tensors = serialize_model_specific(intermediate.preprocessed.model_specific);

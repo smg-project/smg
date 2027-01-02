@@ -63,12 +63,13 @@ use crate::{
             multimodal::ec_push::PushCleanup,
             proto_wrapper::{
                 DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
-                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
+                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream, ShmGuard,
             },
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
+                mark_error_reason,
                 stream_failure::{cool_down_if_disconnected, cool_down_stream, UpstreamClass},
                 tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
@@ -244,6 +245,7 @@ pub(crate) fn execute_plan<'a>(
 ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
     #[inline(always)]
     async move {
+        let mut shm = ShmGuard::of(execution_plan.generate_requests_mut());
         if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
             if scope.has_tls() {
                 return Err(backend_tls_unsupported(format!(
@@ -284,7 +286,10 @@ pub(crate) fn execute_plan<'a>(
                 let admission =
                     pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
                         .await?;
-                if admission.as_ref().is_some_and(|claim| claim.waited) {
+                let waited = admission.as_ref().is_some_and(|claim| claim.waited);
+                let reg = selection.worker_registry();
+                pending_encoders_still_registered(ctx, &execution_plan, reg, waited)?;
+                if waited {
                     pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
                 }
                 admission
@@ -393,6 +398,7 @@ pub(crate) fn execute_plan<'a>(
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
                     ProtoRequest::Generate(req) => {
+                        shm.disarm();
                         execute_single(
                             req,
                             clients,
@@ -415,6 +421,7 @@ pub(crate) fn execute_plan<'a>(
                 // arm's and would size every attempt's dispatch future.
                 ExecutionPlan::PrefillDecode(req) => {
                     let prefill = require_prefill_guard(prefill_guard)?;
+                    shm.disarm();
                     Box::pin(execute_pd_dispatch(
                         req,
                         clients,
@@ -433,6 +440,7 @@ pub(crate) fn execute_plan<'a>(
                 }
                 ExecutionPlan::EncodePrefillDecode { request } => {
                     let prefill = require_prefill_guard(prefill_guard)?;
+                    shm.disarm();
                     Box::pin(execute_epd_dispatch(
                         request,
                         clients,
@@ -449,6 +457,7 @@ pub(crate) fn execute_plan<'a>(
                     .await
                 }
                 ExecutionPlan::Batch { kind, requests, .. } => {
+                    shm.disarm();
                     execute_batch_dispatch(
                         kind,
                         requests,
@@ -781,6 +790,53 @@ fn pair_still_registered(
     Ok(())
 }
 
+fn pending_encoders_still_registered(
+    ctx: &DispatchContext,
+    plan: &ExecutionPlan,
+    registry: &WorkerRegistry,
+    waited: bool,
+) -> Result<(), Response> {
+    let stale = |w: &&Arc<dyn Worker>| !registry.is_current_handle(w);
+    let mut retryable = false;
+    let Some(w) = (match ctx.encode_outputs.as_ref() {
+        Some(EncodeOutputs::Rendezvous { dispatch, .. }) if waited || ctx.attempt > 0 => {
+            dispatch.jobs().iter().map(|j| j.worker()).find(stale)
+        }
+        Some(EncodeOutputs::Push(p)) if waited => {
+            let f = p.fanout.iter().flat_map(|f| &f.assignments);
+            let mut ws = std::iter::once(&p.encoder).chain(f.map(|a| &a.worker));
+            ws.find(stale)
+        }
+        Some(EncodeOutputs::PreparedInput(input)) => {
+            if let Err(s) = input.remaining() {
+                let mut r = s.to_http_error("prepared_input", s.message().to_owned());
+                mark_non_retryable(&mut r);
+                return Err(r);
+            }
+            match (waited, ctx.workers.as_ref(), plan) {
+                (true, Some(w), ExecutionPlan::EncodePrefillDecode { request: r }) => {
+                    retryable = r.sampling_n() == 1;
+                    input.active_encoders(w).into_iter().find(stale)
+                }
+                _ => return Ok(()),
+            }
+        }
+        _ => return Ok(()),
+    }) else {
+        return Ok(());
+    };
+    warn!(worker = w.redacted_url(), "Selected encode worker departed");
+    let msg = "Encode worker failed to start: selected encode worker was deregistered or replaced";
+    let mut r = error::service_unavailable("encode_worker_failed_to_start", msg);
+    mark_error_reason(&mut r, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
+    if retryable {
+        r.extensions_mut().insert(FailedEncode(w.base_url().into()));
+    } else {
+        mark_non_retryable(&mut r);
+    }
+    Err(r)
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_pd_dispatch(
     proto_request: ProtoGenerateRequest,
@@ -796,6 +852,7 @@ pub(super) async fn execute_pd_dispatch(
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
+    let mut shm = ShmGuard::of([&proto_request]);
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
     };
@@ -807,6 +864,7 @@ pub(super) async fn execute_pd_dispatch(
     let result = match protocol.dispatch {
         PdDispatch::Sequential => {
             let plan = SequentialPlan::decide(&proto_request, workers, language_model_reads_grids)?;
+            shm.disarm();
             execute_sequential_pd(
                 plan,
                 proto_request,
@@ -822,6 +880,7 @@ pub(super) async fn execute_pd_dispatch(
             .await
         }
         PdDispatch::Parallel => {
+            shm.disarm();
             let (prefill_guard, count) = prefill.sent();
             match pd_fanout_width(&proto_request, protocol) {
                 Some(n) => {
@@ -9197,3 +9256,7 @@ mod batch_decode_sent;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/transport_cooldown.rs"]
 mod transport_cooldown;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/deregistered_encoder.rs"]
+mod deregistered_encoder;

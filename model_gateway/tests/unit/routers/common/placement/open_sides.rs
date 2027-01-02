@@ -175,6 +175,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             decodes: decode.workers,
             capacity: None,
             one_decode_room: OneDecodeRoom::Never,
+            pair_wait_filter: None,
         };
         let claimed = ClaimedGates {
             gates: &gates,
@@ -194,6 +195,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             decodes: decode.workers,
             capacity: None,
             one_decode_room: OneDecodeRoom::Never,
+            pair_wait_filter: None,
         };
         let claimed = ClaimedGates {
             gates: &gates,
@@ -216,6 +218,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
                     decodes: decode.workers,
                     capacity: Some(capacity),
                     one_decode_room: OneDecodeRoom::Never,
+                    pair_wait_filter: None,
                 };
                 assert_eq!(gates.open_sides(), (false, true));
                 assert_eq!(scan_with(engine, &pairs, &gates), (4, 0));
@@ -228,6 +231,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
                     decodes: decode.workers,
                     capacity: Some(capacity),
                     one_decode_room: OneDecodeRoom::Never,
+                    pair_wait_filter: None,
                 };
                 assert_eq!(gates.open_sides(), (false, false));
                 assert_eq!(scan_with(engine, &pairs, &gates), (4, 4));
@@ -400,6 +404,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
             decodes: decode.workers,
             capacity: None,
             one_decode_room: OneDecodeRoom::Never,
+            pair_wait_filter: None,
         };
         assert_eq!(gates.open_sides(), (true, true));
         assert!(
@@ -458,6 +463,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
             decodes: decode.workers,
             capacity: None,
             one_decode_room: OneDecodeRoom::Never,
+            pair_wait_filter: None,
         };
         assert_eq!(gates.open_sides(), (true, true));
         assert!(
@@ -526,6 +532,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         decodes: decode.workers,
         capacity: None,
         one_decode_room: OneDecodeRoom::Never,
+        pair_wait_filter: None,
     };
     assert_eq!(gates.open_sides(), (true, false));
 
@@ -638,6 +645,7 @@ fn pair_and_claimed_gates_follow_admission_wait() {
         decodes: decode.workers,
         capacity: None,
         one_decode_room: OneDecodeRoom::Always,
+        pair_wait_filter: None,
     };
     let claimed = ClaimedGates {
         gates: &gates,
@@ -673,6 +681,7 @@ fn pair_and_claimed_gates_follow_admission_wait() {
         decodes: decode.workers,
         capacity: None,
         one_decode_room: OneDecodeRoom::Never,
+        pair_wait_filter: None,
     };
     let claimed_never = ClaimedGates {
         gates: &never_waits,
@@ -721,6 +730,7 @@ fn a_pair_with_a_moriio_side_never_waits_for_room() {
         decodes: decode.workers,
         capacity: None,
         one_decode_room: OneDecodeRoom::Always,
+        pair_wait_filter: None,
     };
 
     let _on = pd_admission::disable_for_thread(false);
@@ -754,13 +764,14 @@ fn a_pair_waits_for_room_only_on_one_runtime_that_dispatch_takes_from_its_prefil
     };
     let prefills = side("p", WorkerType::Prefill, None);
     let decodes = side("d", WorkerType::Decode, Some(1));
-    let waits = |one_decode_room: OneDecodeRoom| {
+    let waits = |one_decode_room: OneDecodeRoom, pair_wait_filter: Option<PairWaitFilter<'_>>| {
         let gates = PairGates {
             retained: None,
             prefills: &prefills,
             decodes: &decodes,
             capacity: None,
             one_decode_room,
+            pair_wait_filter,
         };
         let mut waits = Vec::new();
         for (at, prefill) in RUNTIMES.into_iter().enumerate() {
@@ -781,7 +792,14 @@ fn a_pair_waits_for_room_only_on_one_runtime_that_dispatch_takes_from_its_prefil
         RuntimeType::TokenSpeed,
     ];
     let one_room = dispatched.map(|runtime| (runtime, runtime));
-    assert_eq!(waits(OneDecodeRoom::Always), one_room);
-    assert_eq!(waits(OneDecodeRoom::Sequential), one_room[..1]);
-    assert_eq!(waits(OneDecodeRoom::Never), []);
+    assert_eq!(waits(OneDecodeRoom::Always, None), one_room);
+    assert_eq!(waits(OneDecodeRoom::Sequential, None), one_room[..1]);
+    assert_eq!(waits(OneDecodeRoom::RendezvousEncode, None), one_room[2..]);
+    assert_eq!(waits(OneDecodeRoom::Never, None), []);
+    let no_sglang =
+        |p: &dyn Worker, _: &dyn Worker| p.metadata().spec.runtime_type != RuntimeType::Sglang;
+    assert_eq!(
+        waits(OneDecodeRoom::Always, Some(&no_sglang)),
+        [one_room[0], one_room[2]]
+    );
 }

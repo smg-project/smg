@@ -245,6 +245,13 @@ pub(crate) fn fleet_reads_format(
     })
 }
 
+pub(crate) fn backend_supports_modalities(rt: RuntimeType, m: &MultimodalIntermediate) -> bool {
+    runtime_reads_format(rt, m.encoder_input_format())
+        && m.batches()
+            .iter()
+            .all(|b| runtime_supports_modality(rt, b.media.modality()))
+}
+
 /// A worker with a different engine may register after preparation, so the selected engine is
 /// rechecked here.
 pub(crate) fn ensure_backend_supports_modalities(

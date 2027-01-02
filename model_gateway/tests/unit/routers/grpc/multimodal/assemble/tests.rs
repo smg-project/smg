@@ -2524,3 +2524,55 @@ fn sglang_compact_assembly_maps_deepseek_v41_vit_grid_and_validates_contract() {
     .unwrap_err();
     assert!(err.to_string().contains("image modality only"), "{err}");
 }
+
+#[test]
+fn vllm_worker_accepts_intermediate_matches_assembly_pixel_rules() {
+    use llm_multimodal::PixelNorm;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let worker = |rt: RuntimeType, labels: &[(&str, &str)]| {
+        let mut b = BasicWorkerBuilder::new("grpc://127.0.0.1:9001").runtime_type(rt);
+        for (k, v) in labels {
+            b = b.label(*k, *v);
+        }
+        b.build()
+    };
+
+    let dev_vllm = worker(RuntimeType::Vllm, &[("mm_device_do_normalize", "true")]);
+    let host_vllm_bf16 = worker(
+        RuntimeType::Vllm,
+        &[("multimodal_encoder_dtype", "bfloat16")],
+    );
+    let host_vllm_f16 = worker(
+        RuntimeType::Vllm,
+        &[("multimodal_encoder_dtype", "float16")],
+    );
+    let sglang = worker(RuntimeType::Sglang, &[]);
+
+    let norm = PixelNorm {
+        scale: 1.0 / 255.0,
+        offset: [0.0; 3],
+        divisor: [1.0; 3],
+        channel_block: 1,
+    };
+    let float_img = MultimodalIntermediate::try_new(vec![single_image_intermediate()]).unwrap();
+    let mut u8_batch = single_image_intermediate();
+    u8_batch.preprocessed.encoder_input = EncoderInput::U8 {
+        patches: ArrayD::from_shape_vec(IxDyn(&[1, 3]), vec![10, 20, 30]).unwrap(),
+        norm,
+    };
+    let u8_img = MultimodalIntermediate::try_new(vec![u8_batch]).unwrap();
+    let mut bf16_batch = single_image_intermediate();
+    bf16_batch.preprocessed.encoder_input =
+        EncoderInput::wire(vec![0u8; 6], EncoderDtype::BFloat16, vec![1, 3], norm).unwrap();
+    let bf16_img = MultimodalIntermediate::try_new(vec![bf16_batch]).unwrap();
+
+    assert!(!worker_accepts_intermediate(&dev_vllm, &float_img));
+    assert!(worker_accepts_intermediate(&dev_vllm, &u8_img));
+    assert!(!worker_accepts_intermediate(&dev_vllm, &bf16_img));
+    assert!(worker_accepts_intermediate(&host_vllm_bf16, &float_img));
+    assert!(worker_accepts_intermediate(&host_vllm_bf16, &bf16_img));
+    assert!(!worker_accepts_intermediate(&host_vllm_f16, &bf16_img));
+    assert!(worker_accepts_intermediate(&sglang, &float_img));
+}

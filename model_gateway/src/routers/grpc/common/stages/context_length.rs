@@ -73,7 +73,6 @@ impl ContextRequirements {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn of_demand(
         input_tokens: usize,
         scoring_position: bool,
@@ -88,6 +87,11 @@ impl ContextRequirements {
 
     pub(crate) fn output_tokens(self) -> Option<u32> {
         self.output_tokens
+    }
+
+    pub(crate) fn admits_pair(self, pair: Option<u32>, decode: Option<u32>) -> bool {
+        pair.is_none_or(|w| self.input_fits(w))
+            && decode.is_none_or(|w| self.output_tokens.is_none_or(|o| o <= w))
     }
 
     pub(crate) fn require_windows(self, demands: &mut Demands) {
