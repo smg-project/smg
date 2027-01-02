@@ -69,6 +69,9 @@ pub(crate) async fn drain_prefill<S: FanoutChild>(
 ) -> Result<PrefillCachedTokens, tonic::Status> {
     let mut remaining = guards.len();
     let single_dispatch = remaining == 1;
+    // Push already observed the terminal prefill and released its only slot.
+    // Replay the buffered cache data without waiting for gRPC trailers.
+    let already_released = matches!(guards.as_slice(), [None]);
     let mut cached_tokens = PrefillCachedTokens::default();
     while let Some(response) = stream.next_item().await {
         // A prefill side the engine retires with its rendezvous verdict is
@@ -100,7 +103,7 @@ pub(crate) async fn drain_prefill<S: FanoutChild>(
             }
             cached_tokens.note(&complete);
             on_complete(complete);
-            if finish_at_complete && remaining == 0 {
+            if already_released || (finish_at_complete && remaining == 0) {
                 break;
             }
         }

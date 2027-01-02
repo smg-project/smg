@@ -3,10 +3,11 @@
 //! destructured by an exhaustive pattern, so a new proto field stops this module from compiling
 //! until the layout places it.
 
-use std::future::poll_fn;
+use std::{future::poll_fn, time::Duration};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::StreamBody;
+use futures::{StreamExt, TryStreamExt};
+use http_body_util::{BodyStream, StreamBody};
 use prost::{
     encoding::{encode_key, encode_varint, encoded_len_varint, key_len, string, WireType},
     Message,
@@ -30,6 +31,9 @@ use crate::{
 const FRAME_MIN_BYTES: usize = 64 * 1024;
 
 const PREFIX_BYTES: usize = 5;
+
+const REFUSAL_TRAILER_WAIT: Duration = Duration::from_millis(100);
+const MAX_REFUSAL_FRAMES: usize = 32;
 
 struct Frames {
     scratch: BytesMut,
@@ -631,6 +635,25 @@ where
             return Err(status);
         }
         Streaming::new_empty(decoder, body)
+    } else if head.status != http::StatusCode::OK {
+        // A batch may start reading after the deadline. timeout_at polls ready
+        // frames first, so a buffered grpc-status still wins over the HTTP code.
+        let deadline = tokio::time::Instant::now() + REFUSAL_TRAILER_WAIT;
+        let frames = Box::pin(BodyStream::new(body).take(MAX_REFUSAL_FRAMES));
+        let trailers = futures::stream::unfold(frames, move |mut frames| async move {
+            let Ok(Some(frame)) = tokio::time::timeout_at(deadline, frames.next()).await else {
+                return None;
+            };
+            Some((frame, frames))
+        })
+        .map_ok(|frame| frame.map_data(|_| Bytes::new()));
+        Streaming::new_response(
+            decoder,
+            StreamBody::new(trailers),
+            head.status,
+            None,
+            max_decoding_message_size,
+        )
     } else {
         Streaming::new_response(decoder, body, head.status, None, max_decoding_message_size)
     };
@@ -939,6 +962,96 @@ mod tests {
         .expect_err("the status in the headers");
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "engine away");
+    }
+
+    #[tokio::test]
+    async fn nixl_push_prefill_refusals_use_the_grpc_trailer_or_the_http_code() {
+        use http_body::Frame;
+        use tonic::Code;
+
+        for (http, trailer, expected) in [
+            (503, None, Code::Unavailable),
+            (503, Some("8"), Code::ResourceExhausted),
+            (429, None, Code::Unavailable),
+            (401, None, Code::Unauthenticated),
+        ] {
+            let mut frames = vec![
+                Frame::data(Bytes::from_static(b"<html>")),
+                Frame::data(Bytes::from_static(b"refused</html>")),
+            ];
+            if let Some(code) = trailer {
+                let mut fields = http::HeaderMap::new();
+                fields.insert("grpc-status", HeaderValue::from_static(code));
+                frames.push(Frame::trailers(fields));
+            }
+            let body = StreamBody::new(futures::stream::iter(
+                frames.into_iter().map(Ok::<_, Status>),
+            ));
+            let wire = http::Response::builder().status(http).body(body).unwrap();
+            let response = response_stream::<_, vllm::GenerateResponse>(wire, None)
+                .expect("prefill has no send receipt");
+            let error = response.into_inner().message().await.unwrap_err();
+            assert_eq!(error.code(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nixl_push_a_delayed_first_read_preserves_buffered_refusal_trailers() {
+        use http_body::Frame;
+
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("3"));
+        let frames = [
+            Ok::<_, Status>(Frame::data(Bytes::from_static(b"<html>"))),
+            Ok(Frame::trailers(trailers)),
+        ];
+        let wire = http::Response::builder()
+            .status(503)
+            .body(StreamBody::new(futures::stream::iter(frames)))
+            .unwrap();
+        let mut body = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .unwrap()
+            .into_inner();
+
+        tokio::time::advance(REFUSAL_TRAILER_WAIT * 2).await;
+        let error = body.message().await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nixl_push_a_proxy_cannot_hold_a_decode_refusal_open() {
+        use http_body::Frame;
+        use tokio::time::{timeout, Instant};
+
+        use crate::channel::SendReceipt;
+
+        for count in [0, 1, MAX_REFUSAL_FRAMES] {
+            let data =
+                (0..count).map(|_| Ok::<_, Status>(Frame::data(Bytes::from_static(b"<html>"))));
+            let frames = futures::stream::iter(data).chain(futures::stream::pending());
+            let wire = http::Response::builder()
+                .status(503)
+                .body(StreamBody::new(frames))
+                .unwrap();
+            let response = SendReceipt::default()
+                .track(async { response_stream::<_, vllm::GenerateResponse>(wire, None) })
+                .await
+                .expect("response headers");
+            let start = Instant::now();
+            if count == 1 {
+                tokio::time::advance(REFUSAL_TRAILER_WAIT / 2).await;
+            }
+            let error = timeout(Duration::from_secs(1), response.into_inner().message())
+                .await
+                .expect("a stalled error page must not stall decode")
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            if count == MAX_REFUSAL_FRAMES {
+                assert!(start.elapsed().is_zero(), "the frame limit ends the wait");
+            } else {
+                assert_eq!(start.elapsed(), REFUSAL_TRAILER_WAIT);
+            }
+        }
     }
 
     #[tokio::test]

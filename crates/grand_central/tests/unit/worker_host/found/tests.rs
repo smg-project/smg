@@ -570,6 +570,30 @@ fn two_rows_pair_as_their_workers_do() {
             ("page_size", "16"),
         ]),
         offering(RuntimeType::Vllm, &[("kv_connector", "NixlConnector")]),
+        offering(
+            RuntimeType::Vllm,
+            &[("kv_connector", "NixlPushConnector"), ("nixl_tp_size", "1")],
+        ),
+        offering(
+            RuntimeType::Vllm,
+            &[("kv_connector", "NixlPushConnector"), ("nixl_tp_size", "8")],
+        ),
+        offering(RuntimeType::Vllm, &[("kv_connector", "NixlPushConnector")]),
+        offering(
+            RuntimeType::Vllm,
+            &[
+                ("kv_connector", "NixlPushConnector"),
+                ("nixl_tp_size", "1"),
+                ("pairing_protocol", "shared"),
+            ],
+        ),
+        offering(
+            RuntimeType::Vllm,
+            &[
+                ("kv_connector", "NixlConnector"),
+                ("pairing_protocol", "shared"),
+            ],
+        ),
         offering(RuntimeType::Vllm, &[]),
         offering(RuntimeType::TokenSpeed, &[]),
         offering(

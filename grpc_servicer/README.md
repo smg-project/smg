@@ -44,6 +44,88 @@ SGLang with `pyzmq>=25.0.0` and `msgspec>=0.18.0`).
 vllm serve meta-llama/Llama-2-7b-hf --grpc
 ```
 
+#### Opting into vLLM NIXL Push for prefill and decode
+
+SMG keeps `NixlConnector` on the sequential Pull path by default. To use
+Push with vLLM 0.35, configure **both** engines with `NixlPushConnector`.
+Use distinct engine IDs, the same tensor parallel size, PP=1 and DP=1.
+Set `VLLM_NIXL_SIDE_CHANNEL_HOST` to an IPv4 address or hostname reachable
+from the peer and set `VLLM_NIXL_SIDE_CHANNEL_PORT` on each worker. These
+are NIXL endpoints, separate from the inference and bootstrap addresses.
+
+For example, run each worker with its corresponding `--kv-transfer-config`.
+
+```sh
+# Prefill
+export VLLM_NIXL_SIDE_CHANNEL_HOST=p.example.org VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+# --kv-transfer-config '{"kv_connector":"NixlPushConnector","kv_role":"kv_producer","engine_id":"p"}'
+
+# Decode (on the second host)
+export VLLM_NIXL_SIDE_CHANNEL_HOST=d.example.org VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+# --kv-transfer-config '{"kv_connector":"NixlPushConnector","kv_role":"kv_consumer","engine_id":"d"}'
+```
+
+With matching SMG servicer, proto and gateway builds, gRPC discovers
+the connector, engine ID, side channel and parallel sizes through
+`GetServerInfo`. The servicer also recognizes vLLM's `NixlConnector` with
+`kv_connector_extra_config.transfer_mode` set to `push`.
+For HTTP, declare the effective connector and the endpoint explicitly
+at registration. These fields describe the prefill worker at TP=8.
+
+```json
+{
+  "kv_connector": "NixlPushConnector",
+  "kv_role": "kv_producer",
+  "kv_engine_id": "p",
+  "labels": {
+    "nixl_side_channel_host": "p.example.org",
+    "nixl_side_channel_port": "5600",
+    "nixl_tp_size": "8",
+    "nixl_pp_size": "1"
+  }
+}
+```
+
+Use `kv_consumer`, `d` and `d.example.org` on decode. Pair workers of the
+same tensor parallel size. A mixed Push/Pull pair, mismatched widths or a
+missing endpoint fails before dispatch, even with pairing checks off.
+Refresh explicit registration settings after a restart or topology change.
+If the gRPC servicer warns that its binding or stubs omit coordinates,
+upgrade the named package or register all four `nixl_*` labels explicitly.
+The live gRPC report must still identify the connector, role and engine ID.
+Explicit labels cannot override a reported parallel size. Re-register a
+gRPC worker to change its configured width. After a restart, SMG keeps
+the worker out of placement until it can confirm its transfer settings.
+
+Use a single text prompt and one sample per request. HTTP supports
+`/v1/completions` and `/v1/chat/completions`. On a Push-only pool, both
+transports reject client `kv_transfer_params`, prompt embeddings, media
+and multiple samples before dispatch. When a model has both Push and Pull
+pairs, SMG excludes Push workers from selection, context checks and
+retries for these requests. HTTP Pull sends batched prompts and multiple
+samples directly to decode so each prompt owns its KV blocks. SMG removes
+caller-provided KV handoffs for these requests. A retry needs another
+eligible decoder.
+
+SMG sends both Push requests concurrently with a fresh request ID and
+transfer ID per attempt. vLLM matches by base request ID and decode
+registers its blocks directly with prefill. A confirmed prefill failure
+cancels decode. If the gRPC client leaves while decode is queued or
+uploading, SMG cancels the call. Once HTTP/2 accepts the full decode
+request, SMG defers the abort until the first response item or the abort
+deadline, even if the response headers are still pending.
+
+`smg_pd_kv_connector_mode_total{mode="nixl_push"}` counts dispatched
+pair attempts, including retries. Verify external KV tokens and NIXL
+bytes on the workers before comparing latency. Engine-side cleanup of
+outstanding registrations and blocks depends on vLLM's timeouts.
+
+On the vLLM 0.35 CUDA test lane, `e2e_test/router/test_pd_nixl.py` runs
+explicit HTTP and gRPC Push pools alongside the default Pull tests.
+The Push cases disable retries and prefix caching. Each checks a retrieval
+code and matches the request to a registration, write and successful
+receive with positive external tokens on a dedicated TP1 pair.
+
 #### Encoder disaggregation
 
 The Python vLLM servicer accepts opaque `ec_transfer_params_json` on Generate

@@ -65,6 +65,7 @@ const KEPT_SPELLINGS: usize = 4;
 #[derive(Debug)]
 struct SnapshotInner {
     routing: Arc<RoutingSnapshot>,
+    without_nixl_push: Option<Arc<ModelWorkerSnapshot>>,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
@@ -96,6 +97,21 @@ impl ModelWorkerSnapshot {
 
     fn from_routing(routing: Arc<RoutingSnapshot>) -> Self {
         Self(SyncBox::new(SnapshotInner {
+            without_nixl_push: routing.without_nixl_push().map(|routing| {
+                let view = Self::from_routing(Arc::clone(routing));
+                // Publish partner lists and their placement classes before the first
+                // request that needs the reduced membership.
+                for wire in [PdWire::Http, PdWire::Grpc] {
+                    for mode in [
+                        PdPairingMode::Off,
+                        PdPairingMode::Lenient,
+                        PdPairingMode::Strict,
+                    ] {
+                        view.pd_pairs(wire, mode).lent();
+                    }
+                }
+                Arc::new(view)
+            }),
             routing,
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
@@ -264,6 +280,16 @@ impl ModelWorkerSnapshot {
     #[cfg(test)]
     pub(crate) fn hash_ring_is_filled(&self) -> bool {
         self.0.hash_ring.get().is_some()
+    }
+
+    /// Pair indexes, context floors and cached encode rules belong to the same membership.
+    pub(crate) fn for_pd(self: Arc<Self>, exclude_nixl_push: bool) -> Arc<Self> {
+        if exclude_nixl_push {
+            if let Some(view) = &self.0.without_nixl_push {
+                return Arc::clone(view);
+            }
+        }
+        self
     }
 
     pub(crate) fn pd_pairs(&self, wire: PdWire, mode: PdPairingMode) -> Arc<PdPairIndex> {

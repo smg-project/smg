@@ -1260,6 +1260,7 @@ impl Router {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
+                    exclude_nixl_push: false,
                     one_decode_room: Default::default(),
                 };
                 place(inputs, view.request)
@@ -2080,6 +2081,7 @@ impl Router {
                 missed: None,
                 paid_admission: None,
                 paid_admission_kept: None,
+                exclude_nixl_push: false,
                 one_decode_room: Default::default(),
             })
         })

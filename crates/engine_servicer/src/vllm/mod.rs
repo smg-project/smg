@@ -78,6 +78,10 @@ pub struct VllmModelInfo {
     pub kv_connector: String,
     pub kv_role: String,
     pub kv_engine_id: String,
+    pub nixl_side_channel_host: String,
+    pub nixl_side_channel_port: u32,
+    pub nixl_tp_size: u32,
+    pub nixl_pp_size: u32,
     /// Trailing prompt tokens a PD decode side still computes after its KV pull; 0 when unknown,
     /// and then a handoff claim loosens no prompt bound.
     pub pd_local_tail: u32,

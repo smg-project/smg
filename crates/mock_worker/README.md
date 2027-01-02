@@ -1379,8 +1379,8 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   for a prefill worker registered without a port): the worker on that port
   takes it, one on another refuses it.
 
-- `--kv-connector mooncake|nixl|moriio` (default `mooncake`; also accepts
-  `MooncakeConnector`, `NixlConnector`, `MoRIIOConnector`; non-default values
+- `--kv-connector mooncake|nixl|nixl-push|moriio` (default `mooncake`; also accepts
+  `MooncakeConnector`, `NixlConnector`, `NixlPushConnector`, `MoRIIOConnector`; non-default values
   require `--worker-type prefill` or `decode`; resolved in order from
   `POST /admin/info/{port}`, `--server-arg kv_connector=...`, and
   `--kv-connector`, where the first present source decides and an unknown name
@@ -1400,7 +1400,7 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   from `POST /admin/info/{port}` passing over non-port values, then
   `--server-arg` validated at startup as a port in 1–65535 with whitespace
   trimmed, then defaults 6301/61005; omitted when the request lacks
-  `transfer_id`), omitting `kv_transfer_params` for Mooncake and whenever the
+  `transfer_id`), omitting `kv_transfer_params` for Mooncake, NIXL Push and whenever the
   prefill does not complete normally (including `finish=error` and an aborted
   `--prefill-engine true` prefill). A `kv_engine_id` admin override is
   converted to text on both HTTP and vLLM gRPC hand-offs the same way as gRPC

@@ -3499,7 +3499,7 @@ A gateway under a controller pairs by the word of each spec its controller pushe
 
 | `pairing` | What it rejects |
 |---|---|
-| `off` | Nothing of the KV handoff: it skips those descriptor checks. |
+| `off` | Only the incompatibilities that apply in every mode. |
 | `lenient` (default) | Known differences. |
 | `strict` | Also a missing runtime or transport, a hard fact missing on one side, and different versions when both are provided. |
 
@@ -3512,7 +3512,12 @@ These rules stand beside the modes:
 - The rule names that refusal `prepared_input`.
   On a wire other than HTTP, two known runtimes that differ are named first, as `runtime`.
 
-- Under `lenient` and `strict`, both sides may omit a KV layout fact, and a shared explicit protocol settles the handoff after the runtime check.
+- A vLLM `NixlPushConnector` worker requires another Push worker with the same tensor-parallel width (`nixl_tp_size`).
+  A Pull worker or a worker with no reported connector cannot be its partner.
+  A mismatch is reported as `transport` even under `off` or with a shared `pairing_protocol`.
+
+- Under `lenient` and `strict`, both sides may omit a KV layout fact.
+  A shared explicit protocol settles the remaining checks once the rules for every mode and the runtime check pass.
 
 - In every mode, an HTTP-only worker pairs only with an HTTP-only worker.
   Two workers on any other wire cannot pair when their known runtimes differ, even under `off`.
@@ -3546,7 +3551,7 @@ Workers of the standalone service pair by their labels:
 
 - The controller's discovery writes a found worker's pairing protocol and KV connector among that worker's labels.
 
-- Use `lenient` or `off` for workers whose labels report no transport.
+- If neither worker reports a transport, use `lenient` or `off`.
 
 A host that supplies its own admission facts can also add `has-capacity` and `has-room` to the profiles.
 

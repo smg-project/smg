@@ -17,11 +17,13 @@ use crate::{
     identity::{
         basic::{
             merge_labels, BasicWorker, ConnectionMode, ExplicitCardFields, RuntimeType, Worker,
-            ZmqRankDiscovery, CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
+            ZmqRankDiscovery, CONTEXT_WINDOW_LABELS, NIXL_PUSH_CONNECTOR, WINDOW_LABELS,
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
-        metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
+        metadata::{
+            parse_bootstrap_port_label, NixlPushEndpoint, DISAGGREGATION_BOOTSTRAP_PORT_LABEL,
+        },
         running_window::first_count,
     },
     jobs::WorkerRegistrationMode,
@@ -76,6 +78,42 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
 
         validate_constrained_decoding_label(&labels, &config.url, "create_worker")?;
         let (kv_connector, kv_role, kv_engine_id) = take_kv_transfer_metadata(config, &mut labels);
+
+        let reported = |key: &str| context.data.discovered_labels.get(key).map(String::as_str);
+        let invalid = |reason: &str| WorkflowError::StepFailed {
+            step_id: StepId::new("create_worker"),
+            message: reason.into(),
+        };
+        NixlPushEndpoint::check_report(
+            config.worker_type,
+            *connection_mode,
+            kv_connector.as_deref(),
+            reported("kv_connector"),
+            reported("kv_role"),
+            reported("kv_engine_id"),
+        )
+        .map_err(invalid)?;
+        let pushes = kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR);
+        if pushes {
+            if kv_engine_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                return Err(invalid("NIXL Push requires a kv_engine_id"));
+            }
+            if *connection_mode == ConnectionMode::Grpc
+                && kv_engine_id.as_deref() != reported("kv_engine_id")
+            {
+                return Err(invalid(
+                    "NIXL Push kv_engine_id conflicts with the worker's report",
+                ));
+            }
+            NixlPushEndpoint::check_widths(&labels, &context.data.discovered_labels)
+                .map_err(invalid)?;
+            if !NixlPushEndpoint::unranked(config) {
+                return Err(invalid("NIXL Push requires unranked DP=1"));
+            }
+        }
 
         let model_id = resolve_model_id(config, &labels);
         // A ZMQ worker reports no model before creation: when the spec and labels give no
@@ -240,7 +278,18 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .discovered_labels(
                         report_for_rank(&context.data.discovered_labels, dp, &labels)
                             .into_iter()
-                            .filter(|(key, _)| !config.labels.contains_key(key))
+                            .filter(|(key, _)| {
+                                !config.labels.contains_key(key)
+                                    && match key.as_str() {
+                                        "kv_connector" => {
+                                            config.kv_connector.as_deref().is_none_or(str::is_empty)
+                                        }
+                                        "kv_role" => {
+                                            config.kv_role.as_deref().is_none_or(str::is_empty)
+                                        }
+                                        _ => true,
+                                    }
+                            })
                             .collect(),
                     );
 
@@ -279,6 +328,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 Arc::new(builder.build()) as Arc<dyn Worker>
             })
             .collect();
+
+        if pushes {
+            for worker in &workers {
+                if let Err(reason) = worker.metadata().nixl_push.as_ref() {
+                    return Err(WorkflowError::StepFailed {
+                        step_id: StepId::new("create_worker"),
+                        message: format!("{}: {reason}", worker.redacted_url()),
+                    });
+                }
+            }
+        }
 
         // The registry step replaces a worker under its own address alone, so a registration of
         // another shape would leave a worker beside its own and the engine twice.

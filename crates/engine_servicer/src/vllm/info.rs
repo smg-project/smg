@@ -88,6 +88,7 @@ pub(super) async fn health_check_with(
     let disaggregated = matches!(state.model.kv_role.as_str(), "kv_producer" | "kv_consumer")
         || (state.model.kv_role == "kv_both"
             && (state.model.runs_mooncake
+                || state.model.kv_connector == "NixlPushConnector"
                 || pulls_on_do_remote_prefill(&state.model.kv_connector, &state.model.kv_role)))
         || state.model.ec_role == "ec_producer";
     if disaggregated {
@@ -223,6 +224,10 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
         kv_connector: model.kv_connector.clone(),
         kv_role: model.kv_role.clone(),
         kv_engine_id: model.kv_engine_id.clone(),
+        nixl_side_channel_host: model.nixl_side_channel_host.clone(),
+        nixl_side_channel_port: model.nixl_side_channel_port,
+        nixl_tp_size: model.nixl_tp_size,
+        nixl_pp_size: model.nixl_pp_size,
         supports_ec_transfer: model.supports_ec_transfer,
         ec_connector: model.ec_connector.clone(),
         ec_role: model.ec_role.clone(),

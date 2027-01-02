@@ -939,8 +939,12 @@ pub fn consumes_remote_prefill(req: &vllm::GenerateRequest) -> bool {
             .is_some_and(kv_transfer_json_has_remote_prefill)
 }
 
-const DO_REMOTE_PREFILL_CONNECTORS: [&str; 3] =
-    ["NixlConnector", "MooncakeConnector", "MoRIIOConnector"];
+const DO_REMOTE_PREFILL_CONNECTORS: [&str; 4] = [
+    "NixlConnector",
+    "NixlPullConnector",
+    "MooncakeConnector",
+    "MoRIIOConnector",
+];
 
 /// Whether `(kv_connector, kv_role)` is a disaggregated PD connector that pulls remote prefill KV.
 pub fn pulls_on_do_remote_prefill(kv_connector: &str, kv_role: &str) -> bool {

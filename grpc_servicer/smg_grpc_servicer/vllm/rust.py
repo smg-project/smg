@@ -103,6 +103,7 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
     tag_vocabulary,
+    warn_missing_nixl_fields,
 )
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, warmup_inputs_from_config, warmup_wire
 
@@ -155,6 +156,9 @@ def model_info_from_config(
     # servicer's GetServerInfo; the Rust servicer derives it from `model_dtype`
     # itself, by the same rule, and its binding takes no such keyword.
     facts.pop("multimodal_encoder_dtype", None)
+    if "nixl_tp_size" in facts and not _binding_takes(VllmLauncher.server_class, "nixl_tp_size"):
+        warn_missing_nixl_fields("smg")
+        facts = {key: value for key, value in facts.items() if not key.startswith("nixl_")}
     if view.otlp_traces_endpoint is not None:
         if _binding_takes(VllmLauncher.server_class, "otlp_traces_endpoint"):
             facts["otlp_traces_endpoint"] = view.otlp_traces_endpoint

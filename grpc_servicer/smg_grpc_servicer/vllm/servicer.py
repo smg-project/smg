@@ -101,6 +101,7 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
     tag_vocabulary,
+    warn_missing_nixl_fields,
 )
 from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
 from smg_grpc_servicer.vllm.scheduler_loads import (
@@ -1109,6 +1110,14 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             GetServerInfoResponse protobuf
         """
         facts = server_facts(self.engine.vllm_config)
+        # An older proto keeps the connector name. Missing coordinates then require worker labels.
+        for key in tuple(facts):
+            if (
+                key.startswith("nixl_")
+                and key not in vllm_engine_pb2.GetServerInfoResponse.DESCRIPTOR.fields_by_name
+            ):
+                warn_missing_nixl_fields("smg-grpc-proto")
+                del facts[key]
         # Older proto packages omit newer metadata fields; set them below
         # only when their descriptors support them.
         max_num_seqs = facts.pop("max_num_seqs", 0)

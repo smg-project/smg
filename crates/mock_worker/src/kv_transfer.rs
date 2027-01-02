@@ -66,7 +66,7 @@ pub(crate) fn vllm_prefill_transfer_params(input: PrefillHandoff<'_>) -> Option<
         .unwrap_or(input.worker_name);
     let host = input.cfg.host.as_str();
     match connector {
-        KvConnector::Mooncake => None,
+        KvConnector::Mooncake | KvConnector::NixlPush => None,
         KvConnector::Nixl => Some(json!({
             "do_remote_prefill": true,
             "do_remote_decode": false,

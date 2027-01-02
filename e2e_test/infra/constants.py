@@ -653,9 +653,26 @@ ENV_SGLANG_TRANSFER_BACKEND = "E2E_SGLANG_TRANSFER_BACKEND"
 
 
 def vllm_kv_backend() -> str:
-    """KV transfer backend for vLLM PD workers: "nixl" (default), "mooncake" or "moriio"."""
+    """vLLM PD backend. Use nixl (default), nixl-push, mooncake or moriio."""
     lane = os.environ.get(ENV_KV_BACKEND, "").strip().lower()
     return lane or os.environ.get(ENV_VLLM_KV_BACKEND, "nixl").lower()
+
+
+def run_nixl_push_tests() -> bool:
+    """Keep Push mandatory for the pinned CUDA lane and explicit local requests."""
+    from importlib import metadata
+
+    from packaging.version import Version
+
+    backend = vllm_kv_backend()
+    if get_gpu_vendor() != "nvidia" or backend not in ("nixl", "nixl-push"):
+        return False
+    if backend == "nixl-push" or os.environ.get("CI") == "true":
+        return True
+    try:
+        return Version(metadata.version("vllm")) >= Version("0.35.0")
+    except metadata.PackageNotFoundError:
+        return False
 
 
 def sglang_transfer_backend() -> str:

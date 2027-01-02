@@ -1075,6 +1075,8 @@ async fn disaggregated_vllm_roles_answer_health_without_a_probe() {
         ("kv_producer", "", false, ""),
         ("kv_consumer", "", false, ""),
         ("kv_both", "NixlConnector", false, ""),
+        ("kv_both", "NixlPullConnector", false, ""),
+        ("kv_both", "NixlPushConnector", false, ""),
         ("kv_both", "MooncakeConnector", true, ""),
         ("kv_both", "MoRIIOConnector", false, ""),
         ("kv_both", "MultiConnector", true, ""),

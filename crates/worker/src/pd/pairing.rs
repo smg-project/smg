@@ -13,7 +13,7 @@
 //!   keeps pairing.
 //! - [`PdPairingMode::Strict`] also refuses a component one side does not report and a version
 //!   difference.
-//! - [`PdPairingMode::Off`] pairs on nothing.
+//! - [`PdPairingMode::Off`] checks only prepared inputs and the NIXL Push handshake.
 //!
 //! The mode judges the KV handoff alone. What a wire cannot carry at all (a pair of two known
 //! runtimes where the requests are runtime-specific) is that wire's fact: it holds in every
@@ -23,7 +23,10 @@ use std::collections::HashMap;
 
 pub use crate::settings::PdPairingMode;
 use crate::{
-    identity::basic::MORIIO_MODE_LABEL,
+    identity::{
+        basic::{MORIIO_MODE_LABEL, NIXL_PUSH_CONNECTOR},
+        metadata::NixlPushEndpoint,
+    },
     pd::prepared_input::PAIRING_KEY_LABEL,
     worker::{RuntimeType, WorkerSpec},
 };
@@ -125,6 +128,7 @@ enum Unreported {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PdPairing {
     runtime: RuntimeType,
+    nixl_push: bool,
     explicit: Option<String>,
     prepared: Option<String>,
     transport: Option<String>,
@@ -148,6 +152,8 @@ impl PdPairing {
         let profile = profile_of(spec, transport.is_some());
         Self {
             runtime: spec.runtime_type,
+            nixl_push: spec.runtime_type == RuntimeType::Vllm
+                && vllm_connector(spec) == Some(NIXL_PUSH_CONNECTOR),
             explicit,
             prepared: non_empty(labels.get(PAIRING_KEY_LABEL)),
             transport,
@@ -254,6 +260,13 @@ impl PdPairing {
         if self.prepared != other.prepared {
             return Some(PairingMismatch::PreparedInput);
         }
+        // Only a matching Push peer can register the destination blocks, even with
+        // pairing off or a common operator-supplied protocol. Transport includes TP.
+        if self.nixl_push != other.nixl_push
+            || (self.nixl_push && self.transport != other.transport)
+        {
+            return Some(PairingMismatch::Transport);
+        }
         if mode == PdPairingMode::Off {
             return None;
         }
@@ -313,17 +326,21 @@ fn non_empty(value: Option<&String>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn vllm_connector(spec: &WorkerSpec) -> Option<String> {
+fn vllm_connector(spec: &WorkerSpec) -> Option<&str> {
     spec.kv_connector
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| non_empty(spec.labels.get("kv_connector")))
+        .or_else(|| {
+            spec.labels
+                .get("kv_connector")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 fn profile_of(spec: &WorkerSpec, transport_known: bool) -> Option<KvTransferProfile> {
     match spec.runtime_type {
-        RuntimeType::Vllm => vllm_connector(spec).map(|connector| connector_profile(&connector)),
+        RuntimeType::Vllm => vllm_connector(spec).map(connector_profile),
         RuntimeType::Sglang | RuntimeType::TokenSpeed => {
             transport_known.then_some(KvTransferProfile::P2p)
         }
@@ -359,7 +376,7 @@ fn transport_of(spec: &WorkerSpec) -> Option<String> {
     let labels = &spec.labels;
     match spec.runtime_type {
         RuntimeType::Vllm => vllm_connector(spec)
-            .map(|connector| normalise_connector(&connector))
+            .map(|connector| normalise_connector(connector, spec))
             // MoRI-IO READ and WRITE engines cannot hand KV to each other.
             .map(|transport| {
                 match (transport.as_str(), non_empty(labels.get(MORIIO_MODE_LABEL))) {
@@ -386,7 +403,11 @@ const CONNECTOR_TRANSPORTS: [&str; 3] = ["nixl", "mooncake", "moriio"];
 
 /// Workers that meet in a store cannot hand KV to workers that rendezvous; a name with no known
 /// transport is kept lower-cased so two workers naming it still pair.
-fn normalise_connector(connector: &str) -> String {
+fn normalise_connector(connector: &str, spec: &WorkerSpec) -> String {
+    if connector == NIXL_PUSH_CONNECTOR {
+        return NixlPushEndpoint::tp_size(spec)
+            .map_or_else(|| "nixl-push".to_owned(), |tp| format!("nixl-push-tp{tp}"));
+    }
     let lower = connector.to_ascii_lowercase();
     let Some(family) = CONNECTOR_TRANSPORTS
         .iter()
@@ -484,6 +505,7 @@ mod tests {
             ("MooncakeConnector", KvTransferProfile::P2p),
             ("NixlConnector", KvTransferProfile::P2p),
             ("NixlPullConnector", KvTransferProfile::P2p),
+            (NIXL_PUSH_CONNECTOR, KvTransferProfile::P2p),
             ("MoRIIOConnector", KvTransferProfile::P2p),
             ("P2pNcclConnector", KvTransferProfile::P2p),
             ("MooncakeStoreConnector", KvTransferProfile::Store),
@@ -858,6 +880,49 @@ mod tests {
             a.mismatch(&other_dtype, PdPairingMode::Lenient),
             Some(PairingMismatch::KvLayout("model_dtype"))
         );
+    }
+
+    #[test]
+    fn nixl_push_only_pairs_with_push_even_if_the_operator_disables_pairing() {
+        let pair = |name: &str| {
+            let mut worker = spec(RuntimeType::Vllm, &[]);
+            worker.kv_connector = Some(name.to_owned());
+            PdPairing::derive(&worker)
+        };
+        let pull = pair("NixlConnector");
+        let push = pair(NIXL_PUSH_CONNECTOR);
+        assert!(pull.compatible(&pair("NixlPullConnector"), PdPairingMode::Lenient));
+        assert!(!pull.compatible(&push, PdPairingMode::Lenient));
+        assert!(push.compatible(&push, PdPairingMode::Lenient));
+        assert!(!pull.compatible(&push, PdPairingMode::Off));
+        assert!(!push.compatible(&pull, PdPairingMode::Off));
+        assert!(push.compatible(&push, PdPairingMode::Off));
+        let mut pull = pull;
+        let mut push = push;
+        pull.explicit = Some("common".to_owned());
+        push.explicit = pull.explicit.clone();
+        assert!(!pull.compatible(&push, PdPairingMode::Strict));
+    }
+
+    #[test]
+    fn nixl_push_placement_matches_the_numeric_tensor_parallel_size() {
+        let pair = |connector: &str, tp: &str| {
+            let worker = spec(
+                RuntimeType::Vllm,
+                &[("kv_connector", connector), ("nixl_tp_size", tp)],
+            );
+            PdPairing::derive(&worker)
+        };
+        let eight = pair(NIXL_PUSH_CONNECTOR, "8");
+        let one = pair(NIXL_PUSH_CONNECTOR, "1");
+        assert_eq!(eight, pair(NIXL_PUSH_CONNECTOR, " 08 "));
+        for mode in [PdPairingMode::Lenient, PdPairingMode::Strict] {
+            assert_eq!(one.mismatch(&eight, mode), Some(PairingMismatch::Transport));
+        }
+        assert!(!one.compatible(&eight, PdPairingMode::Off));
+        for connector in ["NixlConnector", "NixlPullConnector", "MooncakeConnector"] {
+            assert_eq!(pair(connector, "1"), pair(connector, "8"));
+        }
     }
 
     #[test]

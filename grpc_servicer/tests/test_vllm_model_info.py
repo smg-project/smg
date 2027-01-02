@@ -254,6 +254,47 @@ def test_server_facts_build_the_proto_as_they_are(monkeypatch):
     vllm_engine_pb2.GetServerInfoResponse(**facts)
 
 
+@pytest.mark.parametrize(
+    ("connector", "extra", "expected"),
+    [
+        ("NixlPushConnector", {}, "NixlPushConnector"),
+        ("NixlConnector", {"transfer_mode": "push"}, "NixlPushConnector"),
+        ("NixlConnector", {}, "NixlConnector"),
+        ("NixlPullConnector", {}, "NixlPullConnector"),
+        (
+            "MultiConnector",
+            {"connectors": [{"kv_connector": "NixlPushConnector", "engine_id": "p"}]},
+            "NixlPushConnector",
+        ),
+    ],
+)
+def test_nixl_push_server_facts(monkeypatch, connector, extra, expected):
+    monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_HOST", "prefill.internal")
+    monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_PORT", "15600")
+    config = SimpleNamespace(
+        model_config=_model_config(),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, tensor_parallel_size=8, pipeline_parallel_size=1
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector=connector,
+            kv_role="kv_producer",
+            engine_id="p",
+            kv_connector_extra_config=extra,
+        ),
+    )
+    facts = model_info.server_facts(config)
+    response = vllm_engine_pb2.GetServerInfoResponse(**facts)
+    assert response.kv_connector == expected
+    if expected == "NixlPushConnector":
+        assert response.kv_engine_id == "p"
+        assert response.nixl_side_channel_host == "prefill.internal"
+        assert response.nixl_side_channel_port == 15600
+        assert (response.nixl_tp_size, response.nixl_pp_size) == (8, 1)
+    else:
+        assert not any(k.startswith("nixl_") for k in facts)
+
+
 def test_server_facts_project_a_multi_connector_onto_the_child_that_moves_the_kv():
     """A wrapper around a store child and an offloading tier is reported as the
     store child, the parent's engine id and role kept: the router pairs and

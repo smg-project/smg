@@ -26,6 +26,20 @@ pub trait HealthSink: Send + Sync {
         launched: WorkerStatus,
     ) -> ProbeAnswer;
 
+    /// The local registry publishes a worker's engine ID through the versioned
+    /// spec. Controllers with a separate ID publication path leave this off.
+    fn publishes_kv_id_in_spec(&self) -> bool {
+        false
+    }
+
+    /// A live engine reported a different KV configuration. Withdraw it immediately until the
+    /// metadata agrees, without publishing its new engine ID or counting a failed probe.
+    /// Returning `None` leaves the guarded withdrawal to the local registry. A sink that has
+    /// lost leadership returns `Some(ProbeAnswer::Stale)` to prevent a local write.
+    fn hold_for_kv_refresh(&self, _worker_id: &WorkerId, _revision: u64) -> Option<ProbeAnswer> {
+        None
+    }
+
     /// Bring the worker at `revision` into service on its connect signal, giving the old and new
     /// status, or `None` when nothing moved; not called where a probe decides.
     fn connected(

@@ -502,6 +502,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         cache_partition: partition,
         runtime_pin: None,
         compiled_reading: false,
+        nixl_push_unsupported: false,
     };
     let ledger = AttemptLedger::default();
     let request = RequestAgain {

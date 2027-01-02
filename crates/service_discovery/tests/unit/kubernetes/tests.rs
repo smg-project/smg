@@ -488,6 +488,21 @@ fn test_from_pod_kv_metadata_aligns_with_worker_ports() {
     }
 }
 
+#[traced_test]
+#[test]
+fn nixl_annotations_do_not_warn_about_passthrough() {
+    let config = make_regular_config();
+    for name in ["NixlConnector", "NixlPullConnector", "NixlPushConnector"] {
+        let pod = pod_with_annotations("w", &[("smg.ai/kv-connector", name)]);
+        let info = PodInfo::from_pod(&pod, Some(&config)).unwrap();
+        assert_eq!(info.kv_connector.as_deref(), Some(name));
+    }
+    assert!(!logs_contain("using passthrough behavior"));
+    let pod = pod_with_annotations("w", &[("smg.ai/kv-connector", "UnknownConnector")]);
+    PodInfo::from_pod(&pod, Some(&config)).unwrap();
+    assert!(logs_contain("using passthrough behavior"));
+}
+
 #[test]
 fn test_from_pod_ports_annotation_dedupes_preserving_order() {
     let config = make_regular_config();

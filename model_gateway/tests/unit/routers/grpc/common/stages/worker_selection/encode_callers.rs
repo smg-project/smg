@@ -1104,6 +1104,7 @@ fn epd_after_prefill_decode_again_does_not_double_count_encoder_overload() {
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
             compiled_reading: false,
+            nixl_push_unsupported: false,
         };
         let ledger = AttemptLedger::default();
         let request = RequestAgain {

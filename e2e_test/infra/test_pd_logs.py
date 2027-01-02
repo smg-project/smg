@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from infra.pd_logs import parse_pd_pairs, pd_pairs_logged
+from infra.pd_logs import nixl_push_received, parse_pd_pairs, pd_pairs_logged
 
 
 def _write_sample_router_log(log_dir: Path) -> None:
@@ -310,3 +310,31 @@ def test_pool_survives_losing_one_skips_restart_on_keyboard_interrupt(monkeypatc
         sweep.TestPDTopology()._pool_survives_losing_one(("pd_http", "m", None, gateway), "decode")
 
     assert not started
+
+
+def test_nixl_push_requires_the_measured_receive_to_finish():
+    prefill = "calling _xfer_blocks on remote rank 0 with remote block size 16 for req chatcmpl-measured-ab12"
+    decode = (
+        "NixlPushConnector update_state_after_alloc: num_external_tokens=64, "
+        "kv_transfer_params={'transfer_id': 'xfer-measured'}\n"
+        "Sent PUSH_REG for chatcmpl-measured-ef34 to engine p\n"
+        "Rank 0, get_finished: 0 requests done sending and 1 requests done recving (0 failed)\n"
+        "NixlPushConnector request_finished(chatcmpl-measured-ef34), request_status=FINISHED_STOPPED\n"
+    )
+    assert nixl_push_received(prefill, decode, "measured")
+    assert not nixl_push_received(prefill, decode, "another")
+    assert not nixl_push_received(prefill.replace("measured", "readiness"), decode, "measured")
+    allocation, registration, completion, finish = decode.splitlines(keepends=True)
+    for invalid in [
+        allocation + completion + registration + finish,
+        allocation + registration + finish + completion,
+        decode.replace("measured", "readiness"),
+        decode.replace("tokens=64", "tokens=0"),
+        decode.replace("0 failed", "1 failed"),
+        decode.replace("1 requests done recving", "0 requests done recving"),
+        decode.replace("get_finished", "Sent PUSH_REG for readiness\nget_finished"),
+        decode.replace("request_finished", "cancelled"),
+        decode + "recomputing after a failed transfer",
+    ]:
+        assert not nixl_push_received(prefill, invalid, "measured")
+    assert not nixl_push_received(prefill + " transfer_failed", decode, "measured")

@@ -53,7 +53,10 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             cache_namespace::{CacheNamespace, PrefillImagePrefix},
-            kv_transfer::is_moriio_worker,
+            kv_transfer::{
+                is_moriio_worker, is_nixl_push_worker, nixl_push_unsupported_response,
+                supports_nixl_push_options, NixlPushInput,
+            },
             overload,
             pair_index::{LastList, PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
@@ -305,16 +308,17 @@ impl WorkerSelectionStage {
         served
     }
 
-    pub(crate) fn widest_decode_short_of(
+    pub(crate) fn widest_eligible_decode_short_of(
         &self,
         model_id: &str,
         pin: Option<WireConstraint>,
+        exclude_nixl_push: bool,
         rooms_on: impl Fn(RuntimeType) -> usize,
     ) -> Option<(usize, usize)> {
         if pd_admission::is_disabled() {
             return None;
         }
-        let snapshot = self.canonical_snapshot(model_id);
+        let snapshot = self.canonical_snapshot(model_id).for_pd(exclude_nixl_push);
         let routing = snapshot.routing();
         let mode = self.policy_registry.pd_pairing_mode();
         if routing.has_http_pd_pairs(mode)
@@ -772,6 +776,7 @@ impl<'a> SelectionInputs<'a> {
 
     fn snapshot(
         &self,
+        nixl_push_unsupported: bool,
         asked_again: impl FnOnce() -> bool,
         prefill_image_prefix: Option<PrefillImagePrefix>,
     ) -> RoutingSnapshot {
@@ -793,6 +798,7 @@ impl<'a> SelectionInputs<'a> {
             cache_partition: self.partition,
             runtime_pin: self.wire,
             compiled_reading: self.compiled_reading,
+            nixl_push_unsupported,
         }
     }
 
@@ -816,6 +822,7 @@ impl<'a> SelectionInputs<'a> {
             missed: None,
             paid_admission: self.paid_admission.as_ref(),
             paid_admission_kept: None,
+            exclude_nixl_push: false,
             one_decode_room: self.one_decode_room,
         }
     }
@@ -877,8 +884,23 @@ impl WorkerSelectionStage {
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
             .map(str::to_string);
+        let nixl_push_unsupported = self.mode != WorkerSelectionMode::Regular
+            && (inputs.intermediate.is_some()
+                || inputs.media_refs
+                || match &ctx.input.request_type {
+                    RequestType::Chat(request) => !request.supports_nixl_push(),
+                    RequestType::Completion(request) => !request.supports_nixl_push(),
+                    RequestType::Generate(request) => {
+                        request.carries_media()
+                            || request.choices() > 1
+                            || !supports_nixl_push_options(&request.other)
+                    }
+                    RequestType::Messages(request) => !supports_nixl_push_options(&request.other),
+                    _ => false,
+                });
         ctx.state.routing_snapshot = Some(
             inputs.snapshot(
+                nixl_push_unsupported,
                 || self.keeps_the_id_for_a_decode_call(),
                 inputs
                     .intermediate
@@ -902,6 +924,25 @@ impl WorkerSelectionStage {
                 input.rate_limit_cell.is_some(),
                 || prep.total_input_token_count(),
             )
+        };
+        let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
+        let pd_filter = inputs
+            .media_refs
+            .then_some(&accepts_refs as CandidateFilter<'_>);
+        let pd_refusal = |refusal| {
+            if nixl_push_unsupported {
+                let snapshot = self.canonical_snapshot(inputs.model_id);
+                let routing = snapshot.routing();
+                let mode = self.policy_registry.pd_pairing_mode();
+                let wire = inputs.wire.map(|w| (w.runtime, w.connection));
+                // A temporary shortage of eligible workers keeps the placement error.
+                if routing.without_nixl_push().is_some_and(|eligible| {
+                    !eligible.has_grpc_pd_pairs(mode, wire) && routing.has_grpc_pd_pairs(mode, wire)
+                }) {
+                    return nixl_push_unsupported_response();
+                }
+            }
+            refusal
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -1049,13 +1090,13 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode => {
-                let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
                     let lent = self.lends_a_pair_hold().then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        exclude_nixl_push: nixl_push_unsupported,
+                        ..inputs.placement(pd_filter)
                     };
                     let admitted = self
                         .admit_selection_within_budget(
@@ -1077,7 +1118,7 @@ impl WorkerSelectionStage {
                         )
                         .await;
                     let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                        break admitted?;
+                        break admitted.map_err(pd_refusal)?;
                     };
                     drop(admitted);
                     (hold, accepted) = held_turn(turn, accepted).await?;
@@ -1114,14 +1155,14 @@ impl WorkerSelectionStage {
                         ));
                     }
                 };
-                let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
                     let lent = self.lends_a_pair_hold().then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        exclude_nixl_push: nixl_push_unsupported,
+                        ..inputs.placement(pd_filter)
                     };
                     let admitting = self.admit_selection_within_budget(
                         ctx,
@@ -1151,7 +1192,7 @@ impl WorkerSelectionStage {
                     );
                     let admitted = admitting.await;
                     let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                        break admitted?;
+                        break admitted.map_err(pd_refusal)?;
                     };
                     drop(admitted);
                     (hold, accepted) = held_turn(turn, accepted).await?;
@@ -1171,6 +1212,9 @@ impl WorkerSelectionStage {
                 )
             }
         };
+        if workers.uses_nixl_push() && nixl_push_unsupported {
+            return Err(nixl_push_unsupported_response());
+        }
         if let Some(guard) = prefill_guard {
             ctx.state.pd_prefill_guard = Some(guard);
         }
@@ -1434,6 +1478,7 @@ impl WorkerSelectionStage {
                     rid: ctx.routing.rid.as_deref(),
                     cache_namespace,
                     prefill_image_prefix: None,
+                    exclude_nixl_push: ctx.routing.nixl_push_unsupported,
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                     attempt: Some(ctx.attempt),
@@ -1647,7 +1692,7 @@ impl WorkerSelectionStage {
         let model_id = request.model_id;
         let read: OnceLock<Arc<PdPairIndex>> = OnceLock::new();
         let pairs = || {
-            let snapshot = self.canonical_snapshot(model_id);
+            let snapshot = self.canonical_snapshot(model_id).for_pd(true);
             let mode = self.policy_registry.pd_pairing_mode();
             Arc::clone(read.get_or_init(|| snapshot.pd_pairs(PdWire::Grpc, mode)))
         };
@@ -1854,7 +1899,9 @@ impl WorkerSelectionStage {
         stated: placement::Stated,
         demands: impl FnOnce(&PdPairIndex) -> Demands,
     ) -> Option<placement::AskPair<'k>> {
-        let snapshot = self.canonical_snapshot(model_id);
+        let snapshot = self
+            .canonical_snapshot(model_id)
+            .for_pd(inputs.exclude_nixl_push);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         asking.require(demands(&pairs));
         asking.ask_pair(
@@ -2005,7 +2052,9 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         stated: EncodeStated<'_>,
     ) -> Option<placement::AskPair<'k>> {
-        let snapshot = self.canonical_snapshot(model_id);
+        let snapshot = self
+            .canonical_snapshot(model_id)
+            .for_pd(inputs.exclude_nixl_push || !encode_item_hashes.is_empty());
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let mut kept = EncodeKeys::default();
         let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
@@ -2112,6 +2161,7 @@ fn reads_the_request_alike(first: &dyn Worker, worker: &dyn Worker) -> bool {
         && multimodal::worker_language_model_only(worker)
             == multimodal::worker_language_model_only(first)
         && !is_moriio_worker(worker)
+        && !is_nixl_push_worker(worker)
 }
 
 fn holds_what_the_first_holds(first: &dyn Worker, worker: &dyn Worker, model: &str) -> bool {
@@ -3416,6 +3466,7 @@ impl WorkerSelectionStage {
                 missed: None,
                 paid_admission,
                 paid_admission_kept: None,
+                exclude_nixl_push: false,
                 one_decode_room: OneDecodeRoom::Never,
             },
             stated,
@@ -3442,7 +3493,7 @@ impl WorkerSelectionStage {
         media: MediaDemands,
     ) -> Response {
         if media.media_refs && failure.role != WorkerRole::Single {
-            let snapshot = self.canonical_snapshot(model_id);
+            let snapshot = self.canonical_snapshot(model_id).for_pd(true);
             let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
             let pool = match failure.role {
                 WorkerRole::Prefill => &pairs.prefill_pool,
@@ -3562,7 +3613,9 @@ impl WorkerSelectionStage {
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
         // Both pools come from one membership snapshot: separate lookups could straddle a
         // concurrent replacement and pair workers that never coexisted.
-        let snapshot = self.canonical_snapshot(model_id);
+        let snapshot = self
+            .canonical_snapshot(model_id)
+            .for_pd(inputs.exclude_nixl_push);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let (prefill_pool, decode_pool) = PdWire::Grpc.pools();
         let left = demand.with_context(demand.context.left_by(
@@ -3939,6 +3992,7 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let needs_encode = !encode_item_hashes.is_empty();
+        let snapshot = snapshot.for_pd(inputs.exclude_nixl_push || needs_encode);
         if needs_encode && again.is_none() {
             if let Some(engine) = self.policy_registry.engine() {
                 return self.encode_by_engine(
@@ -4126,6 +4180,8 @@ impl WorkerSelectionStage {
                     applies(worker) && decode_vision(worker)
                 }));
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
+            // Initial media filters describe the encoder. The pair view already
+            // excludes unsupported connectors. A retry can also pin the pair.
             (inputs.tried.is_empty() || inputs.candidate_filter.is_some_and(|keep| keep(worker)))
                 && (!prefer_vision || decode_vision(worker))
                 && partition.met_by(worker)
@@ -4150,10 +4206,8 @@ impl WorkerSelectionStage {
                 .cloned()
                 .collect();
         }
-        // A request that asks no vision decoder, no encoder and no cache
-        // partition field admits every worker: that is read once here, not
-        // once a worker.
-        let any_worker = !prefer_vision && !needs_encode && !partition.any();
+        let any_worker =
+            inputs.tried.is_empty() && !prefer_vision && !needs_encode && !partition.any();
         let eligible = |worker: &dyn Worker| {
             any_worker
                 || eligible_for(&available_encode, worker)
@@ -10786,6 +10840,7 @@ mod tests {
                 cache_partition: CachePartitionDemand::default(),
                 runtime_pin: None,
                 compiled_reading: false,
+                nixl_push_unsupported: false,
             },
             wire,
             constraint_decided_on: None,
@@ -11468,6 +11523,45 @@ mod tests {
             owner.url(),
             "with every decode tried the pool is used whole again"
         );
+    }
+
+    #[tokio::test]
+    async fn nixl_push_reselection_preserves_the_original_input_restriction() {
+        let model = "push-retry";
+        let registry = Arc::new(WorkerRegistry::new());
+        for (name, kind, role) in [
+            ("p", WorkerType::Prefill, "kv_producer"),
+            ("d", WorkerType::Decode, "kv_consumer"),
+        ] {
+            let worker = BasicWorkerBuilder::new(format!("grpc://{name}:8000"))
+                .model(ModelCard::new(model))
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("NixlPushConnector")
+                .kv_role(role)
+                .kv_engine_id(name)
+                .label("nixl_side_channel_host", name)
+                .label("nixl_side_channel_port", "15600")
+                .label("nixl_tp_size", "2")
+                .label("nixl_pp_size", "1")
+                .health_config(no_health_check())
+                .build();
+            registry.register(Arc::new(worker)).unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            registry,
+            Arc::new(placing("round_robin")),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let mut ctx = dispatch_ctx(model, grpc_wire(RuntimeType::Vllm));
+        let plan = retained_plan(&[1, 2, 3]);
+        ctx.routing.nixl_push_unsupported = true;
+        assert!(stage.reselect(&mut ctx, &plan).await.is_err());
+        ctx.routing.nixl_push_unsupported = false;
+        stage.reselect(&mut ctx, &plan).await.unwrap();
+        assert!(ctx.workers.as_ref().unwrap().uses_nixl_push());
     }
 
     #[tokio::test]
@@ -20726,7 +20820,9 @@ mod tests {
             (
                 inputs.demand.refs_stripped_decode,
                 inputs.media.refs_stripped_decode,
-                inputs.snapshot(|| false, None).language_model_reads_grids,
+                inputs
+                    .snapshot(false, || false, None)
+                    .language_model_reads_grids,
             )
         };
         assert_eq!(gathered(&pd), (true, true, false));

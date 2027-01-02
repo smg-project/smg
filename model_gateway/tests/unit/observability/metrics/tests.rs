@@ -1507,15 +1507,18 @@ fn test_record_pd_kv_connector_mode_counts_by_mode() {
         Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_MOONCAKE);
         Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_MOONCAKE);
         Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_NIXL);
+        Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_NIXL_PUSH);
     });
-    assert!(
-        rendered.contains(r#"smg_pd_kv_connector_mode_total{mode="mooncake"} 2"#),
-        "mooncake connector counter wrong; rendered:\n{rendered}"
-    );
-    assert!(
-        rendered.contains(r#"smg_pd_kv_connector_mode_total{mode="nixl"} 1"#),
-        "nixl connector counter wrong; rendered:\n{rendered}"
-    );
+    for sample in [
+        r#"smg_pd_kv_connector_mode_total{mode="mooncake"} 2"#,
+        r#"smg_pd_kv_connector_mode_total{mode="nixl"} 1"#,
+        r#"smg_pd_kv_connector_mode_total{mode="nixl_push"} 1"#,
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == sample),
+            "{sample} missing; rendered:\n{rendered}"
+        );
+    }
 }
 
 #[test]

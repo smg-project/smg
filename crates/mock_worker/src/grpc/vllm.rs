@@ -808,6 +808,12 @@ fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
         "kv_connector" => info.kv_connector = text(),
         "kv_role" => info.kv_role = text(),
         "kv_engine_id" => info.kv_engine_id = text(),
+        "nixl_side_channel_host" => info.nixl_side_channel_host = text(),
+        "nixl_side_channel_port" => {
+            info.nixl_side_channel_port = text().parse().unwrap_or_default();
+        }
+        "nixl_tp_size" => info.nixl_tp_size = text().parse().unwrap_or_default(),
+        "nixl_pp_size" => info.nixl_pp_size = text().parse().unwrap_or_default(),
         "supports_ec_transfer" => info.supports_ec_transfer = flag(),
         "ec_connector" => info.ec_connector = text(),
         "ec_role" => info.ec_role = text(),
@@ -1819,6 +1825,11 @@ mod tests {
         );
         for (connector, want, port) in [
             (crate::config::KvConnector::Nixl, "NixlConnector", 65_209),
+            (
+                crate::config::KvConnector::NixlPush,
+                "NixlPushConnector",
+                65_211,
+            ),
             (
                 crate::config::KvConnector::MoriIo,
                 "MoRIIOConnector",

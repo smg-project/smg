@@ -120,6 +120,36 @@ fn a_row_whose_facts_change_has_its_object_replaced_under_the_same_id() {
 }
 
 #[test]
+#[cfg(all(feature = "in-process", feature = "follower"))]
+fn a_nixl_push_role_or_endpoint_change_retires_the_previous_dispatch_target() {
+    let replica = Replica::new();
+    let stated = |role: &str, port: &str| WorkerFacts {
+        role: Role::Prefill,
+        engine_kind: "vllm".to_owned(),
+        labels: [
+            ("kv_connector", "NixlPushConnector"),
+            ("kv_engine_id", "engine-1"),
+            ("kv_role", role),
+            ("nixl_side_channel_host", "a"),
+            ("nixl_side_channel_port", port),
+            ("nixl_tp_size", "8"),
+            ("nixl_pp_size", "1"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect(),
+        ..facts(A, 1)
+    };
+    let id = replica.write(stated("kv_producer", "5600"));
+    for change in [stated("kv_both", "5600"), stated("kv_both", "5601")] {
+        let previous = replica.at(A);
+        assert_eq!(replica.write(change), id);
+        assert!(replica.objects.previous_object_of(id).is_none());
+        drop(previous);
+    }
+}
+
+#[test]
 fn a_status_copied_from_the_table_makes_a_worker_available_only_while_ready() {
     let mut replica = Replica::new();
     replica.write(facts(A, 1));

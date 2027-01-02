@@ -1,11 +1,17 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
+use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerStatus};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    identity::{
+        basic::{
+            merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerMetadata,
+            NIXL_PUSH_CONNECTOR,
+        },
+        metadata::NixlPushEndpoint,
+    },
     workflow::{
         card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
         validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
@@ -107,6 +113,18 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                 worker.url(),
                                 "update_worker_properties",
                             )?;
+                            let spec = &worker.metadata().spec;
+                            if spec.connection_mode == ConnectionMode::Grpc
+                                && spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR)
+                            {
+                                // Admin edits do not re-read the engine. Only discovery
+                                // or registration may change the verified transfer width.
+                                NixlPushEndpoint::check_widths(existing, new_labels)
+                                    .map_err(|reason| WorkflowError::StepFailed {
+                                        step_id: StepId::new("update_worker_properties"),
+                                        message: format!("{reason}. Re-register the worker to change its topology"),
+                                    })?;
+                            }
                             merge_labels(existing, new_labels)
                         }
                         None => existing.clone(),
@@ -159,15 +177,33 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
         for (index, (worker, (updated_labels, models, card_fields))) in
             workers_to_update.iter().zip(merged).enumerate()
         {
-            if refresh {
-                // The engine's id is the worker's live id from here, rebuilt or not (a rebuilt
-                // worker shares the cell).
-                fresh_kv.apply_engine_id(worker);
+            let mut kv = fresh_kv.reconcile(worker.metadata());
+            let connector = kv
+                .connector
+                .or(worker.metadata().spec.kv_connector.as_deref());
+            if connector == Some(NIXL_PUSH_CONNECTOR) && kv.error.is_none() {
+                if let Some(report) = &fresh_engine_labels {
+                    kv.error = NixlPushEndpoint::check_widths(&updated_labels, report).err();
+                }
             }
+            // Mesh peers import the published spec, even if a recovery probe has
+            // already updated the live engine ID.
+            let publish_id = kv.push
+                && kv.error.is_none()
+                && fresh_kv.engine_id.is_some()
+                && fresh_kv.engine_id != worker.metadata().spec.kv_engine_id;
             if refresh
+                && !publish_id
                 && updated_labels == worker.metadata().spec.labels
-                && !fresh_kv.fills_a_field_of(&worker.metadata().spec)
+                && kv.connector.is_none()
+                && kv.role.is_none()
+                && kv.error == worker.metadata().kv_report_error
             {
+                if kv.error.is_none() {
+                    app_context
+                        .worker_registry
+                        .with_current_worker(worker, || fresh_kv.apply_engine_id(worker));
+                }
                 debug!(
                     worker_url = %worker.redacted_url(),
                     "Engine labels unchanged; the worker is kept as it is"
@@ -187,7 +223,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             }
             // A key an update sets is the operator's from then on: it leaves the discovered set, so
             // a later refresh keeps it even when the engine reports another value.
-            let discovered_labels = match (refresh, fresh_engine_labels.as_ref()) {
+            let mut discovered_labels = match (refresh, fresh_engine_labels.as_ref()) {
                 (true, Some(fresh)) => {
                     let before = &worker.metadata().discovered_labels;
                     let current = &worker.metadata().spec.labels;
@@ -209,6 +245,19 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 }
                 _ => (*worker.metadata().discovered_labels).clone(),
             };
+            if refresh && worker.metadata().spec.runtime_type == RuntimeType::Vllm {
+                for (key, change) in [("kv_connector", kv.connector), ("kv_role", kv.role)] {
+                    if let Some(value) = change.or_else(|| {
+                        worker
+                            .metadata()
+                            .discovered_labels
+                            .get(key)
+                            .map(String::as_str)
+                    }) {
+                        discovered_labels.insert(key.to_owned(), value.to_owned());
+                    }
+                }
+            }
             let updated_priority = request.priority.unwrap_or_else(|| worker.priority());
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
 
@@ -244,7 +293,16 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 .overload_defaults(defaults)
                 .status(next_status);
             if refresh {
-                builder = fresh_kv.fill_fields(builder, &worker.metadata().spec);
+                builder = builder.kv_report_error(kv.error);
+                if let Some(name) = kv.connector {
+                    builder = builder.kv_connector(name);
+                }
+                if let Some(role) = kv.role {
+                    builder = builder.kv_role(role);
+                }
+                if let (true, Some(id)) = (kv.push, fresh_kv.engine_id.as_deref()) {
+                    builder = builder.kv_engine_id(id);
+                }
             }
 
             // `BasicWorkerBuilder::carrying` preserves the HTTP client slot and policy guard; fail
@@ -279,7 +337,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 builder.connect_signal_tx(app_context.worker_registry.connect_signal_sender());
 
             let mut new_worker = builder.build();
-            if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+            if refresh && kv.push && fresh_kv.engine_id.is_some() {
+                // A late probe of the old endpoint must not overwrite the new report's ID.
+                new_worker.set_kv_engine_id_confirmed(new_worker.metadata().nixl_push.is_ok());
+            } else if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
                 // A health probe may finish after this update. Share its state
                 // so the result reaches the replacement too.
                 new_worker.share_kv_engine_state(previous);
@@ -309,14 +370,28 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     return Err(WorkflowError::StepFailed {
                         step_id: StepId::new("update_worker_properties"),
                         message: format!(
-                            "worker {} was replaced or removed since this update found it, so \
-                             the update was dropped",
-                            worker.redacted_url()
+                            "worker {} was replaced or removed{} and the update was dropped",
+                            worker.redacted_url(),
+                            if updated_health_config.disable_health_check
+                                && !existing_health.disable_health_check
+                            {
+                                ", or a pending KV refresh prevented disabling health checks"
+                            } else {
+                                ""
+                            }
                         ),
                     });
                 }
             }
 
+            if refresh {
+                if let Err(reason) = new_worker.metadata().nixl_push.as_ref() {
+                    warn!(worker_url = %new_worker.redacted_url(), reason,
+                        "Worker excluded from placement. Correct the engine settings or re-register the worker");
+                } else if !kv.push {
+                    fresh_kv.apply_engine_id(&new_worker);
+                }
+            }
             if let Some(warning) = lost_start {
                 warn!("{warning}");
             }
@@ -387,6 +462,13 @@ struct EngineKvMetadata {
     engine_id: Option<String>,
 }
 
+struct KvRefresh<'a> {
+    connector: Option<&'a str>,
+    role: Option<&'a str>,
+    push: bool,
+    error: Option<&'static str>,
+}
+
 impl EngineKvMetadata {
     fn take(report: &mut HashMap<String, String>) -> Self {
         let mut take = |key: &str| kv_transfer_value(report.remove(key));
@@ -397,23 +479,35 @@ impl EngineKvMetadata {
         }
     }
 
-    fn fills_a_field_of(&self, spec: &WorkerSpec) -> bool {
-        (self.connector.is_some() && spec.kv_connector.is_none())
-            || (self.role.is_some() && spec.kv_role.is_none())
-    }
-
-    fn fill_fields(
-        &self,
-        mut builder: BasicWorkerBuilder,
-        spec: &WorkerSpec,
-    ) -> BasicWorkerBuilder {
-        if let (Some(connector), None) = (&self.connector, &spec.kv_connector) {
-            builder = builder.kv_connector(connector);
+    fn reconcile(&self, metadata: &WorkerMetadata) -> KvRefresh<'_> {
+        let spec = &metadata.spec;
+        let current = spec.kv_connector.as_deref();
+        let reported = self.connector.as_deref();
+        let push = current == Some(NIXL_PUSH_CONNECTOR) || reported == Some(NIXL_PUSH_CONNECTOR);
+        let replace = |key: &str, field: Option<&str>| {
+            field.is_none()
+                || (push && metadata.discovered_labels.get(key).map(String::as_str) == field)
+        };
+        let connector =
+            reported.filter(|&name| Some(name) != current && replace("kv_connector", current));
+        let role = self.role.as_deref().filter(|&name| {
+            Some(name) != spec.kv_role.as_deref() && replace("kv_role", spec.kv_role.as_deref())
+        });
+        let error = NixlPushEndpoint::check_report(
+            spec.worker_type,
+            spec.connection_mode,
+            connector.or(current),
+            reported,
+            self.role.as_deref(),
+            self.engine_id.as_deref(),
+        )
+        .err();
+        KvRefresh {
+            connector,
+            role,
+            push,
+            error,
         }
-        if let (Some(role), None) = (&self.role, &spec.kv_role) {
-            builder = builder.kv_role(role);
-        }
-        builder
     }
 
     fn apply_engine_id(&self, worker: &Arc<dyn Worker>) {

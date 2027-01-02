@@ -138,6 +138,33 @@ fn a_probe_that_moves_the_object_answers_moved_and_tells_the_row() {
 }
 
 #[test]
+fn a_nixl_push_metadata_hold_is_replicated_only_under_the_current_term() {
+    let replica = Replica::new(1, true).expect("a laid worker");
+    let adapter = replica.adapter();
+    adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending);
+    replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
+    let expired = HealthAdapter::new(
+        Arc::clone(&replica.objects),
+        Arc::clone(&replica.store),
+        TurningLead::after(2),
+        1,
+    );
+    assert_eq!(
+        expired.hold_for_kv_refresh(&replica.id, replica.revision),
+        Some(ProbeAnswer::Stale)
+    );
+    replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
+    assert_eq!(
+        adapter.hold_for_kv_refresh(&replica.id, replica.revision),
+        Some(ProbeAnswer::Moved {
+            old: ObjectStatus::Ready,
+            new: ObjectStatus::NotReady
+        }),
+    );
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+}
+
+#[test]
 fn a_probe_short_of_its_threshold_answers_the_status_that_stands() {
     let replica = Replica::new(2, true).expect("a laid worker");
     let adapter = replica.adapter();

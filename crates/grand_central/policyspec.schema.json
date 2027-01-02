@@ -2293,20 +2293,20 @@
       "additionalProperties": false
     },
     "Pairing": {
-      "description": "How strictly a prefill pairs with a decode on their KV-transfer\ndescriptor. A descriptor component an engine does not report is unknown.\nA prepared-input contract is no such component and is judged in every\nmode: two workers pair only where both state the same contract or\nneither states one, under `off` too.",
+      "description": "How strictly a prefill pairs with a decode on their KV-transfer descriptor.\nIn every mode, both workers must state the same prepared-input contract\nor neither may state one. A vLLM NIXL Push worker requires another Push\nworker with the same tensor-parallel width, even with a shared protocol.",
       "oneOf": [
         {
-          "description": "Compare nothing of the KV handoff, as if no worker reported any of\nit. Two workers still do not pair where they state different\nprepared-input contracts, or where one alone states a contract.",
+          "description": "Skip optional checks. Wire, prepared-input and NIXL Push requirements still apply.",
           "type": "string",
           "const": "off"
         },
         {
-          "description": "A known difference in runtime, transport or KV layout refuses the\npair; unknown components pair with anything.",
+          "description": "Reject known runtime or pairing protocol differences. Unless both workers\nstate the same protocol, also reject known transport or KV layout differences.",
           "type": "string",
           "const": "lenient"
         },
         {
-          "description": "Runtime, transport and KV layout are known on both sides and agree,\nand reported engine versions match.",
+          "description": "Require matching known runtimes and matching protocols if either worker\nstates one. A shared protocol skips the remaining checks. Otherwise require\nmatching known transports and agreement on every KV layout fact reported\nby either worker. Compare versions only when both workers report one.",
           "type": "string",
           "const": "strict"
         }

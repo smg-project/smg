@@ -109,7 +109,9 @@ impl Replica {
     fn over_store(store: Arc<MemoryStore>, engine: ScriptedAnswers) -> Result<Self, ElectError> {
         let engine = Arc::new(engine);
         let connector = Arc::new(
-            ScriptedConnector::default().with_engine(RuntimeType::default(), Arc::clone(&engine)),
+            ScriptedConnector::default()
+                .with_engine(RuntimeType::default(), Arc::clone(&engine))
+                .with_engine(RuntimeType::Vllm, Arc::clone(&engine)),
         );
         let dials: Arc<dyn EngineConnector> = connector.clone();
         let workers = Arc::new(WorkerObjects::with_connector(
@@ -626,6 +628,90 @@ fn kv_worker(key: &str, engine_id: &str) -> WorkerFacts {
     let owned = |(name, value): (&str, &str)| (name.to_owned(), value.to_owned());
     facts.labels = labels.into_iter().map(owned).collect();
     facts
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_replicates_a_nixl_push_hold_without_replacing_the_old_engine_id() {
+    let leader = Replica::new().expect("a leader");
+    let report = [
+        ("kv_connector", "NixlPushConnector"),
+        ("kv_role", "kv_producer"),
+        ("nixl_side_channel_host", "worker"),
+        ("nixl_side_channel_port", "5601"),
+        ("nixl_tp_size", "8"),
+        ("nixl_pp_size", "1"),
+        (ENGINE_ID, "engine-2"),
+    ];
+    let engine = ScriptedAnswers::reporting(Ok(&report));
+    engine.set_health(Ok(says(true)));
+    let mut replica = Replica::over(engine).expect("a replica");
+    let mut facts = kv_worker(A, "engine-1");
+    facts.engine_kind = "vllm".to_owned();
+    facts
+        .labels
+        .insert("kv_connector".into(), "NixlConnector".into());
+    let switched = leader.register(facts);
+    let push = |key| {
+        let mut facts = kv_worker(key, "engine-1");
+        facts.engine_kind = "vllm".to_owned();
+        facts.labels.extend(
+            report
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        facts.labels.insert(ENGINE_ID.into(), "engine-1".into());
+        facts
+            .labels
+            .insert("nixl_side_channel_port".into(), "5600".into());
+        facts
+    };
+    let provider = Registrant::provider("cluster", B).expect("provider");
+    let managed = leader
+        .workers
+        .holder()
+        .upsert(&leader.store, push(B), provider)
+        .expect("provider row")
+        .id();
+    let pinned = leader.register(push(C));
+    let start = clock();
+    assert!(replica.restored_from(&leader, |_| start));
+    replica.lead().expect("a term");
+    time::sleep(INTERVAL + INTERVAL / 2).await;
+    for row in [switched, managed] {
+        assert_eq!(replica.status(row), Some(WorkerStatus::NotReady));
+        let (_, worker) = replica.object(row).expect("worker still registered");
+        assert_eq!(worker.status(), ObjectStatus::NotReady);
+        assert_eq!(worker.kv_engine_id().as_deref(), Some("engine-1"));
+    }
+    assert_eq!(replica.status(pinned), Some(WorkerStatus::Ready));
+    let (_, worker) = replica.object(pinned).expect("operator-pinned worker");
+    assert_eq!(worker.kv_engine_id().as_deref(), Some("engine-2"));
+    assert_eq!(
+        worker.metadata().spec.labels["nixl_side_channel_port"],
+        "5600"
+    );
+    // A checkpoint carries the real held status but no local reason for it. The next leader
+    // reaches each engine, yet server info is unavailable.
+    let checkpoint = replica.workers.holder().checkpoint(&replica.store);
+    assert!(replica.stopped().await);
+    let engine = ScriptedAnswers::reporting(Err(tonic::Code::Unavailable));
+    engine.set_health(Ok(says(true)));
+    let mut next = Replica::over(engine).expect("second replica");
+    assert!(next.workers.holder().restore_from(&next.store, checkpoint));
+    next.lead().expect("another term");
+    time::sleep(INTERVAL + INTERVAL / 2).await;
+    assert!(next.counted(WorkerType::Prefill)[1] >= 3);
+    for row in [switched, managed] {
+        assert_eq!(next.status(row), Some(WorkerStatus::NotReady));
+        let (_, worker) = next.object(row).expect("held worker");
+        assert!(!worker.is_available());
+        assert_eq!(worker.kv_engine_id().as_deref(), Some("engine-1"));
+    }
+    assert_eq!(next.status(pinned), Some(WorkerStatus::NotReady));
+    let (_, held) = next.object(pinned).expect("pinned worker stays registered");
+    assert!(!held.is_available());
+    assert_eq!(held.kv_engine_id().as_deref(), Some("engine-2"));
+    assert!(next.stopped().await);
 }
 
 #[tokio::test(start_paused = true)]

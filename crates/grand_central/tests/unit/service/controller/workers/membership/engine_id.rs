@@ -46,6 +46,46 @@ fn built_with(door: &MembershipCalls, row: &WorkerRow) -> Option<String> {
 }
 
 #[test]
+fn nixl_push_upsert_rechecks_a_changed_grpc_transfer_width() {
+    let (store, door) = door();
+    let register = |tp: &str| {
+        let mut spec = spec(URL);
+        spec.role = proto::Role::Decode as i32;
+        spec.runtime = "vllm".to_owned();
+        for (key, value) in [
+            ("kv_connector", "NixlPushConnector"),
+            ("kv_role", "kv_consumer"),
+            ("nixl_side_channel_host", "d"),
+            ("nixl_side_channel_port", "5600"),
+            ("nixl_tp_size", tp),
+            ("nixl_pp_size", "1"),
+        ] {
+            spec.labels.insert(key.to_owned(), value.to_owned());
+        }
+        let event = door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Upsert))
+            .expect("registered");
+        row_of(&event)
+    };
+    register("8");
+    let row = engine_reports(&store, &door, URL, "engine-1", TERM);
+    let published = moved_alone(&door, row.id, ObjectStatus::Ready)(&store);
+    assert_eq!(
+        published.moved(),
+        Some((WorkerStatus::Pending, WorkerStatus::Ready))
+    );
+    let same = register("8");
+    assert_eq!(same.id, row.id.0);
+    assert_eq!(same.labels[LABEL], "engine-1");
+    assert_eq!(same.status, proto::WorkerStatus::Ready as i32);
+
+    let changed = register("1");
+    assert_ne!(changed.id, row.id.0);
+    assert!(!changed.labels.contains_key(LABEL));
+    assert_eq!(changed.status, proto::WorkerStatus::Pending as i32);
+}
+
+#[test]
 fn a_registration_call_stated_again_silent_of_the_engine_id_answers_the_row_unmoved() {
     let (store, door) = door();
     let gold = || ask(tiered(spec(URL), "gold"), Mode::Upsert);

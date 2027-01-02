@@ -86,6 +86,288 @@ async fn a_hanging_engine_id_read_expires_and_keeps_the_previous_id() {
     hold.abort();
 }
 
+#[test]
+fn nixl_push_mesh_import_waits_for_the_owner_on_a_port_change() {
+    use crate::test_support::labels_of;
+
+    let url = "grpc://remote:1";
+    let labels = labels_of(&[
+        ("nixl_side_channel_host", "remote"),
+        ("nixl_side_channel_port", "5600"),
+        ("nixl_tp_size", "8"),
+        ("nixl_pp_size", "1"),
+    ]);
+    let owner = BasicWorkerBuilder::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .worker_type(WorkerType::Prefill)
+        .kv_connector("NixlPushConnector")
+        .kv_engine_id("old")
+        .kv_role("kv_producer")
+        .labels(labels.clone())
+        .build();
+    let registry = WorkerRegistry::new();
+    let mut publication = crate::registry::RemoteWorkerState {
+        worker_id: "peer-p".into(),
+        model_id: "m".into(),
+        url: url.into(),
+        health: false,
+        version: 1,
+        spec: serde_json::to_vec(&owner.metadata().spec).unwrap(),
+    };
+    let legacy = labels_of(&[
+        ("data_parallel_size", "1"),
+        ("kv_connector", "NixlPushConnector"),
+        ("kv_role", "kv_producer"),
+        ("kv_engine_id", "old"),
+    ]);
+    let pinned = WorkerRegistry::new();
+    let mut explicit = publication.clone();
+    explicit.spec = crate::registry::RemoteWorkerState::encode_spec(&owner).unwrap();
+    let old_reader: WorkerSpec = serde_json::from_slice(&explicit.spec).unwrap();
+    assert_eq!(old_reader.labels, labels);
+    pinned.on_remote_worker_state(&explicit);
+    let restored = pinned.get_by_url(url).unwrap();
+    NixlPushEndpoint::check_recovery(restored.metadata(), &legacy).unwrap();
+
+    registry.on_remote_worker_state(&publication);
+    let id = registry.get_id_by_url(url).unwrap();
+    let imported = registry.get(&id).unwrap();
+    assert_eq!(imported.status(), WorkerStatus::NotReady);
+    assert!(NixlPushEndpoint::check_recovery(imported.metadata(), &legacy).is_err());
+    let mut report = labels;
+    report.extend(labels_of(&[
+        ("kv_connector", "NixlPushConnector"),
+        ("kv_role", "kv_producer"),
+        ("kv_engine_id", "new"),
+    ]));
+    NixlPushEndpoint::check_recovery(imported.metadata(), &report).unwrap();
+    report.insert("nixl_side_channel_port".into(), "5601".into());
+    assert_eq!(
+        NixlPushEndpoint::check_recovery(imported.metadata(), &report),
+        Err("nixl_side_channel_port")
+    );
+    imported.set_kv_engine_id_confirmed(false);
+    registry
+        .hold_for_kv_refresh(&id, imported.revision())
+        .unwrap();
+    publication.health = true;
+    registry.on_remote_worker_state(&publication);
+    assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::NotReady);
+
+    let mut updated = (*owner.metadata().spec).clone();
+    updated
+        .labels
+        .insert("nixl_side_channel_port".into(), "5601".into());
+    updated.kv_engine_id = Some("new".into());
+    publication.version += 1;
+    publication.spec = serde_json::to_vec(&updated).unwrap();
+    registry.on_remote_worker_state(&publication);
+    let fresh = registry.get(&id).unwrap();
+    NixlPushEndpoint::check_recovery(fresh.metadata(), &report).unwrap();
+    for _ in 0..fresh.metadata().health_config.success_threshold {
+        registry.probe_outcome(&id, true, fresh.revision(), fresh.status());
+    }
+    assert_eq!(fresh.status(), WorkerStatus::Ready);
+    assert_eq!(fresh.kv_engine_id().as_deref(), Some("new"));
+
+    registry.hold_for_kv_refresh(&id, fresh.revision()).unwrap();
+    registry.on_remote_worker_state(&publication);
+    assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::NotReady);
+    updated.health.disable_health_check = Some(true);
+    updated
+        .labels
+        .insert("nixl_side_channel_port".into(), "5602".into());
+    publication.version += 1;
+    publication.spec = serde_json::to_vec(&updated).unwrap();
+    registry.on_remote_worker_state(&publication);
+    let unprobed = registry.get(&id).unwrap();
+    assert!(unprobed.metadata().health_config.disable_health_check);
+    assert_eq!(
+        unprobed.metadata().spec.labels["nixl_side_channel_port"],
+        "5602"
+    );
+    assert_eq!(unprobed.status(), WorkerStatus::Ready);
+}
+
+#[test]
+fn nixl_push_provider_accepts_a_compatible_role_on_recovery() {
+    use crate::test_support::labels_of;
+
+    for (kind, pinned, wrong) in [
+        (WorkerType::Decode, "kv_consumer", "kv_producer"),
+        (WorkerType::Prefill, "kv_producer", "kv_consumer"),
+    ] {
+        let worker = BasicWorkerBuilder::new("grpc://w:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .worker_type(kind)
+            .kv_connector("NixlPushConnector")
+            .kv_role(pinned)
+            .provider_managed_kv(true)
+            .build();
+        let mut report = labels_of(&[
+            ("kv_connector", "NixlPushConnector"),
+            ("kv_role", "kv_both"),
+            ("kv_engine_id", "live"),
+        ]);
+        NixlPushEndpoint::check_recovery(worker.metadata(), &report).unwrap();
+        report.insert("kv_role".into(), wrong.into());
+        assert!(NixlPushEndpoint::check_recovery(worker.metadata(), &report).is_err());
+    }
+}
+
+#[test]
+fn nixl_push_recovery_compares_the_normalized_dp_width() {
+    use crate::test_support::labels_of;
+
+    let labels = labels_of(&[("dp_size", "1")]);
+    let worker = BasicWorkerBuilder::new("grpc://d:1")
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .worker_type(WorkerType::Decode)
+        .kv_connector("NixlPushConnector")
+        .kv_role("kv_consumer")
+        .labels(labels.clone())
+        .discovered_labels(labels)
+        .build();
+    let mut report = labels_of(&[
+        ("kv_connector", "NixlPushConnector"),
+        ("kv_role", "kv_consumer"),
+        ("kv_engine_id", "new"),
+        ("data_parallel_size", "1"),
+    ]);
+    NixlPushEndpoint::check_recovery(worker.metadata(), &report).unwrap();
+    report.insert("data_parallel_size".into(), "2".into());
+    assert!(NixlPushEndpoint::check_recovery(worker.metadata(), &report).is_err());
+    report.insert("dp_size".into(), "1".into());
+    NixlPushEndpoint::check_recovery(worker.metadata(), &report).unwrap();
+}
+
+#[tokio::test]
+async fn a_recovery_probe_holds_a_nixl_push_switch_for_the_full_report() {
+    use crate::test_support::labels_of;
+
+    for (field, change, pinned) in [
+        ("kv_connector", Some("NixlPushConnector"), false),
+        ("kv_role", Some("kv_both"), false),
+        ("nixl_side_channel_host", Some("replacement"), false),
+        ("nixl_side_channel_port", Some("5601"), false),
+        ("nixl_tp_size", Some("8"), false),
+        ("nixl_pp_size", Some("2"), false),
+        ("dp_size", Some("2"), false),
+        ("nixl_side_channel_port", None, false),
+        ("nixl_side_channel_port", Some("5601"), true),
+        ("nixl_tp_size", None, true),
+    ] {
+        let connector = if field == "kv_connector" {
+            "NixlConnector"
+        } else {
+            "NixlPushConnector"
+        };
+        let labels = labels_of(&[
+            ("nixl_side_channel_host", "d"),
+            ("nixl_side_channel_port", "5600"),
+            ("nixl_tp_size", "1"),
+            ("nixl_pp_size", "1"),
+        ]);
+        let mut discovered = labels.clone();
+        discovered.insert("kv_role".into(), "kv_consumer".into());
+        let mut fresh = discovered.clone();
+        if pinned {
+            discovered.remove(field);
+        }
+        fresh.insert("kv_connector".into(), connector.into());
+        let same_id = pinned && field == "nixl_tp_size";
+        let engine_id = if same_id { "old" } else { "new" };
+        fresh.insert("kv_engine_id".into(), engine_id.into());
+        if let Some(value) = change {
+            fresh.insert(field.into(), value.into());
+        } else {
+            fresh.remove(field);
+        }
+        let connection = GatedProbeConnection::new(true, None, None);
+        let mut report = Some(fresh);
+        let initial_status = match field {
+            "kv_role" => WorkerStatus::Pending,
+            "nixl_side_channel_host" => WorkerStatus::Ready,
+            _ => WorkerStatus::NotReady,
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://d:1")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .worker_type(WorkerType::Decode)
+                .kv_connector(connector)
+                .kv_role("kv_consumer")
+                .kv_engine_id("old")
+                .labels(labels)
+                .discovered_labels(discovered)
+                .engine_connection(connection.clone())
+                .engine_connector(Arc::new(GatedProbeConnector(connection.clone())))
+                .health_config(HealthCheckConfig {
+                    success_threshold: 1,
+                    ..HealthCheckConfig::default()
+                })
+                .status(initial_status)
+                .build(),
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        let id = registry.register(Arc::clone(&worker)).unwrap();
+        // A sink that only handles ordinary probes leaves the hold to the local registry.
+        let legacy = RecordingSink::answering(ProbeAnswer::Stale);
+        let sink: &dyn HealthSink = if pinned { registry.as_ref() } else { &legacy };
+        // For explicit coordinates, fail the first read, then recover. For discovered
+        // coordinates, fail the read after the change has already been detected.
+        for attempt in 0..2 {
+            if attempt == usize::from(pinned) {
+                *connection.0.server_report.lock() = report.take();
+            }
+            let queue = RecordedQueue::default();
+            let now = tokio::time::Instant::now();
+            let mut probes = ProbeFutures::new();
+            queue_due_probes(
+                &registry,
+                None,
+                &test_config(),
+                &mut DeadlineSchedule::from([(id.clone(), now)]),
+                &mut HashSet::new(),
+                &mut probes,
+                now,
+            );
+            let completion = probes.next().await.expect("recovery probe");
+            assert!(completion.probe_result.is_ok());
+            let answer =
+                apply_probe_completion(&registry, sink, completion, None, Some(&queue)).await;
+            if same_id && attempt == 1 {
+                assert!(worker.is_available(), "{field}");
+                assert!(worker.kv_engine_id_confirmed());
+                break;
+            }
+            if initial_status == WorkerStatus::Ready && attempt == 0 {
+                assert_eq!(
+                    answer,
+                    ProbeAnswer::Moved {
+                        old: WorkerStatus::Ready,
+                        new: WorkerStatus::NotReady
+                    }
+                );
+            } else {
+                assert_eq!(answer, ProbeAnswer::Stood(worker.status()), "{field}");
+            }
+            assert!(queue.get_status(worker.url()).is_some(), "{field}");
+            if pinned && attempt == 1 {
+                assert_eq!(worker.kv_engine_id().as_deref(), Some("new"));
+                assert_eq!(worker.metadata().spec.kv_engine_id.as_deref(), Some("old"));
+            } else {
+                assert_eq!(worker.kv_engine_id().as_deref(), Some("old"), "{field}");
+                assert!(!worker.kv_engine_id_confirmed(), "{field}");
+            }
+            assert!(!worker.is_available(), "{field}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_engine_id_read_connects_through_the_workers_connector() {
     let connector = Arc::new(CountingConnector::default());
@@ -297,6 +579,7 @@ fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompleti
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(worker).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
+        needs_kv_refresh: false,
     }
 }
 
@@ -655,6 +938,7 @@ async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revi
         }),
         probe_contact: None,
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
 
     for _ in 1..10 {
@@ -2936,6 +3220,7 @@ async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_
         }),
         probe_contact: None,
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
 
     for probe in 1..10 {
@@ -2978,6 +3263,7 @@ async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
         }),
         probe_contact: None,
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
 
     let replacement = make_worker("http://w:1", 1, 1);
@@ -8967,6 +9253,7 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
         }),
         probe_contact: None,
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
     let answer = apply_probe_completion(&registry, &sink, completion, None, None).await;
     assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::NotReady));
@@ -10494,6 +10781,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
 
     let replacement = make_worker("http://w-stale-probe-order:1", 1, 1);
@@ -10553,6 +10841,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&old).map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
     assert_eq!(
         apply_probe_completion(&registry, &*registry, stale_while_unreachable, None, None).await,
@@ -10572,6 +10861,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         probe_contact: liveness::contact_failure_seq(&replacement)
             .map(|seq| (seq, liveness::now_ms())),
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
     assert_ne!(
         apply_probe_completion(&registry, &*registry, live_probe, None, None).await,
@@ -10735,6 +11025,7 @@ async fn passing_probe_does_not_erase_disconnect_queued_after_probe_succeeded() 
         probe_result: Ok(()),
         probe_contact: liveness::contact_failure_seq(&worker).map(|seq| (seq, 1)),
         http2_downgraded: false,
+        needs_kv_refresh: false,
     };
     let answer4 = apply_probe_completion(&registry, &*registry, delayed_probe, None, None).await;
     assert_ne!(answer4, ProbeAnswer::Stale);
@@ -11458,6 +11749,7 @@ struct GatedProbeState {
     health_calls: AtomicUsize,
     health_gate: Option<Arc<ProbeBarrier>>,
     kv_id_gate: Option<Arc<ProbeBarrier>>,
+    server_report: parking_lot::Mutex<Option<HashMap<String, String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -11474,6 +11766,7 @@ impl GatedProbeConnection {
             health_calls: AtomicUsize::new(0),
             health_gate,
             kv_id_gate,
+            server_report: parking_lot::Mutex::default(),
         }))
     }
 
@@ -11533,7 +11826,11 @@ impl EngineConnection for GatedProbeConnection {
     }
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-        Err(tonic::Status::unimplemented("unused"))
+        self.0
+            .server_report
+            .lock()
+            .take()
+            .ok_or_else(|| tonic::Status::unavailable("no report"))
     }
 
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {

@@ -98,6 +98,10 @@ pub const MOONCAKE_CONNECTOR: &str = "MooncakeConnector";
 
 /// The NIXL KV connector's name.
 pub const NIXL_CONNECTOR: &str = "NixlConnector";
+/// vLLM's explicit name for the READ connector.
+pub const NIXL_PULL_CONNECTOR: &str = "NixlPullConnector";
+/// vLLM's WRITE connector requires both requests in flight at once.
+pub const NIXL_PUSH_CONNECTOR: &str = "NixlPushConnector";
 
 /// The MoRI-IO KV connector's name.
 pub const MORIIO_CONNECTOR: &str = "MoRIIOConnector";

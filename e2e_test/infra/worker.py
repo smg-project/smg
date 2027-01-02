@@ -198,7 +198,7 @@ class Worker:
     extra_engine_args: list[str] | None = None
     # Overrides the model spec's tp, so a PD pair can run asymmetric pools.
     tp: int | None = None
-    # KV transfer backend for this PD worker ("nixl", "mooncake" or "moriio");
+    # KV transfer backend for this PD worker ("nixl", "nixl-push", "mooncake" or "moriio");
     # None takes the lane's default, so one fleet can mix transports.
     kv_backend: str | None = None
     # Environment for the engine process on top of the infra's own settings
@@ -239,6 +239,7 @@ class Worker:
     # Last native model answer during this wait, for identity failure diagnostics.
     _last_trt_model_identity: tuple[str, str] | None = field(default=None, repr=False)
     _moriio_ports: list[int] = field(default_factory=list, repr=False)
+    _nixl_push_endpoint: tuple[str, str] | None = field(default=None, init=False, repr=False)
 
     @property
     def base_url(self) -> str:
@@ -484,6 +485,7 @@ class Worker:
         if self.nixl_port is not None:
             release_port(self.nixl_port)
             self.nixl_port = None
+            self._nixl_push_endpoint = None
         if self.dist_init_port is not None:
             release_port(self.dist_init_port)
             self.dist_init_port = None
@@ -760,6 +762,14 @@ class Worker:
                     "kv_role": kv_role,
                     "kv_connector_extra_config": self._moriio_extra_config(tp_size),
                 }
+            elif backend == "nixl-push":
+                config = {
+                    "kv_connector": "NixlPushConnector",
+                    "kv_load_failure_policy": "fail",
+                    "engine_id": f"push-{self.port}",
+                    "kv_role": kv_role,
+                    "kv_connector_extra_config": {"engine_ttl": 3},
+                }
             else:
                 config = {
                     "kv_connector": "NixlConnector",
@@ -801,6 +811,25 @@ class Worker:
             "notify_port": str(self.moriio_notify_port),
             "read_mode": vllm_moriio_mode() == "read",
             "backend": vllm_moriio_backend(),
+        }
+
+    def nixl_push_registration(self) -> dict:
+        """Supply the same side channel over HTTP that GetServerInfo reports over gRPC."""
+        if self._nixl_push_endpoint is None:
+            raise RuntimeError("NIXL Push worker has no launch endpoint")
+        host, port = self._nixl_push_endpoint
+        return {
+            "runtime_type": "vllm",
+            "connection_mode": "http",
+            "kv_connector": "NixlPushConnector",
+            "kv_role": "kv_producer" if self.worker_type == WorkerType.PREFILL else "kv_consumer",
+            "kv_engine_id": f"push-{self.port}",
+            "labels": {
+                "nixl_side_channel_host": host,
+                "nixl_side_channel_port": port,
+                "nixl_tp_size": str(self.tp or get_model_spec(self.model_id).get("tp", 1)),
+                "nixl_pp_size": "1",
+            },
         }
 
     def moriio_registration(self) -> dict:
@@ -1160,10 +1189,10 @@ class Worker:
             env.setdefault("no_proxy", "*")
 
         effective_env = {**env, **(self.extra_env or {})}
-        if (
-            self.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
-            and self.effective_kv_backend() == "nixl"
-        ):
+        if self.worker_type in (
+            WorkerType.PREFILL,
+            WorkerType.DECODE,
+        ) and self.effective_kv_backend() in ("nixl", "nixl-push"):
             # Single-node NVIDIA NIXL transfers KV over CUDA IPC/NVLink and
             # metadata/handshake over shm/self/tcp. Exclude InfiniBand verbs
             # unless UCX_TLS or E2E_PD_REQUIRE_RDMA explicitly enables RDMA,
@@ -1216,6 +1245,9 @@ class Worker:
             else:
                 self.nixl_port = get_engine_port()
                 env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(self.nixl_port)
+                if backend == "nixl-push":
+                    env["VLLM_NIXL_SIDE_CHANNEL_HOST"] = "127.0.0.1"
+                    env["VLLM_LOGGING_LEVEL"] = "DEBUG"
                 # Single-host NIXL moves KV over CUDA IPC, and UCX caches the
                 # imported handles on the reader. A decode worker then keeps a
                 # dead prefill's whole KV region mapped (54 GiB stayed
@@ -1251,6 +1283,11 @@ class Worker:
         if self.extra_env:
             env.update(self.extra_env)
         apply_gptoss_environment(self.engine, self.model_id, env, self.extra_env)
+        if self.nixl_port is not None and self.effective_kv_backend() == "nixl-push":
+            self._nixl_push_endpoint = (
+                env["VLLM_NIXL_SIDE_CHANNEL_HOST"],
+                env["VLLM_NIXL_SIDE_CHANNEL_PORT"],
+            )
         return env
 
     def read_log(self) -> str:

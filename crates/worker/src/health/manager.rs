@@ -40,10 +40,11 @@ use crate::{
     identity::{
         basic::{
             is_tls_policy_current, try_http_client, ConnectionMode, RuntimeType, Worker,
-            WorkerType, WorkerTypeExt, GRPC_CONNECT_FAILED,
+            WorkerType, WorkerTypeExt, GRPC_CONNECT_FAILED, NIXL_PUSH_CONNECTOR,
         },
         endpoint::{grpc_base_url, Endpoint},
         error::{WorkerError, WorkerResult},
+        metadata::NixlPushEndpoint,
     },
     jobs::{WorkerJobAsker, WorkerJobs},
     labels::{shadow_set, DISCOVERY_PROVIDER_LABEL},
@@ -410,6 +411,7 @@ struct ProbeCompletion {
     probe_result: WorkerResult<()>,
     probe_contact: Option<(u64, u64)>,
     http2_downgraded: bool,
+    needs_kv_refresh: bool,
 }
 
 struct LivenessProbeGate {
@@ -1558,11 +1560,15 @@ fn queue_due_probes_with_gates<G: Generation>(
                     liveness::contact_failure_seq(&worker).map(|seq| (seq, contact_ms))
                 })
                 .flatten();
-            if probe_result.is_ok() && engine_id_may_be_stale(launched_status, worker.as_ref()) {
+            let needs_kv_refresh = if probe_result.is_ok()
+                && engine_id_may_be_stale(launched_status, worker.as_ref())
+            {
                 let timeout =
                     Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
-                refresh_kv_engine_id_after_recovery(&worker, timeout).await;
-            }
+                refresh_kv_engine_id_after_recovery(&worker, timeout).await
+            } else {
+                false
+            };
             let http2_downgraded = match (probe_result.is_ok(), http2_sink) {
                 (true, Some(sink)) => match sink.http2_probe_client(&worker_id) {
                     Some(client) => !http2_health_reachable(worker.as_ref(), &client).await,
@@ -1579,6 +1585,7 @@ fn queue_due_probes_with_gates<G: Generation>(
                 probe_result,
                 probe_contact,
                 http2_downgraded,
+                needs_kv_refresh,
             }
         }));
     }
@@ -1602,6 +1609,7 @@ async fn apply_probe_completion<G: Generation>(
         probe_result,
         probe_contact,
         http2_downgraded,
+        needs_kv_refresh,
     } = completion;
 
     let probe_ok = match probe_result {
@@ -1644,6 +1652,29 @@ async fn apply_probe_completion<G: Generation>(
             );
             return ProbeAnswer::Stale;
         }
+    }
+
+    // A mesh peer can act on Ready before an asynchronous label refresh completes.
+    let publish_id = probe_ok
+        && refresh_queue.is_some()
+        && sink.publishes_kv_id_in_spec()
+        && worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR)
+        && !worker.metadata().provider_managed_kv
+        && worker.kv_engine_id() != worker.metadata().spec.kv_engine_id
+        && labels_follow_the_engine(registry, &worker_id, &worker);
+    if needs_kv_refresh || publish_id {
+        let answer = sink
+            .hold_for_kv_refresh(&worker_id, expected_revision)
+            .unwrap_or_else(|| hold_local_for_kv_refresh(registry, &worker_id, expected_revision));
+        if answer == ProbeAnswer::Stale {
+            return answer;
+        }
+        if let Some(queue) =
+            refresh_queue.filter(|_| labels_follow_the_engine(registry, &worker_id, &worker))
+        {
+            submit_label_refresh(&worker, queue).await;
+        }
+        return answer;
     }
 
     // The single pending worker stays out of placement until the same connected link has a worker
@@ -1690,8 +1721,8 @@ async fn apply_probe_completion<G: Generation>(
                 submit_label_refresh(&worker, jq).await;
             }
         }
-    } else if http2_downgraded
-        && answer == ProbeAnswer::Stood(WorkerStatus::Ready)
+    } else if ((http2_downgraded && answer == ProbeAnswer::Stood(WorkerStatus::Ready))
+        || (probe_ok && worker.metadata().nixl_push.is_err()))
         && labels_follow_the_engine(registry, &worker_id, &worker)
     {
         if let Some(jq) = refresh_queue {
@@ -1948,17 +1979,28 @@ fn apply_connect_signal<G: Generation>(
 }
 
 fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) -> bool {
+    // A Push engine can restart at the same URL between two successful
+    // probes. Revalidate its write destination even if it never lost Ready.
+    let spec = &worker.metadata().spec;
+    let push = spec.connection_mode == ConnectionMode::Grpc
+        && spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR);
     match launched_status {
         WorkerStatus::Failed | WorkerStatus::NotReady => true,
-        WorkerStatus::Pending => worker.kv_engine_id().is_none(),
-        WorkerStatus::Ready => !worker.kv_engine_id_confirmed(),
+        WorkerStatus::Pending => push || worker.kv_engine_id().is_none(),
+        WorkerStatus::Ready => push || !worker.kv_engine_id_confirmed(),
         WorkerStatus::Draining => false,
     }
 }
 
+#[derive(Debug)]
+enum RecoveredKv {
+    Id(Option<String>),
+    Refresh,
+}
+
 /// A server-info failure is an error here, so the caller tells a read that did not complete (retry
 /// later) from an engine that reports no id.
-async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String> {
+async fn read_kv_engine_id(worker: &dyn Worker) -> Result<RecoveredKv, String> {
     let policy_current = || {
         is_tls_policy_current(worker)
             .then_some(())
@@ -1978,9 +2020,33 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
     };
     let connection = connected.map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
     policy_current()?;
+    let spec = &worker.metadata().spec;
+    if spec.runtime_type == RuntimeType::Vllm {
+        let mut labels = connection
+            .server_labels()
+            .await
+            .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))?;
+        if let Err(reason) = NixlPushEndpoint::check_recovery(worker.metadata(), &labels) {
+            if !worker
+                .runtime_state()
+                .is_some_and(|state| state.kv_refresh_pending())
+            {
+                warn!(
+                    worker_url = %worker.redacted_url(),
+                    reason,
+                    "Worker KV report differs from its registration. Waiting for a metadata refresh"
+                );
+            }
+            return Ok(RecoveredKv::Refresh);
+        }
+        return Ok(RecoveredKv::Id(
+            labels.remove("kv_engine_id").filter(|id| !id.is_empty()),
+        ));
+    }
     connection
         .kv_engine_id()
         .await
+        .map(RecoveredKv::Id)
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
 }
 
@@ -1988,23 +2054,30 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
 /// engine that reports no id, `Err` a read that did not complete.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn read_kv_engine_id_for_test(worker: &dyn Worker) -> Result<Option<String>, String> {
-    read_kv_engine_id(worker).await
+    match read_kv_engine_id(worker).await? {
+        RecoveredKv::Id(id) => Ok(id),
+        RecoveredKv::Refresh => Err("KV metadata changed during recovery".to_owned()),
+    }
 }
 
-async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: Duration) {
+/// Returns true when the transfer metadata must be refreshed before the worker rejoins placement.
+async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: Duration) -> bool {
     let spec = &worker.metadata().spec;
     if !matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Decode)
         || *worker.connection_mode() != ConnectionMode::Grpc
         || spec.kv_connector.is_none()
     {
-        return;
+        return false;
     }
     let read = tokio::time::timeout(timeout, read_kv_engine_id(worker.as_ref())).await;
     // A read that did not complete leaves the id unconfirmed, so the next probe retries.
     // A completed read confirms it, whether or not the engine reports an id.
-    worker.set_kv_engine_id_confirmed(false);
+    if !matches!(read, Ok(Ok(RecoveredKv::Id(_)))) {
+        worker.set_kv_engine_id_confirmed(false);
+    }
     match read {
-        Ok(Ok(Some(discovered))) => {
+        Ok(Ok(RecoveredKv::Refresh)) => return true,
+        Ok(Ok(RecoveredKv::Id(Some(discovered)))) => {
             let previous = worker.kv_engine_id();
             if worker.refresh_kv_engine_id(Some(discovered.clone())) {
                 info!(
@@ -2017,7 +2090,7 @@ async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: 
             worker.set_kv_engine_id_confirmed(true);
         }
         // A known id is kept, never cleared.
-        Ok(Ok(None)) => {
+        Ok(Ok(RecoveredKv::Id(None))) => {
             match worker.kv_engine_id() {
                 Some(previous) => warn!(
                     worker_url = %worker.redacted_url(),
@@ -2042,6 +2115,11 @@ async fn refresh_kv_engine_id_after_recovery(worker: &Arc<dyn Worker>, timeout: 
             "Re-reading the KV engine id of a recovered PD worker timed out; keeping the previous one and retrying on the next probe"
         ),
     }
+    !worker.kv_engine_id_confirmed()
+        && (spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR)
+            || worker
+                .runtime_state()
+                .is_some_and(|state| state.kv_refresh_pending()))
 }
 
 fn labels_follow_the_engine<G: Generation>(
@@ -2079,7 +2157,34 @@ fn say_label_refresh(url: &str, handed: Result<bool, String>) {
     }
 }
 
+fn hold_local_for_kv_refresh<G: Generation>(
+    registry: &WorkerRegistry<G>,
+    worker_id: &WorkerId,
+    revision: u64,
+) -> ProbeAnswer {
+    let Some((status, transition)) = registry.apply_if_revision(worker_id, revision, |worker| {
+        if let Some(state) = worker.runtime_state() {
+            state.require_kv_refresh();
+        }
+        let status = worker.status();
+        (
+            status,
+            (status == WorkerStatus::Ready).then_some(WorkerStatus::NotReady),
+        )
+    }) else {
+        return ProbeAnswer::Stale;
+    };
+    match transition {
+        Some((old, new)) => ProbeAnswer::Moved { old, new },
+        None => ProbeAnswer::Stood(status),
+    }
+}
+
 impl<G: Generation> HealthSink for WorkerRegistry<G> {
+    fn publishes_kv_id_in_spec(&self) -> bool {
+        true
+    }
+
     fn probe_outcome(
         &self,
         worker_id: &WorkerId,
@@ -2096,6 +2201,11 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
                         state.total_pending_probes_increment();
                     }
                 }
+                if passed && current_worker.kv_engine_id_confirmed() {
+                    if let Some(state) = state.filter(|state| state.kv_refresh_pending()) {
+                        state.clear_kv_refresh();
+                    }
+                }
                 let health_config = &current_worker.metadata().health_config;
                 let status = state.map_or_else(|| current_worker.status(), WorkerRuntime::status);
                 (
@@ -2110,6 +2220,10 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
             Some((old, new)) => ProbeAnswer::Moved { old, new },
             None => ProbeAnswer::Stood(status),
         }
+    }
+
+    fn hold_for_kv_refresh(&self, worker_id: &WorkerId, revision: u64) -> Option<ProbeAnswer> {
+        Some(hold_local_for_kv_refresh(self, worker_id, revision))
     }
 
     fn connected(

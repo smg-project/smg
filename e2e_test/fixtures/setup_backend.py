@@ -666,31 +666,36 @@ def _start_pd_pool(
     return workers
 
 
-def _moriio_fleet(engine: str, prefill_kv: list[str] | None, decode_kv: list[str] | None) -> bool:
-    """Whether this PD fleet moves its KV over MoRI-IO; a fleet cannot mix it with others."""
+def _pd_kv_backends(
+    engine: str, prefill_kv: list[str] | None, decode_kv: list[str] | None
+) -> set[str]:
+    """Resolve the lane default and reject incompatible pools before starting workers."""
     if engine != Runtime.VLLM.value:
-        return False
+        return set()
     backends = {*(prefill_kv or []), *(decode_kv or [])}
     if prefill_kv is None or decode_kv is None:
         backends.add(vllm_kv_backend())
-    if "moriio" not in backends:
-        return False
-    if backends != {"moriio"}:
+    if "moriio" in backends and len(backends) > 1:
         raise ValueError(f"a MoRI-IO PD fleet cannot mix KV backends: {sorted(backends)}")
-    return True
+    if "nixl-push" in backends and len(backends) > 1:
+        raise ValueError("a NIXL Push test needs Push on both sides")
+    return backends
 
 
-def _register_moriio_workers(gateway: Gateway, prefill_workers: list, decode_workers: list) -> None:
-    """Register MoRI-IO workers through the API, with the fields SMG's handoff reads.
-
-    Registered by URL on the command line, a worker carries no kv_connector, so
-    the HTTP PD router would pass requests through and decode would recompute
-    the prompt.
-    """
+def _register_http_pd_workers(
+    gateway: Gateway, prefill_workers: list, decode_workers: list
+) -> None:
+    """Register the connector and side channels missing from bare HTTP worker URLs."""
     for workers, worker_type in ((prefill_workers, "prefill"), (decode_workers, "decode")):
         for worker in workers:
             ok, detail = gateway.add_worker(
-                worker.base_url, worker_type=worker_type, spec=worker.moriio_registration()
+                worker.base_url,
+                worker_type=worker_type,
+                spec=(
+                    worker.nixl_push_registration()
+                    if worker.effective_kv_backend() == "nixl-push"
+                    else worker.moriio_registration()
+                ),
             )
             if not ok:
                 raise RuntimeError(f"registering {worker_type} {worker.base_url} failed: {detail}")
@@ -748,8 +753,8 @@ def _setup_pd(
                 extra_env=role_env,
             )
         _gateway_readiness_timeout(connection_mode, model_id, gateway_config["timeout"])
-    moriio = _moriio_fleet(engine, prefill_kv, decode_kv)
-    if moriio:
+    backends = _pd_kv_backends(engine, prefill_kv, decode_kv)
+    if "moriio" in backends:
         # SMG speaks the MoRI-IO handoff only on its HTTP PD router (the gRPC
         # one answers 501), so a MoRI-IO lane runs every topology over HTTP.
         connection_mode = ConnectionMode.HTTP
@@ -842,9 +847,9 @@ def _setup_pd(
                 connection_mode, model_id, gateway_config["timeout"]
             ),
         }
-        if moriio:
+        if connection_mode == ConnectionMode.HTTP and backends & {"moriio", "nixl-push"}:
             _start_gateway(gateway, gateway_config, prefill_workers=[], decode_workers=[])
-            _register_moriio_workers(gateway, prefill_workers, decode_workers)
+            _register_http_pd_workers(gateway, prefill_workers, decode_workers)
         else:
             _start_gateway(
                 gateway,

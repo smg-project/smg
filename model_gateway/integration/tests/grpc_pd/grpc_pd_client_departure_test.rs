@@ -220,6 +220,7 @@ impl VllmAnswers for VllmPrefill {
 struct VllmDecode {
     answer: Answer,
     aborts: Aborts,
+    late_headers: bool,
 }
 
 #[expect(
@@ -258,8 +259,16 @@ impl VllmAnswers for VllmDecode {
         _request: Request<proto::GenerateRequest>,
     ) -> Result<Response<VllmGenerateStream>, Status> {
         self.aborts.calls.note();
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         produce_vllm(tx, self.answer, self.aborts.client_left.clone());
+        if self.late_headers {
+            // The Python vLLM servicer can withhold headers until the first token.
+            let first = rx.recv().await;
+            return Ok(Response::new(Box::pin(futures::StreamExt::chain(
+                futures::stream::iter(first),
+                ReceiverStream::new(rx),
+            ))));
+        }
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -275,6 +284,7 @@ impl VllmAnswers for VllmDecode {
 async fn build_pd_router(
     endpoints: &[(u16, WorkerType)],
     runtime: RuntimeType,
+    push: bool,
 ) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
@@ -283,8 +293,23 @@ async fn build_pd_router(
     let workers: Vec<Arc<dyn Worker>> = endpoints
         .iter()
         .map(|&(port, worker_type)| {
-            Arc::new(grpc_worker(port, worker_type, runtime, ModelCard::new(MODEL)).build())
-                as Arc<dyn Worker>
+            let mut worker = grpc_worker(port, worker_type, runtime, ModelCard::new(MODEL));
+            if push {
+                let (host, role) = if worker_type == WorkerType::Prefill {
+                    ("prefill", "kv_producer")
+                } else {
+                    ("decode", "kv_consumer")
+                };
+                worker = worker
+                    .kv_connector("NixlPushConnector")
+                    .kv_role(role)
+                    .kv_engine_id(host)
+                    .label("nixl_side_channel_host", host)
+                    .label("nixl_side_channel_port", "25600")
+                    .label("nixl_tp_size", "1")
+                    .label("nixl_pp_size", "1");
+            }
+            Arc::new(worker.build()) as Arc<dyn Worker>
         })
         .collect();
     build_grpc_router(config, MODEL, workers).await
@@ -309,16 +334,26 @@ async fn parallel_pair(answer: Answer) -> (Box<dyn RouterTrait>, Aborts) {
             (decode_port, WorkerType::Decode),
         ],
         RuntimeType::TokenSpeed,
+        false,
     )
     .await;
     (router, aborts)
 }
 
-async fn sequential_pair(answer: Answer) -> (Box<dyn RouterTrait>, Aborts) {
+async fn vllm_pair(answer: Answer, push: bool) -> (Box<dyn RouterTrait>, Aborts) {
+    vllm_pair_with_headers(answer, push, false).await
+}
+
+async fn vllm_pair_with_headers(
+    answer: Answer,
+    push: bool,
+    late_headers: bool,
+) -> (Box<dyn RouterTrait>, Aborts) {
     let prefill_port = serve_engine(VllmPrefill.into_server()).await;
     let decode = VllmDecode {
         answer,
         aborts: Aborts::default(),
+        late_headers,
     };
     let aborts = decode.aborts.clone();
     let decode_port = serve_engine(decode.into_server()).await;
@@ -328,6 +363,7 @@ async fn sequential_pair(answer: Answer) -> (Box<dyn RouterTrait>, Aborts) {
             (decode_port, WorkerType::Decode),
         ],
         RuntimeType::Vllm,
+        push,
     )
     .await;
     (router, aborts)
@@ -422,7 +458,7 @@ async fn a_parallel_plain_decode_is_aborted_within_the_bound_of_the_clients_leav
 
 #[tokio::test]
 async fn a_sequential_plain_decode_is_aborted_within_the_bound_of_the_clients_leave() {
-    let (router, aborts) = sequential_pair(Answer::WholeAnswerLate).await;
+    let (router, aborts) = vllm_pair(Answer::WholeAnswerLate, false).await;
     let left_at = chat_whose_client_leaves(router.as_ref(), &aborts, false).await;
     assert_aborted_within_the_bound(&aborts, left_at).await;
 }
@@ -436,7 +472,24 @@ async fn a_parallel_streamed_decode_left_before_its_first_token_is_aborted_after
 
 #[tokio::test]
 async fn a_sequential_streamed_decode_left_before_its_first_token_is_aborted_after_that_token() {
-    let (router, aborts) = sequential_pair(Answer::FirstTokenLate).await;
+    let (router, aborts) = vllm_pair(Answer::FirstTokenLate, false).await;
     let left_at = chat_whose_client_leaves(router.as_ref(), &aborts, true).await;
     assert_aborted_after_the_first_token(&aborts, left_at).await;
+}
+
+#[tokio::test]
+async fn nixl_push_client_departure_keeps_decode_alive_before_headers() {
+    let (router, aborts) = vllm_pair_with_headers(Answer::FirstTokenLate, true, true).await;
+    let left = chat_whose_client_leaves(router.as_ref(), &aborts, true).await;
+    assert_aborted_after_the_first_token(&aborts, left).await;
+}
+
+#[tokio::test]
+async fn nixl_push_client_departure_defers_abort_until_handoff_or_the_bound() {
+    let (router, aborts) = vllm_pair(Answer::WholeAnswerLate, true).await;
+    let left = chat_whose_client_leaves(router.as_ref(), &aborts, false).await;
+    assert_aborted_within_the_bound(&aborts, left).await;
+    let (router, aborts) = vllm_pair(Answer::FirstTokenLate, true).await;
+    let left = chat_whose_client_leaves(router.as_ref(), &aborts, true).await;
+    assert_aborted_after_the_first_token(&aborts, left).await;
 }

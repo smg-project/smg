@@ -5,7 +5,7 @@ use axum::response::Response;
 use llm_multimodal::{EncoderInputFormat, Modality};
 use smg_grand_central::engine::MediaCounts;
 use smg_worker::identity::basic::{
-    RuntimeType, Worker, WorkerType, MOONCAKE_CONNECTOR, NIXL_CONNECTOR,
+    RuntimeType, Worker, WorkerType, MOONCAKE_CONNECTOR, NIXL_CONNECTOR, NIXL_PULL_CONNECTOR,
 };
 #[cfg(test)]
 use smg_worker::labels::SUPPORTS_VISION_LABEL;
@@ -107,7 +107,7 @@ pub(crate) fn prefill_returns_media_identity(worker: &dyn Worker) -> bool {
     let spec = &worker.metadata().spec;
     spec.runtime_type == RuntimeType::Vllm
         && match spec.kv_connector.as_deref() {
-            Some(NIXL_CONNECTOR) => true,
+            Some(NIXL_CONNECTOR | NIXL_PULL_CONNECTOR) => true,
             Some(MOONCAKE_CONNECTOR) => mints_kv_engine_id(worker),
             _ => false,
         }

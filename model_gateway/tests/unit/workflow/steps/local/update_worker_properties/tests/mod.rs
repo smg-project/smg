@@ -372,6 +372,327 @@ async fn a_label_refresh_keeps_the_engines_kv_metadata_out_of_the_labels_and_in_
 }
 
 #[tokio::test]
+async fn nixl_push_id_only_restart_reaches_existing_and_new_mesh_peers() {
+    use smg_worker::registry::RemoteWorkerState;
+
+    let app = register_nixl_decode("NixlPushConnector", false).await;
+    let url = "grpc://decode:8000";
+    let worker = app.worker_registry.get_by_url(url).unwrap();
+    let id = app.worker_registry.get_id_by_url(url).unwrap();
+    let publication = |worker: &Arc<dyn Worker>| RemoteWorkerState {
+        worker_id: id.as_str().to_owned(),
+        model_id: worker.model_id().to_owned(),
+        url: worker.url().to_owned(),
+        health: worker.is_healthy(),
+        version: worker.revision(),
+        spec: serde_json::to_vec(&worker.metadata().spec).unwrap(),
+    };
+    let existing = WorkerRegistry::new();
+    existing.on_remote_worker_state(&publication(&worker));
+    assert_eq!(
+        existing.get_by_url(url).unwrap().kv_engine_id().as_deref(),
+        Some("old")
+    );
+
+    // A replacement shares the previous handle's revision counter.
+    let previous = worker.revision();
+    // Recovery may already have populated the live ID before the label refresh runs.
+    worker.refresh_kv_engine_id(Some("new".into()));
+    let fresh = refresh_nixl(&app, "NixlPushConnector", "kv_consumer").await;
+    assert!(fresh.revision() > previous);
+    let state = publication(&fresh);
+    for peer in [existing, WorkerRegistry::new()] {
+        peer.on_remote_worker_state(&state);
+        let imported = peer.get_by_url(url).unwrap();
+        assert_eq!(imported.kv_engine_id().as_deref(), Some("new"));
+        assert!(imported.kv_engine_id_confirmed());
+    }
+    let stable = refresh_nixl(&app, "NixlPushConnector", "kv_consumer").await;
+    assert_eq!(stable.revision(), state.version);
+}
+
+#[tokio::test]
+async fn nixl_push_priority_edit_keeps_imported_coordinates_under_discovery() {
+    use smg_worker::{health::port::HealthSink, registry::RemoteWorkerState};
+
+    let owner = register_nixl_decode("NixlPushConnector", false).await;
+    let url = "grpc://decode:8000";
+    let source = owner.worker_registry.get_by_url(url).unwrap();
+    let app = make_app_context(&[]);
+    let registry = &app.worker_registry;
+    registry.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: "peer-d".into(),
+        model_id: source.model_id().to_owned(),
+        url: url.into(),
+        health: false,
+        version: 1,
+        spec: serde_json::to_vec(&source.metadata().spec).unwrap(),
+    });
+    let id = registry.get_id_by_url(url).unwrap();
+    let imported = registry.get(&id).unwrap();
+    registry
+        .hold_for_kv_refresh(&id, imported.revision())
+        .unwrap();
+    let mut edit = make_context(Arc::clone(&app), imported, HashMap::new());
+    edit.data.config.labels = None;
+    edit.data.config.priority = Some(9);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut edit).await);
+    let claimed = registry.get(&id).unwrap();
+    assert_eq!(claimed.status(), WorkerStatus::NotReady);
+    assert_eq!(
+        claimed.metadata().discovered_labels["nixl_side_channel_port"],
+        "5600"
+    );
+
+    let mut report = nixl_report("NixlPushConnector", "kv_consumer");
+    report.insert("kv_engine_id".into(), "old".into());
+    report.insert("nixl_side_channel_port".into(), "5601".into());
+    let mut refresh = make_refresh_context(Arc::clone(&app), claimed, report);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let updated = registry.get(&id).unwrap();
+    assert_eq!(
+        updated.metadata().spec.labels["nixl_side_channel_port"],
+        "5601"
+    );
+}
+
+#[tokio::test]
+async fn nixl_push_coordinate_edit_preserves_a_pending_refresh() {
+    use smg_worker::health::port::HealthSink;
+
+    let app = register_nixl_decode("NixlPushConnector", false).await;
+    let registry = &app.worker_registry;
+    let url = "grpc://decode:8000";
+    let id = registry.get_id_by_url(url).unwrap();
+    let edit = |port| {
+        make_context(
+            Arc::clone(&app),
+            registry.get(&id).unwrap(),
+            labels_of(&[("nixl_side_channel_port", port)]),
+        )
+    };
+    let mut invalid = edit("0");
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut invalid).await);
+    let held = registry.get(&id).unwrap();
+    assert!(held.metadata().nixl_push.is_err());
+    registry.hold_for_kv_refresh(&id, held.revision()).unwrap();
+
+    let mut correct = edit("5600");
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut correct).await);
+    let repaired = registry.get(&id).unwrap();
+    assert!(matches!(repaired.metadata().nixl_push, Ok(Some(_))));
+    assert_eq!(repaired.status(), WorkerStatus::NotReady);
+    registry.probe_outcome(&id, true, repaired.revision(), repaired.status());
+    assert!(repaired.is_available());
+}
+
+#[tokio::test]
+async fn nixl_push_admin_edit_cannot_bypass_a_pending_refresh_by_disabling_probes() {
+    use smg_worker::health::port::HealthSink;
+
+    let app = register_nixl_decode("NixlPushConnector", false).await;
+    let registry = &app.worker_registry;
+    let worker = registry.get_by_url("grpc://decode:8000").unwrap();
+    let id = registry.get_id_by_url(worker.url()).unwrap();
+    registry.transition_status(&id, WorkerStatus::Ready);
+    let revision = worker.revision();
+    let mut edit = make_context(Arc::clone(&app), Arc::clone(&worker), HashMap::new());
+    edit.data.config.health = Some(HealthCheckUpdate {
+        disable_health_check: Some(true),
+        ..Default::default()
+    });
+    registry
+        .hold_for_kv_refresh(&id, worker.revision())
+        .unwrap();
+    let error = UpdateWorkerPropertiesStep
+        .execute(&mut edit)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("pending KV refresh"), "{error}");
+    let held = registry.get(&id).unwrap();
+    assert_eq!(held.revision(), revision);
+    assert_eq!(held.status(), WorkerStatus::NotReady);
+    assert!(!held.metadata().health_config.disable_health_check);
+}
+
+#[tokio::test]
+async fn nixl_push_admin_edit_cannot_change_the_verified_grpc_width() {
+    let app = register_nixl_decode("NixlPushConnector", false).await;
+    let worker = app
+        .worker_registry
+        .get_by_url("grpc://decode:8000")
+        .unwrap();
+    let revision = worker.revision();
+    let mut edit = make_context(
+        Arc::clone(&app),
+        Arc::clone(&worker),
+        labels_of(&[("nixl_tp_size", "4")]),
+    );
+    let error = UpdateWorkerPropertiesStep
+        .execute(&mut edit)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("nixl_tp_size"), "{error}");
+    let current = app.worker_registry.get_by_url(worker.url()).unwrap();
+    assert_eq!(current.revision(), revision);
+    assert_eq!(current.metadata().spec.labels["nixl_tp_size"], "8");
+    let mut same = make_context(
+        Arc::clone(&app),
+        current,
+        labels_of(&[("nixl_tp_size", "8"), ("zone", "east")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut same).await);
+}
+
+#[tokio::test]
+async fn nixl_push_refresh_refuses_a_live_width_that_conflicts_with_a_pin() {
+    let app = register_nixl_decode("NixlPushConnector", true).await;
+    let worker = app
+        .worker_registry
+        .get_by_url("grpc://decode:8000")
+        .unwrap();
+    let mut report = nixl_report("NixlPushConnector", "kv_consumer");
+    report.insert("nixl_tp_size".into(), "4".into());
+    let mut ctx = make_refresh_context(Arc::clone(&app), worker, report);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+    let held = app
+        .worker_registry
+        .get_by_url("grpc://decode:8000")
+        .unwrap();
+    assert!(held.metadata().nixl_push.is_err());
+    let valid = refresh_nixl(&app, "NixlPushConnector", "kv_consumer").await;
+    assert!(matches!(valid.metadata().nixl_push, Ok(Some(_))));
+}
+
+#[tokio::test]
+async fn nixl_push_refresh_follows_the_engine_in_both_directions() {
+    let app = register_nixl_decode("NixlConnector", false).await;
+    let previous = app
+        .worker_registry
+        .get_by_url("grpc://decode:8000")
+        .unwrap();
+    let push = refresh_nixl(&app, "NixlPushConnector", "kv_both").await;
+    assert_eq!(
+        push.metadata().spec.kv_connector.as_deref(),
+        Some("NixlPushConnector")
+    );
+    assert_eq!(push.metadata().spec.kv_role.as_deref(), Some("kv_both"));
+    assert!(matches!(push.metadata().nixl_push, Ok(Some(_))));
+    previous.refresh_kv_engine_id(Some("late".to_owned()));
+    assert_eq!(push.kv_engine_id().as_deref(), Some("new"));
+    assert!(push.is_available());
+
+    let changed_role = refresh_nixl(&app, "NixlPushConnector", "kv_consumer").await;
+    assert_eq!(
+        changed_role.metadata().spec.kv_role.as_deref(),
+        Some("kv_consumer")
+    );
+    assert!(changed_role.is_available());
+
+    let pull = refresh_nixl(&app, "NixlPullConnector", "kv_consumer").await;
+    assert_eq!(
+        pull.metadata().spec.kv_connector.as_deref(),
+        Some("NixlPullConnector")
+    );
+    assert_eq!(pull.metadata().spec.kv_role.as_deref(), Some("kv_consumer"));
+    assert_eq!(pull.pd_pairing().transport(), Some("nixl"));
+    assert!(pull.metadata().nixl_push.as_ref().unwrap().is_none());
+    assert!(pull.is_available());
+}
+
+#[tokio::test]
+async fn a_nixl_push_conflict_survives_a_passing_probe_until_a_matching_report() {
+    use smg_worker::health::port::HealthSink;
+
+    for (registered, reported, role) in [
+        ("NixlConnector", "NixlPushConnector", "kv_consumer"),
+        ("NixlPushConnector", "NixlPullConnector", "kv_consumer"),
+        ("NixlPushConnector", "NixlPushConnector", "kv_producer"),
+    ] {
+        let app = register_nixl_decode(registered, true).await;
+        let invalid = refresh_nixl(&app, reported, role).await;
+        assert_eq!(
+            invalid.metadata().spec.kv_connector.as_deref(),
+            Some(registered)
+        );
+        assert_eq!(
+            invalid.metadata().spec.kv_role.as_deref(),
+            Some("kv_consumer")
+        );
+        assert!(invalid.metadata().nixl_push.is_err());
+        assert!(!invalid.is_available());
+        let id = app.worker_registry.get_id_by_url(invalid.url()).unwrap();
+        app.worker_registry
+            .probe_outcome(&id, true, invalid.revision(), invalid.status());
+        assert!(
+            !invalid.is_available(),
+            "a healthy engine can still report the wrong connector"
+        );
+        let valid = refresh_nixl(&app, registered, "kv_consumer").await;
+        assert!(valid.metadata().nixl_push.is_ok());
+        assert!(valid.is_available());
+    }
+}
+
+fn nixl_report(connector: &str, role: &str) -> HashMap<String, String> {
+    labels_of(&[
+        ("kv_connector", connector),
+        ("kv_role", role),
+        ("kv_engine_id", "new"),
+        ("nixl_side_channel_host", "decode"),
+        ("nixl_side_channel_port", "5600"),
+        ("nixl_tp_size", "8"),
+        ("nixl_pp_size", "1"),
+    ])
+}
+
+async fn register_nixl_decode(connector: &str, configured: bool) -> Arc<AppContext> {
+    use smg_worker::workflow::{CreateLocalWorkerStep, WorkerKind};
+
+    use crate::workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data};
+
+    let app = make_app_context(&[]);
+    let mut spec = WorkerSpec::new("grpc://decode:8000");
+    spec.runtime_type = RuntimeType::Vllm;
+    spec.worker_type = WorkerType::Decode;
+    spec.health.success_threshold = Some(1);
+    if configured {
+        spec.kv_connector = Some(connector.to_owned());
+        spec.labels = labels_of(&[("kv_role", "kv_consumer"), ("nixl_tp_size", "8")]);
+    }
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    data.http_client_handle = Some(Arc::new(http_client()));
+    data.discovered_labels = nixl_report(connector, "kv_consumer");
+    data.discovered_labels
+        .insert("kv_engine_id".to_owned(), "old".to_owned());
+    let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    step_succeeds(CreateLocalWorkerStep.execute(&mut registration).await);
+    let worker = Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0]);
+    worker.set_status(WorkerStatus::Ready);
+    app.worker_registry.register(worker).unwrap();
+    app
+}
+
+async fn refresh_nixl(app: &Arc<AppContext>, connector: &str, role: &str) -> Arc<dyn Worker> {
+    let worker = app
+        .worker_registry
+        .get_by_url("grpc://decode:8000")
+        .unwrap();
+    let mut ctx = make_refresh_context(Arc::clone(app), worker, nixl_report(connector, role));
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+    app.worker_registry
+        .get_by_url("grpc://decode:8000")
+        .unwrap()
+}
+
+#[tokio::test]
 async fn a_label_refresh_refuses_a_constrained_decoding_that_names_no_policy() {
     let discovered = labels_of(&[("max_num_seqs", "256"), ("constrained_decoding", "always")]);
     let worker = grpc_decode_worker(None, discovered.clone(), discovered);

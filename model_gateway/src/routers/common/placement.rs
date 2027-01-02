@@ -155,6 +155,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub cache_namespace: Option<CacheNamespace>,
     pub prefill_image_prefix: Option<&'a PrefillImagePrefix>,
     pub candidate_filter: Option<CandidateFilter<'a>>,
+    pub exclude_nixl_push: bool,
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],

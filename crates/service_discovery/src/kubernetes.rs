@@ -22,7 +22,7 @@ use openai_protocol::worker::WorkerType;
 use rustls::crypto::ring;
 use smg_worker::{
     identity::{
-        basic::{MOONCAKE_CONNECTOR, NIXL_CONNECTOR},
+        basic::{MOONCAKE_CONNECTOR, NIXL_CONNECTOR, NIXL_PULL_CONNECTOR, NIXL_PUSH_CONNECTOR},
         endpoint::Endpoint,
     },
     pd::pairing::{connector_profile, KvTransferProfile},
@@ -362,9 +362,10 @@ pub fn pod_ip(name: &str, raw: &str) -> Option<IpAddr> {
 
 fn kv_connector_of(name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Option<String> {
     let connector = annotation_value(pod, &config.kv_connector_annotation)?;
-    if connector != MOONCAKE_CONNECTOR
-        && connector != NIXL_CONNECTOR
-        && connector_profile(connector) != KvTransferProfile::Store
+    if !matches!(
+        connector,
+        MOONCAKE_CONNECTOR | NIXL_CONNECTOR | NIXL_PULL_CONNECTOR | NIXL_PUSH_CONNECTOR
+    ) && connector_profile(connector) != KvTransferProfile::Store
     {
         warn!(
             "Pod {}: {} annotation '{}' is not a connector with explicit PD handling; \

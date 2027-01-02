@@ -970,6 +970,7 @@ pub struct WorkerRuntime {
     facts: AtomicU64,
     status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
+    kv_refresh_pending: AtomicBool,
     consecutive_failures: AtomicUsize,
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
@@ -1668,6 +1669,7 @@ impl WorkerRuntime {
                 initial_status,
                 WorkerStatus::NotReady | WorkerStatus::Failed
             )),
+            kv_refresh_pending: AtomicBool::new(false),
             consecutive_failures: AtomicUsize::new(0),
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
@@ -2389,6 +2391,20 @@ impl WorkerRuntime {
         if let Some(stats) = self.kv_events.get() {
             stats.clear_subscription();
         }
+    }
+
+    /// A failed server-info read cannot clear an earlier, observed change of KV protocol.
+    pub(crate) fn kv_refresh_pending(&self) -> bool {
+        self.kv_refresh_pending.load(Ordering::Relaxed)
+    }
+
+    /// Keep a withdrawn worker out of placement until its KV configuration is confirmed.
+    pub fn require_kv_refresh(&self) {
+        self.kv_refresh_pending.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear_kv_refresh(&self) {
+        self.kv_refresh_pending.store(false, Ordering::Relaxed);
     }
 
     pub fn set_kv_events_unavailable(&self, unavailable: bool) {

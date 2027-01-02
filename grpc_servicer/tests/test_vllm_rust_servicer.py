@@ -4019,3 +4019,20 @@ def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypat
     )
     assert len(served) == 1
     assert len(asked) == 1 and {50051, 29550} <= asked[0]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_nixl_push_warns_once_only_for_older_bindings(monkeypatch, caplog, legacy):
+    config = _config()
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="NixlPushConnector",
+        kv_role="kv_consumer",
+        engine_id="d",
+        kv_connector_extra_config={},
+    )
+    monkeypatch.setattr(rust, "_binding_takes", lambda _server, _key: not legacy)
+    rust.warn_missing_nixl_fields.cache_clear()
+    for _ in range(2):
+        info = rust.model_info_from_config(config)
+        assert ("nixl_tp_size" in info) != legacy
+    assert caplog.text.count("cannot advertise all NIXL Push coordinates") == int(legacy)
