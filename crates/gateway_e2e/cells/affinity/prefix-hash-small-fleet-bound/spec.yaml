@@ -1,0 +1,37 @@
+# The stock prefix_hash profile (factor 1.25, abs_margin 10) beside x-pin
+# bindings used only to hold fixed in-flight counts on workers a, b, c, d.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536, max_model_len=32768, max_model_len=16384, max_model_len=8192]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+profiles:
+  prefix_hash:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          weight: 8
+          prefix_tokens: 256
+          bounded_load: { factor: 1.25, abs_margin: 10 }
+      - least-requests
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [c] } }
+    labels: [max_model_len=16384]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [d] } }
+    labels: [max_model_len=8192]
+    profile: pinned
+  - match: { model: "*" }
+    profile: prefix_hash

@@ -536,7 +536,7 @@ fn bound_rows() -> Vec<Row> {
         ring(
             "an-owner-past-the-relative-margin-alone-keeps-its-key",
             tokens(A1),
-            &[12, 1, 2, 0],
+            &[7, 3, 3, 2],
             one(),
         ),
         ring(
@@ -566,29 +566,29 @@ fn bound_rows() -> Vec<Row> {
         ring(
             "an-owner-at-the-bound-keeps-its-key",
             tokens(A1),
-            &[14, 1, 0, 0],
+            &[8, 3, 2, 2],
             one(),
         ),
         ring(
             "an-owner-one-request-past-the-bound-passes-its-key",
             tokens(A1),
-            &[15, 1, 0, 2],
+            &[9, 3, 0, 3],
             one(),
         ),
         ring(
             "the-request-being-placed-counts-in-the-mean",
             tokens(A1),
-            &[21, 0],
-            vec![pick(tokens(A1)), Step::Loads(vec![22, 0]), pick(tokens(A1))],
+            &[13, 0],
+            vec![pick(tokens(A1)), Step::Loads(vec![14, 0]), pick(tokens(A1))],
         ),
         ring(
             "a-worker-that-is-down-is-outside-the-mean",
             tokens(A1),
-            &[16, 40, 1, 0],
+            &[10, 40, 3, 1],
             vec![
                 Step::Ready(vec![true, false, true, true]),
                 pick(tokens(A1)),
-                Step::Loads(vec![17, 40, 1, 0]),
+                Step::Loads(vec![11, 40, 3, 1]),
                 pick(tokens(A1)),
             ],
         ),
@@ -761,7 +761,7 @@ fn level_rows() -> Vec<Row> {
         level_row(
             "under-boundaries-a-worker-under-the-bound-keeps-the-deepest-boundary-s-key",
             &apart,
-            &[12, 0, 5, 1],
+            &[7, 0, 5, 1],
             Vec::new(),
         ),
         level_row(

@@ -896,7 +896,7 @@ pub const INLINE: &str = r#"{
       "name": "an-owner-at-the-bound-keeps-its-key",
       "config": {"prefix_token_count": 256, "load_factor": 1.25, "balance_abs_threshold": 10},
       "ring": {"tokens": [[100, 256], [9000, 44]]},
-      "workers": [14, 1, 0, 0],
+      "workers": [8, 3, 2, 2],
       "steps": [
         {"pick": {"tokens": [[100, 256], [9000, 44]]}}
       ],
@@ -906,10 +906,10 @@ pub const INLINE: &str = r#"{
       "name": "the-request-being-placed-counts-in-the-mean",
       "config": {"prefix_token_count": 256, "load_factor": 1.25, "balance_abs_threshold": 10},
       "ring": {"tokens": [[100, 256], [9000, 44]]},
-      "workers": [21, 0],
+      "workers": [13, 0],
       "steps": [
         {"pick": {"tokens": [[100, 256], [9000, 44]]}},
-        {"loads": [22, 0]},
+        {"loads": [14, 0]},
         {"pick": {"tokens": [[100, 256], [9000, 44]]}}
       ],
       "outcome": {"sequence": [0, 1]}
@@ -1002,7 +1002,7 @@ pub const INLINE: &str = r#"{
       "config": {"prefix_token_count": 256, "load_factor": 1.25, "balance_abs_threshold": 10, "cache_boundaries": [64, 256]},
       "ring": {"tokens": [[3059000, 300]]},
       "levels": [{"boundary": 64, "order": [2, 0, 1, 3]}],
-      "workers": [12, 0, 5, 1],
+      "workers": [7, 0, 5, 1],
       "steps": [
         {"pick": {"tokens": [[3059000, 300]]}}
       ],
