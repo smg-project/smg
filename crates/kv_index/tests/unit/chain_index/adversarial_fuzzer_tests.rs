@@ -283,7 +283,9 @@ impl Env {
         } else {
             None
         };
-        found.map(|(child, _)| child)
+        found
+            .filter(|&(child, g)| self.idx.slab.run(child).generation() == g)
+            .map(|(child, _)| child)
     }
 
     fn resolve_path(&self, path: &[ContentHash]) -> Option<BlockRef> {
@@ -1031,7 +1033,7 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
     e3.ri.apply_cleared(e3.ws[0]);
     l3[0].clear();
     check_all(&e3, &l3, &qs);
-    put(&mut e3, 0, &mut l3, &[(5, 4)]);
+    put(&mut e3, 0, &mut l3, &[(5, 1)]);
     check_all(&e3, &l3, &qs);
     drop(e3);
 
@@ -1069,13 +1071,20 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
         .apply_removed(e6.ws[0], &[SequenceHash(2)], &mut e6.maps[0]);
     e6.ri.apply_removed(e6.ws[0], &[SequenceHash(2)]);
     l6[0].retain(|(h, _)| *h != SequenceHash(2));
+    let bs6 = [blk(5, content(5, 0))];
+    let p6 = Some(SequenceHash(4));
+    e6.idx
+        .apply_stored(e6.ws[0], &bs6, p6, &mut e6.maps[0])
+        .expect("append 5");
+    e6.ri.apply_stored(e6.ws[0], &bs6, p6).expect("ref 5");
+    record_ledger(&mut l6[0], p6, &bs6);
     exhaust_slab(&mut e6);
     exhaust_arena(&mut e6);
-    e6.idx
-        .apply_removed(e6.ws[0], &[SequenceHash(4)], &mut e6.maps[0]);
-    e6.ri.apply_removed(e6.ws[0], &[SequenceHash(4)]);
-    l6[0].retain(|(h, _)| *h != SequenceHash(4));
-    assert!(e6.maps[0].contains_key(SequenceHash(1)) && e6.maps[0].contains_key(SequenceHash(3)));
+    let rm6 = [SequenceHash(3), SequenceHash(4), SequenceHash(5)];
+    e6.idx.apply_removed(e6.ws[0], &rm6, &mut e6.maps[0]);
+    e6.ri.apply_removed(e6.ws[0], &rm6);
+    l6[0].retain(|(h, _)| !rm6.contains(h));
+    assert!(e6.maps[0].contains_key(SequenceHash(1)));
     check_all(&e6, &l6, &qs);
     drop(e6);
 
@@ -1120,4 +1129,50 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
     e9.ri.apply_stored(e9.ws[0], &bs9, p9).expect("ref");
     record_ledger(&mut l9[0], p9, &bs9);
     check_all(&e9, &l9, &qs);
+    drop(e9);
+
+    // Two-name whole-run move at slab cap and one-spare-run coalesced hole split without wipe.
+    let mut e10 = Env::new(8, &[0, 1], false);
+    let mut l10 = vec![Ledger::new(); 2];
+    put(&mut e10, 0, &mut l10, &[(1, 1), (2, 2)]);
+    put(&mut e10, 1, &mut l10, &[(3, 3), (4, 4)]);
+    exhaust_slab(&mut e10);
+    let bs10 = [
+        blk(1, content(3, 0)),
+        blk(2, content(4, 0)),
+        blk(5, content(5, 0)),
+    ];
+    let r10 = e10
+        .idx
+        .apply_stored(e10.ws[0], &bs10, None, &mut e10.maps[0]);
+    assert!(matches!(
+        r10,
+        Err(ApplyError::ArenaCapReached { placed: 2 })
+    ));
+    assert!(e10.maps[0].contains_key(SequenceHash(1)) && e10.maps[0].contains_key(SequenceHash(2)));
+    e10.ri
+        .apply_stored(e10.ws[0], &bs10[..2], None)
+        .expect("ref");
+    record_ledger(&mut l10[0], None, &bs10[..2]);
+    check_all(&e10, &l10, &qs);
+    drop(e10);
+
+    let mut e11 = Env::new(8, &[0], false);
+    let mut l11 = vec![Ledger::new(); 1];
+    put(&mut e11, 0, &mut l11, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
+    put(&mut e11, 0, &mut l11, &[(99, 99)]);
+    e11.idx
+        .apply_removed(e11.ws[0], &[SequenceHash(99)], &mut e11.maps[0]);
+    e11.ri.apply_removed(e11.ws[0], &[SequenceHash(99)]);
+    l11[0].retain(|(h, _)| *h != SequenceHash(99));
+    e11.idx
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let rm11 = [SequenceHash(2), SequenceHash(3)];
+    e11.idx.apply_removed(e11.ws[0], &rm11, &mut e11.maps[0]);
+    e11.ri.apply_removed(e11.ws[0], &rm11);
+    l11[0].retain(|(h, _)| !rm11.contains(h));
+    assert!(e11.maps[0].contains_key(SequenceHash(1)) && e11.maps[0].contains_key(SequenceHash(4)));
+    check_all(&e11, &l11, &qs);
 }

@@ -404,6 +404,130 @@ fn cached_prompt_tokens_count_by_source_on_a_wire_that_reports_them() {
 }
 
 #[test]
+fn step_telemetry_families_count_preemptions_eager_steps_and_kv_transfers() {
+    use std::time::Instant as StdInstant;
+
+    use engine_zmq_client::protocol::{StepMetrics, StepTelemetry};
+
+    let now = StdInstant::now();
+    let metrics = ServicerMetrics::new(&identity(2), true).unwrap();
+    let d1 = StepMetrics {
+        telemetry: StepTelemetry {
+            preemptions: 2,
+            eager_steps: 1,
+            kv_transfer_bytes: 4096,
+            kv_transfer_failures: 1,
+            kv_transfer_expired: 3,
+            last_step_eager: Some((true, now)),
+            ..Default::default()
+        },
+        durations: vec![0.01, 0.03],
+        dropped_durations: 4,
+    };
+    let d2 = StepMetrics {
+        telemetry: StepTelemetry {
+            preemptions: 1,
+            eager_steps: 2,
+            kv_transfer_bytes: 1024,
+            kv_transfer_failures: 0,
+            kv_transfer_expired: 1,
+            last_step_eager: Some((true, now)),
+            ..Default::default()
+        },
+        durations: vec![0.07],
+        dropped_durations: 3,
+    };
+    metrics.step_metrics(1, &d1);
+    metrics.step_metrics(
+        7,
+        &StepMetrics {
+            durations: vec![0.05],
+            dropped_durations: 0,
+            ..d1
+        },
+    );
+    metrics.step_metrics(8, &d2);
+    let body = metrics.render(snapshot());
+    let at =
+        |name: &str, rank: &str| sample(&body, name, &format!("model=\"served\",rank=\"{rank}\""));
+
+    assert_eq!(at(names::PREEMPTIONS_TOTAL, "0"), Some(0.0));
+    assert_eq!(at(names::EAGER_STEPS_TOTAL, "0"), None);
+    assert_eq!(at(names::PREEMPTIONS_TOTAL, "1"), Some(2.0));
+    assert_eq!(at(names::EAGER_STEPS_TOTAL, "1"), Some(1.0));
+    assert_eq!(at(names::KV_TRANSFER_BYTES_TOTAL, "1"), Some(4096.0));
+    assert_eq!(at(names::KV_TRANSFER_FAILURES_TOTAL, "1"), Some(1.0));
+    assert_eq!(at(names::KV_TRANSFER_EXPIRED_TOTAL, "1"), Some(3.0));
+    assert_eq!(
+        at(
+            &format!("{}_count", names::KV_TRANSFER_DURATION_SECONDS),
+            "1"
+        ),
+        Some(2.0)
+    );
+    assert_eq!(at(names::PREEMPTIONS_TOTAL, "other"), Some(3.0));
+    assert_eq!(at(names::EAGER_STEPS_TOTAL, "other"), Some(3.0));
+    assert_eq!(at(names::KV_TRANSFER_BYTES_TOTAL, "other"), Some(5120.0));
+    assert_eq!(
+        at(
+            &format!("{}_count", names::KV_TRANSFER_DURATION_SECONDS),
+            "other"
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        sample(
+            &body,
+            names::METRICS_DROPPED_TOTAL,
+            "family=\"kv_transfer_duration\""
+        ),
+        Some(7.0)
+    );
+
+    metrics.step_metrics(
+        0,
+        &StepMetrics {
+            telemetry: StepTelemetry {
+                last_step_eager: Some((false, now)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let after_graphed = metrics.render(snapshot());
+    assert_eq!(
+        sample(
+            &after_graphed,
+            names::EAGER_STEPS_TOTAL,
+            "model=\"served\",rank=\"0\""
+        ),
+        Some(0.0)
+    );
+
+    let without = ServicerMetrics::new(
+        &Identity {
+            reports_cache_hits: false,
+            ..identity(1)
+        },
+        true,
+    )
+    .unwrap();
+    without.step_metrics(0, &d2);
+    let rendered = without.render(snapshot());
+    for family in [
+        names::PREEMPTIONS_TOTAL,
+        names::EAGER_STEPS_TOTAL,
+        names::KV_TRANSFER_DURATION_SECONDS,
+        names::KV_TRANSFER_BYTES_TOTAL,
+        names::KV_TRANSFER_FAILURES_TOTAL,
+        names::KV_TRANSFER_EXPIRED_TOTAL,
+        "family=\"kv_transfer_duration\"",
+    ] {
+        assert!(!rendered.contains(family), "{family} must be absent");
+    }
+}
+
+#[test]
 fn the_inter_token_sampler_drops_and_counts_above_the_bound() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
     for _ in 0..(ITL_PENDING_BOUND + 10) {
