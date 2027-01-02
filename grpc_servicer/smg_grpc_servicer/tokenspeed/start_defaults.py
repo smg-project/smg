@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import logging
 import os
+import sys
 import threading
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
@@ -16,8 +18,11 @@ from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 
 logger = logging.getLogger(__name__)
 START_DEFAULTS_ENV = "SMG_TOKENSPEED_SERVICER_DEFAULTS"
-DEFAULT_PREFILL_DECODE_INTERVAL = 2
+DEFAULT_PREFILL_DECODE_INTERVAL, DEFAULT_MAX_CONSECUTIVE_PREFILL_ROUNDS = 2, 4
+DEFAULT_PREFILL_INTERVAL_MIN_DECODING, DEFAULT_PREFILL_INTERVAL_MIN_DECODING_SM100 = 48, 64
 _FLAG = "--prefill-decode-interval"
+_MIN_FLAG, _CONSEC_FLAG = "--prefill-interval-min-decoding", "--max-consecutive-prefill-rounds"
+_MIN_ATTR, _CONSEC_ATTR = "prefill_interval_min_decoding", "max_consecutive_prefill_rounds"
 _SKIP_FLAGS = ("encoder_only", "is_embedding", "prefill_single_round")
 _GATE_FIELDS = ("prefill_attempt_interval", "prefill_any_attempt_interval")
 _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for long prompts)"
@@ -25,7 +30,7 @@ _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for lo
 
 @dataclasses.dataclass(slots=True)
 class _Entry:
-    stated: bool | None = None
+    stated: frozenset[str] | None = None
     decided: bool = False
 
 
@@ -91,9 +96,10 @@ def _weak_entry(args: Any) -> _Entry | None:
             return None
 
 
-def _argv_states_flag(argv: Sequence[str]) -> bool:
+def _argv_states_flag(argv: Sequence[str]) -> frozenset[str]:
     head = argv[: argv.index("--")] if "--" in argv else argv
-    return any(t.startswith("--") and t.split("=", 1)[0].replace("_", "-") == _FLAG for t in head)
+    fs = (t.split("=", 1)[0].replace("_", "-") for t in head if t[:2] == "--")
+    return frozenset(f for f in fs if f in (_FLAG, _MIN_FLAG, _CONSEC_FLAG))
 
 
 def _tracked_entries(args: Any, state: StartDefaultsState | None = None) -> tuple[_Entry, ...]:
@@ -167,27 +173,101 @@ def remember_cli_argv(
             target.stated = stated
 
 
-def _should_default_interval(args: Any, cur: Any, stated: bool | None) -> bool:
-    if isinstance(cur, bool) or (cur, stated) not in ((None, None), (None, False), (0, False)):
+def _should_default_interval(args: Any, cur: Any, stated: frozenset[str] | None) -> bool:
+    if not _field_defaultable(args, "prefill_decode_interval", cur, _FLAG, stated):
         return False
     mode = getattr(raw := getattr(args, "disaggregation_mode", None), "value", raw)
-    mapping = getattr(args, "mapping", None)
     # TokenSpeed rejects decode intervals beside prefill-delay gates; multi-node pods stay at 0.
     if (
         ("" if mode is None else str(mode).strip().lower()) not in ("", "null")
         or any(getattr(args, f, False) for f in _SKIP_FLAGS)
         or any(getattr(args, f, None) is not None for f in _GATE_FIELDS)
-        or any(
-            isinstance(v := getattr(o, a, None), int) and not isinstance(v, bool) and v > n
-            for o, a, n in ((args, "nnodes", 1), (mapping, "nnodes", 1), (args, "node_rank", 0))
-        )
+        or _is_multinode(args)
     ):
+        return False
+    return True
+
+
+def _is_multinode(args: Any) -> bool:
+    mapping = getattr(args, "mapping", None)
+    return any(
+        isinstance(v := getattr(o, a, None), int) and not isinstance(v, bool) and v > n
+        for o, a, n in ((args, "nnodes", 1), (mapping, "nnodes", 1), (args, "node_rank", 0))
+    )
+
+
+def _field_defaultable(args: Any, name: str, cur: Any, flag: str, stated: Any) -> bool:
+    st = None if stated is None else flag in stated
+    if isinstance(cur, bool) or (cur, st) not in ((None, None), (None, False), (0, False)):
         return False
     if dataclasses.is_dataclass(args) and not isinstance(args, type):
         for f in dataclasses.fields(args):
-            if f.name == "prefill_decode_interval" and (d := f.default) is not dataclasses.MISSING:
+            if f.name == name and (d := f.default) is not dataclasses.MISSING:
                 return cur is None if d is None else d == 0 and not isinstance(d, bool)
     return True
+
+
+def detect_compute_capability() -> tuple[int, int] | None:
+    """Best-effort CUDA SM capability probe without initializing CUDA; ``None`` falls back to 48."""
+    try:
+        try:
+            cp = importlib.import_module("tokenspeed_kernel.platform").current_platform
+        except ImportError:
+            t = sys.modules.get("torch")
+            c, hip = getattr(t, "cuda", None), getattr(getattr(t, "version", None), "hip", None)
+            cap = None if hip or not (c and c.is_available()) else c.get_device_capability()
+        else:
+            p = cp() if callable(cp) else cp
+            nv = getattr(p, "is_nvidia", False)
+            cap = getattr(p, "arch_version", None) if (nv() if callable(nv) else nv) else None
+        if cap is not None and hasattr(cap, "major") and hasattr(cap, "minor"):
+            cap = (cap.major, cap.minor)
+        if isinstance(cap, tuple) and len(cap) >= 2 and not any(type(x) is bool for x in cap[:2]):
+            return (int(cap[0]), int(cap[1])) if int(cap[0]) > 0 and int(cap[1]) >= 0 else None
+    except Exception as err:
+        logger.debug("GPU capability probe failed (%s); falling back", err)
+    return None
+
+
+def default_prefill_interval_min_decoding(args: Any = None) -> int:
+    """Default ``--prefill-interval-min-decoding``: 64 on SM 10.0+ CUDA GPUs, 48 otherwise."""
+    low, high = DEFAULT_PREFILL_INTERVAL_MIN_DECODING, DEFAULT_PREFILL_INTERVAL_MIN_DECODING_SM100
+    d = str(getattr(raw := getattr(args, "device", None), "value", raw) or "").strip().lower()
+    non_cuda = d not in ("", "auto", "cuda", "gpu") and not d.startswith("cuda:")
+    if args is not None and (_is_multinode(args) or non_cuda):
+        return low
+    return high if (cap := detect_compute_capability()) and cap >= (10, 0) else low
+
+
+def _apply_min_decoding(args: Any, stated: Any, written: list[Any], log: Any) -> None:
+    cur_min = getattr(args, _MIN_ATTR, False)
+    if not _field_defaultable(args, _MIN_ATTR, cur_min, _MIN_FLAG, stated):
+        return
+    cur_max = getattr(args, _CONSEC_ATTR, None) if hasattr(args, _CONSEC_ATTR) else 1
+    need_max = not (isinstance(cur_max, int) and type(cur_max) is not bool and cur_max > 0)
+    if need_max and not _field_defaultable(args, _CONSEC_ATTR, cur_max, _CONSEC_FLAG, stated):
+        return
+    plan = [(_CONSEC_ATTR, cur_max, DEFAULT_MAX_CONSECUTIVE_PREFILL_ROUNDS)] if need_max else []
+    for m in ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext"):
+        try:
+            if (cfg := getattr(importlib.import_module(m), "SchedulerConfig", None)) is not None:
+                if not all(hasattr(cfg, f) for f in (_MIN_ATTR, *(k for k, _, _ in plan))):
+                    return
+                break
+        except ImportError as err:
+            if not (isinstance(err, ModuleNotFoundError) and err.name in (m, m.split(".")[0])):
+                return
+    plan.append((_MIN_ATTR, cur_min, default_prefill_interval_min_decoding(args)))
+    for attr, old_v, new_v in plan:
+        try:
+            setattr(args, attr, new_v)
+        except (AttributeError, TypeError):
+            if len(written) > 1:
+                setattr(args, *written.pop()[:2])
+            msg = "Start default --%s %s cannot be set on %s; keeping %r"
+            log.warning(msg, attr.replace("_", "-"), new_v, type(args).__name__, old_v)
+            return
+        written.append((attr, old_v, new_v))
 
 
 @contextmanager
@@ -285,18 +365,25 @@ def apply_start_defaults(
                         cur,
                     )
                 else:
+                    written: list[tuple[str, Any, Any]] = [("prefill_decode_interval", cur, val)]
                     try:
+                        _apply_min_decoding(args, stated, written, log)
                         if callable(validate := getattr(args, "validate_prefill_delay", None)):
                             validate()
                     except BaseException as error:
-                        args.prefill_decode_interval = cur
+                        for attr, old_v, _ in reversed(written):
+                            setattr(args, attr, old_v)
                         if not isinstance(error, ValueError):
                             raise
                         log.info("Skipping start default %s %s: %s", _FLAG, val, error)
                     else:
-                        opt = f"pass {_FLAG} {kept} to override or {START_DEFAULTS_ENV}=off to opt out"
-                        log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
-                        applied["prefill_decode_interval"] = val
+                        applied.update((k, v) for k, _, v in written)
+                        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in applied.items())
+                        md = applied.get(_MIN_ATTR)
+                        why = _WHY if md is None else f"two decode steps once {md}+ requests decode"
+                        ov = f"{_FLAG} {kept}" + ("" if md is None else f" or {_MIN_FLAG} 0")
+                        opt = f"pass {ov} to override or {START_DEFAULTS_ENV}=off to opt out"
+                        log.info("Start default: %s (%s; %s)", flags, why, opt)
         finally:
             _ACTIVE.pending.pop(arg_id, None)
         with _STATE_LOCK:

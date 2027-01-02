@@ -27,6 +27,24 @@ from smg_grpc_servicer import rust_lifecycle
 from smg_grpc_servicer.tokenspeed import rust
 
 
+@pytest.fixture(autouse=True)
+def _pin_gpu_capability(monkeypatch, request):
+    """Pin GPU capability detection to None so hardware-agnostic tests stay deterministic."""
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    if "detect_compute_capability" not in request.node.name:
+        monkeypatch.setattr(
+            start_defaults, "detect_compute_capability", lambda: None, raising=False
+        )
+
+
+_DEFAULT_APPLIED = {
+    "prefill_decode_interval": 2,
+    "max_consecutive_prefill_rounds": 4,
+    "prefill_interval_min_decoding": 48,
+}
+
+
 class _DisaggMode(enum.Enum):
     NULL = "null"
     PREFILL = "prefill"
@@ -66,6 +84,19 @@ class _ServerArgs:
     prefill_attempt_interval: int | None = None
     prefill_any_attempt_interval: int | None = None
     prefill_single_round: bool = False
+    prefill_decode_interval: object = 0
+    max_consecutive_prefill_rounds: object = 0
+    prefill_interval_min_decoding: object = 0
+
+
+@dataclasses.dataclass
+class _OlderIntervalServerArgs:
+    """Stand-in for an older TokenSpeed ``ServerArgs`` lacking ``prefill_interval_min_decoding``."""
+
+    model: str = "org/m"
+    host: str = "127.0.0.1"
+    port: int = 50051
+    disaggregation_mode: str = "null"
     prefill_decode_interval: object = 0
 
 
@@ -328,36 +359,53 @@ def test_plain_tokenspeed_applies_interval_2_advertises_launches_and_logs_once(
         rust.TokenSpeedLauncher().prepare(args)
 
     assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 4
+    assert args.prefill_interval_min_decoding == 48
     advertised = json.loads(recorded["server_kwargs"]["server_args_json"])
     assert advertised["prefill_decode_interval"] == 2
+    assert advertised["max_consecutive_prefill_rounds"] == 4
+    assert advertised["prefill_interval_min_decoding"] == 48
     assert "_smg_start_defaults_decided" not in advertised
     assert "_smg_prefill_decode_interval_stated" not in advertised
     assert recorded["headless"].prefill_decode_interval == 2
+    assert recorded["headless"].max_consecutive_prefill_rounds == 4
+    assert recorded["headless"].prefill_interval_min_decoding == 48
     # Spawned headless children receive pickled ServerArgs with the defaulted value intact.
-    assert pickle.loads(pickle.dumps(recorded["headless"])).prefill_decode_interval == 2
+    unpickled = pickle.loads(pickle.dumps(recorded["headless"]))
+    assert unpickled.prefill_decode_interval == 2
+    assert unpickled.max_consecutive_prefill_rounds == 4
+    assert unpickled.prefill_interval_min_decoding == 48
 
     lines = [r.message for r in caplog.records if "Start default:" in r.message]
     assert len(lines) == 1
     assert "--prefill-decode-interval 2" in lines[0]
     assert "--prefill-decode-interval 0" in lines[0]
+    assert "--max-consecutive-prefill-rounds 4" in lines[0]
+    assert "--prefill-interval-min-decoding 48" in lines[0]
     assert "SMG_TOKENSPEED_SERVICER_DEFAULTS=off" in lines[0]
 
 
 @pytest.mark.parametrize(
-    ("mode", "args_cls", "init_kwargs", "cli_argv"),
+    ("mode", "args_cls", "init_kwargs", "cli_argv", "want_applied"),
     [
-        ("null", _ServerArgs, {}, ["--model", "org/m"]),
-        ("NULL", _ServerArgs, {}, ["--model", "org/m"]),
-        (None, _ServerArgs, {}, ["--model", "org/m"]),
-        ("", _ServerArgs, {}, ["--model", "org/m"]),
-        (_DisaggMode.NULL, _ServerArgs, {}, ["--model", "org/m"]),
-        ("null", _NullableIntervalArgs, {}, ["--model", "org/m"]),
-        ("null", _NullableIntervalArgs, {}, None),
-        ("null", _ServerArgs, {"prefill_decode_interval": None}, None),
+        ("null", _ServerArgs, {}, ["--model", "org/m"], _DEFAULT_APPLIED),
+        ("NULL", _ServerArgs, {}, ["--model", "org/m"], _DEFAULT_APPLIED),
+        (None, _ServerArgs, {}, ["--model", "org/m"], _DEFAULT_APPLIED),
+        ("", _ServerArgs, {}, ["--model", "org/m"], _DEFAULT_APPLIED),
+        (_DisaggMode.NULL, _ServerArgs, {}, ["--model", "org/m"], _DEFAULT_APPLIED),
+        ("null", _NullableIntervalArgs, {}, ["--model", "org/m"], _DEFAULT_APPLIED),
+        ("null", _NullableIntervalArgs, {}, None, {"prefill_decode_interval": 2}),
+        (
+            "null",
+            _ServerArgs,
+            {"prefill_decode_interval": None},
+            None,
+            {"prefill_decode_interval": 2},
+        ),
     ],
 )
 def test_plain_variants_and_none_default_get_interval_2(
-    mode, args_cls, init_kwargs, cli_argv, caplog
+    mode, args_cls, init_kwargs, cli_argv, want_applied, caplog
 ):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
@@ -367,7 +415,7 @@ def test_plain_variants_and_none_default_get_interval_2(
     with caplog.at_level(logging.INFO):
         applied = start_defaults.apply_start_defaults(args)
 
-    assert applied == {"prefill_decode_interval": 2}
+    assert applied == want_applied
     assert args.prefill_decode_interval == 2
     assert len([r for r in caplog.records if "Start default:" in r.message]) == 1
 
@@ -556,6 +604,8 @@ def test_validate_prefill_delay_rejection_rolls_back_default(initial, caplog):
     assert retry == {}
     assert args.calls == 1
     assert args.prefill_decode_interval == initial
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 0
     assert not any("Start default:" in r.message for r in caplog.records)
     assert (
         len(
@@ -590,18 +640,24 @@ def test_validate_prefill_delay_runtime_error_restores_and_retries(initial, capl
         with pytest.raises(RuntimeError, match="transient validation error"):
             start_defaults.apply_start_defaults(args)
         assert args.prefill_decode_interval == initial
+        assert args.max_consecutive_prefill_rounds == 0
+        assert args.prefill_interval_min_decoding == 0
         assert args.calls == 1
 
         # Second call must retry and revalidate rather than returning with an unvalidated value.
         with pytest.raises(RuntimeError, match="transient validation error"):
             start_defaults.apply_start_defaults(args)
         assert args.prefill_decode_interval == initial
+        assert args.max_consecutive_prefill_rounds == 0
+        assert args.prefill_interval_min_decoding == 0
         assert args.calls == 2
         assert not any("Start default:" in r.message for r in caplog.records)
 
         # Once validation succeeds, the default applies and subsequent calls become idempotent.
-        assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+        assert start_defaults.apply_start_defaults(args) == _DEFAULT_APPLIED
         assert args.prefill_decode_interval == 2
+        assert args.max_consecutive_prefill_rounds == 4
+        assert args.prefill_interval_min_decoding == 48
         assert args.calls == 3
         assert start_defaults.apply_start_defaults(args) == {}
         assert args.calls == 3
@@ -743,10 +799,15 @@ def test_nested_launch_context_preserves_outer_provenance_and_shares_decision(
 
     # Inner explicit 0 must not erase outer omission provenance.
     omitted = args_factory()
+    want_applied = (
+        _DEFAULT_APPLIED
+        if hasattr(omitted, "prefill_interval_min_decoding")
+        else {"prefill_decode_interval": 2}
+    )
     with start_defaults.launch_context(omitted, ["--model", "org/m"]):
         with start_defaults.launch_context(omitted, ["--prefill-decode-interval=0"]):
             pass
-        assert start_defaults.apply_start_defaults(omitted) == {"prefill_decode_interval": 2}
+        assert start_defaults.apply_start_defaults(omitted) == want_applied
     assert omitted.prefill_decode_interval == 2
 
     # Inner argv must not leak omission provenance back to an outer argv=None context.
@@ -917,9 +978,7 @@ def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenan
     weak_state = start_defaults.StartDefaultsState()
     weak_args = _ServerArgs(prefill_decode_interval=0)
     with start_defaults.launch_context(weak_args, ["--model", "org/m"], state=weak_state):
-        assert start_defaults.apply_start_defaults(weak_args, state=weak_state) == {
-            "prefill_decode_interval": 2
-        }
+        assert start_defaults.apply_start_defaults(weak_args, state=weak_state) == _DEFAULT_APPLIED
     assert weak_state._entries == {}
     assert start_defaults._LAUNCH_STATE.get() == ()
 
@@ -946,12 +1005,15 @@ def test_remember_cli_argv_inside_launch_context_targets_active_frame(monkeypatc
     assert preserved.prefill_decode_interval == 0
 
     applied_inside = args_factory()
+    want_applied = (
+        _DEFAULT_APPLIED
+        if hasattr(applied_inside, "prefill_interval_min_decoding")
+        else {"prefill_decode_interval": 2}
+    )
     start_defaults.remember_cli_argv(applied_inside, ["--prefill-decode-interval=0"], state=state)
     with start_defaults.launch_context(applied_inside, state=state):
         start_defaults.remember_cli_argv(applied_inside, [], state=state)
-        assert start_defaults.apply_start_defaults(applied_inside, state=state) == {
-            "prefill_decode_interval": 2
-        }
+        assert start_defaults.apply_start_defaults(applied_inside, state=state) == want_applied
     assert applied_inside.prefill_decode_interval == 2
 
     nested = args_factory()
@@ -1725,7 +1787,7 @@ def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
         dc = _CyclicArgs(marker=marker)
         dc.validate_prefill_delay = MethodType(_validate, dc)
         start_defaults.remember_cli_argv(dc, ["--model", "org/m"])
-        assert start_defaults.apply_start_defaults(dc) == {"prefill_decode_interval": 2}
+        assert start_defaults.apply_start_defaults(dc) == _DEFAULT_APPLIED
         return weakref.ref(marker)
 
     refs = [
@@ -1787,8 +1849,10 @@ def test_multi_node_leader_keeps_engine_default_matching_worker_pods(monkeypatch
 
     single = _ServerArgs(nnodes=1, node_rank=0)
     start_defaults.remember_cli_argv(single, ["--model", "org/m"])
-    assert start_defaults.apply_start_defaults(single) == {"prefill_decode_interval": 2}
+    assert start_defaults.apply_start_defaults(single) == _DEFAULT_APPLIED
     assert single.prefill_decode_interval == 2
+    assert single.max_consecutive_prefill_rounds == 4
+    assert single.prefill_interval_min_decoding == 48
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -1856,8 +1920,10 @@ def test_opt_in_env_values_enable_default(monkeypatch, on):
     args = _ServerArgs()
     start_defaults.remember_cli_argv(args, ["--model", "org/m"])
     monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", on)
-    assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+    assert start_defaults.apply_start_defaults(args) == _DEFAULT_APPLIED
     assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 4
+    assert args.prefill_interval_min_decoding == 48
 
 
 def test_invalid_defaults_env_exits_2_on_cli_before_launch(monkeypatch, caplog):
@@ -1993,3 +2059,483 @@ def test_python_servicer_refuses_invalid_defaults_env_with_exit_2(monkeypatch, c
         asyncio.run(_run_python_serve_grpc(monkeypatch, args))
     assert exc.value.code == 2
     assert "SMG_TOKENSPEED_SERVICER_DEFAULTS" in caplog.text
+
+
+def _install_fake_tokenspeed_platform(
+    monkeypatch, *, is_nvidia: bool, arch_version: object = None, error: BaseException | None = None
+) -> None:
+    def _current_platform():
+        if error is not None:
+            raise error
+        return SimpleNamespace(is_nvidia=is_nvidia, arch_version=arch_version)
+
+    pkg = _mod("tokenspeed_kernel")
+    pkg.__path__ = []
+    plat = _mod("tokenspeed_kernel.platform", current_platform=_current_platform)
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel", pkg)
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.platform", plat)
+
+
+def _install_fake_torch(
+    monkeypatch,
+    *,
+    hip: str | None = None,
+    available: bool = True,
+    capability: object = (9, 0),
+    error: BaseException | None = None,
+) -> None:
+    def _get_capability():
+        if error is not None:
+            raise error
+        return capability
+
+    fake_torch = _mod(
+        "torch",
+        version=SimpleNamespace(hip=hip),
+        cuda=SimpleNamespace(
+            is_available=lambda: available,
+            get_device_capability=_get_capability,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+
+def test_detect_compute_capability_prefers_tokenspeed_platform_and_rejects_non_nvidia(
+    monkeypatch, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    _install_fake_torch(monkeypatch, hip=None, available=True, capability=(10, 0))
+
+    _install_fake_tokenspeed_platform(
+        monkeypatch, is_nvidia=True, arch_version=SimpleNamespace(major=10, minor=0)
+    )
+    assert start_defaults.detect_compute_capability() == (10, 0)
+
+    _install_fake_tokenspeed_platform(
+        monkeypatch, is_nvidia=True, arch_version=SimpleNamespace(major=10, minor=3)
+    )
+    assert start_defaults.detect_compute_capability() == (10, 3)
+
+    _install_fake_tokenspeed_platform(
+        monkeypatch, is_nvidia=True, arch_version=SimpleNamespace(major=9, minor=0)
+    )
+    assert start_defaults.detect_compute_capability() == (9, 0)
+
+    _install_fake_tokenspeed_platform(
+        monkeypatch, is_nvidia=True, arch_version=SimpleNamespace(major=0, minor=0)
+    )
+    assert start_defaults.detect_compute_capability() is None
+
+    _install_fake_tokenspeed_platform(monkeypatch, is_nvidia=True, arch_version=(True, 0))
+    assert start_defaults.detect_compute_capability() is None
+
+    # Non-NVIDIA TokenSpeed platforms (ROCm/NPU/CPU) must never fall through to torch.cuda.
+    _install_fake_tokenspeed_platform(
+        monkeypatch, is_nvidia=False, arch_version=SimpleNamespace(major=10, minor=0)
+    )
+    assert start_defaults.detect_compute_capability() is None
+
+    _install_fake_tokenspeed_platform(
+        monkeypatch, is_nvidia=True, error=RuntimeError("platform probe failed")
+    )
+    with caplog.at_level(logging.DEBUG):
+        assert start_defaults.detect_compute_capability() is None
+    assert "platform probe failed" in caplog.text
+
+
+def test_detect_compute_capability_falls_back_to_loaded_torch_cuda_excluding_rocm(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel", None)
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.platform", None)
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    assert start_defaults.detect_compute_capability() is None
+    assert "torch" not in sys.modules
+
+    _install_fake_torch(monkeypatch, hip=None, available=True, capability=(10, 0))
+    assert start_defaults.detect_compute_capability() == (10, 0)
+
+    _install_fake_torch(monkeypatch, hip=None, available=True, capability=(9, 0))
+    assert start_defaults.detect_compute_capability() == (9, 0)
+
+    _install_fake_torch(monkeypatch, hip="6.2.0", available=True, capability=(10, 3))
+    assert start_defaults.detect_compute_capability() is None
+
+    _install_fake_torch(monkeypatch, hip=None, available=False, capability=(10, 0))
+    assert start_defaults.detect_compute_capability() is None
+
+    _install_fake_torch(
+        monkeypatch, hip=None, available=True, error=RuntimeError("cuda unavailable")
+    )
+    assert start_defaults.detect_compute_capability() is None
+
+
+@pytest.mark.parametrize(
+    ("capability", "want_min"),
+    [
+        ((10, 0), 64),
+        ((10, 3), 64),
+        ((12, 0), 64),
+        ((9, 0), 48),
+        ((8, 9), 48),
+        ((8, 0), 48),
+        (None, 48),
+    ],
+)
+def test_min_decoding_default_scales_by_cuda_capability(monkeypatch, capability, want_min, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: capability)
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {
+        "prefill_decode_interval": 2,
+        "max_consecutive_prefill_rounds": 4,
+        "prefill_interval_min_decoding": want_min,
+    }
+    assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 4
+    assert args.prefill_interval_min_decoding == want_min
+    lines = [r.message for r in caplog.records if "Start default:" in r.message]
+    assert len(lines) == 1
+    assert f"--prefill-interval-min-decoding {want_min}" in lines[0]
+    assert "--max-consecutive-prefill-rounds 4" in lines[0]
+
+
+def test_sm100_serve_rust_advertises_and_launches_with_min_decoding_64(
+    monkeypatch, tmp_path, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
+
+    advertised = json.loads(recorded["server_kwargs"]["server_args_json"])
+    assert advertised["prefill_decode_interval"] == 2
+    assert advertised["max_consecutive_prefill_rounds"] == 4
+    assert advertised["prefill_interval_min_decoding"] == 64
+    assert recorded["headless"].prefill_interval_min_decoding == 64
+    assert recorded["headless"].max_consecutive_prefill_rounds == 4
+    unpickled = pickle.loads(pickle.dumps(recorded["headless"]))
+    assert unpickled.prefill_interval_min_decoding == 64
+    assert unpickled.max_consecutive_prefill_rounds == 4
+
+
+@pytest.mark.parametrize("device", ["cpu", "npu", "xpu"])
+def test_non_cuda_device_arg_uses_48_without_probing_gpu(monkeypatch, device):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    probe = Mock(side_effect=AssertionError("local GPU must not be probed on non-CUDA device"))
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", probe)
+
+    args = SimpleNamespace(
+        disaggregation_mode="null",
+        device=device,
+        prefill_decode_interval=0,
+        max_consecutive_prefill_rounds=0,
+        prefill_interval_min_decoding=0,
+    )
+    with start_defaults.launch_context(args, ["--model", "org/m", "--device", device]):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {
+        "prefill_decode_interval": 2,
+        "max_consecutive_prefill_rounds": 4,
+        "prefill_interval_min_decoding": 48,
+    }
+    assert probe.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"nnodes": 2},
+        {
+            "nnodes": None,
+            "mapping": SimpleNamespace(attn=SimpleNamespace(dp_size=1, has_dp=False), nnodes=2),
+        },
+        {"nnodes": 1, "node_rank": 1},
+    ],
+)
+def test_min_decoding_multinode_skips_local_gpu_probe_for_rank_agreement(monkeypatch, overrides):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    probe = Mock(side_effect=AssertionError("multi-node launch must not probe local GPU"))
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", probe)
+
+    args = _ServerArgs(**overrides)
+    assert start_defaults.default_prefill_interval_min_decoding(args) == 48
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(args) == {}
+    assert args.prefill_decode_interval == 0
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 0
+    assert probe.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("argv", "init_kwargs", "want_pdi", "want_consec", "want_min"),
+    [
+        # Explicit --prefill-interval-min-decoding 0 disables gating while keeping pdi=2.
+        (["--model", "org/m", "--prefill-interval-min-decoding", "0"], {}, 2, 0, 0),
+        (["--model", "org/m", "--prefill-interval-min-decoding=0"], {}, 2, 0, 0),
+        (["--model", "org/m", "--prefill_interval_min_decoding", "0"], {}, 2, 0, 0),
+        (["--model", "org/m", "--prefill_interval_min_decoding=0"], {}, 2, 0, 0),
+        # Explicit custom non-zero min-decoding value is never overridden.
+        (
+            ["--model", "org/m", "--prefill-interval-min-decoding", "32"],
+            {"prefill_interval_min_decoding": 32},
+            2,
+            0,
+            32,
+        ),
+        # Explicit --max-consecutive-prefill-rounds 0 keeps both companion flags at 0 so
+        # TokenSpeed never receives min-decoding > 0 without max-consecutive-prefill-rounds > 0.
+        (["--model", "org/m", "--max-consecutive-prefill-rounds", "0"], {}, 2, 0, 0),
+        (["--model", "org/m", "--max-consecutive-prefill-rounds=0"], {}, 2, 0, 0),
+        (["--model", "org/m", "--max_consecutive_prefill_rounds=0"], {}, 2, 0, 0),
+        (["--model", "org/m", "--max_consecutive_prefill_rounds=0"], {}, 2, 0, 0),
+        # Explicit --prefill-decode-interval leaves min-decoding and consecutive rounds untouched.
+        (["--model", "org/m", "--prefill-decode-interval", "0"], {}, 0, 0, 0),
+        (
+            ["--model", "org/m", "--prefill-decode-interval", "2"],
+            {"prefill_decode_interval": 2},
+            2,
+            0,
+            0,
+        ),
+        (
+            ["--model", "org/m", "--prefill-decode-interval", "4"],
+            {"prefill_decode_interval": 4},
+            4,
+            0,
+            0,
+        ),
+        # Tokens after `--` and unrelated prefix flags do not suppress defaulting.
+        (["--model", "org/m", "--", "--prefill-interval-min-decoding", "0"], {}, 2, 4, 64),
+        (["--model", "org/m", "--prefill-interval-min-decoding-extra", "0"], {}, 2, 4, 64),
+        (["--model", "org/m", "--max-consecutive-prefill-rounds-extra", "0"], {}, 2, 4, 64),
+    ],
+)
+def test_min_decoding_respects_explicit_cli_flags_and_custom_values(
+    monkeypatch, argv, init_kwargs, want_pdi, want_consec, want_min
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+    args = _ServerArgs(**init_kwargs)
+
+    async def fake_serve_rust(parsed):
+        rust.TokenSpeedLauncher().prepare(parsed)
+        return 0
+
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, argv, args, serve_rust_cb=fake_serve_rust)
+    assert exc.value.code == 0
+    assert args.prefill_decode_interval == want_pdi
+    assert args.max_consecutive_prefill_rounds == want_consec
+    assert args.prefill_interval_min_decoding == want_min
+
+
+def test_min_decoding_preserves_existing_positive_max_consecutive_and_nonzero_defaults(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+
+    # Existing positive max_consecutive_prefill_rounds is kept while min_decoding defaults to 64.
+    args = _ServerArgs(
+        prefill_decode_interval=None,
+        max_consecutive_prefill_rounds=8,
+        prefill_interval_min_decoding=None,
+    )
+    applied = start_defaults.apply_start_defaults(args)
+    assert applied == {"prefill_decode_interval": 2, "prefill_interval_min_decoding": 64}
+    assert args.max_consecutive_prefill_rounds == 8
+    assert args.prefill_interval_min_decoding == 64
+
+    # Non-zero dataclass default explicitly set to 0 is preserved.
+    @dataclasses.dataclass
+    class _NonZeroMinDecodingArgs(_ServerArgs):
+        prefill_interval_min_decoding: object = 32
+
+    nz_min = _NonZeroMinDecodingArgs(prefill_interval_min_decoding=0)
+    start_defaults.remember_cli_argv(nz_min, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(nz_min) == {"prefill_decode_interval": 2}
+    assert nz_min.prefill_interval_min_decoding == 0
+    assert nz_min.max_consecutive_prefill_rounds == 0
+
+    @dataclasses.dataclass
+    class _NonZeroConsecArgs(_ServerArgs):
+        max_consecutive_prefill_rounds: object = 6
+
+    nz_consec = _NonZeroConsecArgs(max_consecutive_prefill_rounds=0)
+    start_defaults.remember_cli_argv(nz_consec, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(nz_consec) == {"prefill_decode_interval": 2}
+    assert nz_consec.max_consecutive_prefill_rounds == 0
+    assert nz_consec.prefill_interval_min_decoding == 0
+
+
+def test_min_decoding_skips_gpu_probe_on_opt_out_disaggregation_explicit_pdi_and_older_args(
+    monkeypatch, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    probe = Mock(side_effect=AssertionError("GPU probe should not run when gating is skipped"))
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", probe)
+
+    # SMG_TOKENSPEED_SERVICER_DEFAULTS=off
+    off_args = _ServerArgs()
+    start_defaults.remember_cli_argv(off_args, ["--model", "org/m"])
+    assert (
+        start_defaults.apply_start_defaults(
+            off_args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+        == {}
+    )
+    assert off_args.prefill_interval_min_decoding == 0
+    assert off_args.max_consecutive_prefill_rounds == 0
+
+    # Disaggregation modes
+    for role in ("prefill", "decode", "encode"):
+        pd_args = _ServerArgs(disaggregation_mode=role)
+        start_defaults.remember_cli_argv(
+            pd_args, ["--model", "org/m", "--disaggregation-mode", role]
+        )
+        assert start_defaults.apply_start_defaults(pd_args) == {}
+        assert pd_args.prefill_interval_min_decoding == 0
+        assert pd_args.max_consecutive_prefill_rounds == 0
+
+    # Explicit --prefill-decode-interval
+    exp_args = _ServerArgs(prefill_decode_interval=2)
+    start_defaults.remember_cli_argv(
+        exp_args, ["--model", "org/m", "--prefill-decode-interval", "2"]
+    )
+    assert start_defaults.apply_start_defaults(exp_args) == {}
+    assert exp_args.prefill_interval_min_decoding == 0
+    assert exp_args.max_consecutive_prefill_rounds == 0
+
+    # Older TokenSpeed ServerArgs lacking prefill_interval_min_decoding
+    older = _OlderIntervalServerArgs()
+    start_defaults.remember_cli_argv(older, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        assert start_defaults.apply_start_defaults(older) == {"prefill_decode_interval": 2}
+    assert older.prefill_decode_interval == 2
+    assert not hasattr(older, "prefill_interval_min_decoding")
+    assert not hasattr(older, "max_consecutive_prefill_rounds")
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+    assert probe.call_count == 0
+
+
+def test_older_scheduler_config_without_min_decoding_keeps_interval_only(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _OldSchedulerConfig:
+        prefill_decode_interval = 0
+
+    pkg = _mod("tokenspeed_engine")
+    pkg.__path__ = []
+    sched = _mod("tokenspeed_engine.scheduler", SchedulerConfig=_OldSchedulerConfig)
+    monkeypatch.setitem(sys.modules, "tokenspeed_engine", pkg)
+    monkeypatch.setitem(sys.modules, "tokenspeed_engine.scheduler", sched)
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+    assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 0
+
+
+def test_min_decoding_without_max_consecutive_attr_and_readonly_rollback(monkeypatch, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+
+    # Minimal args carrying prefill_interval_min_decoding without max_consecutive_prefill_rounds.
+    minimal = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=0,
+        prefill_interval_min_decoding=0,
+    )
+    with start_defaults.launch_context(minimal, ["--model", "org/m"]):
+        assert start_defaults.apply_start_defaults(minimal) == {
+            "prefill_decode_interval": 2,
+            "prefill_interval_min_decoding": 64,
+        }
+    assert minimal.prefill_decode_interval == 2
+    assert minimal.prefill_interval_min_decoding == 64
+    assert not hasattr(minimal, "max_consecutive_prefill_rounds")
+
+    # Read-only prefill_interval_min_decoding rolls back max_consecutive_prefill_rounds cleanly.
+    class _ReadOnlyMinDecoding:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return 0
+
+    ro = _ReadOnlyMinDecoding()
+    start_defaults.remember_cli_argv(ro, ["--model", "org/m"])
+    with caplog.at_level(logging.WARNING):
+        assert start_defaults.apply_start_defaults(ro) == {"prefill_decode_interval": 2}
+    assert ro.prefill_decode_interval == 2
+    assert ro.max_consecutive_prefill_rounds == 0
+    assert ro.prefill_interval_min_decoding == 0
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "--prefill-interval-min-decoding 64" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("capability", "argv", "want_pdi", "want_consec", "want_min"),
+    [
+        ((10, 0), ["--servicer-impl", "python", "--model", "org/m"], 2, 4, 64),
+        ((9, 0), ["--servicer-impl", "python", "--model", "org/m"], 2, 4, 48),
+        (
+            (10, 0),
+            [
+                "--servicer-impl",
+                "python",
+                "--model",
+                "org/m",
+                "--prefill-interval-min-decoding",
+                "0",
+            ],
+            2,
+            0,
+            0,
+        ),
+    ],
+)
+def test_python_servicer_parity_with_min_decoding(
+    monkeypatch, capability, argv, want_pdi, want_consec, want_min
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: capability)
+    args = _ServerArgs()
+
+    async def fake_serve_grpc(parsed):
+        await _run_python_serve_grpc(monkeypatch, parsed)
+
+    _run_cli(
+        monkeypatch,
+        argv,
+        args,
+        serve_rust_cb=lambda _a: asyncio.sleep(0),
+        serve_grpc_cb=fake_serve_grpc,
+    )
+    assert args.prefill_decode_interval == want_pdi
+    assert args.max_consecutive_prefill_rounds == want_consec
+    assert args.prefill_interval_min_decoding == want_min
