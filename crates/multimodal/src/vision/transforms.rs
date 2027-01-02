@@ -8301,6 +8301,29 @@ pub(crate) fn resize_bicubic_torch_aa_into(
     out_h: u32,
     out: &mut [u8],
 ) {
+    resize_bicubic_torch_aa_into_with(image, out_w, out_h, Buffers::Pooled, out);
+}
+
+/// Resizes `image` into `out` while freeing intermediate band scratch instead of retaining it in
+/// `buffer_pool`, so callers that allocate a planar output behind the resized frame hold at most
+/// two image-scale buffers at once.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn resize_bicubic_torch_aa_into_fresh_band(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+) {
+    resize_bicubic_torch_aa_into_with(image, out_w, out_h, Buffers::Fresh, out);
+}
+
+fn resize_bicubic_torch_aa_into_with(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     let want = (out_w as usize)
         .checked_mul(out_h as usize)
         .and_then(|pixels| pixels.checked_mul(3));
@@ -8316,18 +8339,21 @@ pub(crate) fn resize_bicubic_torch_aa_into(
         (in_w as u32, in_h as u32),
         (out_w, out_h),
         (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
-        Buffers::Pooled,
+        buffers,
         out,
     );
     #[cfg(not(target_arch = "x86_64"))]
-    out.copy_from_slice(&super::torch_resample::resize_rgb(
-        &data,
-        in_w,
-        in_h,
-        out_w as usize,
-        out_h as usize,
-        PilResizeFilter::Bicubic,
-    ));
+    {
+        let _ = buffers;
+        out.copy_from_slice(&super::torch_resample::resize_rgb(
+            &data,
+            in_w,
+            in_h,
+            out_w as usize,
+            out_h as usize,
+            PilResizeFilter::Bicubic,
+        ));
+    }
 }
 
 pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {

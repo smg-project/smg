@@ -1,5 +1,8 @@
 shows: Under a least-load profile twenty requests that leave together all go to the idle worker, as the gateway's count of what the burst sent it stays under the busy worker's queue.
 
+gateway:
+  args: [--max-concurrent-requests, "0"]
+
 workers:
   - name: idle
   - name: busy

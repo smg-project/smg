@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{array, net::Ipv4Addr, sync::Arc};
 
 use openai_protocol::{
     model_card::ModelCard,
@@ -6,6 +6,7 @@ use openai_protocol::{
 };
 use smg_grand_central::document::{OverloadSpec, Pairing, PolicySpec};
 use smg_worker::identity::basic::{ConnectionMode, Worker};
+use tokio::net::TcpSocket;
 use tower::ServiceExt;
 
 use super::*;
@@ -2137,6 +2138,34 @@ fn startup_with_future_is_send() {
     assert_send(&sw);
 }
 
+/// Reserves `N` distinct loopback ports on Linux via non-listening `SO_REUSEADDR` sockets so
+/// parallel tests cannot claim them before bind or rebind; on Linux a reserved port accepts
+/// only `SO_REUSEADDR` binds.
+#[must_use = "ports stay reserved only while the guard lives"]
+struct ReservedPorts<const N: usize> {
+    ports: [u16; N],
+    _guards: Option<[TcpSocket; N]>,
+}
+
+fn reserve_distinct_unused_ports<const N: usize>() -> ReservedPorts<N> {
+    let sockets: [TcpSocket; N] = array::from_fn(|_| {
+        let socket = TcpSocket::new_v4().expect("create IPv4 TCP socket");
+        socket.set_reuseaddr(true).expect("enable SO_REUSEADDR");
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind ephemeral port");
+        socket
+    });
+    let ports = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().expect("local addr").port());
+    let guards = cfg!(target_os = "linux").then_some(sockets);
+    ReservedPorts {
+        ports,
+        _guards: guards,
+    }
+}
+
 /// On a current-thread runtime an aborted but unjoined task still holds its port, so a missing
 /// join fails the immediate rebind.
 #[tokio::test]
@@ -2148,14 +2177,6 @@ async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediat
         server::{startup_with_metrics_handle, Extensions, ServerConfig},
     };
 
-    let reserve_port = || -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind ephemeral port")
-            .local_addr()
-            .expect("local addr")
-            .port()
-    };
-
     let occupied_data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind data port");
     let data_addr = occupied_data.local_addr().expect("data addr");
     let data_port = data_addr.port();
@@ -2163,59 +2184,70 @@ async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediat
     let recorder = PrometheusBuilder::new().build_recorder();
     let expected_http_err = format!("Failed to bind the HTTP listener on {data_addr}");
 
-    let (metrics_port, probe_port) = {
-        let mut tries = 0u8;
-        loop {
-            let mut m_port = reserve_port();
-            while m_port == data_port {
-                m_port = reserve_port();
-            }
-            let mut p_port = reserve_port();
-            while p_port == data_port || p_port == m_port {
-                p_port = reserve_port();
-            }
+    // Also run with no probe so no probe-shutdown yield masks an unjoined metrics task.
+    for with_probe in [true, false] {
+        let reserved = {
+            let mut tries = 0u8;
+            loop {
+                let reserved = reserve_distinct_unused_ports::<2>();
+                let [m_port, p_port] = reserved.ports;
 
-            let router_config = RouterConfig {
-                host: "127.0.0.1".to_string(),
-                port: data_port,
-                health_check_port: Some(p_port),
-                disable_tokenizer_autoload: true,
-                ..RouterConfig::default()
-            };
-            let config = ServerConfig {
-                prometheus_config: Some(PrometheusConfig {
+                let router_config = RouterConfig {
                     host: "127.0.0.1".to_string(),
-                    port: m_port,
-                    duration_buckets: None,
-                }),
-                ..ServerConfig::minimal(router_config)
-            };
+                    port: data_port,
+                    health_check_port: with_probe.then_some(p_port),
+                    disable_tokenizer_autoload: true,
+                    ..RouterConfig::default()
+                };
+                let config = ServerConfig {
+                    prometheus_config: Some(PrometheusConfig {
+                        host: "127.0.0.1".to_string(),
+                        port: m_port,
+                        duration_buckets: None,
+                    }),
+                    ..ServerConfig::minimal(router_config)
+                };
 
-            let err =
-                startup_with_metrics_handle(config, Extensions::new(), Some(recorder.handle()))
-                    .await
-                    .expect_err("startup_with must fail when data port is already occupied");
-            let msg = err.to_string();
-            if msg.contains(&expected_http_err) {
-                break (m_port, p_port);
+                let Err(err) =
+                    startup_with_metrics_handle(config, Extensions::new(), Some(recorder.handle()))
+                        .await
+                else {
+                    panic!(
+                        "startup_with must fail when data port is already occupied (with_probe = {with_probe})"
+                    );
+                };
+                let msg = err.to_string();
+                if msg.contains(&expected_http_err) {
+                    break reserved;
+                }
+                // Retry with fresh ephemeral ports if a side listener hit a
+                // transient port collision before reaching HTTP listener bind.
+                let is_side_port_collision = msg.contains("failed to bind metrics server")
+                    || (with_probe && msg.contains("failed to bind probe listener"));
+                tries += 1;
+                assert!(
+                    is_side_port_collision && tries < 8,
+                    "expected HTTP listener bind failure ({expected_http_err}, with_probe = {with_probe}), got: {msg} (on Linux, reserved ports accept only SO_REUSEADDR binds)"
+                );
             }
-            // Retry with fresh ephemeral ports if a side listener hit a
-            // transient port collision before reaching HTTP listener bind.
-            let is_side_port_collision = msg.contains("failed to bind metrics server")
-                || msg.contains("failed to bind probe listener");
-            tries += 1;
-            assert!(
-                is_side_port_collision && tries < 8,
-                "expected HTTP listener bind failure ({expected_http_err}), got: {msg}"
-            );
+        };
+        let [metrics_port, probe_port] = reserved.ports;
+
+        std::net::TcpListener::bind(("127.0.0.1", metrics_port)).unwrap_or_else(|e| {
+            panic!(
+                "metrics port {metrics_port} must be immediately rebindable after startup_with fails (with_probe = {with_probe}): {e}"
+            )
+        });
+        if with_probe {
+            std::net::TcpListener::bind(("127.0.0.1", probe_port)).unwrap_or_else(|e| {
+                panic!(
+                    "probe port {probe_port} must be immediately rebindable after startup_with fails (with_probe = {with_probe}): {e}"
+                )
+            });
         }
-    };
 
-    std::net::TcpListener::bind(("127.0.0.1", metrics_port))
-        .expect("metrics port must be immediately rebindable after startup_with fails");
-    std::net::TcpListener::bind(("127.0.0.1", probe_port))
-        .expect("probe port must be immediately rebindable after startup_with fails");
-
+        drop(reserved);
+    }
     drop(occupied_data);
 }
 

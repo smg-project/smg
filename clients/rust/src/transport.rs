@@ -10,6 +10,15 @@ pub(crate) struct Transport {
 }
 
 const RETRYABLE_STATUSES: &[u16] = &[429, 500, 503];
+/// Maximum server-advertised `Retry-After` honored before failing fast (matches Python client).
+const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryAfter {
+    Absent,
+    Wait(std::time::Duration),
+    TooLong,
+}
 
 impl Transport {
     #[expect(
@@ -102,10 +111,9 @@ impl Transport {
         builder: RequestBuilder,
         body: Option<T>,
     ) -> Result<Response, SmgError> {
-        let max_attempts = self.config.max_retries + 1;
         let mut last_err = None;
 
-        for attempt in 0..max_attempts {
+        for attempt in 0..=self.config.max_retries {
             let req = match &body {
                 Some(b) => builder
                     .try_clone()
@@ -119,15 +127,12 @@ impl Transport {
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if RETRYABLE_STATUSES.contains(&status) && attempt < max_attempts - 1 {
-                        let delay = resp
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<f64>().ok())
-                            .filter(|&v| v.is_finite() && v >= 0.0)
-                            .map(std::time::Duration::from_secs_f64)
-                            .unwrap_or_else(|| backoff_delay(attempt));
+                    if RETRYABLE_STATUSES.contains(&status) && attempt < self.config.max_retries {
+                        let delay = match parse_retry_after(resp.headers()) {
+                            RetryAfter::Wait(delay) => delay,
+                            RetryAfter::Absent => backoff_delay(attempt),
+                            RetryAfter::TooLong => return check_status(resp).await,
+                        };
 
                         let body_text = resp.text().await.unwrap_or_default();
                         last_err = Some(SmgError::from_status(status, &body_text));
@@ -137,7 +142,7 @@ impl Transport {
                     return check_status(resp).await;
                 }
                 Err(e) => {
-                    if attempt < max_attempts - 1 && is_retryable_error(&e) {
+                    if attempt < self.config.max_retries && is_retryable_error(&e) {
                         last_err = Some(SmgError::Connection(e));
                         tokio::time::sleep(backoff_delay(attempt)).await;
                         continue;
@@ -158,6 +163,21 @@ async fn check_status(resp: Response) -> Result<Response, SmgError> {
     }
     let body = resp.text().await.unwrap_or_default();
     Err(SmgError::from_status(status, &body))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> RetryAfter {
+    let Some(secs) = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v >= 0.0)
+    else {
+        return RetryAfter::Absent;
+    };
+    match std::time::Duration::try_from_secs_f64(secs) {
+        Ok(delay) if delay <= MAX_RETRY_AFTER => RetryAfter::Wait(delay),
+        _ => RetryAfter::TooLong,
+    }
 }
 
 fn backoff_delay(attempt: u32) -> std::time::Duration {

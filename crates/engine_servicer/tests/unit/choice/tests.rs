@@ -378,7 +378,6 @@ fn direct_abort_and_finished_close_choice_on_handle_error() {
     assert!(!wrapped.is_open());
 }
 
-type PrefillSample = (u32, f64, f64);
 type SampleItem = (Option<PrefillSample>, vllm::GenerateResponse);
 
 struct SampleEngine {
@@ -417,7 +416,7 @@ impl FrontendFinish for SampleEngine {
 }
 
 impl EngineChoice for SampleEngine {
-    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         self.sample.take()
     }
 
@@ -492,7 +491,10 @@ async fn prefill_probe_disarms_on_engine_sample_and_falls_back_when_absent() {
         SampleEngine {
             items: std::collections::VecDeque::from([
                 (None, chunk_item(vec![], 200, 0)),
-                (Some((200, 10.0, 10.5)), chunk_item(vec![10], 200, 0)),
+                (
+                    Some(PrefillSample::EngineInterval(200, 10.0, 10.5)),
+                    chunk_item(vec![10], 200, 0),
+                ),
                 (None, complete_item("length", 200, 0)),
             ]),
             sample: None,
@@ -510,6 +512,7 @@ async fn prefill_probe_disarms_on_engine_sample_and_falls_back_when_absent() {
         1,
         "engine sample disarms armed probe and empty chunk does not fire early"
     );
+    assert_eq!(loads.prefill_intervals(0), vec![(10.0, 10.5)]);
 
     let fallback_start = tokio::time::Instant::now();
     let fallback_metrics = metrics.request(Instant::now(), Some(1), 100, Some(4), 1);

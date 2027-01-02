@@ -7490,6 +7490,111 @@ fn decisions_with_distinct_images_spread_across_workers_and_keep_affinity() {
     assert_eq!(followup_worker, first_worker);
 }
 
+#[test]
+fn chat_conversation_with_resigned_image_url_stays_on_cached_worker() {
+    use openai_protocol::{chat::ChatCompletionRequest, common::GenerationRequest};
+    use serde_json::json;
+
+    let make = |messages: serde_json::Value| -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+            "model": "vlm",
+            "messages": messages,
+        }))
+        .unwrap()
+    };
+
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.5,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+    ]);
+
+    let s3_url = |turn: usize| {
+        format!(
+            "https://bucket.s3.us-east-1.amazonaws.com/chat/42/photo.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=sig{turn:04}"
+        )
+    };
+    let turn1 = make(json!([
+        {"role": "system", "content": "you are a concise vision assistant"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": s3_url(0)}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]}
+    ]));
+    let turn1_key = turn1.routing_text();
+    let first_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn1_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Give the cached worker slight load so a cache miss falls back to an idle worker.
+    workers[first_worker].increment_load();
+    let mut history = vec![
+        json!({"role": "system", "content": "you are a concise vision assistant"}),
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": s3_url(0)}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]}),
+    ];
+    for turn in 1..6 {
+        history[1] = json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": s3_url(turn)}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]});
+        history.push(json!({"role": "assistant", "content": format!("reply turn {turn}")}));
+        history.push(json!({"role": "user", "content": format!("follow-up question {turn}")}));
+        let key = make(json!(history)).routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            chosen, first_worker,
+            "turn {turn} with re-signed S3 URL must hit the cached worker"
+        );
+    }
+
+    // A distinct non-signature query parameter must not falsely hit the first worker's cache.
+    let other_img = make(json!([
+        {"role": "system", "content": "you are a concise vision assistant"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://bucket.s3.us-east-1.amazonaws.com/chat/42/photo.jpg?versionId=v2&X-Amz-Signature=sig9999"}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]}
+    ]));
+    let other_key = other_img.routing_text();
+    let other_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&other_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        other_worker, first_worker,
+        "distinct versionId must miss the cached worker and pick an idle worker"
+    );
+}
+
 /// The class the request's selection tag holds for the worker `info` picks,
 /// with the decisions counter's lines.
 async fn picked_class(
