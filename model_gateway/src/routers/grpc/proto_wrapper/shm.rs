@@ -20,7 +20,6 @@ use std::{
 
 use memmap2::MmapOptions;
 use parking_lot::Mutex;
-use pin_project_lite::pin_project;
 #[cfg(target_os = "linux")]
 use rustix::fs::FallocateFlags;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto as tokenspeed, vllm_proto as vllm};
@@ -288,34 +287,30 @@ impl Drop for ResetTracked {
         TRACKED_SEND.set(self.0);
     }
 }
-struct ShmCleanupInner(Mutex<Vec<common::ShmHandle>>);
-impl Drop for ShmCleanupInner {
+struct ShmInner(Mutex<Vec<common::ShmHandle>>);
+impl Drop for ShmInner {
     fn drop(&mut self) {
         let _r = ResetTracked(TRACKED_SEND.replace(false));
         cleanup_mm_shm_handles(self.0.get_mut());
     }
 }
 #[derive(Clone, Default)]
-pub(crate) struct ShmCleanupGuard(Option<Arc<ShmCleanupInner>>);
-#[derive(Default)]
-pub struct ShmSendGuard(Option<Box<(Arc<ShmCleanupInner>, Vec<common::ShmHandle>)>>);
-tokio::task_local! {
-    static ACTIVE_SHM_GUARD: ShmCleanupGuard;
-}
-thread_local! {
-    static TRACKED_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+pub(crate) struct ShmCleanupGuard(Option<Arc<ShmInner>>);
+struct SendShm(Arc<ShmInner>, Vec<common::ShmHandle>, ShmCleanupGuard);
+pub struct ShmSendGuard(Option<Box<SendShm>>);
+tokio::task_local! { static ACTIVE_SHM_GUARD: ShmCleanupGuard; }
+thread_local! { static TRACKED_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 impl ShmCleanupGuard {
     pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
         let handles: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
-        Self((!handles.is_empty()).then(|| Arc::new(ShmCleanupInner(Mutex::new(handles)))))
+        Self((!handles.is_empty()).then(|| Arc::new(ShmInner(Mutex::new(handles)))))
     }
     pub(crate) fn scope<F: Future>(self, fut: F) -> impl Future<Output = F::Output> {
         ACTIVE_SHM_GUARD.scope(self, fut)
     }
     pub(crate) fn track_current(req: &ProtoGenerateRequest) -> ShmSendGuard {
         let tracked = ACTIVE_SHM_GUARD.try_with(|g| g.track_send(req));
-        tracked.unwrap_or_default()
+        tracked.unwrap_or(ShmSendGuard(None))
     }
     pub(crate) fn track_send(&self, req: &ProtoGenerateRequest) -> ShmSendGuard {
         ShmSendGuard(self.0.as_ref().and_then(|g| {
@@ -324,11 +319,11 @@ impl ShmCleanupGuard {
                 let owned = g.0.lock();
                 sent.retain(|s| owned.iter().any(|h| h.name == s.name));
             }
-            (!sent.is_empty()).then(|| Box::new((Arc::clone(g), sent)))
+            (!sent.is_empty()).then(|| Box::new(SendShm(Arc::clone(g), sent, Self::default())))
         }))
     }
 }
-pin_project! {
+pin_project_lite::pin_project! {
     /// Field order guarantees a cancelled `send` drops before `guard` can unlink `/dev/shm`.
     pub(crate) struct GuardedSend<F> { #[pin] send: F, guard: ShmSendGuard }
 }
@@ -338,17 +333,17 @@ impl<F: Future<Output = Result<super::ProtoStream, E>>, E> Future for GuardedSen
         let this = self.project();
         let active = this.guard.0.is_some();
         let _t = active.then(|| ResetTracked(TRACKED_SEND.replace(true)));
-        let Poll::Ready(out) = this.send.poll(cx) else {
-            return Poll::Pending;
-        };
-        Poll::Ready(out.map(|stream| {
-            let Some(inner) = this.guard.0.take() else {
-                return stream;
-            };
-            let (g, sent) = &*inner;
-            g.0.lock()
-                .retain(|h| !sent.iter().any(|s| s.name == h.name));
-            stream.restore_shm_on_first_error(ShmSendGuard(Some(inner)))
+        let out = std::task::ready!(this.send.poll(cx));
+        Poll::Ready(out.map(|mut stream| {
+            if let Some(mut inner) = this.guard.0.take() {
+                let SendShm(g, sent, slot) = &mut *inner;
+                g.0.lock()
+                    .retain(|h| !sent.iter().any(|s| s.name == h.name));
+                *slot = ShmCleanupGuard(Some(Arc::new(ShmInner(Mutex::new(Vec::new())))));
+                stream.hold(Box::new(slot.clone()));
+                return stream.restore_shm_on_first_error(ShmSendGuard(Some(inner)));
+            }
+            stream
         }))
     }
 }
@@ -356,13 +351,13 @@ impl ShmSendGuard {
     pub(crate) fn guard<F>(self, send: F) -> GuardedSend<F> {
         GuardedSend { send, guard: self }
     }
-    pub(crate) fn on_first_item(self, is_err: bool) {
-        if let (true, Some(inner)) = (is_err, self.0) {
-            let mut owned = inner.0 .0.lock();
-            for h in inner.1 {
-                if !owned.iter().any(|e| e.name == h.name) {
-                    owned.push(h);
-                }
+    pub(crate) fn on_first_item(self, item: &super::FanoutItem) {
+        if let (Some(b), false) = (self.0, matches!(item, Some(Ok(_)))) {
+            let to = matches!(item, Some(Err(s)) if smg_grpc_client::is_request_timeout(s));
+            if let Some(dst) = if to { b.2 .0 } else { Some(b.0) } {
+                let mut owned = dst.0.lock();
+                owned.retain(|e| !b.1.iter().any(|h| h.name == e.name));
+                owned.extend(b.1);
             }
         }
     }
@@ -732,5 +727,48 @@ mod tests {
             scoped_size < inner_size + 512,
             "scope must return TaskLocalFuture directly without doubling inner future size (inner={inner_size}, scoped={scoped_size})"
         );
+    }
+
+    #[test]
+    fn cooled_merges_worker_and_shm_hooks_into_single_wrapper() {
+        use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+
+        use super::super::{FanoutStream, ProtoStream};
+        use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9001")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let shm_then_worker = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
+            .restore_shm_on_first_error(ShmSendGuard(None))
+            .cool_on_disconnect(Arc::clone(&worker));
+        let ProtoStream::Cooled(inner) = shm_then_worker else {
+            panic!("expected Cooled wrapper");
+        };
+        assert!(
+            !matches!(inner.0, ProtoStream::Cooled(_)),
+            "attaching worker after SHM guard must reuse the single Cooled wrapper"
+        );
+        assert!(inner.1.is_some(), "worker cooldown hook must be attached");
+        assert!(inner.2.is_some(), "SHM hook must remain attached");
+
+        let worker_then_shm = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
+            .cool_on_disconnect(worker)
+            .restore_shm_on_first_error(ShmSendGuard(None));
+        let ProtoStream::Cooled(inner) = worker_then_shm else {
+            panic!("expected Cooled wrapper");
+        };
+        assert!(
+            !matches!(inner.0, ProtoStream::Cooled(_)),
+            "attaching SHM guard after worker must reuse the single Cooled wrapper"
+        );
+        assert!(
+            inner.1.is_some(),
+            "worker cooldown hook must remain attached"
+        );
+        assert!(inner.2.is_some(), "SHM hook must be attached");
     }
 }

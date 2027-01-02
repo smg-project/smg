@@ -441,11 +441,10 @@ pub(crate) struct SequentialPlan {
 }
 
 pub(crate) fn batch_skips_prefill(ws: &WorkerSelection, reqs: &[ProtoGenerateRequest]) -> bool {
-    !reqs.is_empty()
-        && reqs.iter().all(|r| r.sampling_n() > 1)
-        && ws
-            .prefill_worker()
-            .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store)
+    let non_store = ws
+        .prefill_worker()
+        .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store);
+    non_store && !reqs.is_empty() && reqs.iter().all(|r| r.sampling_n() > 1)
 }
 
 impl SequentialPlan {

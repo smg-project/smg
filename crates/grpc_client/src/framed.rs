@@ -654,23 +654,26 @@ where
 {
     use tonic::Code;
     let mut missing = body.is_some();
-    let is_grpc = head.headers.get("content-type").is_some_and(|v| {
+    let wait = head.headers.get("content-type").map_or(Some(false), |v| {
         let b = v.as_bytes();
         let m = b[..b.iter().position(|&c| c == b';').unwrap_or(b.len())].trim_ascii();
-        m.len() >= 16
-            && m[..16].eq_ignore_ascii_case(b"application/grpc")
-            && matches!(m.get(16), None | Some(b'+'))
+        let ok = m.len() >= 16 && m[..16].eq_ignore_ascii_case(b"application/grpc");
+        (ok && matches!(m.get(16), None | Some(b'+'))).then_some(true)
     });
-    if let Some(body) = body.filter(|b| is_grpc && !b.is_end_stream()) {
-        let read = Limited::new(body, MAX_ERROR_BODY_BYTES).collect();
-        match tokio::time::timeout(Duration::from_secs(2), read).await {
-            Ok(Ok(c)) => match c.trailers().and_then(Status::from_header_map) {
+    if let (Some(wait), Some(body)) = (wait, body.filter(|b| !b.is_end_stream())) {
+        let r = Limited::new(body, MAX_ERROR_BODY_BYTES).collect();
+        match if wait {
+            tokio::time::timeout(Duration::from_secs(2), r).await.ok()
+        } else {
+            futures::FutureExt::now_or_never(r)
+        } {
+            Some(Ok(c)) => match c.trailers().and_then(Status::from_header_map) {
                 Some(s) if s.code() != Code::Ok => return s,
                 Some(_) => missing = false,
                 None => {}
             },
-            Ok(Err(e)) if !e.is::<LengthLimitError>() => return Status::from_error(e),
-            Ok(Err(_)) | Err(_) => {}
+            Some(Err(e)) if !e.is::<LengthLimitError>() => return Status::from_error(e),
+            Some(Err(_)) | None => {}
         }
     }
     let n = head.status.as_u16();
@@ -1169,6 +1172,177 @@ mod tests {
             .expect_err("application/grpc+proto non-200 must still inspect trailers");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert_eq!(err.message(), "bad proto");
+    }
+
+    #[tokio::test]
+    async fn non_200_missing_content_type_preserves_ready_trailers_and_resets() {
+        use tokio::net::TcpListener;
+
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("14"));
+        trailers.insert("grpc-message", HeaderValue::from_static("upstream down"));
+        let frames: Vec<Result<http_body::Frame<Bytes>, Status>> = vec![
+            Ok(http_body::Frame::data(Bytes::from_static(
+                b"0123456789abcdef",
+            ))),
+            Ok(http_body::Frame::trailers(trailers.clone())),
+        ];
+        let body = tonic::body::Body::new(StreamBody::new(futures::stream::iter(frames)));
+        let wire = http::Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .body(body)
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("HTTP 404 without content-type must inspect ready trailers");
+        assert_eq!(
+            err.code(),
+            tonic::Code::Unavailable,
+            "missing content-type with ready grpc-status 14 trailer must return Unavailable, not Unimplemented"
+        );
+        assert_eq!(err.message(), "upstream down");
+
+        let big_frames: Vec<Result<http_body::Frame<Bytes>, Status>> = vec![
+            Ok(http_body::Frame::data(Bytes::from(vec![
+                b'x';
+                MAX_ERROR_BODY_BYTES
+                    + 1
+            ]))),
+            Ok(http_body::Frame::trailers(trailers.clone())),
+        ];
+        let big_wire = http::Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .body(tonic::body::Body::new(StreamBody::new(
+                futures::stream::iter(big_frames),
+            )))
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(big_wire, None)
+            .await
+            .expect_err("oversized body without content-type falls back to HTTP status");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert!(!crate::is_transport_failure(&err));
+
+        let plain_frames: Vec<Result<http_body::Frame<Bytes>, Status>> = vec![
+            Ok(http_body::Frame::data(Bytes::from_static(b"plain"))),
+            Ok(http_body::Frame::trailers(trailers)),
+        ];
+        let plain_wire = http::Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .header("content-type", "text/plain")
+            .body(tonic::body::Body::new(StreamBody::new(
+                futures::stream::iter(plain_frames),
+            )))
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(plain_wire, None)
+            .await
+            .expect_err("explicit text/plain skips trailer inspection");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        #[expect(clippy::disallowed_methods, reason = "test-only h2 trailer peer")]
+        let trailer_srv = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.expect("accept");
+            let mut h2 = h2::server::handshake(io).await.expect("h2");
+            if let Some(Ok((_req, mut respond))) = h2.accept().await {
+                let reply = http::Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(())
+                    .expect("reply");
+                if let Ok(mut send) = respond.send_response(reply, false) {
+                    send.reserve_capacity(16);
+                    let _ = send.send_data(Bytes::from(vec![b'x'; 16]), false);
+                    let mut t = http::HeaderMap::new();
+                    t.insert("grpc-status", HeaderValue::from_static("14"));
+                    let _ = send.send_trailers(t);
+                }
+            }
+            let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+        });
+
+        let dial = smg_worker::worker::EngineDial::default();
+        let mut channel =
+            Channel::unconnected_with(&url, crate::DEFAULT_CONNECT_TIMEOUT, &dial).expect("chan");
+        let req = call_request(
+            "/vllm.grpc.engine.VllmEngine/Generate",
+            http::HeaderMap::new(),
+            tonic::body::Body::empty(),
+        )
+        .expect("req");
+        poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
+            .await
+            .expect("ready");
+        let response = GrpcService::<tonic::body::Body>::call(&mut channel, req)
+            .await
+            .expect("HTTP 404 head");
+        let err = response_stream::<_, vllm::GenerateResponse>(response, None)
+            .await
+            .expect_err("wire HTTP 404 without content-type and ready 14 trailer");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        drop(channel);
+        let _ = trailer_srv.await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reset");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        #[expect(clippy::disallowed_methods, reason = "test-only h2 reset peer")]
+        let reset_srv = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.expect("accept");
+            let mut h2 = h2::server::handshake(io).await.expect("h2");
+            let Some(Ok((_req1, mut respond1))) = h2.accept().await else {
+                return;
+            };
+            let reply1 = http::Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(())
+                .expect("reply1");
+            let Ok(mut send1) = respond1.send_response(reply1, false) else {
+                return;
+            };
+            if let Some(Ok((_req2, mut respond2))) = h2.accept().await {
+                send1.send_reset(h2::Reason::CANCEL);
+                let reply2 = http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                    .expect("reply2");
+                let _ = respond2.send_response(reply2, true);
+            }
+            let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+        });
+
+        let mut channel =
+            Channel::unconnected_with(&url, crate::DEFAULT_CONNECT_TIMEOUT, &dial).expect("chan");
+        let mk_req = || {
+            call_request(
+                "/vllm.grpc.engine.VllmEngine/Generate",
+                http::HeaderMap::new(),
+                tonic::body::Body::empty(),
+            )
+            .expect("req")
+        };
+        poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
+            .await
+            .expect("ready1");
+        let resp1 = GrpcService::<tonic::body::Body>::call(&mut channel, mk_req())
+            .await
+            .expect("resp1");
+        poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
+            .await
+            .expect("ready2");
+        let _ = GrpcService::<tonic::body::Body>::call(&mut channel, mk_req())
+            .await
+            .expect("barrier ensures RST_STREAM on stream 1 is buffered");
+        let err = response_stream::<_, vllm::GenerateResponse>(resp1, None)
+            .await
+            .expect_err("buffered RST_STREAM without content-type must preserve transport error");
+        assert_eq!(err.code(), tonic::Code::Cancelled);
+        assert!(
+            crate::is_transport_failure(&err),
+            "missing content-type with ready RST_STREAM must keep h2 transport source"
+        );
+        drop(channel);
+        let _ = reset_srv.await;
     }
 
     #[tokio::test]

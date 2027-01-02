@@ -1518,10 +1518,19 @@ fn reject_engine_error(
 impl ProtoStream {
     #[must_use]
     pub(crate) fn cool_on_disconnect(self, worker: Arc<dyn Worker>) -> Self {
-        Self::Cooled(SyncBox::new((self, Some(worker), None)))
+        let mut s = self;
+        match &mut s {
+            Self::Cooled(c) if c.1.is_none() => c.1 = Some(worker),
+            _ => return Self::Cooled(SyncBox::new((s, Some(worker), None))),
+        }
+        s
     }
-    pub(crate) fn restore_shm_on_first_error(self, shm: ShmSendGuard) -> Self {
-        Self::Cooled(SyncBox::new((self, None, Some(shm))))
+    pub(crate) fn restore_shm_on_first_error(mut self, shm: ShmSendGuard) -> Self {
+        match &mut self {
+            Self::Cooled(c) if c.2.is_none() => c.2 = Some(shm),
+            _ => return Self::Cooled(SyncBox::new((self, None, Some(shm)))),
+        }
+        self
     }
 
     /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
@@ -2097,7 +2106,7 @@ impl ProtoStream {
         };
         let item = stream.next_uncooled(reject).await;
         if let Some(shm) = shm.and_then(Option::take) {
-            shm.on_first_item(matches!(item, Some(Err(_))));
+            shm.on_first_item(&item);
         }
         if let (Some(slot), Some(Err(s))) = (cooled, &item) {
             if let Some((cause, w)) = s.connection_failure().and_then(|k| Some((k, slot.take()?))) {

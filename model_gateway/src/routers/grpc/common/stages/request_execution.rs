@@ -2710,9 +2710,7 @@ impl Retirement {
 }
 
 pub(crate) const RETIRE_DISPATCH_MAX_WAIT: Duration = Duration::from_secs(30);
-tokio::task_local! {
-    static RETIRE_DEADLINE: tokio::time::Instant;
-}
+tokio::task_local! { static RETIRE_DEADLINE: tokio::time::Instant; }
 
 /// Dropping the abandoned side's stream as soon as it arrives is the only thing that releases its
 /// engine-side room early; stalled dispatches cancel after [`RETIRE_DISPATCH_MAX_WAIT`].
@@ -2730,15 +2728,14 @@ pub(crate) fn retire_pd_side(
     let now = tokio::time::Instant::now();
     let d = RETIRE_DEADLINE.try_with(|d| *d);
     let deadline = d.unwrap_or(now + RETIRE_DISPATCH_MAX_WAIT);
-    let bound_ms =
-        u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
+    let rem = deadline.saturating_duration_since(now);
     tokio::spawn(RETIRE_DEADLINE.scope(deadline, async move {
         let Ok(result) = tokio::time::timeout_at(deadline, dispatch).await else {
             warn!(
                 side = side.name(),
                 worker = worker.redacted_url(),
                 cause = retirement.cause(),
-                bound_ms,
+                bound_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX),
                 "Abandoned PD side dispatch did not settle within its retirement bound; cancelling"
             );
             return;
