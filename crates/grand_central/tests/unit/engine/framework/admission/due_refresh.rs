@@ -1,7 +1,7 @@
 //! A request's refresh restates only the workers whose bound ran out.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -10,8 +10,9 @@ use std::{
             AtomicU8,
             Ordering::{Relaxed, SeqCst},
         },
-        Arc,
+        Arc, Barrier,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -20,7 +21,7 @@ use smg_worker::{
     test_support::{
         panicking_reads, ready_worker, WorkerMonitor, WorkerRegistry, PANIC_ROUTING_STATE,
     },
-    worker::WorkerStatus,
+    worker::{LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerStatus},
 };
 
 use super::{
@@ -28,17 +29,61 @@ use super::{
     LoadLimitRule, LoadLimits, SignalSample, COUNT_ONLY, QUEUED,
 };
 use crate::{
+    engine::{records::WorkerVerdict, view::Role},
     load::signals::SignalColumn,
     stages::cost_terms::CostTerm,
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
+type StepHook = Box<dyn FnMut()>;
+
 thread_local! {
     static VISITS: Cell<usize> = const { Cell::new(0) };
+    static STANDING_STEP: RefCell<Option<StepHook>> = RefCell::new(None);
+    static VERDICT_SEQ_STEP: RefCell<Option<StepHook>> = RefCell::new(None);
+    static REFUSES_STEP: RefCell<Option<StepHook>> = RefCell::new(None);
 }
 
 pub(in crate::engine::framework::admission) fn count_visit() {
     VISITS.with(|count| count.set(count.get() + 1));
+}
+
+pub(in crate::engine::framework::admission) fn run_standing_step(hook: bool) {
+    if !hook {
+        return;
+    }
+    let hook = STANDING_STEP.with(|slot| slot.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f();
+        STANDING_STEP.with(|slot| {
+            let mut dst = slot.borrow_mut();
+            if dst.is_none() {
+                *dst = Some(f);
+            }
+        });
+    }
+}
+
+pub(in crate::engine::framework::admission) fn run_verdict_seq_step() {
+    let hook = VERDICT_SEQ_STEP.with(|slot| slot.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f();
+    }
+}
+
+pub(crate) fn at_refuses_step(step: impl FnMut() + 'static) {
+    REFUSES_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn clear_refuses_step() {
+    REFUSES_STEP.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub(crate) fn run_refuses_step() {
+    let hook = REFUSES_STEP.with(|slot| slot.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f();
+    }
 }
 
 fn visits(pass: impl FnOnce()) -> usize {
@@ -621,5 +666,291 @@ async fn cost_of_a_refresh_by_fleet_size_and_due_workers() {
                 drop(lists);
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn failed_expiry_refresh_keeps_expired_worker_closed_and_does_not_wake_tickets() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let worker = panicking_reads(
+        ready_worker("http://fail-exp-0:8000", "m"),
+        Arc::clone(&mask),
+    );
+    let workers = [worker];
+    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+    let start = fleet.start;
+    fleet.report(&workers, start);
+    let (limits, _list) = fleet.list("m", &workers, start);
+    fleet.publish(start);
+    assert!(limits.open());
+    limits.waits(true);
+
+    let past = start + SHORT + TICK;
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let (reopened, faults) = fleet.admitted.refresh_batch(&fleet.clock, past);
+    mask.store(0, SeqCst);
+    assert_eq!(faults, 1, "worker_ready panic is counted");
+    assert!(
+        !reopened,
+        "failed expiry refresh must not wake waiting ticket against stale capacity"
+    );
+    limits.waits(false);
+    assert!(
+        !limits.open(),
+        "failed expiry refresh must close expired worker's room"
+    );
+    assert!(
+        limits.refuses_one(),
+        "failed expiry refresh must mark expired worker refused"
+    );
+    fleet.assert_index_is_exact("behind failed expiry refresh");
+}
+
+struct AgedSample(f64, Option<u32>);
+
+impl LoadRecord for AgedSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            values: vec![
+                NamedValue {
+                    name: "brief".into(),
+                    unit: "tokens".into(),
+                    value: self.0,
+                    age_ms: self.1,
+                },
+                NamedValue {
+                    name: "held".into(),
+                    unit: "tokens".into(),
+                    value: 0.0,
+                    age_ms: None,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        2
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn standing_vetoes_worker_across_shrink_then_overload_restate_race() {
+    let workers = ready("race", 1);
+    let fleet = Fleet::of(
+        &workers,
+        [Duration::from_secs(2), Duration::from_secs(2)],
+        ENFORCE,
+    );
+    let start = fleet.start;
+    let id = worker_id(&*workers[0]);
+    let t_init = start + Duration::from_secs(2);
+    fleet
+        .monitor
+        .apply_pushed_load(&workers[0], 0, &AgedSample(6.0, None), t_init);
+    fleet.monitor.flush_pushed_for_test();
+    let (limits, _list) = fleet.list("race", &workers, t_init);
+    fleet.publish(t_init);
+    let member = fleet
+        .admitted
+        .member_of(&limits, 0, (id, 0))
+        .expect("member");
+    let now = start + Duration::from_secs(3);
+    let now_us = fleet.clock.micros(now);
+    assert!(member.valid_through.load(SeqCst) > now_us);
+
+    let verdicts = fleet
+        .admitted
+        .verdicts(&limits, Some(-100))
+        .for_request(0, 0)
+        .at(&fleet.clock, now);
+
+    // First restate shrinks valid_through to 2.6 s and clears overload; second extends to 5 s with overload.
+    let shrink_at = start + Duration::from_millis(2_500);
+    fleet
+        .monitor
+        .apply_pushed_load(&workers[0], 0, &AgedSample(1.0, Some(1_900)), shrink_at);
+    fleet.monitor.flush_pushed_for_test();
+    let shrink_snap = fleet.monitor.load_snapshot();
+
+    let extend_at = start + Duration::from_secs(3);
+    fleet
+        .monitor
+        .apply_pushed_load(&workers[0], 0, &AgedSample(6.0, None), extend_at);
+    fleet.monitor.flush_pushed_for_test();
+    let extend_snap = fleet.monitor.load_snapshot();
+
+    let mut step = 0_usize;
+    let admitted = &fleet.admitted;
+    let clock = &fleet.clock;
+    let lim_ref = &limits;
+    let mem_ref = &member;
+    let result = thread::scope(|s| {
+        let (p0, c0) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (p1, c1) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (p0_w, c0_w, p1_w, c1_w) = (
+            Arc::clone(&p0),
+            Arc::clone(&c0),
+            Arc::clone(&p1),
+            Arc::clone(&c1),
+        );
+        let writer = s.spawn(move || {
+            p0_w.wait();
+            admitted.reported(&shrink_snap, clock, shrink_at);
+            assert!(
+                mem_ref.valid_through.load(SeqCst) < now_us,
+                "shrink report must shorten valid_through past now"
+            );
+            assert!(!lim_ref.refuses_one(), "shrink report clears overload");
+            c0_w.wait();
+            p1_w.wait();
+            admitted.reported(&extend_snap, clock, extend_at);
+            assert!(
+                mem_ref.valid_through.load(SeqCst) > now_us,
+                "extend report must move valid_through beyond now"
+            );
+            assert!(lim_ref.refuses_one(), "extend report restores overload");
+            c1_w.wait();
+        });
+        STANDING_STEP.with(move |slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                match step {
+                    0 => {
+                        p0.wait();
+                        c0.wait();
+                    }
+                    1 => {
+                        p1.wait();
+                        c1.wait();
+                    }
+                    _ => {}
+                }
+                step += 1;
+            }));
+        });
+        let ans = verdicts.overloaded(Role::Single, (id, 0));
+        STANDING_STEP.with(|slot| *slot.borrow_mut() = None);
+        writer.join().expect("writer thread");
+        ans
+    });
+    assert_eq!(
+        result,
+        Some(true),
+        "verdict_seq must retry across shrink-clear then overload-extend restates"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn restate_contention_does_not_shed_fitting_request() {
+    for expiring in [false, true] {
+        let workers = ready("contend", 1);
+        let id = worker_id(&*workers[0]);
+        let reg = Arc::new(WorkerRegistry::new());
+        assert!(reg.register(Arc::clone(&workers[0])).is_some());
+        let mon = Arc::new(WorkerMonitor::with_sink(
+            reg,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let mut admitted = Admitted::new(1);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+        rule.request_terms.prompt = 1.0;
+        if expiring {
+            let col = SignalColumn::new("held", "tokens", 0, Some(5_000));
+            admitted.name_signals(std::slice::from_ref(&col));
+            rule.signals = [(col, 1.0)].into_iter().collect();
+        }
+        admitted.admit("contend", (i32::MIN, -1), vec![rule], ENFORCE, [0]);
+        let clock = DecisionClock::new();
+        let start = Instant::now();
+        let limits = admitted.load_limits(0, "m").expect("limits");
+        let list: Workers = workers.as_slice().into();
+        let ids = [id];
+        mon.apply_pushed_load(
+            &workers[0],
+            0,
+            &SignalSample(0, 1.0),
+            start + Duration::from_millis(20),
+        );
+        mon.flush_pushed_for_test();
+        let s0 = mon.load_snapshot();
+        admitted.staffed(&limits, 0, (&list, &ids, None), Some(&s0), &clock, start);
+        admitted.reported(&s0, &clock, start);
+
+        mon.apply_pushed_load(
+            &workers[0],
+            0,
+            &SignalSample(0, 2.0),
+            start + Duration::from_millis(40),
+        );
+        mon.flush_pushed_for_test();
+        let s1 = mon.load_snapshot();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (e_w, r_w) = (Arc::clone(&entered), Arc::clone(&release));
+        let ans = thread::scope(|s| {
+            let adm = &admitted;
+            let clk = &clock;
+            let writer = s.spawn(move || {
+                VERDICT_SEQ_STEP.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        e_w.wait();
+                        r_w.wait();
+                    }));
+                });
+                adm.reported(&s1, clk, start + Duration::from_millis(20));
+                VERDICT_SEQ_STEP.with(|slot| *slot.borrow_mut() = None);
+            });
+            entered.wait();
+            let verdicts = adm
+                .verdicts(&limits, Some(-100))
+                .for_request(10, 0)
+                .at(clk, start + Duration::from_millis(20));
+            let res = if expiring {
+                // Timed limit falls back to judging lock rather than shedding on contention.
+                let started = Arc::new(Barrier::new(2));
+                let s_r = Arc::clone(&started);
+                let reader = s.spawn(move || {
+                    s_r.wait();
+                    verdicts.overloaded(Role::Single, (id, 0))
+                });
+                started.wait();
+                thread::sleep(Duration::from_millis(5));
+                release.wait();
+                reader.join().expect("reader thread")
+            } else {
+                // Non-expiring request-sized limit answers immediately while writer stays paused.
+                let out = verdicts.overloaded(Role::Single, (id, 0));
+                release.wait();
+                out
+            };
+            writer.join().expect("writer thread");
+            res
+        });
+        assert_eq!(
+            ans,
+            Some(false),
+            "expiring={expiring}: paused restate must not report overload on a fitting request"
+        );
     }
 }

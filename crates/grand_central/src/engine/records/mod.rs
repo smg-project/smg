@@ -77,7 +77,7 @@ pub fn worker_rank(worker: &dyn Worker) -> u16 {
 /// its own.
 #[derive(Debug)]
 pub struct DecisionClock {
-    origin: Instant,
+    pub(crate) origin: Instant,
     /// Packed timestamp from `smg_worker`'s load-clock anchor to `origin`, or `i64::MIN`.
     origin_packed: i64,
     pools: AtomicU64,

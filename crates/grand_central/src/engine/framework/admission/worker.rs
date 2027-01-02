@@ -29,7 +29,7 @@ use crate::{
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
-    load::{ReportSignals, SignalColumn},
+    load::{ReportSignals, SignalCell, SignalColumn},
 };
 
 #[derive(Debug)]
@@ -42,7 +42,7 @@ pub(crate) struct Verdicts<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32);
+pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32, u64);
 
 type Rooms = [[f64; BandEntries::LEVELS]; super::put_out::RULES];
 
@@ -71,7 +71,15 @@ impl<'a> Verdicts<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) const fn for_request(self, prompt: u32, output: u32) -> RequestVerdicts<'a> {
-        RequestVerdicts(self, prompt, output)
+        RequestVerdicts(self, prompt, output, 0)
+    }
+}
+
+impl RequestVerdicts<'_> {
+    pub(crate) fn at(mut self, clock: &DecisionClock, now: Instant) -> Self {
+        (!self.0.limits.hears_no_report() && self.0.limits.expiring_pools != 0)
+            .then(|| self.3 = clock.micros(now).max(1));
+        self
     }
 }
 
@@ -104,20 +112,25 @@ impl Admitted {
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
         if due(through) {
-            return self.refresh_due(clock, now, at);
+            return self.refresh_due(clock, now, at, 0);
         }
         (false, 0)
     }
 
+    pub(crate) fn refresh_batch(&self, clock: &DecisionClock, now: Instant) -> (bool, u64) {
+        self.refresh_due(clock, now, clock.micros(now), super::EXPIRY_BATCH)
+    }
+
     #[cold]
     #[inline(never)]
-    fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64) -> (bool, u64) {
+    fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64, lim: usize) -> (bool, u64) {
         let mut payloads = DeferredPayloads::default();
         let mut defer = LoadDefer::enter(&mut payloads);
         let mut kept = self.kept.lock();
         let through = self.valid_through.load(Relaxed);
+        let up = Update::Refresh(lim);
         let reopened = (through == 0 || at > through)
-            && self.restated(&mut kept, Update::Refresh, None, defer.sink(), clock, now);
+            && self.restated(&mut kept, up, None, defer.sink(), clock, now);
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
@@ -155,7 +168,7 @@ impl Held {
 
 impl Verdicts<'_> {
     #[inline(always)]
-    fn standing(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<(&Since, usize), ()>> {
+    fn standing<const O: bool>(&self, role: Role, key: Key) -> Option<Result<(&Since, usize), ()>> {
         let pool = match role {
             Role::Single | Role::Prefill => 0,
             Role::Decode => 1,
@@ -171,6 +184,9 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
+        if !O {
+            return Some(Ok((&**member, pool)));
+        }
         let word = self.limits.verdict_word(member.load.over.load(SeqCst));
         Some(
             has_room(word, self.level)
@@ -182,24 +198,44 @@ impl Verdicts<'_> {
 
 impl WorkerVerdict for Verdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        self.standing(role, key).map(|s| s.is_err())
+        self.standing::<true>(role, key).map(|s| s.is_err())
     }
 }
 
 impl WorkerVerdict for RequestVerdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let Ok((member, pool)) = self.0.standing(role, key)? else {
+        let Ok((member, pool)) = self.0.standing::<false>(role, key)? else {
             return Some(true);
         };
         let lim = self.0.limits;
-        Some(
-            lim.request_pools & (1 << pool) != 0
-                && lim.readings(&member.load).any(|(rule, st)| {
-                    rule.pool == pool
-                        && !lim.counts_nothing(rule)
-                        && !rule.room_for(self.0.level, st, (self.1, self.2))
-                }),
-        )
+        let timed = self.3 != 0 && lim.expiring_pools & (1 << pool) != 0;
+        let mut tries = 0_u8;
+        loop {
+            let _j = (timed && tries == 64).then(|| member.load.judging.lock());
+            tries += 1;
+            let seq = (timed && _j.is_none()).then(|| member.verdict_seq.load(SeqCst));
+            if seq.is_some_and(|s| s & 1 != 0) {
+                std::hint::spin_loop();
+                continue;
+            }
+            let fresh = !timed || self.3 <= member.valid_through.load(SeqCst);
+            #[cfg(test)]
+            super::tests::due_refresh::run_standing_step(seq.is_some());
+            let word = lim.verdict_word(member.load.over.load(SeqCst));
+            let over = !fresh
+                || !has_room(word, self.0.level)
+                || (lim.request_pools & (1 << pool) != 0
+                    && lim.readings(&member.load).any(|(rule, st)| {
+                        rule.pool == pool
+                            && !lim.counts_nothing(rule)
+                            && !rule.room_for(self.0.level, st, (self.1, self.2))
+                    }));
+            #[cfg(test)]
+            super::tests::due_refresh::run_standing_step(seq.is_some());
+            if seq.is_none_or(|s| member.verdict_seq.load(SeqCst) == s) {
+                return Some(over);
+            }
+        }
     }
 }
 
@@ -1237,6 +1273,7 @@ impl Since {
 
     pub(super) fn reactivate(&self) {
         let _judging = self.load.judging.lock();
+        let _seq = Turn::begin(&self.verdict_seq);
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1253,6 +1290,7 @@ impl Since {
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.valid_through.store(u64::MAX, SeqCst);
         self.memberships.store(2, SeqCst);
     }
 
@@ -1277,6 +1315,22 @@ impl Since {
 impl LoadLimitRule {
     pub(super) fn unbound(&self, cap: f64) -> bool {
         cap.is_infinite() && matches!(self.capacity, Some(OwnLimit::RunningWindow))
+    }
+
+    pub(super) fn signal_valid_through(&self, cells: &[SignalCell]) -> u64 {
+        let (sigs, mut min) = (ReportSignals::new(cells), u64::MAX);
+        let mut take = |s: &SignalColumn| {
+            let Some(a) = s.max_age_micros() else { return };
+            min = min.min(
+                s.told(sigs)
+                    .map_or(0, |c| c.sampled_at_micros.saturating_add(a)),
+            );
+        };
+        self.signals.iter().for_each(|(s, _)| take(s));
+        if let Some(OwnLimit::Signal(s)) = &self.capacity {
+            take(s);
+        }
+        min
     }
 }
 

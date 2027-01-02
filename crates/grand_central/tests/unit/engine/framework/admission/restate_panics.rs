@@ -396,6 +396,10 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             monitor.apply_pushed_load(&workers[2], 0, &QueuedSample(0), t_exp);
             monitor.flush_pushed_for_test();
             let post_exp = monitor.load_snapshot();
+            let other_member = admitted
+                .member_of(&load_limits, 0, (ids[other], 0))
+                .expect("other member");
+            let other_turns = other_member.load.restating.load(SeqCst);
             if panic_bit == PANIC_STATUS {
                 workers[panicker].set_status(WorkerStatus::NotReady);
             }
@@ -405,12 +409,16 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
                 1,
                 "bit={panic_bit} panicker={panicker}: restate_expired panic must count one fault"
             );
+            assert!(
+                other_member.load.restating.load(SeqCst) > other_turns,
+                "bit={panic_bit} panicker={panicker}: other worker must still restate in restate_expired"
+            );
             let mut counted = Vec::new();
             admitted.uses(|u| counted.push((u.used, u.workers)));
             assert_eq!(
                 counted,
-                [(10.0, 1)],
-                "bit={panic_bit} panicker={panicker}: other worker's expired report must uncount in restate_expired"
+                [(0.0, 0)],
+                "bit={panic_bit} panicker={panicker}: expired reports must uncount for both workers"
             );
             assert_restating_even(&admitted, &load_limits, 0, &ids);
 

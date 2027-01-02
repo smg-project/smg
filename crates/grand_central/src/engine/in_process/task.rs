@@ -286,6 +286,46 @@ impl InProcess {
         let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
     }
 
+    pub(crate) async fn expire_next(&self, backoff: &mut Option<time::Instant>) {
+        if let Some(until) = *backoff {
+            time::sleep_until(until).await;
+            *backoff = None;
+        }
+        loop {
+            let changed = self.expiry_wake.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let t = match self.document.load().spec.engine().admitted() {
+                Some(a) => a.valid_through.load(Ordering::SeqCst),
+                None => u64::MAX,
+            };
+            let dur = |u| self.clock.origin.checked_add(Duration::from_micros(u));
+            match (t, t.checked_add(1).and_then(dur)) {
+                (0, _) => break,
+                (_, Some(at)) => tokio::select! {
+                    () = time::sleep_until(time::Instant::from_std(at)) => break,
+                    () = &mut changed => {}
+                },
+                _ => changed.await,
+            }
+        }
+        let now = time::Instant::now().into_std();
+        let more = self.held(|| {
+            let doc = self.in_force();
+            let a = doc.spec.engine().admitted()?;
+            let (reopened, faults) = a.refresh_batch(&self.clock, now);
+            self.note_upkeep(faults);
+            reopened.then(|| self.tickets.reported(&*doc, now));
+            let t = a.valid_through.load(Ordering::Acquire);
+            Some(t != u64::MAX && (t == 0 || self.clock.micros(now) > t))
+        });
+        match more.map(Option::unwrap_or_default) {
+            Some(true) => tokio::task::yield_now().await,
+            Some(false) => {}
+            None => *backoff = Some(time::Instant::now() + RECHECK),
+        }
+    }
+
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
@@ -296,6 +336,7 @@ impl InProcess {
         let mut members = None;
         let mut told = SignalCells::default();
         let wake_orders = self.ticket_wake();
+        let mut expiry_backoff = None;
         self.step(
             &upkeep,
             &mut members,
@@ -309,6 +350,7 @@ impl InProcess {
                     self.step(&upkeep, &mut members, &mut told, (&mut taken, &mut feed_gen), &mut feed);
                 }
                 _ = recheck.tick() => self.recheck(),
+                () = self.expire_next(&mut expiry_backoff) => {}
                 () = wake_orders.notified() => {
                     let now = time::Instant::now().into_std();
                     self.wake_tickets(now);

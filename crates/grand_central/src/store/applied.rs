@@ -47,7 +47,7 @@ fn engine_faults([decisions, events, upkeep]: [u64; 3]) -> EngineFaults {
 #[derive(Debug)]
 pub(crate) struct Applied {
     #[cfg(feature = "in-process")]
-    engine: Arc<InProcess>,
+    pub(crate) engine: Arc<InProcess>,
     #[cfg(feature = "in-process")]
     spec: SpecHandle,
     #[cfg(not(feature = "in-process"))]
