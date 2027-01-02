@@ -99,6 +99,7 @@ impl HttpProbeProfile {
 struct WorkflowProfile {
     runtime: RuntimeType,
     default_runtime: bool,
+    http_fallback: bool,
     /// The gRPC wire accepts rank pins independently of its width report, as vLLM's does.
     grpc_dp_width_fallback: bool,
     grpc_ranks: Option<GrpcRanks>,
@@ -121,6 +122,7 @@ macro_rules! runtime_profiles {
     ($(
         RuntimeType::$variant:ident => {
             default_runtime: $default:expr,
+            $(http_fallback: $http_fallback:expr,)?
             self_hosted: $self_hosted:expr,
             encode_handoff: $handoff:expr,
             prefill_bootstrap: $bootstrap:ident,
@@ -144,6 +146,7 @@ macro_rules! runtime_profiles {
                 workflow: WorkflowProfile {
                     runtime: RuntimeType::$variant,
                     default_runtime: $default,
+                    http_fallback: false $(|| $http_fallback)?,
                     grpc_dp_width_fallback: $dp_fallback,
                     grpc_ranks: $grpc_ranks,
                     zmq: $zmq,
@@ -239,6 +242,7 @@ runtime_profiles! {
     },
     RuntimeType::Generic => {
         default_runtime: false,
+        http_fallback: true,
         self_hosted: true,
         encode_handoff: None,
         prefill_bootstrap: Always,
@@ -302,6 +306,19 @@ impl RuntimeProfile {
             i += 1;
         }
         assert!(count == 1, "expected exactly one default runtime");
+        found
+    }
+
+    pub(crate) const fn http_fallback_runtime() -> RuntimeType {
+        let (mut found, mut count, mut i) = (PROFILES[0].workflow.runtime, 0usize, 0);
+        while i < PROFILES.len() {
+            if PROFILES[i].workflow.http_fallback {
+                found = PROFILES[i].workflow.runtime;
+                count += 1;
+            }
+            i += 1;
+        }
+        assert!(count == 1, "expected exactly one HTTP fallback runtime");
         found
     }
 
@@ -388,6 +405,10 @@ mod tests {
     #[test]
     fn runtime_profiles_match_expected_capabilities_and_ordering() {
         assert_eq!(RuntimeProfile::default_runtime(), RuntimeType::Sglang);
+        assert_eq!(
+            RuntimeProfile::http_fallback_runtime(),
+            RuntimeType::Generic
+        );
         assert!(!RuntimeProfile::of(RuntimeType::External).is_self_hosted());
         for profile in RuntimeProfile::all() {
             assert_eq!(

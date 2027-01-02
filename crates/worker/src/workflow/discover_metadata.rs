@@ -4,17 +4,17 @@ use async_trait::async_trait;
 use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
+#[cfg(test)]
+use super::runtimes::DEFAULT_RUNTIME;
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
-    metadata::{discover_engine_labels_guarded, fetch_grpc_metadata_guarded},
+    detect_connection::registration_transport,
+    host::{is_pool_tls_superseded, WorkflowHost, POOL_TLS_SUPERSEDED},
     registration::DISCOVER_METADATA_STEP,
-    runtimes::DEFAULT_RUNTIME,
 };
-use crate::{
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
-    worker::EngineDial,
-};
+#[cfg(test)]
+use crate::identity::basic::ConnectionMode;
+use crate::identity::endpoint::Endpoint;
 
 /// Reads what a local worker's engine reports about itself into `discovered_labels`, over HTTP or
 /// gRPC.
@@ -31,10 +31,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         }
 
         let config = &context.data.config;
-        let connection_mode =
-            context.data.connection_mode.as_ref().ok_or_else(|| {
-                WorkflowError::ContextValueNotFound("connection_mode".to_string())
-            })?;
+        let connection_mode = context
+            .data
+            .connection_mode
+            .ok_or_else(|| WorkflowError::ContextValueNotFound("connection_mode".to_string()))?;
 
         debug!(
             "Discovering metadata for {} ({:?})",
@@ -42,59 +42,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
             connection_mode
         );
 
-        let fetch_result = match connection_mode {
-            ConnectionMode::Http => {
-                let runtime = context
-                    .data
-                    .detected_runtime_type
-                    .as_deref()
-                    .unwrap_or_else(|| {
-                        warn!(
-                            "No detected_runtime_type for {}, defaulting to {}",
-                            Endpoint::redacted_str(&config.url),
-                            DEFAULT_RUNTIME
-                        );
-                        DEFAULT_RUNTIME.as_str()
-                    });
-                let (client, request_base_url, policy_guard) = context
-                    .data
-                    .http_target_with_guard(DISCOVER_METADATA_STEP)?;
-                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
-                let connector = require_host(context.data.host.as_ref())?.engine_connector();
-                discover_engine_labels_guarded(
-                    &client,
-                    connector.as_ref(),
-                    request_url,
-                    ConnectionMode::Http,
-                    runtime,
-                    config.api_key.as_deref(),
-                    false,
-                    policy_guard.as_ref(),
-                )
-                .await
-            }
-            ConnectionMode::Grpc => {
-                let policy_guard = context.data.check_pool_tls_guard(DISCOVER_METADATA_STEP)?;
-                let config_runtime = config.runtime_type.to_string();
-                let runtime_type = context
-                    .data
-                    .detected_runtime_type
-                    .as_deref()
-                    .unwrap_or(&config_runtime);
-                let connector = require_host(context.data.host.as_ref())?.engine_connector();
-                let dial =
-                    EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(policy_guard);
-                fetch_grpc_metadata_guarded(
-                    connector.as_ref(),
-                    &config.url,
-                    runtime_type,
-                    false,
-                    &dial,
-                )
-                .await
-                .map(|(labels, rt)| (labels, Some(rt)))
-            }
-            ConnectionMode::Zmq => return Ok(StepResult::Success),
+        let Some(fetch_result) = registration_transport(connection_mode)
+            .discover_metadata(&context.data, connection_mode)
+            .await?
+        else {
+            return Ok(StepResult::Success);
         };
         let (discovered_labels, detected_runtime) = match fetch_result {
             Ok(result) => result,
