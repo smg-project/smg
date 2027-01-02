@@ -1,19 +1,26 @@
 use crate::error::MediaConnectorError;
 
+fn strip_data_scheme(url: &str) -> Option<&str> {
+    url.get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])
+}
+
+fn base64_decoded_len(encoded_len: usize) -> usize {
+    (encoded_len / 4) * 3 + (encoded_len % 4) * 3 / 4
+}
+
 /// Mirrors the servicer's `data_url_payload_bytes`, which enforces the same cap, but counts UTF-8
 /// bytes where it counts code points; the two agree on base64 and percent-encoded payloads.
 pub fn data_url_payload_bytes(url: &str) -> Option<usize> {
-    let rest = url
-        .get(..5)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
-        .map(|_| &url[5..])?;
+    let rest = strip_data_scheme(url)?;
     let (header, payload) = rest.split_once(',').unwrap_or((rest, ""));
     let base64 = header
         .as_bytes()
         .windows(7)
         .any(|window| window.eq_ignore_ascii_case(b";base64"));
     Some(if base64 {
-        payload.len() * 3 / 4
+        base64_decoded_len(payload.len())
     } else {
         payload.len()
     })
@@ -22,10 +29,16 @@ pub fn data_url_payload_bytes(url: &str) -> Option<usize> {
 /// The header must end in `;base64`; parameters may precede the marker (RFC 2397), and only the
 /// header's tail is read.
 pub fn data_url_payload(data_url: &str) -> Result<&str, MediaConnectorError> {
-    let (metadata, data) = data_url
+    let rest = strip_data_scheme(data_url)
+        .ok_or_else(|| MediaConnectorError::DataUrl("missing data: scheme".into()))?;
+    let (metadata, data) = rest
         .split_once(',')
         .ok_or_else(|| MediaConnectorError::DataUrl("missing comma in data url".into()))?;
-    if !metadata.ends_with(";base64") {
+    if !metadata
+        .as_bytes()
+        .last_chunk::<7>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b";base64"))
+    {
         return Err(MediaConnectorError::DataUrl(
             "only base64 encoded data URLs are supported".into(),
         ));
@@ -44,7 +57,7 @@ pub fn base64_payload(data: &str) -> Result<&str, MediaConnectorError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_payload, data_url_payload, data_url_payload_bytes};
+    use super::{base64_decoded_len, base64_payload, data_url_payload, data_url_payload_bytes};
 
     #[test]
     fn the_payload_rules_are_the_readers() {
@@ -84,6 +97,36 @@ mod tests {
         }
         assert_eq!(base64_payload(" AQ== ").unwrap(), "AQ==");
         assert!(base64_payload(" ").is_err());
+    }
+
+    #[test]
+    fn data_url_payload_accepts_case_insensitive_scheme_and_base64_and_rejects_non_data_urls() {
+        for url in [
+            "DATA:image/png;BASE64,AAAA",
+            "Data:image/png;Base64,AAAA",
+            "data:image/png;BASE64,AAAA",
+            "data:;BASE64,AAAA",
+            "data:image/png;charset=utf-8;Base64, AAAA ",
+            "data:text/plain;name=caf\u{e9};BASE64,AAAA",
+        ] {
+            assert_eq!(data_url_payload(url).unwrap(), "AAAA", "{url}");
+        }
+
+        for url in [
+            "https://example.com/;base64,AAAA",
+            "http://example.com/image;BASE64,AAAA",
+            "image/png;base64,AAAA",
+            "dat\u{e9}:image/png;base64,AAAA",
+            "data",
+            "",
+        ] {
+            let error = data_url_payload(url).expect_err(url);
+            assert_eq!(
+                error.to_string(),
+                "data URL parse error: missing data: scheme",
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -145,5 +188,26 @@ mod tests {
             data_url_payload_bytes("data:image/png;base64,AA=="),
             Some(3)
         );
+    }
+
+    #[test]
+    fn base64_decoded_len_matches_exact_ratio_without_overflow() {
+        for (len, expected) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (5, 3),
+            (6, 4),
+            (7, 5),
+            (8, 6),
+        ] {
+            assert_eq!(base64_decoded_len(len), expected, "len={len}");
+        }
+        for len in [usize::MAX / 3 + 1, usize::MAX - 1, usize::MAX] {
+            let expected = ((len as u128 * 3) / 4) as usize;
+            assert_eq!(base64_decoded_len(len), expected, "len={len}");
+        }
     }
 }
