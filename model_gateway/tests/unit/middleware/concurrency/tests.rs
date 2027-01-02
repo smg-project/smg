@@ -1354,8 +1354,9 @@ async fn controller_auto_bound_divides_by_gateways_and_resizes_hold_room() {
         max_concurrent_requests: 50,
         ..RouterConfig::default()
     };
-    let policies = crate::policies::PolicyRegistry::of_config(&config);
     let bucket = Arc::new(TokenBucket::new(50, 0));
+    let policies = crate::policies::PolicyRegistry::of_config(&config)
+        .with_outer_limiter(Some(Arc::clone(&bucket)));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 50);
     let (tx, rx) = watch::channel((0_u32, None::<u64>));
     bound.watch_controller(rx, policies.hold_room());
@@ -1441,9 +1442,11 @@ async fn controller_auto_bound_divides_by_gateways_and_resizes_hold_room() {
     .await
     .expect("bound returns to 9");
     bound.set_spec(true, false);
+    assert!(bucket.is_fully_bypassed());
     assert_eq!(bucket.available_tokens(), 50.0);
-    assert_room(49);
+    assert!(policies.wait_place().expect("wait_place").is_none());
     bound.set_spec(false, false);
+    assert!(!bucket.is_bypassed());
     assert_eq!(bucket.available_tokens(), 9.0);
     assert_room(8);
 }

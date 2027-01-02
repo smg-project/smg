@@ -368,11 +368,15 @@ impl Shared {
         }
     }
 
-    fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>, rt: Option<&Handle>) {
-        if self.awaits_alone(&welcome) {
-            if let Some(h) = Handle::try_current().ok().or_else(|| rt.cloned()) {
-                drop(h.spawn(Self::sleep_alone(Arc::downgrade(self), welcome)));
-            }
+    fn schedule_alone(self: &Arc<Self>, welcome: &Arc<Welcome>, rt: Option<&Handle>) {
+        if !self.awaits_alone(welcome) {
+            return;
+        }
+        let current = Handle::try_current().ok();
+        let origin = rt.filter(|h| current.as_ref().is_none_or(|c| c.id() != h.id()));
+        for h in current.as_ref().into_iter().chain(origin) {
+            let task = Self::sleep_alone(Arc::downgrade(self), Arc::clone(welcome));
+            drop(h.spawn(task));
         }
     }
 
@@ -384,7 +388,10 @@ impl Shared {
     ) -> ! {
         contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
         if let Some(welcome) = welcome {
-            contained(|| self.schedule_alone(welcome, None));
+            contained(|| {
+                self.schedule_alone(&welcome, None);
+                drop(welcome);
+            });
         }
         contained(move || drop(self));
         resume_unwind(panic);
@@ -473,7 +480,7 @@ impl Shared {
             seated.drop_contained();
         }
         if let Some(welcome) = alone.flatten() {
-            self.schedule_alone(welcome, runtime);
+            self.schedule_alone(&welcome, runtime);
         }
     }
 

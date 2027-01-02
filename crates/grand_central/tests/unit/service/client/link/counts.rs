@@ -641,6 +641,48 @@ fn dropping_welcomed_seat_on_another_runtime_after_origin_shutdown_schedules_gra
     });
 }
 
+#[test]
+fn dropping_welcomed_seat_on_short_lived_runtime_still_schedules_grace_on_origin() {
+    use tokio::runtime::Builder;
+
+    let origin = Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("origin runtime");
+    let link = Link::idle();
+    let bounds = link.serving_bounds();
+    let seat = origin.block_on(async {
+        let seat = seated(&link);
+        link.shared.welcomed(
+            seat.session(),
+            WELCOME_TERM,
+            (Some(0), Some(200)),
+            &welcome_with(Vec::new()),
+        );
+        seat
+    });
+
+    let short = Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("short-lived runtime");
+    short.block_on(async {
+        drop(seat);
+    });
+    drop(short);
+
+    origin.block_on(async {
+        tokio::time::sleep(GRACE * 2).await;
+        assert_eq!(
+            *bounds.borrow(),
+            (1, None),
+            "dropping seat on a short-lived runtime must still schedule grace recovery on origin"
+        );
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
     let link = Link::idle();

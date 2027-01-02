@@ -238,6 +238,7 @@ fn controller_auto_bound_tracks_windows_multi_model_reloads_and_hold_room() {
                 // Controller reloads to a holding spec that the gateway refuses (header tenant
                 // without trust_tenant_header): controller still sends serving_window = 0 so the
                 // gateway reverts to fallback even though SpecPush was rejected.
+                let rejected = spec_counted(&app).2;
                 let mut refused_holding = bound_by_a_header_key(holding_spec(60_000, false));
                 refused_holding.generation = 2;
                 std::fs::write(
@@ -245,10 +246,14 @@ fn controller_auto_bound_tracks_windows_multi_model_reloads_and_hold_room() {
                     serde_json::to_vec(&refused_holding).expect("holding spec json"),
                 )
                 .expect("write holding spec");
-                wait_for("controller holding spec fallback", || {
-                    limiter.available_tokens() == fallback as f64
+                wait_for("controller holding spec fallback and rejection", || {
+                    spec_counted(&app).2 > rejected && limiter.available_tokens() == fallback as f64
                 })
                 .await;
+                assert!(
+                    !limiter.is_bypassed(),
+                    "rejected holding spec must not bypass outer limiter"
+                );
 
                 // Controller reloads back to a non-holding spec -> auto-bound returns to 180.
                 std::fs::write(file.path(), non_holding_spec(3)).expect("write non-holding spec");
@@ -261,16 +266,25 @@ fn controller_auto_bound_tracks_windows_multi_model_reloads_and_hold_room() {
                 // Controller reloads to a labeled binding with a shadow (accepted by controller,
                 // rejected by follower at bindings[0].shadow): controller masks serving_window to 0
                 // so the follower reverts to fallback instead of enforcing a fleet-wide bound.
+                let rejected = spec_counted(&app).2;
                 let refused_labeled = r#"{"apiVersion":"smg.policy/v1","generation":4,
                     "view":{"labels":["tier=live","tier=shadow"]},
                     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                     "bindings":[{"match":{"model":"*"},"profile":"p","labels":["tier=live"],
                         "shadow":{"labels":["tier=shadow"],"percent":10}}]}"#;
                 std::fs::write(file.path(), refused_labeled).expect("write labeled shadow spec");
-                wait_for("controller rejected labeled shadow spec fallback", || {
-                    limiter.available_tokens() == fallback as f64
-                })
+                wait_for(
+                    "controller rejected labeled shadow spec fallback and rejection",
+                    || {
+                        spec_counted(&app).2 > rejected
+                            && limiter.available_tokens() == fallback as f64
+                    },
+                )
                 .await;
+                assert!(
+                    !limiter.is_bypassed(),
+                    "rejected labeled shadow spec must not bypass outer limiter"
+                );
 
                 std::fs::write(file.path(), non_holding_spec(5)).expect("write plain spec");
                 wait_for("unlabeled reload restore to 180", || {
