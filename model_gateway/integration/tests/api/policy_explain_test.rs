@@ -936,12 +936,12 @@ async fn an_id_that_finds_no_kept_decision_is_a_404_with_its_reason() {
     } else {
         "GRAND_CENTRAL_OFF"
     };
-    for (sample, code) in [
-        (None, off),
-        (Some(0), "EXPLAIN_SAMPLE_OFF"),
-        (Some(1), "DECISION_NOT_KEPT"),
+    for (grand_central, sample, code) in [
+        (false, None, off),
+        (true, Some(0), "EXPLAIN_SAMPLE_OFF"),
+        (true, Some(1), "DECISION_NOT_KEPT"),
     ] {
-        let gateway = gateway(sample).await;
+        let gateway = gateway_with(sample, |config| config.grand_central = grand_central).await;
         let app = gateway.create_app();
         let (status, _, _) = sent(&app, generate("explain-kept")).await;
         assert_eq!(status, StatusCode::OK, "{sample:?}: the request is served");

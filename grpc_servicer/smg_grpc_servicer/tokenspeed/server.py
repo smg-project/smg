@@ -31,12 +31,13 @@ from smg_grpc_servicer.tokenspeed.engine_watchdog import EngineProcessWatch
 from smg_grpc_servicer.tokenspeed.health_servicer import TokenSpeedHealthServicer
 from smg_grpc_servicer.tokenspeed.rust import (
     KV_EVENTS_ENV,
-    bootstrap_ports,
     default_kv_events_config,
     read_remainders_setting,
+    reserved_launch_ports,
 )
 from smg_grpc_servicer.tokenspeed.scheduler_launcher import launch_engine
 from smg_grpc_servicer.tokenspeed.servicer import TokenSpeedSchedulerServicer
+from smg_grpc_servicer.tokenspeed.start_defaults import apply_start_defaults
 from smg_grpc_servicer.tokenspeed.warmup import (
     DEFAULT_BUDGET_SECS,
     WARMUP_ENV,
@@ -167,14 +168,15 @@ async def serve_grpc(server_args: ServerArgs) -> None:
     # are left as given. The chunk-remainders knob is read here too, as the
     # Rust launcher reads it with its knobs: a value it does not take is the
     # same named exit before the engine launches. The publishers' ports are
-    # drawn clear of a prefill side's bootstrap port, which the engine binds
+    # drawn clear of reserved launch ports, which the engine binds
     # after the draw; the gRPC port is kept clear by the draw itself.
     encode_worker = server_args.disaggregation_mode == "encode"
     try:
         remainders = read_remainders_setting()
+        apply_start_defaults(server_args)
         if (
             not encode_worker
-            and default_kv_events_config(server_args, exclude=bootstrap_ports(server_args))
+            and default_kv_events_config(server_args, exclude=reserved_launch_ports(server_args))
             is not None
         ):
             announce_kv_events_default("TokenSpeed", KV_EVENTS_ENV, logger)

@@ -16,11 +16,11 @@ use engine_servicer::{
     FrameMessage, KvEventRelay, LoadSource, RelayConfig, ReplayFrameStream, SubFrameStream,
     ZmqFrameTransport,
 };
-use futures::{future::BoxFuture, Stream};
+use futures::{future::BoxFuture, stream, Stream, StreamExt};
 use kv_index::{compute_request_content_hashes, request_prefix_hashes};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use mock_worker::{
-    engine::{Engine, EngineParams, GenEvent, NewRequest, TimingModel},
+    engine::{Engine, EngineParams, GenEvent, NewRequest, RequestNamespace, TimingModel},
     kv_zmq::{run_frames, KvZmqConfig, ReplayRequest, Wire},
 };
 use parking_lot::Mutex;
@@ -52,7 +52,7 @@ use tokio::{
     io::DuplexStream,
     sync::{mpsc, oneshot, watch, Notify},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
@@ -63,14 +63,14 @@ use super::super::{
 };
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
-const TOPIC: &str = "kv";
+pub(super) const TOPIC: &str = "kv";
 const URL: &str = "grpc://fault-bed:9000";
 const MODEL: &str = "m";
-const BLOCK: usize = 16;
+pub(super) const BLOCK: usize = 16;
 const CAPACITY_BLOCKS: u64 = 24;
-const LIMIT: Duration = Duration::from_secs(60);
+pub(super) const LIMIT: Duration = Duration::from_secs(60);
 
-fn engine_params() -> EngineParams {
+pub(super) fn engine_params() -> EngineParams {
     EngineParams {
         block_size: BLOCK as u32,
         kv_capacity_tokens: CAPACITY_BLOCKS * BLOCK as u64,
@@ -85,14 +85,42 @@ fn engine_params() -> EngineParams {
 
 /// Four full blocks, the first two shared by every fourth prompt, and half a block. The engine
 /// recomputes the last block of a prompt that ends on a block's edge, so none does.
-fn prompt(id: u32) -> Vec<u32> {
+pub(super) fn prompt(id: u32) -> Vec<u32> {
     let (shared, own) = (id % 4 * 1_000, 1_000_000 + id * 1_000);
     (shared..shared + 32).chain(own..own + 40).collect()
 }
 
+/// Has `engine` answer one request and waits for its last token.
+pub(super) async fn answer(
+    engine: &Engine,
+    request_id: String,
+    prompt_token_ids: Vec<u32>,
+    cache_salt: Option<String>,
+    namespace: Option<Arc<RequestNamespace>>,
+) {
+    let (events, mut answer) = mpsc::unbounded_channel();
+    let request = NewRequest {
+        request_id: request_id.clone(),
+        prompt_token_ids,
+        max_new: 1,
+        choice: 0,
+        events,
+    };
+    engine.submit_partitioned(request, cache_salt, namespace);
+    let done = async {
+        while let Some(event) = answer.recv().await {
+            if matches!(event, GenEvent::Done { .. }) {
+                return;
+            }
+        }
+        panic!("the engine dropped request {request_id}");
+    };
+    timeout(LIMIT, done).await.expect("a served request");
+}
+
 /// A publisher's PUB and ROUTER endpoints: a live frame goes to every subscriber there is, and a
 /// request the publisher drops is never answered.
-struct FrameHub {
+pub(in super::super) struct FrameHub {
     live: Mutex<Vec<(String, mpsc::UnboundedSender<FrameMessage>)>>,
     replay: Mutex<mpsc::UnboundedSender<ReplayRequest>>,
     asked: AtomicUsize,
@@ -101,7 +129,7 @@ struct FrameHub {
 }
 
 impl FrameHub {
-    fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         Self {
             live: Mutex::default(),
             replay: Mutex::new(mpsc::unbounded_channel().0),
@@ -112,7 +140,12 @@ impl FrameHub {
     }
 
     /// Puts `engine` behind the endpoints; dropping the set is the publisher's death.
-    fn attach(self: &Arc<Self>, engine: &Engine, wire: Wire, buffer_steps: usize) -> JoinSet<()> {
+    pub(in super::super) fn attach(
+        self: &Arc<Self>,
+        engine: &Engine,
+        wire: Wire,
+        buffer_steps: usize,
+    ) -> JoinSet<()> {
         let config = KvZmqConfig {
             topic: TOPIC.to_owned(),
             buffer_steps,
@@ -136,6 +169,28 @@ impl FrameHub {
             }
         });
         tasks
+    }
+
+    pub(in super::super) fn hold_replay(&self) {
+        self.asked.store(0, Ordering::Relaxed);
+        self.answers.send_replace(false);
+    }
+
+    pub(in super::super) async fn replay_asked(&self) {
+        let asked = || self.replays_asked() > 0;
+        wait_for(&self.moved, LIMIT, "a replay request", asked).await;
+    }
+
+    pub(in super::super) fn replays_asked(&self) -> usize {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    pub(in super::super) fn release_replay(&self) {
+        self.answers.send_replace(true);
+    }
+
+    pub(in super::super) async fn wait_moved(&self, what: &str, reached: impl FnMut() -> bool) {
+        wait_for(&self.moved, LIMIT, what, reached).await;
     }
 }
 
@@ -212,12 +267,13 @@ impl ReplayFrameStream for ReplayPage {
     }
 }
 
-struct IdleLoads;
+/// The loads of so many idle ranks.
+struct IdleLoads(u32);
 
 impl LoadSource for IdleLoads {
     fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         Some(common::EngineLoad {
-            dp_rank_count: Some(1),
+            dp_rank_count: Some(self.0),
             ..Default::default()
         })
     }
@@ -226,7 +282,83 @@ impl LoadSource for IdleLoads {
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 /// Holds the relay weakly: a relay that is dropped ends the streams it serves.
-struct RelayService(Weak<KvEventRelay>);
+struct RelayService {
+    relay: Weak<KvEventRelay>,
+    ranks: u32,
+    closed: watch::Receiver<bool>,
+    cadence: (Duration, Duration),
+    snapshot_cuts: Arc<AtomicUsize>,
+}
+
+/// Streams sequence-zero load records and idle heartbeats until the relay stops.
+fn load_records(
+    relay: Weak<KvEventRelay>,
+    ranks: u32,
+    closed: watch::Receiver<bool>,
+    (interval, backoff): (Duration, Duration),
+) -> BoxStream<common::KvEventBatch> {
+    let state = (relay, closed, 0_u32, 0_u64, 0_u32);
+    Box::pin(stream::unfold(
+        state,
+        move |(relay, mut closed, mut rank, mut sample, mut beats)| async move {
+            if rank == 0 && beats > 0 {
+                let wait = if beats > 2 { backoff } else { interval };
+                tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|done| *done) => return None,
+                    () = sleep(wait) => {}
+                }
+            }
+            if ranks == 0 || *closed.borrow() || relay.upgrade().is_none() {
+                return None;
+            }
+            sample += 1;
+            let dp_rank = i32::try_from(rank).expect("a rank");
+            let batch = common::KvEventBatch {
+                sequence_number: 0,
+                timestamp: 0.0,
+                events: Vec::new(),
+                dp_rank: Some(dp_rank),
+                snapshot: None,
+                load: Some(common::EngineLoad {
+                    dp_rank_count: Some(ranks),
+                    load_only: true,
+                    sample,
+                    ..Default::default()
+                }),
+                publisher_incarnation: 0,
+                replayed: false,
+            };
+            rank += 1;
+            if rank == ranks {
+                rank = 0;
+                beats = beats.saturating_add(1);
+            }
+            Some((Ok(batch), (relay, closed, rank, sample, beats)))
+        },
+    ))
+}
+
+/// Ends the stream after the first chunk of a snapshot, as long as there are `cuts` left.
+fn cut_snapshot(
+    stream: impl Stream<Item = Result<common::KvEventBatch, Status>> + Send + 'static,
+    cuts: Arc<AtomicUsize>,
+) -> BoxStream<common::KvEventBatch> {
+    let mut cut = false;
+    Box::pin(stream.take_while(move |item| {
+        let ended = cut;
+        let first = |batch: &common::KvEventBatch| {
+            let chunk = batch.snapshot.as_ref();
+            chunk.is_some_and(|chunk| chunk.index == 0 && chunk.count > 1)
+        };
+        cut = !ended
+            && item.as_ref().is_ok_and(first)
+            && cuts
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok();
+        ready(!ended)
+    }))
+}
 
 fn unused<T>() -> Result<Response<T>, Status> {
     Err(Status::unimplemented("not part of the bed"))
@@ -242,9 +374,21 @@ impl VllmEngine for RelayService {
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        let relay = self.0.upgrade();
+        let relay = self.relay.upgrade();
         let relay = relay.ok_or_else(|| Status::unavailable("the relay is gone"))?;
-        relay.subscribe(request.into_inner()).map(Response::new)
+        let request = request.into_inner();
+        if request.loads_only {
+            let stream = load_records(
+                Arc::downgrade(&relay),
+                self.ranks,
+                self.closed.clone(),
+                self.cadence,
+            );
+            return Ok(Response::new(stream));
+        }
+        let stream = relay.subscribe(request)?;
+        let cuts = Arc::clone(&self.snapshot_cuts);
+        Ok(Response::new(cut_snapshot(stream, cuts)))
     }
 
     async fn generate(
@@ -327,25 +471,29 @@ impl VllmEngine for RelayService {
 
 /// Where the relay's gRPC server listens; a dial while it is down is refused.
 #[derive(Clone, Debug, Default)]
-struct Address(Arc<Mutex<Option<mpsc::UnboundedSender<io::Result<DuplexStream>>>>>);
+pub(in super::super) struct Address(
+    Arc<Mutex<Option<mpsc::UnboundedSender<io::Result<DuplexStream>>>>>,
+);
 
 impl Address {
-    async fn client(&self) -> VllmEngineClient {
+    pub(super) fn dial(&self) -> io::Result<DuplexStream> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let listener = self.0.lock();
+        let taken = listener
+            .as_ref()
+            .is_some_and(|l| l.send(Ok(server)).is_ok());
+        if taken {
+            Ok(client)
+        } else {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    pub(in super::super) async fn client(&self) -> VllmEngineClient {
         let address = self.clone();
-        let channel = Channel::connect_with_connector(move || {
-            let (client, server) = tokio::io::duplex(64 * 1024);
-            let listener = address.0.lock();
-            let taken = listener
-                .as_ref()
-                .is_some_and(|l| l.send(Ok(server)).is_ok());
-            ready(if taken {
-                Ok(client)
-            } else {
-                Err(io::ErrorKind::ConnectionRefused.into())
-            })
-        })
-        .await
-        .expect("dial the relay's server");
+        let channel = Channel::connect_with_connector(move || ready(address.dial()))
+            .await
+            .expect("dial the relay's server");
         VllmEngineClient::from_channel(channel, Arc::new(NoopTraceInjector))
     }
 }
@@ -369,14 +517,21 @@ impl EngineConnector for Address {
     }
 }
 
-struct RelayServer {
-    relay: Arc<KvEventRelay>,
+pub(in super::super) struct RelayServer {
+    pub(super) relay: Arc<KvEventRelay>,
+    /// How many snapshots from now on the server ends after their first chunk.
+    pub(super) snapshot_cuts: Arc<AtomicUsize>,
+    closed: watch::Sender<bool>,
     shutdown: oneshot::Sender<()>,
     served: JoinSet<Result<(), tonic::transport::Error>>,
 }
 
 impl RelayServer {
-    fn start(hub: &Arc<FrameHub>, address: &Address, history_batches: usize) -> Self {
+    pub(in super::super) fn start(
+        hub: &Arc<FrameHub>,
+        address: &Address,
+        history_batches: usize,
+    ) -> Self {
         let source = RankSource {
             rank: 0,
             endpoint: "inproc://live".to_owned(),
@@ -386,15 +541,38 @@ impl RelayServer {
         let mut config = RelayConfig::from_sources(vec![source], TOPIC);
         config.history_batches = history_batches;
         config.history_bytes = DEFAULT_HISTORY_BYTES;
-        let transport = Arc::clone(hub) as Arc<dyn ZmqFrameTransport>;
-        let relay = KvEventRelay::with_transport(config, None, transport);
-        assert!(relay.set_load_source(Arc::new(IdleLoads)));
+        Self::serve(config, None, Arc::clone(hub) as _, address)
+    }
+
+    pub(in super::super) fn relay(&self) -> &KvEventRelay {
+        &self.relay
+    }
+
+    /// Serves a relay of `config` that reads its publishers through `transport`.
+    pub(super) fn serve(
+        config: RelayConfig,
+        live_batches: Option<usize>,
+        transport: Arc<dyn ZmqFrameTransport>,
+        address: &Address,
+    ) -> Self {
+        let ranks = u32::try_from(config.sources.len()).expect("a rank count");
+        let cadence = (config.heartbeat_interval, config.heartbeat_backoff);
+        let relay = KvEventRelay::with_transport(config, live_batches, transport);
+        assert!(relay.set_load_source(Arc::new(IdleLoads(ranks))));
         relay.start();
 
         let (listener, incoming) = mpsc::unbounded_channel();
         *address.0.lock() = Some(listener);
+        let (closed, closed_rx) = watch::channel(false);
         let (shutdown, stopping) = oneshot::channel::<()>();
-        let service = VllmEngineServer::new(RelayService(Arc::downgrade(&relay)));
+        let snapshot_cuts = Arc::<AtomicUsize>::default();
+        let service = VllmEngineServer::new(RelayService {
+            relay: Arc::downgrade(&relay),
+            ranks,
+            closed: closed_rx,
+            cadence,
+            snapshot_cuts: Arc::clone(&snapshot_cuts),
+        });
         let mut served = JoinSet::new();
         served.spawn(
             Server::builder()
@@ -405,13 +583,16 @@ impl RelayServer {
         );
         Self {
             relay,
+            snapshot_cuts,
+            closed,
             shutdown,
             served,
         }
     }
 
-    async fn stop(mut self, address: &Address) {
+    pub(in super::super) async fn stop(mut self, address: &Address) {
         *address.0.lock() = None;
+        self.closed.send_replace(true);
         drop(self.relay);
         let _ = self.shutdown.send(());
         let ended = timeout(LIMIT, self.served.join_next()).await;
@@ -689,23 +870,7 @@ impl Bed {
     /// Serves `count` new prompts one after another; the engine publishes one batch for each.
     pub(super) async fn serve(&mut self, count: u32) {
         for id in self.served..self.served + count {
-            let (events, mut answer) = mpsc::unbounded_channel();
-            self.engine.submit(NewRequest {
-                request_id: format!("r{id}"),
-                prompt_token_ids: prompt(id),
-                max_new: 1,
-                choice: 0,
-                events,
-            });
-            let done = async {
-                while let Some(event) = answer.recv().await {
-                    if matches!(event, GenEvent::Done { .. }) {
-                        return;
-                    }
-                }
-                panic!("the engine dropped request {id}");
-            };
-            timeout(LIMIT, done).await.expect("a served request");
+            answer(&self.engine, format!("r{id}"), prompt(id), None, None).await;
         }
         self.served += count;
     }
@@ -767,22 +932,20 @@ impl Bed {
 
     /// Holds the publisher's replay answers back until [`Self::release_replay`].
     pub(super) fn hold_replay(&self) {
-        self.hub.asked.store(0, Ordering::Relaxed);
-        self.hub.answers.send_replace(false);
+        self.hub.hold_replay();
     }
 
     pub(super) async fn replay_asked(&self) {
-        let asked = || self.replays_asked() > 0;
-        wait_for(&self.hub.moved, LIMIT, "a replay request", asked).await;
+        self.hub.replay_asked().await;
     }
 
     /// The replay requests since [`Self::hold_replay`].
     pub(super) fn replays_asked(&self) -> usize {
-        self.hub.asked.load(Ordering::Relaxed)
+        self.hub.replays_asked()
     }
 
     pub(super) fn release_replay(&self) {
-        self.hub.answers.send_replace(true);
+        self.hub.release_replay();
     }
 
     /// Waits until the relay's `count`, read each time it is ready for another live frame, is
@@ -794,7 +957,7 @@ impl Bed {
         want: u64,
     ) {
         let reached = || count(&self.relay().counts()) == want;
-        wait_for(&self.hub.moved, LIMIT, what, reached).await;
+        self.hub.wait_moved(what, reached).await;
     }
 
     pub(super) fn relay_counts(&self) -> RelayCounts {

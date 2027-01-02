@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{
-    de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor},
     ser::SerializeTuple,
     Deserialize, Deserializer, Serialize, Serializer,
 };
@@ -38,6 +38,8 @@ pub const NUM_RESIDENT_TOKENS: &str = "num_resident_tokens";
 pub const NUM_WAITING_UNCACHED_TOKENS: &str = "num_waiting_uncached_tokens";
 const ESTIMATED_RUNNING_PREFILL_TOKENS: &str = "estimated_running_prefill_tokens";
 const ESTIMATED_PREFILL_TOKEN_RATE: &str = "estimated_prefill_token_rate";
+/// Optional per-request monotonic engine timestamps, emitted on terminal rows.
+pub const REQUEST_TIMING: &str = "request_timing";
 
 /// A column holds one entry per request in a frame where some request carries one, and is empty for
 /// the whole frame otherwise.
@@ -81,6 +83,7 @@ pub struct SlimOutputLayout {
     pub num_waiting_uncached_tokens: Option<usize>,
     pub estimated_running_prefill_tokens: Option<usize>,
     pub estimated_prefill_token_rate: Option<usize>,
+    pub request_timing: Option<usize>,
     pub finish_status: Option<usize>,
     pub finish_message: Option<usize>,
     pub finish_details: Option<usize>,
@@ -111,6 +114,7 @@ impl SlimOutputLayout {
             num_waiting_uncached_tokens: position(NUM_WAITING_UNCACHED_TOKENS),
             estimated_running_prefill_tokens: position(ESTIMATED_RUNNING_PREFILL_TOKENS),
             estimated_prefill_token_rate: position(ESTIMATED_PREFILL_TOKEN_RATE),
+            request_timing: position(REQUEST_TIMING),
             finish_status: position(FINISHED_STATUS_CODES),
             finish_message: position(FINISHED_MESSAGES),
             finish_details: position(FINISH_REASON_DETAILS),
@@ -134,7 +138,82 @@ impl SlimOutputLayout {
     pub fn carries_top_logprobs(&self) -> bool {
         self.output_top_logprobs_val.is_some() && self.output_top_logprobs_idx.is_some()
     }
+
+    /// Preserves optional columns agreed by every rank, pairing logprob value/id columns.
+    pub fn shared(layouts: &[Self]) -> Self {
+        let Some((first, rest)) = layouts.split_first() else {
+            return Self::default();
+        };
+        let col = |f: fn(&Self) -> Option<usize>| {
+            f(first).filter(|&at| rest.iter().all(|o| f(o) == Some(at)))
+        };
+        let pair = |a, b| col(a).zip(col(b)).unzip();
+        let (in_v, in_i) = pair(|l| l.input_logprobs_val, |l| l.input_logprobs_idx);
+        let (in_tv, in_ti) = pair(|l| l.input_top_logprobs_val, |l| l.input_top_logprobs_idx);
+        let (out_tv, out_ti) = pair(|l| l.output_top_logprobs_val, |l| l.output_top_logprobs_idx);
+        Self {
+            num_resident_tokens: col(|l| l.num_resident_tokens),
+            num_waiting_uncached_tokens: col(|l| l.num_waiting_uncached_tokens),
+            estimated_running_prefill_tokens: col(|l| l.estimated_running_prefill_tokens),
+            estimated_prefill_token_rate: col(|l| l.estimated_prefill_token_rate),
+            request_timing: col(|l| l.request_timing),
+            finish_status: col(|l| l.finish_status),
+            finish_message: col(|l| l.finish_message),
+            finish_details: col(|l| l.finish_details),
+            input_logprobs_val: in_v,
+            input_logprobs_idx: in_i,
+            input_top_logprobs_val: in_tv,
+            input_top_logprobs_idx: in_ti,
+            output_top_logprobs_val: out_tv,
+            output_top_logprobs_idx: out_ti,
+        }
+    }
 }
+
+/// Monotonic nanosecond boundaries (`ts_mono_ns`) from a TokenSpeed `RequestTiming` record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestTiming {
+    pub accepted_ns: Option<u64>,
+    pub kv_ready_ns: Option<u64>,
+    pub finished_ns: Option<u64>,
+}
+
+impl RequestTiming {
+    /// Prefill duration (`kv_ready - accepted`) and decode tail (`finished - kv_ready`) in seconds.
+    pub fn prefill_timing_secs(self) -> Option<(f64, f64)> {
+        let kv_ready = self.kv_ready_ns?;
+        let prefill = kv_ready.checked_sub(self.accepted_ns?).filter(|&n| n > 0)? as f64 / 1e9;
+        let tail = self.finished_ns.map_or(0, |f| f.saturating_sub(kv_ready)) as f64 / 1e9;
+        Some((prefill, tail))
+    }
+}
+
+type DeResult<T, E> = std::result::Result<T, E>;
+macro_rules! timing_seed {
+    (@skip $v:ty; $($m:ident($($a:ty)?)),*) => { $(fn $m<E: DeError>(self $(, _: $a)?) -> DeResult<$v, E> { Ok(Default::default()) })* };
+    ($n:ident => $v:ty, $($b:tt)*) => { struct $n;
+        impl<'de> DeserializeSeed<'de> for $n { type Value = $v; fn deserialize<D: Deserializer<'de>>(self, d: D) -> DeResult<$v, D::Error> { d.deserialize_any(self) } }
+        impl<'de> Visitor<'de> for $n { type Value = $v;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(stringify!($n)) }
+            timing_seed!(@skip $v; visit_bool(bool), visit_f64(f64), visit_bytes(&[u8]), visit_none(), visit_unit());
+            fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> DeResult<$v, D::Error> { IgnoredAny::deserialize(d)?; Ok(Default::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> DeResult<$v, A::Error> { while s.next_element::<IgnoredAny>()?.is_some() {} Ok(Default::default()) }
+            $($b)* } };
+    (scalar $n:ident => $v:ty, $($b:tt)*) => { timing_seed!($n => Option<$v>, fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> DeResult<Option<$v>, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) } $($b)*); };
+    (map $n:ident => $v:ty, |$o:ident, $m:ident| { $($p:pat => $e:expr),+ } $(; $d:ty)?) => {
+        timing_seed!($n => $v, timing_seed!(@skip $v; visit_i64(i64), visit_u64(u64), visit_str(&str));
+            fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> DeResult<$v, A::Error> { let mut $o = <$v>::default();
+                while let Some(k) = $m.next_key_seed(KeySeed)? { match k { $($p => $e,)+ _ => drop($m.next_value::<IgnoredAny>()?) } } Ok($o) });
+        $(impl<'de> Deserialize<'de> for $d { fn deserialize<D: Deserializer<'de>>(d: D) -> DeResult<Self, D::Error> { $n.deserialize(d) } })? };
+}
+timing_seed!(scalar KeySeed => &'static str, timing_seed!(@skip Option<&'static str>; visit_i64(i64), visit_u64(u64));
+    fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<&'static str>, E> { Ok(["events", "accepted", "kv_ready", "finished", "ts_mono_ns"].into_iter().find(|&k| k == v)) });
+timing_seed!(scalar NanosSeed => u64, fn visit_i64<E: DeError>(self, v: i64) -> DeResult<Option<u64>, E> { Ok(u64::try_from(v).ok()) }
+    fn visit_u64<E: DeError>(self, v: u64) -> DeResult<Option<u64>, E> { Ok(Some(v)) } fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<u64>, E> { Ok(v.parse().ok()) });
+timing_seed!(map StampSeed => Option<u64>, |ts, m| { Some("ts_mono_ns") => ts = m.next_value_seed(NanosSeed)? });
+timing_seed!(map EventsSeed => RequestTiming, |out, m| { Some("accepted") => out.accepted_ns = m.next_value_seed(StampSeed)?,
+    Some("kv_ready") => out.kv_ready_ns = m.next_value_seed(StampSeed)?, Some("finished") => out.finished_ns = m.next_value_seed(StampSeed)? });
+timing_seed!(map EntrySeed => RequestTiming, |out, m| { Some("events") => out = m.next_value_seed(EventsSeed)? }; RequestTiming);
 
 #[derive(Debug, Deserialize)]
 struct FinishDetails {
@@ -192,6 +271,7 @@ pub struct BatchTokenIDOutSlim {
     pub output_top_logprobs_val: Vec<Vec<Vec<f64>>>,
     /// See `output_top_logprobs_val`.
     pub output_top_logprobs_idx: Vec<Vec<Vec<u32>>>,
+    pub request_timing: Vec<Option<RequestTiming>>,
 }
 
 impl Serialize for BatchTokenIDOutSlim {
@@ -306,6 +386,7 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         input_top_logprobs_idx: Vec::new(),
         output_top_logprobs_val: Vec::new(),
         output_top_logprobs_idx: Vec::new(),
+        request_timing: Vec::new(),
     };
     let mut index = BASE_COLUMN_NAMES.len();
     macro_rules! column {
@@ -325,6 +406,10 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
             column!(batch.estimated_running_prefill_tokens);
         } else if Some(index) == layout.estimated_prefill_token_rate {
             column!(batch.estimated_prefill_token_rate);
+        } else if Some(index) == layout.request_timing {
+            let column: Option<Vec<Option<RequestTiming>>>;
+            column!(column);
+            batch.request_timing = column.unwrap_or_default();
         } else if Some(index) == layout.finish_details {
             let Some(details) = seq.next_element::<Vec<Option<FinishDetails>>>()? else {
                 break;
@@ -468,6 +553,7 @@ pub struct TokenSpeedOutput {
     pub output_top_logprobs_val: Vec<Vec<f64>>,
     /// See `output_top_logprobs_val`.
     pub output_top_logprobs_idx: Vec<Vec<u32>>,
+    pub request_timing: Option<RequestTiming>,
 }
 
 impl EngineOutput for TokenSpeedOutput {
@@ -548,6 +634,7 @@ impl BatchTokenIDOutSlim {
             input_top_logprobs_idx,
             output_top_logprobs_val,
             output_top_logprobs_idx,
+            mut request_timing,
             // Batch-level fields, not per-request columns; the caller reads
             // them off the batch before splitting.
             engine_index: _,
@@ -561,6 +648,12 @@ impl BatchTokenIDOutSlim {
             estimated_prefill_token_rate: _,
         } = self;
 
+        if detail_ragged(request_timing.len()) {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            let len = request_timing.len();
+            LOGGED.call_once(|| tracing::warn!(rids = n, len, "dropping misaligned timing (once)"));
+            request_timing.clear();
+        }
         let mut statuses = finished_status_codes.into_iter();
         let mut messages = finished_messages.into_iter();
         let mut input_val = input_logprobs_val.into_iter();
@@ -569,6 +662,7 @@ impl BatchTokenIDOutSlim {
         let mut input_top_idx = input_top_logprobs_idx.into_iter();
         let mut output_top_val = output_top_logprobs_val.into_iter();
         let mut output_top_idx = output_top_logprobs_idx.into_iter();
+        let mut timings = request_timing.into_iter();
         Ok(rids
             .into_iter()
             .zip(output_ids)
@@ -600,6 +694,7 @@ impl BatchTokenIDOutSlim {
                         input_top_logprobs_idx: input_top_idx.next().unwrap_or_default(),
                         output_top_logprobs_val: output_top_val.next().unwrap_or_default(),
                         output_top_logprobs_idx: output_top_idx.next().unwrap_or_default(),
+                        request_timing: timings.next().flatten(),
                     }
                 },
             )
@@ -1187,5 +1282,256 @@ mod tests {
             .iter()
             .all(|output| output.input_logprobs_val.is_empty()
                 && output.output_top_logprobs_val.is_empty()));
+    }
+
+    const UPSTREAM_OUTPUT_SLIM_TIMING: &str =
+        "dc0021b34261746368546f6b656e49444f7574536c696d92a161a162929107910892a473746f70a561626f72\
+         749203029201019200009291cbbfd0000000000000909291079000000000009282a474797065a473746f70a7\
+         6d6174636865640784a474797065a561626f7274a76d657373616765b9496e76616c69642072657175657374\
+         3a20746f6f206d616e79a86572725f74797065cd020aab7374617475735f636f6465cd019092020092cb3ff8\
+         000000000000c09293c0cbbff0000000000000cbc004000000000000909293010203909293c092cbbfe00000\
+         00000000cbbff000000000000092cbbfe8000000000000cbc004000000000000909293c09209029204039092\
+         9192cbbfd0000000000000cbc00800000000000090929192070190009291cb3fe800000000000090920100c0\
+         c09287a4726f6c65a66465636f6465a764705f72616e6b02a774705f72616e6b03a5636c6f636b84a7686f73\
+         745f6964a8776f726b65722d61b370726f636573735f696e7374616e63655f6964a970726f636573732d61aa\
+         636c6f636b5f73796e63a7756e6b6e6f776eb4636c6f636b5f756e6365727461696e74795f6e73a23137a665\
+         76656e747383a8616363657074656482aa74735f756e69785f6e73b331373030303030303030303030303030\
+         303031aa74735f6d6f6e6f5f6e73b039303037313939323534373430393933a86b765f726561647982aa7473\
+         5f756e69785f6e73b331373030303030303030323030303030303032aa74735f6d6f6e6f5f6e73b039303037\
+         313939343534373430393934a866696e697368656482aa74735f756e69785f6e73b331373030303030303030\
+         353030303030303033aa74735f6d6f6e6f5f6e73b039303037313939373534373430393935b06b765f6f7574\
+         7075745f746f6b656e7301ad6532655f6c6174656e63795f73cb3fe8000000000000c090c0c09293c092cbbf\
+         f0000000000000cbc01e000000000000c090";
+
+    #[test]
+    fn upstream_request_timing_fixture_decodes_and_older_layout_skips_it() {
+        let mut columns = TOKENSPEED_COLUMNS.to_vec();
+        columns.extend([
+            "kv_used_pages",
+            "output_token_cumulative_probs_val",
+            "reasoning_tokens",
+            NUM_RESIDENT_TOKENS,
+            NUM_WAITING_UNCACHED_TOKENS,
+            REQUEST_TIMING,
+            "output_full_vocab_topk",
+            ESTIMATED_RUNNING_PREFILL_TOKENS,
+            ESTIMATED_PREFILL_TOKEN_RATE,
+            "input_token_ids_logprobs_val",
+        ]);
+        let layout = layout_of(&columns);
+        assert_eq!(layout.request_timing, Some(27));
+        let bytes = hex(UPSTREAM_OUTPUT_SLIM_TIMING);
+        let outputs = decode_slim_batch(&bytes, &layout)
+            .unwrap()
+            .into_outputs()
+            .unwrap();
+        assert_eq!(outputs.len(), 2);
+        let expected = RequestTiming {
+            accepted_ns: Some(9_007_199_254_740_993),
+            kv_ready_ns: Some(9_007_199_454_740_994),
+            finished_ns: Some(9_007_199_754_740_995),
+        };
+        assert_eq!(outputs[0].request_timing, Some(expected));
+        assert_eq!(outputs[1].request_timing, None);
+        let (prefill, tail) = expected.prefill_timing_secs().unwrap();
+        assert!((prefill - 0.2).abs() < 1e-6, "{prefill}");
+        assert!((tail - 0.3).abs() < 1e-6, "{tail}");
+
+        let legacy_layout = layout_of(&TOKENSPEED_COLUMNS);
+        assert_eq!(legacy_layout.request_timing, None);
+        let legacy = decode_slim_batch(&bytes, &legacy_layout)
+            .unwrap()
+            .into_outputs()
+            .unwrap();
+        assert!(legacy.iter().all(|o| o.request_timing.is_none()));
+    }
+
+    #[test]
+    fn request_timing_handles_dynamic_position_edge_cases_and_ragged_column() {
+        let mut inside_prefix = BASE_COLUMN_NAMES.to_vec();
+        inside_prefix[3] = REQUEST_TIMING;
+        assert_eq!(layout_of(&inside_prefix).request_timing, None);
+
+        let mut columns = BASE_COLUMN_NAMES.to_vec();
+        columns.extend(["unknown_col", REQUEST_TIMING]);
+        let layout = layout_of(&columns);
+        assert_eq!(layout.request_timing, Some(14));
+
+        let stamp = |mono: serde_json::Value| serde_json::json!({"ts_unix_ns": "1700000000000000000", "ts_mono_ns": mono});
+        let frame = serde_json::json!([
+            BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            ["a", "b", "c", "d"],
+            [[1], [2], [3], [4]],
+            ["stop", "stop", "stop", "stop"],
+            [10, 10, 10, 10],
+            [1, 1, 1, 1],
+            [0, 0, 0, 0],
+            [[], [], [], []],
+            [[], [], [], []],
+            0, 0, 0, 0, 10,
+            "skipped",
+            [
+                {"events": {"accepted": stamp("not-a-num".into()), "kv_ready": stamp("2000".into()), "finished": stamp("".into())}},
+                {"events": {"accepted": stamp("18446744073709551616".into()), "kv_ready": stamp(serde_json::Value::Null)}},
+                {"events": {"accepted": stamp("5000000000".into()), "kv_ready": stamp("5000000000".into())}},
+                {"events": {"accepted": stamp("6000000000".into()), "kv_ready": stamp("5000000000".into())}},
+            ],
+        ]);
+        let bytes = rmp_serde::to_vec(&frame).unwrap();
+        let outputs = decode_slim_batch(&bytes, &layout)
+            .unwrap()
+            .into_outputs()
+            .unwrap();
+        assert_eq!(
+            outputs[0].request_timing,
+            Some(RequestTiming {
+                accepted_ns: None,
+                kv_ready_ns: Some(2000),
+                finished_ns: None,
+            })
+        );
+        for output in &outputs {
+            assert_eq!(
+                output
+                    .request_timing
+                    .and_then(RequestTiming::prefill_timing_secs),
+                None
+            );
+        }
+
+        assert_eq!(
+            RequestTiming {
+                accepted_ns: Some(u64::MAX - 20_000_000),
+                kv_ready_ns: Some(u64::MAX),
+                finished_ns: None,
+            }
+            .prefill_timing_secs(),
+            Some((0.02, 0.0))
+        );
+        assert_eq!(
+            RequestTiming {
+                accepted_ns: Some(1_000_000_000),
+                kv_ready_ns: None,
+                finished_ns: Some(1_020_000_000),
+            }
+            .prefill_timing_secs(),
+            None
+        );
+
+        let ragged = BatchTokenIDOutSlim {
+            rids: vec!["a".into(), "b".into()],
+            output_ids: vec![vec![1], vec![2]],
+            finished_reasons: vec!["stop".into(), "stop".into()],
+            prompt_tokens: vec![3, 3],
+            completion_tokens: vec![1, 1],
+            cached_tokens: vec![0, 0],
+            output_token_logprobs_val: vec![vec![], vec![]],
+            output_token_logprobs_idx: vec![vec![], vec![]],
+            request_timing: vec![Some(RequestTiming::default())],
+            ..Default::default()
+        };
+        let preserved = ragged
+            .into_outputs()
+            .expect("misaligned request_timing must not reject valid terminal outputs");
+        assert_eq!(preserved.len(), 2);
+        assert_eq!(preserved[0].request_id, "a");
+        assert_eq!(preserved[0].output_ids, vec![1]);
+        assert_eq!(preserved[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(preserved[0].request_timing, None);
+        assert_eq!(preserved[1].request_id, "b");
+        assert_eq!(preserved[1].output_ids, vec![2]);
+        assert_eq!(preserved[1].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(preserved[1].request_timing, None);
+    }
+
+    #[test]
+    fn malformed_request_timing_shapes_preserve_outputs_and_decode_integers() {
+        let mut columns = BASE_COLUMN_NAMES.to_vec();
+        columns.push(REQUEST_TIMING);
+        let layout = layout_of(&columns);
+        let frame = serde_json::json!([
+            BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            ["null_events", "neg_int", "pos_int", "bad_stamp", "bad_entry"],
+            [[1], [2], [3], [4], [5]],
+            ["stop", "stop", "stop", "stop", "stop"],
+            [10, 10, 10, 10, 10],
+            [1, 1, 1, 1, 1],
+            [0, 0, 0, 0, 0],
+            [[], [], [], [], []],
+            [[], [], [], [], []],
+            0, 0, 0, 0, 10,
+            [
+                {"role": "plain", "events": null},
+                {"role": "plain", "events": {"accepted": {"ts_mono_ns": -1}, "kv_ready": {"ts_mono_ns": 2000}}},
+                {"role": "plain", "events": {"accepted": {"ts_mono_ns": 1000}, "kv_ready": {"ts_mono_ns": 3000}}},
+                {"role": "plain", "events": {"accepted": 42, "kv_ready": {"ts_mono_ns": "4000"}}},
+                "bad-entry",
+            ],
+        ]);
+        let bytes = rmp_serde::to_vec(&frame).unwrap();
+        let outputs = decode_slim_batch(&bytes, &layout)
+            .unwrap()
+            .into_outputs()
+            .unwrap();
+        assert_eq!(outputs.len(), 5);
+        assert_eq!(outputs[0].request_timing, Some(RequestTiming::default()));
+        assert_eq!(
+            outputs[1].request_timing,
+            Some(RequestTiming {
+                accepted_ns: None,
+                kv_ready_ns: Some(2000),
+                finished_ns: None,
+            })
+        );
+        assert_eq!(
+            outputs[2].request_timing,
+            Some(RequestTiming {
+                accepted_ns: Some(1000),
+                kv_ready_ns: Some(3000),
+                finished_ns: None,
+            })
+        );
+        assert_eq!(
+            outputs[3].request_timing,
+            Some(RequestTiming {
+                accepted_ns: None,
+                kv_ready_ns: Some(4000),
+                finished_ns: None,
+            })
+        );
+        assert_eq!(outputs[4].request_timing, Some(RequestTiming::default()));
+
+        let mut raw = match decode_value(&bytes).unwrap() {
+            Value::Array(array) => array,
+            other => panic!("expected array, got {other:?}"),
+        };
+        if let Value::Array(ref mut entries) = raw[14] {
+            let ext = || Value::Ext(-1, vec![0; 8]);
+            entries[0] = ext();
+            entries[1] = Value::Map(vec![(Value::from("events"), ext())]);
+            entries[2] = Value::Map(vec![(
+                Value::from("events"),
+                Value::Map(vec![(
+                    Value::from("accepted"),
+                    Value::Map(vec![(Value::from("ts_mono_ns"), ext())]),
+                )]),
+            )]);
+            entries[3] = Value::Map(vec![(
+                Value::from("events"),
+                Value::Map(vec![(Value::from("accepted"), ext())]),
+            )]);
+            entries[4] = Value::Map(vec![
+                (Value::from(123), Value::from("ignored")),
+                (ext(), Value::from("ignored")),
+            ]);
+        }
+        let raw_bytes = encode_msgpack(&Value::Array(raw)).unwrap();
+        let decoded = decode_slim_batch(&raw_bytes, &layout)
+            .unwrap()
+            .into_outputs()
+            .unwrap();
+        for output in &decoded {
+            assert_eq!(output.request_timing, Some(RequestTiming::default()));
+        }
     }
 }

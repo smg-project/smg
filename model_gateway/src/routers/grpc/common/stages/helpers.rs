@@ -263,6 +263,15 @@ fn plan_mismatch(what: &'static str) -> Response {
 }
 
 impl IdStamp {
+    /// Every attempt sends the same engine id.
+    pub(crate) fn is_stable(&self) -> bool {
+        match self {
+            Self::Exact => true,
+            Self::Batch(batch) => batch.stable_shared.is_some() && !batch.unique_subs,
+            Self::Suffixed { .. } | Self::Minted { .. } => false,
+        }
+    }
+
     /// A mismatched stamp signals a build-stage bug. Fail instead of reusing stale engine IDs.
     pub(crate) fn restamp(&self, plan: &mut ExecutionPlan) -> Result<(), Response> {
         match self {

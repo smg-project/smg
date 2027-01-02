@@ -32,12 +32,18 @@ use crate::{
     config::RouterConfig,
     middleware::{
         edge_body::at_the_edge,
-        test_support::{echo_request, echo_route, ECHO_PATH},
+        test_support::{echo_request, echo_route, json_of, ECHO_PATH},
         HttpMetricsLayer,
     },
-    observability::inflight_tracker::InFlightRequestTracker,
+    observability::{
+        inflight_tracker::InFlightRequestTracker,
+        logging::test_support::{test_subscriber, Capture, TestSubscriber},
+    },
     routers::{
-        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
+        common::{
+            placement::hold::{holding_spec, placing_by},
+            snapshot::WorkerRegistry,
+        },
         gateway::Gateway,
     },
     server::{health::ProbeState, http_client},
@@ -1608,6 +1614,427 @@ async fn a_request_refused_after_its_wait_leaves_the_queue_before_its_body_ends(
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test parks queued requests in background tasks while asserting shedding"
+)]
+async fn auto_bound_default_queue_sheds_past_ten_waiters() {
+    let app_state_for = |ctx: &Arc<AppContext>, queue: Option<Arc<AdmissionQueue>>| {
+        Arc::new(AppState {
+            secret_sources: Default::default(),
+            secrets: None,
+            router: Arc::new(Gateway::new(ctx.worker_registry.clone())),
+            probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+            context: Arc::clone(ctx),
+            admission_queue: queue,
+            gateway: None,
+            mesh_handler: None,
+            mesh_adapters: None,
+        })
+    };
+
+    let mut config = RouterConfig::default();
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    ctx.worker_registry
+        .register(ready_window_worker("http://w1:8000", Some(10)))
+        .expect("register");
+    let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
+    wait_for_tokens(bucket, 9.0).await;
+
+    let queue = AdmissionQueue::for_config(&ctx.router_config, ctx.rate_limiter.is_some())
+        .expect("auto-bound default queue");
+    assert_eq!(queue.slots.available_permits(), 10);
+    let app = echo_app(app_state_for(&ctx, Some(Arc::clone(&queue))));
+    let held: Vec<_> = (0..9)
+        .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("auto-bound permit"))
+        .collect();
+    assert!(TokenPermit::try_acquire(Arc::clone(bucket), 1.0).is_err());
+
+    let mut waiters = Vec::with_capacity(10);
+    for i in 0..10 {
+        let task = tokio::spawn(
+            app.clone()
+                .oneshot(echo_request(Body::from(format!("w{i}")))),
+        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_bucket_waiters(bucket, i + 1),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("waiter {i} did not enter the bucket wait queue"));
+        waiters.push(task);
+    }
+
+    let overflow = tokio::time::timeout(
+        Duration::from_millis(200),
+        app.clone().oneshot(echo_request(Body::from("overflow"))),
+    )
+    .await
+    .expect("11th waiter past auto-bound default queue must shed immediately, not park")
+    .unwrap();
+    assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        overflow.headers().get(RETRY_AFTER).unwrap(),
+        &HeaderValue::from(SHED_RETRY_AFTER_SECS)
+    );
+
+    drop(held);
+    for (i, waiter) in waiters.into_iter().enumerate() {
+        let resp = waiter.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "waiter {i}");
+    }
+    wait_for_slots(&queue, 10).await;
+
+    let mut zero_cfg = RouterConfig {
+        queue_size: Some(0),
+        ..RouterConfig::default()
+    };
+    zero_cfg.health_check.disable_health_check = true;
+    let zero_ctx = Arc::new(
+        AppContext::from_config(zero_cfg, 30, None, None)
+            .await
+            .expect("zero-queue context"),
+    );
+    zero_ctx
+        .worker_registry
+        .register(ready_window_worker("http://w1:8000", Some(10)))
+        .expect("register");
+    let zero_bucket = zero_ctx.rate_limiter.as_ref().expect("rate limiter");
+    wait_for_tokens(zero_bucket, 9.0).await;
+    let zero_held: Vec<_> = (0..9)
+        .map(|_| TokenPermit::try_acquire(Arc::clone(zero_bucket), 1.0).expect("permit"))
+        .collect();
+    let zero_queue =
+        AdmissionQueue::for_config(&zero_ctx.router_config, zero_ctx.rate_limiter.is_some());
+    assert!(zero_queue.is_none());
+    let zero_app = echo_app(app_state_for(&zero_ctx, zero_queue));
+    let rejected = zero_app
+        .oneshot(echo_request(Body::from("immediate-shed")))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(zero_held);
+
+    let explicit_100 = RouterConfig {
+        queue_size: Some(100),
+        ..RouterConfig::default()
+    };
+    let q100 = AdmissionQueue::for_config(&explicit_100, true).expect("explicit 100 queue");
+    assert_eq!(q100.slots.available_permits(), 100);
+
+    let fixed_bound = RouterConfig {
+        max_concurrent_requests: 500,
+        ..RouterConfig::default()
+    };
+    let q_fixed = AdmissionQueue::for_config(&fixed_bound, true).expect("fixed-bound queue");
+    assert_eq!(q_fixed.slots.available_permits(), 100);
+
+    let disabled = RouterConfig {
+        max_concurrent_requests: 0,
+        ..RouterConfig::default()
+    };
+    assert!(AdmissionQueue::for_config(&disabled, false).is_none());
+}
+
+fn info_log_capture() -> (Capture, TestSubscriber) {
+    use tracing_subscriber::{filter::LevelFilter, Layer as _};
+
+    let capture = Capture::default();
+    let subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(capture.clone())
+            .with_filter(LevelFilter::INFO),
+    );
+    (capture, subscriber)
+}
+
+async fn start_logged(
+    mut config: RouterConfig,
+    capture: &Capture,
+) -> (Arc<AppState>, Router, String) {
+    use crate::{middleware::AuthConfig, server::build_app};
+
+    config.health_check.disable_health_check = true;
+    let start = capture.text().len();
+    let context = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let admission_queue =
+        AdmissionQueue::for_config(&context.router_config, context.rate_limiter.is_some());
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router: Arc::new(Gateway::new(context.worker_registry.clone())),
+        probe_state: ProbeState::new(context.inflight_tracker.clone()),
+        context,
+        admission_queue,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = build_app(
+        Arc::clone(&state),
+        AuthConfig::new(None),
+        AuthConfig::new(None),
+        None,
+        1024,
+        vec![],
+        vec![],
+    )
+    .expect("app");
+    (state, app, capture.text()[start..].to_owned())
+}
+
+async fn assert_chat_validation_rejection(response: Response) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+#[test]
+fn admission_queue_log_emits_only_in_legacy_mode() {
+    let (capture, _subscriber) = info_log_capture();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (_, _, prio_zero) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                queue_size: Some(0),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        assert!(
+            !prio_zero.contains("Admission queue"),
+            "priority mode with queue_size=0 must not log legacy queue state; got:\n{prio_zero}"
+        );
+
+        let (_, _, prio_default) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        assert!(
+            !prio_default.contains("Admission queue"),
+            "priority mode must not log legacy queue state; got:\n{prio_default}"
+        );
+
+        let (_, _, fallback_default) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        assert!(
+            fallback_default.contains("Admission queue enabled (size: 100, timeout: 60s)"),
+            "scheduler fallback must log legacy queue size; got:\n{fallback_default}"
+        );
+
+        let (_, _, fallback_zero) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                queue_size: Some(0),
+                priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        assert!(
+            fallback_zero.contains("Admission queue disabled (queue_size = 0)"),
+            "scheduler fallback with queue_size=0 must log disabled queue; got:\n{fallback_zero}"
+        );
+
+        let (_, _, legacy_default) = start_logged(RouterConfig::default(), &capture).await;
+        assert!(
+            legacy_default.contains("Admission queue enabled (size: 10, timeout: 60s)"),
+            "legacy auto-bound must log size 10; got:\n{legacy_default}"
+        );
+
+        let (_, _, legacy_zero) = start_logged(
+            RouterConfig {
+                queue_size: Some(0),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        assert!(
+            legacy_zero.contains("Admission queue disabled (queue_size = 0)"),
+            "legacy queue_size=0 must log disabled queue; got:\n{legacy_zero}"
+        );
+
+        let (_, _, disabled) = start_logged(
+            RouterConfig {
+                max_concurrent_requests: 0,
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        assert!(
+            !disabled.contains("Admission queue"),
+            "disabled admission control must not log queue state; got:\n{disabled}"
+        );
+    });
+}
+
+#[test]
+fn admission_queue_log_skips_when_scheduler_fully_bypasses_outer_gate() {
+    let chat_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("chat request")
+    };
+
+    let (capture, _subscriber) = info_log_capture();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (bypassed_state, bypassed_app, bypassed_log) = start_logged(
+            RouterConfig {
+                grand_central: true,
+                policy_spec: Some(holding_spec(30_000, false)),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        let bucket = bypassed_state
+            .context
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter retained for reloads");
+        assert!(bucket.is_fully_bypassed());
+        let queue = bypassed_state
+            .admission_queue
+            .as_ref()
+            .expect("admission queue retained for reloads");
+        assert_eq!(queue.slots.available_permits(), 10);
+        assert!(
+            bypassed_log.contains(
+                "Admission bound disabled for all traffic while a policy spec scheduler holds requests"
+            ),
+            "expected scheduler-bypass startup log; got:\n{bypassed_log}"
+        );
+        assert!(
+            !bypassed_log.contains("Admission queue"),
+            "fully bypassed outer gate must not log an active admission queue; got:\n{bypassed_log}"
+        );
+
+        let drained = bucket.available_tokens();
+        let drained_permit =
+            TokenPermit::try_acquire(Arc::clone(bucket), drained).expect("drain bucket");
+        let passthrough = tokio::time::timeout(
+            Duration::from_secs(2),
+            bypassed_app.clone().oneshot(chat_request()),
+        )
+        .await
+        .expect(
+            "a fully bypassed gate must pass the request through, not park it in the retained queue",
+        )
+        .expect("bypassed response");
+        assert_eq!(queue.slots.available_permits(), 10);
+        drop(drained_permit);
+
+        assert!(bucket.set_bound(1, Some(false)));
+        let held = TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("hold single permit");
+        let mut parked = Box::pin(bypassed_app.clone().oneshot(chat_request()));
+        assert!(futures::poll!(parked.as_mut()).is_pending());
+        assert_eq!(
+            queue.slots.available_permits(),
+            9,
+            "retained middleware and queue must engage once reload clears bypass"
+        );
+        drop(held);
+        let resumed = tokio::time::timeout(Duration::from_secs(2), parked)
+            .await
+            .expect("parked request must wake after permit drop")
+            .expect("resumed response");
+        assert_eq!(queue.slots.available_permits(), 10);
+        assert_chat_validation_rejection(passthrough).await;
+        assert_chat_validation_rejection(resumed).await;
+
+        let (bypassed_zero_state, bypassed_zero_app, bypassed_zero_log) = start_logged(
+            RouterConfig {
+                grand_central: true,
+                queue_size: Some(0),
+                policy_spec: Some(holding_spec(30_000, false)),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        let zero_bucket = bypassed_zero_state
+            .context
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter retained for reloads");
+        assert!(zero_bucket.is_fully_bypassed());
+        assert!(bypassed_zero_state.admission_queue.is_none());
+        assert!(
+            !bypassed_zero_log.contains("Admission queue"),
+            "fully bypassed outer gate with queue_size=0 must not log queue state; got:\n{bypassed_zero_log}"
+        );
+        assert!(zero_bucket.set_bound(1, Some(false)));
+        let zero_held =
+            TokenPermit::try_acquire(Arc::clone(zero_bucket), 1.0).expect("hold permit");
+        let shed = bypassed_zero_app
+            .oneshot(chat_request())
+            .await
+            .expect("shed response");
+        assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(zero_held);
+
+        let (rated_state, _, rated_log) = start_logged(
+            RouterConfig {
+                grand_central: true,
+                rate_limit_tokens_per_second: Some(10),
+                policy_spec: Some(holding_spec(30_000, false)),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
+        .await;
+        let rated_bucket = rated_state
+            .context
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter");
+        assert!(rated_bucket.is_bypassed() && !rated_bucket.is_fully_bypassed());
+        assert!(
+            rated_log.contains("Admission queue enabled (size: 10, timeout: 60s)"),
+            "rate-limited outer gate under holding spec must still log queue state; got:\n{rated_log}"
+        );
+    });
+}
+
 #[derive(Debug)]
 struct GatedRouter {
     registry: Arc<WorkerRegistry>,
@@ -1784,7 +2211,7 @@ fn gated_app(
 )]
 async fn per_model_auto_bound_isolates_models_and_preserves_unknown_model_404() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -1940,7 +2367,7 @@ fn per_model_auto_bound_queues_independently_and_restamps_accepted_at() {
             .unwrap();
         rt.block_on(async {
             let mut config = RouterConfig {
-                queue_size: 1,
+                queue_size: Some(1),
                 queue_timeout_secs: 30,
                 ..RouterConfig::default()
             };
@@ -2039,7 +2466,7 @@ fn per_model_auto_bound_queues_independently_and_restamps_accepted_at() {
 )]
 async fn per_model_auto_bound_queue_timeout_returns_503() {
     let mut config = RouterConfig {
-        queue_size: 1,
+        queue_size: Some(1),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -2092,7 +2519,7 @@ async fn per_model_auto_bound_queue_timeout_returns_503() {
 )]
 async fn per_model_auto_bound_tracks_live_joins_leaves_gateway_count_and_spec_holds() {
     let mut config = RouterConfig {
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -2201,7 +2628,7 @@ async fn per_model_auto_bound_resolves_aliases_lora_and_respects_explicit_flags(
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -2262,7 +2689,7 @@ async fn per_model_auto_bound_resolves_aliases_lora_and_respects_explicit_flags(
 
     let mut fixed_cfg = RouterConfig {
         max_concurrent_requests: 50,
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     fixed_cfg.health_check.disable_health_check = true;
@@ -2397,7 +2824,7 @@ fn outer_rate_limit_allowed_recorded_on_admit_and_preserved_on_pre_header_cancel
         rt.block_on(async {
             let mut fixed_cfg = RouterConfig {
                 max_concurrent_requests: 4,
-                queue_size: 0,
+                queue_size: Some(0),
                 ..RouterConfig::default()
             };
             fixed_cfg.health_check.disable_health_check = true;
@@ -2431,7 +2858,7 @@ fn outer_rate_limit_allowed_recorded_on_admit_and_preserved_on_pre_header_cancel
             );
 
             let mut auto_cfg = RouterConfig {
-                queue_size: 0,
+                queue_size: Some(0),
                 ..RouterConfig::default()
             };
             auto_cfg.health_check.disable_health_check = true;
@@ -2567,7 +2994,7 @@ fn model_less_generate_request() -> Request<Body> {
 async fn per_model_auto_bound_retired_gate_waiters_reacquire_restored_outer_bound_with_remaining_timeout(
 ) {
     let mut config = RouterConfig {
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -2657,7 +3084,7 @@ async fn per_model_auto_bound_retired_gate_waiters_reacquire_restored_outer_boun
 )]
 async fn per_model_auto_bound_preserves_inflight_streams_across_single_multi_and_recreation() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -2779,7 +3206,7 @@ async fn per_model_auto_bound_enforces_model_less_generate_and_igw_scoped_defaul
 
     let mut config = RouterConfig {
         connection_mode: ConnectionMode::Grpc,
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -2837,7 +3264,7 @@ async fn per_model_auto_bound_enforces_model_less_generate_and_igw_scoped_defaul
 
         let mut igw_cfg = RouterConfig {
             enable_igw: true,
-            queue_size: 0,
+            queue_size: Some(0),
             ..RouterConfig::default()
         };
         igw_cfg.health_check.disable_health_check = true;
@@ -2934,7 +3361,7 @@ async fn per_model_auto_bound_scoped_lora_uses_pool_aware_exact_resolution() {
 
     let mut config = RouterConfig {
         enable_igw: true,
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -3031,7 +3458,7 @@ async fn per_model_auto_bound_queued_alias_revalidates_after_reassignment() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
     let mut config = RouterConfig {
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -3128,7 +3555,7 @@ async fn per_model_auto_bound_queued_alias_revalidates_after_reassignment() {
 )]
 async fn per_model_auto_bound_shares_aggregate_queue_size_budget_across_models() {
     let mut config = RouterConfig {
-        queue_size: 1,
+        queue_size: Some(1),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -3202,7 +3629,7 @@ async fn per_model_auto_bound_shares_aggregate_queue_size_budget_across_models()
 )]
 async fn per_model_auto_bound_carries_remaining_queue_timeout_from_outer_to_model_wait() {
     let mut config = RouterConfig {
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -3280,7 +3707,7 @@ fn single_model_auto_bound_records_rate_limit_allowed_on_admit_without_admit_wat
             .unwrap();
         rt.block_on(async {
             let mut config = RouterConfig {
-                queue_size: 0,
+                queue_size: Some(0),
                 ..RouterConfig::default()
             };
             config.health_check.disable_health_check = true;
@@ -3495,7 +3922,7 @@ async fn close_stream(frame_tx: mpsc::Sender<Result<Bytes, Infallible>>, mut bod
 )]
 async fn per_model_auto_bound_rapid_retire_and_reactivate_does_not_strand_waiter() {
     let mut config = RouterConfig {
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
@@ -3546,7 +3973,7 @@ async fn per_model_auto_bound_rapid_retire_and_reactivate_does_not_strand_waiter
 )]
 async fn per_model_auto_bound_fallback_traffic_charges_resolved_model_not_prior_singleton() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -3610,7 +4037,7 @@ async fn per_model_auto_bound_preserves_inflight_stream_admitted_before_first_wi
     use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -3683,7 +4110,7 @@ async fn per_model_auto_bound_preserves_inflight_stream_admitted_before_first_wi
 )]
 async fn per_model_auto_bound_reactivating_model_gate_releases_outer_carry() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -3775,7 +4202,7 @@ async fn per_model_auto_bound_http_pd_model_less_generate_skips_named_gate_when_
             prefill_policy: None,
             decode_policy: None,
         },
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -3856,7 +4283,7 @@ async fn per_model_auto_bound_http_pd_model_less_generate_skips_named_gate_when_
 )]
 async fn per_model_auto_bound_retired_gate_return_to_outer_preserves_rate_budget() {
     let mut config = RouterConfig {
-        queue_size: 4,
+        queue_size: Some(4),
         queue_timeout_secs: 1,
         rate_limit_tokens_per_second: Some(1),
         ..RouterConfig::default()
@@ -3933,7 +4360,7 @@ async fn per_model_auto_bound_no_gate_race_retries_against_newly_published_gate(
     use std::sync::mpsc as std_mpsc;
 
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -3995,7 +4422,7 @@ async fn per_model_auto_bound_no_gate_race_retries_against_newly_published_gate(
 #[tokio::test]
 async fn per_model_auto_bound_holding_spec_retains_retired_gate_outer_carry() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -4077,7 +4504,7 @@ async fn per_model_auto_bound_http_pd_model_less_generate_enforces_named_gate_wh
             prefill_policy: None,
             decode_policy: None,
         },
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -4199,7 +4626,7 @@ async fn per_model_auto_bound_buffered_wildcard_rerank_preserves_inflight_across
     });
 
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -4293,7 +4720,7 @@ async fn per_model_auto_bound_buffered_wildcard_rerank_preserves_inflight_across
 )]
 async fn single_model_outer_tagging_does_not_lock_bound_state_or_evict_served_model_slot() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -4414,7 +4841,7 @@ async fn per_model_auto_bound_buffered_wildcard_rerank_respects_model_gate_fifo_
     });
 
     let mut config = RouterConfig {
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         disable_retries: true,
         ..RouterConfig::default()
@@ -4599,7 +5026,7 @@ async fn per_model_auto_bound_http_pd_buffered_wildcard_generate_respects_model_
             decode_policy: None,
         },
         policy: PolicyConfig::RoundRobin,
-        queue_size: 2,
+        queue_size: Some(2),
         queue_timeout_secs: 30,
         disable_retries: true,
         ..RouterConfig::default()
@@ -4867,7 +5294,7 @@ async fn per_model_auto_bound_wildcard_retry_releases_first_model_and_charges_re
 
     let mut config = RouterConfig {
         policy: PolicyConfig::RoundRobin,
-        queue_size: 0,
+        queue_size: Some(0),
         disable_retries: false,
         retry: RetryConfig {
             max_retries: 2,
@@ -4995,7 +5422,7 @@ async fn per_model_auto_bound_wildcard_retry_releases_first_model_and_charges_re
 )]
 async fn per_model_auto_bound_removing_named_model_does_not_charge_untagged_singleton() {
     let mut config = RouterConfig {
-        queue_size: 0,
+        queue_size: Some(0),
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
@@ -5168,7 +5595,7 @@ fn per_model_auto_bound_no_gate_race_shed_records_only_rejected_not_allowed() {
             .unwrap();
         rt.block_on(async {
             let mut config = RouterConfig {
-                queue_size: 0,
+                queue_size: Some(0),
                 ..RouterConfig::default()
             };
             config.health_check.disable_health_check = true;
@@ -5228,7 +5655,7 @@ async fn per_model_auto_bound_wildcard_selected_wait_honors_remaining_timeout_an
     use smg_external_router::retry::is_retryable_response;
 
     let mut config = RouterConfig {
-        queue_size: 1,
+        queue_size: Some(1),
         queue_timeout_secs: 30,
         ..RouterConfig::default()
     };
