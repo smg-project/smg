@@ -32,12 +32,18 @@ use crate::{
     config::RouterConfig,
     middleware::{
         edge_body::at_the_edge,
-        test_support::{echo_request, echo_route, ECHO_PATH},
+        test_support::{echo_request, echo_route, json_of, ECHO_PATH},
         HttpMetricsLayer,
     },
-    observability::inflight_tracker::InFlightRequestTracker,
+    observability::{
+        inflight_tracker::InFlightRequestTracker,
+        logging::test_support::{test_subscriber, Capture, TestSubscriber},
+    },
     routers::{
-        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
+        common::{
+            placement::hold::{holding_spec, placing_by},
+            snapshot::WorkerRegistry,
+        },
         gateway::Gateway,
     },
     server::{health::ProbeState, http_client},
@@ -1736,19 +1742,11 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
     assert!(AdmissionQueue::for_config(&disabled, false).is_none());
 }
 
-#[test]
-fn admission_queue_log_emits_only_in_legacy_mode() {
-    use tokio::runtime::Builder;
-    use tracing_subscriber::{filter::LevelFilter, Layer};
-
-    use crate::{
-        middleware::AuthConfig,
-        observability::logging::test_support::{test_subscriber, Capture},
-        server::build_app,
-    };
+fn info_log_capture() -> (Capture, TestSubscriber) {
+    use tracing_subscriber::{filter::LevelFilter, Layer as _};
 
     let capture = Capture::default();
-    let _subscriber = test_subscriber(
+    let subscriber = test_subscriber(
         tracing_subscriber::fmt::layer()
             .without_time()
             .with_ansi(false)
@@ -1756,112 +1754,144 @@ fn admission_queue_log_emits_only_in_legacy_mode() {
             .with_writer(capture.clone())
             .with_filter(LevelFilter::INFO),
     );
+    (capture, subscriber)
+}
 
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+async fn start_logged(
+    mut config: RouterConfig,
+    capture: &Capture,
+) -> (Arc<AppState>, Router, String) {
+    use crate::{middleware::AuthConfig, server::build_app};
+
+    config.health_check.disable_health_check = true;
+    let start = capture.text().len();
+    let context = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let admission_queue =
+        AdmissionQueue::for_config(&context.router_config, context.rate_limiter.is_some());
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router: Arc::new(Gateway::new(context.worker_registry.clone())),
+        probe_state: ProbeState::new(context.inflight_tracker.clone()),
+        context,
+        admission_queue,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = build_app(
+        Arc::clone(&state),
+        AuthConfig::new(None),
+        AuthConfig::new(None),
+        None,
+        1024,
+        vec![],
+        vec![],
+    )
+    .expect("app");
+    (state, app, capture.text()[start..].to_owned())
+}
+
+async fn assert_chat_validation_rejection(response: Response) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], "missing_required_parameter");
+}
+
+#[test]
+fn admission_queue_log_emits_only_in_legacy_mode() {
+    let (capture, _subscriber) = info_log_capture();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
-        let run_startup = |mut config: RouterConfig| {
-            let capture = capture.clone();
-            async move {
-                config.health_check.disable_health_check = true;
-                let start = capture.text().len();
-                let context = Arc::new(
-                    AppContext::from_config(config, 30, None, None)
-                        .await
-                        .expect("app context"),
-                );
-                let admission_queue = AdmissionQueue::for_config(
-                    &context.router_config,
-                    context.rate_limiter.is_some(),
-                );
-                let state = Arc::new(AppState {
-                    secret_sources: Default::default(),
-                    secrets: None,
-                    router: Arc::new(Gateway::new(context.worker_registry.clone())),
-                    probe_state: ProbeState::new(context.inflight_tracker.clone()),
-                    context,
-                    admission_queue,
-                    gateway: None,
-                    mesh_handler: None,
-                    mesh_adapters: None,
-                });
-                let _ = build_app(
-                    state,
-                    AuthConfig::new(None),
-                    AuthConfig::new(None),
-                    None,
-                    1024,
-                    vec![],
-                    vec![],
-                )
-                .expect("app");
-                capture.text()[start..].to_owned()
-            }
-        };
-
-        let prio_zero = run_startup(RouterConfig {
-            priority_scheduler_enabled: true,
-            queue_size: Some(0),
-            ..RouterConfig::default()
-        })
+        let (_, _, prio_zero) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                queue_size: Some(0),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         assert!(
             !prio_zero.contains("Admission queue"),
             "priority mode with queue_size=0 must not log legacy queue state; got:\n{prio_zero}"
         );
 
-        let prio_default = run_startup(RouterConfig {
-            priority_scheduler_enabled: true,
-            ..RouterConfig::default()
-        })
+        let (_, _, prio_default) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         assert!(
             !prio_default.contains("Admission queue"),
             "priority mode must not log legacy queue state; got:\n{prio_default}"
         );
 
-        let fallback_default = run_startup(RouterConfig {
-            priority_scheduler_enabled: true,
-            priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
-            ..RouterConfig::default()
-        })
+        let (_, _, fallback_default) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         assert!(
             fallback_default.contains("Admission queue enabled (size: 100, timeout: 60s)"),
             "scheduler fallback must log legacy queue size; got:\n{fallback_default}"
         );
 
-        let fallback_zero = run_startup(RouterConfig {
-            priority_scheduler_enabled: true,
-            queue_size: Some(0),
-            priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
-            ..RouterConfig::default()
-        })
+        let (_, _, fallback_zero) = start_logged(
+            RouterConfig {
+                priority_scheduler_enabled: true,
+                queue_size: Some(0),
+                priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         assert!(
             fallback_zero.contains("Admission queue disabled (queue_size = 0)"),
             "scheduler fallback with queue_size=0 must log disabled queue; got:\n{fallback_zero}"
         );
 
-        let legacy_default = run_startup(RouterConfig::default()).await;
+        let (_, _, legacy_default) = start_logged(RouterConfig::default(), &capture).await;
         assert!(
             legacy_default.contains("Admission queue enabled (size: 10, timeout: 60s)"),
             "legacy auto-bound must log size 10; got:\n{legacy_default}"
         );
 
-        let legacy_zero = run_startup(RouterConfig {
-            queue_size: Some(0),
-            ..RouterConfig::default()
-        })
+        let (_, _, legacy_zero) = start_logged(
+            RouterConfig {
+                queue_size: Some(0),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         assert!(
             legacy_zero.contains("Admission queue disabled (queue_size = 0)"),
             "legacy queue_size=0 must log disabled queue; got:\n{legacy_zero}"
         );
 
-        let disabled = run_startup(RouterConfig {
-            max_concurrent_requests: 0,
-            ..RouterConfig::default()
-        })
+        let (_, _, disabled) = start_logged(
+            RouterConfig {
+                max_concurrent_requests: 0,
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         assert!(
             !disabled.contains("Admission queue"),
@@ -1872,43 +1902,6 @@ fn admission_queue_log_emits_only_in_legacy_mode() {
 
 #[test]
 fn admission_queue_log_skips_when_scheduler_fully_bypasses_outer_gate() {
-    use smg_grand_central::document::operator::Format;
-    use tokio::runtime::Builder;
-    use tracing_subscriber::{filter::LevelFilter, Layer};
-
-    use crate::{
-        middleware::AuthConfig,
-        observability::logging::test_support::{test_subscriber, Capture},
-        server::build_app,
-    };
-
-    const HOLDING: &str = "\
-apiVersion: smg.policy/v1
-profiles:
-  default:
-    pick: round-robin
-admissions:
-  gate:
-    load_limits:
-      single:
-        - limit: 1
-          metrics: [{ name: candidate.in_flight }]
-    scheduler:
-      retry_after_s: { min: 1, max: 5 }
-      queues:
-        - size: 1
-          timeout_ms: 30000
-bindings:
-  - match: { model: \"*\" }
-    profile: default
-    admission: gate
-";
-
-    let parse_holding = || {
-        Format::Yaml
-            .read(HOLDING.as_bytes())
-            .expect("parse holding spec")
-    };
     let chat_request = || {
         Request::builder()
             .method("POST")
@@ -1918,62 +1911,20 @@ bindings:
             .expect("chat request")
     };
 
-    let capture = Capture::default();
-    let _subscriber = test_subscriber(
-        tracing_subscriber::fmt::layer()
-            .without_time()
-            .with_ansi(false)
-            .with_target(false)
-            .with_writer(capture.clone())
-            .with_filter(LevelFilter::INFO),
-    );
-
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let (capture, _subscriber) = info_log_capture();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
-        let run_startup = |mut config: RouterConfig| {
-            let capture = capture.clone();
-            async move {
-                config.health_check.disable_health_check = true;
-                let start = capture.text().len();
-                let context = Arc::new(
-                    AppContext::from_config(config, 30, None, None)
-                        .await
-                        .expect("app context"),
-                );
-                let admission_queue = AdmissionQueue::for_config(
-                    &context.router_config,
-                    context.rate_limiter.is_some(),
-                );
-                let state = Arc::new(AppState {
-                    secret_sources: Default::default(),
-                    secrets: None,
-                    router: Arc::new(Gateway::new(context.worker_registry.clone())),
-                    probe_state: ProbeState::new(context.inflight_tracker.clone()),
-                    context,
-                    admission_queue,
-                    gateway: None,
-                    mesh_handler: None,
-                    mesh_adapters: None,
-                });
-                let app = build_app(
-                    Arc::clone(&state),
-                    AuthConfig::new(None),
-                    AuthConfig::new(None),
-                    None,
-                    1024,
-                    vec![],
-                    vec![],
-                )
-                .expect("app");
-                (state, app, capture.text()[start..].to_owned())
-            }
-        };
-
-        let (bypassed_state, bypassed_app, bypassed_log) = run_startup(RouterConfig {
-            grand_central: true,
-            policy_spec: Some(parse_holding()),
-            ..RouterConfig::default()
-        })
+        let (bypassed_state, bypassed_app, bypassed_log) = start_logged(
+            RouterConfig {
+                grand_central: true,
+                policy_spec: Some(holding_spec(30_000, false)),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         let bucket = bypassed_state
             .context
@@ -2000,12 +1951,17 @@ bindings:
         let drained = bucket.available_tokens();
         let drained_permit =
             TokenPermit::try_acquire(Arc::clone(bucket), drained).expect("drain bucket");
-        let passthrough = bypassed_app
-            .clone()
-            .oneshot(chat_request())
-            .await
-            .expect("bypassed response");
-        assert_ne!(passthrough.status(), StatusCode::TOO_MANY_REQUESTS);
+        let passthrough = tokio::time::timeout(
+            Duration::from_secs(2),
+            bypassed_app.clone().oneshot(chat_request()),
+        )
+        .await
+        .expect(
+            "a fully bypassed gate must pass the request through, not park it in the retained queue",
+        )
+        .expect("bypassed response");
+        assert_chat_validation_rejection(passthrough).await;
+        assert_eq!(queue.slots.available_permits(), 10);
         drop(drained_permit);
 
         assert!(bucket.set_bound(1, Some(false)));
@@ -2022,17 +1978,19 @@ bindings:
             .await
             .expect("parked request must wake after permit drop")
             .expect("resumed response");
-        assert_ne!(resumed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_chat_validation_rejection(resumed).await;
         assert_eq!(queue.slots.available_permits(), 10);
 
-        let (bypassed_zero_state, bypassed_zero_app, bypassed_zero_log) =
-            run_startup(RouterConfig {
+        let (bypassed_zero_state, bypassed_zero_app, bypassed_zero_log) = start_logged(
+            RouterConfig {
                 grand_central: true,
                 queue_size: Some(0),
-                policy_spec: Some(parse_holding()),
+                policy_spec: Some(holding_spec(30_000, false)),
                 ..RouterConfig::default()
-            })
-            .await;
+            },
+            &capture,
+        )
+        .await;
         let zero_bucket = bypassed_zero_state
             .context
             .rate_limiter
@@ -2054,12 +2012,15 @@ bindings:
         assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(zero_held);
 
-        let (rated_state, _, rated_log) = run_startup(RouterConfig {
-            grand_central: true,
-            rate_limit_tokens_per_second: Some(10),
-            policy_spec: Some(parse_holding()),
-            ..RouterConfig::default()
-        })
+        let (rated_state, _, rated_log) = start_logged(
+            RouterConfig {
+                grand_central: true,
+                rate_limit_tokens_per_second: Some(10),
+                policy_spec: Some(holding_spec(30_000, false)),
+                ..RouterConfig::default()
+            },
+            &capture,
+        )
         .await;
         let rated_bucket = rated_state
             .context
