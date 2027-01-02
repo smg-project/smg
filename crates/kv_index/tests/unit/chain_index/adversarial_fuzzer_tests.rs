@@ -677,12 +677,14 @@ impl TwinModel {
                 let want = map
                     .find(first_h)
                     .and_then(|(at, g)| env.idx.resolve_from(at, g));
+                let expected_ref = env.resolve_path(path);
+                let path_ok = expected_ref.is_some() && want.map(|(at, _)| at) == expected_ref;
                 let raw = map.find(h);
                 let role_ok = raw.is_some_and(|(_, g)| g.is_none() == (h == first_h));
                 let got = raw.and_then(|(at, g)| env.idx.resolve_from(at, g));
                 assert!(
-                    role_ok && want.is_some() && got == want,
-                    "twin mismatch {h:?} vs {first_h:?}: raw={raw:?} got={got:?} want={want:?}\n{}",
+                    role_ok && path_ok && got == want,
+                    "twin mismatch {h:?} vs {first_h:?}: raw={raw:?} got={got:?} want={want:?} path={expected_ref:?}\n{}",
                     env.tr
                 );
             }
@@ -1031,4 +1033,91 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
     check_all(&e3, &l3, &qs);
     put(&mut e3, 0, &mut l3, &[(5, 4)]);
     check_all(&e3, &l3, &qs);
+    drop(e3);
+
+    // Non-clearing removal pins: tail removal, inline-partial promotion, and forwarded-tail removal.
+    let mut e4 = Env::new(8, &[0], false);
+    let mut l4 = vec![Ledger::new(); 1];
+    put(&mut e4, 0, &mut l4, &[(1, 1), (2, 2)]);
+    exhaust_slab(&mut e4);
+    exhaust_arena(&mut e4);
+    e4.idx
+        .apply_removed(e4.ws[0], &[SequenceHash(2)], &mut e4.maps[0]);
+    e4.ri.apply_removed(e4.ws[0], &[SequenceHash(2)]);
+    l4[0].retain(|(h, _)| *h != SequenceHash(2));
+    assert!(e4.maps[0].contains_key(SequenceHash(1)));
+    check_all(&e4, &l4, &qs);
+    drop(e4);
+
+    let mut e5 = Env::new(8, &[0, 1], false);
+    let mut l5 = vec![Ledger::new(); 2];
+    put(&mut e5, 0, &mut l5, &[(1, 1), (2, 2)]);
+    put(&mut e5, 1, &mut l5, &[(3, 1)]);
+    exhaust_slab(&mut e5);
+    e5.idx
+        .apply_removed(e5.ws[0], &[SequenceHash(2)], &mut e5.maps[0]);
+    e5.ri.apply_removed(e5.ws[0], &[SequenceHash(2)]);
+    l5[0].retain(|(h, _)| *h != SequenceHash(2));
+    assert!(e5.maps[0].contains_key(SequenceHash(1)) && e5.maps[1].contains_key(SequenceHash(3)));
+    check_all(&e5, &l5, &qs);
+    drop(e5);
+
+    let mut e6 = Env::new(8, &[0], false);
+    let mut l6 = vec![Ledger::new(); 1];
+    put(&mut e6, 0, &mut l6, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
+    e6.idx
+        .apply_removed(e6.ws[0], &[SequenceHash(2)], &mut e6.maps[0]);
+    e6.ri.apply_removed(e6.ws[0], &[SequenceHash(2)]);
+    l6[0].retain(|(h, _)| *h != SequenceHash(2));
+    exhaust_slab(&mut e6);
+    exhaust_arena(&mut e6);
+    e6.idx
+        .apply_removed(e6.ws[0], &[SequenceHash(4)], &mut e6.maps[0]);
+    e6.ri.apply_removed(e6.ws[0], &[SequenceHash(4)]);
+    l6[0].retain(|(h, _)| *h != SequenceHash(4));
+    assert!(e6.maps[0].contains_key(SequenceHash(1)) && e6.maps[0].contains_key(SequenceHash(3)));
+    check_all(&e6, &l6, &qs);
+    drop(e6);
+
+    // Explicit `placed` pins with zero free runs: held prefix, shared whole-run match, in-place append.
+    let mut e7 = Env::new(8, &[0], false);
+    let mut l7 = vec![Ledger::new(); 1];
+    put(&mut e7, 0, &mut l7, &[(1, 1), (2, 2)]);
+    exhaust_slab(&mut e7);
+    let bs7 = [blk(1, content(1, 0)), blk(3, content(3, 0))];
+    let r7 = e7.idx.apply_stored(e7.ws[0], &bs7, None, &mut e7.maps[0]);
+    assert!(matches!(r7, Err(ApplyError::ArenaCapReached { placed: 1 })));
+    check_all(&e7, &l7, &qs);
+    drop(e7);
+
+    let mut e8 = Env::new(8, &[0, 1], false);
+    let mut l8 = vec![Ledger::new(); 2];
+    put(&mut e8, 0, &mut l8, &[(1, 1), (2, 2)]);
+    exhaust_slab(&mut e8);
+    let bs8 = [
+        blk(3, content(1, 0)),
+        blk(4, content(2, 0)),
+        blk(5, content(3, 0)),
+    ];
+    let r8 = e8.idx.apply_stored(e8.ws[1], &bs8, None, &mut e8.maps[1]);
+    assert!(matches!(r8, Err(ApplyError::ArenaCapReached { placed: 2 })));
+    e8.ri.apply_stored(e8.ws[1], &bs8[..2], None).expect("ref");
+    record_ledger(&mut l8[1], None, &bs8[..2]);
+    check_all(&e8, &l8, &qs);
+    drop(e8);
+
+    let mut e9 = Env::new(8, &[0], false);
+    let mut l9 = vec![Ledger::new(); 1];
+    put(&mut e9, 0, &mut l9, &[(1, 1)]);
+    exhaust_slab(&mut e9);
+    exhaust_arena(&mut e9);
+    let bs9 = [blk(2, content(2, 0))];
+    let p9 = Some(SequenceHash(1));
+    assert!(e9
+        .idx
+        .apply_stored(e9.ws[0], &bs9, p9, &mut e9.maps[0])
+        .is_ok());
+    e9.ri.apply_stored(e9.ws[0], &bs9, p9).expect("ref");
+    record_ledger(&mut l9[0], p9, &bs9);
+    check_all(&e9, &l9, &qs);
 }
