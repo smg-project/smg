@@ -2796,14 +2796,14 @@ impl Leases {
             self.due.pop_front();
             *steps -= 1;
             if waits && !self.waits_on(&key, now) {
-                return self.abandon_due(&key, now);
+                return self.abandon_due(&key, false, now);
             }
         }
         None
     }
 
     #[cold]
-    fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
+    fn abandon_due(&mut self, key: &Key, again: bool, now: Instant) -> Option<Sides> {
         let held = self.records.get(key);
         let keyed = held.is_some_and(|held| held.keyed);
         // A pair's first-decision values sit beside its decode side, and
@@ -2824,7 +2824,8 @@ impl Leases {
             };
             decode.due_ended = true;
         }
-        if self.remembered.keep(*key, found, keyed, said, now) {
+        let ends = (keyed, again);
+        if self.remembered.keep_as(*key, found, ends, said, now) {
             self.next_due.ask();
         }
         Some(found)
@@ -2879,7 +2880,7 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    fn end_asked_again(&mut self, gateway: GatewayId, request: u64) -> Option<Sides> {
+    fn end_asked_again(&mut self, gateway: GatewayId, request: u64, now: Instant) -> Option<Sides> {
         let waits = |key: &Key| {
             key.0 == gateway
                 && self
@@ -2889,6 +2890,13 @@ impl Leases {
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
+        if self
+            .records
+            .get(&key)
+            .is_some_and(|held| held.record.decode.is_none())
+        {
+            return self.abandon_due(&key, true, now);
+        }
         self.abandon(&key)
     }
 }
@@ -3130,16 +3138,19 @@ impl MemoryStore {
 
     #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> bool {
+    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64, now: Instant) -> bool {
         let at = self.acting();
         let mut leases = self.files[at].take();
         if !self.applied(at, &mut leases) {
             return false;
         }
-        let Some(found) = leases.end_asked_again(gateway, request) else {
+        #[cfg(test)]
+        seam::turned();
+        let Some(found) = leases.end_asked_again(gateway, request, now) else {
             return false;
         };
         let mut one = turn::OneLoad::default();
+        self.remember_offer(&mut leases, one.world(self), &found);
         self.tell_abandoned(at, one.world(self), &found);
         true
     }
@@ -3561,6 +3572,11 @@ impl MemoryStore {
                 }
             }
             return Listed::Sent([own, decode]);
+        }
+        if leases.remembered.get(&key, now).is_some_and(|k| {
+            k.again() && k.sides.record.picked.is_mirror() == page.record.picked.is_mirror()
+        }) {
+            leases.remembered.forget(&key);
         }
         let known = leases.remembered.get(&key, now);
         let known = known.map(|k| (k.sides, k.keyed, k.said()));
