@@ -5488,12 +5488,19 @@ async fn a_publisher_restart_broadcasts_before_releasing_the_generation_lock() {
         let _ = locked_tx.send(());
         let deadline = Instant::now() + Duration::from_secs(5);
         let generation = loop {
-            let current = shared.global().generation;
-            if current == 1 || Instant::now() >= deadline {
+            let current = shared
+                .global
+                .0
+                .try_lock()
+                .map_or(0, |global| global.generation);
+            if current != 0 || Instant::now() >= deadline {
                 break current;
             }
             std::thread::sleep(Duration::from_millis(2));
         };
+        if generation != 1 {
+            return (generation, false);
+        }
         let saw_restart = matches!(probe.try_recv(), Ok(Live::Restart { generation: 1 }));
         let batch = common::KvEventBatch {
             dp_rank: Some(1),
