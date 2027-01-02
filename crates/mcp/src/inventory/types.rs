@@ -57,14 +57,31 @@ impl fmt::Display for QualifiedToolName {
 
 impl Serialize for QualifiedToolName {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 
 impl<'de> Deserialize<'de> for QualifiedToolName {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse(&s).ok_or_else(|| serde::de::Error::custom("expected format: server:tool"))
+        struct QualifiedToolNameVisitor;
+        impl serde::de::Visitor<'_> for QualifiedToolNameVisitor {
+            type Value = QualifiedToolName;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                QualifiedToolName::parse(v).ok_or_else(|| E::custom("expected format: server:tool"))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                let s = std::str::from_utf8(v)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(v), &self))?;
+                self.visit_str(s)
+            }
+        }
+        deserializer.deserialize_str(QualifiedToolNameVisitor)
     }
 }
 
@@ -156,8 +173,8 @@ impl ToolEntry {
     }
 
     pub fn from_server_tool(server_key: impl AsRef<str>, tool: Tool) -> Self {
-        let name = tool.name.to_string();
-        Self::new(QualifiedToolName::new(server_key, name), tool)
+        let qualified_name = QualifiedToolName::new(server_key, tool.name.as_ref());
+        Self::new(qualified_name, tool)
     }
 
     #[must_use]

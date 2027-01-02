@@ -1584,6 +1584,9 @@ def test_a_counting_gate_ends_its_count_before_its_gate_step_does(mod):
         found = step.search(text)
         if found is None:
             continue
+        # The reusable gateway job receives its gate names from the PR workflow.
+        if workflow.name == "_gateway-benches.yml":
+            text += workflow.with_name("benchmark-gateway-pr.yml").read_text()
         # A comment may name another workflow's gate file, as the store workflows name the
         # decision bench's for its placement flags. The files a workflow runs stand outside
         # its comment lines.

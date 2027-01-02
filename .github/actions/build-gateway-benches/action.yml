@@ -1,0 +1,54 @@
+name: Build gateway benchmarks
+description: Build the selected gate binaries for the PR and base with one Cargo feature set
+inputs:
+  features:
+    description: default or test-util
+    required: true
+  gates:
+    description: Space-separated gate names
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-rust
+      with:
+        cache: 'false'
+
+    - name: Build each side in one target directory
+      shell: bash
+      env:
+        RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never -C llvm-args=-align-all-functions=6
+        FEATURES: ${{ inputs.features }}
+        GATES: ${{ inputs.gates }}
+      run: |
+        # shellcheck source=/dev/null
+        source "$HOME/.cargo/env"
+        head=$(git rev-parse HEAD)
+        flags=()
+        if [[ "$FEATURES" == test-util ]]; then flags=(--features test-util); fi
+        out="$RUNNER_TEMP/gateway"
+        mkdir -p "$out"
+        cp scripts/bench_gate.py .github/bench-gates/*.toml "$out/"
+        for side in pr base; do
+          package=smg-gateway-benches
+          sources=()
+          if [[ "$side" == base ]]; then
+            git -c advice.detachedHead=false checkout --quiet HEAD^1
+            trap 'git checkout --quiet "$head"' EXIT
+            if [[ -f model_gateway/benches/Cargo.toml ]]; then
+              sources=(--sources-from "$head")
+            else
+              package=smg
+            fi
+          fi
+          for gate in $GATES; do
+            bench=${gate//-/_}
+            if [[ "$gate" == manual-policy ]]; then bench=manual_policy_benchmark; fi
+            if [[ "$side" == base && "$gate" == stream-state-machines && ! -f model_gateway/benches/stream_state_machines.rs ]]; then
+              touch "$out/$gate/no-base"
+              continue
+            fi
+            python3 "$out/bench_gate.py" build --gates "$out/$gate.toml" "${sources[@]}" \
+              --out "$out/$gate/$side" -- cargo bench -p "$package" "${flags[@]}" --bench "$bench" --no-run
+          done
+        done

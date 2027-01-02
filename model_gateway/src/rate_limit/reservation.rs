@@ -8,6 +8,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{backend::UsageSettlement, backend_in_use::Backend};
+use crate::routers::common::placement::{relay_slot, RelaySlot};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,7 @@ impl SharedReservationHandle {
 
     /// Abandon keeps the reserved debit rather than refunding it; already-admitted budget is not
     /// returned.
-    fn abandon_if_open(self: &Arc<Self>) {
+    pub(crate) fn abandon_if_open(self: &Arc<Self>) {
         if !self.try_transition(ReservationState::Abandoned) {
             return;
         }
@@ -95,17 +96,21 @@ impl SharedReservationHandle {
 /// reservation instead of leaking it.
 pub struct ReservationAttachment {
     handle: Arc<SharedReservationHandle>,
+    relay_slot: Option<RelaySlot>,
 }
 
 impl ReservationAttachment {
     pub fn new(handle: Arc<SharedReservationHandle>) -> Self {
-        Self { handle }
+        let relay_slot = relay_slot();
+        Self { handle, relay_slot }
     }
 }
 
 impl Drop for ReservationAttachment {
     fn drop(&mut self) {
-        self.handle.abandon_if_open();
+        if !self.relay_slot.as_ref().is_some_and(RelaySlot::is_requeued) {
+            self.handle.abandon_if_open();
+        }
     }
 }
 

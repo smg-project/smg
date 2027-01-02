@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
-    Arc,
+use std::{
+    cell::RefCell,
+    sync::{
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
 };
 
 use parking_lot::ReentrantMutex;
@@ -176,6 +179,35 @@ pub(crate) fn summary_evals(limits: &LoadLimits, pool: usize) -> u64 {
 
 pub(crate) fn summary_levels(limits: &LoadLimits, pool: usize) -> usize {
     limits.sizing(pool).expect("sized pool").levels
+}
+
+thread_local! {
+    static AT_DRAIN_DIRTY: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_drain_dirty() {
+    let hook = AT_DRAIN_DIRTY.with(RefCell::take);
+    if let Some(mut step) = hook {
+        step();
+        AT_DRAIN_DIRTY.with(|cell| {
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(step);
+            }
+        });
+    }
+}
+
+pub(crate) struct DrainDirtyGuard;
+
+impl Drop for DrainDirtyGuard {
+    fn drop(&mut self) {
+        AT_DRAIN_DIRTY.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn on_drain_dirty(step: impl FnMut() + 'static) -> DrainDirtyGuard {
+    AT_DRAIN_DIRTY.with(|cell| *cell.borrow_mut() = Some(Box::new(step)));
+    DrainDirtyGuard
 }
 
 #[test]
@@ -508,4 +540,38 @@ fn exact_summary_drain_without_limits_triggers_debug_assert() {
     let slot = sizing.register(&load, false);
     sizing.mark_dirty(slot);
     let _members = sizing.members(None);
+}
+
+#[test]
+fn try_min_load_returns_none_when_dirty_or_syncing() {
+    let sizing = Sizing::with_summary(1);
+    let load = stub_load(1);
+    let slot = sizing.register(&load, false);
+    {
+        let mut inner = sizing.inner.lock();
+        sizing.write_slot(&mut inner.trees, slot, Some([12.5; super::LEVELS]));
+    }
+    assert_eq!(sizing.try_min_load(0), Some(12.5));
+
+    sizing.mark_dirty(slot);
+    assert_eq!(
+        sizing.try_min_load(0),
+        None,
+        "dirty slot must make try_min_load return None without draining"
+    );
+    assert_eq!(snapshot_dirty(&sizing), vec![slot]);
+
+    let mut drained = Vec::new();
+    sizing.dirty.drain(|idx| drained.push(idx));
+    assert_eq!(drained, vec![slot as usize]);
+    assert_eq!(sizing.try_min_load(0), Some(12.5));
+
+    let sync = sizing.begin_sync();
+    assert_eq!(
+        sizing.try_min_load(0),
+        None,
+        "in-progress sync must make try_min_load return None"
+    );
+    drop(sync);
+    assert_eq!(sizing.try_min_load(0), Some(12.5));
 }
