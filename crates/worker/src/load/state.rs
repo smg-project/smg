@@ -26,7 +26,7 @@ use super::{
     gauges::{EngineGauges, GaugeUpdate},
     map::PersistentMap,
     monitor::{KEPT_REPORT_LIFE, PUSHED_ONE_WAY_MARGIN},
-    scored::{ScoredRowCell, ScoredRows},
+    scored::{ScoredRowCell, ScoredRows, MAX_UNREAD_LEAD_US},
 };
 use crate::{
     identity::{
@@ -130,6 +130,13 @@ impl LoadOutcome {
             sample.revision = revision;
             sample.rank_fresh_at = rank_fresh_at;
             sample.update_retention(report_fresh_at);
+        }
+        self
+    }
+
+    pub(super) fn with_unread_lead_us(mut self, us: Option<u32>) -> Self {
+        if let (Self::Report(sample, _), Some(u)) = (&mut self, us) {
+            sample.unread_lead_us = (1 << 31) | u.min(MAX_UNREAD_LEAD_US);
         }
         self
     }
@@ -350,9 +357,9 @@ pub(super) struct Reading {
     unmeasured_decode: bool,
     overlap: Option<Arc<[OverlapRank]>>,
     lone_estimate_lead_ms: u8,
-    unread_lead_ms: u8,
+    unread_lead_us: u32,
     complete_at: Option<Instant>,
-    complete_ranks: u32,
+    complete_ranks: u8,
 }
 
 impl Reading {
@@ -397,7 +404,7 @@ impl Reading {
         let complete = load.lists_every_rank() && n == load.loads.len();
         let (complete_ranks, complete_at) = if complete {
             (
-                u32::try_from(n).unwrap_or(u32::MAX),
+                u8::try_from(n).unwrap_or(u8::MAX),
                 Some(lo.unwrap_or(sampled_at)),
             )
         } else {
@@ -474,7 +481,7 @@ impl Reading {
             unmeasured_decode: false,
             overlap,
             lone_estimate_lead_ms,
-            unread_lead_ms: 0,
+            unread_lead_us: 0,
             complete_at,
             complete_ranks,
         }
@@ -590,7 +597,21 @@ impl Reading {
         self.measure_decode_with_models(worker, counts, Arc::from(models), local_at_sample);
     }
 
-    fn eligible_unread(&self) -> Option<(u32, u8)> {
+    fn eligible_unread(&self) -> Option<(u32, u32)> {
+        let (r, at, u) = (&self.load, self.sampled_at, self.unread_lead_us);
+        if self.scored() {
+            if let Some((t, lead)) = ScoredSummary::prefill_lead(r, at, u) {
+                let sum = r.loads.iter().fold(t, |s, r| {
+                    s.saturating_add(r.num_waiting_uncached_tokens.max(0) as u32)
+                });
+                let idle_p = r.source == LoadReportSource::Events
+                    && matches!(r.loads.as_slice(), [r] if r.num_running_reqs == 0
+                        && r.num_waiting_reqs == 0 && r.prefill_pending_tokens > Some(0));
+                if sum > 0 || !idle_p {
+                    return Some((sum, lead));
+                }
+            }
+        }
         let [row] = self.load.loads.as_slice() else {
             return None;
         };
@@ -599,7 +620,7 @@ impl Reading {
             && self.load.dp_rank_count == 1
             && !row.verdict_excluded
             && row.worker.is_none())
-        .then_some((row.prefill_pending_tokens?, self.unread_lead_ms))
+        .then_some((row.prefill_pending_tokens?, u & MAX_UNREAD_LEAD_US))
     }
 
     fn retained_window_origin(&self) -> Option<(NonZeroU32, bool)> {
@@ -723,7 +744,7 @@ impl LoadEntry {
         sample.overlap.as_ref().map(Arc::clone)
     }
 
-    fn eligible_unread(&self) -> Option<(u32, u8)> {
+    fn eligible_unread(&self) -> Option<(u32, u32)> {
         self.unread
             .as_ref()
             .and_then(|_| self.sample.as_ref()?.eligible_unread())
@@ -1637,13 +1658,13 @@ impl LoadSnapshot {
         self.scored_rows.overlap_table()
     }
 
-    /// Whether any scored regular worker carries an eligible single-rank pushed unread count.
+    /// Whether any scored `Regular` or `Prefill` worker carries an eligible unread prompt count.
     #[inline(always)]
     pub fn has_unread(&self) -> bool {
         self.unread.total > 0
     }
 
-    /// Whether any scored regular worker for `model` (or the fleet when unspecified) states unread.
+    /// Whether any scored `Regular` or `Prefill` worker for `model` (or the fleet) states unread.
     #[inline]
     pub fn has_unread_for_model(&self, model: &str) -> bool {
         match model {
@@ -1652,19 +1673,25 @@ impl LoadSnapshot {
         }
     }
 
-    /// Borrow the eligible single-rank unread prompt column once for O(1) lookups by [`LoadKey`].
+    /// Whether every worker entry in the snapshot (at least one) is scored and states unread.
+    pub fn all_unread_covered(&self) -> bool {
+        self.unread.total > 0 && self.unread.total == self.entries.len()
+    }
+
+    /// Borrow the eligible unread prompt column once for O(1) lookups by [`LoadKey`].
     #[inline(always)]
     pub fn unread_table(&self) -> UnreadTable<'_> {
         self.scored_rows.unread_table()
     }
 
-    /// Slot-less fallback for eligible `(prefill_pending_tokens, observe_lead_ms)`.
+    /// Slot-less fallback for eligible `(unread_tokens, observe_lead_ms)`.
     #[inline]
     pub fn unread_for(&self, worker: &dyn Worker) -> Option<(u32, u8)> {
         self.entries
             .get(worker.url())
             .filter(|e| e.matches_worker(worker))?
             .eligible_unread()
+            .map(|(t, u)| (t, u.div_ceil(1_000).min(255) as u8))
     }
 
     /// Precomputed scored load row for `worker` via its [`LoadKey`], verified against `worker`'s
@@ -1921,7 +1948,7 @@ impl LoadSnapshot {
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 let worker = source.upgrade();
                 let key = if let Some(worker) = worker.as_ref() {
-                    sample.unread_lead_ms = unread_lead_ms(worker.as_ref(), sample.load.source);
+                    sample.unread_lead_us = unread_lead_us(worker.as_ref(), sample.load.source);
                     let baseline_at = sample.baseline_at(worker.as_ref());
                     let has_explicit_timestamp = sample.load.sampled_at.is_some()
                         || sample.load.loads.iter().any(|r| r.sampled_at.is_some());
@@ -2021,17 +2048,20 @@ fn worker_unread_models(w: &dyn Worker) -> Arc<[Arc<str>]> {
     Arc::from(out)
 }
 
+fn is_unread_role(t: WorkerType) -> bool {
+    matches!(t, WorkerType::Regular | WorkerType::Prefill)
+}
+
 #[cfg(any(test, feature = "test-util"))]
 fn test_unread_models(sample: &Reading, w: Option<&dyn Worker>) -> Option<Arc<[Arc<str>]>> {
     sample.eligible_unread()?;
-    let reg =
-        |w: &dyn Worker| (*w.worker_type() == WorkerType::Regular).then(|| worker_unread_models(w));
+    let reg = |w: &dyn Worker| is_unread_role(*w.worker_type()).then(|| worker_unread_models(w));
     w.map_or_else(|| Some(Arc::from([])), reg)
 }
 
-fn unread_lead_ms(w: &dyn Worker, src: LoadReportSource) -> u8 {
+fn unread_lead_us(w: &dyn Worker, src: LoadReportSource) -> u32 {
     let on = src == LoadReportSource::Events && *w.connection_mode() != ConnectionMode::Zmq;
-    u8::from(on) * u8::try_from(PUSHED_ONE_WAY_MARGIN.as_millis()).unwrap_or(u8::MAX)
+    u32::from(on) * u32::try_from(PUSHED_ONE_WAY_MARGIN.as_micros()).unwrap_or(MAX_UNREAD_LEAD_US)
 }
 
 fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) {
@@ -2221,7 +2251,7 @@ impl TestFeed {
                 sample.inherit_window(previous.prior_window(url));
                 let worker = by_url.get(url.as_str()).copied();
                 let key = if let Some(worker) = worker {
-                    sample.unread_lead_ms = unread_lead_ms(worker.as_ref(), sample.load.source);
+                    sample.unread_lead_us = unread_lead_us(worker.as_ref(), sample.load.source);
                     let baseline_at = sample.baseline_at(worker.as_ref());
                     let baseline = reconcile_local_at_sample(worker.as_ref(), load, baseline_at);
                     sample.baseline_slot = baseline.and_then(|b| baselines.update(None, b));
@@ -2431,6 +2461,9 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report, read) => {
+                    if report.unread_lead_us & (1 << 31) == 0 {
+                        report.unread_lead_us = unread_lead_us(worker.as_ref(), report.load.source);
+                    }
                     // Read after `is_current_incarnation`: a replace or removal in between forgets
                     // the set, and measuring without it would leave the named buckets short.
                     let registered_models = if worker.worker_type() == &WorkerType::Decode {
@@ -2468,9 +2501,7 @@ impl<G: Generation> LoadState<G> {
                         skipped += report.load.loads.len();
                         continue;
                     }
-                    if *worker.worker_type() == WorkerType::Regular
-                        && report.eligible_unread().is_some()
-                    {
+                    if is_unread_role(*worker.worker_type()) && report.eligible_unread().is_some() {
                         match self.unread_models_for(&worker) {
                             Some(models) => unread = Some(models),
                             None => continue,
@@ -2525,7 +2556,6 @@ impl<G: Generation> LoadState<G> {
                             decode_local,
                         );
                     }
-                    report.unread_lead_ms = unread_lead_ms(worker.as_ref(), report.load.source);
                     Some(report)
                 }
                 LoadOutcome::Empty => {
@@ -2949,6 +2979,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
         && (new.state == SampleState::Live || new.keep_demoted)
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
+        && old.eligible_unread() == new.eligible_unread()
         && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
@@ -2965,6 +2996,10 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
                         && o.num_waiting_reqs == n.num_waiting_reqs
                         && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
                         && o.prefill_pending_tokens == n.prefill_pending_tokens
+                        && o.estimated_running_prefill_tokens.map(f64::to_bits)
+                            == n.estimated_running_prefill_tokens.map(f64::to_bits)
+                        && o.estimated_prefill_token_rate.map(f64::to_bits)
+                            == n.estimated_prefill_token_rate.map(f64::to_bits)
                         && o.max_running_requests == n.max_running_requests
                 })
         })

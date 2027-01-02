@@ -274,6 +274,37 @@ impl ScoredSummary {
         };
         (summary, oldest.unwrap_or(sampled_at))
     }
+
+    /// Sum valid `estimated_running_prefill_tokens` across all ranks, rebasing to the newest sample.
+    pub fn running_prefill_tokens(report: &WorkerLoadResponse, sampled_at: Instant) -> Option<u32> {
+        Self::prefill_lead(report, sampled_at, 0).map(|(t, _)| t)
+    }
+
+    pub(super) fn prefill_lead(r: &WorkerLoadResponse, at: Instant, l: u32) -> Option<(u32, u32)> {
+        let ok_len = !r.dp_rank_count_unverified && !r.loads.is_empty();
+        (ok_len && usize::try_from(r.dp_rank_count) == Ok(r.loads.len())).then_some(())?;
+        let ok = |x: f64| x.is_finite() && x >= 0.0;
+        let (mut seen, mut last, mut ord, mut uniq) = (0u64, -1i32, true, true);
+        let mut lo = r.loads[0].sampled_at.unwrap_or(at);
+        let mut hi = lo;
+        for row in &r.loads {
+            let (id, w) = (row.dp_rank, row.estimated_running_prefill_tokens?);
+            let s = row.sampled_at.unwrap_or(at);
+            let bad = row.verdict_excluded || row.is_placeholder || row.worker.is_some() || id < 0;
+            (!bad && ok(w) && row.estimated_prefill_token_rate.is_none_or(ok)).then_some(())?;
+            let b = 1u64.checked_shl(id as u32).unwrap_or(0);
+            (ord, last, lo, hi) = (ord && last < id, id, lo.min(s), hi.max(s));
+            (uniq, seen) = (uniq && b != 0 && seen & b == 0, seen | b);
+        }
+        let cap = f64::from(u32::MAX);
+        let sum = r.loads.iter().fold(0.0f64, |sum, row| {
+            let dt = hi.saturating_duration_since(row.sampled_at.unwrap_or(at));
+            let dec = row.estimated_prefill_token_rate.unwrap_or(0.0) * dt.as_secs_f64();
+            sum + (row.estimated_running_prefill_tokens.unwrap_or(0.0) - dec).clamp(0.0, cap)
+        });
+        let us = unread_lead_us(hi.saturating_duration_since(lo), l);
+        (ord || uniq).then_some((sum.round().min(cap) as u32, us))
+    }
 }
 
 #[inline]
@@ -388,6 +419,16 @@ fn clear_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: u
     }
 }
 
+pub(super) const MAX_UNREAD_LEAD_US: u32 = (1 << 31) - 1;
+pub(super) fn unread_lead_us(d: std::time::Duration, lead: u32) -> u32 {
+    if lead >> 31 != 0 {
+        return lead & MAX_UNREAD_LEAD_US;
+    }
+    let d = d + std::time::Duration::from_micros(u64::from(lead));
+    (d.as_micros() + u128::from(!d.subsec_nanos().is_multiple_of(1_000)))
+        .min(u128::from(MAX_UNREAD_LEAD_US)) as u32
+}
+
 /// Sparse copy-on-write column of precomputed scored rows indexed by [`LoadKey::slot`].
 #[derive(Clone, Default)]
 pub(super) struct ScoredRows {
@@ -395,7 +436,7 @@ pub(super) struct ScoredRows {
     overlaps: SparseColumn<Arc<[OverlapRank]>>,
     /// Kept running windows that no scored row states. Address 0, a test's, is any worker's.
     windows: SparseColumn<(usize, NonZeroU32)>,
-    /// Eligible single-rank pushed `(tokens, observe_lead_ms)` packed with `1 << 40` per slot.
+    /// Eligible unread `(tokens, observe_lead_us)` packed with `1 << 63` per slot.
     unread: SparseColumn<(usize, NonZeroU64)>,
 }
 
@@ -435,7 +476,7 @@ impl ScoredRows {
         slot: Option<NonZeroU32>,
         cell: ScoredRowCell,
         overlap: Option<Arc<[OverlapRank]>>,
-        unread: Option<(u32, u8)>,
+        unread: Option<(u32, u32)>,
     ) {
         let Some(slot) = slot else {
             return;
@@ -448,9 +489,9 @@ impl ScoredRows {
             Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
             None => clear_cell(&mut self.overlaps, page_idx, offset),
         }
-        match unread
-            .and_then(|(t, l)| NonZeroU64::new((1u64 << 40) | (u64::from(l) << 32) | u64::from(t)))
-        {
+        match unread.and_then(|(t, l)| {
+            NonZeroU64::new((1 << 63) | (u64::from(l.min(MAX_UNREAD_LEAD_US)) << 32) | u64::from(t))
+        }) {
             Some(packed) => set_cell(&mut self.unread, page_idx, offset, (source, packed)),
             None => clear_cell(&mut self.unread, page_idx, offset),
         }
@@ -500,23 +541,30 @@ impl<'a> OverlapTable<'a> {
     }
 }
 
-/// Borrowed view of [`super::state::LoadSnapshot`]'s eligible single-rank unread prompt column.
+/// Borrowed view of [`super::state::LoadSnapshot`]'s eligible unread prompt column.
 #[derive(Clone, Copy, Debug)]
 pub struct UnreadTable<'a> {
     pages: &'a [Option<Arc<UnreadRowPage>>],
 }
 
 impl<'a> UnreadTable<'a> {
-    /// `(prefill_pending_tokens, observe_lead_ms)` for `key`, verified against `worker`:
-    /// `observe_lead_ms` is how long after the row's sample instant the count may have been
-    /// read (the pushed one-way margin; 0 for ZMQ).
+    /// `(unread_tokens, observe_lead_ms)` for `key`, verified against `worker`.
     #[inline(always)]
     pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<(u32, u8)> {
         let (page_idx, offset) = row_pos(key.slot()?);
         let (source, packed) = self.pages.get(page_idx)?.as_deref()?[offset]?;
         let own = worker as *const dyn Worker as *const () as usize;
         let v = packed.get();
-        (source == own || source == 0).then_some((v as u32, ((v >> 32) & 0xFF) as u8))
+        let us = ((v >> 32) as u32) & MAX_UNREAD_LEAD_US;
+        (source == own || source == 0).then_some((v as u32, us.div_ceil(1_000).min(255) as u8))
+    }
+
+    /// `(unread_tokens, observe_lead_us)` at `slot` for a candidate verified against this snapshot.
+    #[inline(always)]
+    pub fn get_slot(self, slot: NonZeroU32) -> Option<(u32, u32)> {
+        let (p, o) = row_pos(slot);
+        let v = self.pages.get(p)?.as_deref()?[o]?.1.get();
+        Some((v as u32, ((v >> 32) as u32) & MAX_UNREAD_LEAD_US))
     }
 }
 

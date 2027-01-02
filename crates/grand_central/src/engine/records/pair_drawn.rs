@@ -56,7 +56,10 @@ impl PoolRecords {
         rows: [&mut Vec<Candidate>; 2],
         output: (&mut Scratch, &mut Decision),
     ) -> Result<(), PairFallback> {
-        let [(_, (_, prefill_live, ..)), _] = &lists;
+        let [(p, (_, prefill_live, ..)), _] = &lists;
+        let pv = prefill_live.unread_kv(engine, p, facts);
+        let pf = pv.as_ref().map(|kv| kv.on(facts));
+        let facts = pf.as_ref().unwrap_or(facts);
         if prefill_live.rest {
             Self::pair_drawn_in::<true>(engine, facts, cx, lists, refused_places, rows, output)
         } else {

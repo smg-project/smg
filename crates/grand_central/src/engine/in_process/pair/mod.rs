@@ -824,6 +824,10 @@ impl<'a> PairLists<'a> {
                 }
             }
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
+            let p = prefill_records;
+            let pv = live.unread_kv(engine, p, facts).filter(|_| held.is_none());
+            let pf = pv.as_ref().map(|kv| kv.on(facts));
+            let facts = pf.as_ref().unwrap_or(facts);
             let cut;
             let lending;
             let lent = if loaded.document.asks_ahead {

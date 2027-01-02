@@ -734,6 +734,7 @@ struct PollMerge {
     poll_window: PollWindow,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
+    unread_lead_us: Option<u32>,
 }
 
 struct PolledWidth {
@@ -1096,6 +1097,7 @@ impl PushedFile {
                 );
             }
         }
+        let unread_lead_us = self.unread_lead_us(&load);
         let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
             self.revision,
             freshness,
@@ -1107,6 +1109,20 @@ impl PushedFile {
         } else {
             outcome
         })
+        .map(|o| o.with_unread_lead_us(unread_lead_us))
+    }
+
+    fn unread_lead_us(&self, load: &WorkerLoadResponse) -> Option<u32> {
+        let (rows, mut lo, mut hi) = (&self.report.loads, None::<Instant>, None::<Instant>);
+        for r in load.current_ranks() {
+            let s = r.sampled_at.or(load.sampled_at)?;
+            let i = rows.binary_search_by_key(&r.dp_rank, |l| l.dp_rank).ok();
+            let o = i.and_then(|i| self.samples[i].observe_at).unwrap_or(s);
+            lo = Some(lo.map_or(s, |m| m.min(s)));
+            hi = Some(hi.map_or(o, |m| m.max(o)));
+        }
+        let d = hi?.saturating_duration_since(lo?);
+        Some(super::scored::unread_lead_us(d, 0))
     }
 
     fn freshness_for(&self, load: &WorkerLoadResponse) -> Option<Arc<[Option<Instant>]>> {
@@ -1799,10 +1815,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(width) = advertised {
                 report.loads[at].is_placeholder = width == 0;
             }
-            stated.observe_at = report.loads[at]
-                .is_placeholder
-                .then_some(observe_at)
-                .filter(|&obs| obs != sampled_at);
+            stated.observe_at = (observe_at != sampled_at).then_some(observe_at);
             stated.alone = alone;
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
@@ -2507,6 +2520,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
                         .with_push_report(merge.revision, merge.freshness, merge.report_fresh);
+                report = report.with_unread_lead_us(merge.unread_lead_us);
                 if merge.has_pushed {
                     report = report.with_pushed();
                 }
@@ -2777,6 +2791,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 poll_window: (excl, merged.queued_window),
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
+                unread_lead_us: (merged.pushed > 0)
+                    .then(|| file.as_deref()?.unread_lead_us(response.as_ref()?))
+                    .flatten(),
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {

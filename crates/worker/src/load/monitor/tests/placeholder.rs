@@ -2680,6 +2680,436 @@ async fn unread_index_tracks_multi_card_workers_reconciles_refresh_and_wildcard_
 }
 
 #[tokio::test]
+async fn prefill_unread_column_indexes_estimated_running_and_pending_while_excluding_decode() {
+    use crate::common_proto::EngineLoad;
+
+    let (registry, monitor) = build_monitor();
+    let unread_slot = |snap: &LoadSnapshot, w: &Arc<dyn Worker>| {
+        let slot = w.runtime_state().unwrap().load_key().slot().unwrap();
+        snap.unread_table().get_slot(slot)
+    };
+    let make = |url: &str, wt: WorkerType, model: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(wt)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new(model))
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let p_ts = make(
+        "grpc://pd-prefill-ts.invalid:50051",
+        WorkerType::Prefill,
+        "m-pd-ts",
+    );
+    let p_sg = make(
+        "grpc://pd-prefill-sg.invalid:50051",
+        WorkerType::Prefill,
+        "m-pd-sg",
+    );
+    let d_ts = make(
+        "grpc://pd-decode-ts.invalid:50051",
+        WorkerType::Decode,
+        "m-pd-dec",
+    );
+    for w in [&p_ts, &p_sg, &d_ts] {
+        registry.register(Arc::clone(w)).expect("register");
+    }
+
+    let t0 = Instant::now();
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    let ts_push = EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(1),
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(32_000.0),
+        estimated_prefill_token_rate: Some(8_000.0),
+        ..Default::default()
+    };
+    let sg_push = EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(1),
+        running_requests: 1,
+        prefill_pending_tokens: Some(24_000),
+        ..Default::default()
+    };
+    let dec_push = EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(1),
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(32_000.0),
+        estimated_prefill_token_rate: Some(8_000.0),
+        prefill_pending_tokens: Some(32_000),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&p_ts, 0, &ts_push, t0);
+    monitor.apply_pushed_load(&p_sg, 0, &sg_push, t0);
+    monitor.apply_pushed_load(&d_ts, 0, &dec_push, t0);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let margin_us = u32::from(margin) * 1_000;
+    assert_eq!(snap.unread_for(p_ts.as_ref()), Some((32_000, margin)));
+    assert_eq!(unread_slot(&snap, &p_ts), Some((32_000, margin_us)));
+    assert_eq!(snap.unread_for(p_sg.as_ref()), Some((24_000, margin)));
+    assert!(snap.has_unread_for_model("m-pd-ts"));
+    assert!(snap.has_unread_for_model("m-pd-sg"));
+    assert!(!snap.all_unread_covered()); // d_ts (Decode) is scored without unread
+    assert_eq!(snap.unread_for(d_ts.as_ref()), None);
+    assert!(!snap.has_unread_for_model("m-pd-dec"));
+
+    // Replayed push changing only estimated_running_prefill_tokens must publish (not deduplicate).
+    let existing = Arc::new(snap.get(p_ts.url()).expect("live").clone());
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&p_ts),
+            LoadOutcome::report(Arc::clone(&existing)).replayed(),
+        )]),
+        1
+    );
+    let mut est_only = (*existing).clone();
+    est_only.loads[0].estimated_running_prefill_tokens = Some(16_000.0);
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&p_ts),
+            LoadOutcome::report(Arc::new(est_only)).replayed(),
+        )]),
+        0
+    );
+    assert_eq!(
+        monitor.load_snapshot().unread_for(p_ts.as_ref()),
+        Some((16_000, margin))
+    );
+    // Older snapshot keeps its own 32k unread slot while newer snapshot reads 16k.
+    let snap_after = monitor.load_snapshot();
+    assert_eq!(unread_slot(&snap, &p_ts), Some((32_000, margin_us)));
+    assert_eq!(unread_slot(&snap_after, &p_ts), Some((16_000, margin_us)));
+
+    // Adding waiting_uncached_tokens sums with estimated_running_prefill_tokens.
+    let updated_push = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(10_000),
+        estimated_running_prefill_tokens: Some(16_000.0),
+        ..ts_push
+    };
+    monitor.apply_pushed_load(&p_ts, 0, &updated_push, t0);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.load_snapshot().unread_for(p_ts.as_ref()),
+        Some((26_000, margin))
+    );
+
+    // Negative estimated_running_prefill_tokens falls back cleanly to prefill_pending_tokens.
+    let fallback_push = EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(1),
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(-50.0),
+        prefill_pending_tokens: Some(12_000),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&p_ts, 0, &fallback_push, t0 + Duration::from_millis(1));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.load_snapshot().unread_for(p_ts.as_ref()),
+        Some((12_000, margin))
+    );
+
+    // Multi-rank DP TokenSpeed Prefill rebases older rank samples and tracks rate-only replays.
+    let p_dp = make(
+        "grpc://pd-prefill-dp.invalid:50051",
+        WorkerType::Prefill,
+        "m-pd-dp",
+    );
+    registry.register(Arc::clone(&p_dp)).expect("register dp");
+    let t1 = t0 + Duration::from_secs(1);
+    let dp_r0 = EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        running_requests: 1,
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(4_000),
+        estimated_running_prefill_tokens: Some(20_000.0),
+        estimated_prefill_token_rate: Some(8_000.0),
+        ..Default::default()
+    };
+    let dp_r1 = EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        running_requests: 1,
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(1_000),
+        estimated_running_prefill_tokens: Some(12_000.0),
+        estimated_prefill_token_rate: Some(4_000.0),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&p_dp, 0, &dp_r0, t0);
+    monitor.apply_pushed_load(&p_dp, 1, &dp_r1, t1);
+    monitor.flush_pushed();
+    let dp_snap = monitor.load_snapshot();
+    assert_eq!(
+        unread_slot(&dp_snap, &p_dp),
+        Some((29_000, 1_000_000 + margin_us))
+    );
+    assert_eq!(dp_snap.unread_for(p_dp.as_ref()), Some((29_000, u8::MAX)));
+    assert!(dp_snap.has_unread_for_model("m-pd-dp"));
+
+    // Replayed multi-rank push changing only estimated_prefill_token_rate must publish.
+    let existing_dp = Arc::new(dp_snap.get(p_dp.url()).expect("live dp").clone());
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&p_dp),
+            LoadOutcome::report(Arc::clone(&existing_dp)).replayed(),
+        )]),
+        2
+    );
+    let mut rate_only = (*existing_dp).clone();
+    let r0 = rate_only
+        .loads
+        .iter_mut()
+        .find(|r| r.dp_rank == 0)
+        .expect("rank 0");
+    r0.estimated_prefill_token_rate = Some(2_000.0);
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&p_dp),
+            LoadOutcome::report(Arc::new(rate_only)).replayed(),
+        )]),
+        0
+    );
+    assert_eq!(
+        unread_slot(&monitor.load_snapshot(), &p_dp),
+        Some((35_000, 1_000_000 + margin_us))
+    );
+}
+
+#[tokio::test]
+async fn idle_zero_running_estimate_falls_back_to_prefill_pending_while_running_zero_stays_zero() {
+    use crate::common_proto::EngineLoad;
+
+    let (registry, monitor) = build_monitor();
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    let t0 = Instant::now();
+    for (url, wt, model) in [
+        (
+            "grpc://idle-reg.invalid:50051",
+            WorkerType::Regular,
+            "m-reg",
+        ),
+        (
+            "grpc://idle-pre.invalid:50051",
+            WorkerType::Prefill,
+            "m-pre",
+        ),
+    ] {
+        let w: Arc<dyn Worker> = {
+            let b = BasicWorkerBuilder::new(url)
+                .worker_type(wt)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build();
+            b.set_status(WorkerStatus::Ready);
+            Arc::new(b)
+        };
+        registry.register(Arc::clone(&w)).expect("register");
+
+        // Idle step with 0.0 running estimate must not mask newly arrived prefill_pending_tokens.
+        let idle_pending = EngineLoad {
+            dp_rank_count: Some(1),
+            dp_rank_mask: Some(1),
+            running_requests: 0,
+            waiting_requests: 0,
+            estimated_running_prefill_tokens: Some(0.0),
+            estimated_prefill_token_rate: Some(8_000.0),
+            prefill_pending_tokens: Some(32_000),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&w, 0, &idle_pending, t0);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor.load_snapshot().unread_for(w.as_ref()),
+            Some((32_000, margin)),
+            "{wt:?}: idle 0.0 estimate must fall back to prefill_pending_tokens"
+        );
+
+        // Cache-hit running request with 0.0 running estimate keeps 0 instead of whole pending count.
+        let running_zero = EngineLoad {
+            running_requests: 1,
+            ..idle_pending.clone()
+        };
+        monitor.apply_pushed_load(&w, 0, &running_zero, t0 + Duration::from_millis(1));
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor.load_snapshot().unread_for(w.as_ref()),
+            Some((0, margin)),
+            "{wt:?}: running 0.0 estimate must stay 0 for cache-hit prompts"
+        );
+
+        // Truly idle worker with 0 pending keeps 0.
+        let truly_idle = EngineLoad {
+            prefill_pending_tokens: Some(0),
+            ..idle_pending
+        };
+        monitor.apply_pushed_load(&w, 0, &truly_idle, t0 + Duration::from_millis(2));
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor.load_snapshot().unread_for(w.as_ref()),
+            Some((0, margin)),
+            "{wt:?}: truly idle worker reports 0"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_poll_and_push_events_observation_cutoff_only_margins_pushed_ranks() {
+    use crate::common_proto::EngineLoad;
+
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let w: Arc<dyn Worker> = {
+        let b = BasicWorkerBuilder::new("grpc://mixed-poll-push-cutoff.invalid:50051")
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m-mixed-cutoff"))
+            .health_config(no_health_check())
+            .build();
+        b.set_status(WorkerStatus::Ready);
+        Arc::new(b)
+    };
+    registry.register(Arc::clone(&w)).expect("register");
+
+    let seed = EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(2_000.0),
+        estimated_prefill_token_rate: Some(0.0),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&w, 0, &seed, t0);
+    monitor.apply_pushed_load(&w, 1, &seed, t0);
+    monitor.flush_pushed();
+
+    // Poll at T updates both ranks with sampled_at = T (no +20ms margin).
+    let poll_at = t0 + Duration::from_millis(200);
+    let polled = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(2_000.0),
+                estimated_prefill_token_rate: Some(0.0),
+                sampled_at: Some(poll_at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(2_000.0),
+                estimated_prefill_token_rate: Some(0.0),
+                sampled_at: Some(poll_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(&monitor, &w, t0 + Duration::from_millis(50), polled);
+
+    // Rank 1 pushes at T + 5ms (sampled_at = T - 15ms, observe_at = T + 5ms) while rank 0 stays polled at T.
+    let slot = w.runtime_state().unwrap().load_key().slot().unwrap();
+    monitor.apply_pushed_load(&w, 1, &seed, poll_at + Duration::from_millis(5));
+    monitor.flush_pushed();
+    let snap = monitor.load_snapshot();
+    assert_eq!(
+        snap.unread_table().get_slot(slot),
+        Some((4_000, 20_000)),
+        "cutoff must be max(T, T+5ms) = T+5ms (lead 20ms from oldest T-15ms), not T+20ms (lead 35ms)"
+    );
+
+    // Rank 0 polled later at T + 30ms beside rank 1 pushed at T + 15ms: cutoff is T + 30ms (lead 35ms, not 55ms).
+    let poll_at2 = poll_at + Duration::from_millis(30);
+    let polled2 = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_at2),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(2_000.0),
+                estimated_prefill_token_rate: Some(0.0),
+                sampled_at: Some(poll_at2),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(2_000.0),
+                estimated_prefill_token_rate: Some(0.0),
+                sampled_at: Some(poll_at2),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(&monitor, &w, poll_at + Duration::from_millis(10), polled2);
+    monitor.apply_pushed_load(&w, 1, &seed, poll_at + Duration::from_millis(15));
+    monitor.flush_pushed();
+    let snap2 = monitor.load_snapshot();
+    assert_eq!(
+        snap2.unread_table().get_slot(slot),
+        Some((4_000, 35_000)),
+        "polled rank at T+30ms beside pushed rank at T+15ms (sampled T-5ms) has cutoff T+30ms (lead 35ms, not 55ms)"
+    );
+
+    // Mixed Poll publication retaining a newer pushed gRPC rank (rank 1 pushed at poll_at3 + 5ms, rank 0 polled at poll_at3):
+    // Poll source must still carry the pushed rank's un-margined observe_at (T+5ms, lead 20ms from T-15ms).
+    let poll_at3 = poll_at2 + Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 1, &seed, poll_at3 + Duration::from_millis(5));
+    monitor.flush_pushed();
+    let polled3 = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_at3),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(2_000.0),
+                estimated_prefill_token_rate: Some(0.0),
+                sampled_at: Some(poll_at3),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(2_000.0),
+                estimated_prefill_token_rate: Some(0.0),
+                sampled_at: Some(poll_at3),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(&monitor, &w, poll_at3 - Duration::from_millis(10), polled3);
+    let snap3 = monitor.load_snapshot();
+    assert_eq!(
+        snap3.report(w.url()).expect("mixed poll").0.source,
+        LoadReportSource::Poll
+    );
+    assert_eq!(
+        snap3.unread_table().get_slot(slot),
+        Some((4_000, 20_000)),
+        "mixed Poll retaining pushed rank at T+5ms must keep cutoff T+5ms (lead 20ms from oldest T-15ms)"
+    );
+}
+
+#[tokio::test]
 async fn unread_index_scopes_shadow_workers_label_only_workers_and_duplicate_test_urls() {
     use std::collections::HashMap;
 

@@ -3,6 +3,8 @@ use std::{cell::Cell, sync::Arc};
 #[cfg(feature = "in-process")]
 use smg_worker::load::state::{DecodeActiveKvMean, DecodeSlot};
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::Phase;
 use crate::{
     document::spec::{Needs, ProfileSpec},
     engine::{
@@ -280,14 +282,14 @@ impl LeastLoad {
         (c, r): (&Candidate, &LoadRow),
         in_flight: u32,
         entry: Option<(&RankCredit, u64)>,
-        (stated, lead_ms): (u32, u8),
+        (stated, lead_us): (u32, u32),
         mean: f32,
     ) -> f32 {
         let (s, prev_t, prev_u) = match entry {
             None => (SentCredit::default(), 0, 0),
             Some((since, at)) => {
                 let (sampled, delay) = (c.load_sampled_at_micros, self.sent.report_delay_micros);
-                let hi = sampled.saturating_add(u64::from(lead_ms) * 1_000);
+                let hi = sampled.saturating_add(u64::from(lead_us));
                 let hi = u64::from(sampled != 0) * hi.saturating_sub(delay).max(at);
                 since.partition_unread(at, hi, delay > 0)
             }
@@ -301,7 +303,8 @@ impl LeastLoad {
             .max(tok(prev_t, prev_u))
             .saturating_add(tok(s.tokens - prev_t, s.unsized_requests - prev_u));
         let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(s.requests);
-        let extra = u64::from(in_flight).saturating_sub(seen) + u64::from(r.running);
+        let extra = u64::from(in_flight).saturating_sub(seen)
+            + u64::from(c.role == Role::Single) * u64::from(r.running);
         work as f32 + extra as f32 * mean
     }
 
@@ -410,7 +413,7 @@ impl LeastLoad {
         entry: Option<(&RankCredit, u64)>,
         mean: f32,
         active: Option<(u32, u32)>,
-        unread: Option<(u32, u8)>,
+        unread: Option<(u32, u32)>,
     ) -> Result<f32, f32> {
         if let Some(u) = unread.filter(|_| ESTIMATES) {
             if let Some((since, at)) = entry.filter(|(s, at)| s.reaches(*at)) {
@@ -447,7 +450,7 @@ impl LeastLoad {
         (c, r): (&Candidate, &LoadRow),
         since: &RankCredit,
         at: u64,
-        unread: Option<(u32, u8)>,
+        unread: Option<(u32, u32)>,
     ) -> Option<f32> {
         let ended = since.release_counting(at, c.load_publication, self.sent.report_delay_micros);
         if ended == 0 || !Self::uses_default_rate(c.role) {
@@ -509,7 +512,7 @@ impl LeastLoad {
     /// `ESTIMATES`: a row may hold an estimate. Without it no row is asked, since one more test a
     /// row costs this loop more than 1 %.
     #[inline(never)]
-    fn walk<const SUMS: bool, const KV: bool, const ESTIMATES: bool>(
+    fn walk<const SUMS: bool, const KV: bool, const ESTIMATES: bool, const FAST_U: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -520,7 +523,7 @@ impl LeastLoad {
     ) {
         let prefill_mean = self.mean_prefill_tokens as f32;
         let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
-        let mut kv = if KV { facts.decode_kv() } else { None };
+        let mut kv = (KV && !FAST_U).then(|| facts.decode_kv()).flatten();
         #[cfg(feature = "in-process")]
         let scoped_mean = SUMS && kv.is_some_and(|v| v.pool_rows as usize != rows.len());
         #[cfg(feature = "in-process")]
@@ -529,15 +532,35 @@ impl LeastLoad {
         // here has at most one report, so it needs no alternative price.
         let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
         let mut deferred = None;
-        let unread_on = KV
-            && facts
-                .decode_kv
-                .is_some_and(|v| v.pages.is_empty() && v.covered);
+        #[cfg(feature = "in-process")]
+        let mut unread_on = (KV && matches!(facts.phase, Phase::Single | Phase::Prefill))
+            .then(|| facts.decode_kv?.unread)
+            .flatten();
+        #[cfg(feature = "in-process")]
+        let mut used_u = false;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {
                 Some(report) => 'row: {
-                    let unread = unread_on.then(|| facts.unread_at(c)).flatten();
+                    #[cfg(feature = "in-process")]
+                    let unread = if let Some((t, cov)) =
+                        unread_on.filter(|_| matches!(c.role, Role::Single | Role::Prefill))
+                    {
+                        let u = c.decode_slot.and_then(|s| t.get_slot(s));
+                        if !FAST_U && u.is_none() && !cov && used_u && (!SUMS || rows.len() > 2) {
+                            *walked = Walked::default();
+                            return self.walk::<SUMS, false, ESTIMATES, false>(
+                                facts, candidates, rows, out, sends, walked,
+                            );
+                        }
+                        unread_on = unread_on.filter(|_| FAST_U || u.is_some());
+                        used_u |= !FAST_U && u.is_some();
+                        u
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "in-process"))]
+                    let unread = None;
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
@@ -753,7 +776,7 @@ impl LeastLoad {
             .then(|| facts.unread_at(c0).zip(facts.unread_at(c1)))
             .flatten()
             .unzip();
-        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u8)>| {
+        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u32)>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
             self.owed_for::<ESTIMATES>(
                 facts,
@@ -773,6 +796,22 @@ impl LeastLoad {
         )
     }
 
+    #[inline(never)]
+    fn walk_kv<const W: bool>(
+        &self,
+        (f, c, r): (&RequestFacts<'_>, &[Candidate], &[u32]),
+        (o, s, w): (&mut [f32], &impl ReportedSends, &mut Walked),
+    ) {
+        #[cfg(feature = "in-process")]
+        if matches!(f.phase, Phase::Single | Phase::Prefill)
+            && f.decode_kv
+                .is_some_and(|v| v.pages.is_empty() && v.unread.is_some_and(|(_, c)| c))
+        {
+            return self.walk::<W, true, true, true>(f, c, r, o, s, w);
+        }
+        self.walk::<W, true, true, false>(f, c, r, o, s, w);
+    }
+
     #[inline(always)]
     fn costs<const WHOLE: bool>(
         &self,
@@ -783,25 +822,26 @@ impl LeastLoad {
         out: &mut [f32],
     ) -> TieBand {
         let mut walked = Walked::default();
+        let (c, r, o, w) = (candidates, rows, &mut *out, &mut walked);
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
             if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true, true>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk_kv::<WHOLE>((facts, c, r), (o, &sends, w));
             } else if facts.estimates {
-                self.walk::<WHOLE, false, true>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, false, true, false>(facts, c, r, o, &sends, w);
             } else {
-                self.walk::<WHOLE, false, false>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, false, false, false>(facts, c, r, o, &sends, w);
             }
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
             if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true, true>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk_kv::<WHOLE>((facts, c, r), (o, &sends, w));
             } else if facts.estimates {
-                self.walk::<WHOLE, false, true>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, false, true, false>(facts, c, r, o, &sends, w);
             } else {
-                self.walk::<WHOLE, false, false>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, false, false, false>(facts, c, r, o, &sends, w);
             }
         }
         let mean_of = || {
@@ -963,6 +1003,10 @@ impl Scorer for LeastLoad {
         // cannot certify the reports behind a measured decoder in front.
         let mixed = asked.len() < kept.len() && facts.decode_kv().is_some_and(|v| !v.covered);
         #[cfg(feature = "in-process")]
+        let u = facts.decode_kv.and_then(|v| v.unread);
+        #[cfg(feature = "in-process")]
+        let mixed_u = asked.len() < kept.len() && u.is_some_and(|(_, c)| !c);
+        #[cfg(feature = "in-process")]
         let scoped = facts
             .decode_kv()
             .is_some_and(|v| v.pool_rows as usize != kept.len());
@@ -973,6 +1017,10 @@ impl Scorer for LeastLoad {
             let Some(report) = row.load.as_ref() else {
                 return (TieBand::NORMALIZED, ScoreFront::Whole);
             };
+            #[cfg(feature = "in-process")]
+            if mixed_u && facts.unread_at(row).is_some() {
+                return (TieBand::NORMALIZED, ScoreFront::Whole);
+            }
             if row.role == Role::Decode && row.decode_slot.is_some() {
                 if mixed {
                     return (TieBand::NORMALIZED, ScoreFront::Whole);

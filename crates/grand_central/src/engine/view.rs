@@ -11,11 +11,7 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::{
-    identity::basic::Worker,
-    load::state::{DecodeSlot, UnreadTable},
-    runtime::WorkerRuntime,
-};
+use smg_worker::load::state::{DecodeSlot, UnreadTable};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1261,18 +1257,6 @@ impl SessionCountedUnder {
 /// The worker page type fixes the stride at the borrow site.
 pub(crate) const DECODE_PAGE: usize = 256;
 
-/// Regular-pool unread column inside [`DecodeKv`] when `pages` is empty (`DecodeKv::covered` holds coverage).
-#[cfg(feature = "in-process")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum UnreadView<'a> {
-    Joined(&'a [Option<(u32, u8)>]),
-    Drawn(
-        UnreadTable<'a>,
-        &'a [std::sync::Arc<WorkerRuntime>],
-        &'a [std::sync::Arc<dyn Worker>],
-    ),
-}
-
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1288,12 +1272,19 @@ pub(crate) struct DecodeKv<'a> {
     /// folding slot denominators.
     #[cfg(feature = "in-process")]
     pub pool_rows: u32,
-    /// Regular-pool unread column; only set when `pages` is empty.
+    /// `Single` or `Prefill` worker-owned unread pages and role-wide coverage; may coexist with decode `pages`.
     #[cfg(feature = "in-process")]
-    pub unread: Option<UnreadView<'a>>,
+    pub unread: Option<(UnreadTable<'a>, bool)>,
 }
 
 impl DecodeKv<'_> {
+    #[cfg(feature = "in-process")]
+    pub(crate) fn on<'b>(&'b self, facts: &RequestFacts<'b>) -> RequestFacts<'b> {
+        let mut f = *facts;
+        f.decode_kv = Some(self);
+        f
+    }
+
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn slot(&self, slot: std::num::NonZeroU32) -> Option<DecodeSlot> {
@@ -1578,7 +1569,7 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of tokens, so that a later call of the request
     /// states it whatever block size that call hashes by. No frame carries it.
     pub(crate) held_tokens: u32,
-    /// Decode-KV pages (non-empty) or regular unread view (empty `pages`); use [`Self::decode_kv`].
+    /// Decode-KV pages and/or prefill unread view; use [`Self::decode_kv`] for decode pages.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
     /// Whether the decision's load snapshot may hold a [`LoadRow::lone_estimate_lead_ms`]. A draw of
     /// two rows leaves it unsaid.
@@ -1586,22 +1577,20 @@ pub struct RequestFacts<'a> {
 }
 
 impl<'a> RequestFacts<'a> {
-    /// Decode-side KV view; excludes regular-pool unread views (which carry empty `pages`).
+    /// Decode-side KV view; excludes unread-only views (which carry empty `pages`).
     #[inline(always)]
     pub(crate) fn decode_kv(&self) -> Option<&'a DecodeKv<'a>> {
         self.decode_kv.filter(|v| !v.pages.is_empty())
     }
 
-    /// Eligible `(prefill_pending_tokens, observe_lead_ms)` for single-worker `c` in O(1).
     #[inline(always)]
-    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u8)> {
+    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u32)> {
         #[cfg(feature = "in-process")]
-        if c.role == Role::Single {
-            let at = c.position as usize;
-            return match self.decode_kv?.unread? {
-                UnreadView::Joined(rows) => rows.get(at).copied().flatten(),
-                UnreadView::Drawn(t, s, w) => t.get(s.get(at)?.load_key(), w.get(at)?.as_ref()),
-            };
+        if matches!(self.phase, Phase::Single | Phase::Prefill)
+            && matches!(c.role, Role::Single | Role::Prefill)
+            && c.load.is_some()
+        {
+            return self.decode_kv?.unread?.0.get_slot(c.decode_slot?);
         }
         #[cfg(not(feature = "in-process"))]
         let _ = (self, c);
