@@ -840,7 +840,9 @@ fn validate_zmq_handshake_override(
     Ok(())
 }
 
-fn resolve_zmq_health_config(
+/// Keeps ZMQ health checks enabled even when a caller asks to disable them: the ZMQ probe is the
+/// only path that detects a restarted engine and reconnects its sockets.
+pub fn resolve_zmq_health_config(
     health_config: HealthCheckConfig,
     connection_mode: ConnectionMode,
     url: &str,

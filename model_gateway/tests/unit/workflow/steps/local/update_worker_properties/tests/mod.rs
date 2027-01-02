@@ -2471,3 +2471,160 @@ async fn priority_only_update_preserves_discovered_models_flag_on_external_worke
         "priority-only PATCH /workers/{{id}} must preserve discovered_models on external workers"
     );
 }
+
+#[tokio::test]
+async fn zmq_worker_patch_keeps_health_checks_enabled_and_preserves_status() {
+    for (idx, initial_status) in [
+        WorkerStatus::Pending,
+        WorkerStatus::NotReady,
+        WorkerStatus::Failed,
+        WorkerStatus::Draining,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = format!("ipc:///tmp/smg-zmq-patch-{idx}.ipc");
+        let build_status = if initial_status == WorkerStatus::Draining {
+            WorkerStatus::Ready
+        } else {
+            initial_status
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .connection_mode(ConnectionMode::Zmq)
+                .health_config(HealthCheckConfig {
+                    timeout_secs: 5,
+                    check_interval_secs: 11,
+                    ..Default::default()
+                })
+                .status(build_status)
+                .build(),
+        );
+        let app_ctx = make_app_context(std::slice::from_ref(&worker));
+        let id = app_ctx.worker_registry.get_id_by_url(&url).unwrap();
+        if initial_status == WorkerStatus::Draining {
+            app_ctx
+                .worker_registry
+                .transition_status(&id, WorkerStatus::Draining);
+        }
+
+        let mut ctx = make_context(Arc::clone(&app_ctx), Arc::clone(&worker), HashMap::new());
+        ctx.data.config.labels = None;
+        ctx.data.config.health = Some(HealthCheckUpdate {
+            disable_health_check: Some(true),
+            timeout_secs: Some(17),
+            ..Default::default()
+        });
+
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+        let updated = app_ctx
+            .worker_registry
+            .get(&id)
+            .expect("updated ZMQ worker remains registered");
+        assert!(
+            !updated.metadata().health_config.disable_health_check,
+            "PATCH must keep ZMQ health checks enabled (initial_status={initial_status:?})"
+        );
+        assert_eq!(updated.metadata().health_config.timeout_secs, 17);
+        assert_eq!(updated.metadata().health_config.check_interval_secs, 11);
+        assert_eq!(
+            updated.status(),
+            initial_status,
+            "ZMQ worker must not be promoted to Ready when disable_health_check is ignored"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_worker_patch_disabling_health_checks_promotes_to_ready() {
+    let url = "http://http-health-disable:8000";
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 5,
+                check_interval_secs: 11,
+                ..Default::default()
+            })
+            .status(WorkerStatus::Pending)
+            .build(),
+    );
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+    let id = app_ctx.worker_registry.get_id_by_url(url).unwrap();
+
+    let mut ctx = make_context(Arc::clone(&app_ctx), Arc::clone(&worker), HashMap::new());
+    ctx.data.config.labels = None;
+    ctx.data.config.health = Some(HealthCheckUpdate {
+        disable_health_check: Some(true),
+        timeout_secs: Some(17),
+        ..Default::default()
+    });
+
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+    let updated = app_ctx
+        .worker_registry
+        .get(&id)
+        .expect("updated HTTP worker remains registered");
+    assert!(updated.metadata().health_config.disable_health_check);
+    assert_eq!(updated.metadata().health_config.timeout_secs, 17);
+    assert_eq!(updated.metadata().health_config.check_interval_secs, 11);
+    assert_eq!(updated.status(), WorkerStatus::Ready);
+}
+
+#[tokio::test]
+async fn zmq_dp_group_patch_keeps_health_checks_enabled_on_every_rank() {
+    let make = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("ipc:///tmp/smg-zmq-dp-patch.ipc")
+                .connection_mode(ConnectionMode::Zmq)
+                .dp_config(rank, 2)
+                .health_config(HealthCheckConfig {
+                    timeout_secs: 5,
+                    ..Default::default()
+                })
+                .status(WorkerStatus::NotReady)
+                .build(),
+        )
+    };
+    let rank0 = make(0);
+    let rank1 = make(1);
+    let app_ctx = make_app_context(&[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    let snapshot = snapshot_of(&app_ctx, &[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: Some(HealthCheckUpdate {
+                disable_health_check: Some(true),
+                timeout_secs: Some(19),
+                ..Default::default()
+            }),
+        },
+        worker_url: rank0.base_url().to_string(),
+        app_context: Some(Arc::clone(&app_ctx)),
+        workers_to_update: Some(vec![Arc::clone(&rank0), Arc::clone(&rank1)]),
+        updated_workers: None,
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: Some(snapshot),
+    };
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+    for rank in [&rank0, &rank1] {
+        let updated = app_ctx
+            .worker_registry
+            .get_by_url(rank.url())
+            .expect("updated ZMQ rank remains registered");
+        assert!(!updated.metadata().health_config.disable_health_check);
+        assert_eq!(updated.metadata().health_config.timeout_secs, 19);
+        assert_eq!(updated.status(), WorkerStatus::NotReady);
+    }
+}
