@@ -11,8 +11,9 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     identity::{basic::Worker, running_window::WINDOW_LABELS},
     labels::shadow_set,
+    load::state::LoadSnapshot,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
-    worker::WorkerType,
+    worker::{LoadReportSource, WorkerLoadResponse, WorkerType},
 };
 
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
@@ -268,8 +269,57 @@ fn worker_window(w: &dyn Worker) -> Option<u64> {
     Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
 }
 
-pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
+/// Healthy single-model `Regular`/`Decode` serving window and `(mean_kv_permille, active_reqs)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServingWindow {
+    pub window_sum: u64,
+    pub workers: u32,
+    pub kv: Option<(u16, u64)>,
+}
+
+fn scale_u64(v: u64, num: u64, den: u64) -> u64 {
+    u64::try_from(u128::from(v) * u128::from(num) / u128::from(den)).unwrap_or(u64::MAX)
+}
+
+fn worker_kv_sample(rep: &WorkerLoadResponse) -> Option<(f64, u64)> {
+    if rep.source == LoadReportSource::None || !rep.ranks_are_dp_ranks() {
+        return None;
+    }
+    let scraped = rep.source == LoadReportSource::Scrape;
+    let valid = |v: f64| (v.is_finite() && v >= 0.0).then(|| v.min(1.0));
+    let (mut kv_sum, mut run, mut n) = (0.0, 0u64, 0u64);
+    for r in rep.current_ranks() {
+        if r.is_placeholder || r.num_running_reqs < 0 {
+            continue;
+        }
+        // Without `active_token_usage`, idle `token_usage` may hold reclaimable prefix cache.
+        if let Some(k) = match r.active_token_usage {
+            Some(a) => valid(a),
+            None => valid(r.token_usage)
+                .filter(|&u| scraped || r.max_total_num_tokens > 0 || u > 0.0)
+                .map(|u| if r.num_running_reqs == 0 { 0.0 } else { u }),
+        } {
+            (kv_sum, run, n) = (kv_sum + k, run + r.num_running_reqs as u64, n + 1);
+        }
+    }
+    let ranks = u64::try_from(rep.dp_rank_count).unwrap_or(0).max(n);
+    (n > 0).then(|| (kv_sum / n as f64, scale_u64(run, ranks, n)))
+}
+
+/// Snapshot the healthy single-model `Regular`/`Decode` serving window and active KV pressure.
+pub fn serving_window<G: Generation>(
+    reg: &WorkerRegistry<G>,
+    loads: Option<&LoadSnapshot>,
+) -> Option<ServingWindow> {
+    serving_window_and_kv(&live_workers(reg), loads)
+}
+
+pub(super) fn serving_window_and_kv(
+    workers: &[Arc<dyn Worker>],
+    loads: Option<&LoadSnapshot>,
+) -> Option<ServingWindow> {
     let (mut sum, mut reported, mut unreported, mut model) = (0u64, 0u64, 0u64, None::<String>);
+    let (mut kv_sum, mut run_sum, mut n) = (0.0f64, 0u64, 0u32);
     for w in workers {
         if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
             continue;
@@ -284,9 +334,31 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
                 Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
                 None => unreported += 1,
             }
+            if let Some((kv, run)) = loads
+                .and_then(|s| s.report_or_kept_for_worker(w))
+                .and_then(|(rep, _)| worker_kv_sample(rep))
+            {
+                (kv_sum, run_sum, n) = (kv_sum + kv, run_sum.saturating_add(run), n + 1);
+            }
         }
     }
-    (reported > 0).then(|| sum.saturating_add((sum / reported).max(1).saturating_mul(unreported)))
+    (reported > 0).then(|| {
+        let window_sum = sum.saturating_add((sum / reported).max(1).saturating_mul(unreported));
+        let workers = u32::try_from(reported + unreported).unwrap_or(u32::MAX);
+        let kv = (n > 0).then(|| {
+            let pm = (kv_sum * 1000.0 / f64::from(n)).round().clamp(0.0, 1000.0) as u16;
+            (pm, scale_u64(run_sum, u64::from(workers), u64::from(n)))
+        });
+        ServingWindow {
+            window_sum,
+            workers,
+            kv,
+        }
+    })
+}
+
+pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
+    serving_window_and_kv(workers, None).map(|w| w.window_sum)
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
@@ -1219,5 +1291,86 @@ mod tests {
 
         let rx = tracker.watch();
         assert_eq!(*rx.borrow(), 42);
+    }
+
+    #[test]
+    fn serving_window_and_kv_filters_roles_placeholders_and_idle_prefix_cache() {
+        let mk = |url: &str, wt: WorkerType, status: WorkerStatus| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(wt)
+                    .status(status)
+                    .label("max_running_requests", "100")
+                    .build(),
+            )
+        };
+        let d1 = mk("http://d1:8000", WorkerType::Decode, WorkerStatus::Ready);
+        let d2 = mk("http://d2:8000", WorkerType::Decode, WorkerStatus::Ready);
+        let r1 = mk("http://r1:8000", WorkerType::Regular, WorkerStatus::Ready);
+        let p1 = mk("http://p1:8000", WorkerType::Prefill, WorkerStatus::Ready);
+        let bad = mk(
+            "http://bad:8000",
+            WorkerType::Decode,
+            WorkerStatus::NotReady,
+        );
+        let workers = vec![
+            Arc::clone(&d1),
+            Arc::clone(&d2),
+            Arc::clone(&r1),
+            Arc::clone(&p1),
+            Arc::clone(&bad),
+        ];
+
+        let report = |running, token_usage, active, placeholder, max_total| WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                is_placeholder: placeholder,
+                num_running_reqs: running,
+                max_total_num_tokens: max_total,
+                token_usage,
+                active_token_usage: active,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let snap = LoadSnapshot::from_loads_for_test(vec![
+            (
+                "http://d1:8000".into(),
+                report(5, 0.99, Some(0.95), false, 100_000),
+            ),
+            (
+                "http://d2:8000".into(),
+                report(0, 0.92, None, false, 100_000),
+            ),
+            ("http://r1:8000".into(), report(0, 0.0, None, true, 0)),
+            (
+                "http://p1:8000".into(),
+                report(50, 1.0, Some(1.0), false, 100_000),
+            ),
+            (
+                "http://bad:8000".into(),
+                report(50, 1.0, Some(1.0), false, 100_000),
+            ),
+        ]);
+
+        let sw = serving_window_and_kv(&workers, Some(&snap)).expect("serving window");
+        assert_eq!(sw.window_sum, 300);
+        assert_eq!(sw.workers, 3);
+        assert_eq!(sw.kv, Some((475, 7)));
+
+        let only_unmeasured = LoadSnapshot::from_loads_for_test(vec![
+            ("http://d1:8000".into(), report(0, 0.0, None, false, 0)),
+            (
+                "http://d2:8000".into(),
+                report(5, f64::NAN, Some(f64::NAN), false, 100_000),
+            ),
+            (
+                "http://r1:8000".into(),
+                report(5, 0.95, None, true, 100_000),
+            ),
+        ]);
+        let sw_none = serving_window_and_kv(&workers, Some(&only_unmeasured)).expect("window");
+        assert_eq!(sw_none.kv, None);
     }
 }

@@ -419,7 +419,7 @@ async fn auto_bound_follows_join_leave_and_load_record_moves() {
     let registry = Arc::new(WorkerRegistry::new());
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry));
+    bound.watch_workers(Arc::clone(&registry), None);
 
     let w1 = ready_window_worker("http://w1:8000", None);
     let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
@@ -472,7 +472,7 @@ async fn auto_bound_shares_across_gateways() {
         .expect("register");
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry));
+    bound.watch_workers(Arc::clone(&registry), None);
     assert_eq!(bucket.available_tokens(), 180.0);
 
     bound.set_gateways(NonZeroU32::new(2).unwrap());
@@ -509,7 +509,7 @@ async fn auto_bound_keeps_host_fallback_on_multiple_models() {
     let registry = Arc::new(WorkerRegistry::new());
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry));
+    bound.watch_workers(Arc::clone(&registry), None);
 
     registry
         .register(named("http://a1:8000", WorkerStatus::Ready, "model-a", 100))
@@ -603,7 +603,7 @@ async fn auto_bound_estimates_unreported_peer_and_falls_back_when_none_reports()
     let registry = Arc::new(WorkerRegistry::new());
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry));
+    bound.watch_workers(Arc::clone(&registry), None);
 
     let id1 = registry
         .register(ready_window_worker("http://w1:8000", Some(100)))
@@ -1435,6 +1435,425 @@ async fn queued_request_body_stays_unpolled_until_admitted() {
         .unwrap();
     assert_eq!(&echoed[..], b"parked-payload");
     assert!(polled.load(Ordering::SeqCst));
+}
+
+struct TestKvRecord {
+    running: i32,
+    waiting: i32,
+    token_usage: f64,
+    active_token_usage: Option<f64>,
+    max_running_requests: i32,
+    max_total_num_tokens: i32,
+    is_placeholder: bool,
+}
+
+impl smg_worker::worker::LoadRecord for TestKvRecord {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn telemetry(&self) -> smg_worker::worker::LoadTelemetry {
+        use smg_worker::worker::LoadTelemetry;
+        LoadTelemetry::TOTAL_TOKENS
+    }
+
+    fn fields(&self) -> smg_worker::worker::SchedulerLoadSnapshot {
+        smg_worker::worker::SchedulerLoadSnapshot {
+            is_placeholder: self.is_placeholder,
+            num_running_reqs: self.running,
+            num_waiting_reqs: self.waiting,
+            num_total_reqs: self.running.saturating_add(self.waiting),
+            max_total_num_tokens: self.max_total_num_tokens,
+            token_usage: self.token_usage,
+            active_token_usage: self.active_token_usage,
+            max_running_requests: self.max_running_requests,
+            ..Default::default()
+        }
+    }
+
+    fn values_sent(&self) -> usize {
+        0
+    }
+
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+
+    fn reports_every_step(&self) -> bool {
+        true
+    }
+
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+
+    fn dp_rank_count(&self) -> Option<u32> {
+        Some(if self.is_placeholder { 0 } else { 1 })
+    }
+}
+
+fn ready_decode_worker(url: &str, window: u16) -> Arc<dyn Worker> {
+    use smg_worker::worker::WorkerType;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .status(WorkerStatus::Ready)
+            .worker_type(WorkerType::Decode)
+            .label("max_running_requests", window.to_string())
+            .build(),
+    )
+}
+
+#[test]
+fn auto_bound_tightens_on_long_context_decode_kv_overload() {
+    use std::time::Instant;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut config = RouterConfig {
+                disable_load_monitoring: true,
+                ..RouterConfig::default()
+            };
+            config.health_check.disable_health_check = true;
+            let ctx = Arc::new(
+                AppContext::from_config(config, 30, None, None)
+                    .await
+                    .expect("app context"),
+            );
+            let bucket = Arc::clone(ctx.rate_limiter.as_ref().expect("rate limiter"));
+            let monitor = ctx.worker_monitor.as_ref().expect("worker monitor");
+
+            let workers: Vec<Arc<dyn Worker>> = (0..16)
+                .map(|i| {
+                    let w = ready_decode_worker(&format!("http://d{i}:8000"), 320);
+                    ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
+                    w
+                })
+                .collect();
+            monitor.start_event_loop();
+
+            wait_for_tokens(&bucket, 4608.0).await;
+            assert_metric_line(&handle.render(), "smg_admission_inflight_limit", "4608");
+
+            let now = Instant::now();
+            let overload = TestKvRecord {
+                running: 5,
+                waiting: 53,
+                token_usage: 0.98,
+                active_token_usage: Some(0.95),
+                max_running_requests: 320,
+                max_total_num_tokens: 100_000,
+                is_placeholder: false,
+            };
+            for w in &workers {
+                monitor.apply_pushed_load(w, 0, &overload, now);
+            }
+            monitor.flush_pushed_for_test();
+            assert!(
+                monitor
+                    .load_snapshot()
+                    .report_or_kept_for_worker(&workers[0])
+                    .is_some(),
+                "pushed load must reach LoadSnapshot"
+            );
+
+            wait_for_tokens(&bucket, 64.0).await;
+            assert_metric_line(&handle.render(), "smg_admission_inflight_limit", "64");
+
+            let held: Vec<_> = (0..64)
+                .map(|_| TokenPermit::try_acquire(Arc::clone(&bucket), 1.0).expect("permit"))
+                .collect();
+            let app = echo_app(test_app_state(Arc::clone(&bucket), None));
+            let shed = app
+                .oneshot(echo_request(Body::from("excess")))
+                .await
+                .unwrap();
+            assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
+            drop(held);
+            monitor.stop().await;
+        });
+    });
+}
+
+async fn settle_tasks() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn kv_loads_map(
+    count: usize,
+    running: i32,
+    token_usage: f64,
+    active_token_usage: Option<f64>,
+    is_placeholder: bool,
+    max_total_num_tokens: i32,
+) -> std::collections::HashMap<String, smg_worker::worker::WorkerLoadResponse> {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    (0..count)
+        .map(|i| {
+            (
+                format!("http://d{i}:8000"),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        is_placeholder,
+                        num_running_reqs: running,
+                        max_total_num_tokens,
+                        token_usage,
+                        active_token_usage,
+                        max_running_requests: 320,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_bound_kv_hysteresis_holds_deadband_and_recovers_smoothly() {
+    use smg_worker::load::state::TestFeed;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for i in 0..16 {
+        registry
+            .register(ready_decode_worker(&format!("http://d{i}:8000"), 320))
+            .expect("register");
+    }
+    let bucket = Arc::new(TokenBucket::new(65_536, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 65_536);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&registry), loads);
+    });
+    assert_eq!(bucket.available_tokens(), 4608.0);
+
+    // First high-KV spike engages immediately with 0 ms delay: 160 * 750 / 950 = 126.
+    feed.publish(&kv_loads_map(16, 10, 0.98, Some(0.95), false, 100_000));
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 126.0);
+
+    // Deeper overload steps down smoothly via midpoint: target = 96 * 750 / 960 = 75 -> (126+75)/2 = 100.
+    feed.publish(&kv_loads_map(16, 6, 0.98, Some(0.96), false, 100_000));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 100.0);
+
+    // Deadband [0.65, 0.80) holds steady without oscillation.
+    for kv in [0.78, 0.65, 0.79, 0.70] {
+        feed.publish(&kv_loads_map(16, 6, kv, Some(kv), false, 100_000));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        settle_tasks().await;
+        assert_eq!(
+            bucket.available_tokens(),
+            100.0,
+            "deadband kv={kv} must hold steady"
+        );
+    }
+
+    // Below low-water (0.65) steps up smoothly by +20% per tick (100 -> 120 -> 144).
+    feed.publish(&kv_loads_map(16, 4, 0.50, Some(0.50), false, 100_000));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 120.0);
+
+    feed.publish(&kv_loads_map(16, 4, 0.50, Some(0.50), false, 100_000));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 144.0);
+
+    // Silent idle recovery (one idle snapshot, no further pushes) ramps cleanly back to 4608.
+    feed.publish(&kv_loads_map(16, 0, 0.90, Some(0.0), false, 100_000));
+    let mut prev = 144.0;
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        settle_tasks().await;
+        let cur = bucket.available_tokens();
+        assert!(cur >= prev, "recovery must be monotonic: {cur} < {prev}");
+        prev = cur;
+        if cur == 4608.0 {
+            break;
+        }
+    }
+    assert_eq!(bucket.available_tokens(), 4608.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_bound_kv_floor_protects_zero_running_small_window_and_multi_gateway() {
+    use smg_worker::load::state::TestFeed;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for i in 0..16 {
+        registry
+            .register(ready_decode_worker(&format!("http://d{i}:8000"), 320))
+            .expect("register");
+    }
+    let bucket = Arc::new(TokenBucket::new(65_536, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 65_536);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&registry), loads);
+    });
+
+    feed.publish(&kv_loads_map(16, 0, 1.0, Some(1.0), false, 100_000));
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 64.0, "floor must be workers * 4");
+
+    bound.set_gateways(NonZeroU32::new(4).unwrap());
+    assert_eq!(bucket.available_tokens(), 16.0);
+    bound.set_gateways(NonZeroU32::new(100).unwrap());
+    assert_eq!(bucket.available_tokens(), 1.0);
+
+    let small_reg = Arc::new(WorkerRegistry::new());
+    small_reg
+        .register(ready_decode_worker("http://d0:8000", 2))
+        .expect("register small");
+    let small_bucket = Arc::new(TokenBucket::new(4096, 0));
+    let small_bound = AutoAdmissionBound::new(Arc::clone(&small_bucket), 4096);
+    let small_feed = TestFeed::attached_to(|loads| {
+        small_bound.watch_workers(Arc::clone(&small_reg), loads);
+    });
+    assert_eq!(small_bucket.available_tokens(), 1.0);
+
+    small_feed.publish(&kv_loads_map(1, 0, 1.0, Some(1.0), false, 100_000));
+    settle_tasks().await;
+    assert_eq!(
+        small_bucket.available_tokens(),
+        1.0,
+        "KV floor must never widen above the static slot bound"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_bound_preserves_slot_bound_on_missing_idle_prefix_or_low_kv() {
+    use smg_worker::load::state::TestFeed;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for i in 0..16 {
+        registry
+            .register(ready_decode_worker(&format!("http://d{i}:8000"), 320))
+            .expect("register");
+    }
+    let bucket = Arc::new(TokenBucket::new(65_536, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 65_536);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&registry), loads);
+    });
+    assert_eq!(bucket.available_tokens(), 4608.0);
+
+    // Unmeasured bare reports, placeholders, idle retained prefix cache, and sub-threshold KV
+    // must all leave the exact #15141 slot bound untouched.
+    for (label, loads) in [
+        ("unmeasured", kv_loads_map(16, 0, 0.0, None, false, 0)),
+        (
+            "placeholder",
+            kv_loads_map(16, 5, 0.99, Some(0.99), true, 100_000),
+        ),
+        (
+            "idle_prefix_cache",
+            kv_loads_map(16, 0, 0.95, None, false, 100_000),
+        ),
+        (
+            "low_kv_0.64",
+            kv_loads_map(16, 20, 0.64, Some(0.64), false, 100_000),
+        ),
+        (
+            "sub_high_water_0.79",
+            kv_loads_map(16, 20, 0.79, Some(0.79), false, 100_000),
+        ),
+    ] {
+        feed.publish(&loads);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        settle_tasks().await;
+        assert_eq!(
+            bucket.available_tokens(),
+            4608.0,
+            "case `{label}` must preserve slot bound"
+        );
+    }
+
+    // Tightening then losing KV telemetry must revert cleanly to the slot bound.
+    feed.publish(&kv_loads_map(16, 5, 0.98, Some(0.95), false, 100_000));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 64.0);
+
+    feed.publish(&kv_loads_map(16, 0, 0.0, None, false, 0));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 4608.0);
+}
+
+#[test]
+fn explicit_max_concurrent_requests_ignores_kv_overload() {
+    use std::time::Instant;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut config = RouterConfig {
+                max_concurrent_requests: 50,
+                disable_load_monitoring: true,
+                ..RouterConfig::default()
+            };
+            config.health_check.disable_health_check = true;
+            let ctx = AppContext::from_config(config, 30, None, None)
+                .await
+                .expect("fixed context");
+            assert!(ctx.auto_bound.is_none());
+            let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
+            let monitor = ctx.worker_monitor.as_ref().expect("worker monitor");
+
+            let workers: Vec<Arc<dyn Worker>> = (0..16)
+                .map(|i| {
+                    let w = ready_decode_worker(&format!("http://d{i}:8000"), 320);
+                    ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
+                    w
+                })
+                .collect();
+            monitor.start_event_loop();
+
+            let now = Instant::now();
+            let overload = TestKvRecord {
+                running: 5,
+                waiting: 53,
+                token_usage: 0.98,
+                active_token_usage: Some(0.95),
+                max_running_requests: 320,
+                max_total_num_tokens: 100_000,
+                is_placeholder: false,
+            };
+            for w in &workers {
+                monitor.apply_pushed_load(w, 0, &overload, now);
+            }
+            monitor.flush_pushed_for_test();
+            assert!(monitor
+                .load_snapshot()
+                .report_or_kept_for_worker(&workers[0])
+                .is_some());
+            settle_tasks().await;
+
+            assert_eq!(bucket.available_tokens(), 50.0);
+            assert_metric_line(&handle.render(), "smg_admission_inflight_limit", "50");
+            monitor.stop().await;
+        });
+    });
 }
 
 #[test]

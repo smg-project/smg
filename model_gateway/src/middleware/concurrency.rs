@@ -19,9 +19,13 @@ use axum::{
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
-use smg_worker::load::capacity::WorkerCapacity;
+use smg_worker::load::{
+    capacity::{serving_window, ServingWindow, WorkerCapacity},
+    state::LoadReceiver,
+};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
     time::error::Elapsed,
 };
 use tower::{Layer, Service};
@@ -42,20 +46,53 @@ use crate::{
     server::AppState,
 };
 
+const KV_HIGH_WATER: u16 = 800;
+const KV_TARGET: u16 = 750;
+const KV_LOW_WATER: u16 = 650;
+const KV_FLOOR_PER_WORKER: u64 = 4;
+// +20% per step: 0.65 * 1.20 = 0.78 stays below the 0.80 high-water mark.
+const KV_RECOVERY_DIVISOR: u64 = 5;
+const KV_TICK_COOLDOWN: Duration = Duration::from_millis(500);
+
 struct BoundInputs {
     window_sum: Option<u64>,
+    kv_bound: Option<u64>,
     gateways: NonZeroU32,
     spec_holds: bool,
     labeled_pools: bool,
     applied: usize,
 }
 
-/// Keeps `TokenBucket` and `smg_admission_inflight_limit` aligned with server windows.
+fn step_kv(cur: Option<u64>, (obs, active): (u16, u64), slot: u64, floor: u64) -> Option<u64> {
+    let cur = cur.map(|c| c.clamp(floor, slot));
+    let next = if obs >= KV_HIGH_WATER {
+        let raw = u128::from(active) * u128::from(KV_TARGET) / u128::from(obs);
+        let target = u64::try_from(raw).unwrap_or(u64::MAX).clamp(floor, slot);
+        cur.map_or(target, |c| if target < c { c.midpoint(target) } else { c })
+    } else if obs < KV_LOW_WATER {
+        let c = cur?;
+        c.saturating_add((c / KV_RECOVERY_DIVISOR).max(1))
+    } else {
+        cur?
+    };
+    (next < slot).then_some(next)
+}
+
+/// Keeps `TokenBucket` and `smg_admission_inflight_limit` aligned with server windows and KV load.
 pub(crate) struct AutoAdmissionBound {
     bucket: Arc<TokenBucket>,
     fallback: usize,
     state: Mutex<BoundInputs>,
     capacity: OnceLock<Arc<WorkerCapacity>>,
+    kv_task: OnceLock<JoinHandle<()>>,
+}
+
+impl Drop for AutoAdmissionBound {
+    fn drop(&mut self) {
+        if let Some(task) = self.kv_task.get() {
+            task.abort();
+        }
+    }
 }
 
 impl AutoAdmissionBound {
@@ -66,23 +103,76 @@ impl AutoAdmissionBound {
             fallback,
             state: Mutex::new(BoundInputs {
                 window_sum: None,
+                kv_bound: None,
                 gateways: NonZeroU32::MIN,
                 spec_holds,
                 labeled_pools: false,
                 applied: if spec_holds { 0 } else { fallback },
             }),
             capacity: OnceLock::new(),
+            kv_task: OnceLock::new(),
         })
     }
 
-    pub(crate) fn watch_workers(self: &Arc<Self>, registry: Arc<WorkerRegistry>) {
+    pub(crate) fn watch_workers(
+        self: &Arc<Self>,
+        registry: Arc<WorkerRegistry>,
+        loads: Option<LoadReceiver>,
+    ) {
         let weak = Arc::downgrade(self);
-        let cap = WorkerCapacity::spawn_windows(registry, move |sum| {
+        let cap = WorkerCapacity::spawn_windows(Arc::clone(&registry), move |sum| {
             if let Some(this) = weak.upgrade() {
                 this.update(|s| s.window_sum = sum);
             }
         });
-        let _ = self.capacity.set(cap);
+        if self.capacity.set(cap).is_err() {
+            return;
+        }
+        let Some(mut rx) = loads else { return };
+        let sw = serving_window(&registry, Some(&rx.borrow_and_update().clone()));
+        let (mut cool, mut idle) = (sw.is_some_and(|w| w.kv.is_some()), self.apply_kv(sw));
+        let (weak_b, weak_r) = (Arc::downgrade(self), Arc::downgrade(&registry));
+        #[expect(clippy::disallowed_methods, reason = "aborted on drop")]
+        let task = tokio::spawn(async move {
+            loop {
+                if std::mem::replace(&mut cool, true) {
+                    tokio::time::sleep(KV_TICK_COOLDOWN).await;
+                }
+                let ok = if idle {
+                    rx.has_changed().is_ok()
+                } else {
+                    rx.changed().await.is_ok()
+                };
+                let snap = ok.then(|| rx.borrow_and_update().clone());
+                match weak_b.upgrade().zip(weak_r.upgrade()) {
+                    Some((this, reg)) => {
+                        idle = this.apply_kv(serving_window(&reg, snap.as_deref()));
+                    }
+                    None => break,
+                }
+                if !ok {
+                    break;
+                }
+            }
+        });
+        let _ = self.kv_task.set(task);
+    }
+
+    fn apply_kv(&self, serving: Option<ServingWindow>) -> bool {
+        let mut idle = false;
+        self.update(|s| {
+            s.window_sum = serving.map(|w| w.window_sum).filter(|&w| w > 0);
+            s.kv_bound = serving.filter(|w| w.window_sum > 0).and_then(|w| {
+                let slot = ((u128::from(w.window_sum) * 9) / 10).max(1) as u64;
+                let floor = (u64::from(w.workers) * KV_FLOOR_PER_WORKER).clamp(1, slot);
+                w.kv.and_then(|kv| step_kv(s.kv_bound, kv, slot, floor))
+            });
+            idle = !s.spec_holds
+                && !s.labeled_pools
+                && s.kv_bound.is_some()
+                && serving.is_some_and(|w| w.kv == Some((0, 0)));
+        });
+        idle
     }
 
     pub(crate) fn set_gateways(&self, gateways: NonZeroU32) {
@@ -100,12 +190,18 @@ impl AutoAdmissionBound {
         let (old, next, sum, gateways, spec_holds, labeled_pools) = {
             let mut s = self.state.lock();
             mutate(&mut s);
+            if s.spec_holds || s.labeled_pools || s.window_sum.unwrap_or(0) == 0 {
+                s.kv_bound = None;
+            }
             let next = match s.window_sum {
                 _ if s.spec_holds => 0,
-                Some(sum) if !s.labeled_pools && sum > 0 => usize::try_from(
-                    ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
-                )
-                .unwrap_or(usize::MAX),
+                Some(sum) if !s.labeled_pools && sum > 0 => {
+                    let slot_raw = u128::from(sum) * 9 / 10;
+                    s.kv_bound = s.kv_bound.filter(|&c| c < slot_raw.max(1) as u64);
+                    let eff = s.kv_bound.map_or(slot_raw, u128::from);
+                    usize::try_from((eff / u128::from(s.gateways.get())).max(1))
+                        .unwrap_or(usize::MAX)
+                }
                 _ => self.fallback,
             };
             if next == s.applied {
