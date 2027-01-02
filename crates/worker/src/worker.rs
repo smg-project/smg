@@ -1522,7 +1522,7 @@ pub struct WorkerTypeStats {
 /// where `#[serde(default)]` on [`HealthCheckConfig`] would silently reset
 /// unspecified fields to defaults.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HealthCheckUpdate {
     pub timeout_secs: Option<u64>,
     pub check_interval_secs: Option<u64>,
@@ -1560,6 +1560,18 @@ impl HealthCheckUpdate {
                 .disable_health_check
                 .unwrap_or(existing.disable_health_check),
             drain_settle_secs: self.drain_settle_secs.unwrap_or(existing.drain_settle_secs),
+        }
+    }
+
+    /// Merge `update` over these overrides, preserving unspecified (`None`) fields.
+    pub fn merge(&self, update: &Self) -> Self {
+        Self {
+            timeout_secs: update.timeout_secs.or(self.timeout_secs),
+            check_interval_secs: update.check_interval_secs.or(self.check_interval_secs),
+            success_threshold: update.success_threshold.or(self.success_threshold),
+            failure_threshold: update.failure_threshold.or(self.failure_threshold),
+            disable_health_check: update.disable_health_check.or(self.disable_health_check),
+            drain_settle_secs: update.drain_settle_secs.or(self.drain_settle_secs),
         }
     }
 }
@@ -3023,6 +3035,32 @@ mod health_check_drain_settle_tests {
         assert_eq!(HealthCheckConfig::default(), expected);
         let from_empty: HealthCheckConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, expected);
+    }
+
+    #[test]
+    fn test_health_check_update_merge_preserves_unspecified_overrides() {
+        let existing = HealthCheckUpdate {
+            timeout_secs: Some(3),
+            check_interval_secs: Some(10),
+            disable_health_check: Some(false),
+            ..Default::default()
+        };
+        let patch = HealthCheckUpdate {
+            timeout_secs: Some(7),
+            drain_settle_secs: Some(12),
+            ..Default::default()
+        };
+        assert_eq!(
+            existing.merge(&patch),
+            HealthCheckUpdate {
+                timeout_secs: Some(7),
+                check_interval_secs: Some(10),
+                success_threshold: None,
+                failure_threshold: None,
+                disable_health_check: Some(false),
+                drain_settle_secs: Some(12),
+            }
+        );
     }
 }
 

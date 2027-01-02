@@ -1,14 +1,17 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
+use openai_protocol::worker::{
+    GrammarStart, HealthCheckUpdate, WorkerModels, WorkerSpec, WorkerStatus,
+};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    identity::basic::{merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker},
     workflow::{
-        card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
-        validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
+        card_for_worker_labels, kv_transfer_value, report_for_rank, resolve_zmq_health_config,
+        unnamed_grammar_start_warning, validate_bootstrap_port_label,
+        validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
 use tracing::{debug, info, warn};
@@ -213,10 +216,20 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
 
             let existing_health = &worker.metadata().health_config;
-            let updated_health_config = match &request.health {
-                Some(update) => update.apply_to(existing_health),
-                None => existing_health.clone(),
-            };
+            let connection_mode = *worker.connection_mode();
+            let updated_health_config = resolve_zmq_health_config(
+                match &request.health {
+                    Some(update) => update.apply_to(existing_health),
+                    None => existing_health.clone(),
+                },
+                connection_mode,
+                worker.url(),
+            );
+            let updated_health_overrides = merge_health_overrides(
+                &worker.metadata().spec.health,
+                request.health.as_ref(),
+                connection_mode,
+            );
 
             let updated_api_key = request
                 .api_key
@@ -237,6 +250,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 .labels(updated_labels)
                 .models(models)
                 .discovered_labels(discovered_labels)
+                .health(updated_health_overrides)
                 .health_config(updated_health_config.clone())
                 .priority(updated_priority)
                 .cost(updated_cost)
@@ -363,6 +377,21 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
     }
+}
+
+fn merge_health_overrides(
+    existing: &HealthCheckUpdate,
+    update: Option<&HealthCheckUpdate>,
+    connection_mode: ConnectionMode,
+) -> HealthCheckUpdate {
+    let mut merged = match update {
+        Some(update) => existing.merge(update),
+        None => existing.clone(),
+    };
+    if connection_mode == ConnectionMode::Zmq && merged.disable_health_check == Some(true) {
+        merged.disable_health_check = existing.disable_health_check.filter(|disabled| !disabled);
+    }
+    merged
 }
 
 fn models_for_labels(

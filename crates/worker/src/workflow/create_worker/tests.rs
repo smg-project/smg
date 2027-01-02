@@ -7,7 +7,7 @@ use crate::{
     jobs::WorkerJobAsker,
     settings::{RegistrationSettings, RetryConfig},
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
-    worker::{OverloadUpdate, ProviderType, ResilienceUpdate, WorkerModels},
+    worker::{HealthCheckUpdate, OverloadUpdate, ProviderType, ResilienceUpdate, WorkerModels},
     workflow::{
         dp_info_from_labels,
         host::testing::{registration_settings, ProbingHost},
@@ -830,10 +830,83 @@ fn zmq_workers_keep_health_checks_enabled() {
     );
 
     assert!(
-        resolve_zmq_health_config(disabled, ConnectionMode::Http, "http://w:1")
+        resolve_zmq_health_config(disabled.clone(), ConnectionMode::Http, "http://w:1")
             .disable_health_check,
-        "other transports keep the operator's choice"
+        "HTTP transport keeps the operator's choice"
     );
+    assert!(
+        resolve_zmq_health_config(disabled, ConnectionMode::Grpc, "grpc://w:1")
+            .disable_health_check,
+        "gRPC transport keeps the operator's choice"
+    );
+}
+
+#[tokio::test]
+async fn create_local_worker_scrubs_ignored_zmq_disable_health_check_from_spec() {
+    for (url, mode, runtime, requested_disable, expected_spec_disable, expected_runtime_disable) in [
+        (
+            "ipc:///tmp/smg-zmq/spec-scrub-true.ipc",
+            ConnectionMode::Zmq,
+            RuntimeType::TokenSpeed,
+            Some(true),
+            None,
+            false,
+        ),
+        (
+            "ipc:///tmp/smg-zmq/spec-scrub-false.ipc",
+            ConnectionMode::Zmq,
+            RuntimeType::TokenSpeed,
+            Some(false),
+            Some(false),
+            false,
+        ),
+        (
+            "http://spec-scrub-http:8000",
+            ConnectionMode::Http,
+            RuntimeType::Sglang,
+            Some(true),
+            Some(true),
+            true,
+        ),
+        (
+            "grpc://spec-scrub-grpc:50051",
+            ConnectionMode::Grpc,
+            RuntimeType::Sglang,
+            Some(true),
+            Some(true),
+            true,
+        ),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = runtime;
+        spec.models = WorkerModels::Single(Box::new(ModelCard::new("m")));
+        spec.health = HealthCheckUpdate {
+            timeout_secs: Some(7),
+            disable_health_check: requested_disable,
+            ..Default::default()
+        };
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            local_data(spec, mode, ordinary_host()),
+        );
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let workers = ctx.data.actual_workers.as_ref().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(
+            workers[0].metadata().spec.health.disable_health_check,
+            expected_spec_disable,
+            "{mode:?} requested={requested_disable:?}: spec.health.disable_health_check"
+        );
+        assert_eq!(workers[0].metadata().spec.health.timeout_secs, Some(7));
+        assert_eq!(
+            workers[0].metadata().health_config.disable_health_check,
+            expected_runtime_disable,
+            "{mode:?} requested={requested_disable:?}: runtime health_config.disable_health_check"
+        );
+    }
 }
 
 #[test]
