@@ -2658,6 +2658,7 @@ pub(crate) enum Retirement {
     PartnerSilent,
     Silent,
     HandoffSilent,
+    HandoffCapped(Charges),
 }
 
 impl Retirement {
@@ -2667,16 +2668,20 @@ impl Retirement {
             Self::PartnerSilent => "its partner fell silent",
             Self::Silent => "its silence bound passed",
             Self::HandoffSilent => "its first-token bound passed during the handoff",
+            Self::HandoffCapped(_) => "its stepping reprieve cap passed during the handoff",
         }
     }
 
     fn defer_abort(&self) -> bool {
-        matches!(self, Self::PartnerSilent | Self::HandoffSilent)
+        matches!(
+            self,
+            Self::PartnerSilent | Self::HandoffSilent | Self::HandoffCapped(_)
+        )
     }
 
     fn charges(&self) -> Option<&Charges> {
         match self {
-            Self::PartnerFailed(charges) => Some(charges),
+            Self::PartnerFailed(charges) | Self::HandoffCapped(charges) => Some(charges),
             Self::PartnerSilent | Self::Silent | Self::HandoffSilent => None,
         }
     }

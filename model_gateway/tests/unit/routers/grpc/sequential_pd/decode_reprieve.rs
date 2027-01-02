@@ -22,7 +22,7 @@ use crate::routers::{
         backend_client::BasicWorkerBuilder,
         common::stages::request_execution::tests::{bears_untold_end, failure, never_answers},
         proto_wrapper::FanoutStream,
-        regular::streaming::tests::eof::{chunk, gated_stream},
+        regular::streaming::tests::eof::{chunk, complete, gated_stream, staged_stream},
     },
 };
 
@@ -61,6 +61,7 @@ fn push_step(
     let record = common::EngineLoad {
         running_requests: 160,
         waiting_requests: 32,
+        dp_rank_count: Some(1),
         engine_silence_ms: silence_ms,
         engine_reports_steps: Some(reports_steps),
         ..Default::default()
@@ -139,7 +140,7 @@ async fn busy_stepping_decode_worker_reprieves_dispatch_past_three_seconds() {
     let monitor = monitor_for(&decode);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let stepping = async {
         loop {
             push_step(&monitor, &decode, Some(37), true);
@@ -148,12 +149,13 @@ async fn busy_stepping_decode_worker_reprieves_dispatch_past_three_seconds() {
     };
     let result = tokio::select! {
         res = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             ok_after(Duration::from_millis(4_500)),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-busy-stepping-dispatch".to_string(),
             256,
+            Charges::default(),
         ) => res,
         () = stepping => unreachable!(),
     };
@@ -184,7 +186,7 @@ async fn busy_stepping_decode_worker_reprieves_first_response_past_three_seconds
     let mut stream = raw_stream.tracked_decode_side(Arc::clone(&decode), None);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let mut gate_tx = Some(gate_tx);
     let stepping = async {
         for tick in 0..10 {
@@ -201,7 +203,7 @@ async fn busy_stepping_decode_worker_reprieves_first_response_past_three_seconds
     let result = tokio::select! {
         res = first_decode_response_within(
             &mut stream,
-            Some(bound),
+            Some(&mut bound),
             Some(&decode),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-busy-stepping-first-response",
@@ -218,36 +220,51 @@ async fn busy_stepping_decode_worker_reprieves_first_response_past_three_seconds
     server.abort();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn busy_decode_worker_streaming_tokens_on_this_gateway_is_reprieved() {
+    let mut gates = Vec::new();
+    let mut stages = Vec::new();
+    for _ in 0..12 {
+        let (tx, rx) = oneshot::channel();
+        gates.push(tx);
+        stages.push((Some(rx), vec![chunk(0, "tok")]));
+    }
+    let (raw_stream, server) = staged_stream(stages, "0").await;
+
+    tokio::time::pause();
     let workers = vllm_pd_pair(1);
     let prefill = Arc::clone(workers.prefill_worker().unwrap());
     let decode = Arc::clone(workers.decode_worker().unwrap());
+    let mut token_stream = raw_stream.tracked(Arc::clone(&decode), 0, true);
 
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let tokens = async {
-        loop {
-            decode.runtime_state().unwrap().note_token_progress();
+        for tx in gates {
+            let _ = tx.send(());
+            let _ = token_stream.next().await;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        std::future::pending::<()>().await;
     };
     let result = tokio::select! {
         res = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             ok_after(Duration::from_millis(4_500)),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-busy-tokens-dispatch".to_string(),
             256,
+            Charges::default(),
         ) => res,
         () = tokens => unreachable!(),
     };
     assert!(
         result.is_ok(),
-        "token progress must reprieve past 3 s: {:?}",
+        "genuine token output must reprieve past 3 s: {:?}",
         result.as_ref().err()
     );
     assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+    server.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -263,7 +280,7 @@ async fn wedged_or_non_stepping_decode_worker_fails_at_bound_and_charges_breaker
         let monitor = monitor_for(&decode);
 
         let started = tokio::time::Instant::now();
-        let bound = bound_now(&prefill);
+        let mut bound = bound_now(&prefill);
         let reports = async {
             loop {
                 push_step(&monitor, &decode, silence_ms, reports_steps);
@@ -272,12 +289,13 @@ async fn wedged_or_non_stepping_decode_worker_fails_at_bound_and_charges_breaker
         };
         let status = tokio::select! {
             res = dispatch_decode_within(
-                Some(bound),
+                Some(&mut bound),
                 never_answers(),
                 Some(Arc::clone(&decode)),
                 metrics_labels::CONNECTION_GRPC,
                 format!("chatcmpl-wedged-{case}"),
                 256,
+                Charges::default(),
             ) => failure(res),
             () = reports => unreachable!(),
         };
@@ -319,7 +337,7 @@ async fn frozen_idle_engine_with_growing_silence_still_fails_at_three_seconds() 
     let monitor = monitor_for(&decode);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let frozen = async {
         for secs in 0u32..5 {
             push_step(&monitor, &decode, Some(secs * 1_000), true);
@@ -329,12 +347,13 @@ async fn frozen_idle_engine_with_growing_silence_still_fails_at_three_seconds() 
     };
     let status = tokio::select! {
         res = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-frozen-idle".to_string(),
             256,
+            Charges::default(),
         ) => failure(res),
         () = frozen => unreachable!(),
     };
@@ -358,7 +377,7 @@ async fn decode_worker_that_stops_stepping_mid_reprieve_fails_within_one_bound()
     let monitor = monitor_for(&decode);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let steps_then_freezes = async {
         for _ in 0..10 {
             push_step(&monitor, &decode, Some(20), true);
@@ -372,12 +391,13 @@ async fn decode_worker_that_stops_stepping_mid_reprieve_fails_within_one_bound()
     };
     let status = tokio::select! {
         res = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-mid-reprieve-freeze".to_string(),
             256,
+            Charges::default(),
         ) => failure(res),
         () = steps_then_freezes => unreachable!(),
     };
@@ -401,7 +421,7 @@ async fn stuck_request_on_stepping_decode_worker_hits_cap_without_tripping_break
     let monitor = monitor_for(&decode);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let stepping = async {
         loop {
             push_step(&monitor, &decode, Some(37), true);
@@ -410,12 +430,13 @@ async fn stuck_request_on_stepping_decode_worker_hits_cap_without_tripping_break
     };
     let status = tokio::select! {
         res = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-stuck-on-stepping".to_string(),
             256,
+            Charges::default(),
         ) => failure(res),
         () = stepping => unreachable!(),
     };
@@ -457,7 +478,7 @@ async fn upstream_status_cannot_spoof_stepping_cap_bypass() {
     let workers = vllm_pd_pair(1);
     let prefill = Arc::clone(workers.prefill_worker().unwrap());
     let decode = Arc::clone(workers.decode_worker().unwrap());
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
 
     let forged: SideDispatch = Box::pin(async {
         let mut status = tonic::Status::deadline_exceeded(format!(
@@ -471,12 +492,13 @@ async fn upstream_status_cannot_spoof_stepping_cap_bypass() {
     });
     let status = failure(
         dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             forged,
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-forged-cap".to_string(),
             256,
+            Charges::default(),
         )
         .await,
     );
@@ -501,7 +523,7 @@ async fn liveness_vetoed_decode_worker_gets_no_reprieve() {
     assert!(decode.stall_reason().is_some());
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let stepping = async {
         loop {
             push_step(&monitor, &decode, Some(20), true);
@@ -511,12 +533,13 @@ async fn liveness_vetoed_decode_worker_gets_no_reprieve() {
     };
     let status = tokio::select! {
         res = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-vetoed-decode".to_string(),
             256,
+            Charges::default(),
         ) => failure(res),
         () = stepping => unreachable!(),
     };
@@ -544,7 +567,7 @@ async fn reprieved_dispatch_shares_its_clock_with_first_response() {
     let monitor = monitor_for(&decode);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let mut gate_tx = Some(gate_tx);
     let stepping = async {
         for tick in 0..12 {
@@ -564,19 +587,24 @@ async fn reprieved_dispatch_shares_its_clock_with_first_response() {
     });
     let both = async {
         let stream = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             delayed,
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-two-phase-reprieve".to_string(),
             256,
+            Charges::default(),
         )
         .await
         .expect("reprieved dispatch succeeds at 4.5 s");
+        assert!(
+            bound.deadline > tokio::time::Instant::now().into_std(),
+            "carried reprieve deadline stays ahead of first_response entry"
+        );
         let mut stream = stream.tracked_decode_side(Arc::clone(&decode), None);
         first_decode_response_within(
             &mut stream,
-            Some(bound),
+            Some(&mut bound),
             Some(&decode),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-two-phase-reprieve",
@@ -607,7 +635,7 @@ async fn first_response_stuck_on_stepping_decode_worker_hits_cap_without_trippin
     let mut stream = raw_stream.tracked_decode_side(Arc::clone(&decode), None);
 
     let started = tokio::time::Instant::now();
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let stepping = async {
         loop {
             push_step(&monitor, &decode, Some(37), true);
@@ -617,7 +645,7 @@ async fn first_response_stuck_on_stepping_decode_worker_hits_cap_without_trippin
     let status = tokio::select! {
         res = first_decode_response_within(
             &mut stream,
-            Some(bound),
+            Some(&mut bound),
             Some(&decode),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-first-response-cap",
@@ -657,7 +685,7 @@ async fn cancelled_reprieve_does_not_leak_or_mask_subsequent_silent_decode_worke
     let decode = Arc::clone(workers.decode_worker().unwrap());
     let monitor = monitor_for(&decode);
 
-    let bound = bound_now(&prefill);
+    let mut bound = bound_now(&prefill);
     let cancel_after_reprieve = async {
         for _ in 0..9 {
             push_step(&monitor, &decode, Some(37), true);
@@ -666,12 +694,13 @@ async fn cancelled_reprieve_does_not_leak_or_mask_subsequent_silent_decode_worke
     };
     tokio::select! {
         _ = dispatch_decode_within(
-            Some(bound),
+            Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-cancel-mid-reprieve".to_string(),
             256,
+            Charges::default(),
         ) => panic!("must stay pending until cancelled at 4.5 s"),
         () = cancel_after_reprieve => {}
     }
@@ -679,15 +708,16 @@ async fn cancelled_reprieve_does_not_leak_or_mask_subsequent_silent_decode_worke
 
     // Worker stops stepping; a new request must still fail at the 3 s bound and trip the breaker.
     let started = tokio::time::Instant::now();
-    let next_bound = bound_now(&prefill);
+    let mut next_bound = bound_now(&prefill);
     let status = failure(
         dispatch_decode_within(
-            Some(next_bound),
+            Some(&mut next_bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-after-cancel-silent".to_string(),
             256,
+            Charges::default(),
         )
         .await,
     );
@@ -704,4 +734,616 @@ async fn cancelled_reprieve_does_not_leak_or_mask_subsequent_silent_decode_worke
     );
     assert_decode_silent_504(&response);
     assert_eq!(decode.circuit_breaker_state(), CircuitState::Open);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stuck_request_with_zero_running_requests_fails_at_bound_and_opens_breaker() {
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let monitor = monitor_for(&decode);
+
+    let started = tokio::time::Instant::now();
+    let mut bound = bound_now(&prefill);
+    let idle_steps = async {
+        loop {
+            let record = common::EngineLoad {
+                running_requests: 0,
+                waiting_requests: 1,
+                dp_rank_count: Some(1),
+                engine_silence_ms: Some(37),
+                engine_reports_steps: Some(true),
+                ..Default::default()
+            };
+            monitor.apply_pushed_load(&decode, 0, &record, tokio::time::Instant::now().into_std());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut bound),
+            never_answers(),
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-zero-running-stuck".to_string(),
+            256,
+            Charges::default(),
+        ) => failure(res),
+        () = idle_steps => unreachable!(),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+        "running_requests=0 with waiting_requests=1 must fail at 3 s bound: {elapsed:?}"
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(decode.circuit_breaker_state(), CircuitState::Open);
+}
+
+#[tokio::test(start_paused = true)]
+async fn capped_silence_status_reports_actual_wait_and_initial_bound() {
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let monitor = monitor_for(&decode);
+
+    let mut bound = bound_now(&prefill);
+    let stepping = async {
+        loop {
+            push_step(&monitor, &decode, Some(37), true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut bound),
+            never_answers(),
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-capped-message".to_string(),
+            256,
+            Charges::default(),
+        ) => failure(res),
+        () = stepping => unreachable!(),
+    };
+    assert!(is_decode_side_silence(&status), "{status:?}");
+    assert!(
+        status.message().contains("30.0s") && status.message().contains("bound 3.0s"),
+        "capped message must report actual wait and bound, got: {}",
+        status.message()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_and_out_of_order_load_records_respect_age_and_monotonic_step_stamp() {
+    let workers = vllm_pd_pair(1);
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let monitor = monitor_for(&decode);
+    let bound = Duration::from_secs(3);
+
+    let fresh = common::EngineLoad {
+        running_requests: 160,
+        waiting_requests: 32,
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        engine_silence_ms: Some(37),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&decode, 0, &fresh, tokio::time::Instant::now().into_std());
+    assert!(matches!(
+        liveness::decode_side_reprieve(&decode, bound, bound),
+        liveness::DecodeSideReprieve::WithinBound(_)
+    ));
+
+    let older = common::EngineLoad {
+        age_ms: 2_980,
+        engine_silence_ms: Some(2_980),
+        ..fresh.clone()
+    };
+    monitor.apply_pushed_load(&decode, 0, &older, tokio::time::Instant::now().into_std());
+    assert!(
+        matches!(
+            liveness::decode_side_reprieve(&decode, bound, bound),
+            liveness::DecodeSideReprieve::WithinBound(left) if left > Duration::from_secs(2)
+        ),
+        "older late-processed record must not move step stamp backwards"
+    );
+
+    let workers2 = vllm_pd_pair(1);
+    let stale_decode = Arc::clone(workers2.decode_worker().unwrap());
+    let stale_monitor = monitor_for(&stale_decode);
+    let aged = common::EngineLoad {
+        running_requests: 160,
+        waiting_requests: 32,
+        dp_rank_count: Some(1),
+        age_ms: 2_985,
+        engine_silence_ms: Some(37),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+    stale_monitor.apply_pushed_load(
+        &stale_decode,
+        0,
+        &aged,
+        tokio::time::Instant::now().into_std(),
+    );
+    assert_eq!(
+        liveness::decode_side_reprieve(&stale_decode, bound, bound),
+        liveness::DecodeSideReprieve::Silent,
+        "late record age plus one-way margin past window must yield Silent"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn frozen_pinned_dp_rank_beside_stepping_sibling_fails_at_bound_and_opens_breaker() {
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://prefill:30000")
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector(NIXL_CONNECTOR)
+            .build(),
+    );
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode:30001")
+            .dp_config(0, 2)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let workers = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&prefill),
+        decode: Arc::clone(&rank0).into(),
+        runtime_type: RuntimeType::Vllm,
+    };
+    let monitor = monitor_for(&rank0);
+
+    let started = tokio::time::Instant::now();
+    let mut bound = bound_now(&prefill);
+    let frozen_rank0 = async {
+        for secs in 0u32..6 {
+            let record = common::EngineLoad {
+                running_requests: 10,
+                waiting_requests: 1,
+                dp_rank_count: Some(2),
+                dp_rank_mask: Some(0b11),
+                age_ms: secs * 1_000,
+                engine_silence_ms: Some(37),
+                engine_reports_steps: Some(true),
+                ..Default::default()
+            };
+            monitor.apply_pushed_load(&rank0, 0, &record, tokio::time::Instant::now().into_std());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut bound),
+            never_answers(),
+            Some(Arc::clone(&rank0)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-frozen-dp-rank".to_string(),
+            256,
+            Charges::default(),
+        ) => failure(res),
+        () = frozen_rank0 => unreachable!(),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+        "frozen pinned DP rank beside stepping sibling must fail at 3 s: {elapsed:?}"
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(rank0.circuit_breaker_state(), CircuitState::Open);
+}
+
+#[tokio::test]
+async fn synthesized_abort_completions_do_not_reprieve_concurrent_decode_wait() {
+    let mut gates = Vec::new();
+    let mut stages = Vec::new();
+    for _ in 0..8 {
+        let (tx, rx) = oneshot::channel();
+        gates.push(tx);
+        stages.push((Some(rx), vec![complete(0, "abort")]));
+    }
+    let (raw_stream, server) = staged_stream(stages, "0").await;
+
+    tokio::time::pause();
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let mut abort_stream = raw_stream.tracked(Arc::clone(&decode), 0, true);
+
+    let started = tokio::time::Instant::now();
+    let mut bound = bound_now(&prefill);
+    let aborts = async {
+        for tx in gates {
+            let _ = tx.send(());
+            let _ = abort_stream.next().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut bound),
+            never_answers(),
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-abort-not-output".to_string(),
+            256,
+            Charges::default(),
+        ) => failure(res),
+        () = aborts => unreachable!(),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+        "synthesized abort completions must not reprieve decode past 3 s: {elapsed:?}"
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(decode.circuit_breaker_state(), CircuitState::Open);
+    server.abort();
+}
+
+#[tokio::test]
+async fn late_poll_dispatch_extension_carries_into_first_response_wait() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let (raw_stream, server) = gated_stream(vec![], gate_rx, vec![chunk(0, "ok")], "0").await;
+
+    let workers = vllm_pd_pair(1);
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let now = Instant::now();
+    let mut bound = DecodeBound {
+        dispatched: now - Duration::from_secs(5),
+        deadline: now - Duration::from_secs(2),
+        bound: Duration::from_secs(3),
+        capped: false,
+    };
+    let delayed: SideDispatch = Box::pin(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(raw_stream)
+    });
+    let (first, ()) = tokio::join!(
+        async {
+            let stream = dispatch_decode_within(
+                Some(&mut bound),
+                delayed,
+                Some(Arc::clone(&decode)),
+                metrics_labels::CONNECTION_GRPC,
+                "chatcmpl-late-poll-carry".to_string(),
+                256,
+                Charges::default(),
+            )
+            .await
+            .expect("late-polled dispatch must get void_round extension");
+            let mut stream = stream.tracked_decode_side(Arc::clone(&decode), None);
+            first_decode_response_within(
+                &mut stream,
+                Some(&mut bound),
+                Some(&decode),
+                metrics_labels::CONNECTION_GRPC,
+                "chatcmpl-late-poll-carry",
+                256,
+            )
+            .await
+            .expect("first response within carried late-poll extension must succeed")
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = gate_tx.send(());
+        },
+    );
+    assert_eq!(first, FirstItem::Response);
+    assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_dispatch_failure_after_stepping_cap_still_charges_breaker() {
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let monitor = monitor_for(&decode);
+    let ledger = AttemptLedger::default();
+    let (dispatch_tx, dispatch_rx) = oneshot::channel::<StreamResult>();
+    let held: SideDispatch =
+        Box::pin(async move { dispatch_rx.await.expect("test sends late dispatch failure") });
+
+    let mut bound = bound_now(&prefill);
+    let stepping = async {
+        loop {
+            push_step(&monitor, &decode, Some(37), true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut bound),
+            held,
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-late-internal-after-cap".to_string(),
+            256,
+            ledger.charges().clone(),
+        ) => failure(res),
+        () = stepping => unreachable!(),
+    };
+    let response =
+        sequential_decode_failure(&status, &workers, &ledger, metrics_labels::CONNECTION_GRPC);
+    assert_decode_silent_504(&response);
+    assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+
+    assert!(
+        dispatch_tx
+            .send(Err(tonic::Status::internal("kv pull failed")))
+            .is_ok(),
+        "retired dispatch task is awaiting result"
+    );
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        decode.circuit_breaker_state(),
+        CircuitState::Open,
+        "real late INTERNAL failure after stepping cap must charge the breaker"
+    );
+}
+
+#[tokio::test]
+async fn reprieved_dispatch_at_25s_and_held_first_response_cap_at_30s_total() {
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    let (raw_stream, server) = gated_stream(vec![], gate_rx, vec![chunk(0, "late")], "0").await;
+
+    tokio::time::pause();
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let monitor = monitor_for(&decode);
+
+    let started = tokio::time::Instant::now();
+    let mut bound = bound_now(&prefill);
+    let stepping = async {
+        loop {
+            push_step(&monitor, &decode, Some(37), true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let delayed: SideDispatch = Box::pin(async move {
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        Ok(raw_stream)
+    });
+    let both = async {
+        let stream = dispatch_decode_within(
+            Some(&mut bound),
+            delayed,
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-shared-cap".to_string(),
+            256,
+            Charges::default(),
+        )
+        .await
+        .expect("reprieved dispatch succeeds at 25 s");
+        let mut stream = stream.tracked_decode_side(Arc::clone(&decode), None);
+        first_decode_response_within(
+            &mut stream,
+            Some(&mut bound),
+            Some(&decode),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-shared-cap",
+            256,
+        )
+        .await
+    };
+    let status = tokio::select! {
+        res = both => res.expect_err("held first response must cap at 30 s total"),
+        () = stepping => unreachable!(),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(31),
+        "dispatch (25 s) plus held first_response must share the 30 s cap, got {elapsed:?}"
+    );
+    assert!(is_decode_side_silence(&status), "{status:?}");
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn engine_stalled_flag_alone_blocks_reprieve_even_with_fresh_progress() {
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms());
+    decode.runtime_state().unwrap().note_engine_stall(true);
+    assert_eq!(decode.stall_reason(), None);
+
+    let started = tokio::time::Instant::now();
+    let mut bound = bound_now(&prefill);
+    let status = failure(
+        dispatch_decode_within(
+            Some(&mut bound),
+            never_answers(),
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-engine-stalled-alone".to_string(),
+            256,
+            Charges::default(),
+        )
+        .await,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+        "engine_stalled alone must block reprieve at 3 s bound: {elapsed:?}"
+    );
+    assert!(is_decode_side_silence(&status), "{status:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn production_one_second_stepping_cadence_reprieves_past_five_seconds() {
+    let workers = vllm_pd_pair(1);
+    let prefill = Arc::clone(workers.prefill_worker().unwrap());
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    let monitor = monitor_for(&decode);
+
+    let mut bound = bound_now(&prefill);
+    let stepping = async {
+        loop {
+            push_step(&monitor, &decode, Some(37), true);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let result = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut bound),
+            ok_after(Duration::from_millis(6_500)),
+            Some(Arc::clone(&decode)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-1s-cadence".to_string(),
+            256,
+            Charges::default(),
+        ) => res,
+        () = stepping => unreachable!(),
+    };
+    assert!(
+        result.is_ok(),
+        "1 s production stepping heartbeat cadence must reprieve past 5 s: {:?}",
+        result.as_ref().err()
+    );
+    assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stepping_pinned_dp_rank_reprieves_while_unpinned_multi_rank_falls_back() {
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://prefill:30000")
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector(NIXL_CONNECTOR)
+            .build(),
+    );
+    let pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode:30001")
+            .dp_config(0, 2)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let pinned_monitor = monitor_for(&pinned);
+    let mut pinned_bound = bound_now(&prefill);
+    let pinned_steps = async {
+        loop {
+            let record = common::EngineLoad {
+                running_requests: 10,
+                waiting_requests: 1,
+                dp_rank_count: Some(2),
+                dp_rank_mask: Some(0b11),
+                age_ms: 20,
+                engine_silence_ms: Some(37),
+                engine_reports_steps: Some(true),
+                ..Default::default()
+            };
+            pinned_monitor.apply_pushed_load(
+                &pinned,
+                0,
+                &record,
+                tokio::time::Instant::now().into_std(),
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let ok = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut pinned_bound),
+            ok_after(Duration::from_millis(4_500)),
+            Some(Arc::clone(&pinned)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-pinned-stepping".to_string(),
+            256,
+            Charges::default(),
+        ) => res,
+        () = pinned_steps => unreachable!(),
+    };
+    assert!(ok.is_ok(), "stepping pinned DP rank must reprieve");
+
+    let unpinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode-multi:30002")
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let unpinned_monitor = monitor_for(&unpinned);
+    let started = tokio::time::Instant::now();
+    let mut unpinned_bound = bound_now(&prefill);
+    let unpinned_steps = async {
+        loop {
+            let record = common::EngineLoad {
+                running_requests: 10,
+                waiting_requests: 1,
+                dp_rank_count: Some(2),
+                dp_rank_mask: Some(0b11),
+                age_ms: 20,
+                engine_silence_ms: Some(37),
+                engine_reports_steps: Some(true),
+                ..Default::default()
+            };
+            unpinned_monitor.apply_pushed_load(
+                &unpinned,
+                1,
+                &record,
+                tokio::time::Instant::now().into_std(),
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
+            Some(&mut unpinned_bound),
+            never_answers(),
+            Some(Arc::clone(&unpinned)),
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-unpinned-multi".to_string(),
+            256,
+            Charges::default(),
+        ) => failure(res),
+        () = unpinned_steps => unreachable!(),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+        "unpinned multi-rank worker must not trust step records without rank pin: {elapsed:?}"
+    );
+    assert!(is_decode_side_silence(&status));
 }

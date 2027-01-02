@@ -1214,6 +1214,13 @@ impl TrackedStream {
                     }
                     None => liveness::on_token_progress_at(&self.worker, now_ms),
                 }
+                if response.is_output() {
+                    if let Some(activity) = &self.activity {
+                        activity.note_decode_output_at(now_ms);
+                    } else if let Some(activity) = self.worker.engine_activity() {
+                        activity.note_decode_output_at(now_ms);
+                    }
+                }
                 if std::mem::take(&mut self.samples_success) {
                     self.worker.record_outcome(200);
                 }

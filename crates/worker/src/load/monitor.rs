@@ -1653,6 +1653,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // A partial push keeps omitted telemetry from the last report that
         // supplied it. The push always replaces the full list of named values.
         let mut fresh = record.snapshot();
+        let running = fresh.num_running_reqs;
         fresh.dp_rank = dp_rank;
         fresh.sampled_at = Some(sampled_at);
         if !alone {
@@ -1754,6 +1755,16 @@ impl<G: Generation> WorkerMonitor<G> {
             record.reports_every_step(),
             record.prefill_pending(),
         );
+        let local = (worker.dp_rank().is_some() || advertised == Some(1))
+            && advertised.is_some_and(|w| w > 0)
+            && running > 0;
+        if let (true, true, Some(s)) = (local, record.reports_every_step(), record.engine_silence())
+        {
+            let ms =
+                u64::try_from(age.max(s).saturating_add(margin).as_millis()).unwrap_or(u64::MAX);
+            let at = liveness::ms_at(base).saturating_sub(ms);
+            liveness::on_step_report(worker, runtime.as_deref(), at);
+        }
         // A record feeds the DP-rank token cache nothing: its one reader is the HTTP pair router's
         // rank pick, and an HTTP worker pushes no records.
         if !file.queued {

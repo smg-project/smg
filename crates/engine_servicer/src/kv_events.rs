@@ -905,6 +905,12 @@ impl RankClock {
         heartbeat_backoff: Duration,
     ) -> bool {
         let changed = self.changed_since_sent(record, sampled_at);
+        let stepped = record.engine_reports_steps == Some(true)
+            && record.running_requests > 0
+            && sampled_at.is_some_and(|at| Some(at) != self.last_sampled_at);
+        if stepped {
+            self.idle_heartbeats = 0;
+        }
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
@@ -912,7 +918,7 @@ impl RankClock {
         if !changed && silent_for < due_after {
             return false;
         }
-        self.idle_heartbeats = if changed {
+        self.idle_heartbeats = if changed || stepped {
             0
         } else {
             self.idle_heartbeats.saturating_add(1)

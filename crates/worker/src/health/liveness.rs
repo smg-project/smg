@@ -367,7 +367,6 @@ fn decode_side_bound_with(
 
 /// Standing of a sequential decode side past its bound (see [`decode_side_reprieve`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum DecodeSideReprieve {
     WithinBound(Duration),
     Capped,
@@ -380,19 +379,19 @@ pub fn decode_side_reprieve(
     bound: Duration,
     waited: Duration,
 ) -> DecodeSideReprieve {
-    let (w, st, act) = (thresholds().1, worker.status(), worker.engine_activity());
-    let window = bound.min(if w.is_zero() { bound } else { w });
-    let silent = act.as_deref().and_then(EngineActivity::decode_activity_ago);
-    let stalled = matches!(st, WorkerStatus::NotReady | WorkerStatus::Failed)
-        || worker.stall_reason().is_some()
+    let (w, act) = (thresholds().1, worker.engine_activity());
+    let win = bound.min(if w.is_zero() { bound } else { w });
+    let bad = matches!(
+        worker.status(),
+        WorkerStatus::NotReady | WorkerStatus::Failed
+    ) || worker.stall_reason().is_some()
         || worker.runtime_state().is_some_and(|r| r.engine_stalled());
-    let Some(left) = (!stalled).then(|| reprieve(silent, window)).flatten() else {
-        return DecodeSideReprieve::Silent;
-    };
     let cap = bound.saturating_mul(10).min(bound.max(WEDGE_BOUND_CAP));
-    match cap.saturating_sub(waited) {
-        Duration::ZERO => DecodeSideReprieve::Capped,
-        rem => DecodeSideReprieve::WithinBound(left.min(rem)),
+    let ago = act.as_deref().and_then(EngineActivity::decode_activity_ago);
+    match (!bad && cap > bound).then(|| reprieve(ago, win)).flatten() {
+        None => DecodeSideReprieve::Silent,
+        Some(_) if waited >= cap => DecodeSideReprieve::Capped,
+        Some(left) => DecodeSideReprieve::WithinBound(left.min(cap.saturating_sub(waited))),
     }
 }
 
@@ -1219,6 +1218,15 @@ pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
     }
 }
 
+pub(crate) fn on_step_report(w: &Arc<dyn Worker>, st: Option<&WorkerRuntime>, at: u64) {
+    let _lock = st.map(WorkerRuntime::liveness_lock);
+    if let Some(a) = w.engine_activity().filter(|_| !is_superseded(w)) {
+        if st.is_none_or(|s| Arc::ptr_eq(&a, &s.engine_activity())) {
+            a.note_step_at(at);
+        }
+    }
+}
+
 pub(crate) fn on_load_report(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
@@ -1307,12 +1315,6 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    if let (Silence::Reported(Some(s)), true, Some(a)) =
-        (engine_silence, engine_reports_steps, &activity)
-    {
-        let at = now_ms().saturating_sub(u64::try_from(s.as_millis()).unwrap_or(u64::MAX));
-        a.last_step_ms.store(at, Ordering::Relaxed);
-    }
     if pushed {
         if let Some(state) = state {
             state.note_pushed_load_report();
@@ -6218,6 +6220,32 @@ mod tests {
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
     }
 
+    fn on_step_report_with(
+        worker: &Arc<dyn Worker>,
+        waiting: i64,
+        running: i32,
+        engine_silence: Option<Duration>,
+        engine_reports_steps: bool,
+        wedge: Duration,
+    ) {
+        let state = worker.runtime_state();
+        on_load_report_on(
+            worker,
+            state.as_deref(),
+            waiting,
+            Silence::Reported(engine_silence),
+            engine_reports_steps,
+            None,
+            wedge,
+        );
+        if running > 0 && engine_reports_steps {
+            if let Some(s) = engine_silence {
+                let ms = u64::try_from(s.as_millis()).unwrap_or(u64::MAX);
+                on_step_report(worker, state.as_deref(), now_ms().saturating_sub(ms));
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn decode_side_reprieve_grants_bounded_reprieves_when_stepping_and_caps_at_ten_bounds() {
         let w = worker();
@@ -6230,14 +6258,21 @@ mod tests {
             "fresh worker without steps or tokens gets no reprieve"
         );
 
-        on_load_report_with(&w, 10, Some(Duration::from_millis(40)), false, None, bound);
+        on_step_report_with(&w, 10, 4, Some(Duration::from_millis(40)), false, bound);
         assert_eq!(
             decode_side_reprieve(&w, bound, bound),
             DecodeSideReprieve::Silent,
             "reports_steps=false must not grant a step reprieve"
         );
 
-        on_load_report_with(&w, 10, Some(Duration::from_millis(40)), true, None, bound);
+        on_step_report_with(&w, 10, 0, Some(Duration::from_millis(40)), true, bound);
+        assert_eq!(
+            decode_side_reprieve(&w, bound, bound),
+            DecodeSideReprieve::Silent,
+            "running=0 must not grant a step reprieve"
+        );
+
+        on_step_report_with(&w, 10, 4, Some(Duration::from_millis(40)), true, bound);
         assert_eq!(
             decode_side_reprieve(&w, bound, bound),
             DecodeSideReprieve::WithinBound(Duration::from_millis(2_960)),
@@ -6277,11 +6312,20 @@ mod tests {
         let token_worker = worker();
         token_worker.set_status(WorkerStatus::Ready);
         on_token_progress(&token_worker);
+        assert_eq!(
+            decode_side_reprieve(&token_worker, bound, bound),
+            DecodeSideReprieve::Silent,
+            "generic contact alone must not grant decode reprieve"
+        );
+        token_worker
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
         tokio::time::advance(Duration::from_millis(100)).await;
         assert_eq!(
             decode_side_reprieve(&token_worker, bound, bound),
             DecodeSideReprieve::WithinBound(Duration::from_millis(2_900)),
-            "gateway token progress grants reprieve"
+            "genuine gateway token output grants reprieve"
         );
 
         for status in [WorkerStatus::NotReady, WorkerStatus::Failed] {
@@ -6303,15 +6347,8 @@ mod tests {
 
         let stalled = worker();
         stalled.set_status(WorkerStatus::Ready);
-        on_load_report_with(
-            &stalled,
-            0,
-            Some(Duration::from_millis(20)),
-            true,
-            None,
-            bound,
-        );
-        on_load_report_with(&stalled, 0, Some(bound), true, None, bound);
+        on_step_report_with(&stalled, 0, 4, Some(Duration::from_millis(20)), true, bound);
+        on_step_report_with(&stalled, 0, 4, Some(bound), true, bound);
         assert_eq!(stalled.stall_reason(), Some(StallReason::Wedged));
         assert_eq!(
             decode_side_reprieve(&stalled, bound, Duration::from_secs(30)),
@@ -6320,12 +6357,12 @@ mod tests {
 
         let cold_shape = worker();
         cold_shape.set_status(WorkerStatus::Ready);
-        on_load_report_with(
+        on_step_report_with(
             &cold_shape,
             0,
+            4,
             Some(Duration::from_millis(20)),
             true,
-            None,
             bound,
         );
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -6354,12 +6391,12 @@ mod tests {
 
         let old = build("grpc://eng-a:8000");
         old.set_status(WorkerStatus::Ready);
-        on_load_report_with(
+        on_step_report_with(
             &old,
+            4,
             4,
             Some(Duration::from_millis(25)),
             true,
-            None,
             DEFAULT_WEDGE,
         );
         assert!(matches!(
@@ -6374,6 +6411,25 @@ mod tests {
             decode_side_reprieve(&replacement, DEFAULT_WEDGE, DEFAULT_WEDGE),
             DecodeSideReprieve::Silent,
             "different engine identity must start with clean decode activity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_bound_at_wedge_cap_returns_silent_not_capped_when_stepping() {
+        let w = worker();
+        w.set_status(WorkerStatus::Ready);
+        on_step_report_with(
+            &w,
+            0,
+            4,
+            Some(Duration::from_millis(20)),
+            true,
+            DEFAULT_WEDGE,
+        );
+        assert_eq!(
+            decode_side_reprieve(&w, WEDGE_BOUND_CAP, WEDGE_BOUND_CAP),
+            DecodeSideReprieve::Silent,
+            "bound already at cap fits no reprieve and must return Silent, not Capped"
         );
     }
 }

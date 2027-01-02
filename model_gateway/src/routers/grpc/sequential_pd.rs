@@ -14,7 +14,7 @@ use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::{
-            attempt_ledger::AttemptLedger,
+            attempt_ledger::{AttemptLedger, Charges},
             kv_transfer::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
@@ -136,8 +136,10 @@ fn apply_refs_media_identity(
 
 #[derive(Clone, Copy, Debug)]
 struct DecodeBound {
+    dispatched: Instant,
     deadline: Instant,
     bound: Duration,
+    capped: bool,
 }
 
 impl DecodeBound {
@@ -145,28 +147,26 @@ impl DecodeBound {
         let bound = liveness::decode_side_bound(prefills, prompt_tokens)?;
         // A bound past the clock's range never expires: the side stays unbounded.
         let deadline = dispatched.checked_add(bound)?;
-        Some(Self { deadline, bound })
+        Some(Self {
+            dispatched,
+            deadline,
+            bound,
+            capped: false,
+        })
     }
 
-    fn next(
-        self,
-        deadline: Instant,
-        voided: &mut Duration,
-        capped: &mut bool,
-        worker: &Arc<dyn Worker>,
-        id: &str,
-    ) -> Option<Instant> {
-        if let Some(later) = void_round(deadline, self.bound, voided, worker, id) {
-            return Some(later);
-        }
+    fn next(&mut self, v: &mut Duration, w: &Arc<dyn Worker>, id: &str) -> Option<Instant> {
         let now = tokio::time::Instant::now().into_std();
-        let w = now.saturating_duration_since(self.deadline);
-        match liveness::decode_side_reprieve(worker, self.bound, w.saturating_add(self.bound)) {
-            liveness::DecodeSideReprieve::WithinBound(m) => return now.checked_add(m),
-            liveness::DecodeSideReprieve::Capped => *capped = true,
-            _ => {}
-        }
-        None
+        self.deadline = void_round(self.deadline, self.bound, v, w, id).or_else(|| {
+            let waited = now.saturating_duration_since(self.dispatched);
+            let rep = liveness::decode_side_reprieve(w, self.bound, waited);
+            self.capped |= rep == liveness::DecodeSideReprieve::Capped;
+            match rep {
+                liveness::DecodeSideReprieve::WithinBound(m) => now.checked_add(m),
+                liveness::DecodeSideReprieve::Capped | liveness::DecodeSideReprieve::Silent => None,
+            }
+        })?;
+        Some(self.deadline)
     }
 }
 
@@ -188,10 +188,12 @@ fn decode_side_silent(
     connection: &'static str,
     request_id: &str,
     prompt_tokens: u64,
-    bound: Duration,
-    capped: bool,
+    bound: DecodeBound,
     phase: &'static str,
 ) -> tonic::Status {
+    let (dispatched, bound, capped) = (bound.dispatched, bound.bound, bound.capped);
+    let now = tokio::time::Instant::now().into_std();
+    let waited = now.saturating_duration_since(dispatched);
     warn!(
         request_id = %request_id,
         worker = worker.redacted_url(),
@@ -200,6 +202,7 @@ fn decode_side_silent(
         prompt_tokens,
         capped,
         bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+        waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         "PD decode side produced nothing within its first-token bound after the prefill side had answered (the handoff did not complete, or the decode engine never scheduled it); giving up on it"
     );
     Metrics::record_worker_error(
@@ -208,7 +211,7 @@ fn decode_side_silent(
         metrics_labels::ERROR_TIMEOUT,
     );
     let mut s = tonic::Status::deadline_exceeded(format!(
-        "{DECODE_SIDE_SILENCE_MESSAGE} {bound:.1?} of its dispatch ({phase})"
+        "{DECODE_SIDE_SILENCE_MESSAGE} {waited:.1?} of its dispatch ({phase}, bound {bound:.1?})"
     ));
     if capped {
         s.metadata_mut().insert(STEPPING_CAP_KEY, 1u32.into());
@@ -229,25 +232,24 @@ fn strip_stepping_cap(mut result: StreamResult) -> StreamResult {
 }
 
 async fn dispatch_decode_within(
-    bound: Option<DecodeBound>,
+    bound: Option<&mut DecodeBound>,
     mut dispatch: SideDispatch,
     worker: Option<Arc<dyn Worker>>,
     connection: &'static str,
     request_id: String,
     prompt_tokens: u64,
+    charges: Charges,
 ) -> StreamResult {
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return strip_stepping_cap(dispatch.await);
     };
     let mut deadline = bound.deadline;
     let mut voided = Duration::ZERO;
-    let mut capped = false;
     loop {
         if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut dispatch).await {
             return strip_stepping_cap(result);
         }
-        let Some(later) = bound.next(deadline, &mut voided, &mut capped, &worker, &request_id)
-        else {
+        let Some(later) = bound.next(&mut voided, &worker, &request_id) else {
             break;
         };
         deadline = later;
@@ -257,22 +259,24 @@ async fn dispatch_decode_within(
         connection,
         Arc::clone(&worker),
         dispatch,
-        Retirement::HandoffSilent,
+        bound
+            .capped
+            .then_some(charges)
+            .map_or(Retirement::HandoffSilent, Retirement::HandoffCapped),
     );
     Err(decode_side_silent(
         &worker,
         connection,
         &request_id,
         prompt_tokens,
-        bound.bound,
-        capped,
+        *bound,
         "dispatch",
     ))
 }
 
 async fn first_decode_response_within(
     stream: &mut ProtoStream,
-    bound: Option<DecodeBound>,
+    bound: Option<&mut DecodeBound>,
     worker: Option<&Arc<dyn Worker>>,
     connection: &'static str,
     request_id: &str,
@@ -281,14 +285,13 @@ async fn first_decode_response_within(
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return Ok(FirstItem::Response);
     };
-    let mut deadline = bound.deadline.max(tokio::time::Instant::now().into_std());
+    let mut deadline = bound.deadline;
     let mut voided = Duration::ZERO;
-    let mut capped = false;
     loop {
         if let Ok(first) = stream.first_response_within(deadline).await {
             return Ok(first);
         }
-        let Some(later) = bound.next(deadline, &mut voided, &mut capped, worker, request_id) else {
+        let Some(later) = bound.next(&mut voided, worker, request_id) else {
             break;
         };
         deadline = later;
@@ -298,8 +301,7 @@ async fn first_decode_response_within(
         connection,
         request_id,
         prompt_tokens,
-        bound.bound,
-        capped,
+        *bound,
         "first_response",
     ))
 }
@@ -1141,7 +1143,7 @@ async fn sequential_decode_side(
     let decode_sent = tokio::time::Instant::now().into_std();
     // Streaming only: a non-streaming side's first item is its whole generation, no first-token
     // signal.
-    let decode_bound = if plan.streaming {
+    let mut decode_bound = if plan.streaming {
         worker_prefilling_before_decode(workers, handed_off, plan.relay_kv_params)
             .and_then(|worker| DecodeBound::at(worker, sides.prompt_tokens, decode_sent))
     } else {
@@ -1150,7 +1152,7 @@ async fn sequential_decode_side(
     let decode_worker = workers.decode_worker().cloned();
     let decode_cooled = decode_worker.clone();
     let decode_stream = dispatch_decode_within(
-        decode_bound,
+        decode_bound.as_mut(),
         Box::pin(async move {
             cool_down_stream(
                 decode_client.generate(decode_request).await,
@@ -1161,6 +1163,7 @@ async fn sequential_decode_side(
         sides.decode_label,
         sides.request_id.clone(),
         sides.prompt_tokens,
+        sides.ledger.charges().clone(),
     )
     .await
     .map_err(|e| sequential_decode_failure(&e, workers, sides.ledger, sides.decode_label))?;
@@ -1185,7 +1188,7 @@ async fn sequential_decode_side(
     };
     if let Err(e) = first_decode_response_within(
         &mut decode_stream,
-        decode_bound,
+        decode_bound.as_mut(),
         decode_worker.as_ref(),
         sides.decode_label,
         &sides.request_id,
@@ -1230,9 +1233,13 @@ mod tests {
     };
 
     fn three_second_decode_bound() -> DecodeBound {
+        let dispatched = tokio::time::Instant::now().into_std();
+        let bound = Duration::from_secs(3);
         DecodeBound {
-            deadline: tokio::time::Instant::now().into_std() + Duration::from_secs(3),
-            bound: Duration::from_secs(3),
+            dispatched,
+            deadline: dispatched + bound,
+            bound,
+            capped: false,
         }
     }
 
@@ -1241,13 +1248,15 @@ mod tests {
         let workers = tokenspeed_pair();
         let decode = Arc::clone(workers.decode_worker().expect("a pair"));
         let started = tokio::time::Instant::now();
+        let mut bound = three_second_decode_bound();
         let result = dispatch_decode_within(
-            Some(three_second_decode_bound()),
+            Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-decode-silent".to_string(),
             256,
+            Charges::default(),
         )
         .await;
         let elapsed = started.elapsed();
@@ -1285,14 +1294,16 @@ mod tests {
     async fn a_decode_that_answers_within_its_bound_passes_through() {
         let workers = tokenspeed_pair();
         let decode = Arc::clone(workers.decode_worker().expect("a pair"));
+        let mut bound = three_second_decode_bound();
         let status = failure(
             dispatch_decode_within(
-                Some(three_second_decode_bound()),
+                Some(&mut bound),
                 answers_after(Duration::from_secs(1)),
                 Some(decode),
                 metrics_labels::CONNECTION_GRPC,
                 "chatcmpl-decode-late".to_string(),
                 256,
+                Charges::default(),
             )
             .await,
         );
@@ -1309,6 +1320,7 @@ mod tests {
                 metrics_labels::CONNECTION_GRPC,
                 "chatcmpl-decode-unbounded".to_string(),
                 256,
+                Charges::default(),
             )
             .await,
         );
@@ -1321,9 +1333,10 @@ mod tests {
         let decode = Arc::clone(workers.decode_worker().expect("a pair"));
         let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
             .tracked_decode_side(Arc::clone(&decode), None);
+        let mut bound = three_second_decode_bound();
         let first = first_decode_response_within(
             &mut stream,
-            Some(three_second_decode_bound()),
+            Some(&mut bound),
             Some(&decode),
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-decode-ended",

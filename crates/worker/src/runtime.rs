@@ -1040,7 +1040,7 @@ pub struct WorkerRuntime {
 pub struct EngineActivity {
     last_token_ms: AtomicU64,
     last_progress_ms: AtomicU64,
-    pub(crate) last_step_ms: AtomicU64,
+    last_step_ms: AtomicU64,
     busy_since_ms: AtomicU64,
     active_requests: AtomicUsize,
     tracked_in_flight: AtomicUsize,
@@ -1261,10 +1261,17 @@ impl EngineActivity {
         if self.last_token_ms.load(Ordering::Relaxed) < now {
             self.last_token_ms.fetch_max(now, Ordering::Relaxed);
         }
+    }
+
+    pub fn note_decode_output_at(&self, now: u64) {
         let s = now.max(1);
         if self.last_progress_ms.load(Ordering::Relaxed) < s {
             self.last_progress_ms.fetch_max(s, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn note_step_at(&self, at: u64) {
+        self.last_step_ms.fetch_max(at, Ordering::Relaxed);
     }
 
     pub(crate) fn decode_activity_ago(&self) -> Option<Duration> {
