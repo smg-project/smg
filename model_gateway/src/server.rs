@@ -62,6 +62,8 @@ pub mod connection_limit;
 pub mod connection_timeouts;
 mod gateway_count;
 pub mod health;
+#[cfg(unix)]
+mod open_files;
 mod policy_explain;
 pub mod posture;
 mod rate_limit_document;
@@ -2764,6 +2766,9 @@ async fn startup_with_inner(
             config.router_config.trace_config.clone(),
         ))
     };
+
+    #[cfg(unix)]
+    open_files::raise_open_file_limit();
 
     // The configuration's warnings come after the subscriber exists: logged before it, they are
     // lost.
