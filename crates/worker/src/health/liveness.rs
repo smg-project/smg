@@ -392,7 +392,8 @@ pub fn decode_side_reprieve(
         || w.runtime_state().is_some_and(|r| r.engine_stalled());
     let ago = act.as_deref().and_then(EngineActivity::decode_activity_ago);
     let cap = decode_side_reprieve_cap(bound).filter(|_| !bad);
-    let ago_at_cap = cap.and_then(|c| ago.map(|a| a.saturating_sub(waited.saturating_sub(c))));
+    let ago_at_cap =
+        cap.and_then(|c| ago.map(|a| a.checked_sub(waited.saturating_sub(c)).unwrap_or(a)));
     match cap.zip(reprieve(ago_at_cap, win)) {
         None => DecodeSideReprieve::Silent,
         Some((cap, _)) if waited >= cap => DecodeSideReprieve::Capped,
@@ -6304,6 +6305,51 @@ mod tests {
             decode_side_reprieve(&w, bound, Duration::from_millis(30_100)),
             DecodeSideReprieve::Silent,
             "activity already past the 3 s window at the cap instant stays Silent"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_does_not_rewind_post_cap_activity() {
+        let w = worker();
+        w.set_status(WorkerStatus::Ready);
+        let bound = DEFAULT_WEDGE;
+        let act = w.engine_activity().unwrap();
+
+        tokio::time::advance(Duration::from_secs(26)).await;
+        act.note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        act.note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(
+            decode_side_reprieve(&w, bound, Duration::from_secs(35)),
+            DecodeSideReprieve::Silent,
+            "post-cap output at 31 s polled at 35 s (4 s silent) must not be rewound to Capped"
+        );
+
+        let at_cap = worker();
+        at_cap.set_status(WorkerStatus::Ready);
+        at_cap
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            decode_side_reprieve(&at_cap, bound, Duration::from_secs(35)),
+            DecodeSideReprieve::Capped,
+            "observation made at the 30 s cap rewinds cleanly on a 35 s late poll"
+        );
+
+        let fresh_post_cap = worker();
+        fresh_post_cap.set_status(WorkerStatus::Ready);
+        fresh_post_cap
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            decode_side_reprieve(&fresh_post_cap, bound, Duration::from_secs(35)),
+            DecodeSideReprieve::Capped,
+            "post-cap output still fresh at judgment (1 s < 3 s) stays Capped"
         );
     }
 

@@ -2659,7 +2659,7 @@ pub(crate) enum Retirement {
     PartnerSilent,
     Silent,
     HandoffSilent,
-    HandoffCapped(Charges),
+    HandoffCapped(Charges, String),
 }
 
 impl Retirement {
@@ -2669,7 +2669,7 @@ impl Retirement {
             Self::PartnerSilent => "its partner fell silent",
             Self::Silent => "its silence bound passed",
             Self::HandoffSilent => "its first-token bound passed during the handoff",
-            Self::HandoffCapped(_) => "its stepping reprieve cap passed during the handoff",
+            Self::HandoffCapped(..) => "its stepping reprieve cap passed during the handoff",
         }
     }
 
@@ -2679,7 +2679,7 @@ impl Retirement {
 
     fn charges(&self) -> Option<&Charges> {
         match self {
-            Self::PartnerFailed(charges) | Self::HandoffCapped(charges) => Some(charges),
+            Self::PartnerFailed(charges) | Self::HandoffCapped(charges, _) => Some(charges),
             Self::PartnerSilent | Self::Silent | Self::HandoffSilent => None,
         }
     }
@@ -2700,13 +2700,14 @@ pub(crate) fn retire_pd_side(
 ) {
     tokio::spawn(async move {
         let result = match (dispatch.await, &retirement) {
-            (Ok(mut stream), Retirement::HandoffCapped(_)) => {
+            (Ok(mut stream), Retirement::HandoffCapped(_, request_id)) => {
                 let late = tokio::time::timeout(DEFERRED_ABORT_MAX_WAIT, stream.next()).await;
                 drop(stream.defer_abort_within(Duration::ZERO));
                 match late {
                     Ok(Some(Err(error))) => Err(error),
                     Err(_) => {
                         warn!(
+                            request_id = %request_id,
                             side = side.name(),
                             worker = worker.redacted_url(),
                             cause = retirement.cause(),
@@ -2741,7 +2742,7 @@ pub(crate) fn retire_pd_side(
                 }
             }
             Err(error) if retirement.charges().is_some() => {
-                if !matches!(retirement, Retirement::HandoffCapped(_)) {
+                if !matches!(retirement, Retirement::HandoffCapped(..)) {
                     UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
                 }
                 error!(

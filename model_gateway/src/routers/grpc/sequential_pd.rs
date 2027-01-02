@@ -270,7 +270,9 @@ async fn dispatch_decode_within(
         bound
             .capped
             .then_some(charges)
-            .map_or(Retirement::HandoffSilent, Retirement::HandoffCapped),
+            .map_or(Retirement::HandoffSilent, |c| {
+                Retirement::HandoffCapped(c, request_id.clone())
+            }),
     );
     Err(decode_side_silent(
         &worker,
@@ -307,7 +309,7 @@ async fn first_decode_response_within(
     }
     if bound.capped {
         let stream = Box::pin(std::future::ready(Ok(stream.take_untracked())));
-        let ret = Retirement::HandoffCapped(charges);
+        let ret = Retirement::HandoffCapped(charges, request_id.to_owned());
         retire_pd_side(PdSide::Decode, connection, Arc::clone(worker), stream, ret);
     }
     Err(decode_side_silent(

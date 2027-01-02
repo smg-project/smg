@@ -30,7 +30,11 @@ use smg_worker::{
 use tokio::{
     io::{duplex, DuplexStream},
     runtime::Builder as RuntimeBuilder,
-    sync::{mpsc, oneshot, Notify},
+    sync::{
+        mpsc,
+        oneshot::{self, error::TryRecvError},
+        Notify,
+    },
     task::JoinSet,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -1455,12 +1459,12 @@ async fn late_poll_near_cap_clamps_extension_and_keeps_first_response_capped() {
 
     let workers = vllm_pd_pair(1);
     let decode = Arc::clone(workers.decode_worker().unwrap());
+    let now = tokio::time::Instant::now().into_std();
     decode
         .engine_activity()
         .unwrap()
-        .note_decode_output_at(liveness::now_ms().saturating_sub(2_300));
+        .note_decode_output_at(liveness::ms_at(now).saturating_sub(2_300));
 
-    let now = Instant::now();
     let dispatched = now - Duration::from_millis(29_800);
     let mut bound = DecodeBound {
         dispatched,
@@ -1516,14 +1520,15 @@ async fn late_poll_near_cap_clamps_extension_and_keeps_first_response_capped() {
         "clamped cap verdict must not falsely charge the breaker"
     );
 
-    let now = Instant::now();
+    let now = tokio::time::Instant::now().into_std();
+    let now_ms = liveness::ms_at(now);
     let at_cap_dispatched = now - Duration::from_millis(30_500);
     let late_cap_workers = vllm_pd_pair(1);
     let late_cap_decode = Arc::clone(late_cap_workers.decode_worker().unwrap());
     late_cap_decode
         .engine_activity()
         .unwrap()
-        .note_decode_output_at(liveness::now_ms().saturating_sub(3_200));
+        .note_decode_output_at(now_ms.saturating_sub(3_200));
     let mut at_cap = DecodeBound {
         dispatched: at_cap_dispatched,
         deadline: at_cap_dispatched + Duration::from_secs(30),
@@ -1546,7 +1551,7 @@ async fn late_poll_near_cap_clamps_extension_and_keeps_first_response_capped() {
     stale_cap_decode
         .engine_activity()
         .unwrap()
-        .note_decode_output_at(liveness::now_ms().saturating_sub(3_800));
+        .note_decode_output_at(now_ms.saturating_sub(3_800));
     let mut stale_at_cap = DecodeBound {
         dispatched: at_cap_dispatched,
         deadline: at_cap_dispatched + Duration::from_secs(30),
@@ -1565,6 +1570,52 @@ async fn late_poll_near_cap_clamps_extension_and_keeps_first_response_capped() {
     assert!(
         !stale_at_cap.capped,
         "output already 3.3 s old at cap must stay Silent even on a late poll"
+    );
+
+    let post_cap_workers = vllm_pd_pair(1);
+    let post_cap_decode = Arc::clone(post_cap_workers.decode_worker().unwrap());
+    let post_cap_act = post_cap_decode.engine_activity().unwrap();
+    let post_cap_dispatched = now - Duration::from_secs(35);
+    post_cap_act.note_decode_output_at(now_ms.saturating_sub(9_000));
+    post_cap_act.note_decode_output_at(now_ms.saturating_sub(4_000));
+    let mut post_cap_stale = DecodeBound {
+        dispatched: post_cap_dispatched,
+        deadline: post_cap_dispatched + Duration::from_secs(30),
+        bound: Duration::from_secs(3),
+        capped: false,
+    };
+    let mut post_cap_voided = Duration::ZERO;
+    assert_eq!(
+        post_cap_stale.next(
+            &mut post_cap_voided,
+            &post_cap_decode,
+            "chatcmpl-post-cap-stale",
+        ),
+        None
+    );
+    assert!(
+        !post_cap_stale.capped,
+        "outputs at 26 s and 31 s polled at 35 s must stay Silent, not rewind post-cap activity"
+    );
+    let post_cap_status = decode_side_silent(
+        &post_cap_decode,
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-post-cap-stale",
+        256,
+        post_cap_stale,
+        "first_response",
+    );
+    let post_cap_response = sequential_decode_failure(
+        &post_cap_status,
+        &post_cap_workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&post_cap_response);
+    assert_eq!(
+        post_cap_decode.circuit_breaker_state(),
+        CircuitState::Open,
+        "silent post-cap timeout must still charge the decode circuit breaker"
     );
     server.abort();
 }
@@ -1672,29 +1723,52 @@ impl VllmEngine for ArmedVllmStub {
     }
 }
 
-struct GraceWarnCount(Arc<AtomicUsize>);
+struct GraceWarnCount {
+    count: Arc<AtomicUsize>,
+    matching_id: Arc<AtomicUsize>,
+    expected_id: &'static str,
+}
 
 impl<S: Subscriber> Layer<S> for GraceWarnCount {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         if *event.metadata().level() != Level::WARN {
             return;
         }
-        struct MsgMatch(bool);
-        impl Visit for MsgMatch {
+        struct WarnMatch {
+            msg: bool,
+            id: bool,
+            expected_id: &'static str,
+        }
+        impl Visit for WarnMatch {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "request_id" && value == self.expected_id {
+                    self.id = true;
+                }
+            }
+
             fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
                 if field.name() == "message"
                     && format!("{value:?}").contains(
                         "Deferred abort for capped PD side timed out waiting for the first item",
                     )
                 {
-                    self.0 = true;
+                    self.msg = true;
+                } else if field.name() == "request_id" && format!("{value:?}") == self.expected_id {
+                    self.id = true;
                 }
             }
         }
-        let mut visit = MsgMatch(false);
+        let mut visit = WarnMatch {
+            msg: false,
+            id: false,
+            expected_id: self.expected_id,
+        };
         event.record(&mut visit);
-        if visit.0 {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        if visit.msg {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if visit.id {
+                self.matching_id.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -1793,9 +1867,14 @@ fn capped_silent_first_response_aborts_once_after_single_grace_with_warning() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let grace_warns = Arc::new(AtomicUsize::new(0));
+    let grace_warn_ids = Arc::new(AtomicUsize::new(0));
     let aborts = Arc::new(AtomicUsize::new(0));
     metrics::with_local_recorder(&recorder, || {
-        let _subscriber = test_subscriber(GraceWarnCount(Arc::clone(&grace_warns)));
+        let _subscriber = test_subscriber(GraceWarnCount {
+            count: Arc::clone(&grace_warns),
+            matching_id: Arc::clone(&grace_warn_ids),
+            expected_id: "chatcmpl-armed-capped-silent",
+        });
         let rt = RuntimeBuilder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -1894,6 +1973,11 @@ fn capped_silent_first_response_aborts_once_after_single_grace_with_warning() {
                 "silent capped retirement must emit an explicit grace-expiry warning"
             );
             assert_eq!(
+                grace_warn_ids.load(Ordering::SeqCst),
+                1,
+                "grace-expiry warning must carry the timed-out request_id"
+            );
+            assert_eq!(
                 decode.circuit_breaker_state(),
                 CircuitState::Closed,
                 "silent grace expiry must not charge the breaker"
@@ -1928,14 +2012,20 @@ fn capped_first_response_late_chunk_and_clean_eof_leave_breaker_closed() {
         let handle = recorder.handle();
         let grace_warns = Arc::new(AtomicUsize::new(0));
         metrics::with_local_recorder(&recorder, || {
-            let _subscriber = test_subscriber(GraceWarnCount(Arc::clone(&grace_warns)));
+            let _subscriber = test_subscriber(GraceWarnCount {
+                count: Arc::clone(&grace_warns),
+                matching_id: Arc::new(AtomicUsize::new(0)),
+                expected_id: name,
+            });
             let rt = RuntimeBuilder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("runtime");
             rt.block_on(async {
                 let (gate_tx, gate_rx) = oneshot::channel();
-                let (raw_stream, server) = gated_stream(vec![], gate_rx, rest, "0").await;
+                let (mut raw_stream, server) = gated_stream(vec![], gate_rx, rest, "0").await;
+                let (released_tx, mut released_rx) = oneshot::channel::<()>();
+                raw_stream.hold(Box::new(released_tx));
 
                 tokio::time::pause();
                 let workers = vllm_pd_pair(1);
@@ -1979,10 +2069,18 @@ fn capped_first_response_late_chunk_and_clean_eof_leave_breaker_closed() {
                 assert_decode_silent_504(&response);
 
                 tokio::time::sleep(Duration::from_secs(29)).await;
+                assert!(
+                    matches!(released_rx.try_recv(), Err(TryRecvError::Empty)),
+                    "{name}: retired stream must stay held until the late outcome arrives"
+                );
                 assert!(gate_tx.send(()).is_ok());
-                for _ in 0..4 {
-                    tokio::task::yield_now().await;
-                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(500), &mut released_rx)
+                        .await
+                        .is_ok(),
+                    "{name}: retire task must consume the late outcome and release the stream before grace expiry"
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 assert_eq!(
                     decode.circuit_breaker_state(),
                     CircuitState::Closed,
