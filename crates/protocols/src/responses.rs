@@ -27,7 +27,7 @@ use super::{
 use crate::{
     builders::ResponsesResponseBuilder,
     common::{deserialize_null_as_empty_map, invalid},
-    profile::is_openai_vendor_model,
+    profile::{is_openai_vendor_model, ProviderProfile},
     strict_value::{strict_entries, strict_fields_with, StrictValue},
     validated::Normalizable,
 };
@@ -1758,6 +1758,7 @@ pub enum ReasoningEffort {
     High,
     Xhigh,
     Max,
+    Ultra,
 }
 
 impl ReasoningEffort {
@@ -1771,10 +1772,11 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
         }
     }
 
-    /// Parse a wire value; `None` for anything outside the OpenAI tiers.
+    /// Parse a wire value; `None` for anything outside the supported tiers.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
@@ -1784,6 +1786,7 @@ impl ReasoningEffort {
             "high" => Some(Self::High),
             "xhigh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
             _ => None,
         }
     }
@@ -4485,6 +4488,7 @@ pub enum ServiceTier {
     Flex,
     Scale,
     Priority,
+    Fast,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, schemars::JsonSchema)]
@@ -4838,9 +4842,8 @@ pub struct ResponsesRequest {
     #[schemars(range(min = 1))]
     pub max_output_tokens: Option<u32>,
 
-    /// Maximum number of tool calls
+    /// Maximum number of tool calls (at least 1; 0 is ignored for DeepSeek models)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1))]
     pub max_tool_calls: Option<u32>,
 
     /// Additional metadata: at most 16 pairs, keys up to 64 characters,
@@ -5024,7 +5027,6 @@ crate::common::impl_lazy_validate! {
     fields = [
         (custom input, "input", validate_response_input),
         (opt_range max_output_tokens, "max_output_tokens", Some(1_u32), None),
-        (opt_range max_tool_calls, "max_tool_calls", Some(1_u32), None),
         (opt_custom metadata, "metadata", validate_metadata),
         (opt_custom conversation, "conversation", validate_conversation_id),
         (opt_range temperature, "temperature", Some(0.0_f32), Some(2.0_f32)),
@@ -7011,6 +7013,8 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
 
 /// Schema-level validation for cross-field dependencies
 fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(), ValidationError> {
+    ProviderProfile::validate_responses_ingress(request)?;
+
     validate_tool_choice_with_tools(request)?;
 
     // `top_logprobs` without `include: ["message.output_text.logprobs"]` is accepted as the public
@@ -9914,7 +9918,7 @@ mod tests {
         }
     }
 
-    const REASONING_EFFORT_TIERS: [ReasoningEffort; 7] = [
+    const REASONING_EFFORT_TIERS: [ReasoningEffort; 8] = [
         ReasoningEffort::None,
         ReasoningEffort::Minimal,
         ReasoningEffort::Low,
@@ -9922,6 +9926,7 @@ mod tests {
         ReasoningEffort::High,
         ReasoningEffort::Xhigh,
         ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
     ];
 
     /// `as_str`/`parse` must agree with the serde tag: the Chat pipeline

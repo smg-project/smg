@@ -728,15 +728,47 @@ impl PDRouter {
         );
     }
 
-    fn early_chat_refusal(&self, model_id: &str, stream: bool, response: Response) -> Response {
+    fn early_refusal(
+        &self,
+        endpoint: &'static str,
+        site: &'static str,
+        model_id: &str,
+        stream: bool,
+        response: Response,
+    ) -> Response {
         let label = self.worker_registry.metric_model_label(model_id);
-        Self::record_request(label, metrics_labels::ENDPOINT_CHAT, stream);
-        Self::record_error(label, metrics_labels::ENDPOINT_CHAT, &response);
+        Self::record_request(label, endpoint, stream);
+        Self::record_error(label, endpoint, &response);
         placement::report_role_refusal(
             &self.worker_registry,
-            Self::refusal_site("PDRouter::route_chat", true),
+            Self::refusal_site(site, true),
             None,
             model_id,
+            response,
+        )
+    }
+
+    fn early_chat_refusal(&self, model_id: &str, stream: bool, response: Response) -> Response {
+        self.early_refusal(
+            metrics_labels::ENDPOINT_CHAT,
+            "PDRouter::route_chat",
+            model_id,
+            stream,
+            response,
+        )
+    }
+
+    fn early_responses_refusal(
+        &self,
+        model_id: &str,
+        stream: bool,
+        response: Response,
+    ) -> Response {
+        self.early_refusal(
+            metrics_labels::ENDPOINT_RESPONSES,
+            "PDRouter::route_responses",
+            model_id,
+            stream,
             response,
         )
     }
@@ -3856,10 +3888,33 @@ impl RouterTrait for PDRouter {
         mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let stream = body.stream.unwrap_or(false);
+        if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
+            return self.early_responses_refusal(model.id(), stream, refusal);
+        }
+        if let Err(mut refusal) = model.prepare_responses(&mut body) {
+            let snapshot = self
+                .worker_registry
+                .get_canonical_routing_snapshot(model.id());
+            for (pool, role) in [
+                (RoutingPool::HttpPrefill, WorkerRole::Prefill),
+                (RoutingPool::HttpDecode, WorkerRole::Decode),
+            ] {
+                if snapshot.pool(pool).is_empty() {
+                    refusal =
+                        Self::handle_server_selection_error(Self::pair_failure(PairFailure {
+                            role,
+                            verdict: PlacementFailure::NoCandidates,
+                        }));
+                    break;
+                }
+            }
+            return self.early_responses_refusal(model.id(), stream, refusal);
+        }
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        let model = ResolvedModel::new(&self.worker_registry, model_id);
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await
     }

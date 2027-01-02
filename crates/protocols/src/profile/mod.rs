@@ -32,23 +32,8 @@ use crate::{
         kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
         ProviderExt,
     },
+    responses::{IncludeField, ReasoningEffort, ResponsesRequest, ServiceTier},
 };
-
-#[derive(Clone, Copy, Debug)]
-enum EffortAlias {
-    OpenAi(crate::responses::ReasoningEffort),
-    Ultra,
-}
-
-impl EffortAlias {
-    fn restore(self, effort: &mut String) {
-        let original = match self {
-            Self::OpenAi(tier) => tier.as_str(),
-            Self::Ultra => "ultra",
-        };
-        original.clone_into(effort);
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 enum ThinkingBeforeProjection {
@@ -61,8 +46,8 @@ enum ThinkingBeforeProjection {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChatProfileRewrites {
     flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
-    reasoning_effort: Option<EffortAlias>,
-    thinking_effort: Option<EffortAlias>,
+    reasoning_effort: Option<ReasoningEffort>,
+    thinking_effort: Option<ReasoningEffort>,
     adaptive: bool,
     projected_thinking: Option<ThinkingBeforeProjection>,
     tool_references: Option<bool>,
@@ -127,11 +112,11 @@ impl ChatProfileRewrites {
             }
         }
         if let (Some(alias), Some(effort)) = (self.reasoning_effort, &mut req.reasoning_effort) {
-            alias.restore(effort);
+            alias.as_str().clone_into(effort);
         }
         if let Some(thinking) = &mut req.thinking {
             if let (Some(alias), Some(effort)) = (self.thinking_effort, &mut thinking.effort) {
-                alias.restore(effort);
+                alias.as_str().clone_into(effort);
             }
             if self.adaptive {
                 thinking.r#type = Some(ThinkingType::Adaptive);
@@ -146,10 +131,7 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
         if mapped == effort {
             return None;
         }
-        let original = match effort.as_str() {
-            "ultra" => Some(EffortAlias::Ultra),
-            name => crate::responses::ReasoningEffort::parse(name).map(EffortAlias::OpenAi),
-        };
+        let original = ReasoningEffort::parse(effort);
         debug_assert!(original.is_some(), "unrecorded effort alias: {effort}");
         mapped.clone_into(effort);
         original
@@ -454,6 +436,18 @@ impl ProviderProfile {
         }
     }
 
+    /// Validate vendor-scoped Responses fields at ingress without consulting the profile
+    /// registry when none are present.
+    pub(crate) fn validate_responses_ingress(
+        req: &ResponsesRequest,
+    ) -> Result<(), validator::ValidationError> {
+        if deepseek::has_responses_only_fields(req) && Self::for_model(&req.model) != Self::DeepSeek
+        {
+            deepseek::reject_responses_only_fields(req, true)?;
+        }
+        Ok(())
+    }
+
     /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile. A value
     /// that [`Self::validate_responses_reasoning_effort`] refuses comes back as sent.
     pub fn responses_reasoning_effort<'a>(
@@ -468,18 +462,118 @@ impl ProviderProfile {
 
     /// The level a converted Chat prompt takes for a Responses `reasoning.effort`, or its refusal.
     ///
-    /// GLM-5.3 and GLM-5.4 cannot switch thinking off and refuse `none`, as Chat does.
+    /// GLM-5.3 and GLM-5.4 refuse `none`; DeepSeek maps `ultra` to `max` and others refuse `ultra`.
     pub fn validate_responses_reasoning_effort<'a>(
         self,
         requested: &str,
         canonical: Option<&str>,
         effort: &'a str,
     ) -> Result<&'a str, validator::ValidationError> {
-        self.prompt_effort("reasoning.effort", requested, canonical, effort)
+        if effort == ReasoningEffort::Ultra.as_str() {
+            return match self {
+                Self::DeepSeek => Ok(ReasoningEffort::Max.as_str()),
+                Self::Generic | Self::OpenAi | Self::Kimi | Self::Minimax | Self::Zai => {
+                    Err(crate::common::invalid_at(
+                        "reasoning.effort",
+                        "invalid_value",
+                        "Invalid 'reasoning.effort': 'ultra' is supported only for DeepSeek models.",
+                    ))
+                }
+            };
+        }
+        if self == Self::Zai
+            && self.is_resolved_responses_series(
+                requested,
+                canonical,
+                zai::is_versioned_glm_name,
+                zai::is_forced_thinking_name,
+            )
+        {
+            return zai::glm53_level(effort)
+                .ok_or_else(|| zai::invalid_prompt_effort("reasoning.effort"));
+        }
+        Ok(effort)
     }
 
-    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal, by the rule
-    /// of [`Self::validate_responses_reasoning_effort`].
+    /// Validate and normalize a Responses request for the resolved target model.
+    pub fn prepare_resolved_responses(
+        self,
+        req: &mut ResponsesRequest,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> Result<Option<&'static str>, validator::ValidationError> {
+        let effective = self.effective_dispatch_profile(requested, canonical);
+        match effective {
+            Self::DeepSeek => {
+                if matches!(req.service_tier, Some(ServiceTier::Fast)) {
+                    req.service_tier = None;
+                }
+                if req.max_tool_calls == Some(0) {
+                    req.max_tool_calls = None;
+                }
+                if let Some(reasoning) = req.reasoning.as_mut() {
+                    if reasoning.effort == Some(ReasoningEffort::Ultra) {
+                        reasoning.effort = Some(ReasoningEffort::Max);
+                    }
+                }
+                if req.top_logprobs.is_some_and(|count| count > 0) {
+                    let include = req.include.get_or_insert_with(Vec::new);
+                    if !include.contains(&IncludeField::MessageOutputTextLogprobs) {
+                        include.push(IncludeField::MessageOutputTextLogprobs);
+                    }
+                }
+            }
+            Self::Generic | Self::OpenAi | Self::Kimi | Self::Minimax | Self::Zai => {
+                let recheck_zero_calls =
+                    canonical.is_some() || Self::for_model(requested) == Self::DeepSeek;
+                deepseek::reject_responses_only_fields(req, recheck_zero_calls)?;
+            }
+        }
+        match req.reasoning.as_ref().and_then(|r| r.effort) {
+            Some(effort) => effective
+                .validate_responses_reasoning_effort(requested, canonical, effort.as_str())
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether Responses `developer` items map to the `user` role (`deepseek-v4-pro` only).
+    pub fn uses_user_role_for_responses_developer(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> bool {
+        let effective = self.effective_dispatch_profile(requested, canonical);
+        effective == Self::DeepSeek
+            && effective.is_resolved_responses_series(
+                requested,
+                canonical,
+                deepseek::is_deepseek_name,
+                deepseek::is_v4_pro_name,
+            )
+    }
+
+    // Responses has no ingress version check, so a directly served opaque name can prefer its
+    // bound vendor contract without undoing an ingress decision (unlike Chat's is_resolved_series).
+    fn is_resolved_responses_series(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        family: fn(&str) -> bool,
+        matches: fn(&str) -> bool,
+    ) -> bool {
+        match canonical {
+            None => served_series(requested, family, matches)
+                .unwrap_or_else(|| served_under(requested, matches)),
+            Some(served) => served_series(served, family, matches).unwrap_or_else(|| {
+                Self::from_model_segments(requested) == self && matches(requested)
+            }),
+        }
+    }
+
+    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal.
+    ///
+    /// GLM-5.3 and GLM-5.4 refuse `none`, keeping direct opaque aliases on `is_resolved_series`.
     pub fn validate_messages_effort<'a>(
         self,
         requested: &str,

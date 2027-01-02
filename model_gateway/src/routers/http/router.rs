@@ -4111,11 +4111,35 @@ impl RouterTrait for Router {
         mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        if let Err(validation) = model.prepare_responses(&mut body) {
+            let served = model.id();
+            let scope = scope_of_meta(Some(tenant_meta));
+            let response = if self.has_selection_candidates(served, scope) {
+                validation
+            } else {
+                self.report_refusal(
+                    "Router::route_typed_request",
+                    served,
+                    placement_response(served, scope, PlacementFailure::NoCandidates),
+                )
+            };
+            self.begin_route("/v1/responses", served, body.stream.unwrap_or(false))
+                .answered_typed(&response, Instant::now());
+            return response;
+        }
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
-            .await
+        self.route_resolved_request(
+            headers,
+            Some(tenant_meta),
+            Some(tenant_meta),
+            body,
+            "/v1/responses",
+            model,
+        )
+        .await
     }
 
     async fn cancel_response(

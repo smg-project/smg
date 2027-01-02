@@ -260,6 +260,131 @@ async fn both_http_routes_apply_the_live_stop_limit_under_a_deepseek_alias() {
 }
 
 #[tokio::test]
+async fn both_http_routes_apply_resolved_deepseek_responses_profile() {
+    use openai_protocol::responses::ResponsesRequest;
+
+    async fn send_resp(
+        router: &dyn RouterTrait,
+        tenant: &TenantRequestMeta,
+        model: &str,
+        body: Value,
+    ) -> Response {
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let ValidatedJson(parsed) = ValidatedJson::<ResponsesRequest>::from_request(req, &())
+            .await
+            .expect("valid ingress");
+        router.route_responses(None, tenant, parsed, model).await
+    }
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let (regular, pair, recorded) =
+        http_workers("older-glm/glm-5.2", "older-glm/deepseek-v4-pro").await;
+    for (extra, code, param) in [
+        (
+            json!({"service_tier": "fast"}),
+            "invalid_value",
+            "service_tier",
+        ),
+        (
+            json!({"max_tool_calls": 0}),
+            "integer_below_min_value",
+            "max_tool_calls",
+        ),
+        (
+            json!({"reasoning": {"effort": "ultra"}}),
+            "invalid_value",
+            "reasoning.effort",
+        ),
+    ] {
+        for router in [&regular as &dyn RouterTrait, &pair] {
+            let mut body = json!({"model": "older-glm/deepseek-v4-pro", "input": "hi"});
+            body.as_object_mut()
+                .expect("obj")
+                .extend(extra.as_object().expect("obj").clone());
+            let resp = send_resp(router, &tenant, "older-glm/deepseek-v4-pro", body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let err: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("body"),
+            )
+            .expect("json");
+            assert_eq!(
+                (&err["error"]["code"], &err["error"]["param"]),
+                (&json!(code), &json!(param))
+            );
+        }
+    }
+    assert!(recorded
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
+
+    let (ds_regular, ds_pair, ds_recorded) = http_workers(
+        "http-pairing/deepseek-v4-pro",
+        "partial-grpc/deepseek-v4-pro",
+    )
+    .await;
+    let payload = json!({
+        "model": "partial-grpc/deepseek-v4-pro", "input": "hi", "service_tier": "fast", "max_tool_calls": 0,
+        "reasoning": {"effort": "ultra"}, "top_logprobs": 4, "store": true,
+        "previous_response_id": "resp_keep",
+    });
+    for router in [&ds_regular as &dyn RouterTrait, &ds_pair] {
+        assert_eq!(
+            send_resp(
+                router,
+                &tenant,
+                "partial-grpc/deepseek-v4-pro",
+                payload.clone()
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+    for log in &ds_recorded {
+        let calls = log.lock().expect("requests");
+        assert_eq!(calls.len(), 1);
+        let body = &calls[0].1;
+        assert_eq!(body["model"], "http-pairing/deepseek-v4-pro");
+        assert!(body.get("service_tier").is_none() && body.get("max_tool_calls").is_none());
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["include"], json!(["message.output_text.logprobs"]));
+        assert_eq!(
+            (&body["store"], &body["previous_response_id"]),
+            (&json!(true), &json!("resp_keep"))
+        );
+    }
+
+    const BESIDE_DEEPSEEK: &str = "served-beside-an-alias-of-deepseek";
+    ProviderProfile::register_model_aliases([(BESIDE_DEEPSEEK, "deepseek-v4-pro")]);
+    let (direct_regular, direct_pair, direct_recorded) =
+        http_workers(BESIDE_DEEPSEEK, "http-pairing/deepseek-v4-pro").await;
+    for router in [&direct_regular as &dyn RouterTrait, &direct_pair] {
+        let body = json!({
+            "model": BESIDE_DEEPSEEK, "input": "hi", "service_tier": "fast", "max_tool_calls": 0,
+            "reasoning": {"effort": "ultra"}, "top_logprobs": 2,
+        });
+        assert_eq!(
+            send_resp(router, &tenant, BESIDE_DEEPSEEK, body)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for log in &direct_recorded {
+        let calls = log.lock().expect("requests");
+        assert_eq!(calls.len(), 1);
+        let body = &calls[0].1;
+        assert!(body.get("service_tier").is_none() && body.get("max_tool_calls").is_none());
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["include"], json!(["message.output_text.logprobs"]));
+    }
+}
+
+#[tokio::test]
 async fn both_http_routes_reject_orphan_tool_results_for_a_deepseek_card() {
     const FAST: &str = "http-pairing/fast";
     let (regular, pair, recorded) = http_workers("http-pairing/deepseek-v4-pro", FAST).await;

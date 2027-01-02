@@ -168,6 +168,7 @@ pub(super) fn responses_to_chat_in_tool_loop_mapped(
         &items[folded.items..],
         folded.items,
         input_item_indices,
+        profile.developer_as_user,
     ) {
         folded.started = false;
         return Err(err);
@@ -233,6 +234,7 @@ fn responses_to_chat_with_tools_mapped(
                 items,
                 0,
                 input_item_indices,
+                profile.developer_as_user,
             )?;
         }
     }
@@ -308,6 +310,7 @@ fn fold_items(
     items: &[ResponseInputOutputItem],
     start_index: usize,
     input_item_indices: &[Option<usize>],
+    developer_as_user: bool,
 ) -> Result<(), ConversionError> {
     let mut pending_results = Vec::new();
     let mut pending_indices = Vec::new();
@@ -325,8 +328,13 @@ fn fold_items(
                 client_call_open = false;
             }
         }
-        let inserted_front =
-            push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+        let inserted_front = push_item(
+            messages,
+            &mut pending_results,
+            &mut client_call_open,
+            item,
+            developer_as_user,
+        )?;
         if inserted_front {
             input_indices.insert(0, input_index);
         } else {
@@ -369,6 +377,7 @@ fn push_item(
     pending_results: &mut Vec<ChatMessage>,
     client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
+    developer_as_user: bool,
 ) -> Result<bool, ConversionError> {
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
@@ -388,17 +397,27 @@ fn push_item(
                 }
             })?;
             // User role: another agent's message must not gain system or developer authority.
-            return push_role_message(messages, "user", MessageContent::Text(text));
+            return push_role_message(
+                messages,
+                "user",
+                MessageContent::Text(text),
+                developer_as_user,
+            );
         }
         ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
             let content = match content {
                 StringOrContentParts::String(s) => MessageContent::Text(s.clone()),
                 StringOrContentParts::Array(parts) => response_parts_to_message_content(parts)?,
             };
-            return push_role_message(messages, role, content);
+            return push_role_message(messages, role, content, developer_as_user);
         }
         ResponseInputOutputItem::Message { role, content, .. } => {
-            return push_role_message(messages, role, response_parts_to_message_content(content)?);
+            return push_role_message(
+                messages,
+                role,
+                response_parts_to_message_content(content)?,
+                developer_as_user,
+            );
         }
         ResponseInputOutputItem::FunctionToolCall {
             call_id,
@@ -478,7 +497,12 @@ fn push_item(
                     namespace.as_deref(),
                     output.clone(),
                 );
-                push_role_message(messages, "user", response_parts_to_message_content(&parts)?)?;
+                push_role_message(
+                    messages,
+                    "user",
+                    response_parts_to_message_content(&parts)?,
+                    developer_as_user,
+                )?;
             }
         }
         ResponseInputOutputItem::McpCall {
@@ -764,15 +788,20 @@ fn response_parts_to_message_content(
     })
 }
 
-/// A `developer` turn folds into the leading system message, as OpenAI ranks it with `system`; a
-/// media part in it is refused rather than dropped.
+/// A `developer` turn maps to `user` on `deepseek-v4-pro`, or folds into the leading system
+/// message otherwise; a media part in a folded developer turn is refused rather than dropped.
 fn push_role_message(
     messages: &mut Vec<ChatMessage>,
     role: &str,
     content: MessageContent,
+    developer_as_user: bool,
 ) -> Result<bool, ConversionError> {
     if role != "developer" {
         push_chat_message(messages, role_to_chat_message(role, content));
+        return Ok(false);
+    }
+    if developer_as_user {
+        push_chat_message(messages, role_to_chat_message("user", content));
         return Ok(false);
     }
     if let MessageContent::Parts(parts) = &content {

@@ -121,11 +121,11 @@
     {
       "id": "max_tool_calls_zero_refused",
       "field": "max_tool_calls",
-      "today": "The entry check refuses max_tool_calls: 0 with 400 integer_below_min_value (enforcing range min = 1).",
+      "today": "The entry check refuses max_tool_calls: 0 for non-DeepSeek models with 400 integer_below_min_value, while DeepSeek models accept 0 and drop it during resolved-profile preparation.",
       "documented": "The create-response reference and published OpenAPI schema declare max_tool_calls as an optional integer or null with no minimum bound.",
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
-      "reason": "Refused today via crate::common::impl_lazy_validate! (opt_range min = 1 on max_tool_calls in crates/protocols/src/responses.rs) without a documented deviation rationale; kept until whether to accept 0 is decided.",
+      "reason": "Refused for non-DeepSeek models via ProviderProfile::validate_responses_ingress (crates/protocols/src/profile/mod.rs) called from validate_responses_cross_parameters (crates/protocols/src/responses.rs), while resolved DeepSeek requests clear 0 in ProviderProfile::prepare_resolved_responses; non-DeepSeek behavior remains undecided.",
       "case_ids": ["request_max_tool_calls_zero_refused"]
     },
     {

@@ -62,6 +62,7 @@ pub(super) struct ToolLoopState {
 pub(crate) struct ResponsesProfile {
     pub provider: ProviderProfile,
     pub prompt_effort: Option<&'static str>,
+    pub developer_as_user: bool,
 }
 
 pub(super) struct ResponsesCallContext {

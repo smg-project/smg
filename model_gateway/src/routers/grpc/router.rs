@@ -1294,34 +1294,31 @@ fn canonicalize_responses_request<'a>(
     model_id: &'a str,
 ) -> (Cow<'a, str>, responses::ResponsesProfile, Option<Response>) {
     let canonical_model = worker_registry.resolve_model_alias(model_id);
-    let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
-    let (prompt_effort, effort_refusal) = match body.reasoning.as_ref().and_then(|r| r.effort) {
-        Some(effort) => match provider.validate_responses_reasoning_effort(
-            model_id,
-            canonical_model.as_deref(),
-            effort.as_str(),
-        ) {
-            Ok(level) => (Some(level), None),
+    let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref())
+        .effective_dispatch_profile(model_id, canonical_model.as_deref());
+    let (prompt_effort, profile_refusal) =
+        match provider.prepare_resolved_responses(body, model_id, canonical_model.as_deref()) {
+            Ok(level) => (level, None),
             Err(err) => (
                 None,
                 Some(openai_protocol::validated::validation_error_response(&err)),
             ),
-        },
-        None => (None, None),
-    };
+        };
     let profile = responses::ResponsesProfile {
         provider,
         prompt_effort,
+        developer_as_user: provider
+            .uses_user_role_for_responses_developer(model_id, canonical_model.as_deref()),
     };
     let Some(canonical_model) = canonical_model else {
-        return (Cow::Borrowed(model_id), profile, effort_refusal);
+        return (Cow::Borrowed(model_id), profile, profile_refusal);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
     (
         Cow::Owned(canonical_model.to_string()),
         profile,
-        effort_refusal,
+        profile_refusal,
     )
 }
 

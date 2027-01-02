@@ -3574,9 +3574,11 @@ async fn background_generation_completes_unaborted(
 }
 
 fn responses_profile(model: &str) -> ResponsesProfile {
+    let provider = ProviderProfile::for_model(model);
     ResponsesProfile {
-        provider: ProviderProfile::for_model(model),
+        provider,
         prompt_effort: None,
+        developer_as_user: provider.uses_user_role_for_responses_developer(model, None),
     }
 }
 

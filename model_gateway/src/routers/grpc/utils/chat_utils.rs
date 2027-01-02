@@ -977,7 +977,8 @@ fn clamped_effort(effort: &str) -> Option<&'static str> {
         }
         Some(ReasoningEffort::None | ReasoningEffort::Minimal) => ReasoningEffort::Low,
         Some(ReasoningEffort::Xhigh | ReasoningEffort::Max) => ReasoningEffort::High,
-        None => ReasoningEffort::Medium,
+        // DeepSeek resolves `ultra` before template clamping; other templates keep their default.
+        Some(ReasoningEffort::Ultra) | None => ReasoningEffort::Medium,
     };
     Some(tier.as_str())
 }
