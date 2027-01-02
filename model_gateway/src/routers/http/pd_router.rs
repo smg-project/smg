@@ -1075,9 +1075,12 @@ impl PDRouter {
                     let mut body = RawBody::parse(&bytes).map_err(serialization_error)?;
                     body.set_model(to_raw_value(context.model_id).map_err(serialization_error)?);
 
-                    // The KV handoff is single-consumer: with n>1 each decode fan-out child would
-                    // pull, and the first completion frees the prefill blocks under its siblings.
-                    let relay = Self::sampling_n(&body) <= 1;
+                    // A handoff holds one engine request's KV: n>1 fan-out children would all pull
+                    // it (the first frees it under the rest), several prompts would all read it.
+                    // A store connector hands off nothing; decode finds each prompt by its tokens.
+                    let relay = Self::sampling_n(&body) <= 1
+                        && (mode == KvConnectorMode::Store
+                            || !Self::several_prompts(&context, &body));
                     if mode == KvConnectorMode::MoriIo {
                         if let Some(refusal) = Self::moriio_refusal(&context, headers, &body) {
                             return Err(refusal);
@@ -1920,6 +1923,21 @@ impl PDRouter {
             .unwrap_or(1)
     }
 
+    /// vLLM runs each `prompt_embeds` entry and each prompt of a completions body as its own engine
+    /// request, and returns the KV handoff of the first one only.
+    fn several_prompts(context: &PDRequestContext<'_>, body: &RawBody<'_>) -> bool {
+        if context.route != <CompletionRequest as PdRoute>::ROUTE {
+            return false;
+        }
+        let embeds = body.get("prompt_embeds").map_or(0, |embeds| {
+            serde_json::from_str::<Vec<serde::de::IgnoredAny>>(embeds.get()).map_or_else(
+                |_| usize::from(embeds.get() != "null"),
+                |entries| entries.len(),
+            )
+        });
+        context.batch_size.unwrap_or(1) + embeds > 1
+    }
+
     /// The side must be a compact object this router serialized without that field: the field goes
     /// in ahead of the closing brace.
     fn append_kv_transfer_params(side: &[u8], params: &RawValue) -> Vec<u8> {
@@ -2036,19 +2054,15 @@ impl PDRouter {
                 ),
             )));
         }
-        // Every n>1 child or batched prompt would claim the one prefill's KV,
-        // and beam search builds sampling params without the handoff.
+        // Every n>1 child or extra prompt (a batch, or a prompt beside `prompt_embeds`) would claim
+        // the one prefill's KV, and beam search builds sampling params without the handoff.
         let is_true = |key: &str| {
             body.get(key)
                 .is_some_and(|v| serde_json::from_str::<bool>(v.get()).unwrap_or(false))
         };
-        let embeds_batch = body
-            .get("prompt_embeds")
-            .and_then(|v| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(v.get()).ok())
-            .is_some_and(|embeds| embeds.len() > 1);
         if Self::sampling_n(body) > 1
             || context.batch_size.is_some_and(|n| n > 1)
-            || embeds_batch
+            || Self::several_prompts(context, body)
             || is_true("use_beam_search")
         {
             return Some(Box::new(error::bad_request(
@@ -2159,7 +2173,7 @@ impl PDRouter {
             harvested
         } else {
             debug!(
-                "vLLM PD over HTTP: n>1 fan-out cannot consume a KV handoff; \
+                "vLLM PD over HTTP: n>1 fan-out or several prompts cannot share a KV handoff; \
                  dispatching to decode only"
             );
             let mut prefill_ahead = prefill_ahead;
@@ -12909,3 +12923,7 @@ mod deregistered_decode;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/resolved_profile.rs"]
 mod resolved_profile;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/prompt_list.rs"]
+mod prompt_list;
