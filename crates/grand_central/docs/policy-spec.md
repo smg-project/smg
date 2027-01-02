@@ -744,6 +744,9 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A band's mark on a worker is its queue's `limit_percent` of the worker's ceiling.
   A worker is overloaded for a band at that mark, and reopens at `reopen_at_percent` percent of it.
 
+- A worker that reopens while one worker or fewer than half of a multi-worker pool is open under a lowered `limit_percent` closes again above its reopen mark.
+  That narrow cap ends once more than one worker and at least half of the pool are open together.
+
 - No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
   A queue that leaves the word out states 100, so it is refused under a queue that states less.
   The highest queue may state less than 100, and so may a scheduler's one queue.

@@ -430,7 +430,7 @@ Under `first-fit` and `best-fit`, a ticket also passes over a worker that a sepa
 
 - **Overloaded, and capacity again.**
   A worker is *overloaded* when any limit for its role closes at the request's priority.
-  A limit closes at its ceiling and reopens at or below the `reopen_at_percent` mark, strictly below the ceiling.
+  A limit closes at its ceiling and reopens strictly below it at `reopen_at_percent`, except a narrow lower-band reopen closes above its reopen mark ([by band](#a-scheduler-by-band)).
 
 - **When a request waits.**
   Each required pool needs one worker with room under all limits that count sends.
@@ -969,6 +969,10 @@ Decision 57 gave the block these three parts.
   A worker is overloaded for a band at that mark, and has capacity again at `reopen_at_percent` percent of it.
   No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom_percent` sets the percent of the limit every held band leaves free.
+
+- **Narrow lower-band reopen.**
+  A worker reopening while one worker or under half of a multi-worker pool is open for a lowered `limit_percent` closes again above its reopen mark.
+  That cap ends once more than one worker and at least half of the pool are open together.
 
 - **A band's level** is the count of queues at or above it that state a lower percent than every queue above them.
   A queue that states the percent of the queue above it makes no level, and a band above every such queue reads the worker's own ceiling.

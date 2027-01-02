@@ -55,7 +55,7 @@ thread_local! {
     static MARK_STEP: RefCell<Option<MarkLoadStep>> = const { RefCell::new(None) };
 }
 
-struct MarkHookGuard;
+pub(super) struct MarkHookGuard;
 
 impl Drop for MarkHookGuard {
     fn drop(&mut self) {
@@ -63,7 +63,9 @@ impl Drop for MarkHookGuard {
     }
 }
 
-fn on_mark_load(step: impl Fn(&super::super::WorkerLoad, u64) + 'static) -> MarkHookGuard {
+pub(super) fn on_mark_load(
+    step: impl Fn(&super::super::WorkerLoad, u64) + 'static,
+) -> MarkHookGuard {
     MARK_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
     MarkHookGuard
 }

@@ -474,6 +474,9 @@ Its *ceiling* is `(1 - headroom_percent / 100) × limit`.
 A worker is *overloaded* once its load reaches its ceiling.
 It *has capacity* again once its load falls to `reopen_at_percent` percent of the ceiling and under the ceiling itself.
 
+A worker reopening while one worker or under half of a multi-worker pool is open for a lowered `limit_percent` closes again above its reopen mark.
+That cap ends once more than one worker and at least half of the pool are open together.
+
 For a queued band, each required pool needs a worker with room under all limits that count sends.
 One held request goes for each worker that has capacity, and the next once that one is placed or given up.
 Under `limit: load.max_running`, a worker that states no running window always has capacity.
