@@ -47,11 +47,21 @@ impl Messages {
     }
 }
 
-/// For Anthropic SSE, the event type is in the `event:` field, not in the JSON body.
-/// Inject it as `"type"` into the JSON data so `MessageStreamEvent` can deserialize.
+#[derive(serde::Deserialize)]
+struct EventTypeProbe<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<&'a str>,
+}
+
+/// Ensures the Anthropic SSE `event:` type is present as `"type"` in the JSON data.
 fn inject_event_type(result: Result<SseEvent, SmgError>) -> Result<SseEvent, SmgError> {
     let mut event = result?;
     if let Some(ref event_type) = event.event {
+        if serde_json::from_str::<EventTypeProbe>(&event.data)
+            .is_ok_and(|probe| probe.kind == Some(event_type.as_str()))
+        {
+            return Ok(event);
+        }
         // The SSE `event:` field is authoritative for Anthropic — always override
         // the JSON body's `type` to ensure serde tagged enum deserialization works.
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&event.data) {
@@ -63,3 +73,7 @@ fn inject_event_type(result: Result<SseEvent, SmgError>) -> Result<SseEvent, Smg
     }
     Ok(event)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/api/messages/tests.rs"]
+mod tests;

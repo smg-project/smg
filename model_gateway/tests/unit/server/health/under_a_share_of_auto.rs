@@ -216,6 +216,7 @@ fn mesh_of(members: &[(&str, &str)]) -> smg_mesh::ClusterState {
 #[tokio::test(start_paused = true)]
 async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
     let mut config = discovering(&[]);
+    config.grand_central = false;
     config.health_check.disable_health_check = true;
     let spec = sharing(&config, 1, None);
     let context = AppContext::from_config(config, 30, None, None).await;
@@ -256,6 +257,7 @@ async fn a_mesh_count_updates_auto_bound_in_classic_mode() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
     let mut config = discovering(&[]);
+    config.grand_central = false;
     config.health_check.disable_health_check = true;
     let context = AppContext::from_config(config, 30, None, None).await;
     let context = Arc::new(context.expect("a context"));
@@ -310,6 +312,7 @@ async fn a_mesh_count_updates_auto_bound_in_classic_mode() {
 #[tokio::test(start_paused = true)]
 async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
     let mut config = discovering(&[]);
+    config.grand_central = false;
     config.health_check.disable_health_check = true;
     let spec = sharing(&config, 1, None);
     let context = AppContext::from_config(config, 30, None, None).await;
@@ -343,6 +346,7 @@ async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
 #[tokio::test]
 async fn a_start_under_classic_reads_no_router_watch_from_the_router_settings() {
     let mut config = counting();
+    config.grand_central = false;
     config.health_check.disable_health_check = true;
     let context = AppContext::from_config(config, 30, None, None).await;
     let context = Arc::new(context.expect("a context"));
@@ -370,6 +374,7 @@ async fn the_router_settings_watch_takes_no_state_of_a_callers_mesh() {
         return;
     }
     let mut config = counting();
+    config.grand_central = false;
     config.health_check.disable_health_check = true;
     let spec = sharing(&config, 1, None);
     let context = AppContext::from_config(config, 30, None, None).await;

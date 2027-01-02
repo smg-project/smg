@@ -2,17 +2,16 @@
 //! single cache groups.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     mem,
     sync::Arc,
 };
 
 use smg_grpc_client::common_proto::{
-    kv_cache_event::Data, KvBlocksRemoved, KvBlocksStored, KvCacheTier,
+    kv_cache_event::Data, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvCacheTier,
 };
 
-const HOST_MEDIUM: &str = "CPU";
-const HOST_CACHE_LEVEL: i32 = 1;
+const HOST_TIER: i32 = KvCacheTier::Host as i32;
 
 /// The default turns every tier off.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,29 +79,27 @@ impl HostTier {
         cap: usize,
         spec: impl Fn(u32) -> (String, Option<u32>),
     ) -> Vec<Data> {
-        let mut events = Vec::new();
+        let mut out = Vec::new();
         // Newest first puts parents first: a relay takes a child's salt from its parent.
-        for &(key, groups) in lanes.iter().rev().filter(|l| l.1 != 0) {
-            if let Some(stored) = self.device.get(&key) {
-                let init = || HostBlock(0, 0, Arc::clone(stored));
-                let b = self.blocks.entry(key).or_insert_with(init);
-                for g in groups_in(groups & !b.1) {
-                    events.push(Data::Stored(host_stored(&b.2, g, spec(g))));
-                }
-                b.1 |= groups;
-                self.changed.insert(key);
+        for &(k, g) in lanes.iter().rev().filter(|l| l.1 != 0) {
+            if let Some(s) = self.device.get(&k) {
+                let init = || HostBlock(0, 0, Arc::clone(s));
+                let b = self.blocks.entry(k).or_insert_with(init);
+                out.extend(groups_in(g & !b.1).map(|i| host_stored(&b.2, i, spec(i))));
+                b.1 |= g;
+                self.changed.insert(k);
             }
         }
         self.touch(lanes.iter().filter(|l| l.1 != 0).map(|l| l.0));
-        while let Some((_, key)) = (self.blocks.len() > cap)
+        while let Some((_, k)) = (self.blocks.len() > cap)
             .then(|| self.lru.pop_first())
             .flatten()
         {
-            events.extend(groups_in(self.groups_of(key)).map(|g| host_removed(key, g)));
-            self.blocks.remove(&key);
-            self.changed.insert(key);
+            out.extend(groups_in(self.groups_of(k)).map(|i| host_removed(k, i)));
+            self.blocks.remove(&k);
+            self.changed.insert(k);
         }
-        events
+        out
     }
 
     /// The blocks evicted and the groups of those copied since the last call.
@@ -122,27 +119,56 @@ fn groups_in(groups: u8) -> impl Iterator<Item = u32> {
     (0..u8::BITS).filter(move |group| groups & (1 << group) != 0)
 }
 
-fn host_stored(base: &KvBlocksStored, group: u32, spec: (String, Option<u32>)) -> KvBlocksStored {
+fn host_stored(base: &KvBlocksStored, group: u32, spec: (String, Option<u32>)) -> Data {
     let mut s = base.clone();
-    s.blocks
-        .iter_mut()
-        .for_each(|b| b.cache_level = Some(HOST_CACHE_LEVEL));
-    s.tier = Some(KvCacheTier::Host as i32);
-    s.medium = Some(HOST_MEDIUM.to_string());
-    s.group_idx = Some(group);
+    s.blocks.iter_mut().for_each(|b| b.cache_level = Some(1));
+    (s.tier, s.medium, s.group_idx) = (Some(HOST_TIER), Some("CPU".into()), Some(group));
     (s.kv_cache_spec_kind, s.kv_cache_spec_sliding_window) = (Some(spec.0), spec.1);
-    s
+    Data::Stored(s)
 }
 
 fn host_removed(key: u64, group: u32) -> Data {
     Data::Removed(KvBlocksRemoved {
         block_hashes: vec![key as i64],
-        cache_level: Some(HOST_CACHE_LEVEL),
-        tier: Some(KvCacheTier::Host as i32),
-        medium: Some(HOST_MEDIUM.to_string()),
+        cache_level: Some(1),
+        tier: Some(HOST_TIER),
+        medium: Some("CPU".into()),
         group_idx: Some(group),
         ..Default::default()
     })
+}
+
+/// Drops transient `(hash, group)` Host store+removal pairs in one batch.
+pub(crate) fn coalesce(kv: &mut Vec<KvCacheEvent>, sp: &mut [(usize, Vec<u32>)], id: &mut u64) {
+    let (mut at, mut drop) = (HashMap::new(), HashSet::new());
+    for (i, ev) in kv.iter().enumerate() {
+        match &ev.data {
+            Some(Data::Stored(s)) if s.medium.is_some() => {
+                _ = at.insert((s.blocks[0].block_hash, s.group_idx), i);
+            }
+            Some(Data::Removed(r)) if r.medium.is_some() => {
+                if let Some(p) = at.remove(&(r.block_hashes[0], r.group_idx)) {
+                    drop.extend([p, i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut r, mut w, mut s) = (0, 0, 0);
+    if let Some(base) = (!drop.is_empty()).then(|| kv[0].event_id) {
+        kv.retain_mut(|ev| {
+            let keep = !drop.contains(&r);
+            if keep {
+                if let Some((p, _)) = sp.get_mut(s).filter(|(p, _)| *p == r) {
+                    (*p, s) = (w, s + 1);
+                }
+                (ev.event_id, w) = (base + w as u64, w + 1);
+            }
+            r += 1;
+            keep
+        });
+        *id -= drop.len() as u64;
+    }
 }
 
 #[cfg(test)]
@@ -185,5 +211,47 @@ mod tests {
         assert!(tier.copy(&[(1, 0)], 2, spec).is_empty());
         let _ = tier.copy(&[(3, 1)], 2, spec);
         assert_eq!(tier.take_changes(), (vec![1], vec![(3, 1)]));
+    }
+
+    #[test]
+    fn coalesce_ignores_device_stores_and_removals() {
+        use smg_grpc_client::common_proto::KvBlock;
+        let stored = |medium: Option<&str>| {
+            Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: 7,
+                    ..Default::default()
+                }],
+                medium: medium.map(str::to_string),
+                group_idx: Some(0),
+                ..Default::default()
+            })
+        };
+        let removed = |medium: Option<&str>| {
+            Data::Removed(KvBlocksRemoved {
+                block_hashes: vec![7],
+                medium: medium.map(str::to_string),
+                group_idx: Some(0),
+                ..Default::default()
+            })
+        };
+        for (a, b) in [
+            (stored(None), removed(Some("CPU"))),
+            (stored(Some("CPU")), removed(None)),
+        ] {
+            let mut kv = vec![
+                KvCacheEvent {
+                    event_id: 1,
+                    data: Some(a),
+                },
+                KvCacheEvent {
+                    event_id: 2,
+                    data: Some(b),
+                },
+            ];
+            let mut id = 2;
+            coalesce(&mut kv, &mut [], &mut id);
+            assert_eq!((kv.len(), id), (2, 2));
+        }
     }
 }

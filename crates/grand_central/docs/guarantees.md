@@ -119,8 +119,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
 | The leases one hold of a file reads for those a `Hello`'s pages omit | 4,096 |
-| The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
-| How long a file remembers such a lease | 120 seconds from the deadline's end |
+| The leases one file remembers behind their dispatch deadline or a repeat | 4,096, in under 2 MiB without their preemption offers |
+| How long a file remembers such a lease | 120 seconds from that end |
 | The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
@@ -134,8 +134,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A watch page's first row passes at any size.
 
-- A file remembers a lease that its dispatch deadline took off the file.
-  The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first.
+- A file remembers a lease that its dispatch deadline, or (for a single) a repeat marked `again`, took off the file.
+  The two bounds hold together: 120 seconds, while the file has a place for the lease.
   [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
 
 - A controller keeps one file of leases for each deciding thread.
@@ -483,7 +483,14 @@ A pick carries a **lease** that books its worker.
   The crate's client says so for an encode request that its controller placed.
 
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
+  So is a single lease that a repeat marked `again` ended.
   A dispatch said in that time files it again.
+
+- A repeat's lease never takes a place from a deadline's.
+  At the bound, dead places leave first, then the oldest live repeat of the gateway with the most.
+  An off-file `Hello` page forgets what it remembers of a repeat's lease and restores from the page.
+
+- Like a deadline-ended lease, a repeat-ended single recovered late trues up no token-limit charge.
 
 - A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
@@ -498,7 +505,7 @@ A pick carries a **lease** that books its worker.
 
 - A pair with a side its gateway released as abandoned is not remembered.
 
-- Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease.
+- Past those 120 seconds, or once the file has given the lease's place to another, a dispatch names no lease.
   The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
 
 - A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
@@ -526,6 +533,7 @@ What a gateway must hold to:
   The next ask of that request carries the mark again.
 
 - The earlier lease is found by a 64-bit fingerprint of the request's id, among that gateway's own leases.
+  Only the file of the thread that decides the repeat is searched: a repeat under another model can reach another thread.
 
 **A decode call differs in three points.**
 

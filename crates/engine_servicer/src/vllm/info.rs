@@ -19,6 +19,9 @@ const PASSED: &str = "Health check passed";
 pub(super) const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) async fn log_engine_stats(state: Arc<State>) {
+    if state.model.log_stats == Some(false) {
+        return;
+    }
     let mut ticker = tokio::time::interval(STATS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut last_prompt, mut last_generation) = (0u64, 0u64);

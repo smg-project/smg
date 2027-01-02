@@ -721,11 +721,6 @@ fn write_lora_id(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
     }
 }
 
-fn write_medium(buf: &mut Vec<u8>, medium: Option<&str>) {
-    msgpack::string(buf, "medium");
-    msgpack::string(buf, medium.unwrap_or("GPU"));
-}
-
 fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option<&[u32]>) {
     // vLLM omits optional fields (extra_keys, window) unless set.
     let window = stored.kv_cache_spec_sliding_window;
@@ -762,7 +757,8 @@ fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option
     msgpack::string(buf, "block_size");
     msgpack::int(buf, block_size(stored));
     write_lora_id(buf, stored);
-    write_medium(buf, stored.medium.as_deref());
+    msgpack::string(buf, "medium");
+    msgpack::string(buf, stored.medium.as_deref().unwrap_or("GPU"));
     msgpack::string(buf, "lora_name");
     match &stored.lora_name {
         Some(name) => msgpack::string(buf, name),
@@ -808,7 +804,8 @@ fn write_removed(buf: &mut Vec<u8>, removed: &common::KvBlocksRemoved) {
     for hash in &removed.block_hashes {
         write_hash(buf, *hash);
     }
-    write_medium(buf, removed.medium.as_deref());
+    msgpack::string(buf, "medium");
+    msgpack::string(buf, removed.medium.as_deref().unwrap_or("GPU"));
     msgpack::string(buf, "group_idx");
     msgpack::uint(buf, u64::from(removed.group_idx.unwrap_or(0)));
 }
