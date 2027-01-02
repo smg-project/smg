@@ -1,11 +1,8 @@
-"""cancel-pr-workflows.yml cancels a closed pull request's runs by their groups.
+"""cancel-pr-workflows.yml cancels a closed pull request's active workflow runs.
 
-Each row of its matrix names a workflow and the concurrency group that
-workflow's run of a pull request holds; a job of the canceller enters the group
-and so cancels the run. A row whose name or group no workflow has cancels
-nothing and reads as coverage, so every row is checked against the workflow it
-names: the name exists, the workflow runs on pull requests, and a group of it
-(the workflow's own or a job's) takes the row's form for a pull request.
+Internal pull requests cancel head-branch runs via the Actions API and review
+groups on ARM64; fork pull requests enter each workflow's concurrency group on
+ARM64, and every matrix row is checked against the workflow it names.
 """
 
 from __future__ import annotations
@@ -36,8 +33,16 @@ def triggers(doc: dict) -> dict:
     return on or {}
 
 
-def rows() -> list[dict]:
+def review_rows() -> list[dict]:
+    return load(CANCELLER)["jobs"]["cancel-reviews"]["strategy"]["matrix"]["include"]
+
+
+def fork_rows() -> list[dict]:
     return load(CANCELLER)["jobs"]["cancel"]["strategy"]["matrix"]["include"]
+
+
+def rows() -> list[dict]:
+    return [*review_rows(), *fork_rows()]
 
 
 def by_name() -> dict[str, dict]:
@@ -95,10 +100,15 @@ def test_a_row_names_a_pull_request_workflow_and_a_group_it_holds(row):
 
 
 def test_the_workflows_seen_running_past_a_merge_are_cancelled():
-    listed = {row["workflow"]: row["group"] for row in rows()}
-    assert listed["PR Grand Central Image"] == "pr-grand-central-image-{0}"
-    assert listed["E2E Discovery"] == "e2e-discovery-pr-{0}"
-    assert listed["Codex Code Review"] == "codex-review-{0}"
+    fork_listed = {row["workflow"]: row["group"] for row in fork_rows()}
+    review_listed = {row["workflow"]: row["group"] for row in review_rows()}
+    assert fork_listed["PR Grand Central Image"] == "pr-grand-central-image-{0}"
+    assert fork_listed["E2E Discovery"] == "e2e-discovery-pr-{0}"
+    assert review_listed == {
+        "Claude Code Review": "claude-review-{0}",
+        "Codex Code Review": "codex-review-{0}",
+    }
+    assert not (set(fork_listed) & set(review_listed))
 
 
 def test_e2e_discovery_cancels_only_a_pull_request_run():
@@ -106,6 +116,42 @@ def test_e2e_discovery_cancels_only_a_pull_request_run():
     # the weekly and the manual run each have a group of their own
     assert "format('run-{0}', github.run_id)" in concurrency["group"]
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+
+def test_internal_pull_requests_cancel_runs_in_one_arm64_job():
+    doc = load(CANCELLER)
+    assert doc["permissions"] == {}
+    job = doc["jobs"]["cancel-runs"]
+    assert job["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
+    assert job["runs-on"] == "ubuntu-24.04-arm"
+    assert job["outputs"] == {"closed": "${{ steps.cancel.outputs.closed }}"}
+    assert job["permissions"] == {"actions": "write", "contents": "read", "pull-requests": "read"}
+    checkout, script = job["steps"]
+    assert checkout["with"] == {
+        "sparse-checkout": "scripts/cancel_pr_workflows.cjs",
+        "sparse-checkout-cone-mode": False,
+        "persist-credentials": False,
+    }
+    assert script["id"] == "cancel" and script["with"]["retries"] == 3
+    assert "409" in str(script["with"]["retry-exempt-status-codes"])
+    assert "require('./scripts/cancel_pr_workflows.cjs')" in script["with"]["script"]
+    group_concurrency = {
+        "group": "${{ format(matrix.group, github.event.pull_request.number) }}",
+        "cancel-in-progress": True,
+    }
+    reviews = doc["jobs"]["cancel-reviews"]
+    assert reviews["needs"] == "cancel-runs"
+    assert (
+        reviews["if"]
+        == "${{ always() && !cancelled() && needs.cancel-runs.outputs.closed == 'true' }}"
+    )
+    assert "permissions" not in reviews and reviews["concurrency"] == group_concurrency
+    jobs = doc["jobs"]
+    assert set(jobs) == {"cancel-runs", "cancel-reviews", "cancel"}
+    fallback = jobs["cancel"]
+    assert fallback["if"] == "github.event.pull_request.head.repo.full_name != github.repository"
+    assert "permissions" not in fallback and fallback["concurrency"] == group_concurrency
+    assert all(j["runs-on"] == "ubuntu-24.04-arm" for j in jobs.values())
 
 
 def test_the_canceller_and_its_workflows_start_the_tooling_tests():
