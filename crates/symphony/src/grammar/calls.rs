@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{
     block_of,
-    schema::{self, shape},
+    schema::{self, shape, WordHolders},
     CallMarkers, Count, Grammar, Tag, WayIn,
 };
 
@@ -44,30 +44,44 @@ pub(super) fn in_block(
 
 pub(super) fn arguments(
     parameters: &Value,
-    text: impl Fn() -> Grammar,
+    ends: &Ends<'_>,
     argument: impl Fn(Grammar, Grammar) -> Grammar,
     any: impl FnOnce() -> Grammar,
 ) -> Grammar {
+    let holders = WordHolders::of(parameters, ends.next_open);
     schema::arguments(
         parameters,
         |key, property, definitions| {
-            let value = shape(property, definitions, &text).map_or_else(&text, |(_, value)| value);
+            let value = shape(property, definitions, || {
+                ends.value_text(property, &holders)
+            })
+            .map_or_else(|| ends.value_text(property, &holders), |(_, value)| value);
             argument(Grammar::ConstString(key.to_string()), value)
         },
         || Grammar::Star(Box::new(any())),
     )
 }
 
-/// What ends a value or a free argument's key: its closing tag, and the table's terminals out of
-/// the arguments state, which the engine takes wherever they stand inside a call.
+/// What a value or a free argument's key cannot hold: its closing tag, the next parameter's
+/// opening word (`next_open`, value text to the reader, held out so a model that leaves out the
+/// close stops before it), and the table's terminals out of the arguments state.
 pub(super) struct Ends<'a> {
     pub(super) close: &'a str,
+    pub(super) next_open: &'a str,
     pub(super) call_exits: &'a [&'a str],
 }
 
 impl Ends<'_> {
     pub(super) fn text(&self) -> Grammar {
-        self.until(&[self.close])
+        self.until(&[self.close, self.next_open])
+    }
+
+    pub(super) fn value_text(&self, property: &Value, holders: &WordHolders<'_>) -> Grammar {
+        if holders.contains(property) {
+            self.until(&[self.close])
+        } else {
+            self.text()
+        }
     }
 
     pub(super) fn until(&self, tags: &[&str]) -> Grammar {

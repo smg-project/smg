@@ -1,7 +1,11 @@
 //! What a tool's JSON schema says about each argument, for the syntaxes that write arguments one by
 //! one with a type of their own.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use serde_json::{json, Value};
 
@@ -551,6 +555,171 @@ fn is_reference(key: &str) -> bool {
     matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WORD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Properties whose reachable subschemas positively name a `const` or `enum` string holding the
+/// opening word (literals only under odd `not` keep the exclusion), built in O(|parameters JSON|).
+#[derive(Default)]
+pub(super) struct WordHolders<'a> {
+    marked: HashSet<(*const Value, bool)>,
+    _owner: PhantomData<&'a Value>,
+}
+
+impl<'a> WordHolders<'a> {
+    pub(super) fn of(parameters: &'a Value, word: &str) -> Self {
+        let Some(properties) = parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .filter(|properties| !properties.is_empty())
+        else {
+            return Self::default();
+        };
+
+        let mut seeds = Vec::new();
+        let mut scan = vec![parameters];
+        let container = |v: &&Value| v.is_object() || v.is_array();
+        while let Some(node) = scan.pop() {
+            #[cfg(test)]
+            WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
+            match node {
+                Value::Object(map) => {
+                    let has_word = |v: &Value| v.as_str().is_some_and(|s| s.contains(word));
+                    if map.get("const").is_some_and(has_word)
+                        || map
+                            .get("enum")
+                            .and_then(Value::as_array)
+                            .is_some_and(|items| items.iter().any(has_word))
+                    {
+                        seeds.push(std::ptr::from_ref(node));
+                    }
+                    scan.extend(map.values().filter(container));
+                }
+                Value::Array(items) => scan.extend(items.iter().filter(container)),
+                _ => {}
+            }
+        }
+        if seeds.is_empty() {
+            return Self::default();
+        }
+
+        let mut seen: HashSet<*const Value> = HashSet::new();
+        let mut pending: Vec<(*const Value, &serde_json::Map<String, Value>)> = Vec::new();
+        for property in properties.values() {
+            if let Value::Object(map) = property {
+                let ptr = std::ptr::from_ref(property);
+                seen.insert(ptr);
+                pending.push((ptr, map));
+            }
+        }
+        const NAMED_SUBSCHEMAS: [&str; 4] = [
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+            "dependencies",
+        ];
+        #[derive(Clone, Copy)]
+        enum Bearing {
+            Same,
+            Flipped,
+            Both,
+        }
+        let mut rev_edges: HashMap<*const Value, Vec<(*const Value, Bearing)>> = HashMap::new();
+        while let Some((parent, map)) = pending.pop() {
+            #[cfg(test)]
+            WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
+            let mut link = |child: &'a Value, bearing: Bearing| {
+                let Value::Object(child_map) = child else {
+                    return;
+                };
+                let child_ptr = std::ptr::from_ref(child);
+                rev_edges
+                    .entry(child_ptr)
+                    .or_default()
+                    .push((parent, bearing));
+                if seen.insert(child_ptr) {
+                    pending.push((child_ptr, child_map));
+                }
+            };
+            for (key, value) in map {
+                let key = key.as_str();
+                if key == "$ref" {
+                    if let Some(target) = value
+                        .as_str()
+                        .and_then(|r| r.strip_prefix('#'))
+                        .filter(|p| p.starts_with('/'))
+                        .and_then(|p| parameters.pointer(p))
+                    {
+                        link(target, Bearing::Same);
+                    }
+                } else if ONE_SCHEMA.contains(&key) {
+                    match value {
+                        Value::Array(items) => {
+                            items.iter().for_each(|item| link(item, Bearing::Same));
+                        }
+                        one => {
+                            let bearing = match key {
+                                "not" => Bearing::Flipped,
+                                "if" => Bearing::Both,
+                                _ => Bearing::Same,
+                            };
+                            link(one, bearing);
+                        }
+                    }
+                } else if LISTED_SCHEMAS.contains(&key) {
+                    let bearing = if key == "oneOf" {
+                        Bearing::Both
+                    } else {
+                        Bearing::Same
+                    };
+                    if let Value::Array(items) = value {
+                        items.iter().for_each(|item| link(item, bearing));
+                    }
+                } else if NAMED_SUBSCHEMAS.contains(&key) {
+                    if let Value::Object(named) = value {
+                        named.values().for_each(|child| link(child, Bearing::Same));
+                    }
+                }
+            }
+        }
+
+        let mut queue: Vec<(*const Value, bool)> =
+            seeds.into_iter().map(|ptr| (ptr, false)).collect();
+        let mut marked: HashSet<(*const Value, bool)> = queue.iter().copied().collect();
+        while let Some((cur, negated)) = queue.pop() {
+            #[cfg(test)]
+            WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
+            if let Some(parents) = rev_edges.get(&cur) {
+                for &(parent, bearing) in parents {
+                    let (first, second) = match bearing {
+                        Bearing::Same => (negated, None),
+                        Bearing::Flipped => (!negated, None),
+                        Bearing::Both => (false, Some(true)),
+                    };
+                    for polarity in std::iter::once(first).chain(second) {
+                        let next = (parent, polarity);
+                        if marked.insert(next) {
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            marked,
+            _owner: PhantomData,
+        }
+    }
+
+    /// `property` is matched by address: pass the node in `parameters["properties"]`, as
+    /// [`arguments`] hands it out. A resolved or cloned copy reads as holding no word.
+    pub(super) fn contains(&self, property: &Value) -> bool {
+        self.marked.contains(&(std::ptr::from_ref(property), false))
+    }
+}
+
 pub(super) fn has_local_reference(schema: &Value) -> bool {
     match schema {
         Value::Object(map) => map.iter().any(|(key, value)| {
@@ -723,5 +892,301 @@ mod tests {
             ])
         );
         assert_eq!(repeated, built(&schema(vec!["a"])));
+    }
+
+    #[test]
+    fn word_holders_walks_refs_subschemas_cycles_and_isolates_siblings() {
+        let root = value!({
+            "$defs": {
+                "Word": {"type": "string", "const": "i<parameter_count"},
+                "Plain": {"type": "string", "const": "plain", "description": "<parameter in doc"},
+                "Hub": {"anyOf": [{"$ref": "#/$defs/Plain"}, {"$ref": "#/$defs/Word"}]},
+                "Dead": {"oneOf": [{"type": "string", "enum": ["a", "b"]}]},
+                "a/b": {"const": "<parameter"},
+                "Unused": {"const": "<parameter"},
+                "CycA": {"anyOf": [{"$ref": "#/$defs/CycB"}, {"$ref": "#/$defs/Word"}]},
+                "CycB": {"anyOf": [{"$ref": "#/$defs/CycA"}, {"const": "ok"}]},
+                "PureA": {"$ref": "#/$defs/PureB"},
+                "PureB": {"$ref": "#/$defs/PureA"},
+            },
+            "definitions": {
+                "OldWord": {"enum": ["<parameter"]},
+            },
+            "properties": {
+                "direct_const": {"type": "string", "const": "i<parameter_count"},
+                "direct_enum": {"enum": [42, "x<parameter"]},
+                "via_ref": {"$ref": "#/$defs/Hub"},
+                "via_definitions": {"$ref": "#/definitions/OldWord"},
+                "via_escaped_ref": {"$ref": "#/$defs/a~1b"},
+                "via_prop_ref": {"$ref": "#/properties/direct_const"},
+                "via_one_of": {"oneOf": [{"$ref": "#/$defs/Dead"}, {"$ref": "#/$defs/Word"}]},
+                "via_all_of": {"allOf": [{"type": "string"}, {"const": "<parameter"}]},
+                "via_if_then": {"type": "string", "if": {"minLength": 5}, "then": {"const": "i<parameter_count"}},
+                "via_if_else": {"type": "string", "if": {"minLength": 5}, "else": {"const": "i<parameter_count"}},
+                "via_not": {"not": {"not": {"const": "<parameter"}}},
+                "via_props": {"properties": {"nested": {"const": "<parameter"}}},
+                "via_pattern_props": {"patternProperties": {"^x": {"const": "<parameter"}}},
+                "via_dep_schemas": {"dependentSchemas": {"a": {"const": "<parameter"}}},
+                "via_dependencies": {"dependencies": {"a": {"const": "<parameter"}, "b": ["c"]}},
+                "via_addl_props": {"additionalProperties": {"const": "<parameter"}},
+                "via_items_obj": {"items": {"const": "<parameter"}},
+                "via_items_arr": {"items": [{"type": "string"}, {"enum": ["<parameter"]}]},
+                "via_prefix_items": {"prefixItems": [{"type": "string"}, {"const": "<parameter"}]},
+                "const": {"type": "string", "const": "i<parameter_count"},
+                "local_used": {
+                    "$ref": "#/properties/local_used/$defs/LocalW",
+                    "$defs": {"LocalW": {"const": "<parameter"}},
+                },
+                "via_cycle_a": {"$ref": "#/$defs/CycA"},
+                "via_cycle_b": {"$ref": "#/$defs/CycB"},
+                "pure_cycle": {"$ref": "#/$defs/PureA"},
+                "plain_only": {"$ref": "#/$defs/Plain"},
+                "dead_only": {"$ref": "#/$defs/Dead"},
+                "sibling_plain": {"type": "string"},
+                "doc_only": {"type": "string", "description": "<parameter", "default": "<parameter", "examples": ["<parameter"]},
+                "default_obj": {"type": "string", "default": {"const": "<parameter"}},
+                "local_unused": {"type": "string", "$defs": {"LocalU": {"const": "<parameter"}}},
+                "bool_schema": false,
+                "root_ref": {"$ref": "#"},
+                "ext_ref": {"$ref": "https://example.com/Word"},
+                "anchor_ref": {"$ref": "#Word"},
+                "dangling_ref": {"$ref": "#/$defs/Missing"},
+            }
+        });
+        let holders = WordHolders::of(&root, "<parameter");
+        for name in [
+            "direct_const",
+            "direct_enum",
+            "via_ref",
+            "via_definitions",
+            "via_escaped_ref",
+            "via_prop_ref",
+            "via_one_of",
+            "via_all_of",
+            "via_if_then",
+            "via_if_else",
+            "via_not",
+            "via_props",
+            "via_pattern_props",
+            "via_dep_schemas",
+            "via_dependencies",
+            "via_addl_props",
+            "via_items_obj",
+            "via_items_arr",
+            "via_prefix_items",
+            "const",
+            "local_used",
+            "via_cycle_a",
+            "via_cycle_b",
+        ] {
+            assert!(
+                holders.contains(&root["properties"][name]),
+                "{name} must report true"
+            );
+        }
+        for name in [
+            "pure_cycle",
+            "plain_only",
+            "dead_only",
+            "sibling_plain",
+            "doc_only",
+            "default_obj",
+            "local_unused",
+            "bool_schema",
+            "root_ref",
+            "ext_ref",
+            "anchor_ref",
+            "dangling_ref",
+        ] {
+            assert!(
+                !holders.contains(&root["properties"][name]),
+                "{name} must report false"
+            );
+        }
+
+        let reversed_cycle = value!({
+            "$defs": {
+                "Word": {"const": "<parameter"},
+                "CycA": {"anyOf": [{"$ref": "#/$defs/CycB"}, {"$ref": "#/$defs/Word"}]},
+                "CycB": {"anyOf": [{"$ref": "#/$defs/CycA"}, {"const": "ok"}]},
+            },
+            "properties": {
+                "via_b": {"$ref": "#/$defs/CycB"},
+                "via_a": {"$ref": "#/$defs/CycA"},
+                "plain": {"type": "string"},
+            }
+        });
+        let rev_holders = WordHolders::of(&reversed_cycle, "<parameter");
+        assert!(rev_holders.contains(&reversed_cycle["properties"]["via_b"]));
+        assert!(rev_holders.contains(&reversed_cycle["properties"]["via_a"]));
+        assert!(!rev_holders.contains(&reversed_cycle["properties"]["plain"]));
+
+        let not_root = value!({
+            "$defs": {
+                "Word": {"const": "i<parameter_count"},
+                "NotWord": {"not": {"const": "i<parameter_count"}},
+                "CycNot": {"anyOf": [{"not": {"$ref": "#/$defs/CycNot"}}, {"const": "<parameter"}]},
+            },
+            "properties": {
+                "not_only": {"type": "string", "not": {"const": "London<parameter name=\"days\">3"}},
+                "triple_not": {"not": {"not": {"not": {"const": "<parameter"}}}},
+                "via_not_ref": {"not": {"$ref": "#/$defs/Word"}},
+                "double_not": {"type": "string", "not": {"not": {"const": "i<parameter_count"}}},
+                "via_double_not_ref": {"not": {"$ref": "#/$defs/NotWord"}},
+                "not_and_pos": {"anyOf": [{"not": {"const": "<parameter"}}, {"const": "<parameter"}]},
+                "via_cyc_not": {"$ref": "#/$defs/CycNot"},
+            }
+        });
+        let not_holders = WordHolders::of(&not_root, "<parameter");
+        for name in ["not_only", "triple_not", "via_not_ref"] {
+            assert!(
+                !not_holders.contains(&not_root["properties"][name]),
+                "{name} must report false under odd negation"
+            );
+        }
+        for name in [
+            "double_not",
+            "via_double_not_ref",
+            "not_and_pos",
+            "via_cyc_not",
+        ] {
+            assert!(
+                not_holders.contains(&not_root["properties"][name]),
+                "{name} must report true under even negation"
+            );
+        }
+        let cloned = not_root["properties"]["double_not"].clone();
+        assert!(
+            !not_holders.contains(&cloned),
+            "contains matches by address, not value"
+        );
+
+        let bearing_root = value!({
+            "properties": {
+                "if_not_then_false": {"type": "string", "if": {"not": {"const": "i<parameter_count"}}, "then": false},
+                "if_pos": {"type": "string", "if": {"const": "i<parameter_count"}, "then": {"minLength": 1}},
+                "not_if": {"not": {"if": {"const": "i<parameter_count"}, "then": {"minLength": 1}}},
+                "one_of_true_not": {"type": "string", "oneOf": [true, {"not": {"const": "i<parameter_count"}}]},
+                "one_of_not_str": {"type": "string", "oneOf": [{"not": {"const": "i<parameter_count"}}, {"type": "string"}]},
+                "not_one_of": {"type": "string", "not": {"oneOf": [{"const": "i<parameter_count"}, {"type": "string"}]}},
+                "any_of_not": {"anyOf": [{"not": {"const": "i<parameter_count"}}]},
+                "then_not": {"type": "string", "if": {"minLength": 1}, "then": {"not": {"const": "i<parameter_count"}}},
+                "props_not": {"properties": {"x": {"not": {"const": "i<parameter_count"}}}},
+                "items_arr_not": {"items": [{"not": {"const": "i<parameter_count"}}]},
+            }
+        });
+        let bearing_holders = WordHolders::of(&bearing_root, "<parameter");
+        for name in [
+            "if_not_then_false",
+            "if_pos",
+            "not_if",
+            "one_of_true_not",
+            "one_of_not_str",
+            "not_one_of",
+        ] {
+            assert!(
+                bearing_holders.contains(&bearing_root["properties"][name]),
+                "{name} must report true across if/oneOf bearing"
+            );
+        }
+        for name in ["any_of_not", "then_not", "props_not", "items_arr_not"] {
+            assert!(
+                !bearing_holders.contains(&bearing_root["properties"][name]),
+                "{name} must keep polarity without flipping or widening"
+            );
+        }
+
+        WORD_VISITS.with(|v| v.set(0));
+        let empty = value!({"type": "object", "properties": {}});
+        assert!(!WordHolders::of(&empty, "<parameter").contains(&empty));
+        assert_eq!(
+            WORD_VISITS.with(|v| v.get()),
+            0,
+            "empty properties skip scan"
+        );
+
+        let cross_prop = value!({
+            "properties": {
+                "copy": {"$ref": "#/properties/orig"},
+                "orig": {"const": "<parameter"},
+            }
+        });
+        WORD_VISITS.with(|v| v.set(0));
+        let cp = WordHolders::of(&cross_prop, "<parameter");
+        let cp_visits = WORD_VISITS.with(|v| v.get());
+        assert!(cp.contains(&cross_prop["properties"]["copy"]));
+        assert!(cp.contains(&cross_prop["properties"]["orig"]));
+        assert_eq!(
+            cp_visits, 8,
+            "4 scan + 2 graph (orig visited once) + 2 bfs = 8"
+        );
+    }
+
+    #[test]
+    fn word_holders_stays_linear_on_deep_chains_dead_branches_and_wide_unions() {
+        let mut chain_defs = serde_json::Map::new();
+        for i in 0..=4_097 {
+            let next = if i == 4_097 {
+                value!({"type": "string"})
+            } else {
+                value!({"$ref": format!("#/$defs/N{}", i + 1)})
+            };
+            chain_defs.insert(format!("N{i}"), next);
+        }
+        let mut d1_props = serde_json::Map::new();
+        for i in 0..2_000 {
+            d1_props.insert(format!("p{i}"), value!({"$ref": "#/$defs/N0"}));
+        }
+        let d1 = value!({"$defs": chain_defs, "properties": d1_props});
+        WORD_VISITS.with(|v| v.set(0));
+        let d1_holders = WordHolders::of(&d1, "<parameter");
+        let d1_visits = WORD_VISITS.with(|v| v.get());
+        assert!(
+            d1_visits <= 7_000,
+            "D1 must stay on single-pass fast path, got {d1_visits} visits"
+        );
+        assert!(!d1_holders.contains(&d1["properties"]["p0"]));
+        assert!(!d1_holders.contains(&d1["properties"]["p1999"]));
+
+        let mut dead_defs = serde_json::Map::new();
+        dead_defs.insert("Word".to_string(), value!({"const": "i<parameter_count"}));
+        for i in 0..=3_000 {
+            let next = if i == 3_000 {
+                value!({"type": "string"})
+            } else {
+                value!({"$ref": format!("#/$defs/D{}", i + 1)})
+            };
+            dead_defs.insert(format!("D{i}"), next);
+        }
+        let mut d2_props = serde_json::Map::new();
+        d2_props.insert("sibling".to_string(), value!({"type": "string"}));
+        for i in 0..2_000 {
+            d2_props.insert(
+                format!("p{i}"),
+                value!({"anyOf": [{"$ref": "#/$defs/Word"}, {"$ref": "#/$defs/D0"}]}),
+            );
+        }
+        let d2 = value!({"$defs": dead_defs, "properties": d2_props});
+        WORD_VISITS.with(|v| v.set(0));
+        let d2_holders = WordHolders::of(&d2, "<parameter");
+        let d2_visits = WORD_VISITS.with(|v| v.get());
+        assert!(
+            d2_visits <= 28_000,
+            "D2 must visit each node once, got {d2_visits} visits"
+        );
+        assert!(!d2_holders.contains(&d2["properties"]["sibling"]));
+        assert!(d2_holders.contains(&d2["properties"]["p0"]));
+        assert!(d2_holders.contains(&d2["properties"]["p1999"]));
+
+        let wide_branches: Vec<Value> = (0..4_096).map(|_| value!({"type": "string"})).collect();
+        let wide = value!({"properties": {"p": {"anyOf": wide_branches}}});
+        WORD_VISITS.with(|v| v.set(0));
+        let wide_holders = WordHolders::of(&wide, "<parameter");
+        let wide_visits = WORD_VISITS.with(|v| v.get());
+        assert!(
+            !wide_holders.contains(&wide["properties"]["p"]),
+            "4,096 plain string branches must not fail open"
+        );
+        assert!(wide_visits <= 4_200, "wide union fast path: {wide_visits}");
     }
 }

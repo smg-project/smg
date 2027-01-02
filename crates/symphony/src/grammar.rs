@@ -757,9 +757,10 @@ impl Format {
         }
     }
 
-    /// Whether the tag takes every value a tool's schema allows, save a string with `<parameter` in a
-    /// `<function=` call. A Python call's value of no single type ends at its first `)`, and Gemma's
-    /// untyped values hold no array or object.
+    /// Whether the tag takes every value a tool's schema allows, save a string holding the word that
+    /// opens another parameter (`<parameter`, `<param`, `<arg_key` and the like). A Python call's
+    /// value of no single type ends at its first `)`, and Gemma's untyped values hold no array or
+    /// object.
     pub fn takes_every_value(&self) -> bool {
         !matches!(
             self.call_syntax(),
@@ -768,11 +769,13 @@ impl Format {
     }
 
     /// Whether the tag of a tool without `properties` takes any arguments the model can write: a
-    /// `<function=` call's value holds no `<parameter`, and a shaped call may take one parameter
-    /// alone.
+    /// value of a `<function=`, attributed or keyed call whose tags the grammar writes holds no word
+    /// that opens another parameter, and a shaped call may take one parameter alone.
     pub fn frees_arguments(&self) -> bool {
         match self.call_syntax() {
             Some(CallSyntax::Tagged(..)) => false,
+            Some(CallSyntax::Attributed(tags)) if tags.typing != Typing::TypeAttribute => false,
+            Some(CallSyntax::Keyed(tags)) if *tags != KeyedTags::PLAIN => false,
             Some(CallSyntax::Shaped(shape)) => !matches!(shape.arguments, Arguments::Params { .. }),
             _ => self.takes_every_value(),
         }
@@ -2411,7 +2414,9 @@ mod tests {
                             {"type": "const_string", "value": "true\">"},
                             {"type": "any_text", "excludes": [
                                 "</｜DSML｜ parameter>",
+                                "<｜DSML｜",
                                 "</｜DSML｜ invoke>",
+                                "<｜DSML｜ invoke name=\"",
                                 "</｜DSML｜ calls>",
                             ]},
                         ]},
@@ -2473,7 +2478,9 @@ mod tests {
                             {"type": "const_string", "value": "true\">"},
                             {"type": "any_text", "excludes": [
                                 "</｜DSML｜parameter>",
+                                "<｜DSML｜",
                                 "</｜DSML｜invoke>",
+                                "<｜DSML｜invoke name=\"",
                                 "</｜DSML｜tool_calls>",
                             ]},
                         ]},
@@ -2639,8 +2646,21 @@ mod tests {
             [
                 "qwen3_tagged",
                 "qwen3_tagged_direct",
+                "deepseek_v4",
+                "deepseek_v4.1",
                 "seed_oss",
+                "hy4",
+                "hy_v3",
+                "ling",
+                "minimax_m2",
+                "steptml",
+                "minicpm5",
+                "dots3",
+                "glm4",
+                "k2_horizon",
+                "longcat",
                 "muse_spark",
+                "deepseek_v3.2",
                 "zaya",
                 "step5",
                 "beam",

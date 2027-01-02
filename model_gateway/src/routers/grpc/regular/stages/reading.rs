@@ -530,10 +530,16 @@ mod tests {
             constraint
         };
         let tools = json!([tool("a", true), tool("b", false)]);
-        let (kind, tag) = constrained(Some("xgrammar-0.2.7"), json!({"tools": tools}))
+        let strict = json!([tool("a", true)]);
+        let (kind, tag) = constrained(Some("xgrammar-0.2.7"), json!({"tools": strict}))
             .expect("the strict tool's");
         assert_eq!(kind, "structural_tag");
         assert!(tag.contains("triggered_tags"), "{tag}");
+        assert_eq!(
+            constrained(Some("xgrammar-0.2.7"), json!({"tools": tools})),
+            None,
+            "`b`'s values would stop at the next parameter's word"
+        );
         let qwen = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": tools});
         let (_, tag) = constrained(Some("xgrammar-0.2.7"), qwen).expect("the strict tool's");
         assert_eq!(
@@ -585,7 +591,7 @@ mod tests {
             );
         }
         for silent in [None, Some("older")] {
-            assert_eq!(constrained(silent, json!({"tools": tools})), None);
+            assert_eq!(constrained(silent, json!({"tools": strict})), None);
         }
         let mut loose = tool("b", true);
         loose["function"]["parameters"]["properties"]["zip"] =

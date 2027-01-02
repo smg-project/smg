@@ -2195,6 +2195,362 @@ fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
 }
 
 #[test]
+fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
+    use symphony::formats::Table;
+
+    struct Case {
+        table: Table,
+        before_value: &'static str,
+        after_first_value: &'static str,
+        second_param: &'static str,
+        after_call: &'static str,
+        word: &'static str,
+        other_word: Option<&'static str>,
+        typed_tail: &'static str,
+        next_call: Option<&'static str>,
+    }
+
+    let cases = [
+        Case {
+            table: Table::DeepSeekV3_2,
+            before_value: "\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"forecast\">\n\
+                           <｜DSML｜parameter name=\"location\" string=\"true\">",
+            after_first_value: "</｜DSML｜parameter>\n",
+            second_param:
+                "<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n",
+            after_call: "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+            word: "<｜DSML｜parameter",
+            other_word: Some("<｜DSML｜ parameter"),
+            typed_tail: " string=\"false\">3",
+            next_call: Some("<｜DSML｜invoke name=\"forecast\">"),
+        },
+        Case {
+            table: Table::DeepSeekV4,
+            before_value: "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"forecast\">\n\
+                           <｜DSML｜parameter name=\"location\" string=\"true\">",
+            after_first_value: "</｜DSML｜parameter>\n",
+            second_param:
+                "<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n",
+            after_call: "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+            word: "<｜DSML｜parameter",
+            other_word: Some("<｜DSML｜ parameter"),
+            typed_tail: " string=\"false\">3",
+            next_call: Some("<｜DSML｜invoke name=\"forecast\">"),
+        },
+        Case {
+            table: Table::DeepSeekV4_1,
+            before_value: "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"forecast\">\n\
+                           <｜DSML｜ parameter name=\"location\" string=\"true\">",
+            after_first_value: "</｜DSML｜ parameter>\n",
+            second_param:
+                "<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n",
+            after_call: "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            word: "<｜DSML｜ parameter",
+            other_word: Some("<｜DSML｜parameter"),
+            typed_tail: " string=\"false\">3",
+            next_call: Some("<｜DSML｜ invoke name=\"forecast\">"),
+        },
+        Case {
+            table: Table::MinimaxM2,
+            before_value: "\n<minimax:tool_call>\n<invoke name=\"forecast\">\n\
+                           <parameter name=\"location\">",
+            after_first_value: "</parameter>\n",
+            second_param: "<parameter name=\"days\">3</parameter>\n",
+            after_call: "</invoke>\n</minimax:tool_call>",
+            word: "<parameter",
+            other_word: None,
+            typed_tail: ">3",
+            next_call: None,
+        },
+        Case {
+            table: Table::Dots3,
+            before_value: "<dots_function_call>\n<invoke name=\"forecast\">\n\
+                           <parameter name=\"location\">\n",
+            after_first_value: "\n</parameter>\n",
+            second_param: "<parameter name=\"days\">\n3\n</parameter>\n",
+            after_call: "</invoke>\n</dots_function_call>",
+            word: "<parameter",
+            other_word: None,
+            typed_tail: ">\n3",
+            next_call: None,
+        },
+        Case {
+            table: Table::Steptml,
+            before_value: "<｜tool_calls_begin｜>\n<｜tool_call_begin｜>\nfunction<｜tool_sep｜>\
+                           <steptml:invoke name=\"forecast\"><steptml:parameter name=\"location\">",
+            after_first_value: "</steptml:parameter>",
+            second_param: "<steptml:parameter name=\"days\">3</steptml:parameter>",
+            after_call: "</steptml:invoke><｜tool_call_end｜><｜tool_calls_end｜>",
+            word: "<steptml:parameter",
+            other_word: None,
+            typed_tail: ">3",
+            next_call: None,
+        },
+        Case {
+            table: Table::MiniCpm5,
+            before_value: "<function name=\"forecast\"><param name=\"location\">",
+            after_first_value: "</param>",
+            second_param: "<param name=\"days\">3</param>",
+            after_call: "</function>",
+            word: "<param",
+            other_word: None,
+            typed_tail: ">3",
+            next_call: None,
+        },
+    ];
+
+    let mut tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "forecast".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"location": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["location"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+
+    for case in &cases {
+        for strict in [false, true] {
+            tools[0].function.strict = strict.then_some(true);
+            let tag = case
+                .table
+                .format()
+                .grammar(&tools, true, false)
+                .expect("a tag");
+            let what = format!("{:?}, strict {strict}", case.table);
+            let wrap = |value: &str, with_second: bool| {
+                let second = if with_second { case.second_param } else { "" };
+                format!(
+                    "{}{value}{}{second}{}",
+                    case.before_value, case.after_first_value, case.after_call
+                )
+            };
+            assert!(
+                accepts(&tag, &wrap("London", true)),
+                "{what}: every value closed"
+            );
+            assert!(
+                accepts(&tag, &wrap("London", false)),
+                "{what}: optional parameter omitted"
+            );
+            assert!(
+                accepts(&tag, &wrap("London < Paris", true)),
+                "{what}: a value holding a bare less-than sign"
+            );
+            assert!(
+                !accepts(
+                    &tag,
+                    &wrap(
+                        &format!("London\n{} name=\"days\"{}", case.word, case.typed_tail),
+                        false
+                    )
+                ),
+                "{what}: a value running over the next parameter's tag"
+            );
+            assert!(
+                !accepts(
+                    &tag,
+                    &wrap(
+                        &format!("London\n{} name='days'{}", case.word, case.typed_tail),
+                        false
+                    )
+                ),
+                "{what}: the opener's word with a single-quoted attribute"
+            );
+            assert!(
+                !accepts(
+                    &tag,
+                    &wrap(
+                        &format!("London\n{} name= \"days\"{}", case.word, case.typed_tail),
+                        false
+                    )
+                ),
+                "{what}: the opener's word with a space after ="
+            );
+            assert!(
+                !accepts(
+                    &tag,
+                    &wrap(
+                        &format!("London\n{} name=days\"{}", case.word, case.typed_tail),
+                        false
+                    )
+                ),
+                "{what}: the opener's word without an opening quote"
+            );
+            assert!(
+                !accepts(&tag, &wrap(&format!("London {}s>", case.word), true)),
+                "{what}: the opener's word in the plural"
+            );
+            if let Some(other_word) = case.other_word {
+                assert!(
+                    !accepts(
+                        &tag,
+                        &wrap(
+                            &format!("London\n{other_word} name=\"days\"{}", case.typed_tail),
+                            false
+                        )
+                    ),
+                    "{what}: a value running over the other DSML spelling"
+                );
+            }
+            if let Some(next_call) = case.next_call {
+                assert!(
+                    !accepts(&tag, &wrap(&format!("London\n{next_call}"), false)),
+                    "{what}: a value running over the next call's opener"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_keyed_value_stops_before_the_next_keys_opening_word() {
+    use symphony::formats::Table;
+
+    struct Case {
+        table: Table,
+        before_value: &'static str,
+        after_first_value: &'static str,
+        second_param: &'static str,
+        after_call: &'static str,
+        word: &'static str,
+        key_rest: &'static str,
+    }
+
+    let cases = [
+        Case {
+            table: Table::Glm4,
+            before_value: "<tool_call>forecast\n<arg_key>location</arg_key>\n<arg_value>",
+            after_first_value: "</arg_value>\n",
+            second_param: "<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n",
+            after_call: "</tool_call>",
+            word: "<arg_key",
+            key_rest: "days</arg_key>\n<arg_value>3",
+        },
+        Case {
+            table: Table::Ling,
+            before_value: "<tool_call>forecast\n<arg_key>location</arg_key>\n<arg_value>",
+            after_first_value: "</arg_value>",
+            second_param: "<arg_key>days</arg_key>\n<arg_value>3</arg_value>",
+            after_call: "\n</tool_call>",
+            word: "<arg_key",
+            key_rest: "days</arg_key>\n<arg_value>3",
+        },
+        Case {
+            table: Table::Hy4,
+            before_value: "<tool_calls:opensource><tool_call:opensource>forecast\
+                           <arg_key:opensource>location</arg_key:opensource><arg_value:opensource>",
+            after_first_value: "</arg_value:opensource>",
+            second_param: "<arg_key:opensource>days</arg_key:opensource>\
+                           <arg_value:opensource>3</arg_value:opensource>",
+            after_call: "</tool_call:opensource></tool_calls:opensource>",
+            word: "<arg_key:opensource",
+            key_rest: "days</arg_key:opensource><arg_value:opensource>3",
+        },
+        Case {
+            table: Table::HyV3,
+            before_value: "<tool_calls>\n<tool_call>forecast<tool_sep>\n\
+                           <arg_key>location</arg_key>\n<arg_value>",
+            after_first_value: "</arg_value>\n",
+            second_param: "<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n",
+            after_call: "</tool_call>\n</tool_calls>",
+            word: "<arg_key",
+            key_rest: "days</arg_key>\n<arg_value>3",
+        },
+        Case {
+            table: Table::K2Horizon,
+            before_value: "<ifm|tool_calls>\n<ifm|tool_call>forecast\n\
+                           <ifm|arg_key>location</ifm|arg_key>\n<ifm|arg_value>",
+            after_first_value: "</ifm|arg_value>\n",
+            second_param: "<ifm|arg_key>days</ifm|arg_key>\n<ifm|arg_value>3</ifm|arg_value>\n",
+            after_call: "</ifm|tool_call>\n</ifm|tool_calls>",
+            word: "<ifm|arg_key",
+            key_rest: "days</ifm|arg_key>\n<ifm|arg_value>3",
+        },
+        Case {
+            table: Table::LongCat,
+            before_value: "<longcat_tool_call>forecast\n\
+                           <longcat_arg_key>location</longcat_arg_key>\n<longcat_arg_value>",
+            after_first_value: "</longcat_arg_value>\n",
+            second_param: "<longcat_arg_key>days</longcat_arg_key>\n\
+                           <longcat_arg_value>3</longcat_arg_value>\n",
+            after_call: "</longcat_tool_call>",
+            word: "<longcat_arg_key",
+            key_rest: "days</longcat_arg_key>\n<longcat_arg_value>3",
+        },
+    ];
+
+    let mut tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "forecast".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"location": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["location"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+
+    for case in &cases {
+        for strict in [false, true] {
+            tools[0].function.strict = strict.then_some(true);
+            let tag = case
+                .table
+                .format()
+                .grammar(&tools, true, false)
+                .expect("a tag");
+            let what = format!("{:?}, strict {strict}", case.table);
+            let wrap = |value: &str, with_second: bool| {
+                let second = if with_second { case.second_param } else { "" };
+                format!(
+                    "{}{value}{}{second}{}",
+                    case.before_value, case.after_first_value, case.after_call
+                )
+            };
+            assert!(
+                accepts(&tag, &wrap("London", true)),
+                "{what}: every value closed"
+            );
+            assert!(
+                accepts(&tag, &wrap("London", false)),
+                "{what}: optional parameter omitted"
+            );
+            assert!(
+                accepts(&tag, &wrap("London < Paris", true)),
+                "{what}: a value holding a bare less-than sign"
+            );
+            assert!(
+                !accepts(
+                    &tag,
+                    &wrap(&format!("London\n{}>{}", case.word, case.key_rest), false)
+                ),
+                "{what}: a value running over the next key's tag"
+            );
+            assert!(
+                !accepts(
+                    &tag,
+                    &wrap(&format!("London\n{}={}", case.word, case.key_rest), false)
+                ),
+                "{what}: the opener's word with its closing bracket misspelled"
+            );
+            assert!(
+                !accepts(&tag, &wrap(&format!("London {}s>", case.word), true)),
+                "{what}: the opener's word in the plural"
+            );
+        }
+    }
+}
+
+#[test]
 fn muse_glimmers_tags_take_what_its_chat_template_writes() {
     let Some((word, _)) = classes() else {
         return;

@@ -21,6 +21,7 @@ pub(super) fn calls(
 ) -> Grammar {
     let ends = Ends {
         close: tags.value_close,
+        next_open: tags.key_open.trim_end_matches('>'),
         call_exits: &markers.call_exits,
     };
     let calls = tools.iter().map(|tool| {
@@ -96,7 +97,7 @@ fn call(
 fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     calls::arguments(
         parameters,
-        || ends.text(),
+        ends,
         |key, value| argument(tags, key, value),
         || any_argument(tags, ends),
     )
@@ -151,7 +152,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</arg_value>", "</tool_call>", "<tool_call>"],
+            "excludes": ["</arg_value>", "<arg_key", "</tool_call>", "<tool_call>"],
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
@@ -513,6 +514,7 @@ mod tests {
             city[3],
             value!({"type": "any_text", "excludes": [
                 "</arg_value:opensource>",
+                "<arg_key:opensource",
                 "</tool_call:opensource>",
             ]})
         );
@@ -534,6 +536,63 @@ mod tests {
                 "{}",
                 format.name()
             );
+        }
+    }
+
+    #[test]
+    fn keyed_properties_naming_the_word_omit_it_while_siblings_still_exclude_it() {
+        let mut check = tool(
+            "check",
+            value!({
+                "type": "object",
+                "$defs": {
+                    "Any": {},
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"type": "string", "const": "i<arg_key_count"},
+                    "Big": {"type": "string", "const": format!("<arg_key{}", "a".repeat(64 * 1024))},
+                },
+                "properties": {
+                    "city": {"type": "string"},
+                    "expr": {"type": "string", "const": "i<arg_key_count"},
+                    "two_hop": {"$ref": "#/$defs/A"},
+                    "any_const": {"$ref": "#/$defs/Any", "const": "{\"<arg_key\": 1}"},
+                    "nullable_const": {"type": ["string", "null"], "const": "i<arg_key_count"},
+                    "big": {"$ref": "#/$defs/Big"},
+                },
+                "required": ["city", "expr", "two_hop", "any_const", "nullable_const", "big"],
+                "additionalProperties": false,
+            }),
+        );
+        check.function.strict = Some(true);
+        let payload = formats::glm4()
+            .grammar(&[check], true, false)
+            .expect("a grammar")
+            .payload();
+        let pairs = required_calls(&payload)[0]["content"]["elements"]
+            .as_array()
+            .expect("six pairs");
+        let excludes_of = |i: usize| -> Vec<&str> {
+            pairs[i]["elements"][3]["excludes"]
+                .as_array()
+                .expect("any_text excludes")
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect()
+        };
+        assert!(
+            excludes_of(0).contains(&"<arg_key"),
+            "plain sibling excludes"
+        );
+        for (idx, name) in [
+            (1, "expr"),
+            (2, "two_hop"),
+            (3, "any_const"),
+            (4, "nullable_const"),
+            (5, "big"),
+        ] {
+            let ex = excludes_of(idx);
+            assert!(!ex.contains(&"<arg_key"), "{name} omits <arg_key");
+            assert!(ex.contains(&"</arg_value>"), "{name} still excludes close");
         }
     }
 
