@@ -1934,3 +1934,91 @@ fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() 
         .expect("imported legacy");
     assert_eq!(effective_running_window(imported_legacy.as_ref()), Some(64));
 }
+
+#[test]
+fn mesh_sync_preserves_classifier_id2label_for_unscaled_and_grouped_dp_workers() {
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+        load::capacity::effective_running_window,
+    };
+
+    let id2label = HashMap::from([
+        (0u32, "NEGATIVE".to_string()),
+        (1u32, "POSITIVE".to_string()),
+    ]);
+    let mut card = ModelCard::new("cls-model");
+    card.id2label = id2label.clone();
+    card.num_labels = 2;
+
+    let build = |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(card.clone())
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .labels(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .discovered_labels(
+                    discovered
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+    let sync = |peer: &WorkerRegistry, id: &str, worker: &Arc<dyn Worker>| {
+        let state = worker_state_of(&WorkerId::from_string(id.to_string()), worker, "node-a");
+        let wire = bincode::serialize(&state).expect("encode");
+        peer.on_remote_worker_state(&remote_worker_state(
+            decode_worker_state(&wire).expect("decode"),
+        ));
+    };
+
+    let peer = WorkerRegistry::new();
+    let plain_cls = build(
+        "grpc://cls-plain:50051",
+        &[("custom", "yes"), ("max_num_seqs", "64")],
+        &[("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-cls-plain", &plain_cls);
+    let imported_plain = peer
+        .get_by_url("grpc://cls-plain:50051")
+        .expect("imported plain classifier");
+    assert_eq!(imported_plain.connection_mode(), &ConnectionMode::Grpc);
+    assert_eq!(
+        imported_plain.metadata().spec.runtime_type,
+        RuntimeType::Vllm
+    );
+    assert_eq!(imported_plain.worker_type(), &WorkerType::Decode);
+    assert_eq!(
+        imported_plain
+            .metadata()
+            .spec
+            .labels
+            .get("custom")
+            .map(String::as_str),
+        Some("yes")
+    );
+    assert_eq!(imported_plain.models()[0].id2label, id2label);
+    assert_eq!(effective_running_window(imported_plain.as_ref()), Some(64));
+
+    let dp4_cls = build(
+        "grpc://cls-dp4:50051",
+        &[("custom", "dp4"), ("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-cls-dp4", &dp4_cls);
+    let imported_dp4 = peer
+        .get_by_url("grpc://cls-dp4:50051")
+        .expect("imported dp4 classifier");
+    assert_eq!(imported_dp4.connection_mode(), &ConnectionMode::Grpc);
+    assert_eq!(imported_dp4.metadata().spec.runtime_type, RuntimeType::Vllm);
+    assert_eq!(imported_dp4.models()[0].id2label, id2label);
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(256));
+}

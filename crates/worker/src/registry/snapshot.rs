@@ -115,12 +115,10 @@ fn build_grpc_decode_windows(
     let facts: Vec<(Wire, &PdPairing, DecodeWindow<'_>)> = decodes
         .iter()
         .map(|d| {
+            let scaled = d.metadata().running_window_scale.1 > 1;
             let window = match (d.metadata().running_window, d.reported_window()) {
                 (None, Some(source)) => DecodeWindow::Reported(source),
-                (Some(w), Some(s))
-                    if d.metadata().running_window_scale > 1
-                        && d.max_running_requests() == Some(w) =>
-                {
+                (Some(w), Some(s)) if scaled && d.max_running_requests() == Some(w) => {
                     DecodeWindow::Reported(s)
                 }
                 (None, None) => DecodeWindow::Untracked,

@@ -393,27 +393,30 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             .or_else(|| self.reported_window().and_then(WindowSource::get))
     }
 
-    /// Keep the running window `load` states, for [`Self::max_running_requests`].
+    /// Keep the running window `load` states, for [`Self::max_running_requests`] or `effective_running_window`.
     fn record_running_window(&self, load: &WorkerLoadResponse) {
-        if self.metadata().running_window.is_none() || self.metadata().running_window_scale > 1 {
+        let (m, n) = (self.metadata(), self.metadata().running_window_scale.1);
+        if m.running_window.is_none()
+            || (n > 1 && (!load.dp_rank_count_unverified || load.loads.len() as u64 >= n))
+        {
             if let Some(source) = self.reported_window() {
                 source.record(load);
             }
         }
     }
 
-    /// Live running-window source for workers without a fixed label; [`Self::running_window_moves`]
-    /// and `RoutingSnapshot` both subscribe through it. While it is `Some` and no fixed label is
-    /// set, [`Self::max_running_requests`] must answer its [`WindowSource::get`].
+    /// Live running-window source for unlabelled and discovered grouped-DP workers;
+    /// [`Self::running_window_moves`] and `RoutingSnapshot` subscribe through it. Answers
+    /// [`Self::max_running_requests`] when unlabelled, or `effective_running_window` (seeded at label × scale) for grouped-DP.
     fn reported_window(&self) -> Option<WindowSource<'_>> {
         None
     }
 
-    /// Told of each move a load record makes to [`Self::max_running_requests`], which no registry
+    /// Told of each move a load record makes to the live running window, which no registry
     /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
     /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        if self.metadata().running_window.is_some() && self.metadata().running_window_scale <= 1 {
+        if self.metadata().running_window.is_some() && self.metadata().running_window_scale.1 <= 1 {
             return None;
         }
         self.reported_window().map(WindowSource::moves)
@@ -1165,7 +1168,7 @@ pub struct BasicWorker {
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
     pub(crate) liveness_retired: Arc<AtomicBool>,
-    /// The running window this worker's newest complete load record states.
+    /// Live running window: newest complete load record, or label × scale seed for grouped-DP.
     pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
     /// manager the instant the ZMQ handshake completes or a demoted worker
@@ -2006,7 +2009,7 @@ impl Worker for BasicWorker {
     }
 
     fn reported_window(&self) -> Option<WindowSource<'_>> {
-        (self.metadata.running_window.is_none() || self.metadata.running_window_scale > 1)
+        (self.metadata.running_window.is_none() || self.metadata.running_window_scale.1 > 1)
             .then(|| self.reported_window.source())
     }
 

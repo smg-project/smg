@@ -587,9 +587,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             None
         };
 
-        let s = metadata.running_window_scale;
-        let w = metadata.running_window.filter(|_| s > 1);
-        let seed = w.map_or(0, |w| u64::from(w).saturating_mul(s));
+        let (s, n) = metadata.running_window_scale;
+        let w = u64::from(metadata.running_window.unwrap_or(0));
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -614,7 +613,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
             liveness_retired: Arc::new(AtomicBool::new(false)),
-            reported_window: ReportedWindow::new(u16::try_from(seed).unwrap_or(u16::MAX)),
+            reported_window: ReportedWindow::new(if n > 1 { w.saturating_mul(s) } else { 0 }),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
             http_client,
