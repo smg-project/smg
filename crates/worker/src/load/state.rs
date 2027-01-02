@@ -202,6 +202,14 @@ impl LoadOutcome {
         }
         self
     }
+
+    pub(super) fn with_physical_dp_ranks(mut self, ranks: usize) -> Self {
+        if let Self::Report(s, _) = &mut self {
+            let w = u32::try_from(ranks).unwrap_or(u32::MAX);
+            s.complete_ranks = s.complete_at.map_or(w, |_| s.complete_ranks);
+        }
+        self
+    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -352,6 +360,7 @@ pub(super) struct Reading {
     lone_estimate_lead_ms: u8,
     unread_lead_ms: u8,
     complete_at: Option<Instant>,
+    /// Complete rank count when `complete_at` is `Some`, else physical DP rank width (0 = unset).
     complete_ranks: u32,
 }
 
@@ -1615,6 +1624,14 @@ impl LoadSnapshot {
         sample
             .scored()
             .then_some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    pub(super) fn physical_dp_ranks(&self, w: &dyn Worker) -> Option<u32> {
+        let e = self.entries.get(w.url())?;
+        let n = e
+            .matches_worker(w)
+            .then_some(e.sample.as_ref()?.complete_ranks)?;
+        (n > 0).then_some(n)
     }
 
     /// Authoritative scored-sample gate for current-rank overlap metadata: `Some` only when

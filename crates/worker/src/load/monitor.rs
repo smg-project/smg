@@ -560,7 +560,7 @@ struct PushedFile {
 
 static NEXT_PUSH_REVISION: AtomicU64 = AtomicU64::new(1);
 
-fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
+pub(super) fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
     if worker.dp_rank().is_some() {
         return 1;
     }
@@ -734,6 +734,7 @@ struct PollMerge {
     poll_window: PollWindow,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
+    physical_dp_ranks: usize,
 }
 
 struct PolledWidth {
@@ -1086,6 +1087,12 @@ impl PushedFile {
                     .map(|(r, &at)| (r, r.sampled_at.max(at))),
             )
         });
+        let w = self.coverage.floor().max(self.advertised_pushed_dp_ranks());
+        let physical = if transient {
+            load.current_ranks().count()
+        } else {
+            self.report.loads.len().max(w)
+        };
         let mut observe = Vec::new();
         for (row, sample) in load.loads.iter().zip(&self.samples) {
             if !row.verdict_excluded && row.is_placeholder {
@@ -1103,9 +1110,9 @@ impl PushedFile {
         );
         let outcome = outcome.with_poll_context(transient && !any_pub, (None, None));
         Some(if transient {
-            outcome.transient_window()
+            outcome.transient_window().with_physical_dp_ranks(physical)
         } else {
-            outcome
+            outcome.with_physical_dp_ranks(physical)
         })
     }
 
@@ -2047,6 +2054,7 @@ impl<G: Generation> WorkerMonitor<G> {
         file: Option<&PushedFile>,
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
+        physical: &mut usize,
     ) -> bool {
         let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
         let mut min_count = if load.loads.len() > polled_rows {
@@ -2055,6 +2063,7 @@ impl<G: Generation> WorkerMonitor<G> {
             0
         };
         let mut file_learned = 0;
+        *physical = min_count;
         if worker.dp_rank().is_none()
             && load.ranks_are_dp_ranks()
             && carries_per_rank_telemetry(is_grpc, load)
@@ -2077,6 +2086,7 @@ impl<G: Generation> WorkerMonitor<G> {
             } else {
                 min_count = min_count.max(learned);
             }
+            *physical = min_count.max(file_learned);
             // A legacy idle row and a cold placeholder can have identical gauges.
             if load.loads.iter().any(|row| row.is_placeholder) {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
@@ -2506,6 +2516,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let load = Arc::new(load);
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
+                        .with_physical_dp_ranks(merge.physical_dp_ranks)
                         .with_push_report(merge.revision, merge.freshness, merge.report_fresh);
                 if merge.has_pushed {
                     report = report.with_pushed();
@@ -2672,6 +2683,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut transient_window = false;
             let (mut remap_poll, mut keep_demoted) = (false, false);
             let mut has_pushed = false;
+            let mut physical_dp_ranks = 0;
             let mut poll_sampled_at = received;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
@@ -2701,8 +2713,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     let pushed_count = load.dp_rank_count != before_count
                         || load.dp_rank_count_unverified != before_unverified;
                     if !load.loads.is_empty() {
+                        let (mut pf, f) = (0, file.as_deref());
                         let file_floored =
-                            self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                            self.floor_rank_count(worker, f, load, polled_rows, &mut pf);
                         if merged.pushed > 0
                             && file
                                 .as_deref()
@@ -2739,6 +2752,9 @@ impl<G: Generation> WorkerMonitor<G> {
                             merged.placeholder_preserved && file.as_deref().is_none_or(no_def);
                         has_pushed =
                             file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
+                        let cur = load.current_ranks().count();
+                        let w = usize::try_from(before_count).unwrap_or(0).max(cur).max(pf);
+                        physical_dp_ranks = if transient_window { cur } else { w };
                     }
                 }
             }
@@ -2777,6 +2793,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 poll_window: (excl, merged.queued_window),
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
+                physical_dp_ranks,
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
