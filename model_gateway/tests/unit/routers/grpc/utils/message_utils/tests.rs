@@ -1590,7 +1590,7 @@ fn deepseek_v4_stand_in_dir() -> tempfile::TempDir {
         r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
                 "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
                 "post_processor": null, "decoder": null,
-                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+                "model": {"type": "BPE", "vocab": {"h": 0, "e": 1, "l": 2, "o": 3}, "merges": []}}"#,
     )
     .expect("tokenizer.json");
     std::fs::write(
@@ -2306,13 +2306,26 @@ async fn render_and_count_thinking_messages(
     request: &CreateMessageRequest,
     tokenizer: Arc<dyn Tokenizer>,
 ) -> ProcessedMessages {
+    render_and_count_thinking_messages_for(
+        request,
+        ProviderProfile::for_model(&request.model),
+        tokenizer,
+    )
+    .await
+}
+
+async fn render_and_count_thinking_messages_for(
+    request: &CreateMessageRequest,
+    provider: ProviderProfile,
+    tokenizer: Arc<dyn Tokenizer>,
+) -> ProcessedMessages {
     let (mut created, create_encoding) = process_messages(
         request,
         tokenizer.as_ref(),
         None,
         None,
         MediaPartOrder::MediaFirst,
-        ProviderProfile::for_model(&request.model),
+        provider,
     )
     .unwrap();
     let count: CountMessageTokensRequest =
@@ -2320,7 +2333,7 @@ async fn render_and_count_thinking_messages(
     let calls = || reading::call_turns_of_model(&request.model);
     let descriptions = || reading::needs_tool_descriptions_of_model(&request.model);
     let (mut counted, count_encoding, _) = process_messages_prompt(
-        MessagesPrompt::from(&count),
+        MessagesPrompt::for_count(&count, provider),
         tokenizer.as_ref(),
         None,
         None,
@@ -2347,7 +2360,7 @@ async fn render_and_count_thinking_messages(
     assert!(!created_ids.token_ids().is_empty());
     assert_eq!(created_ids.token_ids(), counted_ids.token_ids());
     let total = count_input_tokens(
-        MessagesPrompt::from(&count),
+        MessagesPrompt::for_count(&count, provider),
         tokenizer,
         &[],
         None,
@@ -2401,6 +2414,102 @@ async fn assert_messages_v41_explicit_thinking(
         enabled,
         "{thinking} + {effort}"
     );
+}
+
+#[tokio::test]
+async fn messages_v4_temperature_follows_the_rendered_thinking_mode() {
+    use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill_for;
+    const ALIAS: &str = "older-glm/deepseek-v4-pro";
+    const SERVED: &str = "toggle-projection/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([(SERVED, "toggle-projection/MiniMax-M3")]);
+    let dir = deepseek_v4_stand_in_dir();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let provider = ProviderProfile::for_resolved_model(ALIAS, Some(SERVED));
+    for (thinking, effort, enabled) in [
+        (json!({"type":"disabled"}), "high", false),
+        (json!({"type":"enabled","budget_tokens":1024}), "none", true),
+        (json!({"type":"adaptive"}), "none", true),
+        (Value::Null, "minimal", true),
+        (Value::Null, "none", false),
+    ] {
+        let mut req = thinking_messages_request(json!({
+            "model": ALIAS, "thinking": thinking, "output_config": {"effort": effort}, "temperature": 2
+        }));
+        provider.prepare_resolved_messages(&mut req).unwrap();
+        SERVED.clone_into(&mut req.model);
+        let r = render_and_count_thinking_messages_for(&req, provider, Arc::clone(&tok)).await;
+        let prefill = messages_reasoning_starts_in_prefill_for(
+            &req,
+            provider,
+            r.generation_prompt,
+            r.continued_final_message,
+            tok.as_ref(),
+        );
+        assert_eq!(
+            (
+                req.temperature,
+                r.text.ends_with("<｜Assistant｜><think>"),
+                prefill
+            ),
+            (Some(if enabled { 1.0 } else { 2.0 }), enabled, enabled),
+            "{thinking} {effort}"
+        );
+    }
+}
+
+#[test]
+fn deepseek_messages_boolean_template_agrees_on_render_parser_and_stop_thinking() {
+    use crate::routers::grpc::utils::{
+        messages_reasoning_starts_in_prefill_for, messages_user_thinking_for,
+    };
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(
+            "{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
+             {% if enable_thinking is defined and enable_thinking is false %}<think></think>\
+             {% else %}<think>{% endif %}"
+                .to_string(),
+        )
+        .unwrap();
+    let provider = ProviderProfile::DeepSeek;
+    for (thinking, effort, expected) in [
+        (Value::Null, json!("minimal"), true),
+        (Value::Null, Value::Null, true),
+        (Value::Null, json!("none"), false),
+        (json!({"type": "disabled"}), json!("high"), false),
+    ] {
+        let req: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "deepseek-v4-pro", "max_tokens": 32,
+            "thinking": thinking, "output_config": {"effort": effort},
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .unwrap();
+        let processed = process_messages(
+            &req,
+            &tokenizer,
+            None,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+        )
+        .unwrap()
+        .0;
+        let armed = messages_reasoning_starts_in_prefill_for(
+            &req,
+            provider,
+            processed.generation_prompt,
+            processed.continued_final_message,
+            &tokenizer,
+        );
+        let user = messages_user_thinking_for(&req, provider, &tokenizer);
+        assert_eq!(
+            (processed.text.ends_with("<think>"), armed, user),
+            (expected, expected, Some(expected)),
+            "{thinking} {effort}: {:?}",
+            processed.text
+        );
+    }
 }
 
 #[tokio::test]

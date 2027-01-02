@@ -487,7 +487,7 @@ pub fn messages_reasoning_starts_in_prefill_for(
     reasoning_starts_in_prefill(
         kwargs.as_ref(),
         request.reasoning_effort(),
-        request.thinking_toggle(),
+        messages_effective_thinking(request, provider, tokenizer),
         continued_final_message,
         tokenizer,
         provider,
@@ -506,10 +506,24 @@ pub fn messages_user_thinking_for(
     resolve_user_thinking(
         kwargs.as_ref(),
         request.reasoning_effort(),
-        request.thinking_toggle(),
+        messages_effective_thinking(request, provider, tokenizer),
         tokenizer,
         provider,
     )
+}
+
+/// Render-side twin of `message_utils`: when a renderer has no native effort off words,
+/// align parser arming and stop handling with the profile's resolved Messages thinking toggle.
+fn messages_effective_thinking(
+    request: &openai_protocol::messages::CreateMessageRequest,
+    provider: ProviderProfile,
+    tokenizer: &dyn Tokenizer,
+) -> Option<bool> {
+    if tokenizer.native_reasoning_effort_off_values().is_empty() {
+        request.template_thinking_for(provider)
+    } else {
+        request.thinking_toggle()
+    }
 }
 
 /// The selected worker's constrained decoding; under PD the decode worker's, whose engine generates

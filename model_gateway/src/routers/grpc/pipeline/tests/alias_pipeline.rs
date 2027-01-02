@@ -152,6 +152,7 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
             tools,
             None,
             OLD_CANONICAL.to_owned(),
+            ProviderProfile::for_model(OLD_CANONICAL),
             Arc::clone(&components),
             None,
             None,

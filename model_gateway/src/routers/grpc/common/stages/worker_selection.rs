@@ -2883,6 +2883,17 @@ impl WorkerSelectionStage {
         request_id: Option<&str>,
         needs_encode: impl FnOnce() -> bool,
     ) -> Result<(), Response> {
+        let snapshot = self.canonical_snapshot(model_id);
+        self.check_chat_roles_on(&snapshot, model_id, request_id, needs_encode)
+    }
+
+    pub(crate) fn check_chat_roles_on(
+        &self,
+        snapshot: &ModelWorkerSnapshot,
+        model_id: &str,
+        request_id: Option<&str>,
+        needs_encode: impl FnOnce() -> bool,
+    ) -> Result<(), Response> {
         let roles: &[(&str, RoutingPool)] = match self.mode {
             WorkerSelectionMode::Regular => &REGULAR_ROLES,
             WorkerSelectionMode::PrefillDecode => &PREFILL_DECODE_ROLES,
@@ -2891,7 +2902,6 @@ impl WorkerSelectionStage {
             }
             WorkerSelectionMode::EncodePrefillDecode => &PREFILL_DECODE_ROLES,
         };
-        let snapshot = self.canonical_snapshot(model_id);
         let missing: Vec<_> = roles
             .iter()
             .filter_map(|&(role, pool)| snapshot.pool(pool).is_empty().then_some(role))

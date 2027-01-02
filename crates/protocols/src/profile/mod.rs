@@ -32,6 +32,7 @@ use crate::{
         kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
         ProviderExt,
     },
+    messages::CreateMessageRequest,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -487,6 +488,57 @@ impl ProviderProfile {
         effort: &'a str,
     ) -> Result<&'a str, validator::ValidationError> {
         self.prompt_effort("output_config.effort", requested, canonical, effort)
+    }
+
+    /// Whether this profile mutates `/v1/messages` bodies, so HTTP forwarding must buffer them.
+    #[inline]
+    pub const fn mutates_messages(self) -> bool {
+        matches!(self, Self::DeepSeek)
+    }
+
+    /// Maximum allowed `/v1/messages` `temperature` for this profile (`2.0` on DeepSeek, `1.0` elsewhere).
+    #[inline]
+    pub const fn messages_max_temperature(self) -> f64 {
+        match self {
+            Self::DeepSeek => 2.0,
+            _ => 1.0,
+        }
+    }
+
+    /// Resolve the `/v1/messages` thinking toggle from `thinking.type` and `output_config.effort`.
+    #[inline]
+    pub(crate) fn messages_template_thinking(
+        self,
+        thinking: Option<bool>,
+        effort: Option<&str>,
+    ) -> Option<bool> {
+        match self {
+            Self::DeepSeek => Some(deepseek::messages_thinking(thinking, effort)),
+            _ => thinking.or_else(|| self.thinking_from_reasoning_effort(effort)),
+        }
+    }
+
+    /// Validate `/v1/messages` fields for this resolved profile without mutating `req`.
+    pub fn validate_resolved_messages(
+        self,
+        req: &CreateMessageRequest,
+    ) -> Result<(), validator::ValidationError> {
+        crate::messages_validation::validate_temperature(
+            req.temperature,
+            self.messages_max_temperature(),
+        )
+    }
+
+    /// Validate and apply profile-specific `/v1/messages` mutations for this resolved profile.
+    pub fn prepare_resolved_messages(
+        self,
+        req: &mut CreateMessageRequest,
+    ) -> Result<(), validator::ValidationError> {
+        self.validate_resolved_messages(req)?;
+        if self == Self::DeepSeek {
+            deepseek::prepare_messages(req);
+        }
+        Ok(())
     }
 
     fn prompt_effort<'a>(

@@ -14,6 +14,7 @@ use crate::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool, ToolUseBlock,
     },
+    profile::ProviderProfile,
 };
 
 /// Custom-tool fields the public API accepts that the typed definition does not model; they pass
@@ -114,15 +115,29 @@ fn validate_thread_beta(
     }
 }
 
+/// Checks Messages `temperature` against the profile's upper bound (`0..=max`).
+pub(crate) fn validate_temperature(
+    temperature: Option<f64>,
+    max: f64,
+) -> Result<(), ValidationError> {
+    if temperature.is_some_and(|t| !(0.0..=max).contains(&t)) {
+        return Err(invalid(
+            "value_out_of_range",
+            format!("temperature: range: 0..{max}"),
+        ));
+    }
+    Ok(())
+}
+
 /// The `top_p` lower bound is judged on the `f32` the engines' wires carry, the `top_k` ceiling on
 /// `i32`; a value within one rounding step above 1 is refused here.
 #[inline(never)]
 fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> {
-    if req.temperature.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
-        return Err(invalid(
-            "value_out_of_range",
-            "temperature: range: 0..1".to_owned(),
-        ));
+    if req.temperature.is_some_and(|t| !(0.0..=1.0).contains(&t)) {
+        validate_temperature(
+            req.temperature,
+            ProviderProfile::for_model(&req.model).messages_max_temperature(),
+        )?;
     }
     if req.top_p.is_some_and(|v| !(v <= 1.0 && (v as f32) > 0.0)) {
         return Err(invalid(
@@ -888,6 +903,102 @@ mod tests {
         messages::CountMessageTokensRequest,
         sampling_params::{validate_top_k_value, validate_top_p_value},
     };
+
+    #[test]
+    fn deepseek_messages_fix_temperature_only_while_thinking() {
+        const ALIAS: &str = "messages-temperature-alias";
+        const SERVED: &str = "temperature-chain/deepseek-v4.1-flash";
+        ProviderProfile::register_model_aliases([(ALIAS, SERVED), (SERVED, "MiniMax-M3")]);
+        let (off, on, adapt) = (
+            json!({"type": "disabled"}),
+            json!({"type": "enabled", "budget_tokens": 1024}),
+            json!({"type": "adaptive"}),
+        );
+
+        for (model, canonical) in [
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", None),
+            ("deepseek-flash", None),
+            ("deepseek-v4-pro", None),
+            (ALIAS, Some(SERVED)),
+            (ALIAS, None),
+            ("deepseek-v4-pro", Some("opaque-v4-checkpoint")),
+        ] {
+            let profile = ProviderProfile::for_resolved_model(model, canonical);
+            for (temp, thinking, effort, expected) in [
+                (None, Value::Null, None, Some(1.0)),
+                (Some(0.0), Value::Null, None, Some(1.0)),
+                (Some(2.0), Value::Null, Some("ultra"), Some(1.0)),
+                (Some(0.2), Value::Null, Some("minimal"), Some(1.0)),
+                (Some(2.0), Value::Null, Some("none"), Some(2.0)),
+                (None, off.clone(), None, Some(1.0)),
+                (Some(0.0), off.clone(), None, Some(0.0)),
+                (Some(1.5), off.clone(), Some("high"), Some(1.5)),
+                (Some(0.5), adapt.clone(), Some("none"), Some(1.0)),
+                (Some(2.0), on.clone(), Some("none"), Some(1.0)),
+            ] {
+                let mut req = request(json!({
+                    "model": model, "temperature": temp, "max_tokens": 2048,
+                    "thinking": thinking, "output_config": {"effort": effort},
+                }));
+                req.validate().unwrap();
+                profile.prepare_resolved_messages(&mut req).unwrap();
+                validate_with_betas(&req, MessagesBetas::default()).unwrap();
+                assert_eq!(req.temperature, expected, "{model} {thinking} {effort:?}");
+            }
+            for t in [-0.01, 2.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut req = request(json!({"model": model}));
+                req.temperature = Some(t);
+                assert!(req
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("temperature: range: 0..2"));
+            }
+        }
+
+        let mut card_req = request(json!({"model": "fast", "temperature": 0.25}));
+        card_req.validate().unwrap();
+        ProviderProfile::for_resolved_model("fast", Some("deepseek-v4-pro"))
+            .prepare_resolved_messages(&mut card_req)
+            .unwrap();
+        assert_eq!(card_req.temperature, Some(1.0));
+
+        const DIRECT_FAST: &str = "msg-direct/fast";
+        const DIRECT_GLM: &str = "msg-direct/glm-5.2";
+        ProviderProfile::register_model_aliases([
+            (DIRECT_FAST, "deepseek-v4-pro"),
+            (DIRECT_GLM, "deepseek-v4-pro"),
+        ]);
+        let direct_ds = ProviderProfile::for_resolved_model(DIRECT_FAST, None)
+            .effective_dispatch_profile(DIRECT_FAST, None);
+        assert_eq!(direct_ds, ProviderProfile::DeepSeek);
+        let direct_glm = ProviderProfile::for_resolved_model(DIRECT_GLM, None)
+            .effective_dispatch_profile(DIRECT_GLM, None);
+        assert_eq!(direct_glm, ProviderProfile::Zai);
+    }
+
+    #[test]
+    fn other_models_keep_their_messages_temperature() {
+        for (model, canonical) in [
+            ("deepseek-v3", None),
+            ("deepseek-v4-pro-other", None),
+            ("m", None),
+            ("relay/deepseek-v4-pro", Some("glm-5.2")),
+        ] {
+            let profile = ProviderProfile::for_resolved_model(model, canonical);
+            for t in [None, Some(0.25)] {
+                let mut req = request(json!({"model": model, "temperature": t}));
+                profile.prepare_resolved_messages(&mut req).unwrap();
+                assert_eq!(req.temperature, t, "{model} ({canonical:?})");
+            }
+            let mut over = request(json!({"model": model, "temperature": 1.5}));
+            let err = profile.prepare_resolved_messages(&mut over).unwrap_err();
+            assert!(
+                err.to_string().contains("temperature: range: 0..1"),
+                "{model}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn sampling_parameters_take_the_public_range() {

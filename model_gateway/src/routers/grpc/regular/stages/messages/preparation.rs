@@ -55,8 +55,11 @@ impl MessagePreparationStage {
         let tokenizer = utils::resolve_tokenizer(ctx, "MessagePreparationStage::prepare_messages")
             .map_err(|e| *e)?;
 
-        // Derived once, before the tool listing and the render (its thinking) read it.
-        let provider = ProviderProfile::for_model(&request.model);
+        // Reuse the profile resolved at router admission (falling back for direct stage tests).
+        let provider = ctx
+            .state
+            .provider
+            .unwrap_or_else(|| ProviderProfile::for_model(&request.model));
         ctx.state.provider = Some(provider);
 
         // count_tokens shares the narrowed chat tools so both render the same prompt; the parsers

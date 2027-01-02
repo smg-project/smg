@@ -11,9 +11,9 @@
 //! for where the engine starts it, after the thought or around it), and the
 //! vendor's own API refuses it by itself where it still does.
 //!
-//! The sampling and length fields are the client's: this profile fills none
-//! of them. The family's reference library (the vendor's own request
-//! conversion, deepseek-recipe 0.2.0) resolves them for the vendor's serving:
+//! Chat keeps client sampling and length fields. Messages sets temperature to 1 by default
+//! and while thinking (<https://api-docs.deepseek.com/api/create-message/>). The vendor's
+//! library deepseek-recipe 0.2.0 resolves Chat defaults for its own serving as follows.
 //! `temperature` 1.0 in thinking mode; `top_p` at least 0.95 under V4.1
 //! thinking, 0.95 under V4 thinking with tools, 1.0 under V4 thinking without
 //! them and under V4.1 outside thinking; an absent `max_tokens` 8192 outside
@@ -41,6 +41,7 @@ use serde_json::Value;
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
     common::{invalid, Tool, ToolChoice, ToolChoiceValue},
+    messages::CreateMessageRequest,
 };
 
 /// Official DeepSeek Chat Completions maximum number of `stop` sequences.
@@ -318,4 +319,16 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
     }
     req.thinking_toggle()
         .unwrap_or_else(|| req.effective_reasoning_effort() != Some("none"))
+}
+
+pub(super) fn messages_thinking(thinking: Option<bool>, effort: Option<&str>) -> bool {
+    thinking.unwrap_or_else(|| effort != Some("none"))
+}
+
+pub(super) fn prepare_messages(req: &mut CreateMessageRequest) {
+    if req.temperature.is_none()
+        || req.template_thinking_for(super::ProviderProfile::DeepSeek) == Some(true)
+    {
+        req.temperature = Some(1.0);
+    }
 }

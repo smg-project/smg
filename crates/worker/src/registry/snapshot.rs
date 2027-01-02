@@ -994,6 +994,26 @@ impl RoutingSnapshot {
         self.several_models
     }
 
+    /// Whether this fleet snapshot applies router provider filtering for `(wt, cm, rt)`, or `None`
+    /// on a per-model snapshot built without [`Self::of_fleet`].
+    pub fn filters_providers(
+        &self,
+        (wt, cm, rt): (
+            Option<WorkerType>,
+            Option<ConnectionMode>,
+            Option<RuntimeType>,
+        ),
+    ) -> Option<bool> {
+        let index = self.provider_index.as_deref()?;
+        let ok = move |w, (r, c)| {
+            wt.is_none_or(|x| w == x) && cm.is_none_or(|x| c == x) && rt.is_none_or(|x| r == x)
+        };
+        let mut first = None;
+        Some(index.providers.iter().any(|((w, wire), prov)| {
+            ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
+        }))
+    }
+
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
     /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies only when
     /// the filtered workers' default providers differ or a worker with a default has a card for
@@ -1009,16 +1029,12 @@ impl RoutingSnapshot {
         ),
         takes: Option<F>,
     ) -> Option<impl Iterator<Item = &'a Arc<dyn Worker>>> {
+        let filter = self.filters_providers((wt, cm, rt))?;
         let index = self.provider_index.as_deref()?;
         let ok = move |w, (r, c)| {
             wt.is_none_or(|x| w == x) && cm.is_none_or(|x| c == x) && rt.is_none_or(|x| r == x)
         };
-        let mut first = None;
-        let takes = takes.filter(|_| {
-            index.providers.iter().any(|((w, wire), prov)| {
-                ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
-            })
-        });
+        let takes = takes.filter(|_| filter);
         let by_id = index.model_providers.get(model_id).into_iter().flatten();
         let groups = by_id.chain(&index.wildcard_workers);
         let groups = groups.filter(move |((bucket, provider, fallback), _)| {

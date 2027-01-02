@@ -432,6 +432,7 @@ async fn one_turn_through_both_doors(
             tools,
             None,
             MODEL.to_string(),
+            ProviderProfile::for_model(MODEL),
             components,
             None,
             None,

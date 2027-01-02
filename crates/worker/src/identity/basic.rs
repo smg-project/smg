@@ -136,6 +136,17 @@ pub fn merge_labels(
     labels
 }
 
+/// How a worker's active card index resolves a requested model name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerModelResolution {
+    /// Matched an explicit model card (direct or alias) with this canonical ID.
+    Card(String),
+    /// Accepts any model in wildcard mode (no explicit card for the model).
+    Wildcard,
+    /// Does not advertise the requested model.
+    Unsupported,
+}
+
 /// Core worker abstraction that represents a backend service
 ///
 /// [`Any`] is a supertrait: a caller that must know the concrete type of a
@@ -803,6 +814,17 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             id
         });
         named
+    }
+
+    /// Resolve `model_id` against one atomic view of the worker's active model cards.
+    fn resolve_model(&self, model_id: &str) -> WorkerModelResolution {
+        if let Some(id) = self.canonical_model_id(model_id) {
+            WorkerModelResolution::Card(id)
+        } else if self.metadata().is_wildcard() && !self.any_model(&mut |_| true) {
+            WorkerModelResolution::Wildcard
+        } else {
+            WorkerModelResolution::Unsupported
+        }
     }
 
     /// Get all models this worker can serve.
@@ -2323,6 +2345,23 @@ impl Worker for BasicWorker {
             card_by_name(&active.models, &active.index, model_id)
         };
         card.map(|card| card.id.clone())
+    }
+
+    fn resolve_model(&self, model_id: &str) -> WorkerModelResolution {
+        let active = self.card_index.active.load();
+        if active.models.is_wildcard() {
+            if let Some(card) = self.metadata.find_model(model_id) {
+                WorkerModelResolution::Card(card.id.clone())
+            } else if self.metadata.is_wildcard() {
+                WorkerModelResolution::Wildcard
+            } else {
+                WorkerModelResolution::Unsupported
+            }
+        } else if let Some(card) = card_by_name(&active.models, &active.index, model_id) {
+            WorkerModelResolution::Card(card.id.clone())
+        } else {
+            WorkerModelResolution::Unsupported
+        }
     }
 
     fn models(&self) -> Vec<ModelCard> {
