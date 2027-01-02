@@ -794,6 +794,15 @@ async fn direct_term_jump_fences_stale_poll_and_push_running_windows() {
     )
     .await;
     assert_eq!(monitor3.poll_totals().fallbacks, 1);
+    let snap3 = monitor3.load_snapshot();
+    let sample3 = snap3.sample_for(&worker3).expect("partial poll published");
+    let ranks3: Vec<(i32, bool)> = sample3
+        .load
+        .loads
+        .iter()
+        .map(|r| (r.dp_rank, r.verdict_excluded))
+        .collect();
+    assert_eq!(ranks3, [(0, false), (1, true)]);
     assert_eq!(
         serving_window_sum(holder3.registry(), 1),
         Some(112),
