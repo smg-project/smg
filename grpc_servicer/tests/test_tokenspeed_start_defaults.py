@@ -2796,6 +2796,252 @@ def test_validation_rollback_error_restores_others_propagates_and_does_not_cache
     assert ro_args.max_consecutive_prefill_rounds == 4
 
 
+def test_companion_rollback_restores_known_write_when_readback_raises_value_error(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _CapGetterRejects4With0ReadOnlyMin:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+
+        def __init__(self) -> None:
+            self._cap = 0
+            self.validated = 0
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int:
+            if self._cap == 4 and self.prefill_interval_min_decoding == 0:
+                raise ValueError("cap 4 needs min decoding")
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: int) -> None:
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return 0
+
+        def validate_prefill_delay(self) -> None:
+            self.validated += 1
+
+    args = _CapGetterRejects4With0ReadOnlyMin()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+    assert args.prefill_decode_interval == 2
+    assert args._cap == 0
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 0
+    assert args.validated == 1
+    assert not any("Skipping start default" in r.message for r in caplog.records)
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "--prefill-interval-min-decoding 48" in warnings[0]
+
+
+def test_incomplete_rollback_tracks_unresolved_and_repairs_or_rejects_retry():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _MutatingFailingRestoreSetter:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min = 0
+            self.fail_write = True
+            self.fail_restore = True
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_restore:
+                raise RuntimeError("restore failed")
+            self._min = value
+            if value != 0 and self.fail_write:
+                raise RuntimeError("write failed")
+
+    dirty = _MutatingFailingRestoreSetter()
+    start_defaults.remember_cli_argv(dirty, ["--model", "org/m"])
+    with pytest.raises(RuntimeError, match="restore failed") as exc:
+        start_defaults.apply_start_defaults(dirty)
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert str(exc.value.__cause__) == "write failed"
+    assert dirty.prefill_decode_interval == 0
+    assert dirty.max_consecutive_prefill_rounds == 0
+    assert dirty.prefill_interval_min_decoding == 48
+
+    # Unchanged retry must reject dirty args rather than adopting the leftover threshold without cap.
+    with pytest.raises(RuntimeError, match="restore failed"):
+        start_defaults.apply_start_defaults(dirty)
+    assert dirty.prefill_decode_interval == 0
+    assert dirty.max_consecutive_prefill_rounds == 0
+    assert dirty.prefill_interval_min_decoding == 48
+
+    # Opt-out retry also refuses to cache the dirty min-without-cap state while repair fails.
+    with pytest.raises(RuntimeError, match="restore failed"):
+        start_defaults.apply_start_defaults(
+            dirty, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+    assert dirty.prefill_interval_min_decoding == 48
+
+    # Once the setter recovers, retry repairs the leftover field and applies all three defaults.
+    dirty.fail_restore = False
+    dirty.fail_write = False
+    assert start_defaults.apply_start_defaults(dirty) == _DEFAULT_APPLIED
+    assert dirty.prefill_decode_interval == 2
+    assert dirty.max_consecutive_prefill_rounds == 4
+    assert dirty.prefill_interval_min_decoding == 48
+    assert start_defaults.apply_start_defaults(dirty) == {}
+
+    # Non-weakrefable slotted args also track unresolved restorations via StartDefaultsState.
+    class _SlottedMutatingFailingRestoreSetter:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_write",
+            "fail_restore",
+        )
+
+        def __init__(self) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = None
+            self.max_consecutive_prefill_rounds = None
+            self._min: int | None = None
+            self.fail_write = True
+            self.fail_restore = True
+
+        @property
+        def prefill_interval_min_decoding(self) -> int | None:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int | None) -> None:
+            if value is None and self.fail_restore:
+                raise RuntimeError("slotted restore failed")
+            self._min = value
+            if value is not None and self.fail_write:
+                raise RuntimeError("slotted write failed")
+
+    slotted = _SlottedMutatingFailingRestoreSetter()
+    state = start_defaults.StartDefaultsState()
+    with (
+        start_defaults.launch_context(slotted, ["--model", "org/m"], state=state),
+        pytest.raises(RuntimeError, match="slotted restore failed"),
+    ):
+        start_defaults.apply_start_defaults(slotted, state=state)
+    assert slotted.prefill_decode_interval is None
+    assert slotted.max_consecutive_prefill_rounds is None
+    assert slotted.prefill_interval_min_decoding == 48
+
+    with pytest.raises(RuntimeError, match="slotted restore failed"):
+        start_defaults.apply_start_defaults(slotted, state=state)
+    assert slotted.prefill_decode_interval is None
+    assert slotted.prefill_interval_min_decoding == 48
+
+    slotted.fail_restore = False
+    slotted.fail_write = False
+    assert start_defaults.apply_start_defaults(slotted, state=state) == _DEFAULT_APPLIED
+    assert slotted.prefill_decode_interval == 2
+    assert slotted.max_consecutive_prefill_rounds == 4
+    assert slotted.prefill_interval_min_decoding == 48
+
+
+def test_non_validation_value_errors_propagate_and_do_not_cache(monkeypatch, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+
+    class _CompanionRollbackValueError:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min = 0
+            self.fail_write = True
+            self.fail_restore = True
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_restore:
+                raise ValueError("restore rejected")
+            self._min = value
+            if value != 0 and self.fail_write:
+                raise TypeError("write rejected")
+
+    args = _CompanionRollbackValueError()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(ValueError, match="restore rejected") as exc:
+            start_defaults.apply_start_defaults(args)
+    assert isinstance(exc.value.__cause__, TypeError)
+    assert args.prefill_decode_interval == 0
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 64
+    assert not any("Skipping start default" in r.message for r in caplog.records)
+
+    with pytest.raises(ValueError, match="restore rejected"):
+        start_defaults.apply_start_defaults(args)
+    assert args.prefill_decode_interval == 0
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 64
+
+    args.fail_restore = False
+    args.fail_write = False
+    assert start_defaults.apply_start_defaults(args) == {
+        "prefill_decode_interval": 2,
+        "max_consecutive_prefill_rounds": 4,
+        "prefill_interval_min_decoding": 64,
+    }
+    assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 4
+    assert args.prefill_interval_min_decoding == 64
+
+
+def test_scheduler_import_value_error_propagates_and_does_not_cache(monkeypatch, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+    real_import = start_defaults.importlib.import_module
+    broken = True
+
+    def fake_import(name: str, package: str | None = None):
+        if broken and name == "tokenspeed_engine.scheduler":
+            raise ValueError("numpy.dtype size changed")
+        return real_import(name, package)
+
+    monkeypatch.setattr(start_defaults.importlib, "import_module", fake_import)
+    imp_args = _ServerArgs()
+    start_defaults.remember_cli_argv(imp_args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(ValueError, match="numpy\\.dtype size changed"):
+            start_defaults.apply_start_defaults(imp_args)
+    assert imp_args.prefill_decode_interval == 0
+    assert imp_args.max_consecutive_prefill_rounds == 0
+    assert imp_args.prefill_interval_min_decoding == 0
+    assert not any("Skipping start default" in r.message for r in caplog.records)
+
+    broken = False
+    assert start_defaults.apply_start_defaults(imp_args) == {
+        "prefill_decode_interval": 2,
+        "max_consecutive_prefill_rounds": 4,
+        "prefill_interval_min_decoding": 64,
+    }
+    assert imp_args.prefill_decode_interval == 2
+    assert imp_args.max_consecutive_prefill_rounds == 4
+    assert imp_args.prefill_interval_min_decoding == 64
+
+
 def test_min_decoding_without_max_consecutive_attr_and_readonly_rollback(monkeypatch, caplog):
     from smg_grpc_servicer.tokenspeed import start_defaults
 
