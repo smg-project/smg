@@ -163,6 +163,14 @@ def model_info_from_config(
                 "The installed smg binding does not support otlp_traces_endpoint. "
                 "Upgrade smg to enable vLLM request tracing."
             )
+    if view.stream_interval > 1:
+        if _binding_takes(VllmLauncher.server_class, "stream_interval"):
+            facts["stream_interval"] = view.stream_interval
+        else:
+            logger.warning(
+                "The installed smg binding does not support stream_interval, so "
+                "--stream-interval has no effect. Upgrade smg to apply it."
+            )
     # KV-event publishing, as the Python servicer resolves it: only vLLM's ZMQ
     # publisher can be relayed; anything else leaves SubscribeKvEvents off.
     events = view.kv_events

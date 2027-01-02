@@ -83,6 +83,11 @@ router routes by and workers that share a host do not collide; an explicit
 configuration is kept as given, its endpoint and off included, and
 `SMG_VLLM_SERVICER_KV_EVENTS=0` leaves the publisher off.
 
+vLLM's `--stream-interval N` works under either implementation. N engine steps
+must take well under the router's `--worker-wedge-secs` (3 seconds by default):
+the router takes a worker for stalled when its streams send nothing for that
+long while requests wait or pile up.
+
 `GenerateRequest.cache_salt` is the request's prefix-cache salt, under either
 implementation. Requests with different salts share no cached blocks. A salt
 has 1 to 128 characters and none of `@`, `/`, `\` and NUL. The prefix `mm:` is
